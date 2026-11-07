@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LoopLibrary, type LoopLibraryProps } from "./LoopLibrary";
 import { I18nProvider } from "../i18n";
 import type { LoopEntry } from "../types";
+import { invoke } from "@tauri-apps/api/core";
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -57,6 +59,36 @@ describe("LoopLibrary", () => {
 
     return defaultProps;
   }
+
+  it("provides structured musical filters without changing the App callback", async () => {
+    await renderLibrary({ entries: makeEntries(2) });
+    expect(container.querySelector('select[aria-label="Sample kind"]')).not.toBeNull();
+    expect(container.querySelector('input[aria-label="Minimum BPM"]')).not.toBeNull();
+    expect(container.querySelector('select[aria-label="Key tonic"]')).not.toBeNull();
+  });
+
+  it("sends empty-text kind constraints to the backend and renders uncertain metadata", async () => {
+    vi.useFakeTimers();
+    const result = { ...makeEntries(1)[0], score: 0, semantic: false, analysis: { musical: {
+      analyzer_version: 1, source: "estimated", sample_kind: { value: "loop", basis: "regular_onsets", confidence: "tentative" },
+      tempo_candidates: [{ bpm: 120, relation: "onset_interval", periodicity: 1, source: "estimated" }, { bpm: 60, relation: "half_time", periodicity: 1, source: "estimated" }],
+      key_candidates: [], key_basis: "no_stable_tonal_evidence", analyzed_seconds: 8, truncated: true,
+    } } };
+    vi.mocked(invoke).mockResolvedValue({ results: [result] });
+    try {
+      const legacySearch = vi.fn();
+      await renderLibrary({ entries: makeEntries(2), onSemanticSearch: legacySearch });
+      const kind = container.querySelector('select[aria-label="Sample kind"]') as HTMLSelectElement;
+      await act(async () => { kind.value = "loop"; kind.dispatchEvent(new Event("change", { bubbles: true })); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(invoke).toHaveBeenCalledWith("search_loop_library", { query: "", limit: 100, filters: { sample_kind: "loop" } });
+      expect(legacySearch).not.toHaveBeenCalled();
+      expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
+      expect(container.textContent).toContain("Estimated: loop?");
+      expect(container.textContent).toContain("120.0 / 60.0 BPM?");
+      expect(container.textContent).toContain("key unknown · partial audio");
+    } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
+  });
 
   it("keeps folder registration out of the loop browser", async () => {
     await renderLibrary({ entries: [] });

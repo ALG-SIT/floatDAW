@@ -543,7 +543,10 @@ fn method_params() -> Value {
     object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("list_loop_library".to_owned(), json!([]));
     object.insert("read_audio_preview".to_owned(), json!(["path"]));
-    object.insert("search_loop_library".to_owned(), json!(["query", "limit?"]));
+    object.insert(
+        "search_loop_library".to_owned(),
+        json!(["query", "limit?", "filters?"]),
+    );
     object.insert("get_loop_library_index_status".to_owned(), json!([]));
     object.insert("inspect_loop_library_item".to_owned(), json!(["id"]));
     object.insert("refresh_loop_library_index".to_owned(), json!([]));
@@ -1175,7 +1178,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let limit: Option<usize> = param_opt(params, "limit")?;
             let settings_path = ctx.settings_path();
             let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
-            ok(crate::loop_search::search(config_dir, &query, limit.unwrap_or(20)).map_err(RpcError::new)?)
+            let filters: Option<crate::sample_musical::SampleFilters> = param_opt(params, "filters")?;
+            ok(crate::loop_search::search_filtered(config_dir, &query, limit.unwrap_or(20), &filters.unwrap_or_default()).map_err(RpcError::new)?)
         }
         "get_loop_library_index_status" => {
             let settings_path = ctx.settings_path();
@@ -2309,7 +2313,10 @@ mod method_params_tests {
         let params = method_params();
         let expected = [
             ("list_loop_library", json!([])),
-            ("search_loop_library", json!(["query", "limit?"])),
+            (
+                "search_loop_library",
+                json!(["query", "limit?", "filters?"]),
+            ),
             ("get_loop_library_index_status", json!([])),
             ("inspect_loop_library_item", json!(["id"])),
             ("refresh_loop_library_index", json!([])),

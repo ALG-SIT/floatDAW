@@ -24,6 +24,9 @@ struct EmptyArgs {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LoopSearchArgs {
+    /// Optional musical constraints applied before the result limit. Empty query supports browsing.
+    #[serde(default)]
+    filters: Option<crate::sample_musical::SampleFilters>,
     /// Natural-language description or filename keywords.
     query: String,
     /// Maximum result count (1-100, default 20).
@@ -874,10 +877,11 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             }
             "search_loop_library" => {
                 let args: LoopSearchArgs = decode(params)?;
-                let result = crate::loop_search::search(
+                let result = crate::loop_search::search_filtered(
                     &self.config_dir,
                     &args.query,
                     args.limit.unwrap_or(20),
+                    &args.filters.unwrap_or_default(),
                 )
                 .map_err(desktop_error)?;
                 Ok(result)

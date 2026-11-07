@@ -48,6 +48,7 @@ mod plugin_editors;
 mod plugin_presets;
 mod plugin_sound_library;
 mod runtime;
+mod sample_musical;
 /// Secure storage for credentials and API keys.
 pub mod secrets;
 /// Application settings management.

@@ -769,7 +769,7 @@ fn headless_loop_listing_and_search_share_ids_and_reject_symlink_escapes() {
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
-    headless_rpc_with_config(|_, ctx, config_dir| {
+    headless_rpc_with_config(|facade, ctx, config_dir| {
         let approved = config_dir.join("approved-loops");
         let nested = approved.join("nested");
         let outside = config_dir.join("outside-loops");
@@ -855,6 +855,44 @@ fn headless_loop_listing_and_search_share_ids_and_reject_symlink_escapes() {
         let results = searched["results"].as_array().unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["id"], listed[0]["id"]);
+        let constraints = json!({"query":"", "limit":1, "filters":{"sample_kind":"unknown"}});
+        let automation = dispatch(ctx, "search_loop_library", &constraints).unwrap();
+        let shared = facade
+            .agent_call("search_loop_library".into(), constraints)
+            .unwrap();
+        for response in [automation, shared] {
+            assert_eq!(response["results"][0]["id"], listed[0]["id"]);
+            assert_eq!(
+                response["results"][0]["analysis"]["musical"]["sample_kind"]["value"],
+                "unknown"
+            );
+        }
+        assert_eq!(
+            dispatch(
+                ctx,
+                "search_loop_library",
+                &json!({"query":"", "filters":{"sample_kind":"loop"}})
+            )
+            .unwrap()["results"],
+            json!([])
+        );
+        assert!(
+            dispatch(
+                ctx,
+                "search_loop_library",
+                &json!({"query":"", "filters":{"bpm_min":150,"bpm_max":100}})
+            )
+            .is_err()
+        );
+        assert!(
+            facade
+                .agent_call(
+                    "search_loop_library".into(),
+                    json!({"query":"", "filters":{"key_tonic":12}})
+                )
+                .is_err()
+        );
+
         assert!(
             !results[0]["path"]
                 .as_str()

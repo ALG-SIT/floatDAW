@@ -1,8 +1,45 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import type {} from "../src/remoteBackend";
+declare global { interface Window { __musicalRequests?: unknown[] } }
 import { runNativeMenuCommand } from "./workspaceHelpers";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+
+test("musical filters browse empty text and show uncertain candidates", async ({ page }, testInfo) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const original = internals.invoke;
+    const item = { id: "rhythm", name: "Rhythm sample", path: "/audio/loops/rhythm.wav", folder: "/audio/loops", tags: ["filename-tag"] };
+    const requests: unknown[] = [];
+    Object.assign(window, { __musicalRequests: requests });
+    internals.invoke = async (command, args) => {
+      if (command === "list_loop_library") return [item];
+      if (command === "get_loop_library_index_status") return { indexing: false, total: 1, embedded: 0, last_error: null, retry_pending: false };
+      if (command === "search_loop_library") {
+        requests.push(args);
+        return { results: [{ ...item, score: 0, semantic: false, analysis: { musical: {
+          analyzer_version: 1, source: "estimated", sample_kind: { value: "loop", basis: "regular_onsets", confidence: "tentative" },
+          tempo_candidates: [{ bpm: 120, relation: "onset_interval", periodicity: 1, source: "estimated" }, { bpm: 60, relation: "half_time", periodicity: 1, source: "estimated" }],
+          key_candidates: [], key_basis: "no_stable_tonal_evidence", analyzed_seconds: 8, truncated: false,
+        } } }], semantic_available: false };
+      }
+      return original(command, args);
+    };
+  });
+  await openLoopBrowser(page);
+  await page.getByText("Musical filters · estimates", { exact: true }).click();
+  await page.getByLabel("Sample kind", { exact: true }).selectOption("loop");
+  await expect(page.locator(".loop-entry-musical")).toContainText("Estimated: loop? · 120.0 / 60.0 BPM? · key unknown");
+  expect(await page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { sample_kind: "loop" } });
+  await page.getByLabel("Key tonic", { exact: true }).selectOption("0");
+  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { sample_kind: "loop", key_tonic: 0 } });
+  await expect(page.locator(".loop-entry-musical")).toHaveCSS("white-space", "normal");
+  const screenshot = testInfo.outputPath("musical-filters.png");
+  await page.screenshot({ path: screenshot });
+  await testInfo.attach("musical-filters", { path: screenshot, contentType: "image/png" });
+});
 
 async function installDeferredFolderAddFixture(page: Page) {
   await installTauriFixture(page);

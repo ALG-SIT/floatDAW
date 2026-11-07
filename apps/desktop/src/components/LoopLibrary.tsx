@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
+import { invoke } from "@tauri-apps/api/core";
+import { KEY_NAMES, musicalSummary, type MusicalMetadata, type SampleFilters, type SampleKind } from "../sampleMetadata";
 import { useI18n } from "../i18n";
 import type { LoopEntry } from "../types";
 import "./loop-library-ux.css";
@@ -34,7 +36,7 @@ export interface LoopLibraryIndexStatus {
 export interface SemanticLoopResult extends LoopEntry {
   score: number;
   semantic: boolean;
-  analysis: { description?: string } | null;
+  analysis: { description?: string; musical?: MusicalMetadata } | null;
 }
 
 const PAGE_SIZE = 50;
@@ -59,17 +61,61 @@ export function LoopLibrary({
   refreshIndexBusy = false,
 }: LoopLibraryProps) {
   const { t } = useI18n();
+  const [sampleKind, setSampleKind] = useState<SampleKind | "">("");
+  const [bpmMin, setBpmMin] = useState("");
+  const [bpmMax, setBpmMax] = useState("");
+  const [keyTonic, setKeyTonic] = useState("");
+  const [keyMode, setKeyMode] = useState<"" | "major" | "minor">("");
+  const filters = useMemo<SampleFilters>(() => ({
+    ...(sampleKind ? { sample_kind: sampleKind } : {}),
+    ...(bpmMin ? { bpm_min: Number(bpmMin) } : {}),
+    ...(bpmMax ? { bpm_max: Number(bpmMax) } : {}),
+    ...(keyTonic ? { key_tonic: Number(keyTonic) } : {}),
+    ...(keyMode ? { key_mode: keyMode } : {}),
+  }), [sampleKind, bpmMin, bpmMax, keyTonic, keyMode]);
+  const hasFilters = Object.keys(filters).length > 0;
+  const filterRequestKey = JSON.stringify([query.trim(), filters]);
+  const [filterResponse, setFilterResponse] = useState<{ key: string; results: SemanticLoopResult[] } | null>(null);
+  const [filterError, setFilterError] = useState<string | null>(null);
+  const [filterBusy, setFilterBusy] = useState(false);
+  const filteredResults = filterResponse?.key === filterRequestKey ? filterResponse.results : [];
+  // Own the structured IPC request here so old App callback clients remain unchanged.
+  // Cancellation fences late results when query/filter changes or the component unmounts.
+  useEffect(() => {
+    if (!hasFilters) { setFilterBusy(false); setFilterError(null); return; }
+    let cancelled = false;
+    setFilterResponse(null);
+    let timeout: number;
+    const search = async () => {
+      setFilterBusy(true);
+      setFilterError(null);
+      try {
+        const response = await invoke<{ results: SemanticLoopResult[] }>("search_loop_library", { query: query.trim(), limit: 100, filters });
+        if (!cancelled) setFilterResponse({ key: filterRequestKey, results: response.results });
+      } catch {
+        if (!cancelled) { setFilterResponse(null); setFilterError("Musical search unavailable. Check BPM range (40–300) and index status."); }
+      } finally {
+        if (!cancelled) {
+          setFilterBusy(false);
+          if (indexStatus?.indexing) timeout = window.setTimeout(() => void search(), INDEXING_SEARCH_INTERVAL_MS);
+        }
+      }
+    };
+    timeout = window.setTimeout(() => void search(), 300);
+    return () => { cancelled = true; window.clearTimeout(timeout); };
+  }, [hasFilters, filterRequestKey, filters, query, indexStatus?.indexing, entries]);
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [loadGenerationVersion, setLoadGenerationVersion] = useState(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const previousQueryRef = useRef(normalizedQuery);
+  const paginationKey = hasFilters ? filterRequestKey : normalizedQuery;
+  const previousQueryRef = useRef(paginationKey);
   const loadGenerationRef = useRef(0);
   const loadQueuedRef = useRef(false);
 
-  if (previousQueryRef.current !== normalizedQuery) {
-    previousQueryRef.current = normalizedQuery;
+  if (previousQueryRef.current !== paginationKey) {
+    previousQueryRef.current = paginationKey;
     loadGenerationRef.current += 1;
     loadQueuedRef.current = false;
     setVisibleCount(PAGE_SIZE);
@@ -78,18 +124,18 @@ export function LoopLibrary({
   // Every query is searched by sound as well as by name. Name matches show
   // at once; the sound ranking replaces them when it arrives.
   useEffect(() => {
-    if (!onSemanticSearch || !trimmedQuery) return;
+    if (hasFilters || !onSemanticSearch || !trimmedQuery) return;
     const timeout = window.setTimeout(() => onSemanticSearch(trimmedQuery), 300);
     return () => window.clearTimeout(timeout);
-  }, [onSemanticSearch, trimmedQuery]);
+  }, [onSemanticSearch, trimmedQuery, hasFilters]);
 
   // While loops are still being vectorized, refresh the ranking so newly
   // analyzed loops join the results. The query vector is cached server-side.
   useEffect(() => {
-    if (!semanticSearchPending || semanticSearchBusy || !onSemanticSearch || !trimmedQuery) return;
+    if (hasFilters || !semanticSearchPending || semanticSearchBusy || !onSemanticSearch || !trimmedQuery) return;
     const timeout = window.setTimeout(() => onSemanticSearch(trimmedQuery), INDEXING_SEARCH_INTERVAL_MS);
     return () => window.clearTimeout(timeout);
-  }, [onSemanticSearch, trimmedQuery, semanticSearchPending, semanticSearchBusy, semanticResults]);
+  }, [onSemanticSearch, trimmedQuery, semanticSearchPending, semanticSearchBusy, semanticResults, hasFilters]);
 
   const indexing = indexStatus?.indexing === true;
   useEffect(() => {
@@ -114,6 +160,7 @@ export function LoopLibrary({
   }, [onPollIndex, indexing]);
 
   const filteredEntries = useMemo(() => {
+    if (hasFilters) return filteredResults;
     if (normalizedQuery && semanticResults) return semanticResults;
     if (!normalizedQuery) return entries;
     return entries.filter((loop) => {
@@ -124,14 +171,16 @@ export function LoopLibrary({
       );
       return matchName || matchPath || matchTags;
     });
-  }, [entries, normalizedQuery, semanticResults]);
-  const hasSelectedSemanticResults = normalizedQuery !== "" && semanticResults !== undefined;
+  }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults]);
+  const hasSelectedSemanticResults = hasFilters || (normalizedQuery !== "" && semanticResults !== undefined);
+  const selectedResults = hasFilters ? filteredResults : semanticResults;
+  const metadataById = new Map(selectedResults?.map(result => [result.id, result.analysis?.musical]));
   const progress = indexStatus?.vectorization;
   const progressPercent = progress && progress.total > 0
     ? Math.min(100, Math.floor((progress.processed / progress.total) * 100))
     : 0;
   const showIndexProgress = progress !== undefined && progress.total > 0 && indexStatus?.indexing === true;
-  const showProgress = showIndexProgress || semanticSearchBusy;
+  const showProgress = showIndexProgress || semanticSearchBusy || filterBusy;
 
   const shownCount = Math.min(visibleCount, filteredEntries.length);
   const hasMore = shownCount < filteredEntries.length;
@@ -152,7 +201,7 @@ export function LoopLibrary({
 
   useEffect(() => {
     if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
-  }, [normalizedQuery]);
+  }, [paginationKey]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
@@ -189,15 +238,28 @@ export function LoopLibrary({
           : <progress aria-label={t("browser.searchingLoops")} />}
         {showIndexProgress && progress && progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
       </div>}
+      <details className="loop-library-musical-filters">
+        <summary>Musical filters · estimates</summary>
+        <div className="loop-library-filter-fields">
+          <label>Kind<select aria-label="Sample kind" value={sampleKind} onChange={e => { const value = e.target.value; if (value === "" || value === "loop" || value === "oneshot" || value === "unknown") setSampleKind(value); }}><option value="">Any</option><option value="loop">Loop?</option><option value="oneshot">One-shot?</option><option value="unknown">Unknown</option></select></label>
+          <label>BPM ≥<input aria-label="Minimum BPM" type="number" min="40" max="300" value={bpmMin} onChange={e => setBpmMin(e.target.value)} /></label>
+          <label>BPM ≤<input aria-label="Maximum BPM" type="number" min="40" max="300" value={bpmMax} onChange={e => setBpmMax(e.target.value)} /></label>
+          <label>Key<select aria-label="Key tonic" value={keyTonic} onChange={e => setKeyTonic(e.target.value)}><option value="">Any</option>{KEY_NAMES.map((name, i) => <option key={i} value={i}>{name}</option>)}</select></label>
+          <label>Mode<select aria-label="Key mode" value={keyMode} onChange={e => { const value = e.target.value; if (value === "" || value === "major" || value === "minor") setKeyMode(value); }}><option value="">Any</option><option value="major">Major</option><option value="minor">Minor</option></select></label>
+          <button type="button" onClick={() => { setSampleKind(""); setBpmMin(""); setBpmMax(""); setKeyTonic(""); setKeyMode(""); }}>Reset</button>
+        </div>
+        <small>Matches any estimated candidate, including half/double tempo. Unknown values do not match BPM/key filters. Up to 100 results.</small>
+      </details>
+      {filterError && <small role="alert">{filterError}</small>}
       <div
         ref={scrollContainerRef}
         className="loop-library"
         role="region"
         aria-label={t("browser.loopLibrary")}
-        aria-busy={semanticSearchBusy || refreshIndexBusy}
+        aria-busy={semanticSearchBusy || filterBusy || refreshIndexBusy}
         tabIndex={0}
       >
-        {trimmedQuery && semanticSearchNotice && <small className="loop-library-search-notice" role="status">{semanticSearchNotice}</small>}
+        {!hasFilters && trimmedQuery && semanticSearchNotice && <small className="loop-library-search-notice" role="status">{semanticSearchNotice}</small>}
         {entries.length === 0 && !hasSelectedSemanticResults ? (
           <p className="loop-library-empty">
             {t("browser.manageFoldersInSettings")}
@@ -219,7 +281,8 @@ export function LoopLibrary({
                 </button>
                 <span title={loop.path}>
                   <strong>{loop.name}</strong>
-                  <small>{(hasSelectedSemanticResults ? semanticResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
+                  <small>{(hasSelectedSemanticResults ? selectedResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
+                  {(() => { const metadata = metadataById.get(loop.id); return metadata ? <small className="loop-entry-musical" title={`${metadata.sample_kind.basis} · ${metadata.key_basis}`}>{musicalSummary(metadata)}</small> : null; })()}
                 </span>
                 <button
                   type="button"

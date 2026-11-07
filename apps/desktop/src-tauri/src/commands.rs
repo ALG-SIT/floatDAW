@@ -2007,10 +2007,16 @@ pub async fn search_loop_library(
     app: tauri::AppHandle,
     query: String,
     limit: Option<usize>,
+    filters: Option<crate::sample_musical::SampleFilters>,
 ) -> Result<serde_json::Value, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
     run_service_call("search_loop_library", move || {
-        crate::loop_search::search(&config_dir, &query, limit.unwrap_or(20))
+        crate::loop_search::search_filtered(
+            &config_dir,
+            &query,
+            limit.unwrap_or(20),
+            &filters.unwrap_or_default(),
+        )
     })
     .await
 }
