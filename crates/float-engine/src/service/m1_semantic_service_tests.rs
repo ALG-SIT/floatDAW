@@ -2758,6 +2758,346 @@ fn music_rt_thread_rejection(plugin: bool) {
 }
 
 #[test]
+fn music_bypass_preserves_track_bus_master_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    for instance in [0xb006, 0xb007, 0xb008] {
+        let (project, media, _, _, _) = production_fixture(false);
+        let source = media.values().next().unwrap().samples().to_vec();
+        let tracks = project
+            .tracks()
+            .iter()
+            .map(|track| {
+                let chain = track
+                    .chain()
+                    .iter()
+                    .map(|effect| {
+                        let mut value = serde_json::to_value(effect).unwrap();
+                        if effect.id() == InstanceId::from_uuid(uuid::Uuid::from_u128(instance)) {
+                            value["enabled"] = false.into();
+                        }
+                        serde_json::from_value(value).unwrap()
+                    })
+                    .collect();
+                Track::from_parts(
+                    track.id(),
+                    track.kind(),
+                    track.name(),
+                    track.clips().to_vec(),
+                    chain,
+                    track.automation().to_vec(),
+                    TrackMixState::default(),
+                )
+            })
+            .collect();
+        let project = Project::new(
+            project.meta().clone(),
+            tracks,
+            project.mixer().clone(),
+            project.pool().to_vec(),
+        )
+        .unwrap();
+        let mut service = EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(project),
+            media,
+            16,
+            dir.path(),
+            vec![],
+        )
+        .expect("Music must prepare bypassed built-ins");
+        let mut expected = vec![0.0; 2048];
+        for frame in 448..1024 {
+            for channel in 0..2 {
+                expected[frame * 2 + channel] = source[(frame - 448) * 2 + channel] * 3.0;
+            }
+        }
+        assert_eq!(
+            service.render_current(0, 1024).unwrap().samples,
+            expected,
+            "instance {instance:x}"
+        );
+        service.transport().play();
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut actual = vec![0.0; 2048];
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut actual));
+        assert_eq!(actual, expected, "callback instance {instance:x}");
+        assert_eq!(
+            rt.active_graph_for_test()
+                .unwrap()
+                .render_audit()
+                .endpoint_lag_frames,
+            Some(448)
+        );
+    }
+}
+
+fn music_bypass_edit(service: &mut EngineService, instance: InstanceId, enabled: bool) {
+    service
+        .apply_batch(
+            Batch::new(
+                "toggle processor",
+                vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                    instance,
+                    enabled,
+                })],
+            ),
+            service_user_context(
+                1,
+                CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64),
+            )
+            .with_confirmation(true),
+        )
+        .unwrap();
+}
+
+#[test]
+fn music_bypass_keeps_fader_content_time() {
+    let dir = tempfile::tempdir().unwrap();
+    for instance in [0xb006, 0xb007, 0xb008] {
+        let (project, media, _, _) = track_fader_fixture();
+        let mut service = EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(project),
+            media,
+            16,
+            dir.path(),
+            vec![],
+        )
+        .unwrap();
+        let active_reference = service.render_current(0, 1024).unwrap().samples;
+        music_bypass_edit(
+            &mut service,
+            InstanceId::from_uuid(uuid::Uuid::from_u128(instance)),
+            false,
+        );
+        assert_eq!(
+            service.render_current(0, 1024).unwrap().samples,
+            active_reference,
+            "dry delay must precede downstream fader automation ({instance:x})"
+        );
+        service.transport().play();
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut actual = vec![0.0; 2048];
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut actual));
+        assert_eq!(
+            actual, active_reference,
+            "callback content time ({instance:x})"
+        );
+    }
+}
+
+#[test]
+fn music_bypass_freezes_eq_state_and_reenable_resumes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, media, audio_id, _, _) = production_fixture(false);
+    let original = &base.tracks()[0];
+    let master = base.mixer().master_track().unwrap();
+    let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xbe01));
+    let mut eq = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.eq".into(),
+        },
+        "EQ",
+        0,
+    );
+    eq.set_param("low_gain_db".into(), 12.0);
+    let project = Project::new(
+        base.meta().clone(),
+        vec![
+            Track::with_clips(
+                audio_id,
+                TrackKind::Audio,
+                "Audio",
+                original.clips().to_vec(),
+                TrackMixState::default(),
+            ),
+            Track::from_parts(
+                master,
+                TrackKind::Master,
+                "Master",
+                vec![],
+                vec![eq],
+                vec![],
+                TrackMixState::default(),
+            ),
+        ],
+        MixerState::with_sends(Some(master), vec![]),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let input = media.values().next().unwrap().samples().to_vec();
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media.clone(),
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let reference = float_plugin::RtPluginProcessor::builtin_with_media(
+        "float.eq",
+        48_000,
+        &BTreeMap::new(),
+        0,
+        &[],
+    )
+    .unwrap();
+    assert!(reference.set_parameter_rt("low_gain_db", 12.0));
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut all = Vec::new();
+    for (step, enabled) in [true, false, true].into_iter().enumerate() {
+        if step != 0 {
+            music_bypass_edit(&mut service, instance, enabled);
+        }
+        let mut output = [0.0; 128];
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+        let mut expected = input[step * 128..(step + 1) * 128].to_vec();
+        if enabled {
+            for frame in expected.chunks_exact_mut(2) {
+                let (mut left, mut right) = (frame[0], frame[1]);
+                reference.process_frame(&mut left, &mut right);
+                frame.copy_from_slice(&[left, right]);
+            }
+        }
+        if step != 0 {
+            let from = &all[all.len() - 2..];
+            let ramp = rt.active_graph_for_test().unwrap().declick_ramp_samples() as f32;
+            for (offset, frame) in expected.chunks_exact_mut(2).enumerate() {
+                let mix = (offset as f32 / ramp).min(1.0);
+                frame[0] = from[0] + (frame[0] - from[0]) * mix;
+                frame[1] = from[1] + (frame[1] - from[1]) * mix;
+            }
+        }
+        assert_eq!(
+            output.as_slice(),
+            expected,
+            "step {step}: bypass must freeze, not recreate or feed EQ state (with graph-adoption de-click)"
+        );
+        all.extend_from_slice(&output);
+        assert!(std::ptr::eq(
+            rt.active_graph_for_test().unwrap(),
+            &*service.runtime.published_graph_for_test()
+        ));
+    }
+    assert!(
+        all[..128]
+            .iter()
+            .zip(&input[..128])
+            .any(|(a, b)| (a - b).abs() > 1e-6)
+    );
+    assert!(
+        all[256..].iter().any(|s: &f32| s.abs() > 1e-6),
+        "retained EQ tail must survive bypass"
+    );
+    music_bypass_edit(&mut service, instance, false);
+    service.transport().stop();
+    rt.process(&mut [0.0; 128]);
+    let bypassed = service.render_current(0, 1024).unwrap().samples;
+    assert_eq!(bypassed, input);
+    let saved = service
+        .save_project(dir.path(), "bypass-roundtrip")
+        .unwrap();
+    assert!(!saved.plugin_state_capture_deferred);
+    assert!(!saved.plugin_state_capture_incomplete);
+    assert!(saved.plugin_state_capture_failed_instances.is_empty());
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    assert!(!loaded.project().tracks()[1].chain()[0].enabled());
+    let mut reopened = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(loaded.project().clone()),
+        media,
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(reopened.render_current(0, 1024).unwrap().samples, bypassed);
+    music_bypass_edit(&mut reopened, instance, true);
+    let active = reopened.render_current(0, 1024).unwrap().samples;
+    assert!(
+        active
+            .iter()
+            .zip(&bypassed)
+            .any(|(a, b)| (a - b).abs() > 1e-6)
+    );
+}
+
+#[test]
+fn music_bypass_batch_with_foreign_processor_is_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, media, track, _, _) = production_fixture(false);
+    let builtin = project.tracks()[0].chain()[0].id();
+    let foreign = InstanceId::from_uuid(uuid::Uuid::from_u128(0xbe02));
+    let mut service = EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        16,
+        dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let revision = service.bus.revision();
+    let before =
+        float_persist::serialize_project_json(service.project(), revision, "test").unwrap();
+    let history = service.bus.history().to_vec();
+    let cursor = service.bus.history_cursor();
+    let graph = service.runtime.published_graph_for_test();
+    let audio = service.render_current(0, 1024).unwrap().samples;
+    let result = service.apply_batch(
+        Batch::new(
+            "unsupported bypass",
+            vec![
+                Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                    instance: builtin,
+                    enabled: false,
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: foreign,
+                    plugin_id: "clap:dev.floatdaw.self-eq".into(),
+                    at: 1,
+                }),
+                Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                    instance: foreign,
+                    enabled: false,
+                }),
+            ],
+        ),
+        service_user_context(
+            1,
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64),
+        )
+        .with_confirmation(true),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(EngineServiceError::Graph(
+                GraphCompileError::UnsupportedProfile {
+                    feature: "bypassed processor",
+                    ..
+                }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(service.bus.revision(), revision);
+    assert_eq!(
+        float_persist::serialize_project_json(service.project(), revision, "test").unwrap(),
+        before
+    );
+    assert_eq!(service.bus.history(), history);
+    assert_eq!(service.bus.history_cursor(), cursor);
+    assert!(std::ptr::eq(
+        &*graph,
+        &*service.runtime.published_graph_for_test()
+    ));
+    assert_eq!(service.render_current(0, 1024).unwrap().samples, audio);
+}
+
+#[test]
 fn music_rt_direct_track_parameter_rejected() {
     music_rt_direct_rejection(false);
 }
@@ -2870,7 +3210,7 @@ fn music_loop_publication_is_adopted_semantic_music_graph() {
 #[test]
 fn music_loop_wraps_mixed_graph_after_public_command() {
     let dir = tempfile::tempdir().unwrap();
-    let render = |flags: (bool, bool, bool, bool, bool)| {
+    let render = |flags: (bool, bool, bool, bool, bool), bypass: bool| {
         let (project, media) = music_flow_project(flags.0, flags.1, flags.2, flags.3, flags.4);
         let mut service = EngineService::new_music_making_with_plugin_exclusions(
             CommandBus::new(project),
@@ -2881,6 +3221,13 @@ fn music_loop_wraps_mixed_graph_after_public_command() {
         )
         .unwrap();
         let transport = service.transport();
+        if bypass {
+            music_bypass_edit(
+                &mut service,
+                InstanceId::from_uuid(uuid::Uuid::from_u128(0xdf04)),
+                false,
+            );
+        }
         let mut rt = service.take_rt_processor().unwrap();
         rt.process(&mut [0.0_f32; 128]);
         let revision = service.snapshot().revision();
@@ -2954,8 +3301,13 @@ fn music_loop_wraps_mixed_graph_after_public_command() {
 
     // With EQ removed, subtracting the otherwise identical MIDI-only mix isolates
     // the stereo clip. Its unity direct and post-fader bus paths each reach master.
-    let mixed_without_eq = render((true, true, false, true, true));
-    let midi_only = render((false, true, false, true, true));
+    let mixed_without_eq = render((true, true, false, true, true), false);
+    let mixed_bypassed_eq = render((true, true, true, true, true), true);
+    assert_eq!(
+        mixed_bypassed_eq, mixed_without_eq,
+        "bypassed EQ must be dry across loop wraps with MIDI, sends and own-fader automation"
+    );
+    let midi_only = render((false, true, false, true, true), false);
     let fader_gain = 10.0_f64.powf(1.0 / 20.0) as f32;
     let ramp = 720.0_f32; // 15 ms at 48 kHz
     for frame in 0..256 {
@@ -2982,7 +3334,7 @@ fn music_loop_wraps_mixed_graph_after_public_command() {
         }
     }
 
-    let full = render((true, true, true, true, true));
+    let full = render((true, true, true, true, true), false);
     assert!(full[40..].iter().any(|sample| sample.abs() > 1e-6));
     for (name, flags) in [
         ("audio", (false, true, true, true, true)),
@@ -2991,7 +3343,7 @@ fn music_loop_wraps_mixed_graph_after_public_command() {
         ("send and bus", (true, true, true, false, true)),
         ("gain automation", (true, true, true, true, false)),
     ] {
-        let control = render(flags);
+        let control = render(flags, false);
         assert!(
             full[40..]
                 .iter()

@@ -1774,8 +1774,7 @@ impl GraphCompiler {
                     && project.tracks().iter().all(|track| {
                         matches!(track.kind(), TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master)
                             && track.chain().iter().all(|effect| {
-                                effect.enabled()
-                                    && effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
+                                effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
                             })
                             && track.automation().iter().all(|lane| {
                                 lane.state() != &AutomationLaneState::Active
@@ -1817,10 +1816,17 @@ impl GraphCompiler {
                     });
                 }
                 for effect in track.chain() {
-                    if !effect.enabled() {
+                    if !effect.enabled()
+                        && !(self.profile == CompileProfile::SemanticMusicMaking
+                            && effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn)
+                    {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "bypassed processor",
-                            reason: "every processor must be enabled in the static profile",
+                            reason: if self.profile == CompileProfile::SemanticMusicMaking {
+                                "Music bypass is qualified only for built-in processors"
+                            } else {
+                                "every processor must be enabled in the static profile"
+                            },
                         });
                     }
                     if effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn
@@ -2156,6 +2162,7 @@ impl GraphCompiler {
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
+                        bypass_delay: None,
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
                         processor: CompiledProcessorKind::SandboxGain(chain),
@@ -2206,6 +2213,7 @@ impl GraphCompiler {
                     hosted_processors.push(CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
+                        bypass_delay: None,
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(0),
                         processor: CompiledProcessorKind::Hosted { chain_index, kind },
@@ -2291,6 +2299,7 @@ impl GraphCompiler {
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
                             plugin_id: effect.plugin_id().id.clone(),
+                            bypass_delay: None,
                             bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(sandbox_latency(
                                 &chain,
@@ -2405,6 +2414,7 @@ impl GraphCompiler {
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
+                        bypass_delay: None,
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(
                             effect.latency_samples().saturating_add(block_frames as u32),
@@ -2476,6 +2486,7 @@ impl GraphCompiler {
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
+                        bypass_delay: None,
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
                         processor: CompiledProcessorKind::SandboxGain(chain),
@@ -2535,6 +2546,7 @@ impl GraphCompiler {
                                 project.meta().sample_rate(),
                                 project.meta().tempo_map(),
                                 active_plugin_lanes(track, effect.id()),
+                                self.profile == CompileProfile::SemanticMusicMaking,
                             )
                         })
                         .flatten()
@@ -2600,6 +2612,7 @@ impl GraphCompiler {
                         processors.push(CompiledProcessor {
                             instance_id: effect.id(),
                             plugin_id: effect.plugin_id().id.clone(),
+                            bypass_delay: None,
                             bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(latency_samples),
                             processor: CompiledProcessorKind::BuiltIn(processor),
@@ -3172,6 +3185,49 @@ impl GraphCompiler {
                 feature: "processor loading",
                 reason: "the self-CLAP profile requires all processors to load without warnings",
             });
+        }
+        if self.profile == CompileProfile::SemanticMusicMaking {
+            let mut bypass_payload_reserved = 0usize;
+            for processor in tracks.iter_mut().flat_map(|track| &mut track.processors) {
+                if let CompiledProcessorKind::BuiltIn(plugin) = &processor.processor {
+                    let latency = processor.latency_samples();
+                    if latency as usize > crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES {
+                        return Err(GraphCompileError::PdcCapacityExceeded {
+                            required_frames: latency,
+                            capacity_frames: crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES as u32,
+                        });
+                    }
+                    bypass_payload_reserved = bypass_payload_reserved
+                        .saturating_add((latency as usize + 1).saturating_mul(8));
+                    let required =
+                        BufferPlan::minimum_payload_bytes(compiled_track_count, block_frames)
+                            .saturating_add(route_payload_reserved)
+                            .saturating_add(staged_payload_reserved)
+                            .saturating_add(bypass_payload_reserved);
+                    if required > MAX_GRAPH_TRACK_SCRATCH_BYTES {
+                        return Err(GraphCompileError::BufferBudgetExceeded {
+                            required_bytes: required,
+                            budget_bytes: MAX_GRAPH_TRACK_SCRATCH_BYTES,
+                        });
+                    }
+                    {
+                        // Retain the dry clock only with the exact adopted DSP instance.
+                        // Both are governed by the graph's shared rendering state lease.
+                        processor.bypass_delay = pool
+                            .entries
+                            .get(&processor.instance_id)
+                            .filter(|entry| Arc::ptr_eq(&entry.processor, plugin))
+                            .and_then(|entry| entry.bypass_delay.as_ref())
+                            .filter(|delay| delay.delay() == latency)
+                            .map(Arc::clone)
+                            .or_else(|| {
+                                let delay = crate::bus_stage::RouteDelay::new(latency as usize);
+                                delay.set_delay(latency);
+                                Some(Arc::new(delay))
+                            });
+                    }
+                }
+            }
         }
         let semantic_bundle = if self.profile != CompileProfile::LegacyCompatible {
             Some(compile_semantic_bundle(project, &tracks, self.profile)?)
@@ -4456,6 +4512,7 @@ impl CompiledGraph {
                     entries.insert(
                         processor.instance_id,
                         PooledProcessor {
+                            bypass_delay: processor.bypass_delay.clone(),
                             plugin_id: processor.plugin_id.clone(),
                             sample_rate: self.sample_rate,
                             automated,
@@ -7214,7 +7271,7 @@ impl CompiledGraph {
             match segment {
                 StageSegment::BuiltIn { start, end } => {
                     for (relative, processor) in track.processors[*start..*end].iter().enumerate() {
-                        if processor.is_bypassed() {
+                        if processor.is_bypassed() && processor.bypass_delay.is_none() {
                             continue;
                         }
                         processor.process_planar_block(
@@ -8198,7 +8255,7 @@ impl CompiledGraph {
                     );
                 }
             }
-            if processor.is_bypassed() {
+            if processor.is_bypassed() && processor.bypass_delay.is_none() {
                 continue;
             }
             processor.set_tempo(self.tempo_at_sample(content_sample));
@@ -8485,7 +8542,10 @@ fn pdc_history_processor_compatible(
     source.instance_id == target.instance_id
         && source.plugin_id == target.plugin_id
         && source.latency_samples() == target.latency_samples()
-        && source.is_bypassed() == target.is_bypassed()
+        // Music retains a continuously warmed dry clock with the same DSP. A
+        // bypass edit changes future processing, not audio already in route PDC.
+        && (source.is_bypassed() == target.is_bypassed()
+            || (source.bypass_delay.is_some() && target.bypass_delay.is_some()))
         && (matches!(
             (&source.processor, &target.processor),
             (CompiledProcessorKind::BuiltIn(source), CompiledProcessorKind::BuiltIn(target))
@@ -8580,7 +8640,7 @@ impl CompiledTrack {
     fn processor_content_sample(&self, timeline_sample: i64, processor: usize) -> i64 {
         let prefix_latency = self.processors[..processor.min(self.processors.len())]
             .iter()
-            .filter(|processor| !processor.is_bypassed())
+            .filter(|processor| !processor.is_bypassed() || processor.bypass_delay.is_some())
             .map(CompiledProcessor::latency_samples)
             .sum::<u32>();
         timeline_sample.saturating_sub(i64::from(prefix_latency))
@@ -8911,7 +8971,7 @@ impl CompiledTrack {
             }
         }
         for processor in &self.processors {
-            if processor.is_bypassed() {
+            if processor.is_bypassed() && processor.bypass_delay.is_none() {
                 continue;
             }
             processor.set_tempo(tempo);
@@ -9135,7 +9195,7 @@ impl CompiledTrack {
             frame_offset,
         );
         for processor in &self.processors[..staged.first_foreign] {
-            if processor.is_bypassed() {
+            if processor.is_bypassed() && processor.bypass_delay.is_none() {
                 continue;
             }
             processor.set_tempo(tempo);
@@ -9205,7 +9265,7 @@ impl CompiledTrack {
             }
         }
         for processor in &self.processors[..staged.first_foreign] {
-            if !processor.is_bypassed() {
+            if !processor.is_bypassed() || processor.bypass_delay.is_some() {
                 processor.set_tempo(tempo);
                 processor.process_frame(left, right);
             }
@@ -9658,6 +9718,7 @@ struct PooledForeignProcessor {
 }
 
 struct PooledProcessor {
+    bypass_delay: Option<Arc<crate::bus_stage::RouteDelay>>,
     plugin_id: String,
     sample_rate: u32,
     /// Parameters the processor holds, or `None` when they cannot be predicted.
@@ -9788,9 +9849,10 @@ impl BuiltinProcessorPool {
 
     /// Returns a live automated built-in whose whole input program is unchanged.
     ///
-    /// The effect instance (base parameters, media, enabled state, no state blob),
+    /// The effect instance (base parameters, media, no state blob),
     /// every active lane driving it, and the tempo map that resolves those lanes
-    /// must equal the live ones. The caller must not write any parameter to the
+    /// must equal the live ones. Music alone may change enabled state, which lives
+    /// on the compiled wrapper, not the adopted DSP. The caller must not write any parameter to the
     /// returned processor and may only reuse lanes listed in the returned slice.
     fn adopt_automated<'a>(
         &self,
@@ -9798,6 +9860,7 @@ impl BuiltinProcessorPool {
         sample_rate: u32,
         tempo_map: &TempoMap,
         lanes: impl Iterator<Item = &'a float_core::AutomationLane>,
+        allow_bypass_change: bool,
     ) -> Option<(Arc<RtPluginProcessor>, &AcceptedLanes)> {
         let entry = self.entries.get(&effect.id())?;
         let program = entry.automated.as_ref()?;
@@ -9805,7 +9868,15 @@ impl BuiltinProcessorPool {
             && entry.plugin_id == effect.plugin_id().id
             && entry.sample_rate == sample_rate
             && entry.media_slots == effect.media_slots()
-            && program.effect == *effect
+            && (program.effect == *effect
+                || (allow_bypass_change
+                    && program.effect.id() == effect.id()
+                    && program.effect.plugin_id() == effect.plugin_id()
+                    && program.effect.stable_slot_id() == effect.stable_slot_id()
+                    && program.effect.params() == effect.params()
+                    && program.effect.state_ref() == effect.state_ref()
+                    && program.effect.latency_samples() == effect.latency_samples()
+                    && program.effect.media_slots() == effect.media_slots()))
             && program.tempo_map == *tempo_map
             && program.lanes.iter().eq(lanes))
         .then(|| (Arc::clone(&entry.processor), program.accepted.as_slice()))
@@ -9823,6 +9894,9 @@ impl BuiltinProcessorPool {
 }
 
 struct CompiledProcessor {
+    /// Music's fixed-latency dry path. Warmed even while active, without feeding
+    /// bypassed DSP; retained with an adopted instance, never allocated on RT.
+    bypass_delay: Option<Arc<crate::bus_stage::RouteDelay>>,
     instance_id: InstanceId,
     /// Plug-in identifier, kept for control-side processor reuse. Never read on RT.
     plugin_id: String,
@@ -10146,6 +10220,13 @@ impl CompiledProcessor {
     }
 
     fn reset_for_offline_render(&self) -> Result<(), GraphCompileError> {
+        if let Some(delay) = &self.bypass_delay {
+            // Control-side reset, bounded by the prepared dry latency. Flush only
+            // this graph's history under the same lease as the processor reset.
+            for _ in 0..delay.delay() {
+                delay.process(0.0, 0.0);
+            }
+        }
         match &self.processor {
             CompiledProcessorKind::BuiltIn(processor) => {
                 processor.reset_state();
@@ -10293,6 +10374,17 @@ impl CompiledProcessor {
     }
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let dry = self
+            .bypass_delay
+            .as_ref()
+            .map(|delay| delay.process(*left, *right));
+        if self.is_bypassed() {
+            if let Some((dry_left, dry_right)) = dry {
+                *left = dry_left;
+                *right = dry_right;
+            }
+            return;
+        }
         match &self.processor {
             CompiledProcessorKind::BuiltIn(processor) => {
                 if let Some(meter) = &self.meter {
@@ -10613,21 +10705,22 @@ fn sandbox_latency(chain: &SandboxGainChain, block_frames: usize) -> u32 {
         .saturating_add(block_frames as u32)
 }
 
-/// Sum of non-bypassed processor latencies before processor index `end`.
+/// Physical latency before `end`, including Music's fixed-latency dry paths.
 fn chain_prefix_latency(track: &CompiledTrack, end: usize) -> u32 {
     track.processors[..end.min(track.processors.len())]
         .iter()
-        .filter(|processor| !processor.is_bypassed())
+        .filter(|processor| !processor.is_bypassed() || processor.bypass_delay.is_some())
         .map(CompiledProcessor::latency_samples)
         .sum()
 }
 
-/// Latency a bypassed processor declares but does not physically add to dry audio.
+/// Legacy bypass latency not physically added inside the chain. Music supplies
+/// it at each processor instead, including on Master and before downstream lanes.
 fn bypassed_chain_latency(track: &CompiledTrack) -> u32 {
     track
         .processors
         .iter()
-        .filter(|processor| processor.is_bypassed())
+        .filter(|processor| processor.is_bypassed() && processor.bypass_delay.is_none())
         .map(CompiledProcessor::latency_samples)
         .sum()
 }
@@ -11324,6 +11417,13 @@ impl BufferPlan {
         let delay_bytes = tracks
             .iter()
             .map(|track| track.main_output_delay.allocated_bytes())
+            .chain(
+                tracks
+                    .iter()
+                    .flat_map(|track| &track.processors)
+                    .filter_map(|processor| processor.bypass_delay.as_ref())
+                    .map(|delay| delay.allocated_bytes()),
+            )
             .chain(sends.iter().map(|send| send.delay.allocated_bytes()))
             .chain(
                 port_routes

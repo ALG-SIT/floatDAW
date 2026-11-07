@@ -169,7 +169,8 @@ pub struct ProcessorModel {
     pub state_ref: Option<float_core::StateBlobRef>,
     /// Optional media references indexed by plugin media slot.
     pub media_slots: Vec<Option<float_core::MediaId>>,
-    /// Whether processing is enabled in the project.
+    /// Whether processing is enabled in the project. Disabling does not erase
+    /// declared latency: executors admitting bypass must provide its dry delay.
     pub enabled: bool,
     /// Plugin-reported intrinsic latency in sample frames.
     pub reported_latency_frames: u64,
