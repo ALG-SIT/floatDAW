@@ -61,6 +61,19 @@ impl Consideration {
         }
     }
 
+    pub fn feedback(&self) -> String {
+        if !self.searched && !self.unavailable {
+            return "Not run: this open musical role requires candidate consideration before edits. Call search_loop_library with a concise musical query and limit 3; then inspect a promising returned ID. Do not change existing instruments or delete parts to add a new one.".into();
+        }
+        if !self.candidates.is_empty() && self.inspected.is_empty() {
+            return format!(
+                "Not run: search succeeded but no returned candidate was inspected. Next call inspect_loop_library_item with one promising id from {:?}. Choose for the requested musical role, not the highest score alone. After inspection choose a fitting stable-ID load or a grounded not_adopted decision; do not repeat project reads instead.",
+                self.candidates.iter().take(3).collect::<Vec<_>>()
+            );
+        }
+        "Not complete: candidate consideration exists. For a non-adoption finish, provide sample_decision {choice:not_adopted, candidate_id:the inspected ID, reason:observed musical mismatch}; for an actual empty/unavailable search use choice empty/unavailable and its observed reason. A successful inspected stable-ID load already evidences adoption; poll the import to terminal and read back the clip before finish.".into()
+    }
+
     pub fn considered(&self) -> bool {
         !self.required
             || self.unavailable
@@ -78,18 +91,21 @@ impl Consideration {
             .as_str()
             .is_some_and(|s| !s.trim().is_empty());
         let id = decision["candidate_id"].as_str().unwrap_or_default();
-        self.satisfied = match decision["choice"].as_str() {
-            Some("adopted") => self.loaded.contains(id),
-            Some("not_adopted") => reason && self.inspected.contains(id),
-            Some("empty") => reason && self.searched && self.candidates.is_empty(),
-            Some("unavailable") => reason && self.unavailable,
-            _ => false,
-        };
+        // Actual inspected-ID adoption is stronger evidence than repeating a
+        // decision in prose/JSON; settling still verifies the import terminal.
+        self.satisfied = !self.loaded.is_empty()
+            || match decision["choice"].as_str() {
+                Some("adopted") => self.loaded.contains(id),
+                Some("not_adopted") => reason && self.inspected.contains(id),
+                Some("empty") => reason && self.searched && self.candidates.is_empty(),
+                Some("unavailable") => reason && self.unavailable,
+                _ => false,
+            };
         self.satisfied
     }
 }
 
-pub(super) const INSTRUCTION: &str = "[Harness] This route has an open musical role that may benefit from registered samples. Before project edits, make one bounded search_loop_library query for that role, then inspect a promising returned ID with inspect_loop_library_item (unless results are empty or the search is unavailable). Decide fit from actual duration, format, level and musical evidence, not similarity or filename alone. Do not force an unsuitable import or change the requested instrument. If fitting, discover load_loop_into_track/get_import_status with find_tools, load the inspected stable ID at the intended position using current revision, poll to terminal and read back the clip. At finish supply sample_decision: {choice: adopted|not_adopted|empty|unavailable, candidate_id: the actually inspected ID when applicable, reason: musical rationale grounded in that observation}. A bare prose excuse or MIDI-only completion is insufficient. For not_adopted, explain the observed mismatch and permitted alternative. Do not delete or replace existing parts merely to add a new part. In Draft mode describe the candidate without importing. If unable to obtain evidence, ask_user rather than claim completion.";
+pub(super) const INSTRUCTION: &str = "[Harness] This route has an open musical role that may benefit from registered samples. Before project edits, make one bounded search_loop_library query (limit 3) for that role, then inspect a promising returned ID with inspect_loop_library_item (unless results are empty or the search is unavailable). Decide fit from actual duration, format, level and musical evidence, not similarity or filename alone. Do not force an unsuitable import or change the requested instrument. If fitting, discover load_loop_into_track/get_import_status with find_tools, load the inspected stable ID at the intended position using current revision, poll to terminal and read back the clip. For non-adoption, at finish supply sample_decision: {choice: adopted|not_adopted|empty|unavailable, candidate_id: the actually inspected ID when applicable, reason: musical rationale grounded in that observation}. A bare prose excuse or MIDI-only completion is insufficient. For not_adopted, explain the observed mismatch and permitted alternative. Do not delete or replace existing parts merely to add a new part. In Draft mode describe the candidate without importing. If unable to obtain evidence, ask_user rather than claim completion.";
 
 #[cfg(test)]
 mod tests {
@@ -131,6 +147,10 @@ mod tests {
         );
         assert!(c.accept(&json!({"choice":"adopted","candidate_id":"loop:a"})));
         // Import completion is independently verified by the existing settling harness.
+        assert!(
+            c.accept(&json!({"choice":"adopted","reason":"Inspected and loaded the fitting loop"})),
+            "actual observed adoption must not depend on repeating its ID in finish"
+        );
     }
 
     #[test]

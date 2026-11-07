@@ -2062,7 +2062,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             ));
         }
         if project_changing_tool(name) && !self.samples.considered() {
-            return Outcome::Error(sample_consideration::INSTRUCTION.into());
+            return Outcome::Error(self.samples.feedback());
         }
         match name {
             "finish" => self.finish_call(call).await,
@@ -3215,7 +3215,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         if !self.finish_declares_valid_noop(call)
             && !self.samples.accept(&call.arguments["sample_decision"])
         {
-            return Outcome::Error(sample_consideration::INSTRUCTION.into());
+            return Outcome::Error(self.samples.feedback());
         }
         let requested_outcome = call
             .arguments

@@ -560,7 +560,6 @@ struct RouteClassification {
     remember_preference: bool,
     requires_new_track: bool,
     requires_new_clip: bool,
-    #[serde(default)]
     sample_consideration: bool,
     no_change_guard: NoChangeGuard,
     #[serde(deserialize_with = "deserialize_required_confidence")]
