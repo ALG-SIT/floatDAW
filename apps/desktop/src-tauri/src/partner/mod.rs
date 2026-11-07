@@ -3403,6 +3403,20 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let settled = self.settle.pending_imports.is_empty()
             && !self.settle.export_pending
             && self.settle.recording_session_id.is_none();
+        if settled && !self.explicit_noop && self.requires_new_track {
+            let project = match self.mode {
+                Mode::Draft => self.draft_project().await.ok(),
+                Mode::Direct => self.current_project().await.map(|(project, _)| project),
+            };
+            if project.as_ref().is_some_and(|project| {
+                !project
+                    .tracks()
+                    .iter()
+                    .any(|track| self.run_created_tracks.contains(&track.id().as_uuid()))
+            }) {
+                return Outcome::Error("Not complete: the typed plan requires a NEW track, but none created by this run remains in the project. Imports into the old Audio track or edits to existing Lead/Bass do not fulfill that obligation. Continue the requested work on a distinct new track; for imported audio, create a new audio track and move this run's newly imported clip there with edit_commands using the exact schema/IDs. Respect the existing-clip intent constraint and the user's explicit existing-edit requests. Then verify and finish again; do not repeat the import or claim completion yet.".into());
+            }
+        }
         if self.verification_retries == 0 && settled {
             let verification = self.verify().await;
             if let Some(verification) = verification

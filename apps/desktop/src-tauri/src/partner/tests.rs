@@ -101,6 +101,49 @@ fn new_material_rejects_ambiguous_existing_track_name_before_creation() {
 }
 
 #[test]
+fn unmet_new_track_obligation_replans_before_terminal_instead_of_run_end_partial() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Bass","instrument":"Float Synth","bars":"1-4","notes":"1:1 C2 4 70"}),
+        )
+        .unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("set_track_mix", json!({"track":"Bass","gain_db":-2})),
+        finish("All done"),
+        call(
+            "create_midi_part",
+            json!({"name":"New Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 C5 4 70"}),
+        ),
+        finish("All done"),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Lower Bass and add a new Lead track",
+        RoutePlan {
+            requires_new_track: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "missing structural obligations must be offered for repair before terminal"
+    );
+    assert!(
+        project_snapshot(&booted.facade)
+            .tracks()
+            .iter()
+            .any(|t| t.name() == "New Lead")
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn clip_intent_allows_explicit_existing_and_mixed_edits_with_one_undo() {
     for mixed in [false, true] {
         let directory = tempfile::tempdir().unwrap();
