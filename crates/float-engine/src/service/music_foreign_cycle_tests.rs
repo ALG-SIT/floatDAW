@@ -94,6 +94,516 @@ fn native_project(instrument: bool, effects: usize) -> (Project, PlaybackMedia) 
     )
 }
 
+#[test]
+#[ignore = "requires owned native AU host"]
+fn music_joint_native_au_lane_short_loop_pcm() {
+    joint_native_loop_pcm(
+        PluginId {
+            backend: PluginBackendKind::Au,
+            id: "aufx:lpas:appl".into(),
+        },
+        [16000.0, 100.0, 5000.0],
+    );
+}
+
+fn joint_sdk_cache() -> &'static std::path::Path {
+    static CACHE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let cache = tempfile::tempdir().unwrap();
+            assert!(float_plugin::use_vst3_cache_dir(cache.path().to_path_buf()));
+            cache
+        })
+        .path()
+}
+
+#[test]
+#[ignore = "requires actual SDK AGain bundle and host"]
+fn music_joint_native_sdk_lane_short_loop_pcm() {
+    let cache = joint_sdk_cache();
+    let bundle = std::path::PathBuf::from(
+        std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE").expect("real SDK bundle required"),
+    );
+    assert!(bundle.join("Contents/MacOS/again").is_file());
+    let descriptors = float_plugin::Vst3Backend.scan_in(&[bundle], cache);
+    let effect = descriptors
+        .iter()
+        .find(|d| d.name == "AGain VST3" && d.capability == float_plugin::PluginCapability::Effect)
+        .unwrap();
+    joint_native_loop_pcm(
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: effect.plugin_id.id.clone(),
+        },
+        [0.25, 0.75, 0.5],
+    );
+}
+
+fn joint_native_loop_pcm(plugin: PluginId, values: [f64; 3]) {
+    let au = plugin.backend == PluginBackendKind::Au;
+    let (base, media) = native_project(false, 1);
+    let instance = base.tracks()[0].chain()[0].id();
+    let source = &base.tracks()[0];
+    let project = Project::new(
+        base.meta().clone(),
+        vec![
+            Track::from_parts(
+                source.id(),
+                source.kind(),
+                source.name(),
+                source.clips().to_vec(),
+                vec![EffectInstance::new(instance, plugin, "joint native", 0)],
+                vec![],
+                TrackMixState::default(),
+            ),
+            base.tracks()[1].clone(),
+        ],
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    let prefix = if au { "au" } else { "vst3" };
+    service
+        .apply_batch(
+            Batch::new(
+                "native loop lane",
+                [(0, values[0]), (479, values[1]), (511, values[2])]
+                    .into_iter()
+                    .map(|(at, value)| {
+                        Command::AddAutomationPoint(float_core::AddAutomationPoint {
+                            target: format!("{}:{prefix}:0", instance.as_uuid()),
+                            at: ClipPlacement::Absolute {
+                                start: SampleTime::new(at).unwrap(),
+                            },
+                            value,
+                            curve: Some(float_core::CurveShape::Hold),
+                        })
+                    })
+                    .collect(),
+            ),
+            service_user_context(1, loop_policy()).with_confirmation(true),
+        )
+        .unwrap();
+    set_public_loop(&mut service, true, LOOP_END, 2);
+    for (id, value) in [(u32::MAX, values[0]), (0, if au { 24000.0 } else { 1.1 })]
+        .into_iter()
+        .chain((!au).then_some((1, 0.5)))
+    {
+        let before = service.project().clone();
+        let revision = service.bus.revision();
+        assert!(
+            service
+                .apply_batch(
+                    Batch::new(
+                        "atomic invalid native lane in loop",
+                        vec![
+                            Command::RenameTrack(float_core::RenameTrack {
+                                track: source.id(),
+                                name: "must not commit".into()
+                            }),
+                            Command::AddAutomationPoint(float_core::AddAutomationPoint {
+                                target: format!("{}:{prefix}:{id}", instance.as_uuid()),
+                                at: ClipPlacement::Absolute {
+                                    start: SampleTime::new(500).unwrap()
+                                },
+                                value,
+                                curve: Some(float_core::CurveShape::Hold)
+                            })
+                        ]
+                    ),
+                    service_user_context(3, loop_policy()).with_confirmation(true)
+                )
+                .is_err()
+        );
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.bus.revision(), revision);
+    }
+    let graph = service.runtime.published_graph_for_test();
+    let processors = graph.offline_processors(None);
+    assert_eq!(processors.len(), 1);
+    let mut reference = float_au::AuProcessor::instantiate(
+        &float_au::AuDescriptor::from_stable_id("aufx:lpas:appl").unwrap(),
+        48000.0,
+        128,
+    )
+    .unwrap();
+    // Render from zero: no seek/reset transient can mask the first PCM oracle.
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut expected = Vec::new();
+    let mut wet_dry = 0.0_f64;
+    let declick = graph.declick_ramp_samples() as usize;
+    for callback in 0..24 {
+        let before = counters(&processors);
+        let mut output = [0.0_f32; 256];
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        assert_one_ready_packet(&processors, &before, "joint AU", false);
+        let events = processors[0].1.published_parameter_events_for_test();
+        assert_eq!(
+            events.len(),
+            128,
+            "one generated native point per physical input frame"
+        );
+        for (offset, event) in events.iter().enumerate() {
+            let physical = callback * 128 + offset;
+            let content = if physical < LOOP_END as usize {
+                physical
+            } else {
+                LOOP_START as usize + (physical - LOOP_START as usize) % LOOP_LEN as usize
+            };
+            assert_eq!(event.sample_offset, offset as u32, "no double rebase");
+            assert_eq!(
+                event.value,
+                if content < 479 {
+                    values[0]
+                } else if content < 511 {
+                    values[1]
+                } else {
+                    values[2]
+                }
+            );
+        }
+        for offset in 0..128 {
+            let physical = callback * 128 + offset;
+            let content = if physical < LOOP_END as usize {
+                physical
+            } else {
+                LOOP_START as usize + (physical - LOOP_START as usize) % LOOP_LEN as usize
+            };
+            let value = if content < 479 {
+                values[0]
+            } else if content < 511 {
+                values[1]
+            } else {
+                values[2]
+            };
+            let stereo = m1_self_clap_source(content);
+            let mut l = [stereo[0] * value as f32];
+            let mut r = [stereo[1] * value as f32];
+            if au {
+                reference.set_parameter(0, value, 0).unwrap();
+                reference
+                    .process_buses(
+                        &[float_au::AuInputBus {
+                            channels: 2,
+                            left: Some(&stereo[..1]),
+                            right: Some(&stereo[1..]),
+                        }],
+                        &mut [float_au::AuOutputBus {
+                            channels: 2,
+                            left: &mut l,
+                            right: &mut r,
+                        }],
+                    )
+                    .unwrap();
+            }
+            expected.extend([l[0], r[0]]);
+            for ch in 0..2 {
+                let oracle = if physical < 128 {
+                    0.0
+                } else {
+                    expected[(physical - 128) * 2 + ch]
+                };
+                // Music's existing output de-click is applied at physical output
+                // time, independently of the retained native input content.
+                let out_gain = (LOOP_END as usize - content).min(declick) as f32 / declick as f32;
+                let in_gain = if physical < LOOP_END as usize {
+                    1.0
+                } else {
+                    ((physical - LOOP_END as usize) % LOOP_LEN as usize) as f32 / declick as f32
+                };
+                let oracle = oracle * out_gain.min(in_gain);
+                assert!(
+                    (output[offset * 2 + ch] - oracle).abs() < 1e-5,
+                    "joint AU physical {physical} ch{ch}: {} != {oracle}",
+                    output[offset * 2 + ch]
+                );
+                if physical >= 128 {
+                    let dry_content = physical - 128;
+                    let dry_content = if dry_content < LOOP_END as usize {
+                        dry_content
+                    } else {
+                        LOOP_START as usize
+                            + (dry_content - LOOP_START as usize) % LOOP_LEN as usize
+                    };
+                    wet_dry += (oracle
+                        - m1_self_clap_source(dry_content)[ch] * out_gain.min(in_gain))
+                    .powi(2) as f64;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(wet_dry > 0.001, "oracle must reject dry fallback");
+    drop(rt);
+    drop(processors);
+    drop(graph);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires owned native AU host"]
+fn music_joint_native_builtin_midi_lowpass_lane_pdc() {
+    joint_native_midi_lowpass_lane_pdc(
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.synth".into(),
+        },
+        0,
+    );
+}
+
+#[test]
+#[ignore = "requires actual SDK note-expression synth bundle and native host"]
+fn music_joint_native_vst3_instrument_lowpass_lane_pdc() {
+    let again = std::path::PathBuf::from(
+        std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE").expect("SDK bundle required"),
+    );
+    let bundle = again.parent().unwrap().join("note-expression-synth.vst3");
+    assert!(
+        bundle.is_dir(),
+        "only qualify the existing real SDK instrument"
+    );
+    let descriptors = float_plugin::Vst3Backend.scan_in(&[bundle], joint_sdk_cache());
+    let instrument = descriptors
+        .iter()
+        .find(|d| d.capability == float_plugin::PluginCapability::Instrument)
+        .expect("real SDK instrument class");
+    eprintln!("joint actual SDK instrument {}", instrument.name);
+    joint_native_midi_lowpass_lane_pdc(
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: instrument.plugin_id.id.clone(),
+        },
+        128,
+    );
+}
+
+fn joint_native_midi_lowpass_lane_pdc(plugin: PluginId, prefix_lag: usize) {
+    let (base, _) = native_project(true, 1);
+    let track = &base.tracks()[0];
+    let instance = track.chain()[0].id();
+    let mut synth = EffectInstance::new(
+        InstanceId::from_uuid(uuid::Uuid::from_u128(0xfc98)),
+        plugin,
+        "synth",
+        0,
+    );
+    if prefix_lag != 0 {
+        // SDK Note Expression Synth defaults Noise Volume to 0.1 and uses
+        // rand() for brown noise. Disable only that catalog parameter so a
+        // separate native instance is a deterministic complete PCM oracle.
+        synth.set_param("vst3:1".into(), 0.0);
+    }
+    let lowpass = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Au,
+            id: "aufx:lpas:appl".into(),
+        },
+        "lowpass",
+        0,
+    );
+    let project = |wet| {
+        Project::new(
+            base.meta().clone(),
+            vec![
+                Track::from_parts(
+                    track.id(),
+                    TrackKind::Midi,
+                    track.name(),
+                    track.clips().to_vec(),
+                    if wet {
+                        vec![synth.clone(), lowpass.clone()]
+                    } else {
+                        vec![synth.clone()]
+                    },
+                    vec![],
+                    TrackMixState::default(),
+                ),
+                base.tracks()[1].clone(),
+            ],
+            base.mixer().clone(),
+            vec![],
+        )
+        .unwrap()
+    };
+    let dry_dir = tempfile::tempdir().unwrap();
+    let dry = music(project(false), PlaybackMedia::default(), dry_dir.path());
+    let source = dry.render_current(0, 2048).unwrap();
+    assert!(source.samples.iter().any(|s| s.abs() > 1e-4));
+    dry.shutdown().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project(true), PlaybackMedia::default(), dir.path());
+    service
+        .apply_batch(
+            Batch::new(
+                "MIDI native FX lane",
+                [(0, 16000.0), (479, 100.0), (511, 5000.0)]
+                    .into_iter()
+                    .map(|(at, value)| {
+                        Command::AddAutomationPoint(float_core::AddAutomationPoint {
+                            target: format!("{}:au:0", instance.as_uuid()),
+                            at: ClipPlacement::Absolute {
+                                start: SampleTime::new(at).unwrap(),
+                            },
+                            value,
+                            curve: Some(float_core::CurveShape::Hold),
+                        })
+                    })
+                    .collect(),
+            ),
+            service_user_context(1, loop_policy()).with_confirmation(true),
+        )
+        .unwrap();
+    let actual = service.render_current(0, 2048).unwrap();
+    let mut reference = float_au::AuProcessor::instantiate(
+        &float_au::AuDescriptor::from_stable_id("aufx:lpas:appl").unwrap(),
+        48000.0,
+        128,
+    )
+    .unwrap();
+    let mut expected = vec![0.0; 256];
+    for frame in 0_usize..1920 {
+        reference
+            .set_parameter(
+                0,
+                if frame.saturating_sub(prefix_lag) < 479 {
+                    16000.0
+                } else if frame.saturating_sub(prefix_lag) < 511 {
+                    100.0
+                } else {
+                    5000.0
+                },
+                0,
+            )
+            .unwrap();
+        let stereo = &source.samples[frame * 2..frame * 2 + 2];
+        let mut l = [0.0];
+        let mut r = [0.0];
+        reference
+            .process_buses(
+                &[float_au::AuInputBus {
+                    channels: 2,
+                    left: Some(&stereo[..1]),
+                    right: Some(&stereo[1..]),
+                }],
+                &mut [float_au::AuOutputBus {
+                    channels: 2,
+                    left: &mut l,
+                    right: &mut r,
+                }],
+            )
+            .unwrap();
+        expected.extend([l[0], r[0]]);
+    }
+    m1_self_clap_callback_check(&actual.samples, &expected, 2048);
+    let difference: f64 = actual.samples[256..]
+        .iter()
+        .zip(&source.samples[..3840])
+        .map(|(w, d)| (w - d).powi(2) as f64)
+        .sum();
+    assert!(difference > 1e-5, "native effect must be wet, not dry PDC");
+    let graph = service.runtime.published_graph_for_test();
+    let processors = graph.offline_processors(None);
+    assert_eq!(processors.len(), if prefix_lag == 0 { 1 } else { 2 });
+    assert!(!processors.last().unwrap().1.accepts_midi());
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    for callback in 0..12 {
+        let before = counters(&processors);
+        let mut output = [0.0; 256];
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        assert_one_ready_packet(&processors, &before, "MIDI+native FX", false);
+        m1_self_clap_callback_check(
+            &output,
+            &expected[callback * 256..callback * 256 + 256],
+            128,
+        );
+        if prefix_lag != 0 {
+            let (_, events) = processors[0].1.published_midi_events_for_test();
+            let expected_notes = [
+                (400, [0x90, 60, 100]),
+                (500, [0x80, 60, 0]),
+                (520, [0x90, 67, 95]),
+                (570, [0x80, 67, 0]),
+            ]
+            .into_iter()
+            .filter(|(at, _)| *at >= callback * 128 && *at < (callback + 1) * 128)
+            .map(|(at, data)| ((at - callback * 128) as u32, data))
+            .collect::<Vec<_>>();
+            let setup = events
+                .iter()
+                .filter(|e| !matches!(e.data[0] & 0xf0, 0x80 | 0x90))
+                .map(|e| (e.sample_offset, e.data))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                setup,
+                if callback == 0 {
+                    vec![
+                        (0, [0xb0, 101, 0]),
+                        (0, [0xb0, 100, 0]),
+                        (0, [0xb0, 6, 2]),
+                        (0, [0xb0, 38, 0]),
+                        (0, [0xb0, 101, 127]),
+                        (0, [0xb0, 100, 127]),
+                        (0, [0xe0, 0, 64]),
+                        (0, [0xd0, 0, 0]),
+                    ]
+                } else {
+                    vec![]
+                },
+                "initial channel controls only"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e.data[0] & 0xf0, 0x80 | 0x90))
+                    .map(|e| (e.sample_offset, e.data))
+                    .collect::<Vec<_>>(),
+                expected_notes,
+                "real SDK instrument note contract"
+            );
+        }
+        let parameters = processors
+            .last()
+            .unwrap()
+            .1
+            .published_parameter_events_for_test();
+        let first = (callback * 128).max(prefix_lag);
+        assert_eq!(
+            parameters.len(),
+            (callback * 128 + 128).saturating_sub(first)
+        );
+        for event in parameters {
+            let content = callback * 128 + event.sample_offset as usize - prefix_lag;
+            assert!((event.sample_offset as usize) < 128);
+            assert_eq!(
+                event.value,
+                if content < 479 {
+                    16000.0
+                } else if content < 511 {
+                    100.0
+                } else {
+                    5000.0
+                },
+                "post-FX retained prefix PDC parameter contract"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    drop(rt);
+    drop(processors);
+    drop(graph);
+    service.shutdown().unwrap();
+}
+
 const LOOP_START: u64 = 460;
 const LOOP_END: u64 = 537;
 const LOOP_LEN: u64 = LOOP_END - LOOP_START;

@@ -1795,6 +1795,10 @@ impl GraphCompiler {
                                 lane.state() != &AutomationLaneState::Active
                                     || matches!(lane.target(), AutomationTarget::TrackFader { track: target } | AutomationTarget::TrackPan { track: target } if *target == track.id() )
                                     || matches!(lane.target(), AutomationTarget::Plugin { plugin_id, param_id, .. } if plugin_id.backend == float_core::PluginBackendKind::BuiltIn && music_builtin_automation_parameter_is_safe(&plugin_id.id, param_id))
+                                    // Structural admission only. The normal native
+                                    // catalog/domain and static-latency validation
+                                    // below still qualifies each materialized lane.
+                                    || matches!(lane.target(), AutomationTarget::Plugin { plugin_id, .. } if matches!(plugin_id.backend, float_core::PluginBackendKind::Vst3 | float_core::PluginBackendKind::Au))
                             })
                             && track.clips().iter().all(|clip| {
                                 match &clip.content {
@@ -1806,7 +1810,7 @@ impl GraphCompiler {
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "loop",
-                    reason: "loop requires the Music profile with built-in, VST3 or AU processors, Audio or MIDI sources, unlooped clips and own-fader/pan automation",
+                    reason: "loop requires the Music profile with built-in, VST3 or AU processors, Audio or MIDI sources, unlooped clips and qualified parameter or own-fader/pan automation",
                 });
             }
             let mut plugin_targets = std::collections::HashSet::new();
@@ -7238,7 +7242,7 @@ impl CompiledGraph {
         for track in &self.tracks {
             track
                 .native_automation_epoch
-                .store(transport.timeline_epoch, Ordering::Release);
+                .store(transport_info.timeline_epoch, Ordering::Release);
         }
         let block = BlockRenderContext {
             timeline_start,
@@ -10090,12 +10094,19 @@ impl CompiledTrack {
                 .ok()
                 .and_then(|sample| lane.rendered_value(sample))
             {
-                self.processors[lane.processor].set_parameter_rt(
-                    None,
-                    &lane.parameter,
-                    value,
-                    frame_offset as u32,
-                );
+                let parameter_id = lane
+                    .parameter
+                    .strip_prefix("vst3:")
+                    .or_else(|| lane.parameter.strip_prefix("au:"))
+                    .unwrap_or(&lane.parameter)
+                    .parse::<u32>();
+                if let Ok(parameter_id) = parameter_id {
+                    chain.push_automation_parameter_event(SandboxParameterEvent {
+                        sample_offset: frame_offset as u32,
+                        parameter_id,
+                        value,
+                    });
+                }
             }
         }
     }

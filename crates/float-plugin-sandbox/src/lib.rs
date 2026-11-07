@@ -251,7 +251,10 @@ const AU_PARAMETER_DOMAIN_CAPACITY: usize = 4096;
 // retired without a DSP receipt. Included in the negotiated control envelope.
 const UNCERTAIN_PARAMETER_SEQUENCE: usize =
     AU_PARAMETER_DOMAINS_BASE + AU_PARAMETER_DOMAIN_CAPACITY * 24;
-const MAP_LEN: usize = UNCERTAIN_PARAMETER_SEQUENCE + 8;
+// Per-slot provenance: 1 = replayable generated lane, 2 = manual control.
+// Zero (including old/direct test writes) remains conservatively manual.
+const PARAMETER_ORIGINS_BASE: usize = UNCERTAIN_PARAMETER_SEQUENCE + 8;
+const MAP_LEN: usize = PARAMETER_ORIGINS_BASE + SANDBOX_RING_BLOCKS * 4;
 const OUTPUT_HEADERS_BASE: usize = (MAP_LEN + 127) & !127;
 const OUTPUT_HEADERS_BYTES: usize = SANDBOX_RING_BLOCKS * protocol_v2::HEADER_BYTES;
 const V2_HEADERS_BASE: usize = OUTPUT_HEADERS_BASE + OUTPUT_HEADERS_BYTES;
@@ -5020,6 +5023,16 @@ impl SandboxGainChain {
 
     /// Applies one sample-accurate parameter event without allocation or locks.
     pub fn push_parameter_event(&self, event: SandboxParameterEvent) -> bool {
+        self.push_parameter_event_with_origin(event, 2)
+    }
+
+    /// Queues a generated lane value, which is re-evaluated from retained
+    /// content time after discontinuities. It is not an unreceipted manual edit.
+    pub fn push_automation_parameter_event(&self, event: SandboxParameterEvent) -> bool {
+        self.push_parameter_event_with_origin(event, 1)
+    }
+
+    fn push_parameter_event_with_origin(&self, event: SandboxParameterEvent, origin: u32) -> bool {
         if !matches!(
             self.recovery_phase.load(Ordering::Acquire),
             RECOVERY_RUNNING | RECOVERY_ARMED | RECOVERY_AWAITING_RECEIPT
@@ -5065,6 +5078,9 @@ impl SandboxGainChain {
             }
         }
 
+        self.transport
+            .parameter_origins(block)
+            .fetch_or(origin, Ordering::AcqRel);
         let index = current_count as usize;
         let sample_offset = event
             .sample_offset
@@ -5244,6 +5260,34 @@ impl SandboxGainChain {
             })
             .collect();
         (frames, events)
+    }
+
+    /// Returns the latest packet's native parameter events for timing tests.
+    #[doc(hidden)]
+    pub fn published_parameter_events_for_test(&self) -> Vec<SandboxParameterEvent> {
+        let block = self.input_sequence.load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        let count = self
+            .transport
+            .param_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        (0..count)
+            .map(|index| SandboxParameterEvent {
+                sample_offset: self
+                    .transport
+                    .param_event_offset(block, index)
+                    .load(Ordering::Acquire) as u32,
+                parameter_id: self
+                    .transport
+                    .param_event_id(block, index)
+                    .load(Ordering::Acquire),
+                value: f64::from_bits(
+                    self.transport
+                        .param_event_value(block, index)
+                        .load(Ordering::Acquire),
+                ),
+            })
+            .collect()
     }
 
     /// Last accepted event offset, exposed for bridge timing tests.
@@ -11813,6 +11857,7 @@ impl SandboxTransport {
         self.input_generation(block).store(0, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         self.param_event_count(block).store(0, Ordering::SeqCst);
+        self.parameter_origins(block).store(0, Ordering::SeqCst);
         self.note_event_count(block).store(0, Ordering::SeqCst);
         self.input_owner_store(block, protocol_v2::SlotOwner::Empty);
         true
@@ -12740,11 +12785,17 @@ impl SandboxTransport {
         }
     }
 
-    // Caller exclusively owns Reading for a generation being discarded, not
-    // applied. Keep the first uncertainty for this mapping's entire lifetime:
-    // later output/rebase/other parameters are not an application receipt.
+    fn parameter_origins(&self, block: usize) -> &AtomicU32 {
+        self.atomic_u32(PARAMETER_ORIGINS_BASE + block * 4)
+    }
+
+    // Caller owns Reading for a discarded generation. Only generated lane
+    // values can be re-evaluated; manual/mixed/unknown origins remain sticky
+    // uncertainty for this mapping's lifetime, never cleared by later audio.
     fn mark_retired_parameter_controls(&self, block: usize) {
-        if self.param_event_count(block).load(Ordering::Acquire) != 0 {
+        if self.param_event_count(block).load(Ordering::Acquire) != 0
+            && self.parameter_origins(block).load(Ordering::Acquire) != 1
+        {
             let sequence = self.input_generation(block).load(Ordering::Acquire).max(1);
             let _ = self.uncertain_parameter_sequence().compare_exchange(
                 0,
@@ -16466,6 +16517,63 @@ mod editor_event_tests {
         let (chain, reached_worker) = rearm_with_unreceipted_final_publication(false);
         assert!(!reached_worker);
         assert!(chain.has_input_gap());
+    }
+
+    #[test]
+    fn generated_lane_retirement_preserves_manual_control_uncertainty() {
+        for manual in [false, true] {
+            let chain = SandboxGainChain::local_fallback(0);
+            let event = SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value: 0.5,
+            };
+            assert!(chain.push_automation_parameter_event(event));
+            if manual {
+                assert!(chain.push_parameter_event(event));
+            }
+            let sequence = 1;
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            chain
+                .transport
+                .input_generation(block)
+                .store(sequence, Ordering::SeqCst);
+            chain
+                .transport
+                .input_owner_store(block, protocol_v2::SlotOwner::Reading);
+            chain.transport.abort_output_block_for_epoch_reset(sequence);
+            assert_eq!(
+                chain
+                    .transport
+                    .require_certain_parameter_controls()
+                    .is_err(),
+                manual
+            );
+            assert!(chain.transport.reset_input_slot(sequence));
+            assert_eq!(
+                chain
+                    .transport
+                    .parameter_origins(block)
+                    .load(Ordering::Acquire),
+                0
+            );
+            assert!(chain.push_parameter_event(event));
+            chain
+                .transport
+                .input_generation(block)
+                .store(sequence, Ordering::SeqCst);
+            chain
+                .transport
+                .input_owner_store(block, protocol_v2::SlotOwner::Reading);
+            chain.transport.abort_output_block_for_epoch_reset(sequence);
+            assert!(
+                chain
+                    .transport
+                    .require_certain_parameter_controls()
+                    .is_err(),
+                "slot reuse must not inherit automation provenance"
+            );
+        }
     }
 
     #[test]
