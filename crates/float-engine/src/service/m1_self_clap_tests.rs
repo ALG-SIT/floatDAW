@@ -1,4 +1,8 @@
 use super::*;
+
+mod music_foreign_formats_tests {
+    include!("music_foreign_formats_tests.rs");
+}
 use float_core::{
     AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
     EffectInstance, MediaAsset, MediaStorageMode, MixerState, PluginId, ProjectId, ProjectMeta,

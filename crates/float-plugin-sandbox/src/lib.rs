@@ -3179,7 +3179,10 @@ impl SandboxGainChain {
             terminate_child(child);
             return Err(error);
         }
-        Ok(Self::from_transport(
+        // Native AU applies its own latency just like VST3. Publish READY to
+        // the shared PDC source without the deterministic test tenant's clamp.
+        admit_vst3_ready_latency(&transport, ready.latency);
+        let mut chain = Self::from_transport(
             transport,
             ready,
             options.max_block_frames,
@@ -3187,8 +3190,9 @@ impl SandboxGainChain {
             stdin,
             Some(reader),
             false,
-        )
-        .with_host_executable(executable.as_ref()))
+        );
+        chain.latency_samples = chain.dynamic_latency_samples();
+        Ok(chain.with_host_executable(executable.as_ref()))
     }
 
     fn with_host_executable(mut self, executable: &Path) -> Self {
@@ -9723,6 +9727,10 @@ fn run_au_processor_worker(
                                 .set_state(&state)
                                 .map_err(|error| error.to_string())
                         });
+                    // State can change the native latency. Publish before the
+                    // load acknowledgement so a strict candidate cannot seal
+                    // stale READY capabilities after a successful restore.
+                    admit_vst3_ready_latency(&transport, processor.latency_samples());
                     let _ = response.send(match result {
                         Ok(()) => "ok".to_owned(),
                         Err(error) => format!("error {error}"),
@@ -9992,6 +10000,9 @@ fn run_au_processor_worker(
                 return Err(SandboxError::SharedMemory(error.to_string()));
             }
         }
+        // Query only in the isolated AU worker, never in the parent callback.
+        // The shared value lets Music reject a changed prepared-latency seal.
+        admit_vst3_ready_latency(&transport, processor.latency_samples());
         for (bus, output) in bus_descriptor.outputs.iter().zip(native_outputs.iter_mut()) {
             if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
                 transport.write_bus_output(

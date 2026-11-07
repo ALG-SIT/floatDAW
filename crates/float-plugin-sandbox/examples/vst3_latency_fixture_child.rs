@@ -16,9 +16,9 @@ fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 6
         || args[0] != "--tenant"
-        || args[1] != "vst3:bundle"
+        || !((args[1] == "vst3:bundle" && args[4] == "--vst3-bundle")
+            || (args[1] == "au:audio-component-effect" && args[4] == "--au-id"))
         || args[2] != "--audio-shm"
-        || args[4] != "--vst3-bundle"
     {
         std::process::exit(2);
     }

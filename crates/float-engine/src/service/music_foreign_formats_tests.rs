@@ -1,0 +1,497 @@
+use super::*;
+
+#[test]
+fn music_foreign_self_clap_serial_eq_comp_and_parameter_refusal() {
+    let (project, media, _) = m1_self_clap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    let track = service.project().tracks()[0].id();
+    let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xf041));
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    service
+        .apply_batch(
+            Batch::new(
+                "serial native CLAP FX",
+                vec![
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: "clap:dev.floatdaw.self-comp".into(),
+                        at: 1,
+                    }),
+                    Command::SetEffectParam(float_core::SetEffectParam {
+                        instance,
+                        param_id: "makeup_gain_db".into(),
+                        value: 6.0,
+                    }),
+                ],
+            ),
+            service_user_context(1, policy.clone()),
+        )
+        .unwrap();
+    let output = service
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    let mut expected = m1_self_clap_reference(0, M1_SELF_CLAP_FRAMES);
+    let mut compressor = float_dsp::Compressor::new(48_000);
+    assert!(compressor.set_parameter("makeup_gain_db", 6.0));
+    for frame in expected.as_chunks_mut::<2>().0 {
+        compressor.process_stereo(frame);
+    }
+    m1_self_clap_callback_check(&output.samples, &expected, M1_SELF_CLAP_FRAMES);
+    let before = service.project().clone();
+    let rejected = service.apply_batch(
+        Batch::new(
+            "reject out-of-range native CLAP parameter",
+            vec![Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: "makeup_gain_db".into(),
+                value: 1000.0,
+            })],
+        ),
+        service_user_context(2, policy),
+    );
+    assert!(
+        rejected.is_err(),
+        "invalid CLAP values must not be silently clamped"
+    );
+    assert_eq!(service.project(), &before);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn music_foreign_clap_adoption_history_save_reopen_and_atomic_refusal() {
+    let (project, media, instance) = m1_self_clap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media.clone(), dir.path());
+    let initial = service.runtime.published_graph_for_test();
+    let identity = initial.inline_clap_identity_for_test(instance).unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64);
+    let track = service.project().tracks()[0].id();
+    service
+        .apply_batch(
+            Batch::new(
+                "rename live CLAP",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "renamed".into(),
+                })],
+            ),
+            service_user_context(1, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    assert_eq!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .inline_clap_identity_for_test(instance),
+        Some(identity)
+    );
+    service.undo(&policy, true).unwrap();
+    service.redo(&policy, true).unwrap();
+    assert_eq!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .inline_clap_identity_for_test(instance),
+        Some(identity)
+    );
+    let before = service.project().clone();
+    let revision = service.revision();
+    let published = service.runtime.published_graph_for_test();
+    let rejected = service.apply_batch(
+        Batch::new(
+            "atomic unsupported CLAP",
+            vec![
+                Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "must not commit".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: InstanceId::from_uuid(uuid::Uuid::from_u128(0xf020)),
+                    plugin_id: "clap:org.example.unsupported".into(),
+                    at: 1,
+                }),
+            ],
+        ),
+        service_user_context(2, policy.clone()).with_confirmation(true),
+    );
+    assert!(matches!(
+        rejected,
+        Err(EngineServiceError::Graph(
+            GraphCompileError::UnsupportedProfile { .. }
+        ))
+    ));
+    assert_eq!(service.project(), &before);
+    assert_eq!(service.revision(), revision);
+    assert!(std::ptr::eq::<CompiledGraph>(
+        &*published,
+        &*service.runtime.published_graph_for_test()
+    ));
+    let saved = service.save_project(dir.path(), "foreign-test").unwrap();
+    assert!(!saved.plugin_state_capture_deferred && !saved.plugin_state_capture_incomplete);
+    assert!(saved.plugin_state_capture_failed_instances.is_empty());
+    assert_eq!(saved.saved_plugin_states().len(), 1);
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    let blob = loaded.project().tracks()[0].chain()[0].state_ref().unwrap();
+    let state: serde_json::Value =
+        serde_json::from_slice(&float_persist::load_plugin_state(dir.path(), blob).unwrap())
+            .unwrap();
+    for (key, value) in M1_SELF_CLAP_SEED {
+        assert_eq!(state[key], value);
+    }
+    drop(published);
+    drop(initial);
+    service.shutdown().unwrap();
+    let reopened = music(loaded.project().clone(), media, dir.path());
+    let render = reopened
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    m1_self_clap_callback_check(
+        &render.samples,
+        &m1_self_clap_reference(0, M1_SELF_CLAP_FRAMES),
+        M1_SELF_CLAP_FRAMES,
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires owned float-plugin-host and native macOS Apple DLS AU"]
+fn music_foreign_apple_au_instrument_note_on_off_state_reopen() {
+    use float_core::{BeatTick, MidiClipContent, Note, TICKS_PER_QUARTER};
+    let (base, _, instance) = m1_self_clap_fixture();
+    let id = base.tracks()[0].id();
+    let start = BeatTick::new(TICKS_PER_QUARTER / 2).unwrap();
+    let len = BeatTick::new(TICKS_PER_QUARTER / 2).unwrap();
+    let extent = BeatTick::new(TICKS_PER_QUARTER * 4).unwrap();
+    let make_project = |len| {
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(0xf030)),
+            ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            ClipExtent::Musical { len: extent },
+            ClipContent::Midi(MidiClipContent {
+                notes: vec![Note::new(start, len, 60, 100)],
+                events: vec![],
+                local_start: BeatTick::ZERO,
+                local_len: extent,
+            }),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        Project::new(
+            base.meta().clone(),
+            vec![
+                Track::from_parts(
+                    id,
+                    TrackKind::Midi,
+                    "native DLS",
+                    vec![clip],
+                    vec![EffectInstance::new(
+                        instance,
+                        PluginId {
+                            backend: PluginBackendKind::Au,
+                            id: "aumu:dls :appl".into(),
+                        },
+                        "Apple DLS",
+                        0,
+                    )],
+                    vec![],
+                    TrackMixState::default(),
+                ),
+                base.tracks()[1].clone(),
+            ],
+            base.mixer().clone(),
+            vec![],
+        )
+        .unwrap()
+    };
+    let project = make_project(len);
+    let dir = tempfile::tempdir().unwrap();
+    let probe = float_plugin_sandbox::SandboxGainChain::new_au_with_options(
+        "aumu:dls :appl",
+        float_plugin_sandbox::SandboxPrepareOptions::default(),
+    )
+    .unwrap();
+    eprintln!(
+        "native DLS prepared instrument={} midi={} inputs={:?} outputs={:?}",
+        probe.is_instrument(),
+        probe.accepts_midi(),
+        probe.input_bus_descriptors(),
+        probe.output_bus_descriptors()
+    );
+    drop(probe);
+    let mut service = music(project, PlaybackMedia::default(), dir.path());
+    let output = service.render_current(0, 96_000).unwrap();
+    assert_eq!(
+        service
+            .runtime
+            .published_graph_for_test()
+            .track_latency_plan(id),
+        Some((0, 128)),
+        "instrument latency belongs to chain, not its MIDI source clock"
+    );
+    let peak = |slice: &[f32]| slice.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    assert!(output.samples.iter().all(|v| v.is_finite()));
+    assert_eq!(
+        peak(&output.samples[..20_000]),
+        0.0,
+        "no note before 12000 frames"
+    );
+    assert!(
+        peak(&output.samples[26_000..46_000]) > 1e-4,
+        "note-on must sound"
+    );
+    let control_dir = tempfile::tempdir().unwrap();
+    let held = music(
+        make_project(BeatTick::new(TICKS_PER_QUARTER * 3).unwrap()),
+        PlaybackMedia::default(),
+        control_dir.path(),
+    );
+    let held_output = held.render_current(0, 96_000).unwrap();
+    eprintln!(
+        "DLS note-off tail peak={} held peak={}",
+        peak(&output.samples[160_000..]),
+        peak(&held_output.samples[160_000..])
+    );
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy = EngineService::new_with_plugin_exclusions(
+        CommandBus::new(make_project(len)),
+        PlaybackMedia::default(),
+        64,
+        legacy_dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let legacy_output = legacy.render_current(0, 96_000).unwrap();
+    let onset = |samples: &[f32]| {
+        samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|f| f.iter().any(|v| v.abs() > 1e-6))
+    };
+    assert_eq!(
+        onset(&output.samples),
+        onset(&legacy_output.samples),
+        "native AU Music/Legacy note-on timing"
+    );
+    eprintln!(
+        "DLS native onset={:?}, legacy onset={:?}; native chorus/reverb is not bit deterministic",
+        onset(&output.samples),
+        onset(&legacy_output.samples)
+    );
+    legacy.shutdown().unwrap();
+    assert!(
+        peak(&output.samples[160_000..]) < peak(&held_output.samples[160_000..]),
+        "note-off must release relative to held-note control"
+    );
+    held.shutdown().unwrap();
+    let graph = service.runtime.published_graph_for_test();
+    let chain = graph
+        .offline_processors(None)
+        .into_iter()
+        .find(|(i, _)| *i == instance)
+        .unwrap()
+        .1;
+    assert!(chain.is_cross_process() && chain.is_instrument() && chain.accepts_midi());
+    eprintln!(
+        "actual Apple DLS AU latency={} raw={} block={} peak={}",
+        chain.latency_samples(),
+        chain.raw_latency_samples(),
+        chain.block_frames(),
+        peak(&output.samples)
+    );
+    let saved = service.save_project(dir.path(), "native-au-test").unwrap();
+    assert!(!saved.plugin_state_capture_deferred && !saved.plugin_state_capture_incomplete);
+    assert!(saved.plugin_state_capture_failed_instances.is_empty());
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    assert!(
+        loaded.project().tracks()[0].chain()[0]
+            .state_ref()
+            .is_some()
+    );
+    // Run the actual parent callback too; native AU work stays in the child.
+    service.transport().seek(0);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut callback_pcm = vec![0.0; 192_000];
+    for block in callback_pcm.chunks_mut(256) {
+        assert_no_alloc::assert_no_alloc(|| rt.process(block));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(callback_pcm.iter().all(|v| v.is_finite()));
+    assert!(peak(&callback_pcm[26_000..46_000]) > 1e-4);
+    assert_eq!(onset(&callback_pcm), onset(&output.samples));
+    assert!(peak(&callback_pcm[160_000..]) < peak(&held_output.samples[160_000..]));
+    drop(rt);
+    drop(chain);
+    drop(graph);
+    service.shutdown().unwrap();
+    let reopened = music(
+        loaded.project().clone(),
+        PlaybackMedia::default(),
+        dir.path(),
+    );
+    let again = reopened.render_current(0, 96_000).unwrap();
+    assert_eq!(
+        onset(&again.samples),
+        onset(&output.samples),
+        "native AU save/reopen note-on timing"
+    );
+    assert!(again.samples.iter().all(|v| v.is_finite()));
+    assert!(peak(&again.samples[26_000..46_000]) > 1e-4);
+    assert!(peak(&again.samples[160_000..]) < peak(&held_output.samples[160_000..]));
+    reopened.shutdown().unwrap();
+}
+
+fn music(project: Project, media: PlaybackMedia, dir: &std::path::Path) -> EngineService {
+    EngineService::new_music_making_with_plugin_exclusions(
+        CommandBus::new(project),
+        media,
+        64,
+        dir,
+        vec![],
+    )
+    .expect("Music must admit the actual prepared foreign capabilities")
+}
+
+#[test]
+fn music_foreign_self_clap_public_render_and_callback() {
+    let (project, media, instance) = m1_self_clap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    assert_eq!(service.live_clap_instances(), vec![instance]);
+    let rendered = service
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
+    let expected = m1_self_clap_reference(0, M1_SELF_CLAP_FRAMES);
+    m1_self_clap_callback_check(&rendered.samples, &expected, M1_SELF_CLAP_FRAMES);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = vec![0.0; M1_SELF_CLAP_FRAMES * 2];
+    assert_no_alloc::assert_no_alloc(|| {
+        for block in output.chunks_mut(74) {
+            rt.process(block);
+        }
+    });
+    m1_self_clap_callback_check(&output, &expected, M1_SELF_CLAP_FRAMES);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires owned float-plugin-host and native macOS Apple AU components"]
+fn music_foreign_apple_au_effect_public_insert() {
+    let (base, media, _) = m1_self_clap_fixture();
+    let track = base.tracks()[0].clone();
+    let audio = track.id();
+    let project = Project::new(
+        base.meta().clone(),
+        vec![
+            Track::from_parts(
+                audio,
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                vec![],
+                vec![],
+                TrackMixState::default(),
+            ),
+            base.tracks()[1].clone(),
+        ],
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    service
+        .apply_batch(
+            Batch::new(
+                "native Apple AU",
+                vec![Command::InsertEffect(float_core::InsertEffect {
+                    track: audio,
+                    instance: InstanceId::from_uuid(uuid::Uuid::from_u128(0xf011)),
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                })],
+            ),
+            service_user_context(
+                1,
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+            ),
+        )
+        .unwrap();
+    let rendered = service
+        .render_current(0, M1_SELF_CLAP_FRAMES as u64)
+        .unwrap();
+    assert!(rendered.samples.iter().all(|v| v.is_finite()));
+    assert!(rendered.samples.iter().any(|v| v.abs() > 1e-5));
+    assert!(
+        rendered
+            .warnings
+            .iter()
+            .all(|w| w.code == "plugin_load_readiness_unverified"),
+        "{:?}",
+        rendered.warnings
+    );
+    let live = service.runtime.published_graph_for_test();
+    let foreign = live.offline_processors(None);
+    assert_eq!(foreign.len(), 1);
+    assert!(foreign[0].1.is_cross_process());
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut callback = [0.0; 256];
+    let mut audible = false;
+    for _ in 0..8 {
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut callback));
+        audible |= callback.iter().any(|v| v.abs() > 1e-5);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(audible, "actual AU callback must sound");
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+    service
+        .apply_batch(
+            Batch::new(
+                "adopt actual AU",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track: audio,
+                    name: "AU retained".into(),
+                })],
+            ),
+            service_user_context(2, policy.clone()).with_confirmation(true),
+        )
+        .unwrap();
+    service.undo(&policy, true).unwrap();
+    service.redo(&policy, true).unwrap();
+    let candidate = service.runtime.published_graph_for_test();
+    assert!(Arc::ptr_eq(
+        &foreign[0].1,
+        &candidate.offline_processors(None)[0].1
+    ));
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut callback));
+    drop(candidate);
+    assert!(live.kill_sandbox_child_for_test(foreign[0].0));
+    assert!(
+        live.plugin_health()
+            .iter()
+            .any(|p| p.health == float_plugin_sandbox::PluginHealth::Crashed)
+    );
+    for _ in 0..4 {
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut callback));
+        assert!(callback.iter().all(|v| v.is_finite()));
+    }
+    drop(rt);
+    drop(foreign);
+    drop(live);
+    service.shutdown().unwrap();
+}

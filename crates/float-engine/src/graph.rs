@@ -1501,9 +1501,10 @@ impl GraphCompiler {
                 (after.id(), state_ref.hash.clone()),
                 project_dir.to_path_buf(),
             );
-            if self.profile != CompileProfile::SemanticSelfClap
-                || before.plugin_id().backend != float_core::PluginBackendKind::Clap
-                || before.plugin_id().id != "dev.floatdaw.self-eq"
+            if before.plugin_id().backend != float_core::PluginBackendKind::Clap
+                || !(before.plugin_id().id == "dev.floatdaw.self-eq"
+                    || (self.profile == CompileProfile::SemanticMusicMaking
+                        && before.plugin_id().id == "dev.floatdaw.self-comp"))
                 || before.id() != after.id()
                 || before.plugin_id() != after.plugin_id()
             {
@@ -1837,7 +1838,15 @@ impl GraphCompiler {
                     }
                     if effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn
                         && !(self.profile == CompileProfile::SemanticMusicMaking
-                            && effect.plugin_id().backend == float_core::PluginBackendKind::Vst3)
+                            && matches!(
+                                effect.plugin_id().backend,
+                                float_core::PluginBackendKind::Vst3
+                                    | float_core::PluginBackendKind::Au
+                            ))
+                        && !(self.profile == CompileProfile::SemanticMusicMaking
+                            && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                            && HostedProcessorKind::from_plugin_id(&effect.plugin_id().id)
+                                .is_some())
                         && !(self.profile == CompileProfile::SemanticSelfClap
                             && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
                             && effect.plugin_id().id == "dev.floatdaw.self-eq")
@@ -1845,6 +1854,27 @@ impl GraphCompiler {
                         return Err(GraphCompileError::UnsupportedProfile {
                             feature: "foreign processor",
                             reason: "foreign capability mappings are not qualified",
+                        });
+                    }
+                    if self.profile == CompileProfile::SemanticMusicMaking
+                        && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                        && effect.params().iter().any(|(name, value)| {
+                            let parameters =
+                                match HostedProcessorKind::from_plugin_id(&effect.plugin_id().id) {
+                                    Some(HostedProcessorKind::Eq) => float_dsp::EQ_PARAMETERS,
+                                    Some(HostedProcessorKind::Compressor) => {
+                                        float_dsp::COMPRESSOR_PARAMETERS
+                                    }
+                                    None => return true,
+                                };
+                            !parameters.iter().any(|p| {
+                                p.id == name && value.is_finite() && (p.min..=p.max).contains(value)
+                            })
+                        })
+                    {
+                        return Err(GraphCompileError::UnsupportedProfile {
+                            feature: "Music CLAP parameter",
+                            reason: "retained self-CLAP values must match the native parameter domains",
                         });
                     }
                     if self.profile == CompileProfile::SemanticSelfClap
@@ -2160,10 +2190,16 @@ impl GraphCompiler {
                 if let Some((chain, timeline_midi_ledger)) =
                     pool.adopt_foreign(effect, project.meta().sample_rate(), block_frames)
                 {
-                    if self.profile == CompileProfile::SemanticMusicMaking
-                        && effect.plugin_id().backend == float_core::PluginBackendKind::Vst3
-                    {
-                        validate_music_vst3_chain(&chain, track.kind())?;
+                    if self.profile == CompileProfile::SemanticMusicMaking {
+                        match effect.plugin_id().backend {
+                            float_core::PluginBackendKind::Vst3 => {
+                                validate_music_vst3_chain(&chain, track.kind())?
+                            }
+                            float_core::PluginBackendKind::Au => {
+                                validate_music_au_chain(&chain, track.kind())?
+                            }
+                            _ => {}
+                        }
                     }
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
@@ -2468,6 +2504,9 @@ impl GraphCompiler {
                         });
                         continue;
                     };
+                    if self.profile == CompileProfile::SemanticMusicMaking {
+                        validate_music_au_chain(&chain, track.kind())?;
+                    }
                     if self.offline_rendering
                         && let Some(code) =
                             offline_mode_warning_code(chain.offline_rendering_enabled())
@@ -2670,8 +2709,10 @@ impl GraphCompiler {
                 }
             }
             let hosted_chain = if hosted_specs.len() == enabled_effects.len() && clap_only {
-                let retained = (self.profile == CompileProfile::SemanticSelfClap
-                    && !self.offline_rendering)
+                let retained = (matches!(
+                    self.profile,
+                    CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
+                ) && !self.offline_rendering)
                     .then(|| pool.hosted.get(&track.id()))
                     .flatten()
                     .filter(|entry| {
@@ -3424,6 +3465,60 @@ fn validate_music_vst3_chain(
     Ok(())
 }
 
+fn validate_music_au_chain(
+    chain: &SandboxGainChain,
+    track_kind: TrackKind,
+) -> Result<(), GraphCompileError> {
+    use float_plugin_sandbox::{SandboxBusDescriptor, SandboxBusRole};
+    if chain.dynamic_latency_samples() != chain.latency_samples() {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "AU dynamic latency",
+            reason: "Music AU requires the prepared READY latency to remain stable",
+        });
+    }
+    if !chain.is_cross_process() {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "AU sandbox",
+            reason: "Music AU requires an isolated child process",
+        });
+    }
+    let inputs: Vec<_> = chain
+        .input_bus_descriptors()
+        .iter()
+        .filter(|bus| bus.active)
+        .collect();
+    let outputs: Vec<_> = chain
+        .output_bus_descriptors()
+        .iter()
+        .filter(|bus| bus.active)
+        .collect();
+    let main = |bus: &&SandboxBusDescriptor| {
+        bus.index == 0 && bus.channels == 2 && bus.role == SandboxBusRole::Main
+    };
+    let input_ok = if chain.is_instrument() {
+        track_kind == TrackKind::Midi
+            && chain.accepts_midi()
+            && (inputs.is_empty() || (inputs.len() == 1 && main(&inputs[0])))
+    } else {
+        inputs.len() == 1 && main(&inputs[0])
+    };
+    // The AU stereo stage renders main element zero. Native AUs such as Apple's
+    // DLS also advertise auxiliary outputs; these are deliberately unconnected.
+    // Explicit output-port routes remain rejected by the Music profile.
+    let output_ok = outputs.iter().filter(|bus| main(bus)).count() == 1
+        && outputs.iter().all(|bus| {
+            main(bus)
+                || (bus.index > 0 && bus.channels == 2 && bus.role == SandboxBusRole::Auxiliary)
+        });
+    if !input_ok || !output_ok {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "AU bus layout",
+            reason: "Music AU requires stereo main element zero, no sidechain inputs, and only unconnected stereo auxiliary outputs",
+        });
+    }
+    Ok(())
+}
+
 fn compile_semantic_bundle(
     project: &Project,
     tracks: &[CompiledTrack],
@@ -3436,11 +3531,13 @@ fn compile_semantic_bundle(
 
     let mut caps = HashMap::new();
     for track in project.tracks() {
-        if profile == CompileProfile::SemanticSelfClap
-            && track
-                .chain()
-                .iter()
-                .any(|effect| effect.plugin_id().backend == float_core::PluginBackendKind::Clap)
+        if matches!(
+            profile,
+            CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
+        ) && track
+            .chain()
+            .iter()
+            .any(|effect| effect.plugin_id().backend == float_core::PluginBackendKind::Clap)
         {
             let compiled = tracks.iter().find(|candidate| candidate.id == track.id());
             let exact = compiled.is_some_and(|compiled| {
@@ -3457,7 +3554,9 @@ fn compile_semantic_bundle(
                         .all(|(index, (processor, effect))| {
                             processor.instance_id == effect.id()
                                 && processor.plugin_id == effect.plugin_id().id
-                                && matches!(&processor.processor, CompiledProcessorKind::Hosted { chain_index, kind: HostedProcessorKind::Eq } if *chain_index == index)
+                                && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                                && HostedProcessorKind::from_plugin_id(&effect.plugin_id().id).is_some()
+                                && matches!(&processor.processor, CompiledProcessorKind::Hosted { chain_index, .. } if *chain_index == index)
                         })
             });
             if !exact {
@@ -3491,6 +3590,17 @@ fn compile_semantic_bundle(
                     });
                 };
                 validate_music_vst3_chain(chain, track.kind())?;
+            }
+            if profile == CompileProfile::SemanticMusicMaking
+                && effect.plugin_id().backend == float_core::PluginBackendKind::Au
+            {
+                let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "AU sandbox",
+                        reason: "the AU instance must be hosted in the sandbox",
+                    });
+                };
+                validate_music_au_chain(chain, track.kind())?;
             }
             let latency = processor.latency_samples();
             // The semantic track chain carries stereo between nodes. A zero-input
@@ -3540,9 +3650,25 @@ fn compile_semantic_bundle(
     let mut input_arrivals = HashMap::new();
     let mut output_lags = HashMap::new();
     for track in project.tracks() {
+        // Semantic MIDI instruments precede Mix, but the production staged chain
+        // still owns that instrument. Its event/source clock must start at the
+        // instrument input, not at the post-instrument Mix arrival (which would
+        // delay MIDI by the instrument latency a second time).
+        let input_node = track
+            .chain()
+            .first()
+            .filter(|effect| {
+                track.kind() == TrackKind::Midi
+                    && caps.get(&effect.id()).is_some_and(|c| {
+                        c.role == crate::semantic_graph_ir::InstanceRole::Instrument
+                    })
+            })
+            .map_or(NodeId::Mix(track.id()), |effect| {
+                NodeId::Instrument(effect.id())
+            });
         let input = latency
             .input_arrival_frames
-            .get(&NodeId::Mix(track.id()))
+            .get(&input_node)
             .copied()
             .ok_or(GraphCompileError::UnsupportedProfile {
                 feature: "semantic track input latency",
@@ -4569,11 +4695,12 @@ impl CompiledGraph {
             }
         }
         let mut hosted = HashMap::new();
-        if self
-            .semantic_bundle
-            .as_ref()
-            .is_some_and(|bundle| bundle.profile == CompileProfile::SemanticSelfClap)
-        {
+        if self.semantic_bundle.as_ref().is_some_and(|bundle| {
+            matches!(
+                bundle.profile,
+                CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
+            )
+        }) {
             for compiled in &self.tracks {
                 if let (Some(chain), Some(track)) = (
                     compiled.hosted_chain.as_ref(),
