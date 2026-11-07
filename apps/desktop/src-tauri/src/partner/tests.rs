@@ -2922,6 +2922,7 @@ fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance
         .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
     booted.facade.import_media_path(&wav).unwrap();
     let track = project_snapshot(&booted.facade).tracks()[0].id();
+    let initial_revision = booted.facade.revision().unwrap();
     let facade = booted.facade.clone();
     let track_short = format!("t:{}", &track.as_uuid().simple().to_string()[..8]);
     let provider = ScriptedProvider::new(vec![
@@ -2956,21 +2957,59 @@ fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance
     );
     assert_eq!(run_artifact(&result).status, "completed");
     let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
     assert!(requests[2].1.iter().any(|message| matches!(
         message,
         HarnessMessage::ToolResult { name, is_error: true, content, .. }
             if name == "set_track_mix" && content.contains("measure_mix")
     )));
-    assert!(requests[2].1.iter().any(|message| matches!(
-        message,
-        HarnessMessage::ToolResult { name, content, .. }
-            if name == "measure_mix" && content.contains("measurement_completed")
-    )));
-    assert!(requests[4].1.iter().any(|message| matches!(
-        message,
-        HarnessMessage::ToolResult { name, is_error: false, .. }
-            if name == "set_track_mix"
-    )));
+    // Inspect each result on the immediately following request: older successful
+    // observations may legitimately be elided when the prompt grows.
+    let latest_result = |request: usize, tool: &str| -> Value {
+        let message = requests[request]
+            .1
+            .iter()
+            .rev()
+            .find(|message| matches!(message, HarnessMessage::ToolResult { name, .. } if name == tool))
+            .unwrap();
+        let HarnessMessage::ToolResult {
+            content, is_error, ..
+        } = message
+        else {
+            unreachable!()
+        };
+        assert!(!is_error, "{tool}: {content}");
+        serde_json::from_str(content.split_once("] ").unwrap().1)
+            .unwrap_or_else(|error| panic!("{tool}: {error}: {content}"))
+    };
+    for (request, revision) in [(1, initial_revision), (3, initial_revision + 1)] {
+        let measurement = latest_result(request, "measure_mix");
+        assert_eq!(measurement["measurement_completed"], true);
+        assert_eq!(measurement["source_revision"], revision);
+        assert_eq!(measurement["revision"], revision);
+        assert_eq!(measurement["fidelity"], "full");
+        assert!(measurement["range"]["end_sample"].as_u64().unwrap() > 0);
+    }
+    // The rejected edit must not commit; the two edits after remeasurement
+    // must both commit, advancing the analysis revision without another measure.
+    for (request, before) in [(4, initial_revision + 1), (5, initial_revision + 2)] {
+        let edit = latest_result(request, "set_track_mix");
+        assert_eq!(edit["outcome"], "committed");
+        assert_eq!(edit["base_revision"], before);
+        assert_eq!(edit["revision"], before + 1);
+    }
+    assert_eq!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(booted.facade.revision().unwrap(), initial_revision + 3);
+    assert_eq!(
+        project_snapshot(&booted.facade).tracks()[0].volume(),
+        float_core::Db::new(-3.0).unwrap()
+    );
     booted.runtime.close_session().unwrap();
 }
 
