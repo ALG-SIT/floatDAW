@@ -10,7 +10,7 @@ export function generateMacInfoPlist({
   executableName = "float-plugin-host",
   bundleName = "FloatPluginHost",
   bundleDisplayName = "Float Plugin Host",
-  version = "0.1.0",
+  version = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).version,
   sourceBinaryHash,
 } = {}) {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -45,7 +45,7 @@ export function createMacHostBundle({
   bundleTargetDir,
   sourceBinaryPath,
   bundleIdentifier = "com.floatdaw.plugin-host",
-  version = "0.1.0",
+  version,
 }) {
   const contentsDir = join(bundleTargetDir, "Contents");
   const macosDir = join(contentsDir, "MacOS");

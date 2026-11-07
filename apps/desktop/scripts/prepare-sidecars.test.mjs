@@ -23,6 +23,42 @@ import {
   writeLameSourcePackage,
 } from "./prepare-mp3-encoder.mjs";
 
+const productVersion = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).version;
+
+function assertPlistVersion(plist, version) {
+  for (const key of ["CFBundleVersion", "CFBundleShortVersionString"]) {
+    assert.ok(plist.includes(`<key>${key}</key>\n    <string>${version}</string>`), `${key} must be ${version}`);
+  }
+}
+
+for (const [label, options, expected] of [
+  ["current product version by default", {}, productVersion],
+  ["explicit version override", { version: "9.8.7" }, "9.8.7"],
+]) {
+  test(`generateMacInfoPlist uses ${label}`, () => {
+    assertPlistVersion(generateMacInfoPlist(options), expected);
+    if (label === "current product version by default") {
+      assertPlistVersion(generateMacInfoPlist(), expected);
+    }
+  });
+
+  test(`createMacHostBundle uses ${label}`, () => {
+    const root = mkdtempSync(join(tmpdir(), "sidecar-version-test-"));
+    try {
+      const sourceBinaryPath = join(root, "float-plugin-host");
+      writeFileSync(sourceBinaryPath, "host");
+      const { plistPath } = createMacHostBundle({
+        bundleTargetDir: join(root, "FloatPluginHost.app"),
+        sourceBinaryPath,
+        ...options,
+      });
+      assertPlistVersion(readFileSync(plistPath, "utf8"), expected);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("generateMacInfoPlist produces valid Info.plist with LSUIElement=true and independent bundle identifier", () => {
   const plist = generateMacInfoPlist({
     bundleIdentifier: "com.floatdaw.plugin-host",
