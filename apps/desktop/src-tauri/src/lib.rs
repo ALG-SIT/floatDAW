@@ -3016,21 +3016,30 @@ mod startup_tests {
     fn music_private_catalog_boot_excludes_cached_foreign_plugins() {
         const CHILD: &str = "FLOAT_TEST_MUSIC_CATALOG_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "startup_tests::music_private_catalog_boot_excludes_cached_foreign_plugins",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("FLOAT_MUSIC_MAKING_ENGINE", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "child failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let mut failures = Vec::new();
+            for engine in [None, Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "startup_tests::music_private_catalog_boot_excludes_cached_foreign_plugins",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env_remove("FLOAT_MUSIC_MAKING_ENGINE");
+                if let Some(engine) = engine {
+                    child.env("FLOAT_MUSIC_MAKING_ENGINE", engine);
+                }
+                let output = child.output().unwrap();
+                if !output.status.success() {
+                    failures.push(format!(
+                        "engine={engine:?}: {}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
             return;
         }
         let directory = tempfile::tempdir().unwrap();
@@ -3055,7 +3064,11 @@ mod startup_tests {
         let scan_guard = crate::plugin_catalog::AdmissionGuard::new();
         let index_guard = crate::loop_search::AdmissionGuard::new();
         let music = Some(std::ffi::OsStr::new("1"));
-        for (no_audio, engine) in [(true, None), (false, music)] {
+        for (no_audio, engine) in [
+            (true, Some(std::ffi::OsStr::new("0"))),
+            (false, None),
+            (false, music),
+        ] {
             let catalog = crate::plugin_catalog::PluginCatalogManager::default();
             let scan_before = scan_guard.count();
             let index_before = index_guard.count();
@@ -3063,6 +3076,7 @@ mod startup_tests {
             discover_native_startup(&config, Some(&catalog), builtin_only);
             assert_eq!(scan_guard.count() - scan_before, 1);
             assert_eq!(index_guard.count() - index_before, 1);
+            assert!(catalog.snapshot().plugins.iter().any(|p| p.id == id));
             let options = selected_boot_options(
                 SelectedProject {
                     path: directory.path().join("ordinary"),
@@ -3083,7 +3097,12 @@ mod startup_tests {
             });
         }
         let catalog = crate::plugin_catalog::PluginCatalogManager::default();
-        let builtin_only = crate::headless::builtin_only_catalog(true, music);
+        let engine = std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE");
+        assert_eq!(
+            crate::engine_policy::resolve_engine(engine.as_deref()),
+            Ok(crate::engine_policy::ApplicationEngine::Music)
+        );
+        let builtin_only = crate::headless::builtin_only_catalog(true, engine.as_deref());
         let scan_before = scan_guard.count();
         let index_before = index_guard.count();
         discover_native_startup(&config, Some(&catalog), builtin_only);
@@ -3105,10 +3124,15 @@ mod startup_tests {
             Some(catalog),
             builtin_only,
         );
-        assert_eq!(scan_guard.count() - scan_before, 0);
-        assert_eq!(index_guard.count() - index_before, 0);
-        assert!(app_has_builtin);
-        assert!(!app_has_foreign);
+        assert_eq!(
+            (
+                scan_guard.count() - scan_before,
+                index_guard.count() - index_before,
+                app_has_builtin,
+                app_has_foreign,
+            ),
+            (0, 0, true, false)
+        );
         assert!(matches!(options.audio, AudioMode::Null));
         assert!(options.plugin_catalog.is_none());
         let scan_before = scan_guard.count();
