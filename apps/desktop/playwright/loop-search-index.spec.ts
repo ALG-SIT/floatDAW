@@ -41,6 +41,43 @@ test("musical filters browse empty text and show uncertain candidates", async ({
   await testInfo.attach("musical-filters", { path: screenshot, contentType: "image/png" });
 });
 
+test("acoustic candidate filters disclose source and never display probabilities", async ({ page }, testInfo) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const original = internals.invoke;
+    const item = { id: "candidate", name: "Filename rock", path: "/audio/loops/rock.wav", folder: "/audio/loops", tags: ["rock"] };
+    Object.assign(window, { __musicalRequests: [] });
+    internals.invoke = async (command, args) => {
+      if (command === "list_loop_library") return [item];
+      if (command === "search_loop_library") {
+        window.__musicalRequests!.push(args);
+        const filters = args?.filters as { genre?: string } | undefined;
+        return { results: [{ ...item, score: 0, semantic: false, analysis: { acoustic_candidates: {
+          status: filters?.genre === "unknown" ? "unknown" : "candidate", source: "audio_embedding",
+          uncertainty_reason: filters?.genre === "unknown" ? "audio_embedding_missing" : "uncalibrated_fixed_taxonomy_ranking",
+          genre: filters?.genre === "unknown" ? [] : [{ label: "jazz", similarity: 0.618 }],
+          mood: filters?.genre === "unknown" ? [] : [{ label: "calm", similarity: 0.601 }],
+        } } }] };
+      }
+      return original(command, args);
+    };
+  });
+  await openLoopBrowser(page);
+  await page.getByText("Musical filters · estimates", { exact: true }).click();
+  await page.getByLabel("Genre candidates (audio embedding)", { exact: true }).selectOption("jazz");
+  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { genre: "jazz" } });
+  await expect(page.locator(".loop-entry-acoustic")).toContainText("Audio candidates: genre jazz · mood calm");
+  await expect(page.locator(".loop-entry-acoustic")).not.toContainText("%");
+  await expect(page.locator(".loop-entry-acoustic")).toHaveCSS("white-space", "normal");
+  await expect(page.locator(".loop-entry-acoustic")).toHaveAttribute("title", /similarity 0.618.*uncalibrated/);
+  const screenshot = testInfo.outputPath("acoustic-candidates.png");
+  await page.screenshot({ path: screenshot });
+  await testInfo.attach("acoustic-candidates", { path: screenshot, contentType: "image/png" });
+  await page.getByLabel("Genre candidates (audio embedding)", { exact: true }).selectOption("unknown");
+  await expect(page.locator(".loop-entry-acoustic")).toContainText("Audio candidates: unknown");
+});
+
 async function installDeferredFolderAddFixture(page: Page) {
   await installTauriFixture(page);
   await page.addInitScript(() => {

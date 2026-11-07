@@ -74,4 +74,4 @@
 .loop-library-filter-fields label { display: flex; gap: 3px; align-items: center; }
 .loop-library-filter-fields input { width: 60px; }
 .loop-library-filter-fields select, .loop-library-filter-fields input { font-size: 11px; max-width: 100px; }
-.loop-entry .loop-entry-musical { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.3; font-size: 10px; }
+.loop-entry .loop-entry-musical, .loop-entry .loop-entry-acoustic { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.3; font-size: 10px; }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
-import { KEY_NAMES, musicalSummary, type MusicalMetadata, type SampleFilters, type SampleKind } from "../sampleMetadata";
+import { GENRE_CANDIDATES, MOOD_CANDIDATES, acousticSummary, acousticDetail, type AcousticCandidates, KEY_NAMES, musicalSummary, type MusicalMetadata, type SampleFilters, type SampleKind } from "../sampleMetadata";
 import { useI18n } from "../i18n";
 import type { LoopEntry } from "../types";
 import "./loop-library-ux.css";
@@ -36,7 +36,7 @@ export interface LoopLibraryIndexStatus {
 export interface SemanticLoopResult extends LoopEntry {
   score: number;
   semantic: boolean;
-  analysis: { description?: string; musical?: MusicalMetadata } | null;
+  analysis: { description?: string; musical?: MusicalMetadata; acoustic_candidates?: AcousticCandidates } | null;
 }
 
 const PAGE_SIZE = 50;
@@ -61,18 +61,22 @@ export function LoopLibrary({
   refreshIndexBusy = false,
 }: LoopLibraryProps) {
   const { t } = useI18n();
+  const [genre, setGenre] = useState("");
+  const [mood, setMood] = useState("");
   const [sampleKind, setSampleKind] = useState<SampleKind | "">("");
   const [bpmMin, setBpmMin] = useState("");
   const [bpmMax, setBpmMax] = useState("");
   const [keyTonic, setKeyTonic] = useState("");
   const [keyMode, setKeyMode] = useState<"" | "major" | "minor">("");
   const filters = useMemo<SampleFilters>(() => ({
+    ...(genre ? { genre } : {}),
+    ...(mood ? { mood } : {}),
     ...(sampleKind ? { sample_kind: sampleKind } : {}),
     ...(bpmMin ? { bpm_min: Number(bpmMin) } : {}),
     ...(bpmMax ? { bpm_max: Number(bpmMax) } : {}),
     ...(keyTonic ? { key_tonic: Number(keyTonic) } : {}),
     ...(keyMode ? { key_mode: keyMode } : {}),
-  }), [sampleKind, bpmMin, bpmMax, keyTonic, keyMode]);
+  }), [sampleKind, bpmMin, bpmMax, keyTonic, keyMode, genre, mood]);
   const hasFilters = Object.keys(filters).length > 0;
   const filterRequestKey = JSON.stringify([query.trim(), filters]);
   const [filterResponse, setFilterResponse] = useState<{ key: string; results: SemanticLoopResult[] } | null>(null);
@@ -246,9 +250,11 @@ export function LoopLibrary({
           <label>BPM ≤<input aria-label="Maximum BPM" type="number" min="40" max="300" value={bpmMax} onChange={e => setBpmMax(e.target.value)} /></label>
           <label>Key<select aria-label="Key tonic" value={keyTonic} onChange={e => setKeyTonic(e.target.value)}><option value="">Any</option>{KEY_NAMES.map((name, i) => <option key={i} value={i}>{name}</option>)}</select></label>
           <label>Mode<select aria-label="Key mode" value={keyMode} onChange={e => { const value = e.target.value; if (value === "" || value === "major" || value === "minor") setKeyMode(value); }}><option value="">Any</option><option value="major">Major</option><option value="minor">Minor</option></select></label>
-          <button type="button" onClick={() => { setSampleKind(""); setBpmMin(""); setBpmMax(""); setKeyTonic(""); setKeyMode(""); }}>Reset</button>
+          <label>Genre candidates<select aria-label="Genre candidates (audio embedding)" value={genre} onChange={e => setGenre(e.target.value)}><option value="">Any</option><option value="unknown">Unknown</option>{GENRE_CANDIDATES.map(label => <option key={label} value={label}>{label}?</option>)}</select></label>
+          <label>Mood candidates<select aria-label="Mood candidates (audio embedding)" value={mood} onChange={e => setMood(e.target.value)}><option value="">Any</option><option value="unknown">Unknown</option>{MOOD_CANDIDATES.map(label => <option key={label} value={label}>{label}?</option>)}</select></label>
+          <button type="button" onClick={() => { setGenre(""); setMood(""); setSampleKind(""); setBpmMin(""); setBpmMax(""); setKeyTonic(""); setKeyMode(""); }}>Reset</button>
         </div>
-        <small>Matches any estimated candidate, including half/double tempo. Unknown values do not match BPM/key filters. Up to 100 results.</small>
+        <small>Genre/mood filters match uncalibrated audio_embedding candidates, not filename/path tags or proven facts. Unknown means unavailable or insufficient evidence, not absence. Matches any estimated candidate, including half/double tempo. Unknown values do not match BPM/key filters. Up to 100 results.</small>
       </details>
       {filterError && <small role="alert">{filterError}</small>}
       <div
@@ -283,6 +289,7 @@ export function LoopLibrary({
                   <strong>{loop.name}</strong>
                   <small>{(hasSelectedSemanticResults ? selectedResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
                   {(() => { const metadata = metadataById.get(loop.id); return metadata ? <small className="loop-entry-musical" title={`${metadata.sample_kind.basis} · ${metadata.key_basis}`}>{musicalSummary(metadata)}</small> : null; })()}
+                  {hasSelectedSemanticResults && (() => { const tag = selectedResults?.find(result => result.id === loop.id)?.analysis?.acoustic_candidates; return <small className="loop-entry-acoustic" title={acousticDetail(tag)}>{acousticSummary(tag)}</small>; })()}
                 </span>
                 <button
                   type="button"

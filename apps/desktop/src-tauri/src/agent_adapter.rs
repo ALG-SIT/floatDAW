@@ -647,7 +647,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             ),
             description::<LoopSearchArgs>(
                 "search_loop_library",
-                "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Import a chosen path with import_media_new_track or import_media_to_track.",
+                "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Optional filters.genre/mood select uncalibrated audio_embedding candidates (or unknown), before limit: genre electronic/hip_hop/rock/jazz/classical/ambient; mood energetic/calm/dark/bright/melancholic/dreamy. These rankings are not genre/mood facts or probabilities; filename/path metadata is separate. Import a chosen path with import_media_new_track or import_media_to_track.",
             ),
             description::<EmptyArgs>(
                 "get_loop_library_index_status",

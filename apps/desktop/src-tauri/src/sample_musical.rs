@@ -261,6 +261,9 @@ fn chroma_keys(samples: &[f32], channels: u16, rate: u32) -> Vec<KeyCandidate> {
     keys
 }
 
+#[path = "sample_acoustic.rs"]
+pub(crate) mod acoustic;
+
 /// Candidate-wise constraints; BPM and key exclude unknown metadata.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +274,12 @@ pub struct SampleFilters {
     /// Pitch class C=0 .. B=11. Enharmonic spellings share a pitch class.
     pub key_tonic: Option<u8>,
     pub key_mode: Option<KeyMode>,
+    /// Genre audio_embedding candidate: electronic/hip_hop/rock/jazz/classical/ambient.
+    /// `unknown` selects unavailable/insufficient evidence, not a negative fact.
+    pub genre: Option<String>,
+    /// Mood audio_embedding candidate: energetic/calm/dark/bright/melancholic/dreamy.
+    /// Uncalibrated cosine ranking only; filename/path metadata is separate.
+    pub mood: Option<String>,
 }
 impl SampleFilters {
     pub fn validate(&self) -> Result<(), String> {
@@ -284,6 +293,14 @@ impl SampleFilters {
         }
         if self.key_tonic.is_some_and(|x| x > 11) {
             return Err("key filters require tonic 0..11 and major/minor".into());
+        }
+        for (axis, label) in [("genre", &self.genre), ("mood", &self.mood)] {
+            if label
+                .as_deref()
+                .is_some_and(|label| !acoustic::valid_label(axis, label))
+            {
+                return Err(format!("unknown acoustic candidate {axis} label"));
+            }
         }
         Ok(())
     }
@@ -356,6 +373,17 @@ mod tests {
         ] {
             assert!(f.validate().is_err(), "{f:?}");
         }
+    }
+    #[test]
+    fn acoustic_candidate_filter_contract_is_available() {
+        let f = serde_json::from_value::<SampleFilters>(
+            serde_json::json!({"genre":"jazz", "mood":"unknown"}),
+        );
+        assert!(
+            f.is_ok(),
+            "candidate-source genre/mood filters must deserialize: {f:?}"
+        );
+        assert!(f.unwrap().validate().is_ok());
     }
     const RATE: u32 = 11025;
     fn clicks(bpm: f64, seconds: f64) -> Vec<f32> {

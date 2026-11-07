@@ -6,6 +6,9 @@ export interface SampleFilters {
   bpm_max?: number;
   key_tonic?: number;
   key_mode?: "major" | "minor";
+  /** Uncalibrated audio_embedding candidates only; never filename/path tags. */
+  genre?: string;
+  mood?: string;
 }
 export interface MusicalMetadata {
   analyzer_version: number;
@@ -16,6 +19,22 @@ export interface MusicalMetadata {
   key_basis: string;
   analyzed_seconds: number;
   truncated: boolean;
+}
+export const GENRE_CANDIDATES = ["electronic", "hip_hop", "rock", "jazz", "classical", "ambient"] as const;
+export const MOOD_CANDIDATES = ["energetic", "calm", "dark", "bright", "melancholic", "dreamy"] as const;
+export interface AcousticCandidates {
+  status: "candidate" | "unknown";
+  source: "audio_embedding";
+  genre: { label: string; similarity: number }[];
+  mood: { label: string; similarity: number }[];
+  uncertainty_reason: string;
+}
+export function acousticSummary(tag?: AcousticCandidates): string {
+  if (!tag || tag.status !== "candidate" || tag.source !== "audio_embedding") return "Audio candidates: unknown";
+  return `Audio candidates: genre ${tag.genre.map(c => c.label).join(" / ") || "unknown"} · mood ${tag.mood.map(c => c.label).join(" / ") || "unknown"}`;
+}
+export function acousticDetail(tag?: AcousticCandidates): string {
+  return [...(tag?.genre ?? []), ...(tag?.mood ?? [])].map(c => `${c.label}: similarity ${c.similarity.toFixed(3)}`).concat(tag?.uncertainty_reason ?? "not indexed", "Uncalibrated cosine rankings, not probabilities or genre/mood facts. Source: audio_embedding; filename/path tags are separate.").join(" · ");
 }
 export const KEY_NAMES = ["C", "C♯/D♭", "D", "D♯/E♭", "E", "F", "F♯/G♭", "G", "G♯/A♭", "A", "A♯/B♭", "B"];
 export function musicalSummary(metadata: MusicalMetadata): string {
