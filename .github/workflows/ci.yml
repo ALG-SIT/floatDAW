@@ -34,7 +34,6 @@ jobs:
       browser: ${{ steps.select.outputs.lane_browser }}
       rust: ${{ steps.select.outputs.lane_rust }}
       backend: ${{ steps.select.outputs.lane_backend }}
-      platform: ${{ steps.select.outputs.lane_platform }}
       miri: ${{ steps.select.outputs.lane_miri }}
       training: ${{ steps.select.outputs.lane_training }}
       lanes: ${{ steps.manifest.outputs.lanes }}
@@ -335,41 +334,6 @@ jobs:
             ${{ runner.temp }}/float-ui-layout/*.png
           retention-days: 7
 
-  platform-build:
-    name: Platform build and native contracts (${{ matrix.os }})
-    needs: [selector, evidence-lookup, rust-clippy]
-    if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.platform == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-platform-build
-          key: ${{ matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check desktop and automation transports
-        run: cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
-      - name: Verify Windows scoped editor input
-        if: runner.os == 'Windows'
-        run: cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1
-      - name: Verify npm starts in the Windows login terminal
-        if: runner.os == 'Windows'
-        run: cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
-      - name: Verify Windows export manifest publication and recovery
-        if: runner.os == 'Windows'
-        run: cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1
-      - name: Verify native callbacks without the VST3 SDK
-        if: runner.os == 'Windows'
-        env:
-          STEINBERG_VST3_SDK_DIR: missing-vst3-sdk-for-degrade-test
-        run: cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact
-
   miri:
     name: Miri shared-cell gate
     needs: [selector, evidence-lookup, rust-clippy]
@@ -395,7 +359,7 @@ jobs:
   gate:
     name: CI gate
     if: ${{ always() }}
-    needs: [selector, evidence-lookup, frontend, browser-ui, rust-fmt, rust-clippy, rust-test, training, backend, platform-build, miri]
+    needs: [selector, evidence-lookup, frontend, browser-ui, rust-fmt, rust-clippy, rust-test, training, backend, miri]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

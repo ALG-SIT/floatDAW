@@ -25,11 +25,10 @@ def required_jobs(lanes, mode='full'):
     mapping = {'frontend': {'frontend'}, 'browser': {'frontend', 'browser-ui'},
                'rust': {'rust-fmt', 'rust-clippy', 'rust-test'},
                'backend': {'rust-fmt', 'rust-clippy', 'backend'},
-               'platform': {'rust-fmt', 'rust-clippy', 'platform-build'},
                'miri': {'rust-fmt', 'rust-clippy', 'miri'},
                'training': {'rust-fmt', 'rust-clippy', 'rust-test', 'training'}}
     for lane in lanes:
-        jobs.update(mapping[lane])
+        jobs.update(mapping[lane])  # Unknown lanes raise; callers validate manifests first.
     return jobs
 
 
@@ -55,7 +54,7 @@ def main():
                for name, value in json.loads(os.environ['CI_JOB_RESULTS']).items()}
     event_name = os.environ.get('GITHUB_EVENT_NAME', '')
     reuse = os.environ.get('CI_REUSE') == 'true' and event_name == 'push' and os.environ.get('GITHUB_REF') == 'refs/heads/main'
-    known_lanes = {'frontend', 'browser', 'rust', 'backend', 'platform', 'miri', 'training'}
+    known_lanes = {'frontend', 'browser', 'rust', 'backend', 'miri', 'training'}
     if mode not in {'full', 'draft'} or not lanes <= known_lanes or len(raw_lanes) != len(lanes):
         print('CI gate rejected an unknown mode or malformed lane manifest.', file=sys.stderr)
         return 1
@@ -77,13 +76,9 @@ def main():
                  'browser-ui': 'Mocked browser UI tests', 'rust-fmt': 'Rust formatting preflight',
                  'rust-clippy': 'Rust Clippy prerequisite', 'rust-test': 'Rust workspace tests',
                  'training': 'Python training and Rust ONNX contracts', 'backend': 'Headless backend acceptance',
-                 'miri': 'Miri shared-cell gate', 'platform-build': 'Platform build and native contracts'}
+                 'miri': 'Miri shared-cell gate'}
         manifest = {names[job] for job in expected if job in names}
         manifest.add('CI gate')
-        if 'platform-build' in expected:
-            manifest.remove('Platform build and native contracts')
-            manifest.update(('Platform build and native contracts (macos-latest)',
-                             'Platform build and native contracts (windows-latest)'))
         evidence = {'version': 2, 'tree': tree, 'policy': policy,
                     'lanes': sorted(lanes), 'mode': mode, 'draft': os.environ.get('CI_DRAFT') == 'true',
                     'repo': os.environ['GITHUB_REPOSITORY'], 'head_sha': os.environ['CI_HEAD_SHA'],

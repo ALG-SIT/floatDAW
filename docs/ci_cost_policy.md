@@ -4,7 +4,7 @@ CIはmainへのpush、Pull Request、手動dispatch、毎週月曜のscheduleで
 
 ## Pull Requestの段階
 
-Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`bun run build`と`bun run test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、platform build、Miri、Python trainingは開始しない。
+Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`bun run build`と`bun run test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、Miri、Python trainingは開始しない。
 
 `ready_for_review`ではpayloadの`pull_request.draft`がfalseであることを確認して、選択した全レーンを実行する。ready状態のPR更新も同じ範囲を実行する。Draft PRはReadyにする前に全CIを通す必要はない。マージ前にはReady後の`CI gate`成功と、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認する。
 
@@ -15,14 +15,26 @@ CIはPRのbase/headまたはmain pushのbefore/afterから、rename情報を含�
 | 差分 | 選択レーン |
 | --- | --- |
 | `apps/desktop/src/`、Playwright UI | Frontend build/unit、mocked browser UI |
-| Rust crate | Rust fmt/Clippy/workspace tests、backend acceptance、platform build、Miri |
+| Rust crate | Rust fmt/Clippy/workspace tests、backend acceptance、Miri |
 | `training/`、`apps/ml-worker/` | Python training、Rust fmt/Clippy/workspace tests |
 | 安全なMarkdownだけ | selectorとaggregate gate |
 | CI、build、依存設定、未知のパス | 全レーン |
 
-Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する。したがってFrontendだけの変更ではRustを再コンパイルしない。実バックエンドを使うlayout確認とheadless acceptanceはbackendレーンに置く。Rust fmtを先に通し、Clippyが成功した後でRust tests、backend、platform、Miriを開始する。Frontend build/unitが成功した後にbrowser UIを開始する。Trainingレーンは先行するworkspace Rust testsの成功を要求し、Rust ONNX契約を維持する。
+Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する。したがってFrontendだけの変更ではRustを再コンパイルしない。実バックエンドを使うlayout確認とheadless acceptanceはbackendレーンに置く。Rust fmtを先に通し、Clippyが成功した後でRust tests、backend、Miriを開始する。Frontend build/unitが成功した後にbrowser UIを開始する。Trainingレーンは先行するworkspace Rust testsの成功を要求し、Rust ONNX契約を維持する。
 
 空差分、無効なcommit ID、差分取得エラー、rename、削除、未知パスは全レーンを選ぶ。安全なMarkdownは他の変更と混在しても除外し、残りの差分でレーンを選ぶ。Markdownだけの差分に限り検証レーンを省略する。Rust crateはcore、DSP、media、persist、pluginなどの依存関係を含めてMiriも実行する。workflowに`paths` filterは付けない。GitHubはfilterでworkflow全体をskipするとrequired checkをpendingのままにする。CI workflowは常にselectorとaggregate gateを作る。
+
+## macOSとWindowsはローカルで検証する
+
+GitHub Actionsは`ubuntu-latest`だけを使う。macOS runnerは10倍、Windows runnerは2倍の分数で課金され、以前のplatform jobは全レーン実行の課金分数の約4割を占めていた。macOSとWindowsはローカル機で実行できるため、hosted runnerには戻さない。
+
+macOS・Windows固有コード（`cfg(target_os)`、native editor、ACP起動、export manifest、VST3 degradeなど）またはRust crateを変更したPRは、マージ前に次を実行し、結果をPRに記載する。
+
+```sh
+scripts/local_platform_checks.sh --windows   # Macでcargo check、Windowsはssh先で固定テスト群
+```
+
+Windows側は対象commitをoriginからfetchし、専用のdetached worktreeで検証するため、commitをpushしてから実行する。詳細は`docs/windows_build.md`の「ローカルplatform検証（マージ前）」を参照する。過去のPR証拠に残る`platform`レーンは未知レーンとして拒否し、他の候補の探索は続ける。
 
 ## mainのPR検証再利用
 

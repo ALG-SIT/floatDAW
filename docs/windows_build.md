@@ -22,7 +22,7 @@ MP3エンコーダー（`float-mp3-encoder`）は、同梱のLAMEソースをcar
 
 macOS / Linux から `--target x86_64-pc-windows-msvc` を指定しても成立しない。`aws-lc-sys` が
 `windows.h` を、`blake3` が MSVC 向けアセンブラを要求し、いずれも MSVC ツールチェーンの
-実体を必要とするため。Windows マシンか `windows-latest` runner を使う。
+実体を必要とするため。Windows マシンで検証する（§2「ローカルplatform検証」）。
 
 なお Rust 側のコード自体はクロスチェックを意識して書かれている。ビルドスクリプトで
 ターゲット OS を判定する際は `cfg!(target_os = ...)`（= ホストの OS を返す）ではなく
@@ -88,6 +88,34 @@ CIと同じくテスト本体は直列に実行する。`-j 2`はコンパイル
 保存テストが失敗し、短い出力先では成功することを確認した。長い一時パスの影響と推定しているが、
 正確なOSエラーは未取得であり、アプリの任意の長いパスでの保存を保証する検証ではない。
 
+### ローカルplatform検証（マージ前）
+
+macOS と Windows の検証は GitHub Actions では行わない。hosted runner の分数は macOS が10倍、Windows が2倍で課金されるためである。Rust crate や OS 固有コードを変えた PR は、マージ前に手元で次を実行して結果を PR に書く。
+
+```sh
+scripts/local_platform_checks.sh               # macOS: cargo check（desktop・tools・plugin・sandbox の bin）
+scripts/local_platform_checks.sh --windows     # macOS に加えて Windows 機でも実行
+scripts/local_platform_checks.sh --windows-only --ref <commit>
+scripts/local_platform_checks.sh --windows --dry-run   # 実行せず PowerShell を表示
+```
+
+`--windows` は `ssh nextgear`（`--host` で変更）上の PowerShell で次を行う。
+
+1. `C:\Users\yuyam\dev\floatAIDAW` で `git fetch origin <sha>` する。この checkout の作業ツリーとブランチは変更しない。
+2. 専用の detached worktree `C:\Users\yuyam\dev\floatAIDAW-platform-check`（`--remote-worktree` で変更）を作るか、`git checkout --detach <sha>` で更新する。worktree に未コミット変更があれば中止する。
+3. 以前の `platform-build (windows-latest)` と同じコマンドを順に実行し、最初の失敗で止める。
+
+```powershell
+cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
+cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1
+cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
+cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1
+$env:STEINBERG_VST3_SDK_DIR = 'missing-vst3-sdk-for-degrade-test'
+cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact
+```
+
+Windows 側は commit を origin から取得するため、検証前に push しておく。未コミットの変更は Windows で検証されない。ssh 自動化が使えない場合は、Windows 機の別 worktree で上のコマンドを手で実行する。コマンド一覧は `scripts/test_ci_export_manifest.py` が検査する。
+
 ## 3. CI でビルドする
 
 `.github/workflows/release.yml` が Windows インストーラーを作る。
@@ -98,11 +126,10 @@ CIと同じくテスト本体は直列に実行する。`-j 2`はコンパイル
 
 Actions の実行枠を節約するため、意図的に絞ってある。
 
-- PR やブランチ push では回さない。通常の CI（`.github/workflows/ci.yml`）の
-  `platform-build (windows-latest)` ジョブが Windows 固有コードのコンパイルを
-  既に見ているため、フルビルドを毎回走らせる必要がない。
+- PR やブランチ push では回さない。通常の CI（`.github/workflows/ci.yml`）は Linux だけで動く。
+  Windows 固有コードのコンパイルとテストは、マージ前にローカルの Windows 機で確認する（§2「ローカルplatform検証」）。
 - macOS の `.app` / `.dmg` はこの workflow では作らない。macOSの配布物は手元のMacで`bun run bundle`を実行して作る。
-  macOS 版を CI で配布したくなったら `runs-on: macos-latest` のジョブを足す。
+  macOS・Windows の検証用 job は課金倍率が高いため ci.yml に置かない。
 
 macOSのローカル梱包は、証明書なしでもアプリ全体のresource sealを作るため、
 既定でad-hoc署名（`bundle.macOS.signingIdentity = "-"`）を行う。

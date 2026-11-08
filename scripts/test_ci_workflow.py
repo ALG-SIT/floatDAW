@@ -84,6 +84,15 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn('[ci-progress] test running ...', result.stdout)
         self.assertIn('failed', result.stdout)
 
+    def test_macos_and_windows_are_verified_locally_not_on_hosted_runners(self):
+        # Owner decision: Actions minutes bill macOS x10 and Windows x2; these run on local machines.
+        for text in ('macos-', 'windows-', 'platform-build', 'lane_platform', "runner.os == '"):
+            with self.subTest(text=text):
+                self.assertNotIn(text, WORKFLOW)
+        for runner in re.findall(r'runs-on:\s*(\S+)', WORKFLOW):
+            with self.subTest(runner=runner):
+                self.assertEqual(runner, 'ubuntu-latest')
+
     def test_dispatch_is_an_unconditional_full_escape_hatch(self):
         self.assertNotIn('force_full:', WORKFLOW)
         self.assertNotIn('CI_FORCE_FULL', WORKFLOW)
