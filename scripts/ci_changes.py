@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-ALL_LANES = {'frontend', 'browser', 'rust', 'backend', 'platform', 'miri', 'training'}
+ALL_LANES = {'frontend', 'browser', 'rust', 'backend', 'miri', 'training'}
 
 
 def event_mode(event_name, event):
@@ -58,7 +58,7 @@ def select_lanes(paths, statuses=None):
         elif path.startswith(('training/', 'apps/ml-worker/')):
             lanes.update(('training', 'rust'))
         elif path.startswith('crates/'):
-            lanes.update(('rust', 'backend', 'platform'))
+            lanes.update(('rust', 'backend'))
             lanes.add('miri')
         elif path.startswith('apps/desktop/src-tauri/'):
             return set(ALL_LANES)

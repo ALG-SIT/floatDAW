@@ -15,13 +15,13 @@ class EvidenceTests(unittest.TestCase):
     def test_exact_tree_policy_and_required_lanes(self):
         jobs = ['CI gate', 'Select required CI lanes']
         good = {'version': 2, 'tree': 'a' * 40, 'policy': 'b' * 64, 'mode': 'full', 'draft': False,
-                'lanes': ['backend', 'browser', 'frontend', 'miri', 'platform', 'rust', 'training'],
+                'lanes': ['backend', 'browser', 'frontend', 'miri', 'rust', 'training'],
                 'repo': 'owner/repo', 'head_sha': 'c' * 40, 'run_id': 7, 'run_attempt': 1, 'jobs': jobs}
         args = dict(repo='owner/repo', head_sha='c' * 40, run_id=7, run_attempt=1, jobs=jobs)
         self.assertTrue(ci_evidence.evidence_matches(good, 'a' * 40, 'b' * 64, {'rust', 'miri'}, **args))
         self.assertFalse(ci_evidence.evidence_matches(good, 'c' * 40, 'b' * 64, {'rust'}, **args))
         self.assertFalse(ci_evidence.evidence_matches(good, 'a' * 40, 'c' * 64, {'rust'}, **args))
-        without_backend = dict(good, lanes=['frontend', 'browser', 'rust', 'miri', 'platform', 'training'])
+        without_backend = dict(good, lanes=['frontend', 'browser', 'rust', 'miri', 'training'])
         self.assertFalse(ci_evidence.evidence_matches(without_backend, 'a' * 40, 'b' * 64, {'backend'}, **args))
 
     def test_forged_missing_stale_and_oversized_evidence_rejected(self):
@@ -49,14 +49,21 @@ class EvidenceTests(unittest.TestCase):
                                                        run_attempt=1, jobs=value['jobs']))
 
     def test_partial_or_missing_required_api_jobs_reject_candidate(self):
-        expected = {'Select required CI lanes', 'CI gate', 'Rust formatting preflight',
-                    'Rust Clippy prerequisite', 'Rust workspace tests', 'Platform build and native contracts (macos-latest)',
-                    'Platform build and native contracts (windows-latest)'}
+        expected = ['Select required CI lanes', 'CI gate', 'Rust formatting preflight',
+                    'Rust Clippy prerequisite', 'Rust workspace tests', 'Miri shared-cell gate']
         jobs = [{'name': name, 'conclusion': 'success'} for name in expected]
-        self.assertTrue(ci_evidence.jobs_satisfy_manifest(jobs, ['rust', 'platform'], 'full'))
-        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs[:-1], ['rust', 'platform'], 'full'))
+        self.assertTrue(ci_evidence.jobs_satisfy_manifest(jobs, ['rust', 'miri'], 'full'))
+        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs[:-1], ['rust', 'miri'], 'full'))
         jobs[-1] = dict(jobs[-1], conclusion='skipped')
-        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs, ['rust', 'platform'], 'full'))
+        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs, ['rust', 'miri'], 'full'))
+
+    def test_retired_platform_lane_is_rejected_without_raising(self):
+        self.assertNotIn('platform', ci_evidence.KNOWN_LANES)
+        jobs = [{'name': name, 'conclusion': 'success'} for name in
+                ('Select required CI lanes', 'CI gate', 'Platform build and native contracts (macos-latest)')]
+        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs, ['platform'], 'full'))
+        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs, ['bogus'], 'full'))
+        self.assertFalse(ci_evidence.jobs_satisfy_manifest(jobs, 'rust', 'full'))
 
     def test_artifact_url_must_match_exact_repo_endpoint(self):
         self.assertTrue(ci_evidence.valid_artifact_url('https://api.github.com/repos/owner/repo/actions/artifacts/9/zip', 'https://api.github.com', 'owner/repo', 9))
@@ -141,6 +148,56 @@ class EvidenceTests(unittest.TestCase):
         with patch.object(ci_evidence, 'fetch_json', side_effect=reply), \
              patch.object(ci_evidence, 'fetch_bytes', return_value=archive.getvalue()):
             self.assertTrue(ci_evidence.find_reusable_evidence(tree, policy, {'frontend'}, repo='owner/repo'))
+
+    def test_legacy_platform_evidence_does_not_abort_scan_of_newer_runs(self):
+        """Old artifacts listing the retired platform lane are skipped; a later PR run without it is reused."""
+        tree, policy, head = 'a' * 40, 'b' * 64, 'c' * 40
+        new_lanes = ['backend', 'miri', 'rust']
+        new_jobs = sorted(ci_evidence._required_names(new_lanes, 'full'))
+        legacy_jobs = sorted(new_jobs + ['Platform build and native contracts (macos-latest)',
+                                         'Platform build and native contracts (windows-latest)'])
+        def run(rid):
+            return {'event': 'pull_request', 'status': 'completed', 'conclusion': 'success', 'id': rid,
+                    'run_attempt': 1, 'path': '.github/workflows/ci.yml', 'head_sha': head,
+                    'repository': {'id': 101, 'full_name': 'owner/repo'},
+                    'head_repository': {'id': 101, 'full_name': 'owner/repo'}}
+        def evidence(rid, lanes, jobs):
+            return {'version': 2, 'tree': tree, 'policy': policy, 'mode': 'full', 'draft': False,
+                    'lanes': lanes, 'repo': 'owner/repo', 'head_sha': head, 'run_id': rid,
+                    'run_attempt': 1, 'jobs': jobs}
+        bodies = {}
+        for rid, value in ((1, evidence(1, new_lanes + ['platform'], legacy_jobs)),
+                           (2, evidence(2, new_lanes, new_jobs))):
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, 'w') as zipped:
+                zipped.writestr('ci-evidence.json', json.dumps(value))
+            bodies[rid] = archive.getvalue()
+        def reply(url):
+            if '/workflows/ci.yml/runs?' in url:
+                return {'workflow_runs': [run(1), run(2)]}
+            if '/commits/' in url:
+                return {'commit': {'tree': {'sha': tree}}}
+            rid = int(url.split('/runs/')[1].split('/')[0])
+            if '/attempts/1/jobs?' in url:
+                names = legacy_jobs if rid == 1 else new_jobs
+                return {'jobs': [{'name': name, 'conclusion': 'success'} for name in names]}
+            if '/artifacts?' in url:
+                return {'artifacts': [{'id': 50 + rid, 'name': 'ci-validation-evidence', 'expired': False,
+                        'size_in_bytes': len(bodies[rid]),
+                        'archive_download_url': f'https://api.github.com/repos/owner/repo/actions/artifacts/{50 + rid}/zip',
+                        'workflow_run': {'id': rid, 'head_sha': head,
+                                         'repository_id': 101, 'head_repository_id': 101}}]}
+            raise AssertionError(url)
+        def download(url, token=None):
+            return bodies[int(url.rsplit('/', 2)[-2]) - 50]
+        with patch.object(ci_evidence, 'fetch_json', side_effect=reply), \
+             patch.object(ci_evidence, 'fetch_bytes', side_effect=download) as fetched:
+            self.assertTrue(ci_evidence.find_reusable_evidence(tree, policy, {'rust', 'backend', 'miri'},
+                                                               repo='owner/repo'))
+            self.assertEqual(fetched.call_count, 2)
+        with patch.object(ci_evidence, 'fetch_json', side_effect=reply), \
+             patch.object(ci_evidence, 'fetch_bytes', side_effect=lambda url, token=None: bodies[1]):
+            self.assertFalse(ci_evidence.find_reusable_evidence(tree, policy, {'rust'}, repo='owner/repo'))
 
     def test_artifact_download_candidates_are_bounded(self):
         runs = {'workflow_runs': [
