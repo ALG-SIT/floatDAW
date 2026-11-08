@@ -1320,6 +1320,13 @@ fn worker_loop(
             }
             continue;
         }
+        // A worker preempted between the loop condition and the sequence load (or a
+        // parked worker that never visited the latest job and was woken only by Drop)
+        // must not start visiting that job once shutdown is visible: no chained wake,
+        // no claim attempt and no completion marker after Drop began retirement.
+        if control.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         control
             .idle_spin_iterations
             .fetch_add(u64::from(idle_spins), Ordering::Relaxed);
@@ -1817,6 +1824,12 @@ pub(crate) mod m4_tests {
         assert_eq!(pool.rendered_track_count(), 0);
         assert_eq!(pool.rt_rendered_track_count(), 16 * 6);
         pool.hold_for_test(false);
+        // Chained wake only reaches the next parked worker while unclaimed tracks remain,
+        // and the callback thread may have exhausted the first job before any chain ran.
+        // Wake every worker so each one visits the latest (exhausted) job.
+        for worker in pool.control.threads.get().unwrap().iter() {
+            worker.unpark();
+        }
         // Released workers find exhausted claim words and never replay a block.
         let deadline = Instant::now() + Duration::from_secs(2);
         while !pool.worker_claimed_for_test(pool.submission_watermark_for_test()) {
@@ -2192,34 +2205,8 @@ pub(crate) mod m4_tests {
         assert!(pool.is_complete(first_sequence));
         assert!(pool.poll_quiescent());
         assert!(pool.state_lease.is_none());
-        // The callback thread may finish every track before a woken worker visits the
-        // (already exhausted) job; let such visits settle before snapshotting markers.
-        thread::sleep(Duration::from_millis(50));
 
         let control = Arc::clone(&pool.control);
-        let old_completed = control.finished_tracks.load(Ordering::Acquire);
-        let old_metadata = [
-            control.graph_generation.load(Ordering::Acquire),
-            control.timeline_start.load(Ordering::Acquire),
-            control.frames.load(Ordering::Acquire) as u64,
-            control.tracks.load(Ordering::Acquire) as u64,
-        ];
-        let old_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
-            control
-                .worker_done_seq
-                .get(i)
-                .map_or(0, |done| done.load(Ordering::Acquire))
-        });
-        let old_scratch: Vec<Vec<u32>> = control
-            .scratch
-            .iter()
-            .map(|track| {
-                track
-                    .iter()
-                    .map(|sample| sample.load(Ordering::Acquire))
-                    .collect()
-            })
-            .collect();
         struct PauseRelease(Arc<WorkerControl>);
         impl Drop for PauseRelease {
             fn drop(&mut self) {
@@ -2257,6 +2244,33 @@ pub(crate) mod m4_tests {
             control.worker_count
         );
         assert!(pool.state_lease.is_none());
+        // Snapshot only once every worker sits at the pause point (loop top, before the
+        // sequence load): any visit of the already-exhausted job that a delayed or
+        // chained-woken worker had in flight has then finished, so the snapshot is the
+        // complete pre-shutdown state rather than a timing guess.
+        let old_completed = control.finished_tracks.load(Ordering::Acquire);
+        let old_metadata = [
+            control.graph_generation.load(Ordering::Acquire),
+            control.timeline_start.load(Ordering::Acquire),
+            control.frames.load(Ordering::Acquire) as u64,
+            control.tracks.load(Ordering::Acquire) as u64,
+        ];
+        let old_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
+            control
+                .worker_done_seq
+                .get(i)
+                .map_or(0, |done| done.load(Ordering::Acquire))
+        });
+        let old_scratch: Vec<Vec<u32>> = control
+            .scratch
+            .iter()
+            .map(|track| {
+                track
+                    .iter()
+                    .map(|sample| sample.load(Ordering::Acquire))
+                    .collect()
+            })
+            .collect();
 
         let (done_tx, done_rx) = mpsc::channel();
         let drop_thread = thread::spawn(move || {
