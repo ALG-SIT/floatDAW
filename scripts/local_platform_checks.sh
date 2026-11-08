@@ -119,4 +119,4 @@ fi
 
 encoded=$(printf '%s' "$ps_script" | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode("utf-16-le")).decode())')
 echo "==> windows: $host checks $sha in $remote_worktree"
-ssh -o BatchMode=yes "$host" "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
+ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20 "$host" "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
