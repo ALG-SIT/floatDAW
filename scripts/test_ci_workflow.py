@@ -9,7 +9,7 @@ WORKFLOW = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').re
 
 class WorkflowWiringTests(unittest.TestCase):
     def test_required_event_surface_and_stable_gate(self):
-        for text in ('ready_for_review', 'converted_to_draft', 'workflow_dispatch:', 'schedule:', 'name: CI gate', 'always()', 'cancel-in-progress: true'):
+        for text in ('ready_for_review', 'converted_to_draft', 'workflow_dispatch:', 'name: CI gate', 'always()', 'cancel-in-progress: true'):
             self.assertIn(text, WORKFLOW)
         self.assertNotIn('paths:', WORKFLOW)
 

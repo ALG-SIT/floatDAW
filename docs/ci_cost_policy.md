@@ -1,6 +1,6 @@
 # GitHub Actionsの実行費用と検証範囲
 
-CIはmainへのpush、Pull Request、手動dispatch、毎週月曜のscheduleで起動する。Release workflowは`v*`タグと手動実行だけで起動する。
+CIはmainへのpush、Pull Request、手動dispatchで起動する。Actions利用枠を抑えるため、定期実行（schedule）は置かない（2026-11-08決定）。Release workflowは`v*`タグと手動実行だけで起動する。
 
 ## Pull Requestの段階
 
@@ -40,9 +40,9 @@ Windows側は対象commitをoriginからfetchし、専用のdetached worktreeで
 
 main pushのselectorは選択レーンを算出し、PR成功run由来の検証証拠を最大20件調べる。証拠は成功したaggregate gateからだけversion付きJSON artifactとして保存し、tested checkoutのGit tree ID、policy fingerprint、laneと成功jobのmanifest、PR head SHA、repository、run ID、attempt、Draftでないことを記録する。mainは同一treeで、現在のpolicy fingerprintが一致し、mainで必要な全レーンを含む証拠だけを再利用する。
 
-ArtifactはJSONとして読み、実行しない。再利用前にGitHub APIから完了済み成功のpull_request run、workflow path、同一repository、head SHA、run attempt、job conclusions、artifact所有runを確認する。head SHAのcommit treeがmain checkout treeと一致しない証拠は拒否する。API応答、候補数、job数、artifactサイズに上限を設ける。欠落、期限切れ、形式不正、古いCI、証拠不一致、API障害では選択レーンをmain上で実行する。手動dispatchとscheduleは再利用せず、全レーンを実行する。手動実行は入力なしの全レーンescape hatchとする。
+ArtifactはJSONとして読み、実行しない。再利用前にGitHub APIから完了済み成功のpull_request run、workflow path、同一repository、head SHA、run attempt、job conclusions、artifact所有runを確認する。head SHAのcommit treeがmain checkout treeと一致しない証拠は拒否する。API応答、候補数、job数、artifactサイズに上限を設ける。欠落、期限切れ、形式不正、古いCI、証拠不一致、API障害では選択レーンをmain上で実行する。手動dispatchは再利用せず、全レーンを実行する。手動実行は入力なしの全レーンescape hatchとする。
 
-policy fingerprintはCI workflow、selector/gate/evidence script、CI契約テスト、`AGENTS.md`、本書を含む。これらを変更すると過去の証拠は一致しなくなる。週次のscheduleはmain全レーンを再検証し、main pushの再利用に依存しない逃げ道を保つ。
+policy fingerprintはCI workflow、selector/gate/evidence script、CI契約テスト、`AGENTS.md`、本書を含む。これらを変更すると過去の証拠は一致しなくなる。main pushの再利用に依存しない全レーン再検証が必要な場合は、手動dispatchを使う。
 
 GitHub Actionsでは、依存先jobが失敗またはskipすると後続jobもskipする。`CI gate`は`always()`で起動し、選択manifestに基づいて各required jobの実結果を照合する。必須jobのfailure、cancelled、skip、selector失敗はgateを失敗させる。未選択jobのskipだけを許容する。詳細は[ジョブの依存関係](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)と[required status checksのskip動作](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)を参照する。
 
