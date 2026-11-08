@@ -2161,6 +2161,23 @@ impl GraphCompiler {
                     active_lane_seen = true;
                     track_active_lane_seen = true;
                 }
+                if self.profile == CompileProfile::SemanticMusicMaking
+                    && track.chain().iter().any(|effect| {
+                        matches!(
+                            effect.plugin_id().backend,
+                            float_core::PluginBackendKind::Vst3 | float_core::PluginBackendKind::Au
+                        ) && plugin_targets
+                            .iter()
+                            .filter(|(instance, _)| *instance == effect.id())
+                            .count()
+                            > MAX_MUSIC_NATIVE_LANES_PER_INSTANCE
+                    })
+                {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "active automation",
+                        reason: "Music feeds at most 32 native automation lanes per VST3/AU instance within its per-block event budget",
+                    });
+                }
             }
             // Music compiles plugin port routes through the same staged route
             // taps as Legacy and adopts Legacy's route-aware delay plan.
@@ -2971,6 +2988,7 @@ impl GraphCompiler {
                                     processor,
                                     parameter: param_id.clone(),
                                     values: CompiledAutomationValues::new(points),
+                                    native_event_stride: 1,
                                 });
                             }
                             continue;
@@ -2987,6 +3005,7 @@ impl GraphCompiler {
                                 processor,
                                 parameter: param_id.clone(),
                                 values: CompiledAutomationValues::new(points),
+                                native_event_stride: 1,
                             });
                         }
                     }
@@ -3003,6 +3022,21 @@ impl GraphCompiler {
                         });
                     }
                     AutomationTarget::TrackFader { .. } | AutomationTarget::TrackPan { .. } => {}
+                }
+            }
+            // All lanes of one VST3/AU instance share its per-block event queue.
+            for index in 0..automation.len() {
+                let processor = automation[index].processor;
+                if matches!(
+                    processors[processor].processor,
+                    CompiledProcessorKind::SandboxGain(_)
+                ) {
+                    let lanes = automation
+                        .iter()
+                        .filter(|lane| lane.processor == processor)
+                        .count();
+                    automation[index].native_event_stride =
+                        native_automation_event_stride(lanes, block_frames);
                 }
             }
             let mut clips = Vec::new();
@@ -4470,6 +4504,8 @@ struct StagedSourceSampleContext<'a> {
     transport_map: &'a crate::transport_map::TransportMap,
     time: SourceRenderTime,
     frame_offset: usize,
+    /// Frames of the chunk `frame_offset` belongs to.
+    frames: usize,
     tempo: f64,
     note_chase_enabled: bool,
     mode: SourceRenderMode,
@@ -7844,6 +7880,7 @@ impl CompiledGraph {
                                     render_frame,
                                 },
                                 frame_offset,
+                                frames,
                                 tempo,
                                 note_chase_enabled: self.note_chase_enabled.load(Ordering::Relaxed),
                                 mode: SourceRenderMode { idle, offline },
@@ -7991,9 +8028,12 @@ impl CompiledGraph {
                         render_frame_base + frame as u64,
                         timeline_sample,
                         frame,
+                        frames,
                     );
                     master.process_staged_input_prefix(
                         staged,
+                        &self.transport_map,
+                        render_frame_base + frame as u64,
                         timeline_sample,
                         self.tempo_at_sample(timeline_sample),
                         &mut left,
@@ -8112,6 +8152,8 @@ impl CompiledGraph {
             } else if let Some(staged) = &track.staged {
                 track.process_staged_input_prefix(
                     staged,
+                    &self.transport_map,
+                    render_frame_base + frame as u64,
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
                     &mut left,
@@ -8157,6 +8199,7 @@ impl CompiledGraph {
                         render_frame_base + frame as u64,
                         timeline_sample,
                         frame,
+                        frames,
                     );
                 }
             }
@@ -10494,6 +10537,7 @@ impl CompiledTrack {
             transport_map,
             time,
             frame_offset,
+            frames,
             tempo,
             note_chase_enabled,
             mode,
@@ -10538,18 +10582,7 @@ impl CompiledTrack {
                 }
             }
         }
-        for lane in self
-            .automation
-            .iter()
-            .filter(|lane| lane.processor < staged.first_foreign)
-        {
-            if let Some(value) = lane.rendered_value(
-                self.processor_content_sample(timeline_sample, lane.processor)
-                    .max(0) as u64,
-            ) {
-                self.processors[lane.processor].set_parameter_rt(None, &lane.parameter, value, 0);
-            }
-        }
+        self.apply_staged_prefix_automation(staged, transport_map, render_frame, timeline_sample);
         self.apply_staged_foreign_automation(
             self,
             transport_map,
@@ -10557,6 +10590,7 @@ impl CompiledTrack {
             render_frame,
             timeline_sample,
             frame_offset,
+            frames,
         );
         for processor in &self.processors[..staged.first_foreign] {
             if processor.is_bypassed() && processor.bypass_delay.is_none() {
@@ -10570,6 +10604,11 @@ impl CompiledTrack {
     }
 
     /// Queues automation for this frame to the sandboxes of a staged chain.
+    ///
+    /// Every lane emits a point on its compiled stride and on the final frame
+    /// of the chunk, so all lanes of one instance fit its per-block event
+    /// queue while the plug-in still reaches each interval's end value.
+    #[allow(clippy::too_many_arguments)]
     fn apply_staged_foreign_automation(
         &self,
         track: &CompiledTrack,
@@ -10578,9 +10617,12 @@ impl CompiledTrack {
         render_frame: u64,
         timeline_sample: i64,
         frame_offset: usize,
+        frames: usize,
     ) {
+        let interval_end = frame_offset.saturating_add(1) >= frames;
         for lane in self.automation.iter().filter(|lane| {
             lane.processor >= staged.first_foreign
+                && (interval_end || frame_offset.is_multiple_of(lane.native_event_stride))
                 && matches!(
                     self.processors[lane.processor].processor,
                     CompiledProcessorKind::SandboxGain(_)
@@ -10625,27 +10667,49 @@ impl CompiledTrack {
         }
     }
 
-    /// Applies the built-in prefix before a staged chain's first foreign processor.
-    fn process_staged_input_prefix(
+    /// Evaluates the lanes of the built-in prefix before a staged chain's first
+    /// foreign processor at their retained content time.
+    ///
+    /// Like [`CompiledGraph::process_track_input_frame`], each lane follows the
+    /// node's input lag plus the chain latency before it through the transport
+    /// map, so latency-delayed input and loop wraps pick the lane position of
+    /// the audio actually reaching the processor.
+    fn apply_staged_prefix_automation(
         &self,
         staged: &StagedChain,
+        transport_map: &crate::transport_map::TransportMap,
+        render_frame: u64,
         timeline_sample: i64,
-        tempo: f64,
-        left: &mut f32,
-        right: &mut f32,
     ) {
+        let input_lag = self.input_lag.load(Ordering::Acquire);
         for lane in self
             .automation
             .iter()
             .filter(|lane| lane.processor < staged.first_foreign)
         {
-            if let Some(value) = lane.rendered_value(
-                self.processor_content_sample(timeline_sample, lane.processor)
-                    .max(0) as u64,
-            ) {
+            let lag = input_lag.saturating_add(chain_prefix_latency(self, lane.processor));
+            let content_sample = transport_map.lookup(render_frame, lag).unwrap_or_else(|| {
+                crate::transport_map::TransportMap::signed_projection(timeline_sample, lag)
+            });
+            if let Some(value) = lane.rendered_value(content_sample.max(0) as u64) {
                 self.processors[lane.processor].set_parameter_rt(None, &lane.parameter, value, 0);
             }
         }
+    }
+
+    /// Applies the built-in prefix before a staged chain's first foreign processor.
+    #[allow(clippy::too_many_arguments)]
+    fn process_staged_input_prefix(
+        &self,
+        staged: &StagedChain,
+        transport_map: &crate::transport_map::TransportMap,
+        render_frame: u64,
+        timeline_sample: i64,
+        tempo: f64,
+        left: &mut f32,
+        right: &mut f32,
+    ) {
+        self.apply_staged_prefix_automation(staged, transport_map, render_frame, timeline_sample);
         for processor in &self.processors[..staged.first_foreign] {
             if !processor.is_bypassed() || processor.bypass_delay.is_some() {
                 processor.set_tempo(tempo);
@@ -11935,6 +11999,9 @@ struct CompiledAutomation {
     processor: usize,
     parameter: String,
     values: CompiledAutomationValues,
+    /// Frames between generated points queued to a VST3/AU sandbox; see
+    /// [`native_automation_event_stride`]. Always at least one.
+    native_event_stride: usize,
 }
 
 impl CompiledAutomation {
@@ -12224,6 +12291,37 @@ fn sandbox_latency(chain: &SandboxGainChain, block_frames: usize) -> u32 {
         .dynamic_latency_samples()
         .saturating_sub(chain.block_frames() as u32)
         .saturating_add(block_frames as u32)
+}
+
+/// Parameter events a VST3/AU sandbox block may receive from generated lane
+/// points. The remainder of `MAX_BLOCK_PARAM_EVENTS` is kept for compile-time
+/// initial values and direct parameter edits sharing the same block queue.
+const NATIVE_AUTOMATION_EVENT_BUDGET: usize = float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS - 32;
+/// Points per lane reserved for content-interval ends: a packet assembled from
+/// up to three loop intervals adds one partial stride window and one anchor each.
+const NATIVE_AUTOMATION_INTERVAL_RESERVE: usize = 6;
+/// Active native lanes one VST3/AU instance may carry under Music. Each keeps at
+/// least one stride point plus its interval anchors within the block budget.
+const MAX_MUSIC_NATIVE_LANES_PER_INSTANCE: usize =
+    NATIVE_AUTOMATION_EVENT_BUDGET / (NATIVE_AUTOMATION_INTERVAL_RESERVE + 1);
+// The Music admission refusal names this limit literally.
+const _: () = assert!(MAX_MUSIC_NATIVE_LANES_PER_INSTANCE == 32);
+
+/// Frame stride between generated native points of one lane, given how many
+/// lanes share its sandbox queue and the frames one packet can hold.
+///
+/// Lanes that fit keep one sample-accurate point per frame. Otherwise each
+/// lane is decimated evenly so the whole instance stays within budget; the
+/// renderer additionally emits every interval's final frame, so the plug-in
+/// always reaches the block-end value.
+fn native_automation_event_stride(lanes: usize, block_frames: usize) -> usize {
+    if lanes == 0 || lanes.saturating_mul(block_frames) <= NATIVE_AUTOMATION_EVENT_BUDGET {
+        return 1;
+    }
+    let points = (NATIVE_AUTOMATION_EVENT_BUDGET / lanes)
+        .saturating_sub(NATIVE_AUTOMATION_INTERVAL_RESERVE)
+        .max(1);
+    block_frames.div_ceil(points).max(1)
 }
 
 /// Physical latency before `end`, including Music's fixed-latency dry paths.
@@ -18718,5 +18816,395 @@ mod group_compile_cost_regression {
             visits <= 8 * (3 * N + 2 * N + N),
             "routing/solo input visits: {visits}"
         );
+    }
+}
+
+#[cfg(test)]
+mod native_automation_budget_tests {
+    use super::*;
+    use float_core::{
+        AudioClipContent, AutomationLane, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
+        ClipPlacement, Db, EffectInstance, MediaAsset, MediaId, MediaStorageMode, MixerState,
+        PluginBackendKind, PluginId, ProjectId, ProjectMeta, SampleTime, StretchMode,
+        TimeSignature, Track, TrackMixState,
+    };
+
+    const SANDBOX_GAIN: &str = "dev.floatdaw.sandbox-gain-test";
+
+    fn lane(
+        id: u128,
+        instance: InstanceId,
+        backend: &str,
+        plugin: &str,
+        param: &str,
+        slot: &str,
+        points: serde_json::Value,
+    ) -> AutomationLane {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::from_u128(id),
+            "target": {
+                "kind": "plugin",
+                "instance_id": instance,
+                "stable_slot_id": slot,
+                "plugin_id": {"backend": backend, "id": plugin},
+                "param_id": param
+            },
+            "timebase": "absolute_sample",
+            "state": {"state": "active"},
+            "points": points
+        }))
+        .unwrap()
+    }
+
+    fn sandbox_effect(instance: InstanceId) -> EffectInstance {
+        EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: SANDBOX_GAIN.into(),
+            },
+            "foreign",
+            0,
+        )
+    }
+
+    fn constant_clip(id: u128, media_id: MediaId, len: i64) -> Clip {
+        Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(id)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(len).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media_id, SampleTime::ZERO, len, StretchMode::None).unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap()
+    }
+
+    fn meta(id: u128) -> ProjectMeta {
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(id)),
+            48_000,
+            TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn sandbox_chain(processor: &CompiledProcessor) -> &Arc<SandboxGainChain> {
+        match &processor.processor {
+            CompiledProcessorKind::SandboxGain(chain) => chain,
+            _ => panic!("expected a sandboxed processor"),
+        }
+    }
+
+    /// Three ramping native lanes on one VST3/AU instance must all reach the
+    /// sandbox every quantum, ending on their block-end value, without
+    /// overflowing the per-block parameter queue.
+    #[test]
+    fn native_lanes_on_one_instance_stay_within_the_block_event_budget() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xf101));
+        let ramp = serde_json::json!([
+            {"at": {"type": "absolute", "start": 0}, "value": 0.0, "curve": {"curve": "linear"}},
+            {"at": {"type": "absolute", "start": 4096}, "value": 1.0, "curve": {"curve": "linear"}}
+        ]);
+        let lanes = ["gain", "1", "2"]
+            .iter()
+            .enumerate()
+            .map(|(n, param)| {
+                lane(
+                    0xf110 + n as u128,
+                    instance,
+                    "vst3",
+                    SANDBOX_GAIN,
+                    param,
+                    "foreign",
+                    ramp.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let track = Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0xf102)),
+            TrackKind::Audio,
+            "Native lanes",
+            Vec::new(),
+            vec![sandbox_effect(instance)],
+            lanes,
+            TrackMixState::default(),
+        );
+        let project =
+            Project::new(meta(0xf103), vec![track], MixerState::default(), Vec::new()).unwrap();
+        let graph = GraphCompiler::new()
+            .with_disabled_backends(DisabledPluginBackends::NONE)
+            .compile(&project, &PlaybackMedia::new(), 0)
+            .unwrap();
+        assert_eq!(graph.tracks[0].automation.len(), 3);
+        let chain = Arc::clone(sandbox_chain(&graph.tracks[0].processors[0]));
+        let lost_before = chain.input_event_diagnostics().lost_blocks;
+        for block in 0..4_u64 {
+            let mut output = vec![0.0; 256];
+            graph
+                .render_offline_block_checked(block * 128, &mut output)
+                .unwrap();
+            let events = chain.published_parameter_events_for_test();
+            assert!(
+                events.len() <= float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS,
+                "{} events",
+                events.len()
+            );
+            for parameter_id in [0, 1, 2] {
+                let last = events
+                    .iter()
+                    .filter(|event| event.parameter_id == parameter_id)
+                    .max_by_key(|event| event.sample_offset)
+                    .unwrap_or_else(|| {
+                        panic!("block {block}: no event for parameter {parameter_id}")
+                    });
+                assert_eq!(
+                    last.sample_offset, 127,
+                    "block {block}: parameter {parameter_id} must end on the block-end value"
+                );
+                let expected = (block * 128 + 127) as f64 / 4096.0;
+                assert!(
+                    (last.value - expected).abs() < 1e-9,
+                    "block {block}: parameter {parameter_id} = {} (expected {expected})",
+                    last.value
+                );
+            }
+        }
+        assert_eq!(
+            chain.input_event_diagnostics().lost_blocks,
+            lost_before,
+            "generated automation must never overflow the sandbox queue"
+        );
+    }
+
+    /// Music refuses an instance whose lanes could not all reach it each block
+    /// instead of silently dropping their points.
+    #[test]
+    fn music_refuses_native_lanes_beyond_the_per_instance_budget() {
+        let refusal = |lanes: usize| {
+            let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xf301));
+            let master = TrackId::from_uuid(uuid::Uuid::from_u128(0xf302));
+            let lanes = (0..lanes)
+                .map(|n| {
+                    lane(
+                        0xf400 + n as u128,
+                        instance,
+                        "vst3",
+                        SANDBOX_GAIN,
+                        &format!("vst3:{}", n + 1),
+                        "foreign",
+                        serde_json::json!([
+                            {"at": {"type": "absolute", "start": 0}, "value": 0.5, "curve": {"curve": "hold"}}
+                        ]),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let track = Track::from_parts(
+                TrackId::from_uuid(uuid::Uuid::from_u128(0xf303)),
+                TrackKind::Audio,
+                "Native lanes",
+                Vec::new(),
+                vec![sandbox_effect(instance)],
+                lanes,
+                TrackMixState::default(),
+            );
+            let project = Project::new(
+                meta(0xf304),
+                vec![track, Track::new(master, TrackKind::Master, "Master")],
+                MixerState::new(Some(master)),
+                Vec::new(),
+            )
+            .unwrap();
+            match GraphCompiler::new()
+                .with_disabled_backends(DisabledPluginBackends::NONE)
+                .with_semantic_music_making_profile()
+                .compile(&project, &PlaybackMedia::new(), 0)
+            {
+                Err(GraphCompileError::UnsupportedProfile { reason, .. }) => {
+                    reason.contains("native automation lanes per VST3/AU instance")
+                }
+                _ => false,
+            }
+        };
+        assert!(!refusal(MAX_MUSIC_NATIVE_LANES_PER_INSTANCE));
+        assert!(refusal(MAX_MUSIC_NATIVE_LANES_PER_INSTANCE + 1));
+    }
+
+    /// A single lane that fits keeps one sample-accurate point per frame.
+    #[test]
+    fn native_event_stride_keeps_per_frame_points_when_the_budget_allows() {
+        assert_eq!(native_automation_event_stride(1, 128), 1);
+        assert_eq!(native_automation_event_stride(0, 128), 1);
+        for lanes in 1..=MAX_MUSIC_NATIVE_LANES_PER_INSTANCE {
+            for block_frames in [1, 64, 128, 256, 441, 512, 1024] {
+                let stride = native_automation_event_stride(lanes, block_frames);
+                // Worst case: three content intervals per packet, each adding a
+                // partial stride window and an interval-end anchor.
+                let per_lane = if stride == 1 {
+                    block_frames
+                } else {
+                    block_frames.div_ceil(stride) + 2 * 3 - 1
+                };
+                assert!(
+                    lanes * per_lane <= NATIVE_AUTOMATION_EVENT_BUDGET,
+                    "lanes {lanes}, frames {block_frames}, stride {stride}"
+                );
+            }
+        }
+    }
+
+    /// A BuiltIn lane before the first sandbox on a Master that receives
+    /// latency-delayed audio follows the retained content time, like the
+    /// unstaged chain does.
+    #[test]
+    fn staged_master_prefix_automation_follows_retained_input_lag() {
+        assert_eq!(
+            staged_prefix_step_frame(true, 0) + 64,
+            staged_prefix_step_frame(true, 64)
+        );
+    }
+
+    #[test]
+    fn staged_bus_prefix_automation_follows_retained_input_lag() {
+        assert_eq!(
+            staged_prefix_step_frame(false, 0) + 64,
+            staged_prefix_step_frame(false, 64)
+        );
+    }
+
+    /// Returns the first output frame at which a 0.1 dB -> 6 dB makeup step on
+    /// the staged prefix becomes audible (a Bus output also carries the
+    /// PDC-aligned dry source, so the step is detected as an absolute rise).
+    fn staged_prefix_step_frame(master: bool, input_lag: u32) -> usize {
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(0xf201));
+        let source_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xf202));
+        let target_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xf203));
+        let compressor_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xf204));
+        let foreign_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0xf205));
+        let mut compressor = EffectInstance::new(
+            compressor_id,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.comp".into(),
+            },
+            "compressor",
+            0,
+        );
+        compressor.set_param("threshold_db".into(), 0.0);
+        compressor.set_param("ratio".into(), 1.0);
+        compressor.set_param("makeup_gain_db".into(), 0.0);
+        let step = lane(
+            0xf206,
+            compressor_id,
+            "built_in",
+            "float.comp",
+            "makeup_gain_db",
+            "compressor",
+            serde_json::json!([
+                {"at": {"type": "absolute", "start": 0}, "value": 0.1, "curve": {"curve": "hold"}},
+                {"at": {"type": "absolute", "start": 300}, "value": 6.0, "curve": {"curve": "hold"}}
+            ]),
+        );
+        let frames = 1024_u64;
+        let source = Track::from_parts(
+            source_id,
+            TrackKind::Audio,
+            "Source",
+            vec![constant_clip(0xf207, media_id, (frames * 2) as i64)],
+            Vec::new(),
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let target = Track::from_parts(
+            target_id,
+            if master {
+                TrackKind::Master
+            } else {
+                TrackKind::Bus
+            },
+            "Target",
+            Vec::new(),
+            vec![compressor, sandbox_effect(foreign_id)],
+            vec![step],
+            TrackMixState::default(),
+        );
+        let mixer = if master {
+            MixerState::new(Some(target_id))
+        } else {
+            MixerState::with_sends(
+                None,
+                vec![float_core::SendRoute {
+                    source: source_id,
+                    destination: target_id,
+                    gain: Db::UNITY,
+                    enabled: true,
+                    pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
+                }],
+            )
+        };
+        let project = Project::new(
+            meta(0xf209),
+            vec![source, target],
+            mixer,
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/prefix.wav",
+                "prefix",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+        let media = PlaybackMedia::from([(
+            media_id,
+            MediaBuffer::new(
+                Arc::<[f32]>::from(vec![0.1_f32; (frames * 2) as usize]),
+                1,
+                48_000,
+            )
+            .unwrap(),
+        )]);
+        let graph = GraphCompiler::new()
+            .with_disabled_backends(DisabledPluginBackends::NONE)
+            .compile(&project, &media, 1)
+            .unwrap();
+        let target_index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == target_id)
+            .unwrap();
+        assert!(
+            graph.tracks[target_index].staged.is_some(),
+            "prefix must be staged"
+        );
+        assert_eq!(graph.tracks[target_index].automation.len(), 1);
+        graph.tracks[target_index]
+            .input_lag
+            .store(input_lag, Ordering::Release);
+        let mut rendered = Vec::new();
+        for block in 0..(frames / 128) {
+            let mut output = vec![0.0; 256];
+            graph
+                .render_offline_block_checked(block * 128, &mut output)
+                .unwrap();
+            rendered.extend(output.as_chunks::<2>().0.iter().map(|frame| frame[0]));
+        }
+        let quiet = rendered
+            .iter()
+            .copied()
+            .find(|sample| sample.abs() > 1e-6)
+            .expect("the staged chain must become audible");
+        rendered
+            .iter()
+            .position(|sample| sample.abs() > quiet.abs() + 0.05)
+            .expect("the makeup step must become audible")
     }
 }
