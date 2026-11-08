@@ -545,6 +545,14 @@ export function constrainContextWidth(
 /** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
 export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
 
+/**
+ * Vertical chrome inside `.editor-pane` that the dock may never cover (arrangement
+ * ruler/header row and scroll gutter). This was 120px while the 53px workspace
+ * toolbar lived inside the pane; the toolbar now spans the shell in its own grid
+ * row, so counting it here would shrink the dock below its piano-roll minimum.
+ */
+export const EDITOR_PANE_RESERVED_HEIGHT = 67;
+
 export function clampBottomHeight(
   value: unknown,
   editorHeight: number,
@@ -555,7 +563,7 @@ export function clampBottomHeight(
   if (value === null || value === undefined || isNaN(num)) {
     num = 360;
   }
-  const availableHeight = editorHeight - 120;
+  const availableHeight = editorHeight - EDITOR_PANE_RESERVED_HEIGHT;
   const maxHeight = Math.max(200, availableHeight - minTimelineHeight);
   const minHeight = Math.min(maxHeight, Math.max(200, minDockHeight));
   return Math.max(minHeight, Math.min(maxHeight, num));

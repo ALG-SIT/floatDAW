@@ -45,14 +45,14 @@ describe("Layout and Reliability regression tests", () => {
     expect(clampBottomHeight(360, 800)).toBe(360);
 
     // Case 2: normal editor height, newHeight exceeds max
-    // maxHeight = max(200, (800-120) - 180) = max(200, 500) = 500
-    expect(clampBottomHeight(600, 800)).toBe(500);
+    // maxHeight = max(200, (800-67) - 180) = max(200, 553) = 553
+    expect(clampBottomHeight(600, 800)).toBe(553);
 
     // Case 3: normal editor height, newHeight below min (200px)
     expect(clampBottomHeight(100, 800)).toBe(200);
 
     // Case 4: narrow/small editor height - both min constraints apply
-    // maxHeight = max(200, (400-120) - 180) = max(200, 100) = 200
+    // maxHeight = max(200, (400-67) - 180) = max(200, 153) = 200
     // clamp: max(200, min(200, 300)) = 200
     expect(clampBottomHeight(300, 400)).toBe(200);
 
@@ -69,16 +69,18 @@ describe("Layout and Reliability regression tests", () => {
   });
 
   it("clampBottomHeight boundary: exact maximum height is preserved", () => {
-    // maxHeight = max(200, (800-120) - 180) = 500
-    expect(clampBottomHeight(500, 800)).toBe(500);
+    // maxHeight = max(200, (800-67) - 180) = 553
+    expect(clampBottomHeight(553, 800)).toBe(553);
   });
 
   it("allows the musical editor to retain note space on a short window", () => {
-    expect(clampBottomHeight(560, 680, 80)).toBe(480);
-    expect(clampBottomHeight(560, 680)).toBe(380);
-    expect(clampBottomHeight(900, 1080, 80)).toBe(880);
+    expect(clampBottomHeight(600, 680, 80)).toBe(533);
+    expect(clampBottomHeight(600, 680)).toBe(433);
+    expect(clampBottomHeight(1000, 1080, 80)).toBe(933);
     expect(clampBottomHeight(200, 960, 80, 520)).toBe(520);
-    expect(clampBottomHeight(200, 680, 80, 520)).toBe(480);
+    expect(clampBottomHeight(200, 600, 80, 520)).toBe(453);
+    // 1280x800 window: the pane below the full-width toolbar is 709px tall.
+    expect(clampBottomHeight(640, 709, 80, 520)).toBe(562);
   });
 
   it("validates localStorage persistence behavior for layout configuration", () => {
