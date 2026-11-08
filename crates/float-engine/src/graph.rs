@@ -1220,6 +1220,10 @@ pub struct PluginHealthSnapshot {
     pub raw_latency: u32,
     /// Lifetime count of missed sandbox output blocks; separate from device xruns.
     pub underruns: u64,
+    /// The plug-in's current latency differs from the latency this graph was
+    /// planned with and the graph cannot re-plan in place (Music's prepared
+    /// semantic plan). The Service recompiles to re-plan PDC, as Legacy does.
+    pub latency_replan_required: bool,
 }
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
@@ -1822,14 +1826,18 @@ impl GraphCompiler {
                         matches!(track.kind(), TrackKind::Audio | TrackKind::Midi | TrackKind::Bus | TrackKind::Master)
                             // Native VST3/AU stages publish one packet per host
                             // callback; a wrap splits only content intervals.
-                            // Retained CLAP chains keep their loop refusal.
+                            // Retained CLAP chains keep their loop refusal. A CLAP
+                            // descriptor that Legacy never hosts (unknown ID,
+                            // bypassed, or in a mixed chain) compiles to no
+                            // processor in either profile, so it cannot observe
+                            // a wrap.
                             && track.chain().iter().all(|effect| {
                                 matches!(
                                     effect.plugin_id().backend,
                                     float_core::PluginBackendKind::BuiltIn
                                         | float_core::PluginBackendKind::Vst3
                                         | float_core::PluginBackendKind::Au
-                                )
+                                ) || legacy_clap_effect_degrades(track, effect)
                             })
                             && track.automation().iter().all(|lane| {
                                 lane.state() != &AutomationLaneState::Active
@@ -1839,18 +1847,18 @@ impl GraphCompiler {
                                     // catalog/domain and static-latency validation
                                     // below still qualifies each materialized lane.
                                     || matches!(lane.target(), AutomationTarget::Plugin { plugin_id, .. } if matches!(plugin_id.backend, float_core::PluginBackendKind::Vst3 | float_core::PluginBackendKind::Au))
+                                    // A lane on a CLAP descriptor that never
+                                    // instantiates is dropped by both profiles.
+                                    || music_plugin_lane_targets_degraded_clap(track, lane.target())
                             })
-                            && track.clips().iter().all(|clip| {
-                                match &clip.content {
-                                    float_core::ClipContent::Audio(audio) => !audio.looped,
-                                    float_core::ClipContent::Midi(_) => true,
-                                }
-                            })
+                            // Looped Audio clips are a pure function of the
+                            // transport-mapped source sample (relative % source
+                            // length), exactly as unlooped clips and Legacy.
                     }))
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "loop",
-                    reason: "loop requires the Music profile with built-in, VST3 or AU processors, Audio or MIDI sources, unlooped clips and qualified parameter or own-fader/pan automation",
+                    reason: "loop requires the Music profile with built-in, VST3, AU or non-retained CLAP processors, Audio or MIDI sources and qualified parameter or own-fader/pan automation",
                 });
             }
             let mut plugin_targets = std::collections::HashSet::new();
@@ -1876,6 +1884,8 @@ impl GraphCompiler {
                     });
                 }
                 for effect in track.chain() {
+                    // Legacy never instantiates a bypassed CLAP descriptor: it is
+                    // an exact passthrough, which Music lowers identically.
                     if !effect.enabled()
                         && !(self.profile == CompileProfile::SemanticMusicMaking
                             && matches!(
@@ -1883,6 +1893,7 @@ impl GraphCompiler {
                                 float_core::PluginBackendKind::BuiltIn
                                     | float_core::PluginBackendKind::Vst3
                                     | float_core::PluginBackendKind::Au
+                                    | float_core::PluginBackendKind::Clap
                             ))
                     {
                         return Err(GraphCompileError::UnsupportedProfile {
@@ -1901,10 +1912,11 @@ impl GraphCompiler {
                                 float_core::PluginBackendKind::Vst3
                                     | float_core::PluginBackendKind::Au
                             ))
+                        // Every CLAP descriptor is admitted in Music. Hosted kinds
+                        // form the retained chain; any other descriptor degrades
+                        // with the same warning and passthrough as Legacy.
                         && !(self.profile == CompileProfile::SemanticMusicMaking
-                            && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
-                            && HostedProcessorKind::from_plugin_id(&effect.plugin_id().id)
-                                .is_some())
+                            && effect.plugin_id().backend == float_core::PluginBackendKind::Clap)
                         && !(self.profile == CompileProfile::SemanticSelfClap
                             && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
                             && effect.plugin_id().id == "dev.floatdaw.self-eq")
@@ -1916,6 +1928,7 @@ impl GraphCompiler {
                     }
                     if self.profile == CompileProfile::SemanticMusicMaking
                         && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                        && !legacy_clap_effect_degrades(track, effect)
                         && effect.params().iter().any(|(name, value)| {
                             let parameters =
                                 match HostedProcessorKind::from_plugin_id(&effect.plugin_id().id) {
@@ -2004,6 +2017,17 @@ impl GraphCompiler {
                                     && !track_active_lane_seen;
                                 track_active_lane_seen = true;
                                 valid
+                            }
+                            AutomationTarget::Plugin { .. }
+                                if self.profile == CompileProfile::SemanticMusicMaking
+                                    && music_plugin_lane_targets_degraded_clap(
+                                        track,
+                                        lane.target(),
+                                    ) =>
+                            {
+                                // Legacy compiles no lane for a processor that never
+                                // instantiates; Music drops it identically.
+                                true
                             }
                             AutomationTarget::Plugin {
                                 instance_id,
@@ -2138,11 +2162,14 @@ impl GraphCompiler {
                     track_active_lane_seen = true;
                 }
             }
-            if project
-                .mixer()
-                .sends()
-                .iter()
-                .any(|send| send.source_output.is_some() || send.destination_input.is_some())
+            // Music compiles plugin port routes through the same staged route
+            // taps as Legacy and adopts Legacy's route-aware delay plan.
+            if self.profile != CompileProfile::SemanticMusicMaking
+                && project
+                    .mixer()
+                    .sends()
+                    .iter()
+                    .any(|send| send.source_output.is_some() || send.destination_input.is_some())
             {
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "plugin port route",
@@ -2296,10 +2323,10 @@ impl GraphCompiler {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         match effect.plugin_id().backend {
                             float_core::PluginBackendKind::Vst3 => {
-                                validate_music_vst3_chain(&chain, track.kind(), effect.enabled())?
+                                validate_music_vst3_chain(&chain, track.kind())?
                             }
                             float_core::PluginBackendKind::Au => {
-                                validate_music_au_chain(&chain, track.kind(), effect.enabled())?
+                                validate_music_au_chain(&chain, track.kind())?
                             }
                             _ => {}
                         }
@@ -2419,7 +2446,7 @@ impl GraphCompiler {
                             continue;
                         };
                         if self.profile == CompileProfile::SemanticMusicMaking {
-                            validate_music_vst3_chain(&chain, track.kind(), effect.enabled())?;
+                            validate_music_vst3_chain(&chain, track.kind())?;
                         }
                         let reflected = effect.state_ref().map(|state_ref| state_ref.hash.clone());
                         if let Some(state) = state.as_deref() {
@@ -2608,7 +2635,7 @@ impl GraphCompiler {
                         continue;
                     };
                     if self.profile == CompileProfile::SemanticMusicMaking {
-                        validate_music_au_chain(&chain, track.kind(), effect.enabled())?;
+                        validate_music_au_chain(&chain, track.kind())?;
                     }
                     if self.offline_rendering
                         && let Some(code) =
@@ -2876,10 +2903,12 @@ impl GraphCompiler {
                         ..
                     } = lane.target()
                     {
+                        // A processor that degraded with a warning has no lane in
+                        // Legacy either (`continue` below), so it is not refused.
                         let valid = processors
                             .iter()
                             .find(|p| p.instance_id == *instance_id)
-                            .is_some_and(|p| {
+                            .is_none_or(|p| {
                                 lane.points().iter().all(|point| {
                                     p.music_parameter_value_is_safe(param_id, point.value)
                                 })
@@ -3431,7 +3460,13 @@ impl GraphCompiler {
             }
         }
         let semantic_bundle = if self.profile != CompileProfile::LegacyCompatible {
-            Some(compile_semantic_bundle(project, &tracks, self.profile)?)
+            Some(compile_semantic_bundle(
+                project,
+                &tracks,
+                &sends,
+                &port_routes,
+                self.profile,
+            )?)
         } else {
             None
         };
@@ -3579,130 +3614,301 @@ fn external_midi_processor_indices(processors: &[CompiledProcessor]) -> Vec<usiz
 fn validate_music_vst3_chain(
     chain: &SandboxGainChain,
     track_kind: TrackKind,
-    enabled: bool,
 ) -> Result<(), GraphCompileError> {
-    if !enabled && chain.is_instrument() {
-        return Err(GraphCompileError::UnsupportedProfile {
-            feature: "bypassed VST3 instrument",
-            reason: "Music foreign bypass is qualified only for effects",
-        });
-    }
+    // A disabled instrument is accepted like a disabled effect: the shared
+    // staged renderer skips it exactly as Legacy does (no events, no bypass
+    // delay, buses zeroed) and passes the instrument-less MIDI plane through.
     if !chain.is_cross_process() {
         return Err(GraphCompileError::UnsupportedProfile {
             feature: "VST3 sandbox",
             reason: "Music VST3 requires an isolated child process",
         });
     }
-    use float_plugin_sandbox::SandboxBusRole;
-    let valid_main = |bus: &&float_plugin_sandbox::SandboxBusDescriptor| {
-        bus.index == 0 && bus.channels == 2 && bus.role == SandboxBusRole::Main
-    };
-    let inputs = chain
-        .input_bus_descriptors()
-        .iter()
-        .filter(|bus| bus.active)
-        .collect::<Vec<_>>();
-    let outputs = chain
-        .output_bus_descriptors()
-        .iter()
-        .filter(|bus| bus.active)
-        .collect::<Vec<_>>();
-    let valid_inputs = if chain.is_instrument() {
-        track_kind == TrackKind::Midi
-            && chain.accepts_midi()
-            && (inputs.is_empty() || (inputs.len() == 1 && valid_main(&inputs[0])))
-    } else {
-        inputs.len() == 1 && valid_main(&inputs[0])
-    };
-    if !valid_inputs || outputs.len() != 1 || !valid_main(&outputs[0]) {
+    if !music_foreign_bus_layout_is_valid(chain, track_kind) {
         return Err(GraphCompileError::UnsupportedProfile {
             feature: "VST3 bus layout",
-            reason: "Music VST3 requires one stereo main output and a stereo main input, or no input for a MIDI instrument",
+            reason: "Music VST3 requires one stereo main output and a stereo main input, or no input for a MIDI instrument, plus optional auxiliary buses",
         });
     }
     Ok(())
 }
 
+/// Main element zero carries the track chain. The shared staged renderer is
+/// Legacy's: it takes the first active main-role bus as the chain bus, feeds a
+/// mono main input from the left plane channel and duplicates a mono main
+/// output to both plane channels. Every other active bus, whatever role the
+/// adapter reports (Kontakt reports all sixteen outputs as main), is an
+/// auxiliary/sidechain port: unrouted inputs receive silence and unrouted
+/// outputs are not mixed, exactly as in Legacy.
+fn music_foreign_bus_layout_is_valid(chain: &SandboxGainChain, track_kind: TrackKind) -> bool {
+    use float_plugin_sandbox::{SandboxBusDescriptor, SandboxBusRole};
+    let valid = |buses: &[SandboxBusDescriptor], main_required: bool| {
+        let active = buses.iter().filter(|bus| bus.active).collect::<Vec<_>>();
+        let first_main = active.iter().find(|bus| bus.role == SandboxBusRole::Main);
+        let main_ok = match first_main {
+            Some(main) => main.index == 0 && (1..=2).contains(&main.channels),
+            None => !main_required,
+        };
+        main_ok
+            && active
+                .iter()
+                .all(|bus| bus.index == 0 || (1..=64).contains(&bus.channels))
+            // Bus zero is the chain bus only when it is that main bus.
+            && active
+                .iter()
+                .all(|bus| bus.index != 0 || bus.role == SandboxBusRole::Main)
+    };
+    let input_ok = if chain.is_instrument() {
+        track_kind == TrackKind::Midi
+            && chain.accepts_midi()
+            && valid(chain.input_bus_descriptors(), false)
+    } else {
+        valid(chain.input_bus_descriptors(), true)
+    };
+    input_ok && valid(chain.output_bus_descriptors(), true)
+}
+
 fn validate_music_au_chain(
     chain: &SandboxGainChain,
     track_kind: TrackKind,
-    enabled: bool,
 ) -> Result<(), GraphCompileError> {
-    if !enabled && chain.is_instrument() {
-        return Err(GraphCompileError::UnsupportedProfile {
-            feature: "bypassed AU instrument",
-            reason: "Music foreign bypass is qualified only for effects",
-        });
-    }
-    use float_plugin_sandbox::{SandboxBusDescriptor, SandboxBusRole};
-    if chain.dynamic_latency_samples() != chain.latency_samples() {
-        return Err(GraphCompileError::UnsupportedProfile {
-            feature: "AU dynamic latency",
-            reason: "Music AU requires the prepared READY latency to remain stable",
-        });
-    }
+    // A disabled instrument is Legacy's skip; see `validate_music_vst3_chain`.
+    // A latency that moved after READY (for example after the persisted state
+    // was restored) is the plug-in's current latency. The processor latency
+    // and the semantic plan are both taken from it at compile time, exactly as
+    // Legacy plans PDC; later changes are re-planned by the Service.
     if !chain.is_cross_process() {
         return Err(GraphCompileError::UnsupportedProfile {
             feature: "AU sandbox",
             reason: "Music AU requires an isolated child process",
         });
     }
-    let inputs: Vec<_> = chain
-        .input_bus_descriptors()
-        .iter()
-        .filter(|bus| bus.active)
-        .collect();
-    let outputs: Vec<_> = chain
-        .output_bus_descriptors()
-        .iter()
-        .filter(|bus| bus.active)
-        .collect();
-    let main = |bus: &&SandboxBusDescriptor| {
-        bus.index == 0 && bus.channels == 2 && bus.role == SandboxBusRole::Main
-    };
-    let input_ok = if chain.is_instrument() {
-        track_kind == TrackKind::Midi
-            && chain.accepts_midi()
-            && (inputs.is_empty() || (inputs.len() == 1 && main(&inputs[0])))
-    } else {
-        inputs.len() == 1 && main(&inputs[0])
-    };
     // The AU stereo stage renders main element zero. Native AUs such as Apple's
-    // DLS also advertise auxiliary outputs; these are deliberately unconnected.
-    // Explicit output-port routes remain rejected by the Music profile.
-    let output_ok = outputs.iter().filter(|bus| main(bus)).count() == 1
-        && outputs.iter().all(|bus| {
-            main(bus)
-                || (bus.index > 0 && bus.channels == 2 && bus.role == SandboxBusRole::Auxiliary)
-        });
-    if !input_ok || !output_ok {
+    // DLS also advertise auxiliary outputs, and effects may expose sidechain
+    // inputs; unrouted ones stay unconnected, routed ones use Legacy port routes.
+    if !music_foreign_bus_layout_is_valid(chain, track_kind) {
         return Err(GraphCompileError::UnsupportedProfile {
             feature: "AU bus layout",
-            reason: "Music AU requires stereo main element zero, no sidechain inputs, and only unconnected stereo auxiliary outputs",
+            reason: "Music AU requires stereo main element zero plus optional auxiliary or sidechain elements",
         });
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod music_foreign_bus_layout_tests {
+    use super::{TrackKind, music_foreign_bus_layout_is_valid};
+    use float_plugin_sandbox::{
+        SandboxBusDescriptor, SandboxBusDirection, SandboxBusRole, SandboxGainChain,
+    };
+
+    fn bus(
+        direction: SandboxBusDirection,
+        index: u32,
+        role: SandboxBusRole,
+        channels: u32,
+    ) -> SandboxBusDescriptor {
+        SandboxBusDescriptor {
+            index,
+            direction,
+            role,
+            channels,
+            active: true,
+            name: format!("bus {index}"),
+        }
+    }
+
+    fn chain(
+        inputs: Vec<SandboxBusDescriptor>,
+        outputs: Vec<SandboxBusDescriptor>,
+        instrument: bool,
+    ) -> SandboxGainChain {
+        SandboxGainChain::local_fallback(0).with_reported_layout_for_test(
+            inputs,
+            outputs,
+            instrument,
+            instrument,
+            Vec::new(),
+        )
+    }
+
+    use SandboxBusDirection::{Input, Output};
+    use SandboxBusRole::{Auxiliary, Main, Sidechain};
+
+    #[test]
+    fn instrument_reporting_every_output_as_main_uses_bus_zero_like_legacy() {
+        // Kontakt 8 VST3: sixteen stereo outputs, every one reported as main.
+        let outputs = (0..16).map(|index| bus(Output, index, Main, 2)).collect();
+        let kontakt = chain(Vec::new(), outputs, true);
+        assert!(music_foreign_bus_layout_is_valid(&kontakt, TrackKind::Midi));
+        assert!(!music_foreign_bus_layout_is_valid(
+            &kontakt,
+            TrackKind::Audio
+        ));
+    }
+
+    #[test]
+    fn mono_main_effect_is_adapted_like_legacy() {
+        // Mono AU effect: the staged renderer feeds the left plane channel and
+        // duplicates the mono output, exactly as Legacy renders it.
+        let mono = chain(
+            vec![bus(Input, 0, Main, 1)],
+            vec![bus(Output, 0, Main, 1)],
+            false,
+        );
+        assert!(music_foreign_bus_layout_is_valid(&mono, TrackKind::Audio));
+        let mono_sidechain = chain(
+            vec![bus(Input, 0, Main, 1), bus(Input, 1, Sidechain, 1)],
+            vec![bus(Output, 0, Main, 2), bus(Output, 1, Auxiliary, 2)],
+            false,
+        );
+        assert!(music_foreign_bus_layout_is_valid(
+            &mono_sidechain,
+            TrackKind::Audio
+        ));
+    }
+
+    #[test]
+    fn chain_bus_must_be_the_first_main_bus_at_index_zero() {
+        // Legacy would render bus 1 (the first main) while Music plans bus 0.
+        let shifted = chain(
+            vec![bus(Input, 0, Sidechain, 2), bus(Input, 1, Main, 2)],
+            vec![bus(Output, 0, Main, 2)],
+            false,
+        );
+        assert!(!music_foreign_bus_layout_is_valid(
+            &shifted,
+            TrackKind::Audio
+        ));
+        let no_main_output = chain(
+            vec![bus(Input, 0, Main, 2)],
+            vec![bus(Output, 0, Auxiliary, 2)],
+            false,
+        );
+        assert!(!music_foreign_bus_layout_is_valid(
+            &no_main_output,
+            TrackKind::Audio
+        ));
+        let effect_without_input = chain(Vec::new(), vec![bus(Output, 0, Main, 2)], false);
+        assert!(!music_foreign_bus_layout_is_valid(
+            &effect_without_input,
+            TrackKind::Audio
+        ));
+        let surround = chain(
+            vec![bus(Input, 0, Main, 6)],
+            vec![bus(Output, 0, Main, 6)],
+            false,
+        );
+        assert!(!music_foreign_bus_layout_is_valid(
+            &surround,
+            TrackKind::Audio
+        ));
+    }
+
+    fn processor(chain: SandboxGainChain) -> super::CompiledProcessor {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        super::CompiledProcessor {
+            bypass_delay: None,
+            instance_id: float_core::InstanceId::from_uuid(uuid::Uuid::from_u128(0x0200_0a01)),
+            plugin_id: "aumu:Sant:SpFi".to_owned(),
+            latency_samples: AtomicU32::new(0),
+            bypassed: AtomicBool::new(false),
+            processor: super::CompiledProcessorKind::SandboxGain(std::sync::Arc::new(chain)),
+            timeline_midi_ledger: None,
+            meter: None,
+            previewed: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn au_instrument_plain_parameter_lane_is_accepted_like_legacy() {
+        use float_plugin_sandbox::{SandboxParameterDomain, SandboxParameterInfo};
+        // Spitfire's AU "Dynamics" (ID 20) as reported by the native AU child.
+        let dynamics = |read_only: bool| SandboxParameterInfo {
+            value_domain: SandboxParameterDomain::Plain,
+            native_flags: Some(3_399_483_408),
+            automatable: true,
+            read_only,
+            can_ramp: true,
+            id: 20,
+            name: "Dynamics".into(),
+            step_count: 0,
+            default_value: 1.0,
+            default_plain: 1.0,
+            unit: String::new(),
+            min_plain: 0.0,
+            max_plain: 1.0,
+        };
+        let instrument = |parameter| {
+            processor(
+                SandboxGainChain::local_fallback(0).with_reported_layout_for_test(
+                    Vec::new(),
+                    vec![bus(Output, 0, Main, 2)],
+                    true,
+                    true,
+                    vec![parameter],
+                ),
+            )
+        };
+        let spitfire = instrument(dynamics(false));
+        assert!(spitfire.music_parameter_value_is_safe("20", 0.6299));
+        assert!(spitfire.music_parameter_value_is_safe("au:20", 0.7874));
+        // Outside the actual domain, wrong format, unknown or read-only stay refused.
+        assert!(!spitfire.music_parameter_value_is_safe("20", 1.5));
+        assert!(!spitfire.music_parameter_value_is_safe("vst3:20", 0.5));
+        assert!(!spitfire.music_parameter_value_is_safe("21", 0.5));
+        assert!(!instrument(dynamics(true)).music_parameter_value_is_safe("20", 0.5));
+    }
+}
+
 fn compile_semantic_bundle(
     project: &Project,
     tracks: &[CompiledTrack],
+    sends: &[CompiledSend],
+    port_routes: &[CompiledPortRoute],
     profile: CompileProfile,
 ) -> Result<SemanticProductionBundle, GraphCompileError> {
     use crate::semantic_graph_ir::{
-        Capacity, InstanceCaps, NodeId, SampleFormat, evaluate_latency, lower_project,
+        Capacity, InstanceCaps, NodeId, SampleFormat, evaluate_latency,
+        lower_project_with_port_routes,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap as StdHashMap};
 
     let mut caps = HashMap::new();
     for track in project.tracks() {
-        if matches!(
-            profile,
-            CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
-        ) && track
-            .chain()
-            .iter()
-            .any(|effect| effect.plugin_id().backend == float_core::PluginBackendKind::Clap)
+        if profile == CompileProfile::SemanticMusicMaking {
+            // A retained chain must be exact; a CLAP descriptor Legacy never hosts
+            // is a passthrough below. Hosted processors index the retained chain in
+            // the order they were compiled.
+            let compiled = tracks.iter().find(|candidate| candidate.id == track.id());
+            let exact = compiled.is_none_or(|compiled| {
+                compiled.hosted_chain.as_ref().is_none_or(|chain| {
+                    chain.latency_samples() == 0
+                        && compiled.processors.iter().enumerate().all(|(index, processor)| {
+                            matches!(&processor.processor, CompiledProcessorKind::Hosted { chain_index, .. } if *chain_index == index)
+                                && track.chain().iter().any(|effect| {
+                                    effect.id() == processor.instance_id
+                                        && effect.enabled()
+                                        && effect.plugin_id().backend
+                                            == float_core::PluginBackendKind::Clap
+                                        && effect.plugin_id().id == processor.plugin_id
+                                        && HostedProcessorKind::from_plugin_id(&effect.plugin_id().id)
+                                            .is_some()
+                                })
+                        })
+                })
+            });
+            if !exact {
+                return Err(GraphCompileError::UnsupportedProfile {
+                    feature: "self-CLAP chain",
+                    reason: "the complete self-EQ chain must load with zero latency",
+                });
+            }
+        } else if profile == CompileProfile::SemanticSelfClap
+            && track
+                .chain()
+                .iter()
+                .any(|effect| effect.plugin_id().backend == float_core::PluginBackendKind::Clap)
         {
             let compiled = tracks.iter().find(|candidate| candidate.id == track.id());
             let exact = compiled.is_some_and(|compiled| {
@@ -3740,6 +3946,35 @@ fn compile_semantic_bundle(
                     .find(|processor| processor.instance_id == effect.id())
             });
             let Some(processor) = processor else {
+                if profile == CompileProfile::SemanticMusicMaking {
+                    // Legacy degrades a processor that cannot load (missing or
+                    // disabled plug-in, unknown or bypassed CLAP, ...) to an
+                    // exact zero-latency passthrough and reports the compile
+                    // warning. The shared renderer has no instance for it, so
+                    // the semantic model carries the same identity passthrough.
+                    // A MIDI track's first slot keeps its instrument position.
+                    let instrument_slot = track.kind() == TrackKind::Midi
+                        && track.chain().first().map(float_core::EffectInstance::id)
+                            == Some(effect.id());
+                    caps.insert(
+                        effect.id(),
+                        InstanceCaps {
+                            role: if instrument_slot {
+                                crate::semantic_graph_ir::InstanceRole::Instrument
+                            } else {
+                                crate::semantic_graph_ir::InstanceRole::Effect
+                            },
+                            input_buses: BTreeSet::from([0]),
+                            output_buses: BTreeSet::from([0]),
+                            input_channels: BTreeMap::from([(0, 2)]),
+                            output_channels: BTreeMap::from([(0, 2)]),
+                            output_latency_frames: BTreeMap::from([(0, 0)]),
+                            main_output_bus: Some(0),
+                            ..InstanceCaps::default()
+                        },
+                    );
+                    continue;
+                }
                 return Err(GraphCompileError::UnsupportedProfile {
                     feature: "compiled processor instance",
                     reason: "the strict profile requires every persisted processor to have an exact compiled instance",
@@ -3754,7 +3989,7 @@ fn compile_semantic_bundle(
                         reason: "the VST3 instance must be hosted in the sandbox",
                     });
                 };
-                validate_music_vst3_chain(chain, track.kind(), effect.enabled())?;
+                validate_music_vst3_chain(chain, track.kind())?;
             }
             if profile == CompileProfile::SemanticMusicMaking
                 && effect.plugin_id().backend == float_core::PluginBackendKind::Au
@@ -3765,9 +4000,38 @@ fn compile_semantic_bundle(
                         reason: "the AU instance must be hosted in the sandbox",
                     });
                 };
-                validate_music_au_chain(chain, track.kind(), effect.enabled())?;
+                validate_music_au_chain(chain, track.kind())?;
             }
             let latency = processor.latency_samples();
+            let mut input_buses = BTreeSet::from([0]);
+            let mut output_buses = BTreeSet::from([0]);
+            let mut input_channels = BTreeMap::from([(0, 2)]);
+            let mut output_channels = BTreeMap::from([(0, 2)]);
+            let mut output_latency_frames = BTreeMap::from([(0, u64::from(latency))]);
+            if profile == CompileProfile::SemanticMusicMaking
+                && let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+            {
+                // Declare the actual auxiliary/sidechain buses so plugin port
+                // routes resolve against real ports. Every bus of a staged
+                // sandbox shares the instance latency (one aligned FIFO each).
+                for bus in chain
+                    .input_bus_descriptors()
+                    .iter()
+                    .filter(|bus| bus.active && bus.index != 0)
+                {
+                    input_buses.insert(bus.index);
+                    input_channels.insert(bus.index, u16::try_from(bus.channels).unwrap_or(0));
+                }
+                for bus in chain
+                    .output_bus_descriptors()
+                    .iter()
+                    .filter(|bus| bus.active && bus.index != 0)
+                {
+                    output_buses.insert(bus.index);
+                    output_channels.insert(bus.index, u16::try_from(bus.channels).unwrap_or(0));
+                    output_latency_frames.insert(bus.index, u64::from(latency));
+                }
+            }
             // The semantic track chain carries stereo between nodes. A zero-input
             // instrument ignores its virtual chain input; its actual output and
             // all active buses were checked above before constructing this edge.
@@ -3783,11 +4047,11 @@ fn compile_semantic_bundle(
                         }
                         _ => crate::semantic_graph_ir::InstanceRole::Effect,
                     },
-                    input_buses: BTreeSet::from([0]),
-                    output_buses: BTreeSet::from([0]),
-                    input_channels: BTreeMap::from([(0, 2)]),
-                    output_channels: BTreeMap::from([(0, 2)]),
-                    output_latency_frames: BTreeMap::from([(0, u64::from(latency))]),
+                    input_buses,
+                    output_buses,
+                    input_channels,
+                    output_channels,
+                    output_latency_frames,
                     main_output_bus: Some(0),
                     ..InstanceCaps::default()
                 },
@@ -3800,12 +4064,20 @@ fn compile_semantic_bundle(
         max_delay_frames: u64::from(crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES as u32),
         sample_format: SampleFormat::PlanarF32,
     };
-    let graph = lower_project(project, &caps, capacity).map_err(|_| {
-        GraphCompileError::UnsupportedProfile {
-            feature: "semantic graph",
-            reason: "the production semantic compiler rejected this project",
-        }
-    })?;
+    // Music lowers exactly the plugin port routes the shared route compiler
+    // resolved; the others were dropped with a Legacy degrade warning.
+    let admitted_port_sends = (profile == CompileProfile::SemanticMusicMaking).then(|| {
+        port_routes
+            .iter()
+            .map(|route| route.send_index)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let graph =
+        lower_project_with_port_routes(project, &caps, capacity, admitted_port_sends.as_ref())
+            .map_err(|_| GraphCompileError::UnsupportedProfile {
+                feature: "semantic graph",
+                reason: "the production semantic compiler rejected this project",
+            })?;
     let latency =
         evaluate_latency(&graph, &caps).map_err(|_| GraphCompileError::UnsupportedProfile {
             feature: "semantic latency",
@@ -3892,6 +4164,28 @@ fn compile_semantic_bundle(
             reason: "semantic output latency exceeds production range",
         }
     })?;
+    let mut master_input_lag = master_input_lag;
+    let mut endpoint_lag = endpoint_lag;
+    if profile == CompileProfile::SemanticMusicMaking && !port_routes.is_empty() {
+        // A plugin port route aligns by raising the destination track's input
+        // (Legacy), whereas the semantic evaluator would delay only the target
+        // processor node. The shared renderer implements the Legacy topology, so
+        // adopt Legacy's route-aware delay plan verbatim for these graphs.
+        let master = tracks.iter().position(|track| track.id == master_id);
+        let plan = legacy_route_latency_plan(tracks, sends, port_routes, master)?;
+        for (index, track) in tracks.iter().enumerate() {
+            input_arrivals.insert(track.id, plan.inputs[index]);
+            output_lags.insert(track.id, plan.outputs[index]);
+            chain_latencies.insert(track.id, plan.chain_latencies[index]);
+        }
+        master_input_lag = plan.master_input_lag;
+        endpoint_lag = plan
+            .endpoint_lag
+            .ok_or(GraphCompileError::UnsupportedProfile {
+                feature: "semantic master output",
+                reason: "the semantic plan requires an explicit master track",
+            })?;
+    }
     let track_index: StdHashMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let instance_owner: StdHashMap<_, _> = project
         .tracks()
@@ -3945,6 +4239,95 @@ fn compile_semantic_bundle(
         master_input_lag,
         endpoint_lag,
         serial_order,
+    })
+}
+
+/// Legacy route-aware delay plan, evaluated off the RT path at compile time.
+struct LegacyRouteLatencyPlan {
+    inputs: Vec<u32>,
+    outputs: Vec<u32>,
+    chain_latencies: Vec<u32>,
+    master_input_lag: u32,
+    endpoint_lag: Option<u32>,
+}
+
+/// Mirrors the Legacy branch of [`CompiledGraph::resolve_routing_latency`]
+/// for a graph that is not yet published. Keep both in step.
+fn legacy_route_latency_plan(
+    tracks: &[CompiledTrack],
+    sends: &[CompiledSend],
+    port_routes: &[CompiledPortRoute],
+    master: Option<usize>,
+) -> Result<LegacyRouteLatencyPlan, GraphCompileError> {
+    let chain_latencies = tracks
+        .iter()
+        .map(|track| {
+            track.hosted_chain.as_ref().map_or_else(
+                || track.processors.iter().map(|p| p.latency_samples()).sum(),
+                |chain| chain.latency_samples(),
+            )
+        })
+        .collect::<Vec<u32>>();
+    let kinds = tracks.iter().map(|track| track.kind).collect::<Vec<_>>();
+    let edges = sends
+        .iter()
+        .filter(|send| send.enabled)
+        .map(|send| (send.source, send.destination))
+        .chain(
+            port_routes
+                .iter()
+                .filter(|route| route.enabled)
+                .map(|route| (route.source_track, route.destination_track)),
+        )
+        .collect::<Vec<_>>();
+    let order = crate::bus_stage::plan_track_order(&kinds, &edges)?;
+    let mut inputs = vec![0_u32; tracks.len()];
+    let mut outputs = vec![0_u32; tracks.len()];
+    for &track_index in &order {
+        let output_lag = inputs[track_index].saturating_add(chain_latencies[track_index]);
+        outputs[track_index] = output_lag;
+        for send in sends
+            .iter()
+            .filter(|send| send.enabled && send.source == track_index)
+        {
+            inputs[send.destination] = inputs[send.destination].max(output_lag);
+        }
+        for route in port_routes
+            .iter()
+            .filter(|route| route.enabled && route.source_track == track_index)
+        {
+            let source_track = &tracks[route.source_track];
+            let source_lag = match route.source {
+                RouteSource::TrackOutput { .. } => outputs[route.source_track],
+                RouteSource::Stage { processor, .. } => inputs[route.source_track]
+                    .saturating_add(chain_prefix_latency(source_track, processor + 1)),
+            };
+            let needed = match route.destination {
+                RouteDestination::TrackInput => source_lag,
+                RouteDestination::Stage { processor, .. } => source_lag.saturating_sub(
+                    chain_prefix_latency(&tracks[route.destination_track], processor),
+                ),
+            };
+            inputs[route.destination_track] = inputs[route.destination_track].max(needed);
+        }
+    }
+    let master_input_lag = outputs
+        .iter()
+        .zip(tracks)
+        .filter(|(_, track)| track.kind != TrackKind::Master)
+        .map(|(lag, _)| *lag)
+        .max()
+        .unwrap_or(0);
+    if let Some(master) = master {
+        inputs[master] = master_input_lag;
+        outputs[master] = master_input_lag.saturating_add(chain_latencies[master]);
+    }
+    Ok(LegacyRouteLatencyPlan {
+        endpoint_lag: master.map(|master| outputs[master]),
+        inputs,
+        outputs,
+        chain_latencies,
+        master_input_lag,
     })
 }
 
@@ -5234,6 +5617,7 @@ impl CompiledGraph {
                     latency_clamped: false,
                     raw_latency: 0,
                     underruns: 0,
+                    latency_replan_required: false,
                 });
             }
         }
@@ -5261,11 +5645,20 @@ impl CompiledGraph {
                         latency_clamped: is_clamped,
                         raw_latency: raw_lat,
                         underruns: chain.underrun_count(),
+                        latency_replan_required: false,
                     });
                     let current_lat = processor.latency_samples.load(Ordering::Acquire);
                     let dynamic_lat = sandbox_latency(chain, self.block_frames);
                     if current_lat != dynamic_lat {
-                        latency_updates.push((processor, dynamic_lat));
+                        if self.semantic_bundle.is_some() {
+                            // The prepared semantic plan is immutable; an in-place
+                            // update could only be rolled back. Ask for a re-plan.
+                            if let Some(snapshot) = health.last_mut() {
+                                snapshot.latency_replan_required = true;
+                            }
+                        } else {
+                            latency_updates.push((processor, dynamic_lat));
+                        }
                     }
                 }
             }
@@ -5288,6 +5681,36 @@ impl CompiledGraph {
             }
         }
         health
+    }
+
+    /// Whether `instance` is a bypassed processor that Music keeps running with
+    /// its wet output discarded (a fixed-latency dry path renders instead).
+    /// Legacy never runs such a processor, so its failures are not render failures.
+    pub(crate) fn processor_output_discarded(&self, instance: InstanceId) -> bool {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .any(|processor| {
+                processor.instance_id == instance
+                    && processor.is_bypassed()
+                    && processor.bypass_delay.is_some()
+            })
+    }
+
+    /// Moves one sandbox's published dynamic latency for latency re-plan tests.
+    #[doc(hidden)]
+    pub fn add_sandbox_child_delay_for_test(&self, instance_id: InstanceId, frames: u32) -> bool {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if processor.instance_id == instance_id
+                    && let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                {
+                    chain.add_child_delay_for_test(frames);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Kills one sandbox child process for crash-containment regression tests.
@@ -8143,7 +8566,9 @@ impl CompiledGraph {
                                 Ok(float_plugin_sandbox::SandboxOfflineBlockOutcome::Ready(block)
                                     | float_plugin_sandbox::SandboxOfflineBlockOutcome::Priming(block)) => (block, false),
                                 Err(_) => {
-                                    first_failure.get_or_insert(track.processors[stage.processor].instance_id);
+                                    if !continuous_bypass {
+                                        first_failure.get_or_insert(track.processors[stage.processor].instance_id);
+                                    }
                                     for bus in &stage.outputs {
                                         for frame in 0..bus.frames() {
                                             store(bus.left(), frame, 0.0);
@@ -8207,8 +8632,13 @@ impl CompiledGraph {
                                 | float_plugin_sandbox::SandboxOfflineBlockOutcome::Priming(block),
                             ) => (block, false),
                             Err(_) => {
-                                first_failure
-                                    .get_or_insert(track.processors[stage.processor].instance_id);
+                                // A continuously bypassed stage renders only its
+                                // delayed dry path; Legacy never runs it at all.
+                                if !continuous_bypass {
+                                    first_failure.get_or_insert(
+                                        track.processors[stage.processor].instance_id,
+                                    );
+                                }
                                 for bus in &stage.outputs {
                                     for frame in 0..bus.frames() {
                                         store(bus.left(), frame, 0.0);
@@ -9518,6 +9948,49 @@ fn music_fixed_bounds(
         }
         _ => None,
     }
+}
+
+/// Whether the shared compiler never hosts this CLAP descriptor.
+///
+/// Only an enabled built-in self-CLAP kind on a track whose enabled chain is
+/// entirely such kinds forms a retained chain. Every other CLAP descriptor is
+/// skipped (bypassed) or degraded with a compile warning, leaving an exact
+/// passthrough; this is the Legacy behaviour Music preserves.
+fn legacy_clap_effect_degrades(
+    track: &float_core::Track,
+    effect: &float_core::EffectInstance,
+) -> bool {
+    effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+        && (!effect.enabled()
+            || HostedProcessorKind::from_plugin_id(&effect.plugin_id().id).is_none()
+            || !track
+                .chain()
+                .iter()
+                .filter(|candidate| candidate.enabled())
+                .all(|candidate| {
+                    candidate.plugin_id().backend == float_core::PluginBackendKind::Clap
+                        && HostedProcessorKind::from_plugin_id(&candidate.plugin_id().id).is_some()
+                }))
+}
+
+fn music_plugin_lane_targets_degraded_clap(
+    track: &float_core::Track,
+    target: &AutomationTarget,
+) -> bool {
+    let AutomationTarget::Plugin {
+        instance_id,
+        plugin_id,
+        ..
+    } = target
+    else {
+        return false;
+    };
+    plugin_id.backend == float_core::PluginBackendKind::Clap
+        && track.chain().iter().any(|effect| {
+            effect.id() == *instance_id
+                && effect.plugin_id() == plugin_id
+                && legacy_clap_effect_degrades(track, effect)
+        })
 }
 
 fn music_builtin_automation_parameter_is_safe(plugin: &str, parameter: &str) -> bool {
@@ -11246,9 +11719,9 @@ impl CompiledProcessor {
                         use float_plugin_sandbox::SandboxParameterDomain;
                         let domain_matches = match p.value_domain {
                             SandboxParameterDomain::Normalized => !parameter.starts_with("au:"),
-                            SandboxParameterDomain::Plain => {
-                                !parameter.starts_with("vst3:") && !chain.accepts_midi()
-                            }
+                            // AU instruments take plain values like AU effects; the
+                            // shared child applies both through AudioUnitSetParameter.
+                            SandboxParameterDomain::Plain => !parameter.starts_with("vst3:"),
                             SandboxParameterDomain::Unknown => false,
                         };
                         domain_matches
@@ -12063,6 +12536,8 @@ struct CompiledPortRoute {
     uncompensated: AtomicBool,
     /// Instance named by the warning emitted for this route.
     warning_instance: InstanceId,
+    /// Index of the persisted send in `project.mixer().sends()`.
+    send_index: usize,
 }
 
 /// Resolves sends with plug-in bus endpoints against the compiled stages.
@@ -12076,11 +12551,12 @@ fn compile_port_routes(
     warnings: &mut Vec<GraphCompileWarning>,
 ) -> Vec<CompiledPortRoute> {
     let mut routes = Vec::new();
-    for send in project
+    for (send_index, send) in project
         .mixer()
         .sends()
         .iter()
-        .filter(|send| send.source_output.is_some() || send.destination_input.is_some())
+        .enumerate()
+        .filter(|(_, send)| send.source_output.is_some() || send.destination_input.is_some())
     {
         let warning_instance = send
             .source_output
@@ -12173,6 +12649,7 @@ fn compile_port_routes(
             ),
             uncompensated: AtomicBool::new(false),
             warning_instance,
+            send_index,
         });
     }
     routes

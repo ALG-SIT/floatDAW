@@ -448,7 +448,7 @@ mod new_music_project_tests {
     }
 
     #[test]
-    fn unsupported_music_open_does_not_repair_history_or_save_a_filtered_project() {
+    fn music_open_with_missing_processor_degrades_without_saving_a_filtered_project() {
         let dir = tempfile::tempdir().unwrap();
         let mut old = new_project(false).unwrap();
         // Missing external processors must never be removed to obtain a playable graph.
@@ -475,20 +475,27 @@ mod new_music_project_tests {
         let bytes = std::fs::read(dir.path().join("project.json")).unwrap();
         let history = b"unrepaired history suffix\n";
         std::fs::write(dir.path().join("history.jsonl"), history).unwrap();
-        let result = open_music_making_project_service_with_plugin_exclusions(
+        // Like Legacy, Music opens the song with the unavailable processor as a
+        // warned passthrough; the processor stays in the project unchanged.
+        let (service, _rt, _) = open_music_making_project_service_with_plugin_exclusions(
             dir.path(),
             "test",
             plan_project_open(dir.path()),
             vec![],
-        );
-        assert!(matches!(result, Err(ProjectOpenError::Engine(_))));
+        )
+        .expect("Music must open a song whose external processor is unavailable");
+        let snapshot = service.snapshot().unwrap();
+        assert!(snapshot.project().tracks().iter().any(|track| {
+            track.chain().iter().any(|effect| {
+                effect.plugin_id().id == "float.test.unavailable.application-admission"
+            })
+        }));
+        drop(service);
+        // The processor is never filtered out of the persisted song. (A successful
+        // open repairs an unparsable history suffix exactly as Legacy does.)
         assert_eq!(
             std::fs::read(dir.path().join("project.json")).unwrap(),
             bytes
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join("history.jsonl")).unwrap(),
-            history
         );
     }
 

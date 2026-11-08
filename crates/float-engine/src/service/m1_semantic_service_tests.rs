@@ -3032,76 +3032,72 @@ fn music_bypass_freezes_eq_state_and_reenable_resumes_it() {
 }
 
 #[test]
-fn music_bypass_batch_with_foreign_processor_is_atomic() {
-    let dir = tempfile::tempdir().unwrap();
-    let (project, media, track, _, _) = production_fixture(false);
-    let builtin = project.tracks()[0].chain()[0].id();
-    let foreign = InstanceId::from_uuid(uuid::Uuid::from_u128(0xbe02));
-    let mut service = EngineService::new_music_making_with_plugin_exclusions(
-        CommandBus::new(project),
-        media,
-        16,
-        dir.path(),
-        vec![],
-    )
-    .unwrap();
-    let revision = service.bus.revision();
-    let before =
-        float_persist::serialize_project_json(service.project(), revision, "test").unwrap();
-    let history = service.bus.history().to_vec();
-    let cursor = service.bus.history_cursor();
-    let graph = service.runtime.published_graph_for_test();
-    let audio = service.render_current(0, 1024).unwrap().samples;
-    let result = service.apply_batch(
-        Batch::new(
-            "unsupported bypass",
-            vec![
-                Command::SetEffectEnabled(float_core::SetEffectEnabled {
-                    instance: builtin,
-                    enabled: false,
-                }),
-                Command::InsertEffect(float_core::InsertEffect {
-                    track,
-                    instance: foreign,
-                    plugin_id: "clap:dev.floatdaw.self-eq".into(),
-                    at: 1,
-                }),
-                Command::SetEffectEnabled(float_core::SetEffectEnabled {
-                    instance: foreign,
-                    enabled: false,
-                }),
-            ],
-        ),
-        service_user_context(
-            1,
-            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64),
-        )
-        .with_confirmation(true),
-    );
-    assert!(
-        matches!(
-            result,
-            Err(EngineServiceError::Graph(
-                GraphCompileError::UnsupportedProfile {
-                    feature: "bypassed processor",
-                    ..
-                }
-            ))
-        ),
-        "{result:?}"
-    );
-    assert_eq!(service.bus.revision(), revision);
+fn music_bypass_batch_with_foreign_processor_matches_legacy() {
+    // A bypassed CLAP descriptor is never instantiated by Legacy (an exact
+    // passthrough), and a self-EQ inserted into a mixed built-in chain degrades
+    // with a warning. Music must admit the same batch and render the same PCM.
+    let mut renders = Vec::new();
+    for music in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, media, track, _, _) = production_fixture(false);
+        let builtin = project.tracks()[0].chain()[0].id();
+        let foreign = InstanceId::from_uuid(uuid::Uuid::from_u128(0xbe02));
+        let mut service = if music {
+            EngineService::new_music_making_with_plugin_exclusions(
+                CommandBus::new(project),
+                media,
+                16,
+                dir.path(),
+                vec![],
+            )
+        } else {
+            EngineService::new_with_plugin_exclusions(
+                CommandBus::new(project),
+                media,
+                16,
+                dir.path(),
+                vec![],
+            )
+        }
+        .unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "bypass with foreign",
+                    vec![
+                        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                            instance: builtin,
+                            enabled: false,
+                        }),
+                        Command::InsertEffect(float_core::InsertEffect {
+                            track,
+                            instance: foreign,
+                            plugin_id: "clap:dev.floatdaw.self-eq".into(),
+                            at: 1,
+                        }),
+                        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                            instance: foreign,
+                            enabled: false,
+                        }),
+                    ],
+                ),
+                service_user_context(
+                    1,
+                    CommandPolicy::for_level(
+                        PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                        64,
+                    ),
+                )
+                .with_confirmation(true),
+            )
+            .unwrap_or_else(|error| panic!("music={music}: {error:?}"));
+        renders.push(service.render_current(0, 1024).unwrap().samples);
+    }
+    assert!(renders[0].iter().any(|sample| *sample != 0.0));
     assert_eq!(
-        float_persist::serialize_project_json(service.project(), revision, "test").unwrap(),
-        before
+        renders[1].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        renders[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
-    assert_eq!(service.bus.history(), history);
-    assert_eq!(service.bus.history_cursor(), cursor);
-    assert!(std::ptr::eq(
-        &*graph,
-        &*service.runtime.published_graph_for_test()
-    ));
-    assert_eq!(service.render_current(0, 1024).unwrap().samples, audio);
 }
 
 #[test]

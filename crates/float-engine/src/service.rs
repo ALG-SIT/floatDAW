@@ -2039,6 +2039,7 @@ fn prepare_offline_processors(
             (inputs, outputs)
         })
         .collect::<Vec<_>>();
+    let mut abandoned = vec![false; pending.len()];
     let started = Instant::now();
     let mut next_block = started;
     // Children whose file-read and CPU counters are readable extend the
@@ -2074,18 +2075,38 @@ fn prepare_offline_processors(
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
-        for ((instance, chain), (inputs, outputs)) in pending.iter().zip(&mut buffers) {
+        for (((instance, chain), (inputs, outputs)), abandoned) in
+            pending.iter().zip(&mut buffers).zip(&mut abandoned)
+        {
             if cancelled.load(Ordering::Acquire) {
                 return Err(EngineServiceError::ExportCancelled);
             }
+            if *abandoned {
+                continue;
+            }
+            // Music keeps a bypassed instance running with its wet output
+            // discarded; Legacy never runs it. Its failure therefore must not
+            // stop a render Legacy completes: stop warming it instead.
+            let discarded = graph.processor_output_discarded(*instance);
             if chain.health() != float_plugin_sandbox::PluginHealth::Available {
+                if discarded {
+                    *abandoned = true;
+                    continue;
+                }
                 return Err(EngineServiceError::OfflinePluginNotReady(*instance));
             }
             // Only silent buses; no project MIDI/automation, note chasing or
             // timeline advance. Child main threads keep pumping independently.
-            chain
+            if chain
                 .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
-                .map_err(|_| EngineServiceError::OfflinePluginProcessingFailed(*instance))?;
+                .is_err()
+            {
+                if discarded {
+                    *abandoned = true;
+                    continue;
+                }
+                return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
+            }
         }
         next_block += Duration::from_secs_f64(frames as f64 / f64::from(sample_rate));
         // Never catch up in a burst after a slow vendor call.
@@ -2111,9 +2132,11 @@ fn prepare_offline_processors(
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
-        chain
-            .rebase_offline_render_after_warmup()
-            .map_err(|_| EngineServiceError::OfflinePluginNotReady(*instance))?;
+        if chain.rebase_offline_render_after_warmup().is_err()
+            && !graph.processor_output_discarded(*instance)
+        {
+            return Err(EngineServiceError::OfflinePluginNotReady(*instance));
+        }
     }
     // Retain actual Arcs, not pointer addresses which could be recycled. State/
     // parameter changes creating a new child require a fresh settling phase.
@@ -4045,6 +4068,36 @@ impl EngineService {
             self.notify_revision();
         }
         Ok(())
+    }
+
+    /// Re-plans PDC after a Music plug-in's latency moved since compilation.
+    ///
+    /// Legacy updates its delay plan in place when plug-in health is polled.
+    /// Music's prepared semantic plan is immutable (and the shared staged
+    /// renderer isolates a stage whose latency differs from its plan), so the
+    /// unchanged project is recompiled reusing every live instance and published
+    /// at the next callback boundary. No project state, history or capture is
+    /// written. Returns whether a re-planned graph was published.
+    pub fn replan_music_latency_if_needed(&mut self) -> Result<bool, EngineServiceError> {
+        if !self.compiler.is_music_making_profile()
+            || !self
+                .runtime
+                .plugin_health()
+                .iter()
+                .any(|health| health.latency_replan_required)
+        {
+            return Ok(false);
+        }
+        let project = self.bus.project().clone();
+        let publication = self.runtime.begin_publication(&project)?;
+        let pool = self.runtime.publication_pool(&publication, &project);
+        let graph =
+            self.compiler
+                .compile_reusing(&project, &self.media, self.next_generation, &pool)?;
+        Self::register_graph_instruments(&mut self.bus, &project, &graph);
+        self.runtime.publish_reserved(publication, graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(true)
     }
 
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
@@ -12462,11 +12515,21 @@ fn service_thread_loop(
     let mut pending_capture = None;
     let mut project_edits_frozen = false;
     let mut project_writes_sealed = false;
+    let mut latency_checked = Instant::now();
     loop {
         if let Some(result) = capture_worker.poll()
             && let Some(pending) = pending_capture.take()
         {
             finish_plugin_capture(&mut service, pending, result);
+        }
+        // Music re-plans a moved plug-in latency at a publication boundary, at
+        // most twice a second, and never during a capture or handoff freeze.
+        if !project_edits_frozen
+            && pending_capture.is_none()
+            && latency_checked.elapsed() >= Duration::from_millis(500)
+        {
+            latency_checked = Instant::now();
+            let _ = service.replan_music_latency_if_needed();
         }
         let request = match requests.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => request,

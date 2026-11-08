@@ -342,11 +342,12 @@ fn music_foreign_clap_adoption_history_save_reopen_and_atomic_refusal() {
                     track,
                     name: "must not commit".into(),
                 }),
-                Command::InsertEffect(float_core::InsertEffect {
-                    track,
-                    instance: InstanceId::from_uuid(uuid::Uuid::from_u128(0xf020)),
-                    plugin_id: "clap:org.example.unsupported".into(),
-                    at: 1,
+                // An unknown CLAP descriptor now degrades like Legacy; a cycle
+                // over the retained self-CLAP chain remains unsupported.
+                Command::SetLoopRegion(float_core::SetLoopRegion {
+                    enabled: true,
+                    start_sample: 64,
+                    end_sample: 512,
                 }),
             ],
         ),
@@ -462,19 +463,26 @@ fn music_foreign_apple_au_instrument_note_on_off_state_reopen() {
     );
     drop(probe);
     let mut service = music(project, PlaybackMedia::default(), dir.path());
-    let before_bypass = service.project().clone();
-    let before_revision = service.revision();
-    let before_activation = service.activation_status();
-    let denied = service.apply_batch(
-        Batch::new("deny AU instrument bypass", vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
-            instance, enabled: false,
-        })]),
-        service_user_context(1, CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16)),
-    );
-    assert!(matches!(denied, Err(EngineServiceError::Graph(GraphCompileError::UnsupportedProfile { feature: "bypassed AU instrument", .. }))));
-    assert_eq!(service.project(), &before_bypass);
-    assert_eq!(service.revision(), before_revision);
-    assert_eq!(service.activation_status(), before_activation);
+    let peak = |slice: &[f32]| slice.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    // A disabled instrument is Legacy's skip: accepted, and its track is silent.
+    let set_enabled = |service: &mut EngineService, enabled: bool, user: i64| {
+        service
+            .apply_batch(
+                Batch::new(
+                    "toggle AU instrument",
+                    vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                        instance,
+                        enabled,
+                    })],
+                ),
+                service_user_context(user, CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16)),
+            )
+            .map(|_| ())
+    };
+    set_enabled(&mut service, false, 1).expect("Music accepts a bypassed AU instrument like Legacy");
+    let bypassed = service.render_current(0, 96_000).unwrap();
+    assert_eq!(peak(&bypassed.samples), 0.0, "a bypassed instrument is silent");
+    set_enabled(&mut service, true, 2).unwrap();
     let output = service.render_current(0, 96_000).unwrap();
     assert_eq!(
         service
@@ -484,7 +492,6 @@ fn music_foreign_apple_au_instrument_note_on_off_state_reopen() {
         Some((0, 128)),
         "instrument latency belongs to chain, not its MIDI source clock"
     );
-    let peak = |slice: &[f32]| slice.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
     assert!(output.samples.iter().all(|v| v.is_finite()));
     assert_eq!(
         peak(&output.samples[..20_000]),
@@ -598,6 +605,108 @@ fn music_foreign_apple_au_instrument_note_on_off_state_reopen() {
     assert!(peak(&again.samples[26_000..46_000]) > 1e-4);
     assert!(peak(&again.samples[160_000..]) < peak(&held_output.samples[160_000..]));
     reopened.shutdown().unwrap();
+}
+
+/// A plug-in whose latency moves after READY (native AUs do so when their
+/// state is restored or a mode changes): Legacy re-plans PDC in place when
+/// health is polled; Music's prepared plan is immutable, so the Service
+/// recompiles the unchanged project, reusing the live instance, and publishes
+/// the re-planned graph. Nothing is written to project state or history.
+#[test]
+fn music_replans_moved_sandbox_latency_like_legacy() {
+    let (base, media, _) = m1_self_clap_fixture();
+    let track = &base.tracks()[0];
+    let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xfa71));
+    let multibus = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-multibus-test".into(),
+        },
+        "multibus",
+        0,
+    );
+    let project = Project::new(
+        base.meta().clone(),
+        vec![
+            Track::from_parts(
+                track.id(),
+                track.kind(),
+                track.name(),
+                track.clips().to_vec(),
+                vec![multibus],
+                vec![],
+                TrackMixState::default(),
+            ),
+            base.tracks()[1].clone(),
+        ],
+        base.mixer().clone(),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let id = track.id();
+    const MOVED: u32 = 256;
+
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy = EngineService::new_with_plugin_exclusions(
+        CommandBus::new(project.clone()),
+        media.clone(),
+        64,
+        legacy_dir.path(),
+        vec![],
+    )
+    .unwrap();
+    let legacy_graph = legacy.runtime.published_graph_for_test();
+    let (_, legacy_before) = legacy_graph.track_latency_plan(id).unwrap();
+    assert!(legacy_graph.add_sandbox_child_delay_for_test(instance, MOVED));
+    assert!(legacy_graph.plugin_health().iter().all(|h| !h.latency_replan_required));
+    assert_eq!(
+        legacy_graph.track_latency_plan(id).unwrap().1,
+        legacy_before + MOVED,
+        "Legacy re-plans in place"
+    );
+    drop(legacy_graph);
+    legacy.shutdown().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(project, media, dir.path());
+    let revision = service.revision();
+    let graph = service.runtime.published_graph_for_test();
+    let generation = graph.generation();
+    let (_, before) = graph.track_latency_plan(id).unwrap();
+    assert_eq!(before, legacy_before, "both engines plan the READY latency");
+    let chain_of = |graph: &CompiledGraph| {
+        graph
+            .offline_processors(None)
+            .into_iter()
+            .find(|(candidate, _)| *candidate == instance)
+            .map(|(_, chain)| chain)
+            .expect("the sandbox instance is compiled")
+    };
+    let live = chain_of(&graph);
+    assert_eq!(service.replan_music_latency_if_needed().ok(), Some(false));
+    assert!(graph.add_sandbox_child_delay_for_test(instance, MOVED));
+    assert!(
+        graph
+            .plugin_health()
+            .iter()
+            .any(|h| h.instance_id == instance && h.latency_replan_required)
+    );
+    assert_eq!(graph.track_latency_plan(id).unwrap().1, before, "prepared plan is immutable");
+    drop(graph);
+    assert_eq!(service.replan_music_latency_if_needed().ok(), Some(true));
+    let replanned = service.runtime.published_graph_for_test();
+    assert!(replanned.generation() > generation);
+    assert_eq!(replanned.track_latency_plan(id).unwrap().1, before + MOVED);
+    assert!(replanned.plugin_health().iter().all(|h| !h.latency_replan_required));
+    assert!(
+        Arc::ptr_eq(&chain_of(&replanned), &live),
+        "the live instance is reused, not replaced"
+    );
+    drop(replanned);
+    assert_eq!(service.replan_music_latency_if_needed().ok(), Some(false));
+    assert_eq!(service.revision(), revision, "a re-plan is not a project edit");
+    service.shutdown().unwrap();
 }
 
 fn music(project: Project, media: PlaybackMedia, dir: &std::path::Path) -> EngineService {
