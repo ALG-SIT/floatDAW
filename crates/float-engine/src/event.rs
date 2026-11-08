@@ -356,6 +356,17 @@ impl RtEventSender {
         {
             return Err(EventQueueError::UnsupportedProfile);
         }
+        self.send_validated(block_frames, event)
+    }
+
+    // Crate-private: Music Service has already checked the compiled target,
+    // active lane, catalog range and fixed latency boundary. Public raw send
+    // remains closed for semantic profiles.
+    pub(crate) fn send_validated(
+        &mut self,
+        block_frames: u32,
+        event: BlockEvent,
+    ) -> Result<(), EventQueueError> {
         if event.sample_offset >= block_frames {
             return Err(EventQueueError::OffsetOutOfRange {
                 sample_offset: event.sample_offset,
@@ -1040,6 +1051,9 @@ fn builtin_parameter_code(id: &str) -> Option<u8> {
         "zone8_gain_db" => 129,
         "zone8_pan" => 130,
         "zone8_loop" => 131,
+        "mode" => 132,
+        "input_gain_db" => 133,
+        "output_gain_db" => 134,
         _ => return None,
     })
 }
@@ -1178,6 +1192,9 @@ const fn builtin_parameter_name(id: u8) -> Option<&'static str> {
         129 => Some("zone8_gain_db"),
         130 => Some("zone8_pan"),
         131 => Some("zone8_loop"),
+        132 => Some("mode"),
+        133 => Some("input_gain_db"),
+        134 => Some("output_gain_db"),
         _ => None,
     }
 }

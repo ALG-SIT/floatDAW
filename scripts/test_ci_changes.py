@@ -15,7 +15,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(ci_changes.select_lanes(['apps/desktop/src/App.tsx']), {'frontend', 'browser'})
         self.assertEqual(ci_changes.select_lanes(['training/model.py']), {'training', 'rust'})
         self.assertEqual(ci_changes.select_lanes(['crates/float-core/src/lib.rs']),
-                         {'rust', 'backend', 'platform', 'miri'})
+                         {'rust', 'backend', 'miri'})
         self.assertEqual(ci_changes.select_lanes(['README.md', 'docs/report.md']), set())
         for paths in ([], ['Cargo.lock'], ['training/requirements.txt'], ['crates/float-core/Cargo.toml'], ['training/build.py'],
                       ['scripts/build.sh'], ['.github/workflows/ci.yml'],
@@ -36,20 +36,25 @@ class SelectionTests(unittest.TestCase):
     def test_frontend_browser_backend_training_and_unknown_lanes(self):
         self.assertEqual(ci_changes.select_lanes(['apps/desktop/src/theme.css']), {'frontend', 'browser'})
         self.assertEqual(ci_changes.select_lanes(['crates/float-engine/src/lib.rs']),
-                         {'rust', 'backend', 'platform', 'miri'})
+                         {'rust', 'backend', 'miri'})
         self.assertIn('miri', ci_changes.select_lanes(['crates/float-native-bridge/src/lib.rs']))
         self.assertEqual(ci_changes.select_lanes(['training/train.py']), {'training', 'rust'})
         self.assertEqual(ci_changes.select_lanes(['scripts/build.sh']), ci_changes.ALL_LANES)
 
+    def test_platform_lane_is_retired_to_local_checks(self):
+        # macOS/Windows run via scripts/local_platform_checks.sh, never as an Actions lane.
+        self.assertNotIn('platform', ci_changes.ALL_LANES)
+        self.assertNotIn('platform', ci_changes.select_lanes(['crates/float-plugin-sandbox/src/lib.rs']))
+
     def test_selector_event_matrix_outputs(self):
         cases = [
             ('pull_request', {'action': 'opened', 'pull_request': {'draft': True}}, ['apps/desktop/src/App.tsx'], 'draft', 'browser,frontend'),
-            ('pull_request', {'action': 'ready_for_review', 'pull_request': {'draft': False}}, ['crates/float-core/src/lib.rs'], 'full', 'backend,miri,platform,rust'),
+            ('pull_request', {'action': 'ready_for_review', 'pull_request': {'draft': False}}, ['crates/float-core/src/lib.rs'], 'full', 'backend,miri,rust'),
             ('push', {'ref': 'refs/heads/main'}, ['training/train.py'], 'full', 'rust,training'),
-            ('workflow_dispatch', {}, [], 'full', 'backend,browser,frontend,miri,platform,rust,training'),
-            ('schedule', {}, [], 'full', 'backend,browser,frontend,miri,platform,rust,training'),
+            ('workflow_dispatch', {}, [], 'full', 'backend,browser,frontend,miri,rust,training'),
+            ('schedule', {}, [], 'full', 'backend,browser,frontend,miri,rust,training'),
             ('pull_request', {'pull_request': {'draft': False}}, ['docs/guide.md'], 'full', ''),
-            ('pull_request', {'pull_request': {'draft': False}}, ['unknown/tool.cfg'], 'full', 'backend,browser,frontend,miri,platform,rust,training'),
+            ('pull_request', {'pull_request': {'draft': False}}, ['unknown/tool.cfg'], 'full', 'backend,browser,frontend,miri,rust,training'),
         ]
         for name, event, paths, mode, lanes in cases:
             with self.subTest(event=name, paths=paths), tempfile.TemporaryDirectory() as directory:
@@ -124,9 +129,9 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(ci_changes.select_lanes(['apps/desktop/src/App.tsx', 'docs/guide.md']),
                          {'frontend', 'browser'})
         self.assertEqual(ci_changes.select_lanes(['crates/float-media/src/lib.rs']),
-                         {'rust', 'backend', 'platform', 'miri'})
+                         {'rust', 'backend', 'miri'})
         self.assertEqual(ci_changes.select_lanes(['crates/float-persist/src/lib.rs']),
-                         {'rust', 'backend', 'platform', 'miri'})
+                         {'rust', 'backend', 'miri'})
 
     def test_legacy_docs_selector_is_conservative(self):
         self.assertTrue(ci_changes.docs_only(['README.md', 'docs/a b\nc.md']))

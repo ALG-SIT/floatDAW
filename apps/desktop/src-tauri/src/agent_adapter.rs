@@ -24,6 +24,9 @@ struct EmptyArgs {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LoopSearchArgs {
+    /// Optional musical constraints applied before the result limit. Empty query supports browsing.
+    #[serde(default)]
+    filters: Option<crate::sample_musical::SampleFilters>,
     /// Natural-language description or filename keywords.
     query: String,
     /// Maximum result count (1-100, default 20).
@@ -644,7 +647,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             ),
             description::<LoopSearchArgs>(
                 "search_loop_library",
-                "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Import a chosen path with import_media_new_track or import_media_to_track.",
+                "Search user-approved local loop folders by natural-language audio description and filename. Returns local source paths, similarity scores and measured audio metadata. Optional filters.genre/mood select uncalibrated audio_embedding candidates (or unknown), before limit: genre electronic/hip_hop/rock/jazz/classical/ambient; mood energetic/calm/dark/bright/melancholic/dreamy. These rankings are not genre/mood facts or probabilities; filename/path metadata is separate. Import a chosen path with import_media_new_track or import_media_to_track.",
             ),
             description::<EmptyArgs>(
                 "get_loop_library_index_status",
@@ -874,10 +877,11 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             }
             "search_loop_library" => {
                 let args: LoopSearchArgs = decode(params)?;
-                let result = crate::loop_search::search(
+                let result = crate::loop_search::search_filtered(
                     &self.config_dir,
                     &args.query,
                     args.limit.unwrap_or(20),
+                    &args.filters.unwrap_or_default(),
                 )
                 .map_err(desktop_error)?;
                 Ok(result)
@@ -1272,16 +1276,23 @@ mod loop_index_agent_api_tests {
         );
         let adapter: Arc<dyn SharedAgentAdapter> = runtime.agent_adapter.clone();
         api.install_agent_adapter(&adapter);
-        api.agent_call(
-            "create_midi_part",
-            json!({
-                "name":"Editor test", "instrument":"synth", "bars":"1-1",
-                "notes":"1:1 C4 1",
-            }),
-        )
-        .unwrap();
+        let created = api
+            .agent_call(
+                "create_midi_part",
+                json!({
+                    "name":"Editor test", "instrument":"synth", "bars":"1-1",
+                    "notes":"1:1 C4 1",
+                }),
+            )
+            .unwrap();
         let (project, revision) = api.current_project().unwrap();
-        let instance = project.tracks()[0].chain()[0].id();
+        let track_id: float_core::TrackId =
+            serde_json::from_value(created["created"]["track_id"].clone()).unwrap();
+        let instance = project.track(track_id).unwrap().chain()[0].id();
+        assert_eq!(
+            serde_json::to_value(instance).unwrap(),
+            created["created"]["instrument_instance_id"]
+        );
         let args = json!({"instance_id":instance});
         let error = api
             .agent_call("open_plugin_editor", args.clone())

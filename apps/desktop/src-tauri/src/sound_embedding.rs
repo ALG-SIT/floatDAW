@@ -340,6 +340,22 @@ pub(crate) fn embed_text_for(
     Ok(embedding)
 }
 
+/// Label prompts are background work: yield to queued user queries and never
+/// hold a query-priority reservation. One short prompt per gate acquisition.
+pub(crate) fn embed_label_text_for(
+    config_dir: &Path,
+    text: &str,
+) -> Result<SoundEmbedding, SoundEmbeddingError> {
+    let runtime = resolve_runtime(config_dir)?;
+    let mut engine = wait_for_worker_gate(Duration::from_millis(250), true)?;
+    let embedder = loaded_embedder(&mut engine, &runtime)?;
+    let (vector, device) = embedder.embed_query(text).map_err(engine_error)?;
+    record_device(device.name());
+    let embedding = runtime.embedding(vector, Some("Retrieval-query"));
+    embedding.validate()?;
+    Ok(embedding)
+}
+
 struct QueryWaiter;
 
 impl QueryWaiter {

@@ -79,6 +79,7 @@ pub(crate) fn is_measurement_method(method: &str) -> bool {
         method,
         "measure_mix"
             | "analyze_audio"
+            | "analyze_audio_bulk"
             | "analyze_project"
             | "render_preview"
             | "compare_preview"

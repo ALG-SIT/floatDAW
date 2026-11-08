@@ -1,5 +1,6 @@
 //! Offline semantic search over user-approved loop folders.
 
+use crate::sample_musical::{ANALYZER_VERSION, MusicalMetadata, SampleFilters, acoustic};
 use crate::settings::{AppSettings, LoopEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -412,6 +413,8 @@ fn index_needs_refresh(config_dir: &Path, index: &LoopIndex) -> bool {
         };
         let (size, modified_ns) = file_stamp(Path::new(&entry.path));
         needs_embedding_refresh(old, size, modified_ns, active_space.as_ref())
+            || needs_musical_refresh(&old.analysis)
+            || acoustic::needs_refresh(&old.analysis)
     })
 }
 
@@ -516,6 +519,15 @@ fn refresh_with_settings_using_budget<P: Send>(
             && !needs_embedding_refresh(&old, size, modified_ns, active_space.as_ref())
         {
             old.entry = entry;
+            // Analyzer revisions do not invalidate expensive model vectors.
+            if needs_musical_refresh(&old.analysis) {
+                old.analysis = analyze_file(Path::new(&old.entry.path));
+                if file_stamp(Path::new(&old.entry.path)) != (size, modified_ns) {
+                    old.analysis = Value::Null;
+                    old.embedding = None;
+                    old.embedding_failure = None;
+                }
+            }
             kept.push(old);
         } else {
             pending.push((entry, size, modified_ns));
@@ -663,6 +675,47 @@ fn refresh_with_settings_using_budget<P: Send>(
         }
         Ok(())
     })?;
+    // Acoustic tagging has its own versions and never invalidates audio vectors.
+    // This function runs under the existing background index gate, not the RT path.
+    let needs_labels = kept.iter().any(|item| {
+        acoustic::derive(
+            &item.analysis,
+            item.embedding.as_ref(),
+            active_space.as_ref(),
+            &[],
+        )["uncertainty_reason"]
+            == "label_vectors_unavailable_or_invalid"
+    });
+    let labels = if needs_labels {
+        active_space
+            .as_ref()
+            .map(|space| acoustic::label_vectors(config_dir, space))
+    } else {
+        None
+    };
+    if let Some(Err(error)) = &labels {
+        record_terminal_worker_failure(&error.code, Instant::now());
+    }
+    for item in &mut kept {
+        let mut tag = acoustic::derive(
+            &item.analysis,
+            item.embedding.as_ref(),
+            active_space.as_ref(),
+            labels
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map_or(&[], Vec::as_slice),
+        );
+        if tag["uncertainty_reason"] == "label_vectors_unavailable_or_invalid"
+            && let Some(Err(error)) = &labels
+        {
+            tag["uncertainty_reason"] = json!(format!("label_vectors_{}", error.code));
+        }
+        if !item.analysis.is_object() {
+            item.analysis = json!({});
+        }
+        item.analysis["acoustic_candidates"] = tag;
+    }
     kept.sort_by_key(|item| item.entry.name.to_lowercase());
     index.version = INDEX_VERSION;
     index.entries = kept;
@@ -1362,9 +1415,14 @@ fn is_approved_and_current(item: &IndexedLoop, canonical_roots: &[PathBuf]) -> b
     is_approved_loop_path(Path::new(&item.entry.path), canonical_roots) && stamp_matches(item)
 }
 
+fn needs_musical_refresh(analysis: &Value) -> bool {
+    analysis["musical"]["analyzer_version"].as_u64() != Some(u64::from(ANALYZER_VERSION))
+}
+
 fn analyze_file(path: &Path) -> Value {
+    let unavailable = || json!({"musical": MusicalMetadata::unknown("decode_unavailable")});
     let Ok(reader) = hound::WavReader::open(path) else {
-        return Value::Null;
+        return unavailable();
     };
     let spec = reader.spec();
     const MAX_SECONDS: u64 = 60;
@@ -1380,7 +1438,7 @@ fn analyze_file(path: &Path) -> Value {
             (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 8 | 16 | 24 | 32)
         )
     {
-        return Value::Null;
+        return unavailable();
     }
     let analyzed_frames = frames
         .min(u64::from(spec.sample_rate) * MAX_SECONDS)
@@ -1408,7 +1466,7 @@ fn analyze_file(path: &Path) -> Value {
             })
     };
     let Some(samples) = samples else {
-        return Value::Null;
+        return unavailable();
     };
     let mut analysis = float_dsp::analyze_interleaved(
         &samples,
@@ -1428,7 +1486,7 @@ fn analyze_file(path: &Path) -> Value {
         });
     let rms = (sum / samples.len().max(1) as f64).sqrt();
     let description = analysis.spectrum.as_ref().map(|spectrum| format!("{:.1}s, {} Hz, {} ch, RMS {:.3}, peak {:.3}, spectral centroid {:.0} Hz, low {:.1} / low-mid {:.1} / mid {:.1} / high-mid {:.1} / high {:.1} dB; {} silence and {} clipping intervals", duration, spec.sample_rate, spec.channels, rms, peak, spectrum.centroid_hz, spectrum.bands.low_db, spectrum.bands.low_mid_db, spectrum.bands.mid_db, spectrum.bands.high_mid_db, spectrum.bands.high_db, silence_intervals, clipping_intervals)).unwrap_or_else(|| "Audio analysis unavailable".to_owned());
-    json!({"duration_seconds": duration, "analyzed_seconds": analyzed_frames as f64 / f64::from(spec.sample_rate), "truncated": analyzed_frames < frames, "sample_rate": spec.sample_rate, "channels": spec.channels, "rms": rms, "peak": peak, "description": description, "diagnostics_truncated": diagnostics_truncated, "silence_interval_count": silence_intervals, "clipping_interval_count": clipping_intervals, "analysis": analysis})
+    json!({"duration_seconds": duration, "analyzed_seconds": analyzed_frames as f64 / f64::from(spec.sample_rate), "truncated": analyzed_frames < frames, "sample_rate": spec.sample_rate, "channels": spec.channels, "rms": rms, "peak": peak, "description": description, "diagnostics_truncated": diagnostics_truncated, "silence_interval_count": silence_intervals, "clipping_interval_count": clipping_intervals, "analysis": analysis, "musical": crate::sample_musical::analyze(&samples, spec.channels, spec.sample_rate, analyzed_frames < frames)})
 }
 
 fn bound_analysis_diagnostics(analysis: &mut float_dsp::AnalysisSummary) -> (usize, usize, bool) {
@@ -1579,10 +1637,32 @@ fn search_texts_cached(index: &std::sync::Arc<LoopIndex>) -> std::sync::Arc<Vec<
     texts
 }
 
+fn public_analysis(config_dir: &Path, item: &IndexedLoop) -> Value {
+    let mut analysis = item.analysis.as_object().cloned().unwrap_or_default();
+    let space = crate::sound_embedding::active_audio_space_for(config_dir).ok();
+    analysis.insert(
+        "acoustic_candidates".into(),
+        acoustic::visible(&item.analysis, item.embedding.as_ref(), space.as_ref()),
+    );
+    Value::Object(analysis)
+}
+
 /// Searches indexed loops by semantic similarity and filename metadata.
 pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Value, String> {
-    if query.trim().is_empty() || query.chars().count() > 4096 {
-        return Err("query must contain 1 to 4096 characters".to_owned());
+    search_filtered(config_dir, query, limit, &SampleFilters::default())
+}
+
+/// Structured constraints apply to candidates before the top-k selection.
+/// Empty text browses indexed metadata without invoking the embedding model.
+pub(crate) fn search_filtered(
+    config_dir: &Path,
+    query: &str,
+    limit: usize,
+    filters: &SampleFilters,
+) -> Result<Value, String> {
+    filters.validate()?;
+    if query.chars().count() > 4096 {
+        return Err("query must contain at most 4096 characters".to_owned());
     }
     // Refresh only when the persisted snapshot is stale. The query is embedded
     // even while the indexer runs: the worker serves queued text queries
@@ -1614,12 +1694,17 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
             .entries
             .iter()
             .any(|item| item.embedding.is_some() && is_approved_and_current(item, &approved_roots));
-    let query_embedding_result = query_embedding_for_search_state(
-        has_compatible_audio,
-        has_any_approved_audio,
-        active_space,
-        || crate::sound_embedding::embed_text_for(config_dir, query),
-    );
+    let filter_space = active_space.as_ref().ok().cloned();
+    let query_embedding_result = if query.trim().is_empty() {
+        Ok(None)
+    } else {
+        query_embedding_for_search_state(
+            has_compatible_audio,
+            has_any_approved_audio,
+            active_space,
+            || crate::sound_embedding::embed_text_for(config_dir, query),
+        )
+    };
     let (query_embedding, query_embedding_error) = match query_embedding_result {
         Ok(embedding) => (embedding, None),
         Err(error) => (None, Some(error)),
@@ -1646,6 +1731,18 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
         .iter()
         .enumerate()
         .filter_map(|(ordinal, item)| {
+            let metadata =
+                serde_json::from_value::<MusicalMetadata>(item.analysis["musical"].clone()).ok();
+            let tag = acoustic::visible(
+                &item.analysis,
+                item.embedding.as_ref(),
+                filter_space.as_ref(),
+            );
+            if !filters.matches(metadata.as_ref())
+                || !acoustic::matches(&tag, filters.genre.as_deref(), filters.mood.as_deref())
+            {
+                return None;
+            }
             let text = &search_texts[ordinal];
             let lexical = terms
                 .iter()
@@ -1670,7 +1767,8 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
                     })
             });
             let score = semantic.map_or(lexical, |score| score * 0.85 + lexical * 0.15);
-            let relevant = lexical > 0.0
+            let relevant = terms.is_empty()
+                || lexical > 0.0
                 || semantic
                     .is_some_and(|similarity| f64::from(similarity) >= MIN_SEMANTIC_SIMILARITY);
             relevant.then_some(RankedLoop {
@@ -1693,12 +1791,12 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
             "name": item.entry.name,
             "path": item.entry.path,
             "folder": item.entry.folder,
-            "tags": item.entry.tags,
+            "tags": item.entry.tags, "filename_metadata": {"source":"filename", "tags": item.entry.tags},
             "score": candidate.score,
             "semantic": candidate.semantic_similarity.is_some(),
             "similarity": candidate.semantic_similarity,
             "lexical": candidate.lexical,
-            "analysis": item.analysis,
+            "analysis": public_analysis(config_dir, item),
         })
     })
     .collect::<Vec<_>>();
@@ -1770,7 +1868,7 @@ pub(crate) fn search_by_embedding(
             "name":item.entry.name,
             "tags":item.entry.tags,
             "similarity":candidate.similarity,
-            "analysis":item.analysis,
+            "analysis":public_analysis(config_dir, item),
         })
     })
     .collect::<Vec<_>>();
@@ -1808,7 +1906,7 @@ pub(crate) fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
         return Err("loop metadata is being refreshed; retry inspection shortly".to_owned());
     }
     Ok(
-        json!({"id": item.entry.id, "name": item.entry.name, "path": item.entry.path, "folder": item.entry.folder, "tags": item.entry.tags, "analysis": item.analysis, "embedding_indexed": item.embedding.is_some()}),
+        json!({"id": item.entry.id, "name": item.entry.name, "path": item.entry.path, "folder": item.entry.folder, "tags": item.entry.tags, "filename_metadata": {"source":"filename", "tags": item.entry.tags}, "analysis": public_analysis(config_dir, &item), "embedding_indexed": item.embedding.is_some()}),
     )
 }
 
@@ -1868,6 +1966,327 @@ mod tests {
     use super::*;
 
     static SEARCH_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn musical_decode_retains_duration_guard_and_marks_broken_wav_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..8000 * 61 {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let a = analyze_file(&path);
+        assert_eq!(a["analyzed_seconds"], 60.0);
+        assert_eq!(a["duration_seconds"], 61.0);
+        assert_eq!(a["musical"]["truncated"], true);
+        assert_eq!(a["musical"]["analyzed_seconds"], 60.0);
+        assert_eq!(a["musical"]["key_candidates"], json!([]));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(100);
+        std::fs::write(&path, bytes).unwrap();
+        let broken = analyze_file(&path);
+        assert_eq!(broken["musical"]["sample_kind"]["value"], "unknown");
+        assert!(!needs_musical_refresh(&broken));
+    }
+
+    fn write_rhythm_wav(path: &Path, beats: usize) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 11025,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for frame in 0usize..11025 * 8 {
+            let phase = (frame + 11025 - 1102) % 5513;
+            let beat = frame.saturating_sub(1102) / 5513;
+            let sample = if frame >= 1102 && beat < beats && phase < 220 {
+                (phase as f32 * 1.618).sin() * (-(phase as f32) / 35.0).exp()
+            } else {
+                0.0
+            };
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn musical_revision_refresh_reuses_exact_embedding_and_failure_cache() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loops");
+        std::fs::create_dir(&root).unwrap();
+        write_rhythm_wav(&root.join("sample.wav"), 16);
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        let entry = list_approved_library(&settings).remove(0);
+        let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+        let active = crate::sound_embedding::active_audio_space_for(dir.path()).ok();
+        for rejected in [false, true] {
+            let embedding = (!rejected).then(|| {
+                let mut embedding = test_embedding();
+                if let Some(space) = &active {
+                    embedding.model_id = space.model_id.clone();
+                    embedding.revision = space.revision.clone();
+                    embedding.space_profile = space.profile.clone();
+                }
+                embedding
+            });
+            let failure = rejected.then(|| EmbeddingFailureCache {
+                code: "invalid_input".into(),
+                space: active.as_ref().map_or_else(String::new, space_key),
+                worker: EMBEDDING_WORKER_VERSION,
+            });
+            let index = LoopIndex {
+                version: INDEX_VERSION,
+                entries: vec![IndexedLoop {
+                    entry: entry.clone(),
+                    size,
+                    modified_ns,
+                    embedding: embedding.clone(),
+                    analysis: json!({"musical":{"analyzer_version":0}}),
+                    embedding_failure: failure,
+                }],
+                last_error: None,
+            };
+            assert!(!needs_embedding_refresh(
+                &index.entries[0],
+                size,
+                modified_ns,
+                active.as_ref()
+            ));
+            write_index(&dir.path().join(INDEX_FILE), &index).unwrap();
+            refresh_with_settings_using(dir.path(), &settings, |_, _| {
+                panic!("analyzer-only refresh must reuse Gemma vectors/rejections")
+            })
+            .unwrap();
+            let refreshed = read_index(&dir.path().join(INDEX_FILE));
+            let item = &refreshed.entries[0];
+            assert_eq!(item.embedding, embedding);
+            assert_eq!(item.embedding_failure.is_some(), rejected);
+            assert!(!needs_musical_refresh(&item.analysis));
+            assert_eq!(item.analysis["musical"]["sample_kind"]["value"], "loop");
+        }
+    }
+
+    #[test]
+    fn tag_only_refresh_missing_model_preserves_audio_and_finishes_unknown() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loops");
+        std::fs::create_dir(&root).unwrap();
+        write_rhythm_wav(&root.join("sample.wav"), 16);
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        let entry = list_approved_library(&settings).remove(0);
+        let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+        let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+        let mut audio = test_embedding();
+        audio.model_id = space.model_id.clone();
+        audio.revision = space.revision.clone();
+        audio.preprocessing = Some(float_sound_embedding::preprocess::PREPROCESSING_PROFILE.into());
+        let mut analysis = analyze_file(Path::new(&entry.path));
+        analysis["acoustic_candidates"] = json!({"tag_version":0});
+        let index = LoopIndex {
+            version: INDEX_VERSION,
+            entries: vec![IndexedLoop {
+                entry,
+                size,
+                modified_ns,
+                embedding: Some(audio.clone()),
+                analysis,
+                embedding_failure: None,
+            }],
+            last_error: None,
+        };
+        write_index(&dir.path().join(INDEX_FILE), &index).unwrap();
+        let result = refresh_with_settings_using(dir.path(), &settings, |_, _| {
+            panic!("tag-only refresh must not invoke audio model")
+        })
+        .unwrap();
+        assert_eq!(result["embedded"], 0);
+        let refreshed = read_index(&dir.path().join(INDEX_FILE));
+        assert_eq!(refreshed.entries[0].embedding.as_ref(), Some(&audio));
+        assert_eq!(
+            refreshed.entries[0].analysis["acoustic_candidates"]["status"],
+            "unknown"
+        );
+        assert_eq!(
+            refreshed.entries[0].analysis["acoustic_candidates"]["uncertainty_reason"],
+            "label_vectors_not_available"
+        );
+        clear_retry_deadlines();
+    }
+
+    #[test]
+    fn acoustic_search_filters_before_limit_and_old_json_remains_unknown() {
+        use crate::sample_musical::acoustic;
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _admission = AdmissionGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loops");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["001-sample-jazz.wav", "999-sample-rock.wav"] {
+            write_rhythm_wav(&root.join(name), 16);
+        }
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        crate::settings::save_settings(&dir.path().join("settings.json"), &settings).unwrap();
+        let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+        let mut audio = test_embedding();
+        audio.model_id = space.model_id.clone();
+        audio.revision = space.revision.clone();
+        audio.preprocessing = Some(float_sound_embedding::preprocess::PREPROCESSING_PROFILE.into());
+        audio.vector = vec![0.0; 768];
+        audio.vector[0] = 1.0;
+        let mut other = audio.clone();
+        other.vector.swap(0, 1);
+        let mut labels = vec![other; 12];
+        labels[3] = audio.clone();
+        labels[7] = audio.clone();
+        let entries = list_approved_library(&settings)
+            .into_iter()
+            .map(|entry| {
+                let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+                let mut analysis = analyze_file(Path::new(&entry.path));
+                if entry.name.starts_with("999") {
+                    analysis["acoustic_candidates"] =
+                        acoustic::derive(&analysis, Some(&audio), Some(&space), &labels);
+                }
+                IndexedLoop {
+                    entry,
+                    size,
+                    modified_ns,
+                    embedding: Some(audio.clone()),
+                    analysis,
+                    embedding_failure: None,
+                }
+            })
+            .collect();
+        write_index(
+            &dir.path().join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        for query in ["", "sample"] {
+            let filters = SampleFilters {
+                genre: Some("jazz".into()),
+                mood: Some("calm".into()),
+                ..Default::default()
+            };
+            let results = search_filtered(dir.path(), query, 1, &filters).unwrap();
+            assert_eq!(results["results"][0]["name"], "999-sample-rock");
+            let id = results["results"][0]["id"].as_str().unwrap();
+            assert_eq!(
+                inspect(dir.path(), id).unwrap()["analysis"]["acoustic_candidates"]["status"],
+                "candidate"
+            );
+            let unknown = SampleFilters {
+                genre: Some("unknown".into()),
+                ..Default::default()
+            };
+            let result = search_filtered(dir.path(), query, 1, &unknown).unwrap();
+            assert_eq!(result["results"][0]["name"], "001-sample-jazz");
+            assert_eq!(
+                result["results"][0]["analysis"]["acoustic_candidates"]["status"],
+                "unknown"
+            );
+        }
+        assert!(
+            SampleFilters {
+                genre: Some("invented".into()),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        clear_retry_deadlines();
+    }
+
+    #[test]
+    fn structured_search_filters_before_limit_and_empty_text_browses_without_model() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _admission = AdmissionGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loops");
+        std::fs::create_dir(&root).unwrap();
+        write_rhythm_wav(&root.join("001-sample.wav"), 1);
+        let target = root.join("999-sample-oneshot-99bpm-Cminor.wav");
+        write_rhythm_wav(&target, 16);
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        crate::settings::save_settings(&dir.path().join("settings.json"), &settings).unwrap();
+        let entries = list_approved_library(&settings)
+            .into_iter()
+            .map(|entry| {
+                let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+                IndexedLoop {
+                    analysis: analyze_file(Path::new(&entry.path)),
+                    entry,
+                    size,
+                    modified_ns,
+                    embedding: None,
+                    embedding_failure: None,
+                }
+            })
+            .collect();
+        write_index(
+            &dir.path().join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        let filters = SampleFilters {
+            sample_kind: Some(crate::sample_musical::SampleKind::Loop),
+            bpm_min: Some(119.0),
+            bpm_max: Some(121.0),
+            ..Default::default()
+        };
+        for query in ["", "sample"] {
+            let result = search_filtered(dir.path(), query, 1, &filters).unwrap();
+            assert_eq!(result["results"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                result["results"][0]["name"],
+                "999-sample-oneshot-99bpm-Cminor"
+            );
+            assert_eq!(
+                result["results"][0]["analysis"]["musical"]["source"],
+                "estimated"
+            );
+            assert_eq!(
+                result["results"][0]["filename_metadata"]["source"],
+                "filename"
+            );
+        }
+        let wrong = SampleFilters {
+            bpm_min: Some(98.0),
+            bpm_max: Some(100.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_filtered(dir.path(), "", 1, &wrong).unwrap()["results"],
+            json!([])
+        );
+        std::fs::write(&target, b"changed bytes").unwrap();
+        assert_eq!(
+            search_filtered(dir.path(), "", 1, &filters).unwrap()["results"],
+            json!([])
+        );
+    }
 
     #[test]
     fn lexical_search_text_cache_tracks_index_snapshot_and_reports_build_cost() {
@@ -2700,7 +3119,7 @@ mod tests {
                     size,
                     modified_ns,
                     embedding: Some(test_embedding()),
-                    analysis: json!({"description":"warm bass"}),
+                    analysis: json!({"description":"warm bass", "musical": MusicalMetadata::unknown("fixture"), "acoustic_candidates": acoustic::unknown("fixture")}),
                     embedding_failure: None,
                 }],
                 last_error: None,
@@ -3342,7 +3761,7 @@ mod tests {
             size: 128,
             modified_ns: 10,
             embedding: None,
-            analysis: json!({"description":"warm bass"}),
+            analysis: json!({"description":"warm bass", "musical": MusicalMetadata::unknown("fixture"), "acoustic_candidates": acoustic::unknown("fixture")}),
             embedding_failure: None,
         };
         let mut index = LoopIndex::default();

@@ -1,0 +1,74 @@
+/// <reference types="node" />
+import { expect, test, type Locator } from "@playwright/test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { installTauriFixture } from "./tauriFixture";
+import type { TrackDetail } from "../src/types";
+
+// Real production React/CSS in Chromium; only the Tauri IPC boundary is mocked.
+test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+const tracks: TrackDetail[] = (["audio", "midi", "bus", "master"] as const).map(kind => ({
+  track_id: kind, name: kind, kind, gain_db: 0, pan: 0, mute: false, solo: false,
+  effects: [], plugin_health: [], automation: [], clips: [],
+}));
+
+async function metrics(buttons: Locator) {
+  return buttons.evaluateAll(nodes => nodes.map(node => {
+    const e = node as HTMLButtonElement;
+    const s = getComputedStyle(e), r = e.getBoundingClientRect();
+    const range = document.createRange(); range.selectNodeContents(e);
+    const glyph = range.getBoundingClientRect();
+    return {
+      label: e.getAttribute("aria-label"), text: e.textContent, className: e.className,
+      family: s.fontFamily, size: s.fontSize, weight: s.fontWeight, lineHeight: s.lineHeight,
+      padding: s.padding, color: s.color, background: s.backgroundColor,
+      rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+      glyph: { x: glyph.x, y: glyph.y, width: glyph.width, height: glyph.height },
+      pressed: e.getAttribute("aria-pressed"), disabled: e.disabled,
+    };
+  }));
+}
+
+for (const width of [1440, 1000]) {
+  test(`nested header buttons share typography and hitboxes at ${width}px (mocked IPC)`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 1100 });
+    await installTauriFixture(page, { tracks });
+    await page.goto("/");
+    await expect(page.locator(".track-channel-controls-header")).toHaveCount(4);
+    const headers = page.locator(".track-channel-controls-header");
+    const before = await metrics(headers.locator(":scope > button, :scope > .channel-buttons > button"));
+    const dir = process.env.FLOAT_CONTROL_EVIDENCE ?? info.outputDir;
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/header-${width}.json`, JSON.stringify({ boundary: "mocked Tauri IPC / real React and CSS / Chromium", buttons: before }, null, 2));
+    await page.screenshot({ path: `${dir}/header-${width}.png`, fullPage: true });
+
+    for (const header of await headers.all()) {
+      // M/S deliberately live below a display:contents wrapper; A/record do not.
+      await expect(header.locator(".channel-buttons > button")).toHaveCount(2);
+      const rows = await metrics(header.locator(":scope > button, :scope > .channel-buttons > button"));
+      const reference = rows.find(row => row.text === "A")!;
+      for (const row of rows) {
+        expect.soft({ family: row.family, size: row.size, weight: row.weight, lineHeight: row.lineHeight }, row.label ?? "button").toEqual({ family: reference.family, size: reference.size, weight: reference.weight, lineHeight: reference.lineHeight });
+        expect.soft({ width: row.rect.width, height: row.rect.height }, row.label ?? "button").toEqual({ width: reference.rect.width, height: reference.rect.height });
+        expect.soft(row.glyph.x).toBeGreaterThanOrEqual(row.rect.x);
+        expect.soft(row.glyph.y).toBeGreaterThanOrEqual(row.rect.y);
+        expect.soft(row.glyph.x + row.glyph.width).toBeLessThanOrEqual(row.rect.x + row.rect.width);
+        expect.soft(row.glyph.y + row.glyph.height).toBeLessThanOrEqual(row.rect.y + row.rect.height);
+      }
+      const rects = rows.map(row => row.rect);
+      for (let i = 1; i < rects.length; i++) expect.soft(rects[i].x).toBeGreaterThanOrEqual(rects[i - 1].x + rects[i - 1].width);
+      const parent = await header.boundingBox();
+      for (const rect of rects) expect.soft(rect.x + rect.width).toBeLessThanOrEqual(parent!.x + parent!.width);
+      for (const button of await header.locator(":scope > button, :scope > .channel-buttons > button").all()) {
+        await expect(button).toHaveAttribute("aria-pressed", /true|false/);
+        await button.hover();
+        await button.focus();
+        const focused = (await metrics(button))[0];
+        expect(focused.rect.width).toBe(reference.rect.width);
+        expect(focused.rect.height).toBe(reference.rect.height);
+      }
+    }
+    await expect(headers.locator(".record-arm svg")).toHaveCount(2);
+    await expect(headers.locator("select.track-input-select")).toHaveCount(2);
+    await expect(headers.locator(".knob-control")).toHaveCount(8);
+  });
+}

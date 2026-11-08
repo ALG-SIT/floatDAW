@@ -2007,10 +2007,16 @@ pub async fn search_loop_library(
     app: tauri::AppHandle,
     query: String,
     limit: Option<usize>,
+    filters: Option<crate::sample_musical::SampleFilters>,
 ) -> Result<serde_json::Value, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
     run_service_call("search_loop_library", move || {
-        crate::loop_search::search(&config_dir, &query, limit.unwrap_or(20))
+        crate::loop_search::search_filtered(
+            &config_dir,
+            &query,
+            limit.unwrap_or(20),
+            &filters.unwrap_or_default(),
+        )
     })
     .await
 }
@@ -3725,7 +3731,7 @@ mod tests {
     #[test]
     fn template_save_rejects_incomplete_vendor_state_and_keeps_current_project() {
         let directory = tempfile::tempdir().unwrap();
-        let booted = crate::boot::boot_runtime(
+        let booted = crate::boot::boot_legacy_fixture(
             &crate::boot::BootOptions {
                 project_dir: directory.path().join("template-source.floatproj"),
                 force_new: true,
@@ -4027,6 +4033,8 @@ mod tests {
                 remember_preference: false,
                 requires_new_track: false,
                 requires_new_clip: false,
+                sample_consideration: false,
+                existing_clip_edits_requested: false,
                 no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
                 source: crate::jev_router::RouteSource::Llm,
                 reason: "test".to_owned(),

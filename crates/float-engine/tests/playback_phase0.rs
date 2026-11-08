@@ -2376,9 +2376,12 @@ fn sdk_again_runs_in_child_over_shared_memory_live_compiled_graph() {
             instance_id: instance,
         }]
     );
+    assert_eq!(first.start_sample, 0);
+    assert_eq!(first.samples.len(), 128 * 2);
     assert!(first.samples.iter().all(|sample| *sample == 0.0));
-    thread::sleep(std::time::Duration::from_millis(20));
-    let offline = service.render_current(128, 128).unwrap();
+    let offline = service.render_current(128, 256).unwrap();
+    assert_eq!(offline.start_sample, 128);
+    assert_eq!(offline.samples.len(), 128 * 2);
     assert_eq!(offline.warnings, first.warnings);
     assert!(
         offline
@@ -2397,6 +2400,11 @@ fn sdk_again_sigkill_recovers_to_bypass_and_reports_crashed() {
     if !configure_sdk_again_or_skip("sdk_again_sigkill_recovers_to_bypass_and_reports_crashed") {
         return;
     }
+    sdk_again_owned_live_child_recovery(false);
+    sdk_again_owned_live_child_recovery(true);
+}
+
+fn sdk_again_owned_live_child_recovery(kill: bool) {
     let media = media_id(7_040);
     let source = [0.5_f32; 256];
     let instance = InstanceId::from_uuid(Uuid::from_u128(7_041));
@@ -2419,37 +2427,102 @@ fn sdk_again_sigkill_recovers_to_bypass_and_reports_crashed() {
         Vec::new(),
         TrackMixState::default(),
     );
-    let service = EngineService::new(
+    let mut service = EngineService::new(
         CommandBus::new(build_project(vec![track], &[media])),
         media_map(&[(media, 1, &source)]),
         64,
     )
     .unwrap();
-
-    let _ = service.render_current(0, 128).unwrap();
+    let original = service.project().clone();
+    let transport = service.transport();
+    transport.seek(0);
+    transport.play();
+    // This mutex belongs only to the synchronous NullBackend fixture: it lets
+    // the test observe the exact callback producer's completion between blocks.
+    let rt = std::sync::Arc::new(std::sync::Mutex::new(service.take_rt_processor().unwrap()));
+    let callback_rt = rt.clone();
+    let mut stream = NullBackend::new()
+        .open_output(
+            StreamRequest::stereo(SAMPLE_RATE, 128),
+            Box::new(move |output| callback_rt.lock().unwrap().process(output)),
+        )
+        .unwrap();
+    let mut first = vec![0.0_f32; 128 * 2];
+    stream.process_block(&mut first).unwrap();
+    assert_eq!(first.len(), 256);
+    assert_eq!(transport.position(), 128);
+    assert!(first.iter().all(|sample| *sample == 0.0));
+    assert!(
+        rt.lock()
+            .unwrap()
+            .sandbox_submission_sequence_for_test(instance)
+            .unwrap()
+            > 0
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt
+        .lock()
+        .unwrap()
+        .sandbox_submission_completed_for_test(instance)
+        != Some(true)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "owned live child did not complete prime"
+        );
+        thread::yield_now();
+    }
     let snapshot = service.snapshot();
+    assert_eq!(snapshot.plugin_health()[0].instance_id, instance);
     assert_eq!(
         snapshot.plugin_health()[0].health,
         float_plugin_sandbox::PluginHealth::Available
     );
-
-    assert!(service.kill_sandbox_child_for_test(instance));
-
-    thread::sleep(std::time::Duration::from_millis(150));
-    let snapshot = service.snapshot();
+    if kill {
+        assert!(service.kill_sandbox_child_for_test(instance));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while service.snapshot().plugin_health()[0].health
+            != float_plugin_sandbox::PluginHealth::Crashed
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owned child crash was not reported"
+            );
+            thread::yield_now();
+        }
+    }
     assert_eq!(
-        snapshot.plugin_health()[0].health,
-        float_plugin_sandbox::PluginHealth::Crashed
+        service.snapshot().plugin_health()[0].health,
+        if kill {
+            float_plugin_sandbox::PluginHealth::Crashed
+        } else {
+            float_plugin_sandbox::PluginHealth::Available
+        }
     );
-
-    let offline = service.render_current(128, 128).unwrap();
+    let mut recovered = vec![0.0_f32; 128 * 2];
+    stream.process_block(&mut recovered).unwrap();
+    assert_eq!(recovered.len(), 256);
+    assert_eq!(transport.position(), 256);
+    let expected = if kill { 0.5 } else { 0.125 };
     assert!(
-        offline
-            .samples
+        recovered
             .iter()
-            .all(|sample| (*sample - 0.5).abs() < 1.0e-6)
+            .all(|sample| (*sample - expected).abs() < 1.0e-6),
+        "same-stream kill={kill}: {:?}",
+        &recovered[..8]
     );
-
+    if !kill {
+        assert!(
+            !recovered
+                .iter()
+                .all(|sample| (*sample - 0.5).abs() < 1.0e-6),
+            "healthy negative control must reject the dry oracle"
+        );
+    }
+    assert_eq!(service.project(), &original);
+    transport.stop();
+    drop(stream);
+    drop(rt);
     service.shutdown().unwrap();
 }
 
@@ -4669,6 +4742,8 @@ fn worker_pool_generation_mismatch_is_an_xrun_and_recovers_on_the_next_block() {
     let mut rt = service
         .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
         .unwrap();
+    // Worker-only mode: nobody renders the mismatching job, so it is cancelled.
+    rt.set_worker_pool_rt_participation_for_test(false);
     let mut first = vec![0.0; 16];
     rt.process(&mut first);
     assert_eq!(rt.xrun_count(), 0);
@@ -4682,6 +4757,28 @@ fn worker_pool_generation_mismatch_is_an_xrun_and_recovers_on_the_next_block() {
     let mut recovered = vec![0.0; 16];
     rt.process(&mut recovered);
     assert_eq!(rt.xrun_count(), 1);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn worker_pool_generation_mismatch_is_rendered_by_the_callback_thread_without_xrun() {
+    let (project, media) = worker_pool_project();
+    let graph = GraphCompiler::new().compile(&project, &media, 0).unwrap();
+    let mut expected = vec![0.0; 32];
+    graph.render_offline_block(0, &mut expected[..16]);
+    graph.render_offline_block(8, &mut expected[16..]);
+    let mut service = build_service(project, media);
+    service.transport().play();
+    let mut rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
+        .unwrap();
+    let mut actual = vec![0.0; 32];
+    rt.process(&mut actual[..16]);
+    rt.force_next_worker_pool_generation_mismatch_for_test();
+    rt.process(&mut actual[16..]);
+    assert_samples_bit_exact(&actual, &expected);
+    assert_eq!(rt.xrun_count(), 0);
     drop(rt);
     service.shutdown().unwrap();
 }
@@ -5573,7 +5670,7 @@ fn music_static_two_audio_tracks_sum_across_cycle() {
 }
 
 #[test]
-fn music_cycle_rejects_unqualified_shapes_without_mutation() {
+fn music_cycle_admits_own_pan_and_looped_clips() {
     for shape in ["looped clip", "pan automation"] {
         let id = media_id(997);
         let source = [0.25_f32; 100];
@@ -5633,22 +5730,12 @@ fn music_cycle_rejects_unqualified_shapes_without_mutation() {
                 CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
             ),
         );
-        assert!(
-            matches!(
-                &result,
-                Err(EngineServiceError::Graph(
-                    GraphCompileError::UnsupportedProfile {
-                        feature: "loop",
-                        ..
-                    }
-                ))
-            ),
-            "{shape}: {result:?}"
-        );
-        let after = service.snapshot();
-        assert_eq!(after.revision(), before.revision(), "{shape}");
-        assert_eq!(after.project(), before.project(), "{shape}");
-        assert_eq!(after.history(), before.history(), "{shape}");
+        // 0.2.0: looped Audio clips are a pure function of the mapped source
+        // sample, so Music admits them in a cycle exactly like Legacy. PCM
+        // parity lives in tests/music_legacy_compat_020.rs.
+        result.unwrap_or_else(|error| panic!("{shape}: Music must admit the cycle: {error:?}"));
+        assert!(service.snapshot().revision() > before.revision(), "{shape}");
+        assert!(service.project().loop_region().enabled(), "{shape}");
         assert_eq!(service.transport().position(), position, "{shape}");
         service.shutdown().unwrap();
     }
@@ -6327,6 +6414,34 @@ fn music_profile_vst3_instrument_and_effect_render() {
             .any(|(effect, control)| (effect - control).abs() > 1e-5),
         "AGain must change the instrument output"
     );
+    // An instrument bypass is unsupported in Music; the batch must stay atomic.
+    let bypass_command = |instance, enabled| {
+        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+            instance: InstanceId::from_uuid(Uuid::from_u128(instance)),
+            enabled,
+        })
+    };
+    let before_rejected = service.project().clone();
+    let rejected_revision = service.snapshot().revision();
+    assert!(
+        service
+            .apply_batch(
+                Batch::new(
+                    "instrument bypass must remain atomic",
+                    vec![bypass_command(81_003, false), bypass_command(81_002, false)],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(2),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+                ),
+            )
+            .is_err()
+    );
+    assert_eq!(service.project(), &before_rejected);
+    assert_eq!(service.snapshot().revision(), rejected_revision);
+    // Held-note/note-off continuity across a live post-instrument bypass is
+    // judged in music_vst3_sdk_bypass.rs against a deterministic pre-FX oracle.
     let (rt_audio, mut service) = render_sandbox(service, 0, 64, 64);
     assert!(
         rt_audio.iter().any(|x| x.abs() > 1e-6),

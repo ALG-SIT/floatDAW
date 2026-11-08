@@ -585,6 +585,7 @@ fn create_project(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         float_tools::ProjectOpenDecision::Created => "created",
         float_tools::ProjectOpenDecision::LoadedCurrent => "loaded_current",
         float_tools::ProjectOpenDecision::LoadedBackup => "loaded_backup",
+        float_tools::ProjectOpenDecision::LoadedCurrentInitialized => "loaded_current_initialized",
     };
     println!(
         "{{\"project\":{},\"decision\":\"{decision}\"}}",

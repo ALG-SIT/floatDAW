@@ -1,4 +1,4 @@
-import { trackColor } from "./components/trackColors";
+import { resolveClipColor, type TrackColors } from "./components/trackColors";
 import type { TrackDetail } from "./types";
 import {
   type PeakData,
@@ -226,6 +226,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     loopStart: number,
     loopEnd: number,
     trackLayouts?: { top: number; height: number; lanes: { top: number; height: number }[] }[],
+    trackColors?: TrackColors,
   ): void {
     const { gl } = this;
     this.quadCount = 0;
@@ -287,7 +288,7 @@ export class WebGL2Renderer implements TimelineRenderer {
         const cy = contentY + px.y;
         const selected = selectedClipIds.has(clip.clip_id);
         const muted = track.mute;
-        const hex = /^#[0-9a-f]{6}$/i.test(clip.color ?? "") ? clip.color! : trackColor(ti);
+        const hex = resolveClipColor(clip.color, track.track_id, trackColors);
         const rgb: RGBA = [parseInt(hex.slice(1,3),16)/255, parseInt(hex.slice(3,5),16)/255, parseInt(hex.slice(5,7),16)/255, 1];
         const baseColor = muted
           ? palette.clipMuted

@@ -1,0 +1,24 @@
+[package]
+name = "sample-acoustic-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "sample-acoustic-smoke"
+path = "main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1.2.1"
+hound = "3.5"
+tempfile = "3"
+float-dsp = { path = "../../crates/float-dsp" }
+float-sound-embedding = { path = "../../crates/float-sound-embedding" }
+
+[profile.dev]
+debug = 0
+incremental = false

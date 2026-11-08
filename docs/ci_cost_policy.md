@@ -1,10 +1,10 @@
 # GitHub Actionsの実行費用と検証範囲
 
-CIはmainへのpush、Pull Request、手動dispatch、毎週月曜のscheduleで起動する。Release workflowは`v*`タグと手動実行だけで起動する。
+CIはmainへのpush、Pull Request、手動dispatchで起動する。Actions利用枠を抑えるため、定期実行（schedule）は置かない（2026-11-08決定）。Release workflowは`v*`タグと手動実行だけで起動する。
 
 ## Pull Requestの段階
 
-Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`bun run build`と`bun run test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、platform build、Miri、Python trainingは開始しない。
+Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`bun run build`と`bun run test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、Miri、Python trainingは開始しない。
 
 `ready_for_review`ではpayloadの`pull_request.draft`がfalseであることを確認して、選択した全レーンを実行する。ready状態のPR更新も同じ範囲を実行する。Draft PRはReadyにする前に全CIを通す必要はない。マージ前にはReady後の`CI gate`成功と、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認する。
 
@@ -15,22 +15,34 @@ CIはPRのbase/headまたはmain pushのbefore/afterから、rename情報を含�
 | 差分 | 選択レーン |
 | --- | --- |
 | `apps/desktop/src/`、Playwright UI | Frontend build/unit、mocked browser UI |
-| Rust crate | Rust fmt/Clippy/workspace tests、backend acceptance、platform build、Miri |
+| Rust crate | Rust fmt/Clippy/workspace tests、backend acceptance、Miri |
 | `training/`、`apps/ml-worker/` | Python training、Rust fmt/Clippy/workspace tests |
 | 安全なMarkdownだけ | selectorとaggregate gate |
 | CI、build、依存設定、未知のパス | 全レーン |
 
-Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する。したがってFrontendだけの変更ではRustを再コンパイルしない。実バックエンドを使うlayout確認とheadless acceptanceはbackendレーンに置く。Rust fmtを先に通し、Clippyが成功した後でRust tests、backend、platform、Miriを開始する。Frontend build/unitが成功した後にbrowser UIを開始する。Trainingレーンは先行するworkspace Rust testsの成功を要求し、Rust ONNX契約を維持する。
+Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する。したがってFrontendだけの変更ではRustを再コンパイルしない。実バックエンドを使うlayout確認とheadless acceptanceはbackendレーンに置く。Rust fmtを先に通し、Clippyが成功した後でRust tests、backend、Miriを開始する。Frontend build/unitが成功した後にbrowser UIを開始する。Trainingレーンは先行するworkspace Rust testsの成功を要求し、Rust ONNX契約を維持する。
 
 空差分、無効なcommit ID、差分取得エラー、rename、削除、未知パスは全レーンを選ぶ。安全なMarkdownは他の変更と混在しても除外し、残りの差分でレーンを選ぶ。Markdownだけの差分に限り検証レーンを省略する。Rust crateはcore、DSP、media、persist、pluginなどの依存関係を含めてMiriも実行する。workflowに`paths` filterは付けない。GitHubはfilterでworkflow全体をskipするとrequired checkをpendingのままにする。CI workflowは常にselectorとaggregate gateを作る。
+
+## macOSとWindowsはローカルで検証する
+
+GitHub Actionsは`ubuntu-latest`だけを使う。macOS runnerは10倍、Windows runnerは2倍の分数で課金され、以前のplatform jobは全レーン実行の課金分数の約4割を占めていた。macOSとWindowsはローカル機で実行できるため、hosted runnerには戻さない。
+
+macOS・Windows固有コード（`cfg(target_os)`、native editor、ACP起動、export manifest、VST3 degradeなど）またはRust crateを変更したPRは、マージ前に次を実行し、結果をPRに記載する。
+
+```sh
+scripts/local_platform_checks.sh --windows   # Macでcargo check、Windowsはssh先で固定テスト群
+```
+
+Windows側は対象commitをoriginからfetchし、専用のdetached worktreeで検証するため、commitをpushしてから実行する。詳細は`docs/windows_build.md`の「ローカルplatform検証（マージ前）」を参照する。過去のPR証拠に残る`platform`レーンは未知レーンとして拒否し、他の候補の探索は続ける。
 
 ## mainのPR検証再利用
 
 main pushのselectorは選択レーンを算出し、PR成功run由来の検証証拠を最大20件調べる。証拠は成功したaggregate gateからだけversion付きJSON artifactとして保存し、tested checkoutのGit tree ID、policy fingerprint、laneと成功jobのmanifest、PR head SHA、repository、run ID、attempt、Draftでないことを記録する。mainは同一treeで、現在のpolicy fingerprintが一致し、mainで必要な全レーンを含む証拠だけを再利用する。
 
-ArtifactはJSONとして読み、実行しない。再利用前にGitHub APIから完了済み成功のpull_request run、workflow path、同一repository、head SHA、run attempt、job conclusions、artifact所有runを確認する。head SHAのcommit treeがmain checkout treeと一致しない証拠は拒否する。API応答、候補数、job数、artifactサイズに上限を設ける。欠落、期限切れ、形式不正、古いCI、証拠不一致、API障害では選択レーンをmain上で実行する。手動dispatchとscheduleは再利用せず、全レーンを実行する。手動実行は入力なしの全レーンescape hatchとする。
+ArtifactはJSONとして読み、実行しない。再利用前にGitHub APIから完了済み成功のpull_request run、workflow path、同一repository、head SHA、run attempt、job conclusions、artifact所有runを確認する。head SHAのcommit treeがmain checkout treeと一致しない証拠は拒否する。API応答、候補数、job数、artifactサイズに上限を設ける。欠落、期限切れ、形式不正、古いCI、証拠不一致、API障害では選択レーンをmain上で実行する。手動dispatchは再利用せず、全レーンを実行する。手動実行は入力なしの全レーンescape hatchとする。
 
-policy fingerprintはCI workflow、selector/gate/evidence script、CI契約テスト、`AGENTS.md`、本書を含む。これらを変更すると過去の証拠は一致しなくなる。週次のscheduleはmain全レーンを再検証し、main pushの再利用に依存しない逃げ道を保つ。
+policy fingerprintはCI workflow、selector/gate/evidence script、CI契約テスト、`AGENTS.md`、本書を含む。これらを変更すると過去の証拠は一致しなくなる。main pushの再利用に依存しない全レーン再検証が必要な場合は、手動dispatchを使う。
 
 GitHub Actionsでは、依存先jobが失敗またはskipすると後続jobもskipする。`CI gate`は`always()`で起動し、選択manifestに基づいて各required jobの実結果を照合する。必須jobのfailure、cancelled、skip、selector失敗はgateを失敗させる。未選択jobのskipだけを許容する。詳細は[ジョブの依存関係](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)と[required status checksのskip動作](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)を参照する。
 

@@ -118,6 +118,21 @@ pub use platform_scheduling_macos::{
     request_current_thread as request_macos_worker_qos,
 };
 
+/// Thread-bound macOS Mach time-constraint (real-time) policy for DSP workers.
+#[cfg(target_os = "macos")]
+#[path = "platform_scheduling/macos_time_constraint.rs"]
+pub mod platform_scheduling_macos_time_constraint;
+
+#[cfg(target_os = "macos")]
+pub use platform_scheduling_macos_time_constraint::{
+    MacTimeConstraintGuard, TimeConstraint as MacTimeConstraint,
+    TimeConstraintApplication as MacTimeConstraintApplication,
+    TimeConstraintRestoreFailure as MacTimeConstraintRestoreFailure,
+    TimeConstraintStatus as MacTimeConstraintStatus,
+    current_thread_is_time_constrained as macos_thread_is_time_constrained,
+    request_current_thread as request_macos_worker_time_constraint,
+};
+
 use memmap2::{MmapMut, MmapOptions};
 use thiserror::Error;
 
@@ -251,7 +266,10 @@ const AU_PARAMETER_DOMAIN_CAPACITY: usize = 4096;
 // retired without a DSP receipt. Included in the negotiated control envelope.
 const UNCERTAIN_PARAMETER_SEQUENCE: usize =
     AU_PARAMETER_DOMAINS_BASE + AU_PARAMETER_DOMAIN_CAPACITY * 24;
-const MAP_LEN: usize = UNCERTAIN_PARAMETER_SEQUENCE + 8;
+// Per-slot provenance: 1 = replayable generated lane, 2 = manual control.
+// Zero (including old/direct test writes) remains conservatively manual.
+const PARAMETER_ORIGINS_BASE: usize = UNCERTAIN_PARAMETER_SEQUENCE + 8;
+const MAP_LEN: usize = PARAMETER_ORIGINS_BASE + SANDBOX_RING_BLOCKS * 4;
 const OUTPUT_HEADERS_BASE: usize = (MAP_LEN + 127) & !127;
 const OUTPUT_HEADERS_BYTES: usize = SANDBOX_RING_BLOCKS * protocol_v2::HEADER_BYTES;
 const V2_HEADERS_BASE: usize = OUTPUT_HEADERS_BASE + OUTPUT_HEADERS_BYTES;
@@ -1648,9 +1666,41 @@ impl Drop for SandboxEditorRestoreGuard<'_> {
     }
 }
 
+/// Numeric domain actually consumed by the native process API.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxParameterDomain {
+    /// Legacy or unavailable capability; never admit automation.
+    #[default]
+    Unknown,
+    /// VST3 normalized values, including the endpoints zero and one.
+    Normalized,
+    /// Audio Unit native plain values.
+    Plain,
+}
+
+fn parameter_read_only_default() -> bool {
+    true
+}
+
 /// Parameter metadata exposed from a plugin instance.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 pub struct SandboxParameterInfo {
+    /// Actual native value domain; absent old READY metadata fails closed.
+    #[serde(default)]
+    pub value_domain: SandboxParameterDomain,
+    /// Original backend parameter flags, absent when the native query failed.
+    #[serde(default)]
+    pub native_flags: Option<u32>,
+    /// Explicit backend permission for realtime automation.
+    #[serde(default)]
+    pub automatable: bool,
+    /// Whether realtime writes are forbidden or unknown.
+    #[serde(default = "parameter_read_only_default")]
+    pub read_only: bool,
+    /// AU native ramp capability; false is not a claim of ramp support.
+    #[serde(default)]
+    pub can_ramp: bool,
     /// Numeric parameter ID.
     pub id: u32,
     /// Human-readable name.
@@ -1803,6 +1853,9 @@ pub struct SandboxGainChain {
     offline_render_base: AtomicU64,
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
+    /// Frames already assembled into the next packet by an accumulating host
+    /// quantum. Queued events are relative to the caller's current interval.
+    event_offset_base: AtomicU32,
     editor_read_sequence: AtomicU64,
     editor_gesture_state: Mutex<SandboxEditorGestureState>,
     editor_restore_revision: AtomicU64,
@@ -2556,6 +2609,20 @@ impl SandboxGainChain {
 
     /// Polls the bounded frozen barrier and distinguishes an invalid receipt from pending work.
     pub fn poll_activation_quiesce_status(&self) -> SandboxActivationQuiesceStatus {
+        self.poll_activation_quiesce_status_with_output(false)
+    }
+
+    /// Checks the same barrier but retains its final validated READY output for
+    /// the next process call. Only a caller retaining the exact streaming FIFO
+    /// and render clock across adoption may use this; no new work is admitted.
+    pub fn poll_activation_quiesce_preserving_output(&self) -> SandboxActivationQuiesceStatus {
+        self.poll_activation_quiesce_status_with_output(true)
+    }
+
+    fn poll_activation_quiesce_status_with_output(
+        &self,
+        preserve_output: bool,
+    ) -> SandboxActivationQuiesceStatus {
         if self.quiesce_recreate_required.load(Ordering::Acquire) {
             return SandboxActivationQuiesceStatus::RecreateRequired;
         }
@@ -2741,7 +2808,15 @@ impl SandboxGainChain {
                     && h.input_render_start == input_render
                     && h.delivery_render_start == input_delivery
             });
-        self.transport.end_output_read(watermark);
+        if valid && preserve_output {
+            // The frozen publisher and completed child cannot rewrite this slot.
+            // Return Read ownership to Ready, not Empty: the resumed stream still
+            // owes this exact previous-block receipt to its retained FIFO.
+            self.transport
+                .output_owner_store(block, protocol_v2::SlotOwner::Ready);
+        } else {
+            self.transport.end_output_read(watermark);
+        }
         if valid {
             #[cfg(feature = "test-activation-publisher")]
             self.validated_watermark_for_test
@@ -3179,7 +3254,10 @@ impl SandboxGainChain {
             terminate_child(child);
             return Err(error);
         }
-        Ok(Self::from_transport(
+        // Native AU applies its own latency just like VST3. Publish READY to
+        // the shared PDC source without the deterministic test tenant's clamp.
+        admit_vst3_ready_latency(&transport, ready.latency);
+        let mut chain = Self::from_transport(
             transport,
             ready,
             options.max_block_frames,
@@ -3187,8 +3265,9 @@ impl SandboxGainChain {
             stdin,
             Some(reader),
             false,
-        )
-        .with_host_executable(executable.as_ref()))
+        );
+        chain.latency_samples = chain.dynamic_latency_samples();
+        Ok(chain.with_host_executable(executable.as_ref()))
     }
 
     fn with_host_executable(mut self, executable: &Path) -> Self {
@@ -3403,6 +3482,7 @@ impl SandboxGainChain {
             offline_render_base: AtomicU64::new(0),
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
+            event_offset_base: AtomicU32::new(0),
             editor_read_sequence: AtomicU64::new(0),
             editor_gesture_state: Mutex::new(SandboxEditorGestureState::default()),
             editor_restore_revision: AtomicU64::new(0),
@@ -3442,6 +3522,42 @@ impl SandboxGainChain {
     /// fallback by a backend that does not support offline rendering.
     pub fn offline_rendering_enabled(&self) -> Option<bool> {
         self.offline_rendering_enabled
+    }
+
+    /// Replaces the reported bus layout, role and parameters of an in-process
+    /// chain so host qualification of native READY shapes (mono main buses,
+    /// adapters that report every output as main, AU instrument parameters)
+    /// can be tested without the native plug-in.
+    /// Never used for a child-backed chain; tests only.
+    #[doc(hidden)]
+    pub fn with_reported_layout_for_test(
+        mut self,
+        inputs: Vec<SandboxBusDescriptor>,
+        outputs: Vec<SandboxBusDescriptor>,
+        is_instrument: bool,
+        accepts_midi: bool,
+        parameters: Vec<SandboxParameterInfo>,
+    ) -> Self {
+        assert!(
+            !self.cross_process,
+            "test layouts never replace a child READY"
+        );
+        self.plugin_parameters = parameters;
+        self.bus_inputs = inputs;
+        self.bus_outputs = outputs;
+        self.is_instrument = is_instrument;
+        self.accepts_midi = accepts_midi;
+        self
+    }
+
+    /// Moves the child-published dynamic latency, as a native plug-in does when
+    /// its persisted state or a parameter changes its latency after READY.
+    /// Tests only; the child's physical delay is not changed.
+    #[doc(hidden)]
+    pub fn add_child_delay_for_test(&self, frames: u32) {
+        self.transport
+            .child_delay_samples()
+            .fetch_add(frames, Ordering::AcqRel);
     }
 
     /// Returns the fixed input and sidechain bus layout reported by the child.
@@ -4937,8 +5053,37 @@ impl SandboxGainChain {
         }
     }
 
+    /// Whether generated lane values can be applied without retirement by a native
+    /// epoch reset. A first epoch needs no reset; changed epochs replay their lane
+    /// after reset acknowledgement, never as unreceipted manual controls.
+    pub fn automation_epoch_is_ready(&self, epoch: u64) -> bool {
+        !self.cross_process
+            || self
+                .transport
+                .atomic_u32(EPOCH_ACCEPTED_VALID)
+                .load(Ordering::Acquire)
+                == 0
+            || (self
+                .transport
+                .atomic_u64(EPOCH_ACCEPTED_TARGET)
+                .load(Ordering::Acquire)
+                == epoch
+                && self.transport.pending_epoch_reset().is_none()
+                && self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER == 0)
+    }
+
     /// Applies one sample-accurate parameter event without allocation or locks.
     pub fn push_parameter_event(&self, event: SandboxParameterEvent) -> bool {
+        self.push_parameter_event_with_origin(event, 2)
+    }
+
+    /// Queues a generated lane value, which is re-evaluated from retained
+    /// content time after discontinuities. It is not an unreceipted manual edit.
+    pub fn push_automation_parameter_event(&self, event: SandboxParameterEvent) -> bool {
+        self.push_parameter_event_with_origin(event, 1)
+    }
+
+    fn push_parameter_event_with_origin(&self, event: SandboxParameterEvent, origin: u32) -> bool {
         if !matches!(
             self.recovery_phase.load(Ordering::Acquire),
             RECOVERY_RUNNING | RECOVERY_ARMED | RECOVERY_AWAITING_RECEIPT
@@ -4984,13 +5129,19 @@ impl SandboxGainChain {
             }
         }
 
+        self.transport
+            .parameter_origins(block)
+            .fetch_or(origin, Ordering::AcqRel);
         let index = current_count as usize;
+        let sample_offset = event
+            .sample_offset
+            .saturating_add(self.event_offset_base.load(Ordering::Acquire));
         self.transport
             .param_event_id(block, index)
             .store(event.parameter_id, Ordering::Release);
         self.transport
             .param_event_offset(block, index)
-            .store(event.sample_offset as i32, Ordering::Release);
+            .store(sample_offset as i32, Ordering::Release);
         self.transport
             .param_event_value(block, index)
             .store(event.value.to_bits(), Ordering::Release);
@@ -5074,9 +5225,12 @@ impl SandboxGainChain {
             }
         }
         let index = current_count as usize;
-        self.transport
-            .note_event_offset(block, index)
-            .store(event.sample_offset, Ordering::Release);
+        self.transport.note_event_offset(block, index).store(
+            event
+                .sample_offset
+                .saturating_add(self.event_offset_base.load(Ordering::Acquire)),
+            Ordering::Release,
+        );
         self.transport
             .note_event_key(block, index)
             .store(u32::from(event.data[1]), Ordering::Release);
@@ -5116,6 +5270,73 @@ impl SandboxGainChain {
                         (flags & 0xff) as u8,
                     ],
                 }
+            })
+            .collect()
+    }
+
+    /// Returns the frame count and the in-range raw MIDI events of the latest
+    /// published packet, as the child receives them, for timing contract tests.
+    #[doc(hidden)]
+    pub fn published_midi_events_for_test(&self) -> (usize, Vec<SandboxMidiEvent>) {
+        let block = self.input_sequence.load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        let frames = self
+            .transport
+            .input_frame_count(block)
+            .load(Ordering::Acquire) as usize;
+        let count = self
+            .transport
+            .note_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        let events = (0..count)
+            .filter_map(|index| {
+                let sample_offset = self
+                    .transport
+                    .note_event_offset(block, index)
+                    .load(Ordering::Acquire);
+                let flags = self
+                    .transport
+                    .note_event_flags(block, index)
+                    .load(Ordering::Acquire);
+                ((sample_offset as usize) < frames).then(|| SandboxMidiEvent {
+                    sample_offset,
+                    data: [
+                        ((flags >> 8) & 0xff) as u8,
+                        self.transport
+                            .note_event_key(block, index)
+                            .load(Ordering::Acquire) as u8,
+                        (flags & 0xff) as u8,
+                    ],
+                })
+            })
+            .collect();
+        (frames, events)
+    }
+
+    /// Returns the latest packet's native parameter events for timing tests.
+    #[doc(hidden)]
+    pub fn published_parameter_events_for_test(&self) -> Vec<SandboxParameterEvent> {
+        let block = self.input_sequence.load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        let count = self
+            .transport
+            .param_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        (0..count)
+            .map(|index| SandboxParameterEvent {
+                sample_offset: self
+                    .transport
+                    .param_event_offset(block, index)
+                    .load(Ordering::Acquire) as u32,
+                parameter_id: self
+                    .transport
+                    .param_event_id(block, index)
+                    .load(Ordering::Acquire),
+                value: f64::from_bits(
+                    self.transport
+                        .param_event_value(block, index)
+                        .load(Ordering::Acquire),
+                ),
             })
             .collect()
     }
@@ -5748,6 +5969,119 @@ impl SandboxGainChain {
         subspans: Option<&[protocol_v2::SubspanRecord]>,
         strict_output_status: bool,
     ) -> SandboxBlockStatus {
+        self.process_buses_rt_inner(
+            frames,
+            inputs,
+            outputs,
+            context,
+            subspans,
+            strict_output_status,
+            false,
+        )
+    }
+
+    /// Reads the receipt that the next publication would read, without
+    /// publishing. An accumulating host quantum consumes it at the start of
+    /// its first interval, exactly when a single-interval callback would
+    /// submit, so the child keeps a full callback period per packet.
+    ///
+    /// Call from the sole audio producer, after queueing the next packet's
+    /// transport info, and follow it with [`Self::publish_bus_buffers_rt_block`].
+    /// Only the unqualified legacy-context path is supported.
+    pub fn consume_bus_buffers_rt_receipt(&self, outputs: &[SandboxBusBuffer]) -> SandboxBusBlock {
+        let output_frames = self.last_block_frames.load(Ordering::Acquire);
+        let mut sinks = AtomicSinks(outputs);
+        let not_ready = SandboxBusBlock {
+            output_frames,
+            ready: false,
+        };
+        let Some(_submission) = self.begin_submission() else {
+            sinks.zero(output_frames.min(self.block_frames));
+            return not_ready;
+        };
+        let Some(_publication) = self.transport.begin_epoch_publication() else {
+            sinks.zero(output_frames.min(self.block_frames));
+            return not_ready;
+        };
+        if self.recovery_phase.load(Ordering::Acquire) != RECOVERY_RUNNING
+            || self.health() != PluginHealth::Available
+            || sinks.count() > MAX_AUDIO_BUSES
+        {
+            sinks.zero(output_frames.min(self.block_frames));
+            return not_ready;
+        }
+        let sequence = self
+            .input_sequence
+            .load(Ordering::Acquire)
+            .saturating_add(1);
+        let slot = sequence as usize % SANDBOX_RING_BLOCKS;
+        let context = SandboxBlockContext {
+            session_id: self.transport.session_id,
+            stream_epoch: self.stream_epoch.load(Ordering::Acquire),
+            transport_epoch: self
+                .transport
+                .try_read_transport_info(slot)
+                .map_or(0, |info| info.timeline_epoch),
+            plan_revision: 0,
+            state_epoch: 0,
+            render_start: self.render_cursor.load(Ordering::Acquire),
+            delivery_render_start: 0,
+        };
+        let previous_valid = self.last_block_valid.load(Ordering::Acquire);
+        let status = self.read_rt_receipt(
+            sequence,
+            context,
+            &mut sinks,
+            output_frames,
+            previous_valid,
+            false,
+            false,
+        );
+        SandboxBusBlock {
+            output_frames,
+            ready: status == SandboxBlockStatus::Ready,
+        }
+    }
+
+    /// Sets the packet offset added to every subsequently queued parameter and
+    /// MIDI event. An accumulating host quantum sets the frames it has already
+    /// assembled, so events stay relative to the interval that produced them.
+    pub fn set_event_offset_base(&self, frames: u32) {
+        self.event_offset_base.store(frames, Ordering::Release);
+    }
+
+    /// Publishes one accumulated packet whose receipt was consumed by
+    /// [`Self::consume_bus_buffers_rt_receipt`]. Validation, sequence and
+    /// render/delivery coordinates are those of an ordinary RT submission;
+    /// `outputs` are only cleared on refusal. Returns whether it was published.
+    pub fn publish_bus_buffers_rt_block(
+        &self,
+        frames: usize,
+        inputs: &[SandboxBusBuffer],
+        outputs: &[SandboxBusBuffer],
+    ) -> bool {
+        self.process_buses_rt_inner(
+            frames,
+            inputs,
+            &mut AtomicSinks(outputs),
+            None,
+            None,
+            false,
+            true,
+        ) == SandboxBlockStatus::Priming
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_buses_rt_inner<S: BusSources + ?Sized, O: BusSinks + ?Sized>(
+        &self,
+        frames: usize,
+        inputs: &S,
+        outputs: &mut O,
+        context: Option<SandboxBlockContext>,
+        subspans: Option<&[protocol_v2::SubspanRecord]>,
+        strict_output_status: bool,
+        defer_receipt: bool,
+    ) -> SandboxBlockStatus {
         // Check the acknowledged S+1 identity while the sequence, event
         // staging, and shared slot are still untouched. A wrong first packet
         // permanently closes this generation before it can publish anything.
@@ -6006,10 +6340,42 @@ impl SandboxGainChain {
                 );
             }
         }
+        if defer_receipt {
+            // The receipt this publication would read was already consumed.
+            self.last_block_valid.store(true, Ordering::Release);
+            return SandboxBlockStatus::Priming;
+        }
+        self.read_rt_receipt(
+            sequence,
+            context,
+            outputs,
+            output_frames,
+            previous_valid,
+            strict_output_status,
+            true,
+        )
+    }
+
+    /// Reads the fixed-latency receipt owed to the submission `sequence`.
+    /// `context` is that submission's identity; `mark_valid` records that the
+    /// submission itself completed (false when only consuming ahead of it).
+    #[allow(clippy::too_many_arguments)]
+    fn read_rt_receipt<O: BusSinks + ?Sized>(
+        &self,
+        sequence: u64,
+        context: SandboxBlockContext,
+        outputs: &mut O,
+        output_frames: usize,
+        previous_valid: bool,
+        strict_output_status: bool,
+        mark_valid: bool,
+    ) -> SandboxBlockStatus {
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
         if expected <= self.offline_render_base.load(Ordering::Acquire) {
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Priming;
         }
         self.transport.reclaim_late_output_blocks(expected);
@@ -6018,13 +6384,17 @@ impl SandboxGainChain {
         {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Failed;
         }
         if !self.transport.begin_output_read(expected) {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Failed;
         }
         let output_header = self
@@ -6044,7 +6414,9 @@ impl SandboxGainChain {
         if !previous_valid || !output_identity_matches {
             self.transport.end_output_read(expected);
             outputs.zero(output_frames);
-            self.last_block_valid.store(true, Ordering::Release);
+            if mark_valid {
+                self.last_block_valid.store(true, Ordering::Release);
+            }
             return SandboxBlockStatus::Failed;
         }
         if self.recovery_phase.load(Ordering::Acquire) == RECOVERY_AWAITING_RECEIPT
@@ -6092,7 +6464,9 @@ impl SandboxGainChain {
         }
         self.transport.end_output_read(expected);
         self.output_sequence.store(expected, Ordering::Release);
-        self.last_block_valid.store(true, Ordering::Release);
+        if mark_valid {
+            self.last_block_valid.store(true, Ordering::Release);
+        }
         SandboxBlockStatus::Ready
     }
 
@@ -7051,7 +7425,28 @@ pub fn run_vst3_latency_fixture_child(
     // acknowledgement and the default (fixed-size) subspan qualification.
     let ready = ReadyMessage {
         latency,
-        parameters: Vec::new(),
+        parameters: [0, 1, 2, 7]
+            .into_iter()
+            .map(|id| SandboxParameterInfo {
+                id,
+                name: format!("owned protocol parameter {id}"),
+                step_count: 0,
+                default_value: 1.0,
+                default_plain: 1.0,
+                unit: "normalized".into(),
+                min_plain: 0.0,
+                max_plain: 1.0,
+                value_domain: SandboxParameterDomain::Normalized,
+                native_flags: if id == 2 {
+                    None
+                } else {
+                    Some(if id == 1 { 2 } else { 1 })
+                },
+                automatable: id != 1 && id != 2,
+                read_only: id == 1 || id == 2,
+                can_ramp: false,
+            })
+            .collect(),
         bus_inputs: default_bus_descriptors(SandboxBusDirection::Input, true),
         bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
         accepts_midi: false,
@@ -7174,6 +7569,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     let transport = SandboxTransport::open(path)?;
     #[cfg(all(feature = "vst3-latency-fixture", feature = "vst3-child"))]
     let fixture_latency = ready_override.as_ref().map(|ready| ready.latency);
+    let native_fixture = ready_override.is_some();
     let gate_file = gate_path
         .map(|path| OpenOptions::new().read(true).write(true).open(path))
         .transpose()?;
@@ -7366,7 +7762,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
             .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
-        let gain = if context_gain_probe {
+        let gain = if context_gain_probe || native_fixture {
             let mut notes = [SandboxMidiEvent {
                 sample_offset: 0,
                 data: [0; 3],
@@ -7386,6 +7782,18 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                         if params[event_index].parameter_id == 0 {
                             probe_gain = params[event_index].value as f32;
                         }
+                        #[cfg(all(feature = "vst3-latency-fixture", feature = "vst3-child"))]
+                        if native_fixture && params[event_index].parameter_id == 7 {
+                            // Controlled reported-latency fault; never a claim of dynamic PDC.
+                            admit_vst3_ready_latency(
+                                &transport,
+                                if params[event_index].value > 0.5 {
+                                    64
+                                } else {
+                                    fixture_latency.unwrap_or(0)
+                                },
+                            );
+                        }
                         event_index += 1;
                     }
                     // Encode the per-frame parameter as f32 bits in an RT-local
@@ -7402,6 +7810,27 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
         };
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        // Match native epoch admission for the protocol fixture. Its delay has
+        // no vendor thread-affinity requirement, so resetting it here is safe.
+        if native_fixture {
+            let epoch = transport
+                .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + input_block * 8)
+                .load(Ordering::Acquire);
+            if transport.observe_timeline_epoch(epoch) {
+                transport.abort_output_block_for_epoch_reset(sequence);
+                if !transport.begin_epoch_barrier() {
+                    return Err(SandboxError::SharedMemory(
+                        "fixture epoch barrier busy".into(),
+                    ));
+                }
+                transport.retire_ready_inputs();
+                reset_child_delay(&mut delay, &transport);
+                transport.complete_epoch_reset(epoch);
+                transport.end_epoch_barrier();
+                last_sequence = sequence;
+                continue;
+            }
+        }
         let input_header_offset = v2_header_offset(input_block);
         let Ok(input_header) = protocol_v2::Header::decode(
             &transport.mmap[input_header_offset..input_header_offset + V2_HEADER_BYTES],
@@ -7485,7 +7914,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                 {
                     let sample = frame * CHANNELS + channel;
                     let input = transport.read_v2_f32(plane + frame * 4);
-                    let sample_gain = if context_gain_probe {
+                    let sample_gain = if context_gain_probe || native_fixture {
                         *probe_frame_gain * context_gain
                     } else {
                         span_gain
@@ -8299,7 +8728,13 @@ fn run_vst3_processor_worker(
                     },
                 }
             });
-        for (span_index, span) in subspans.iter().enumerate() {
+        for (span_index, span) in native_parameter_subspans(
+            subspans,
+            events.parameter_events(),
+            transport_info.sample_rate,
+        )
+        .enumerate()
+        {
             let start = span.frame_offset as usize;
             let end = start + span.frames as usize;
             let beat = f64::from_bits(span.beat_f64_bits);
@@ -8335,7 +8770,7 @@ fn run_vst3_processor_worker(
                 restores,
                 events.parameter_events(),
                 events.midi_events(),
-                *span,
+                span,
                 &transport,
                 sequence,
             )?;
@@ -8394,6 +8829,53 @@ fn run_vst3_processor_worker(
         last_sequence = sequence;
     }
     Ok(())
+}
+
+// Internal native rendering boundaries, not parent transport/loop qualification.
+// Some valid VST3 processors (including SDK AGain) consume only the last point
+// in a process call. Preserve sample time by never spanning a parameter edge.
+#[cfg(feature = "vst3-child")]
+fn native_parameter_subspans<'a>(
+    spans: &'a [protocol_v2::SubspanRecord],
+    parameters: &'a [InputParamEvent],
+    sample_rate: f64,
+) -> impl Iterator<Item = protocol_v2::SubspanRecord> + 'a {
+    spans.iter().flat_map(move |original| {
+        let mut cursor = original.frame_offset;
+        let end = cursor + original.frames;
+        std::iter::from_fn(move || {
+            if cursor >= end {
+                return None;
+            }
+            let next = parameters
+                .iter()
+                .enumerate()
+                .filter(|(index, event)| {
+                    parameters[..*index]
+                        .iter()
+                        .rev()
+                        .find(|previous| previous.parameter_id == event.parameter_id)
+                        .is_none_or(|previous| previous.value.to_bits() != event.value.to_bits())
+                })
+                .map(|(_, e)| e.sample_offset.max(0) as u32)
+                .filter(|offset| *offset > cursor && *offset < end)
+                .min()
+                .unwrap_or(end);
+            let delta = cursor - original.frame_offset;
+            let span = protocol_v2::SubspanRecord {
+                frame_offset: cursor,
+                frames: next - cursor,
+                content_start: original.content_start.saturating_add(i64::from(delta)),
+                beat_f64_bits: (f64::from_bits(original.beat_f64_bits)
+                    + f64::from(delta) * f64::from_bits(original.tempo_f64_bits)
+                        / (sample_rate * 60.0))
+                    .to_bits(),
+                ..*original
+            };
+            cursor = next;
+            Some(span)
+        })
+    })
 }
 
 #[cfg(feature = "vst3-child")]
@@ -9100,6 +9582,11 @@ pub fn run_vst3_audio_child_with_options(
                 .to_string_lossy()
                 .into_owned();
             params.push(SandboxParameterInfo {
+                value_domain: SandboxParameterDomain::Normalized,
+                native_flags: Some(info.flags as u32),
+                automatable: info.flags & 1 != 0,
+                read_only: info.flags & 2 != 0,
+                can_ramp: false,
                 id: info.id,
                 name,
                 step_count: info.step_count,
@@ -9723,6 +10210,10 @@ fn run_au_processor_worker(
                                 .set_state(&state)
                                 .map_err(|error| error.to_string())
                         });
+                    // State can change the native latency. Publish before the
+                    // load acknowledgement so a strict candidate cannot seal
+                    // stale READY capabilities after a successful restore.
+                    admit_vst3_ready_latency(&transport, processor.latency_samples());
                     let _ = response.send(match result {
                         Ok(()) => "ok".to_owned(),
                         Err(error) => format!("error {error}"),
@@ -9992,6 +10483,9 @@ fn run_au_processor_worker(
                 return Err(SandboxError::SharedMemory(error.to_string()));
             }
         }
+        // Query only in the isolated AU worker, never in the parent callback.
+        // The shared value lets Music reject a changed prepared-latency seal.
+        admit_vst3_ready_latency(&transport, processor.latency_samples());
         for (bus, output) in bus_descriptor.outputs.iter().zip(native_outputs.iter_mut()) {
             if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
                 transport.write_bus_output(
@@ -10150,6 +10644,17 @@ pub fn run_au_audio_child_with_options(
         .parameters()
         .iter()
         .map(|parameter| SandboxParameterInfo {
+            value_domain: SandboxParameterDomain::Plain,
+            native_flags: parameter.native_flags,
+            automatable: parameter
+                .native_flags
+                .is_some_and(|flags| flags & (1 << 31) != 0 && flags & (1 << 24) == 0),
+            read_only: parameter
+                .native_flags
+                .is_none_or(|flags| flags & (1 << 31) == 0),
+            can_ramp: parameter
+                .native_flags
+                .is_some_and(|flags| flags & (1 << 25) != 0),
             id: parameter.id,
             name: parameter.name.clone(),
             step_count: 0,
@@ -11403,6 +11908,7 @@ impl SandboxTransport {
         self.input_generation(block).store(0, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         self.param_event_count(block).store(0, Ordering::SeqCst);
+        self.parameter_origins(block).store(0, Ordering::SeqCst);
         self.note_event_count(block).store(0, Ordering::SeqCst);
         self.input_owner_store(block, protocol_v2::SlotOwner::Empty);
         true
@@ -12330,11 +12836,17 @@ impl SandboxTransport {
         }
     }
 
-    // Caller exclusively owns Reading for a generation being discarded, not
-    // applied. Keep the first uncertainty for this mapping's entire lifetime:
-    // later output/rebase/other parameters are not an application receipt.
+    fn parameter_origins(&self, block: usize) -> &AtomicU32 {
+        self.atomic_u32(PARAMETER_ORIGINS_BASE + block * 4)
+    }
+
+    // Caller owns Reading for a discarded generation. Only generated lane
+    // values can be re-evaluated; manual/mixed/unknown origins remain sticky
+    // uncertainty for this mapping's lifetime, never cleared by later audio.
     fn mark_retired_parameter_controls(&self, block: usize) {
-        if self.param_event_count(block).load(Ordering::Acquire) != 0 {
+        if self.param_event_count(block).load(Ordering::Acquire) != 0
+            && self.parameter_origins(block).load(Ordering::Acquire) != 1
+        {
             let sequence = self.input_generation(block).load(Ordering::Acquire).max(1);
             let _ = self.uncertain_parameter_sequence().compare_exchange(
                 0,
@@ -16059,6 +16571,63 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn generated_lane_retirement_preserves_manual_control_uncertainty() {
+        for manual in [false, true] {
+            let chain = SandboxGainChain::local_fallback(0);
+            let event = SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value: 0.5,
+            };
+            assert!(chain.push_automation_parameter_event(event));
+            if manual {
+                assert!(chain.push_parameter_event(event));
+            }
+            let sequence = 1;
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            chain
+                .transport
+                .input_generation(block)
+                .store(sequence, Ordering::SeqCst);
+            chain
+                .transport
+                .input_owner_store(block, protocol_v2::SlotOwner::Reading);
+            chain.transport.abort_output_block_for_epoch_reset(sequence);
+            assert_eq!(
+                chain
+                    .transport
+                    .require_certain_parameter_controls()
+                    .is_err(),
+                manual
+            );
+            assert!(chain.transport.reset_input_slot(sequence));
+            assert_eq!(
+                chain
+                    .transport
+                    .parameter_origins(block)
+                    .load(Ordering::Acquire),
+                0
+            );
+            assert!(chain.push_parameter_event(event));
+            chain
+                .transport
+                .input_generation(block)
+                .store(sequence, Ordering::SeqCst);
+            chain
+                .transport
+                .input_owner_store(block, protocol_v2::SlotOwner::Reading);
+            chain.transport.abort_output_block_for_epoch_reset(sequence);
+            assert!(
+                chain
+                    .transport
+                    .require_certain_parameter_controls()
+                    .is_err(),
+                "slot reuse must not inherit automation provenance"
+            );
+        }
+    }
+
+    #[test]
     fn epoch_reset_abort_latches_the_abandoned_parameter_controls() {
         let chain = SandboxGainChain::local_fallback(0);
         let sequence = 3;
@@ -19012,6 +19581,11 @@ mod parameter_domain_wire_regressions {
     use super::*;
     fn parameter(id: u32, min: f64, max: f64) -> SandboxParameterInfo {
         SandboxParameterInfo {
+            value_domain: SandboxParameterDomain::Unknown,
+            native_flags: None,
+            automatable: false,
+            read_only: true,
+            can_ramp: false,
             id,
             name: "domain".into(),
             step_count: 0,

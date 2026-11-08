@@ -47,7 +47,7 @@ import { TrackChannelControls } from "./components/TrackChannelControls";
 import MasterMeter from "./components/MasterMeter";
 import SpectrumAnalyzer from "./components/SpectrumAnalyzer";
 import TrackHeader from "./components/TrackHeader";
-import { trackColor } from "./components/trackColors";
+import { resolveTrackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
@@ -545,6 +545,14 @@ export function constrainContextWidth(
 /** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
 export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
 
+/**
+ * Vertical chrome inside `.editor-pane` that the dock may never cover (arrangement
+ * ruler/header row and scroll gutter). This was 120px while the 53px workspace
+ * toolbar lived inside the pane; the toolbar now spans the shell in its own grid
+ * row, so counting it here would shrink the dock below its piano-roll minimum.
+ */
+export const EDITOR_PANE_RESERVED_HEIGHT = 67;
+
 export function clampBottomHeight(
   value: unknown,
   editorHeight: number,
@@ -555,7 +563,7 @@ export function clampBottomHeight(
   if (value === null || value === undefined || isNaN(num)) {
     num = 360;
   }
-  const availableHeight = editorHeight - 120;
+  const availableHeight = editorHeight - EDITOR_PANE_RESERVED_HEIGHT;
   const maxHeight = Math.max(200, availableHeight - minTimelineHeight);
   const minHeight = Math.min(maxHeight, Math.max(200, minDockHeight));
   return Math.max(minHeight, Math.min(maxHeight, num));
@@ -4157,6 +4165,132 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
+        <div className="workspace-toolbar">
+        <header className="topbar">
+          <div>
+            <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+          </div>
+          <div className="topbar-actions">
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
+            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
+            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>
+          </div>
+        </header>
+
+        <MediaIssuesBanner
+          issues={ui.project.media_issues ?? []}
+          busy={ui.busy}
+          onRelink={(mediaId) =>
+            void run(() => invoke("relink_missing_media", { mediaId }))
+          }
+          onContinueWithProxy={(mediaId) =>
+            void run(() =>
+              invoke("resolve_missing_media", {
+                mediaId,
+                action: { action: "continue_with_proxy" },
+              }),
+            )
+          }
+        />
+
+        <nav className="transport">
+          <div className="transport-group transport-main">
+            <button className="transport-start" disabled={isCaptureActive || ui.project.recording.recording}
+              title={`${t("transport.returnToStart")} (${shortcutHint("home")})`} onClick={() => void controlTransport("seek")}>
+              <Icon name="start" /><span className="sr-only">{t("transport.returnToStart")}</span>
+            </button>
+            <button
+              className={`transport-play${transport?.playing ? " active" : ""}`}
+              disabled={isCaptureActive}
+              aria-pressed={transport?.playing ?? false}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : `${t("transport.play")} (${shortcutHint("play")})`}
+              aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
+              onClick={() =>
+                void controlTransport("play")
+              }
+            >
+              <Icon name="play" /><span className="sr-only">{t("transport.play")}</span>
+            </button>
+            <button
+              className="transport-stop"
+              title={`${t("transport.stop")} (${shortcutHint("play")})`}
+              onClick={() =>
+                void controlTransport("stop")
+              }
+            >
+              <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
+            </button>
+            <button
+              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}${recordingTakePending ? " pending" : ""}`}
+              disabled={(!ui.project.recording.recording && !recordingTakePending && !recordTargetTrack) || ui.busy || isCaptureActive}
+              onClick={() => void toggleRecording()}
+              aria-pressed={ui.project.recording.recording}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : recordingTakePending ? t("transport.recordPending") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
+              aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
+            >
+              <Icon name="record" /><span className="sr-only">{recordingTakePending ? t("transport.recordPending") : t("transport.record")}</span>
+            </button>
+            {isCaptureActive && (
+              <span id="transport-capture-status" className="sr-only">
+                {t("transport.disabledWhileSaving")}
+              </span>
+            )}
+          </div>
+          <div className="transport-group transport-position">
+            <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
+            <span title={t("transport.musicalPosition")}>
+              {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
+            </span>
+          </div>
+          <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
+            disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
+            aria-pressed={transport?.loop_enabled ?? false}
+            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
+            <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
+          </button>
+            <button
+              className={`transport-metronome${transport?.metronome_enabled ? " active" : ""}`}
+              disabled={ui.busy || isCaptureActive}
+              onClick={() => void toggleMetronome()}
+              aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
+            >
+              <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
+            </button>
+          <TransportOptions label={t("song.tools")}>
+          <div className="transport-options-popover">
+            <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
+              value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
+          <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
+
+          </div></TransportOptions>
+          <label className="tempo-control">
+            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
+              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
+              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
+              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
+            {t("transport.tempo")}
+          </label>
+          <span className="spacer" />
+          <div className="transport-group transport-actions">
+            <button
+              className="transport-icon-button"
+              disabled={!ui.project.can_undo || ui.busy}
+              title={`${t("transport.undo")} (${shortcutHint("undo")})`}
+              onClick={() => void run(() => invoke("undo"))}
+            >
+              <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
+            </button>
+            <button
+              className="transport-icon-button"
+              disabled={!ui.project.can_redo || ui.busy}
+              title={`${t("transport.redo")} (${shortcutHint("redo")})`}
+              onClick={() => void run(() => invoke("redo"))}
+            >
+              <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
+            </button>
+          </div>
+        </nav>
+        </div>
       {showAddTrack && <AddTrackModal masterExists={existingMasterId !== null} onClose={() => setShowAddTrack(false)} onChoose={async kind => {
         const added = kind === "audio" ? await addAudioTrack() : kind === "master" ? await addOrSelectMasterTrack() : await addMidiTrack();
         if (added) { setBrowserTab("inspector"); setLibraryOpen(true); }
@@ -4307,135 +4441,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         onResize={value => { const width = calculateBrowserWidth(value, contextDockVisible ? displayedContextWidth : 0, windowWidth - (contextDockVisible ? 16 : 8)); setBrowserWidth(width); localStorage.setItem("float-browser-width", String(width)); }} />
 
       <section className="editor-pane">
-        <div className="workspace-toolbar">
-        <header className="topbar">
-          <div>
-            <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
-          </div>
-          <div className="topbar-actions">
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
-            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
-            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>
-          </div>
-        </header>
-
-        <MediaIssuesBanner
-          issues={ui.project.media_issues ?? []}
-          busy={ui.busy}
-          onRelink={(mediaId) =>
-            void run(() => invoke("relink_missing_media", { mediaId }))
-          }
-          onContinueWithProxy={(mediaId) =>
-            void run(() =>
-              invoke("resolve_missing_media", {
-                mediaId,
-                action: { action: "continue_with_proxy" },
-              }),
-            )
-          }
-        />
-
-        <nav className="transport">
-          <div className="transport-group transport-main">
-            <button className="transport-start" disabled={isCaptureActive || ui.project.recording.recording}
-              title={`${t("transport.returnToStart")} (${shortcutHint("home")})`} onClick={() => void controlTransport("seek")}>
-              <Icon name="start" /><span className="sr-only">{t("transport.returnToStart")}</span>
-            </button>
-            <button
-              className={`transport-play${transport?.playing ? " active" : ""}`}
-              disabled={isCaptureActive}
-              aria-pressed={transport?.playing ?? false}
-              title={isCaptureActive ? t("transport.disabledWhileSaving") : `${t("transport.play")} (${shortcutHint("play")})`}
-              aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
-              onClick={() =>
-                void controlTransport("play")
-              }
-            >
-              <Icon name="play" /><span className="sr-only">{t("transport.play")}</span>
-            </button>
-            <button
-              className="transport-stop"
-              title={`${t("transport.stop")} (${shortcutHint("play")})`}
-              onClick={() =>
-                void controlTransport("stop")
-              }
-            >
-              <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
-            </button>
-            <button
-              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}${recordingTakePending ? " pending" : ""}`}
-              disabled={(!ui.project.recording.recording && !recordingTakePending && !recordTargetTrack) || ui.busy || isCaptureActive}
-              onClick={() => void toggleRecording()}
-              aria-pressed={ui.project.recording.recording}
-              title={isCaptureActive ? t("transport.disabledWhileSaving") : recordingTakePending ? t("transport.recordPending") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
-              aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
-            >
-              <Icon name="record" /><span className="sr-only">{recordingTakePending ? t("transport.recordPending") : t("transport.record")}</span>
-            </button>
-            {isCaptureActive && (
-              <span id="transport-capture-status" className="sr-only">
-                {t("transport.disabledWhileSaving")}
-              </span>
-            )}
-          </div>
-          <div className="transport-group transport-position">
-            <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
-            <span title={t("transport.musicalPosition")}>
-              {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
-            </span>
-          </div>
-          <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
-            disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
-            aria-pressed={transport?.loop_enabled ?? false}
-            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
-            <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
-          </button>
-            <button
-              className={`transport-metronome${transport?.metronome_enabled ? " active" : ""}`}
-              disabled={ui.busy || isCaptureActive}
-              onClick={() => void toggleMetronome()}
-              aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
-            >
-              <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
-            </button>
-          <TransportOptions label={t("song.tools")}>
-          <div className="transport-options-popover">
-            <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
-              value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
-          <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
-
-          </div></TransportOptions>
-          <label className="tempo-control">
-            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
-              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
-              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
-              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
-            {t("transport.tempo")}
-          </label>
-          <span className="spacer" />
-          <div className="transport-group transport-actions">
-            <button
-              className="transport-icon-button"
-              disabled={!ui.project.can_undo || ui.busy}
-              title={`${t("transport.undo")} (${shortcutHint("undo")})`}
-              onClick={() => void run(() => invoke("undo"))}
-            >
-              <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
-            </button>
-            <button
-              className="transport-icon-button"
-              disabled={!ui.project.can_redo || ui.busy}
-              title={`${t("transport.redo")} (${shortcutHint("redo")})`}
-              onClick={() => void run(() => invoke("redo"))}
-            >
-              <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
-            </button>
-          </div>
-        </nav>
-        </div>
-
-
-
         <section className="timeline-section">
           <div className="section-heading">
             <div>
@@ -4485,7 +4490,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     if (!sourceTrack) return;
                     void applyBatch({ label: t("cmd.reorderTrackNamed", { track: sourceTrack.name }), commands: [{ kind: "reorder_track", payload: { track: sourceTrackId, to_index: toIndex } }] });
                   }}
-                  customColor={trackColors[track.track_id]}
+                  customColor={resolveTrackColor(track.track_id, trackColors)}
                   onColorChange={color => handleTrackColorChange(track.track_id, color)}
                   automationLaneHeights={automationLaneHeights}
                   onResizeAutomationLane={resizeAutomationLane}
@@ -4534,6 +4539,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 </div>
               </div>
               <Timeline
+              trackColors={trackColors}
               onToggleTempoLane={() => setTempoMapOpen(open => !open)}
               renderTempoLane={tempoMapOpen ? viewport => <TempoLane {...viewport} height={110} axisWidth={0} showHeader={false}
                 changes={ui.project?.tempo_changes ?? []}
@@ -4627,7 +4633,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
           {activeBottomTab === "mixer" && <div className="mixer-strips">
-            {mixerTracks.map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackIds.has(track.track_id) ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }}
+            {mixerTracks.map((track) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackIds.has(track.track_id) ? " selected" : ""}`} style={{ borderTopColor: resolveTrackColor(track.track_id, trackColors) }}
               tabIndex={0} aria-current={selectedTrackId === track.track_id ? "true" : undefined}
               onClick={event => { if (!isTrackControl(event.target)) selectTrackOnSurface(track.track_id, event, mixerTracks); }}
               onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); selectTrackOnSurface(track.track_id, event, mixerTracks); } }}>

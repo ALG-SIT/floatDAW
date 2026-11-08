@@ -1,6 +1,6 @@
 //! Regression coverage for deterministic recording inputs.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use float_engine::{
@@ -52,17 +52,35 @@ fn file_input_delivers_samples_then_silence() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("input.wav");
     write_wav(&path, 100, &[0.25, -0.5, 0.75, -1.0]);
-    let received = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
     let observed = Arc::clone(&received);
     let stream = open_file_input(
         &path,
         request(100, 2),
-        Box::new(move |samples| observed.lock().unwrap().extend_from_slice(samples)),
+        Box::new(move |samples| {
+            let (received, ready) = &*observed;
+            received.lock().unwrap().extend_from_slice(samples);
+            ready.notify_one();
+        }),
     )
     .unwrap();
     stream.start().unwrap();
-    std::thread::sleep(Duration::from_millis(75));
+    // Wait for all four mono samples plus a silence block, not a scheduling delay.
+    let (received, ready) = &*received;
+    let (samples, _) = ready
+        .wait_timeout_while(
+            received.lock().unwrap(),
+            Duration::from_secs(2),
+            |samples| samples.len() < 6,
+        )
+        .unwrap();
+    let received_samples = samples.len();
+    drop(samples);
     stream.stop().unwrap();
+    assert!(
+        received_samples >= 6,
+        "file input timed out waiting for four PCM samples and a silence block: received {received_samples} samples"
+    );
     let received = received.lock().unwrap();
     assert_eq!(&received[..4], &[0.25, -0.5, 0.75, -1.0]);
     assert!(received[4..].iter().all(|sample| *sample == 0.0));

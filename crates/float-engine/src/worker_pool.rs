@@ -6,14 +6,22 @@ pub mod platform_scheduler;
 pub mod schedule_plan;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use basedrop::SharedCell;
 
 pub use self::SchedulingDiagnostics as WorkerSchedulingDiagnostics;
 use crate::CompiledGraph;
+use crate::graph::TransportRenderContext;
+
+pub(crate) struct ParallelRenderContext {
+    pub timeline_start: u64,
+    pub render_start: u64,
+    pub transport: TransportRenderContext,
+    pub callback_started_at: Instant,
+}
 pub use platform_scheduler::{
     ApiInvocationStatus, RestorationFailure, RestorationStatus, SchedulingApplication,
     SchedulingGuard, SchedulingLevel, SchedulingProvider, SchedulingReason, SchedulingReport,
@@ -23,6 +31,67 @@ pub use schedule_plan::{BudgetProvenance, CallbackBudget, SchedulePlan};
 
 const MAX_WORKER_POOL_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRESTARTED_WORKERS: usize = 8;
+/// Bounded idle spin after a worker runs out of claims, before it parks. It only covers
+/// back-to-back submissions inside one callback (loop-boundary segments); audio
+/// callbacks themselves are a whole device period apart and are reached by a wake.
+const WORKER_IDLE_SPIN_LIMIT: u32 = 256;
+/// Track indexes and counts share one 64-bit claim word: 32-bit job tag, 16-bit track
+/// count, 16-bit next unclaimed index.
+const MAX_CLAIM_TRACKS: usize = u16::MAX as usize;
+
+/// Job tag of an even publication sequence. Wraps only after 2^32 jobs.
+const fn claim_tag(seq: u64) -> u64 {
+    (seq >> 1) & 0xffff_ffff
+}
+
+const fn pack_claim(tag: u64, tracks: usize, next: usize) -> u64 {
+    (tag << 32) | ((tracks as u64 & 0xffff) << 16) | (next as u64 & 0xffff)
+}
+
+/// Whether the claim word still belongs to `tag` and has an unclaimed track.
+const fn claim_has_remaining(word: u64, tag: u64) -> bool {
+    word >> 32 == tag && (word & 0xffff) < ((word >> 16) & 0xffff)
+}
+
+/// Marks every unclaimed track of job `tag` as claimed and returns how many there were.
+fn cancel_remaining_claims(claim: &AtomicU64, tag: u64) -> usize {
+    let mut current = claim.load(Ordering::Acquire);
+    loop {
+        if !claim_has_remaining(current, tag) {
+            return 0;
+        }
+        let tracks = ((current >> 16) & 0xffff) as usize;
+        let next = (current & 0xffff) as usize;
+        match claim.compare_exchange_weak(
+            current,
+            pack_claim(tag, tracks, tracks),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return tracks - next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Lock-free claim of the next unrendered track of job `tag`.
+///
+/// The word carries its own tag and track count, so a worker left behind by an earlier
+/// job can never claim (or count) a track of a later one. A successful claim acquires the
+/// publisher's release store, making that job's metadata visible to the claimant.
+fn try_claim(claim: &AtomicU64, tag: u64) -> Option<usize> {
+    let mut current = claim.load(Ordering::Acquire);
+    loop {
+        if !claim_has_remaining(current, tag) {
+            return None;
+        }
+        match claim.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return Some((current & 0xffff) as usize),
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 #[cfg(test)]
 static FAIL_WORKER_SPAWN_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -260,6 +329,7 @@ impl SchedulingReportCell {
         let level = |code| match code {
             1 => Some(SchedulingLevel::MacOsUserInteractive),
             2 => Some(SchedulingLevel::WindowsProAudio),
+            3 => Some(SchedulingLevel::MacOsTimeConstraint),
             _ => None,
         };
         let reason = match (packed >> 8) & 0xf {
@@ -342,13 +412,37 @@ struct WorkerControl {
     publish_seq: AtomicU64,
     graph_generation: AtomicU64,
     timeline_start: AtomicU64,
+    render_base: AtomicU64,
     frames: AtomicUsize,
     tracks: AtomicUsize,
-    completed_workers: AtomicUsize,
+    /// Claim word of the current job; see `try_claim`.
+    claim: AtomicU64,
+    /// Tracks of the current job whose scratch output is complete (any renderer).
+    finished_tracks: AtomicUsize,
+    /// Source tracks rendered by worker threads.
+    rendered_tracks: AtomicU64,
+    /// Source tracks the callback thread rendered itself (work sharing).
+    rt_rendered_tracks: AtomicU64,
+    /// Idle spin iterations accumulated by workers before parking.
+    idle_spin_iterations: AtomicU64,
+    /// Number of times a worker blocked in `thread::park`.
+    parks: AtomicU64,
+    /// Job for which the callback thread promised to claim every leftover track.
+    /// Stored before publication, so a worker never has to guess.
+    rt_claiming_seq: AtomicU64,
+    /// Job whose leftover tracks a worker cancelled because it found a different graph
+    /// generation and no callback-thread claimer was promised (worker-only mode).
+    render_failed_seq: AtomicU64,
+    /// Live callback period used to retune period-dependent scheduling on workers.
+    callback_ns: AtomicU64,
+    /// Worker thread handles for allocation-free wakes; set once before any publication.
+    threads: OnceLock<Box<[Thread]>>,
     #[cfg(test)]
     test_panic_after_scheduling: AtomicBool,
     #[cfg(test)]
     test_stall_claimed: AtomicBool,
+    #[cfg(test)]
+    test_stalled_workers: AtomicUsize,
     #[cfg(test)]
     test_candidate_claim_seq: AtomicU64,
     #[cfg(test)]
@@ -362,19 +456,14 @@ struct WorkerControl {
     worker_claimed_seq: Vec<AtomicU64>,
     worker_scheduling_result: Vec<AtomicU8>,
     worker_scheduling_report: Vec<Arc<SchedulingReportCell>>,
-    /// Sequence a worker last reported a graph-generation mismatch for.
-    ///
-    /// Keyed by sequence rather than a bare flag: a worker left behind by a missed
-    /// deadline finishes after the next block has already been published, and a bare
-    /// flag let that straggler condemn a block it never worked on.
-    render_failed_seq: AtomicU64,
+    /// Diagnostic: the last sequence each worker finished claiming for.
     worker_done_seq: Vec<AtomicU64>,
     scratch: Vec<Vec<AtomicU32>>,
     previous: Vec<AtomicU32>,
+    #[cfg(test)]
     worker_count: usize,
     max_frames: usize,
     max_tracks: usize,
-    schedule_plan: SchedulePlan,
 }
 
 /// Preallocated worker pool used only by the owning `RtProcessor`.
@@ -401,12 +490,17 @@ pub struct DeadlineWorkerPool {
     schedule_plan: SchedulePlan,
     callback_budget: Option<CallbackBudget>,
     late_in_flight: bool,
+    /// Whether the callback thread claims and renders unclaimed tracks itself.
+    rt_participation: bool,
     force_next_miss_for_test: bool,
     force_next_generation_mismatch_for_test: bool,
     #[cfg(test)]
     before_admission_for_test: Option<fn()>,
     #[cfg(test)]
     after_metadata_before_publish_for_test: Option<fn(&WorkerControl, Instant)>,
+    /// Makes the callback thread wait (bounded) for a worker to stall on a claimed track.
+    #[cfg(test)]
+    rt_claims_wait_for_stalled_worker_for_test: bool,
     state_lease: Option<crate::state_lease::StateLeaseGuard>,
     retirement_sender: mpsc::SyncSender<Retirement>,
     retirement_finished: mpsc::Receiver<()>,
@@ -430,6 +524,7 @@ impl DeadlineWorkerPool {
             || config.workers > MAX_PRESTARTED_WORKERS
             || config.max_frames == 0
             || config.max_tracks == 0
+            || config.max_tracks > MAX_CLAIM_TRACKS
         {
             return None;
         }
@@ -497,13 +592,25 @@ impl DeadlineWorkerPool {
             publish_seq: AtomicU64::new(0),
             graph_generation: AtomicU64::new(0),
             timeline_start: AtomicU64::new(0),
+            render_base: AtomicU64::new(0),
             frames: AtomicUsize::new(0),
             tracks: AtomicUsize::new(0),
-            completed_workers: AtomicUsize::new(0),
+            claim: AtomicU64::new(0),
+            finished_tracks: AtomicUsize::new(0),
+            rendered_tracks: AtomicU64::new(0),
+            rt_rendered_tracks: AtomicU64::new(0),
+            idle_spin_iterations: AtomicU64::new(0),
+            parks: AtomicU64::new(0),
+            rt_claiming_seq: AtomicU64::new(0),
+            render_failed_seq: AtomicU64::new(0),
+            callback_ns: AtomicU64::new(config.callback_budget.map_or(0, |b| b.callback_ns)),
+            threads: OnceLock::new(),
             #[cfg(test)]
             test_panic_after_scheduling: AtomicBool::new(false),
             #[cfg(test)]
             test_stall_claimed: AtomicBool::new(false),
+            #[cfg(test)]
+            test_stalled_workers: AtomicUsize::new(0),
             #[cfg(test)]
             test_candidate_claim_seq: AtomicU64::new(0),
             #[cfg(test)]
@@ -519,14 +626,13 @@ impl DeadlineWorkerPool {
             worker_claimed_seq,
             worker_scheduling_result,
             worker_scheduling_report,
-            render_failed_seq: AtomicU64::new(0),
             worker_done_seq,
             scratch,
             previous,
+            #[cfg(test)]
             worker_count: config.workers,
             max_frames: config.max_frames,
             max_tracks: config.max_tracks,
-            schedule_plan,
         });
         let (retirement_sender, retirement_receiver) = mpsc::sync_channel::<Retirement>(1);
         let (retirement_finished_sender, retirement_finished) = mpsc::sync_channel(1);
@@ -580,7 +686,10 @@ impl DeadlineWorkerPool {
                         }
                     }
                     control.shutdown.store(true, Ordering::Release);
-                    // Shutdown is polled independently; publishing a sequence would fabricate work.
+                    // Shutdown is observed after a wake; publishing a sequence would fabricate work.
+                    for handle in &handles {
+                        handle.thread().unpark();
+                    }
                     let retirement = Retirement {
                         handles,
                         current: Arc::clone(&current),
@@ -607,6 +716,8 @@ impl DeadlineWorkerPool {
                 }
             }
         }
+        let threads: Box<[Thread]> = handles.iter().map(|h| h.thread().clone()).collect();
+        let _ = control.threads.set(threads);
         Some(Self {
             current,
             control,
@@ -621,12 +732,15 @@ impl DeadlineWorkerPool {
             schedule_plan,
             callback_budget: config.callback_budget,
             late_in_flight: false,
+            rt_participation: true,
             force_next_miss_for_test: false,
             force_next_generation_mismatch_for_test: false,
             #[cfg(test)]
             before_admission_for_test: None,
             #[cfg(test)]
             after_metadata_before_publish_for_test: None,
+            #[cfg(test)]
+            rt_claims_wait_for_stalled_worker_for_test: false,
             state_lease: None,
             retirement_sender,
             retirement_finished,
@@ -634,6 +748,7 @@ impl DeadlineWorkerPool {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn try_render(
         &mut self,
         graph: &CompiledGraph,
@@ -655,8 +770,8 @@ impl DeadlineWorkerPool {
     /// Renders from a real callback start timestamp using the configured deadline budget.
     ///
     /// The timestamp must come from `Instant::now()` in the callback using the same monotonic
-    /// clock. The existing runtime entry currently calls `try_render`, which starts this budget
-    /// at pool entry; use this method when the backend can hand off its true callback start.
+    /// clock. This direct-pool entry uses a non-looping transport context; the runtime
+    /// passes the physical callback start and complete transport context through its internal entry.
     pub fn try_render_with_callback_start(
         &mut self,
         graph: &CompiledGraph,
@@ -666,23 +781,40 @@ impl DeadlineWorkerPool {
         output: &mut [f32],
         callback_started_at: Instant,
     ) -> bool {
+        self.try_render_callback(
+            graph,
+            ParallelRenderContext {
+                timeline_start,
+                render_start,
+                transport: TransportRenderContext {
+                    playing: true,
+                    recording: false,
+                    loop_enabled: false,
+                    loop_start: 0,
+                    loop_end: 0,
+                    timeline_epoch: 0,
+                    transport_epoch,
+                },
+                callback_started_at,
+            },
+            output,
+        )
+    }
+
+    pub(crate) fn try_render_callback(
+        &mut self,
+        graph: &CompiledGraph,
+        context: ParallelRenderContext,
+        output: &mut [f32],
+    ) -> bool {
+        let ParallelRenderContext {
+            timeline_start,
+            render_start,
+            transport,
+            callback_started_at,
+        } = context;
+        let transport_epoch = transport.transport_epoch;
         if !output.len().is_multiple_of(2) {
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        }
-        let adoption_deadline = self.callback_budget.map(|budget| {
-            callback_started_at.checked_add(Duration::from_nanos(budget.adoption_window_ns))
-        });
-        let Some(adoption_deadline) = adoption_deadline.unwrap_or(Some(callback_started_at)) else {
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        };
-        if self
-            .callback_budget
-            .is_some_and(|_| Instant::now() >= adoption_deadline)
-        {
             output.fill(0.0);
             self.xrun_count = self.xrun_count.saturating_add(1);
             return true;
@@ -711,61 +843,64 @@ impl DeadlineWorkerPool {
             || tracks == 0
             || tracks > self.control.max_tracks
             || !graph.can_render_static_tracks_parallel()
+            // Reject before recording history or advancing any source/Master DSP.
+            // The caller falls back to the serial renderer's compiled-size chunks.
+            || !graph.retains_parallel_transport_history(frames)
             || self.schedule_plan.should_render_serially(tracks)
         {
+            return false;
+        }
+        let adoption_deadline = match self.callback_budget {
+            Some(budget) => {
+                match callback_started_at
+                    .checked_add(Duration::from_nanos(budget.adoption_window_ns))
+                {
+                    Some(deadline) => Some(deadline),
+                    None => {
+                        output.fill(0.0);
+                        self.xrun_count = self.xrun_count.saturating_add(1);
+                        return true;
+                    }
+                }
+            }
+            None => None,
+        };
+        let past_deadline = || adoption_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        // Nothing has been recorded or leased yet: a callback that is already past its
+        // adoption point is rendered by the caller's serial path, never silenced.
+        if past_deadline() {
             return false;
         }
         #[cfg(test)]
         if let Some(hook) = self.before_admission_for_test {
             hook();
         }
-        if self
-            .callback_budget
-            .is_some_and(|_| Instant::now() >= adoption_deadline)
-        {
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
+        if past_deadline() {
+            return false;
         }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(2).max(2);
         let Some(state_lease) = graph.try_state_lease() else {
             output.fill(0.0);
             self.xrun_count = self.xrun_count.saturating_add(1);
             return true;
         };
         self.state_lease = Some(state_lease);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(2).max(2);
         let graph_generation = if self.force_next_generation_mismatch_for_test {
             self.force_next_generation_mismatch_for_test = false;
             graph.generation().wrapping_add(1)
         } else {
             graph.generation()
         };
-        // Revalidate after acquiring authority, before touching published job metadata.
-        // A preemption after the earlier admission check must not create a late job.
-        if self
-            .callback_budget
-            .is_some_and(|_| Instant::now() >= adoption_deadline)
-        {
-            self.state_lease.take();
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        }
-        // Snapshot the prior completed publication before entering the odd preparation
-        // state. The previous job has passed the completion gate above, so workers no
-        // longer consume its metadata and its done words are safe to restore.
-        let old_publish_seq = self.control.publish_seq.load(Ordering::Acquire);
-        let old_graph_generation = self.control.graph_generation.load(Ordering::Relaxed);
-        let old_timeline_start = self.control.timeline_start.load(Ordering::Relaxed);
-        let old_frames = self.control.frames.load(Ordering::Relaxed);
-        let old_tracks = self.control.tracks.load(Ordering::Relaxed);
-        let old_completed_workers = self.control.completed_workers.load(Ordering::Acquire);
-        let mut old_done_seq = [0_u64; MAX_PRESTARTED_WORKERS];
-        for (slot, done) in old_done_seq.iter_mut().zip(&self.control.worker_done_seq) {
-            *slot = done.load(Ordering::Acquire);
-        }
-
+        // From here on the job is always completed: by workers, by this thread, or (only
+        // when a worker holds a claimed track past the deadline) by the late fallback.
+        let render_base = if graph.is_music_parallel_profile() {
+            graph.record_render_time(timeline_start, frames, transport)
+        } else {
+            timeline_start
+        };
+        // The previous job passed the completion gate above: its claim word is exhausted,
+        // so no worker can claim from it while this metadata is rewritten.
         self.control.publish_seq.store(seq | 1, Ordering::Relaxed);
         self.control
             .graph_generation
@@ -775,48 +910,35 @@ impl DeadlineWorkerPool {
             .store(timeline_start, Ordering::Relaxed);
         self.control.frames.store(frames, Ordering::Relaxed);
         self.control.tracks.store(tracks, Ordering::Relaxed);
-        self.control.completed_workers.store(0, Ordering::Relaxed);
+        self.control
+            .render_base
+            .store(render_base, Ordering::Relaxed);
+        self.control.finished_tracks.store(0, Ordering::Relaxed);
         for done in &self.control.worker_done_seq {
             done.store(0, Ordering::Relaxed);
         }
         #[cfg(test)]
         if let Some(hook) = self.after_metadata_before_publish_for_test {
-            hook(&self.control, adoption_deadline);
+            hook(
+                &self.control,
+                adoption_deadline.unwrap_or(callback_started_at),
+            );
         }
-        if self
-            .callback_budget
-            .is_some_and(|_| Instant::now() >= adoption_deadline)
-        {
-            self.control
-                .graph_generation
-                .store(old_graph_generation, Ordering::Relaxed);
-            self.control
-                .timeline_start
-                .store(old_timeline_start, Ordering::Relaxed);
-            self.control.frames.store(old_frames, Ordering::Relaxed);
-            self.control.tracks.store(old_tracks, Ordering::Relaxed);
-            self.control
-                .completed_workers
-                .store(old_completed_workers, Ordering::Relaxed);
-            for (done, old_seq) in self.control.worker_done_seq.iter().zip(old_done_seq) {
-                done.store(old_seq, Ordering::Relaxed);
-            }
-            // This restores worker visibility only after every old completion word is back.
-            // Deadline eligibility is the adjacent observation above; arbitrary OS
-            // preemption between that read and this Release remains outside the guarantee.
-            self.control
-                .publish_seq
-                .store(old_publish_seq, Ordering::Release);
-            self.state_lease.take();
-            output.fill(0.0);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        }
-        // The final deadline observation above is the decision boundary. This Release is
-        // the worker visibility linearization point and the next product action on success.
+        let tag = claim_tag(seq);
+        let rt_claims = self.rt_participation && !self.force_next_miss_for_test;
+        self.control
+            .rt_claiming_seq
+            .store(if rt_claims { seq } else { 0 }, Ordering::Relaxed);
+        // Release: a successful claim acquires every metadata store above.
+        self.control
+            .claim
+            .store(pack_claim(tag, tracks, 0), Ordering::Release);
         self.control.publish_seq.store(seq, Ordering::Release);
         self.last_published_seq = seq;
         self.last_submitted_render_end = render_start.saturating_add(frames as u64);
+        // One allocation-free wake (dispatch semaphore signal on Apple platforms, futex
+        // elsewhere); each woken worker wakes the next while unclaimed tracks remain.
+        self.wake_worker(0);
 
         if self.force_next_miss_for_test {
             self.force_next_miss_for_test = false;
@@ -825,36 +947,108 @@ impl DeadlineWorkerPool {
             return true;
         }
 
-        let mut spins = 0;
-        while !self.is_complete(seq) {
-            if spins >= self.deadline_spin_limit
-                || self
-                    .callback_budget
-                    .is_some_and(|_| Instant::now() >= adoption_deadline)
+        #[cfg(test)]
+        if self.rt_claims_wait_for_stalled_worker_for_test {
+            while self.control.test_stalled_workers.load(Ordering::Acquire) == 0 && !past_deadline()
             {
+                std::hint::spin_loop();
+            }
+        }
+        let mut spins = 0;
+        loop {
+            // Work sharing: the callback thread renders every track no worker has claimed
+            // yet, in the same per-track code path. A worker that has not woken up, or
+            // that found a different graph generation, therefore costs nothing but the
+            // tracks this thread renders exactly as the serial renderer would.
+            if rt_claims {
+                while let Some(track_index) = try_claim(&self.control.claim, tag) {
+                    graph.render_static_track_to_atomic(
+                        track_index,
+                        timeline_start,
+                        render_base,
+                        frames,
+                        &self.control.scratch[track_index],
+                    );
+                    self.control
+                        .rt_rendered_tracks
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.control.finished_tracks.fetch_add(1, Ordering::Release);
+                }
+            }
+            if self.control.finished_tracks.load(Ordering::Acquire) == tracks {
+                if self.control.render_failed_seq.load(Ordering::Relaxed) == seq {
+                    // Worker-only mode: a generation mismatch cancelled the job. Only an
+                    // identity-matching, same-geometry complete block is reused.
+                    self.copy_previous(output);
+                    self.xrun_count = self.xrun_count.saturating_add(1);
+                    return true;
+                }
+                break;
+            }
+            // Only tracks already being rendered by a worker remain. Waiting is bounded;
+            // a worker preempted inside one track past the adoption point is the single
+            // remaining miss case (its track's DSP state cannot be rendered twice).
+            if spins >= self.deadline_spin_limit || past_deadline() {
                 self.late_fallback(output);
                 return true;
             }
             spins += 1;
             std::hint::spin_loop();
         }
-        if self
-            .callback_budget
-            .is_some_and(|_| Instant::now() >= adoption_deadline)
-        {
-            self.copy_previous(output);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        }
-        if self.control.render_failed_seq.load(Ordering::Relaxed) == seq {
-            // Only identity-matching, same-geometry complete output is eligible.
-            self.copy_previous(output);
-            self.xrun_count = self.xrun_count.saturating_add(1);
-            return true;
-        }
         self.mix_scratch_to_output(tracks, frames, output);
+        graph.finish_parallel_master(timeline_start, render_base, output);
         self.store_previous(output);
         true
+    }
+
+    fn wake_worker(&self, worker_index: usize) {
+        if let Some(thread) = self
+            .control
+            .threads
+            .get()
+            .and_then(|threads| threads.get(worker_index))
+        {
+            thread.unpark();
+        }
+    }
+
+    pub(crate) fn configure_live_callback_budget(&mut self, frames: usize, sample_rate: u64) {
+        let callback_ns = (frames as u64).saturating_mul(1_000_000_000) / sample_rate.max(1);
+        self.control
+            .callback_ns
+            .store(callback_ns.max(2), Ordering::Relaxed);
+        // An explicit conservative reserve, not a claim of calibrated break-even or workgroup support.
+        self.callback_budget = CallbackBudget::new(
+            callback_ns.max(2),
+            (callback_ns / 2).max(1),
+            BudgetProvenance::Configured,
+        );
+    }
+
+    /// Number of source tracks actually rendered by worker threads (not submitted jobs).
+    pub fn rendered_track_count(&self) -> u64 {
+        self.control.rendered_tracks.load(Ordering::Acquire)
+    }
+
+    /// Number of source tracks the callback thread rendered itself through work sharing.
+    pub fn rt_rendered_track_count(&self) -> u64 {
+        self.control.rt_rendered_tracks.load(Ordering::Acquire)
+    }
+
+    /// Idle spin iterations workers executed before parking (bounded per wake).
+    pub fn worker_idle_spin_count(&self) -> u64 {
+        self.control.idle_spin_iterations.load(Ordering::Acquire)
+    }
+
+    /// Number of times a worker blocked in its park/wake primitive.
+    pub fn worker_park_count(&self) -> u64 {
+        self.control.parks.load(Ordering::Acquire)
+    }
+
+    /// Disables callback-thread work sharing so tests can force worker-only completion.
+    #[doc(hidden)]
+    pub fn set_rt_participation_for_test(&mut self, enabled: bool) {
+        self.rt_participation = enabled;
     }
 
     /// Returns worker-pool deadline misses handled by the bounded fallback path.
@@ -898,23 +1092,6 @@ impl DeadlineWorkerPool {
     }
 
     #[cfg(test)]
-    fn set_candidate_claim_for_test(&self, sequence: u64) {
-        self.control
-            .test_candidate_claim_count
-            .store(0, Ordering::Relaxed);
-        self.control
-            .test_candidate_claim_seq
-            .store(sequence, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    fn candidate_claim_count_for_test(&self) -> usize {
-        self.control
-            .test_candidate_claim_count
-            .load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
     fn stall_claimed_for_test(&self, stall: bool) {
         self.control
             .test_stall_claimed
@@ -944,6 +1121,12 @@ impl DeadlineWorkerPool {
         }
     }
 
+    /// Replaces the wall-clock callback budget used by subsequent callbacks.
+    #[cfg(test)]
+    pub(crate) fn set_callback_budget_for_test(&mut self, budget: CallbackBudget) {
+        self.callback_budget = Some(budget);
+    }
+
     #[doc(hidden)]
     pub fn set_deadline_spin_limit_for_test(&mut self, limit: usize) {
         self.deadline_spin_limit = limit;
@@ -959,13 +1142,14 @@ impl DeadlineWorkerPool {
         self.force_next_generation_mismatch_for_test = true;
     }
 
+    /// Whether every track of the published job `seq` has finished rendering.
+    ///
+    /// Once true no worker touches graph state for `seq`: a worker only renders between
+    /// a successful claim and its `finished_tracks` increment.
     fn is_complete(&self, seq: u64) -> bool {
-        self.control.completed_workers.load(Ordering::Acquire) == self.control.worker_count
-            && self
-                .control
-                .worker_done_seq
-                .iter()
-                .all(|done| done.load(Ordering::Acquire) == seq)
+        seq == self.last_published_seq
+            && self.control.finished_tracks.load(Ordering::Acquire)
+                == self.control.tracks.load(Ordering::Relaxed)
     }
 
     fn mix_scratch_to_output(&self, tracks: usize, frames: usize, output: &mut [f32]) {
@@ -1015,7 +1199,11 @@ impl DeadlineWorkerPool {
 impl Drop for DeadlineWorkerPool {
     fn drop(&mut self) {
         self.control.shutdown.store(true, Ordering::Release);
-        // Workers poll shutdown independently; a synthetic even sequence would look like a job.
+        // Parked workers observe shutdown after this wake; a synthetic even sequence would
+        // look like a job.
+        for handle in &self.handles {
+            handle.thread().unpark();
+        }
         let retirement = Retirement {
             handles: std::mem::take(&mut self.handles),
             current: Arc::clone(&self.current),
@@ -1095,13 +1283,14 @@ fn worker_loop(
     };
     control.worker_scheduling_result[worker_index]
         .store(scheduling_result.to_atomic_code(), Ordering::Release);
-    let _scheduling_lease = WorkerSchedulingLease {
+    let mut scheduling_lease = WorkerSchedulingLease {
         guard,
         report,
         report_cell,
     };
+    let mut applied_callback_ns = 0_u64;
     let mut last_seq = 0;
-    let mut idle_spins = 0usize;
+    let mut idle_spins = 0_u32;
     while !control.shutdown.load(Ordering::Acquire) {
         #[cfg(test)]
         assert!(
@@ -1122,16 +1311,43 @@ fn worker_loop(
         }
         let seq = control.publish_seq.load(Ordering::Acquire);
         if seq == 0 || seq == last_seq || seq & 1 == 1 {
-            idle_spins = idle_spins.saturating_add(1);
-            if idle_spins > 1_024 {
-                thread::yield_now();
-                idle_spins = 0;
-            } else {
+            if idle_spins < WORKER_IDLE_SPIN_LIMIT {
+                idle_spins += 1;
                 std::hint::spin_loop();
+            } else {
+                control
+                    .idle_spin_iterations
+                    .fetch_add(u64::from(idle_spins), Ordering::Relaxed);
+                idle_spins = 0;
+                control.parks.fetch_add(1, Ordering::Relaxed);
+                // Blocks until the publisher's (or Drop's) unpark. The park token makes a
+                // wake between the sequence check above and this call return immediately.
+                thread::park();
             }
             continue;
         }
+        // A worker preempted between the loop condition and the sequence load (or a
+        // parked worker that never visited the latest job and was woken only by Drop)
+        // must not start visiting that job once shutdown is visible: no chained wake,
+        // no claim attempt and no completion marker after Drop began retirement.
+        if control.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        control
+            .idle_spin_iterations
+            .fetch_add(u64::from(idle_spins), Ordering::Relaxed);
         idle_spins = 0;
+        last_seq = seq;
+        let tag = claim_tag(seq);
+        // Wake chaining keeps the callback thread at a single wake syscall.
+        if claim_has_remaining(control.claim.load(Ordering::Relaxed), tag)
+            && let Some(next) = control
+                .threads
+                .get()
+                .and_then(|threads| threads.get(worker_index + 1))
+        {
+            next.unpark();
+        }
         #[cfg(test)]
         control.worker_claimed_seq[worker_index].store(seq, Ordering::Release);
         #[cfg(test)]
@@ -1140,50 +1356,67 @@ fn worker_loop(
                 .test_candidate_claim_count
                 .fetch_add(1, Ordering::AcqRel);
         }
-        // Acquiring the published sequence makes the job fields visible as one block.
-        let graph_generation = control.graph_generation.load(Ordering::Relaxed);
-        let timeline_start = control.timeline_start.load(Ordering::Relaxed);
-        let frames = control.frames.load(Ordering::Relaxed);
-        let tracks = control.tracks.load(Ordering::Relaxed);
         while control.hold_for_test.load(Ordering::Acquire)
             && !control.shutdown.load(Ordering::Acquire)
         {
             control.worker_claimed_seq[worker_index].store(seq, Ordering::Release);
             thread::yield_now();
         }
-        #[cfg(test)]
-        while control.test_stall_claimed.load(Ordering::Acquire) {
-            control.worker_claimed_seq[worker_index].store(seq, Ordering::Release);
-            thread::yield_now();
-        }
         let graph = current.get();
-        if graph.generation() == graph_generation {
-            let Some(track_range) = control.schedule_plan.track_range(worker_index, tracks) else {
-                control.render_failed_seq.store(seq, Ordering::Relaxed);
-                control.worker_done_seq[worker_index].store(seq, Ordering::Release);
-                control.completed_workers.fetch_add(1, Ordering::AcqRel);
-                last_seq = seq;
-                continue;
-            };
-            for track_index in track_range {
+        // A stale generation word (from a later job) can only be read once this job's
+        // claim word is exhausted, in which case no claim below succeeds anyway.
+        if graph.generation() == control.graph_generation.load(Ordering::Relaxed) {
+            while let Some(track_index) = try_claim(&control.claim, tag) {
+                #[cfg(test)]
+                if control.test_stall_claimed.load(Ordering::Acquire) {
+                    control.test_stalled_workers.fetch_add(1, Ordering::AcqRel);
+                    while control.test_stall_claimed.load(Ordering::Acquire) {
+                        control.worker_claimed_seq[worker_index].store(seq, Ordering::Release);
+                        thread::yield_now();
+                    }
+                }
+                // The successful claim acquired this job's metadata.
+                let timeline_start = control.timeline_start.load(Ordering::Relaxed);
+                let frames = control.frames.load(Ordering::Relaxed);
+                let render_base = control.render_base.load(Ordering::Relaxed);
                 graph.render_static_track_to_atomic(
                     track_index,
                     timeline_start,
+                    render_base,
                     frames,
                     &control.scratch[track_index],
                 );
+                control.rendered_tracks.fetch_add(1, Ordering::Relaxed);
+                // Release publishes this track's scratch to the adopting callback.
+                control.finished_tracks.fetch_add(1, Ordering::Release);
             }
-        } else {
-            control.render_failed_seq.store(seq, Ordering::Relaxed);
+        } else if control.rt_claiming_seq.load(Ordering::Relaxed) != seq {
+            // Never render a graph the callback did not publish. Without a promised
+            // callback-thread claimer, cancel the leftovers so the job still completes.
+            let cancelled = cancel_remaining_claims(&control.claim, tag);
+            if cancelled != 0 {
+                control.render_failed_seq.store(seq, Ordering::Relaxed);
+                control
+                    .finished_tracks
+                    .fetch_add(cancelled, Ordering::Release);
+            }
         }
+        // Otherwise the callback thread claims and renders every leftover track itself.
+        drop(graph);
         control.worker_done_seq[worker_index].store(seq, Ordering::Release);
-        control.completed_workers.fetch_add(1, Ordering::AcqRel);
-        last_seq = seq;
+        // Period-dependent scheduling (time-constraint) follows the live callback period.
+        let callback_ns = control.callback_ns.load(Ordering::Relaxed);
+        if callback_ns != 0 && callback_ns != applied_callback_ns {
+            applied_callback_ns = callback_ns;
+            if let Some(guard) = scheduling_lease.guard.as_mut() {
+                guard.retune(callback_ns);
+            }
+        }
     }
 }
 
 #[cfg(test)]
-mod m4_tests {
+pub(crate) mod m4_tests {
     include!("worker_pool_scheduling_tests.rs");
     #[cfg(target_os = "macos")]
     #[test]
@@ -1217,6 +1450,51 @@ mod m4_tests {
             RestorationStatus::Pending
         );
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn m4_automatic_profile_workers_run_time_constrained_and_restore() {
+        let _scope = test_budget_scope();
+        let config = crate::runtime::automatic_worker_pool_config(2);
+        assert_eq!(
+            config.scheduling_request,
+            Some(SchedulingLevel::MacOsTimeConstraint)
+        );
+        let (_collector, current) = shared_graph(test_graph(1));
+        let mut pool = DeadlineWorkerPool::new(current, config).unwrap();
+        // Retuning to the live period happens on the worker after its next job.
+        pool.configure_live_callback_budget(128, 48_000);
+        let diagnostics = pool.scheduling_diagnostics();
+        for worker in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let report = loop {
+                if let Some(report) = diagnostics.worker_report(worker) {
+                    break report;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            };
+            assert_eq!(report.reason, SchedulingReason::Applied, "worker {worker}");
+            assert_eq!(report.effective, Some(SchedulingLevel::MacOsTimeConstraint));
+            assert_eq!(
+                report.api_invocation,
+                ApiInvocationStatus::ReadbackConfirmed
+            );
+            assert_eq!(report.restoration, RestorationStatus::Pending);
+            assert_eq!(
+                pool.worker_scheduling_result(worker),
+                Some(SchedulingResult::Applied {
+                    level: SchedulingLevel::MacOsTimeConstraint
+                })
+            );
+        }
+        drop(pool);
+        for worker in 0..2 {
+            assert_eq!(
+                diagnostics.worker_report(worker).unwrap().restoration,
+                RestorationStatus::Restored
+            );
+        }
+    }
     use super::*;
     use basedrop::{Collector, Shared};
     use float_core::{
@@ -1235,7 +1513,7 @@ mod m4_tests {
 
     fn expire_after_metadata(control: &WorkerControl, deadline: Instant) {
         assert_eq!(control.publish_seq.load(Ordering::Acquire) & 1, 1);
-        assert_eq!(control.completed_workers.load(Ordering::Acquire), 0);
+        assert_eq!(control.finished_tracks.load(Ordering::Acquire), 0);
         assert!(
             control
                 .worker_done_seq
@@ -1248,7 +1526,7 @@ mod m4_tests {
         }
     }
 
-    fn test_budget_scope() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn test_budget_scope() -> std::sync::MutexGuard<'static, ()> {
         let scope = TEST_POOL_BUDGET
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1463,207 +1741,196 @@ mod m4_tests {
     }
 
     #[test]
-    fn m4_prepublication_expiry_cancels_first_job_without_claim_or_lease() {
+    fn m4_expiry_after_time_recording_still_completes_serial_equal_on_callback_thread() {
+        // Once render time is recorded the job must complete; an expired adoption point
+        // no longer silences the block. Workers held before claiming leave every track
+        // to the callback thread, which renders exactly the serial result.
         let _budget_scope = test_budget_scope();
-        let graph = test_graph(4);
-        let (_collector, current) = shared_graph(graph);
-        let graph = current.get();
-        let mut pool = DeadlineWorkerPool::new(
-            Arc::clone(&current),
-            budgeted_config(1, 100_000_000, 50_000_000),
-        )
-        .unwrap();
-        let initial_metadata = [
-            pool.control.graph_generation.load(Ordering::Acquire),
-            pool.control.timeline_start.load(Ordering::Acquire),
-            pool.control.frames.load(Ordering::Acquire) as u64,
-            pool.control.tracks.load(Ordering::Acquire) as u64,
-        ];
-        let initial_completed = pool.control.completed_workers.load(Ordering::Acquire);
-        let initial_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
-            pool.control
-                .worker_done_seq
-                .get(i)
-                .map_or(0, |v| v.load(Ordering::Acquire))
-        });
-        let initial_last_published = pool.last_published_seq;
-        let initial_last_submitted_render_end = pool.last_submitted_render_end;
-        let candidate_seq = pool.next_seq;
-        pool.set_candidate_claim_for_test(candidate_seq);
-        pool.after_metadata_before_publish_for_test = Some(expire_after_metadata);
-        POST_METADATA_HOOK_REACHED.store(false, Ordering::Relaxed);
-        let started = Instant::now();
-        let mut output = [9.0; 16];
-        assert_no_alloc::reset_violation_count();
-        assert_no_alloc::assert_no_alloc(|| {
-            assert!(pool.try_render_with_callback_start(&graph, 0, 0, 0, &mut output, started));
-        });
-        assert_eq!(
-            assert_no_alloc::violation_count(),
-            0,
-            "cancel path allocated or freed"
-        );
-        assert!(POST_METADATA_HOOK_REACHED.load(Ordering::Acquire));
-        assert_eq!(output, [0.0; 16]);
-        assert_eq!(pool.xrun_count(), 1);
-        assert_eq!(pool.control.publish_seq.load(Ordering::Acquire), 0);
-        assert_eq!(pool.submission_watermark_for_test(), 0);
-        assert_eq!(pool.last_published_seq, initial_last_published);
-        assert_eq!(
-            pool.last_submitted_render_end,
-            initial_last_submitted_render_end
-        );
-        assert_eq!(
-            [
-                pool.control.graph_generation.load(Ordering::Acquire),
-                pool.control.timeline_start.load(Ordering::Acquire),
-                pool.control.frames.load(Ordering::Acquire) as u64,
-                pool.control.tracks.load(Ordering::Acquire) as u64,
-            ],
-            initial_metadata
-        );
-        assert_eq!(
-            pool.control.completed_workers.load(Ordering::Acquire),
-            initial_completed
-        );
-        assert_eq!(
-            std::array::from_fn::<_, MAX_PRESTARTED_WORKERS, _>(|i| pool
-                .control
-                .worker_done_seq
-                .get(i)
-                .map_or(0, |v| v.load(Ordering::Acquire))),
-            initial_done
-        );
-        assert_eq!(pool.candidate_claim_count_for_test(), 0);
-        assert!(!pool.worker_claimed_for_test(2));
-        assert!(pool.state_lease.is_none());
-        assert!(graph.state_is_quiescent());
-        assert!(pool.is_quiescent());
-        assert!(pool.poll_quiescent());
-        pool.after_metadata_before_publish_for_test = None;
-        let serial = test_graph(4);
-        let mut expected = [0.0; 16];
-        serial.render_offline_block(8, &mut expected);
-        let mut actual = [0.0; 16];
-        let followup_candidate = pool.next_seq;
-        pool.set_candidate_claim_for_test(followup_candidate);
-        assert!(pool.try_render_with_callback_start(&graph, 8, 8, 0, &mut actual, Instant::now()));
-        assert_eq!(pool.submission_watermark_for_test(), followup_candidate);
-        assert_eq!(
-            pool.candidate_claim_count_for_test(),
-            pool.control.worker_count
-        );
-        assert!(pool.worker_claimed_for_test(followup_candidate));
-        assert!(actual.iter().all(|sample| sample.is_finite()));
-        assert!(actual.iter().any(|sample| *sample != 0.0));
-        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
-    }
-
-    #[test]
-    fn m4_prepublication_expiry_preserves_completed_previous_job_then_renders_exactly() {
-        let _budget_scope = test_budget_scope();
-        let graph = test_graph(4);
-        let serial = test_graph(4);
-        let (_collector, current) = shared_graph(graph);
+        let serial = test_graph_with_stateful_builtin(4);
+        let (_collector, current) = shared_graph(test_graph_with_stateful_builtin(4));
         let graph = current.get();
         let mut pool = DeadlineWorkerPool::new(
             Arc::clone(&current),
             budgeted_config(2, 100_000_000, 50_000_000),
         )
         .unwrap();
-        let mut first = [0.0; 16];
-        assert!(pool.try_render(&graph, 0, 0, 0, &mut first));
-        let mut first_expected = [0.0; 16];
-        serial.render_offline_block(0, &mut first_expected);
-        assert_eq!(first.map(f32::to_bits), first_expected.map(f32::to_bits));
-        assert!(first.iter().all(|sample| sample.is_finite()));
-        assert!(first.iter().any(|sample| *sample != 0.0));
-        assert!(
-            pool.state_lease.is_some(),
-            "completed job retains its lease"
-        );
-        assert!(!graph.state_is_quiescent());
-        let old_seq = pool.last_published_seq;
-        let old_metadata = [
-            pool.control.graph_generation.load(Ordering::Acquire),
-            pool.control.timeline_start.load(Ordering::Acquire),
-            pool.control.frames.load(Ordering::Acquire) as u64,
-            pool.control.tracks.load(Ordering::Acquire) as u64,
-        ];
-        let old_completed = pool.control.completed_workers.load(Ordering::Acquire);
-        let old_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
-            pool.control
-                .worker_done_seq
-                .get(i)
-                .map_or(0, |v| v.load(Ordering::Acquire))
-        });
-        let old_end = pool.last_submitted_render_end;
-        let candidate_seq = pool.next_seq;
-        pool.set_candidate_claim_for_test(candidate_seq);
-        pool.after_metadata_before_publish_for_test = Some(expire_after_metadata);
-        POST_METADATA_HOOK_REACHED.store(false, Ordering::Relaxed);
-        let started = Instant::now();
-        let mut cancelled = [9.0; 16];
-        assert_no_alloc::reset_violation_count();
-        assert_no_alloc::assert_no_alloc(|| {
-            assert!(pool.try_render_with_callback_start(&graph, 8, 8, 0, &mut cancelled, started));
-        });
-        assert_eq!(
-            assert_no_alloc::violation_count(),
-            0,
-            "rollback allocated or freed"
-        );
-        assert!(POST_METADATA_HOOK_REACHED.load(Ordering::Acquire));
-        assert_eq!(cancelled, [0.0; 16]);
-        assert_eq!(pool.control.publish_seq.load(Ordering::Acquire), old_seq);
-        assert_eq!(pool.last_published_seq, old_seq);
-        assert_eq!(pool.last_submitted_render_end, old_end);
-        assert_eq!(
-            [
-                pool.control.graph_generation.load(Ordering::Acquire),
-                pool.control.timeline_start.load(Ordering::Acquire),
-                pool.control.frames.load(Ordering::Acquire) as u64,
-                pool.control.tracks.load(Ordering::Acquire) as u64,
-            ],
-            old_metadata
-        );
-        assert_eq!(pool.xrun_count(), 1);
-        assert_eq!(
-            pool.control.completed_workers.load(Ordering::Acquire),
-            old_completed
-        );
-        assert_eq!(
-            std::array::from_fn::<_, MAX_PRESTARTED_WORKERS, _>(|i| pool
-                .control
-                .worker_done_seq
-                .get(i)
-                .map_or(0, |v| v.load(Ordering::Acquire))),
-            old_done
-        );
-        assert!(pool.is_complete(old_seq));
-        assert_eq!(pool.candidate_claim_count_for_test(), 0);
-        assert!(!pool.worker_claimed_for_test(candidate_seq));
-        assert!(pool.state_lease.is_none());
-        assert!(graph.state_is_quiescent());
-        assert!(pool.is_quiescent());
-        assert!(pool.poll_quiescent());
-        assert!(pool.state_lease.is_none());
-        pool.after_metadata_before_publish_for_test = None;
         let mut expected = [0.0; 16];
-        serial.render_offline_block(8, &mut expected);
-        let mut actual = [0.0; 16];
-        let followup_candidate = pool.next_seq;
-        pool.set_candidate_claim_for_test(followup_candidate);
-        assert!(pool.try_render_with_callback_start(&graph, 8, 8, 0, &mut actual, Instant::now()));
-        assert_eq!(pool.submission_watermark_for_test(), followup_candidate);
-        assert_eq!(
-            pool.candidate_claim_count_for_test(),
-            pool.control.worker_count
+        let mut output = [9.0; 16];
+        for (block, timeline) in [0_u64, 8].into_iter().enumerate() {
+            serial.render_offline_block(timeline, &mut expected);
+            pool.hold_for_test(true);
+            pool.after_metadata_before_publish_for_test =
+                (block == 0).then_some(expire_after_metadata as fn(&WorkerControl, Instant));
+            POST_METADATA_HOOK_REACHED.store(false, Ordering::Relaxed);
+            let worker_before = pool.rendered_track_count();
+            let rt_before = pool.rt_rendered_track_count();
+            assert_no_alloc::reset_violation_count();
+            assert_no_alloc::assert_no_alloc(|| {
+                assert!(pool.try_render_with_callback_start(
+                    &graph,
+                    timeline,
+                    timeline,
+                    0,
+                    &mut output,
+                    Instant::now(),
+                ));
+            });
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            assert_eq!(
+                POST_METADATA_HOOK_REACHED.load(Ordering::Acquire),
+                block == 0
+            );
+            assert_eq!(
+                output.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "block {block}"
+            );
+            assert_eq!(pool.xrun_count(), 0);
+            assert_eq!(pool.rt_rendered_track_count() - rt_before, 4);
+            assert_eq!(pool.rendered_track_count(), worker_before);
+            assert!(pool.is_quiescent());
+            pool.hold_for_test(false);
+        }
+        assert!(output.iter().any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn m4_held_workers_never_cause_silence_or_repeated_blocks() {
+        // The original dropout: workers that miss the adoption window produced one copied
+        // block followed by silence. With work sharing the callback thread claims every
+        // unclaimed track and the output stays bit-identical to the serial renderer.
+        let _budget_scope = test_budget_scope();
+        let serial = test_graph_with_stateful_builtin(6);
+        let (_collector, current) = shared_graph(test_graph_with_stateful_builtin(6));
+        let graph = current.get();
+        let mut pool = DeadlineWorkerPool::new(
+            Arc::clone(&current),
+            WorkerPoolConfig::new(2, 8, 8, usize::MAX)
+                .with_callback_budget(2_000_000, 1_000_000, BudgetProvenance::Configured)
+                .unwrap(),
+        )
+        .unwrap();
+        pool.hold_for_test(true);
+        let mut expected = [0.0; 16];
+        let mut output = [0.0; 16];
+        for block in 0..16_u64 {
+            serial.render_offline_block(block * 8, &mut expected);
+            assert_no_alloc::reset_violation_count();
+            assert_no_alloc::assert_no_alloc(|| {
+                assert!(pool.try_render(&graph, block * 8, block * 8, 0, &mut output));
+            });
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            assert_eq!(
+                output.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "block {block}"
+            );
+        }
+        assert_eq!(pool.xrun_count(), 0);
+        assert_eq!(pool.rendered_track_count(), 0);
+        assert_eq!(pool.rt_rendered_track_count(), 16 * 6);
+        pool.hold_for_test(false);
+        // Chained wake only reaches the next parked worker while unclaimed tracks remain,
+        // and the callback thread may have exhausted the first job before any chain ran.
+        // Wake every worker so each one visits the latest (exhausted) job.
+        for worker in pool.control.threads.get().unwrap().iter() {
+            worker.unpark();
+        }
+        // Released workers find exhausted claim words and never replay a block.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pool.worker_claimed_for_test(pool.submission_watermark_for_test()) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(pool.rendered_track_count(), 0);
+        serial.render_offline_block(16 * 8, &mut expected);
+        assert!(pool.try_render(&graph, 16 * 8, 16 * 8, 0, &mut output));
+        assert_eq!(output.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+
+    #[test]
+    fn m4_parked_workers_wake_render_and_stop_spinning_when_idle() {
+        let _budget_scope = test_budget_scope();
+        let serial = test_graph_with_stateful_builtin(4);
+        let (_collector, current) = shared_graph(test_graph_with_stateful_builtin(4));
+        let graph = current.get();
+        let mut pool = DeadlineWorkerPool::new(
+            Arc::clone(&current),
+            budgeted_config(2, 1_000_000_000, 500_000_000),
+        )
+        .unwrap();
+        // Worker-only completion proves every block was reached through a wake.
+        pool.set_rt_participation_for_test(false);
+        let wait_parked = |pool: &DeadlineWorkerPool, parks: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool.worker_park_count() < parks {
+                assert!(Instant::now() < deadline, "workers never parked");
+                thread::yield_now();
+            }
+        };
+        wait_parked(&pool, 2);
+        let mut expected = [0.0; 16];
+        let mut output = [0.0; 16];
+        let blocks = 8_u64;
+        for block in 0..blocks {
+            // Let every worker park before the next publication.
+            thread::sleep(Duration::from_millis(5));
+            serial.render_offline_block(block * 8, &mut expected);
+            assert!(pool.try_render(&graph, block * 8, block * 8, 0, &mut output));
+            assert_eq!(output.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+        assert_eq!(pool.xrun_count(), 0);
+        assert_eq!(pool.rendered_track_count(), blocks * 4);
+        assert_eq!(pool.rt_rendered_track_count(), 0);
+        thread::sleep(Duration::from_millis(20));
+        let idle_spins = pool.worker_idle_spin_count();
+        let parks = pool.worker_park_count();
+        // Each wake costs at most one bounded spin before the worker blocks again.
+        assert!(parks >= 2 + blocks, "parks={parks}");
+        assert!(
+            idle_spins <= parks * u64::from(WORKER_IDLE_SPIN_LIMIT),
+            "idle_spins={idle_spins} parks={parks}"
         );
-        assert!(pool.worker_claimed_for_test(followup_candidate));
-        assert!(actual.iter().all(|sample| sample.is_finite()));
-        assert!(actual.iter().any(|sample| *sample != 0.0));
-        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        // Idle with no publications: parked workers execute no spin iterations at all.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(pool.worker_idle_spin_count(), idle_spins);
+        assert_eq!(pool.worker_park_count(), parks);
+    }
+
+    #[test]
+    fn m4_drop_retires_parked_workers_promptly() {
+        let _budget_scope = test_budget_scope();
+        let (_collector, current) = shared_graph(test_graph(4));
+        let graph = current.get();
+        let mut pool = DeadlineWorkerPool::new(
+            Arc::clone(&current),
+            budgeted_config(4, 100_000_000, 50_000_000),
+        )
+        .unwrap();
+        let mut output = [0.0; 16];
+        assert!(pool.try_render(&graph, 0, 0, 0, &mut output));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.worker_park_count() < 4 || !pool.poll_quiescent() {
+            assert!(Instant::now() < deadline, "workers never parked");
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+        let control = Arc::clone(&pool.control);
+        let started = Instant::now();
+        drop(pool);
+        let elapsed = started.elapsed();
+        // Drop's bounded grace observes the reaper's join of every woken worker.
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "drop took {elapsed:?}"
+        );
+        assert_eq!(
+            Arc::strong_count(&control),
+            1,
+            "parked workers did not retire"
+        );
+        assert_eq!(PROCESS_BUDGET.lock().unwrap().workers, 0);
     }
 
     #[test]
@@ -1674,28 +1941,28 @@ mod m4_tests {
         let graph = current.get();
         let mut pool = DeadlineWorkerPool::new(
             Arc::clone(&current),
-            budgeted_config(2, 100_000_000, 5_000_000),
+            budgeted_config(1, 100_000_000, 5_000_000),
         )
         .unwrap();
         let mut previous = [0.0; 16];
         assert!(pool.try_render(&graph, 0, 0, 0, &mut previous));
         assert_eq!(pool.xrun_count(), 0);
         assert!(previous.iter().any(|sample| *sample != 0.0));
+        let rt_rendered_first = pool.rt_rendered_track_count();
 
-        pool.hold_for_test(true);
+        // The single remaining miss: a worker holds a claimed track (its DSP state
+        // cannot be rendered twice) past the adoption point. The callback thread renders
+        // every other track, then falls back.
+        pool.stall_claimed_for_test(true);
+        pool.rt_claims_wait_for_stalled_worker_for_test = true;
         let mut output = [0.0; 16];
         assert!(pool.try_render_with_callback_start(&graph, 8, 8, 0, &mut output, Instant::now(),));
+        pool.rt_claims_wait_for_stalled_worker_for_test = false;
         assert_eq!(output, previous);
+        assert_eq!(pool.xrun_count(), 1);
+        assert_eq!(pool.rt_rendered_track_count(), 3 + rt_rendered_first);
         let sequence = pool.submission_watermark_for_test();
         assert_ne!(sequence, 0);
-
-        for _ in 0..1_000_000 {
-            if pool.worker_claimed_for_test(sequence) {
-                break;
-            }
-            thread::yield_now();
-        }
-        assert!(pool.worker_claimed_for_test(sequence));
         assert!(!pool.poll_quiescent());
         assert!(pool.state_lease.is_some());
 
@@ -1707,7 +1974,7 @@ mod m4_tests {
             assert!(!pool.poll_quiescent());
         }
 
-        pool.hold_for_test(false);
+        pool.stall_claimed_for_test(false);
         for _ in 0..1_000_000 {
             if pool.poll_quiescent() {
                 break;
@@ -1719,7 +1986,7 @@ mod m4_tests {
     }
 
     #[test]
-    fn m4_completed_result_after_absolute_adoption_deadline_is_rejected() {
+    fn m4_callback_already_past_adoption_point_returns_to_serial_path() {
         let _budget_scope = test_budget_scope();
         let graph = test_graph(4);
         let (_collector, current) = shared_graph(graph);
@@ -1730,8 +1997,9 @@ mod m4_tests {
         )
         .unwrap();
         let callback_started_at = Instant::now() - Duration::from_secs(1);
-        let mut output = [0.0; 16];
-        assert!(pool.try_render_with_callback_start(
+        let mut output = [9.0; 16];
+        // Nothing is recorded or leased: the caller renders this callback serially.
+        assert!(!pool.try_render_with_callback_start(
             &graph,
             0,
             0,
@@ -1739,9 +2007,10 @@ mod m4_tests {
             &mut output,
             callback_started_at,
         ));
-        assert_eq!(output, [0.0; 16]);
-        assert_eq!(pool.xrun_count(), 1);
+        assert_eq!(output, [9.0; 16]);
+        assert_eq!(pool.xrun_count(), 0);
         assert_eq!(pool.submission_watermark_for_test(), 0);
+        assert!(pool.state_lease.is_none());
 
         for _ in 0..1_000_000 {
             if pool.poll_quiescent() {
@@ -1774,7 +2043,7 @@ mod m4_tests {
     }
 
     #[test]
-    fn m4_same_identity_generation_failure_uses_complete_previous_block() {
+    fn m4_worker_generation_mismatch_is_rendered_by_callback_thread() {
         let _budget_scope = test_budget_scope();
         let (_collector, current) = shared_graph(test_graph(4));
         let graph = current.get();
@@ -1783,6 +2052,32 @@ mod m4_tests {
             budgeted_config(1, 100_000_000, 5_000_000),
         )
         .unwrap();
+        // A mismatching worker claims nothing; the callback thread renders the graph it
+        // actually adopted, exactly as the serial renderer would.
+        let serial = test_graph(4);
+        let mut previous = [0.0; 16];
+        assert!(pool.try_render(&graph, 0, 0, 0, &mut previous));
+        assert!(previous.iter().any(|sample| *sample != 0.0));
+        pool.force_next_generation_mismatch_for_test();
+        let mut output = [9.0; 16];
+        assert!(pool.try_render(&graph, 8, 8, 0, &mut output));
+        let mut expected = [0.0; 16];
+        serial.render_offline_block(8, &mut expected);
+        assert_eq!(output.map(f32::to_bits), expected.map(f32::to_bits));
+        assert_eq!(pool.xrun_count(), 0);
+    }
+
+    #[test]
+    fn m4_worker_only_generation_mismatch_cancels_and_reuses_only_matching_block() {
+        let _budget_scope = test_budget_scope();
+        let (_collector, current) = shared_graph(test_graph(4));
+        let graph = current.get();
+        let mut pool = DeadlineWorkerPool::new(
+            Arc::clone(&current),
+            budgeted_config(2, 100_000_000, 5_000_000),
+        )
+        .unwrap();
+        pool.set_rt_participation_for_test(false);
         let mut previous = [0.0; 16];
         assert!(pool.try_render(&graph, 0, 0, 0, &mut previous));
         assert!(previous.iter().any(|sample| *sample != 0.0));
@@ -1790,6 +2085,9 @@ mod m4_tests {
         let mut output = [9.0; 16];
         assert!(pool.try_render(&graph, 8, 8, 0, &mut output));
         assert_eq!(output, previous);
+        assert_eq!(pool.xrun_count(), 1);
+        assert_eq!(pool.rt_rendered_track_count(), 0);
+        assert!(pool.is_quiescent());
     }
 
     #[test]
@@ -1807,15 +2105,10 @@ mod m4_tests {
         assert!(pool.try_render(&graph, 0, 0, 0, &mut previous));
         assert!(previous.iter().any(|sample| *sample != 0.0));
 
-        pool.force_next_generation_mismatch_for_test();
-        let mut output = [1.0; 16];
-        // A real transport discontinuity, not merely a failed same-epoch job.
-        assert!(pool.try_render(&graph, 8, 8, 1, &mut output));
-        assert_eq!(output, [0.0; 16]);
-
+        // A real transport discontinuity: the epoch-0 block is never a fallback.
         pool.force_next_miss_for_test();
-        output.fill(1.0);
-        assert!(pool.try_render(&graph, 16, 16, 1, &mut output));
+        let mut output = [1.0; 16];
+        assert!(pool.try_render(&graph, 8, 8, 1, &mut output));
         assert_eq!(output, [0.0; 16]);
     }
 
@@ -1834,10 +2127,13 @@ mod m4_tests {
         assert!(output.iter().any(|sample| *sample != 0.0));
         let next_graph = test_graph_generation(4, 2);
         output.fill(9.0);
-        // The published graph still has generation 1. The worker must reject it,
-        // and generation-1 previous audio must not become generation-2 fallback.
+        // The published graph still has generation 1. Workers reject it; the callback
+        // thread renders generation 2 itself and generation-1 audio is never reused.
         assert!(pool.try_render(&next_graph, 8, 8, 0, &mut output));
-        assert_eq!(output, [0.0; 16]);
+        let mut expected = [0.0; 16];
+        test_graph_generation(4, 2).render_offline_block(8, &mut expected);
+        assert_eq!(output.map(f32::to_bits), expected.map(f32::to_bits));
+        assert_eq!(pool.xrun_count(), 0);
     }
 
     #[test]
@@ -1917,29 +2213,6 @@ mod m4_tests {
         assert!(pool.state_lease.is_none());
 
         let control = Arc::clone(&pool.control);
-        let old_completed = control.completed_workers.load(Ordering::Acquire);
-        let old_metadata = [
-            control.graph_generation.load(Ordering::Acquire),
-            control.timeline_start.load(Ordering::Acquire),
-            control.frames.load(Ordering::Acquire) as u64,
-            control.tracks.load(Ordering::Acquire) as u64,
-        ];
-        let old_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
-            control
-                .worker_done_seq
-                .get(i)
-                .map_or(0, |done| done.load(Ordering::Acquire))
-        });
-        let old_scratch: Vec<Vec<u32>> = control
-            .scratch
-            .iter()
-            .map(|track| {
-                track
-                    .iter()
-                    .map(|sample| sample.load(Ordering::Acquire))
-                    .collect()
-            })
-            .collect();
         struct PauseRelease(Arc<WorkerControl>);
         impl Drop for PauseRelease {
             fn drop(&mut self) {
@@ -1962,6 +2235,10 @@ mod m4_tests {
         control
             .test_pause_before_seq_load
             .store(true, Ordering::Release);
+        // Parked workers only reach the pause point after a wake.
+        for worker in control.threads.get().unwrap().iter() {
+            worker.unpark();
+        }
         let pause_deadline = Instant::now() + Duration::from_secs(2);
         while control.test_paused_workers.load(Ordering::Acquire) < control.worker_count
             && Instant::now() < pause_deadline
@@ -1973,6 +2250,33 @@ mod m4_tests {
             control.worker_count
         );
         assert!(pool.state_lease.is_none());
+        // Snapshot only once every worker sits at the pause point (loop top, before the
+        // sequence load): any visit of the already-exhausted job that a delayed or
+        // chained-woken worker had in flight has then finished, so the snapshot is the
+        // complete pre-shutdown state rather than a timing guess.
+        let old_completed = control.finished_tracks.load(Ordering::Acquire);
+        let old_metadata = [
+            control.graph_generation.load(Ordering::Acquire),
+            control.timeline_start.load(Ordering::Acquire),
+            control.frames.load(Ordering::Acquire) as u64,
+            control.tracks.load(Ordering::Acquire) as u64,
+        ];
+        let old_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
+            control
+                .worker_done_seq
+                .get(i)
+                .map_or(0, |done| done.load(Ordering::Acquire))
+        });
+        let old_scratch: Vec<Vec<u32>> = control
+            .scratch
+            .iter()
+            .map(|track| {
+                track
+                    .iter()
+                    .map(|sample| sample.load(Ordering::Acquire))
+                    .collect()
+            })
+            .collect();
 
         let (done_tx, done_rx) = mpsc::channel();
         let drop_thread = thread::spawn(move || {
@@ -1990,7 +2294,7 @@ mod m4_tests {
             thread::yield_now();
         }
         let observed_claims = control.test_candidate_claim_count.load(Ordering::Acquire);
-        let observed_completed = control.completed_workers.load(Ordering::Acquire);
+        let observed_completed = control.finished_tracks.load(Ordering::Acquire);
         let observed_done: [u64; MAX_PRESTARTED_WORKERS] = std::array::from_fn(|i| {
             control
                 .worker_done_seq
@@ -2118,6 +2422,7 @@ mod m4_tests {
         )
         .unwrap();
         pool.stall_claimed_for_test(true);
+        pool.rt_claims_wait_for_stalled_worker_for_test = true;
         let control = Arc::clone(&pool.control);
         struct ReleaseOnDrop(Arc<WorkerControl>);
         impl Drop for ReleaseOnDrop {
@@ -2260,7 +2565,7 @@ mod m4_tests {
             thread::yield_now();
         }
         let claims = control.test_candidate_claim_count.load(Ordering::Acquire);
-        let completed = control.completed_workers.load(Ordering::Acquire);
+        let completed = control.finished_tracks.load(Ordering::Acquire);
         let metadata = [
             control.graph_generation.load(Ordering::Acquire),
             control.timeline_start.load(Ordering::Acquire),
@@ -2306,8 +2611,11 @@ mod m4_tests {
         .unwrap();
         pool.before_admission_for_test = Some(|| thread::sleep(Duration::from_millis(15)));
         let mut output = [9.0; 16];
-        assert!(pool.try_render_with_callback_start(&graph, 0, 0, 0, &mut output, Instant::now(),));
-        assert_eq!(output, [0.0; 16]);
+        assert!(
+            !pool.try_render_with_callback_start(&graph, 0, 0, 0, &mut output, Instant::now(),)
+        );
+        assert_eq!(output, [9.0; 16]);
+        assert_eq!(pool.xrun_count(), 0);
         assert_eq!(pool.submission_watermark_for_test(), 0);
         assert!(pool.state_lease.is_none());
         assert!(graph.state_is_quiescent());

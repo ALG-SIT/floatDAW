@@ -66,6 +66,11 @@ arguments!(AnalysisArgs {
     kind: float_dsp::AnalysisKind,
     range: Option<SampleRange>
 });
+arguments!(BulkAnalysisArgs {
+    targets: Vec<AnalysisTarget>,
+    kind: float_dsp::AnalysisKind,
+    range: Option<SampleRange>
+});
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
 arguments!(AnalysisJobIdArgs { job_id: String });
 #[derive(Deserialize, JsonSchema)]
@@ -294,6 +299,10 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
             "analyze_audio",
             "Render and measure a clip, track or mix range with scope and fidelity.",
         ),
+        entry::<BulkAnalysisArgs>(
+            "analyze_audio_bulk",
+            "Measure 1..=32 targets from one immutable revision with bounded parallelism; results retain input order.",
+        ),
         entry::<ProjectAnalysisArgs>(
             "analyze_project",
             "Measure the project mix; inspect truncated and fidelity fields.",
@@ -320,7 +329,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<ExecuteArgs>(
             "execute_commands",
-            "Commit an atomic batch at the observed revision and retain Undo. Each transaction is limited to max_batch_size from get_capabilities (normally 64 commands/affected entities); aggregate Undo uses a separate budget. Prefer create_midi_part/write_notes for note sequences instead of one Command per note.",
+            "Commit an atomic batch at the observed revision and retain Undo. Each transaction is limited to max_batch_size from get_capabilities (normally 4096 commands/affected entities); aggregate Undo uses a separate budget. Prefer create_midi_part/write_notes for note sequences instead of one Command per note.",
         ),
         entry::<Empty>(
             "list_drafts",
@@ -419,7 +428,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         if let Some(properties) = properties {
             for field in ["batch", "batch_delta"] {
                 if properties.contains_key(field) {
-                    properties.insert(field.into(), json!({"type":"object","additionalProperties":false,"required":["label","commands"],"properties":{"label":{"type":"string"},"commands":{"type":"array","minItems":1,"maxItems":64,"items":command_items}}}));
+                    properties.insert(field.into(), json!({"type":"object","additionalProperties":false,"required":["label","commands"],"properties":{"label":{"type":"string"},"commands":{"type":"array","minItems":1,"maxItems":crate::DEFAULT_MAX_BATCH_SIZE,"items":command_items}}}));
                 }
             }
             if properties.contains_key("commands") {
@@ -548,6 +557,10 @@ impl ToolApi {
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;
                 encode(self.analyze_audio_in_range(p.target, p.kind, p.range)?)
+            }
+            "analyze_audio_bulk" => {
+                let p: BulkAnalysisArgs = decode(params)?;
+                encode(self.analyze_audio_bulk(p.targets, p.kind, p.range)?)
             }
             "analyze_project" => {
                 let p: ProjectAnalysisArgs = decode(params)?;

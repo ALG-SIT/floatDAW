@@ -25,6 +25,12 @@ class GateTests(unittest.TestCase):
         self.assertTrue({'frontend', 'browser-ui'} <= ci_gate.required_jobs({'browser'}))
         self.assertTrue({'rust-test', 'training'} <= ci_gate.required_jobs({'training'}))
 
+    def test_platform_jobs_are_never_required_on_actions(self):
+        every = ci_gate.required_jobs({'frontend', 'browser', 'rust', 'backend', 'miri', 'training'})
+        self.assertNotIn('platform-build', every)
+        with self.assertRaises(KeyError):
+            ci_gate.required_jobs({'platform'})
+
     def test_selector_failure_and_draft_summary(self):
         self.assertFalse(ci_gate.evaluate({'selector'}, {'selector': 'failure'}).ok)
         verdict = ci_gate.evaluate({'selector', 'frontend'}, {'selector': 'success', 'frontend': 'success'}, mode='draft')
@@ -72,7 +78,8 @@ class GateTests(unittest.TestCase):
                'CI_REUSE': 'false', 'GITHUB_EVENT_NAME': 'pull_request'}
         with patch.dict(os.environ, env):
             self.assertEqual(ci_gate.main(), 1)
-        for lanes, mode in [('frontend,frontend', 'full'), ('bogus', 'full'), ('frontend', 'unknown')]:
+        for lanes, mode in [('frontend,frontend', 'full'), ('bogus', 'full'), ('platform', 'full'),
+                            ('frontend', 'unknown')]:
             env.update(CI_LANES=lanes, CI_MODE=mode, CI_JOB_RESULTS='{}')
             with patch.dict(os.environ, env):
                 self.assertEqual(ci_gate.main(), 1)

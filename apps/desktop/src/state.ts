@@ -89,6 +89,7 @@ export function reduceUiState(state: UiState, action: UiAction): UiState {
         project: {
           ...state.project,
           ...(runtimeSnapshotIsCurrent ? {
+            recording: action.project.recording,
             has_unsaved_changes: action.project.has_unsaved_changes,
             plugin_state_capture_deferred: action.project.plugin_state_capture_deferred,
             plugin_state_capture_incomplete: action.project.plugin_state_capture_incomplete,

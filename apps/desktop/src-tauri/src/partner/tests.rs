@@ -2,6 +2,490 @@
 //! model succeeds; live checks run through `scripts/ai_partner_accept.py`.
 
 use super::*;
+
+#[test]
+fn n01_new_material_rejects_existing_eight_to_twelve_notes_before_first_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted.facade.agent_call("create_midi_part".into(), json!({
+        "name":"Lead", "instrument":"Float Synth", "bars":"1-4",
+        "notes":"1:1 A4 1/2 70\n1:3 C5 1/2 70\n2:1 E5 1/2 70\n2:3 C5 1/2 70\n3:1 A4 1/2 70\n3:3 C5 1/2 70\n4:1 E5 1/2 70\n4:3 C5 1/2 70"
+    })).unwrap();
+    let before = booted.facade.query_state().unwrap();
+    let before_json = serde_json::to_value(&before).unwrap();
+    let facade = booted.facade.clone();
+    let provider = ScriptedProvider::new(vec![
+        call("write_notes", json!({"track":"Lead", "bars":"1-4", "mode":"replace_range",
+            "notes":"1:1 C5 1/2 100\n1:2 E5 1/2 90\n1:3 G5 1 85\n2:1 F5 1/2 95\n2:2 D5 1/2 80\n2:3 B4 1 75\n3:1 C5 1/2 85\n3:2 E5 1/2 90\n3:3 G5 1 80\n4:1 A5 1/2 95\n4:2 G5 1/2 85\n4:3 E5 1 70"})),
+        call("create_midi_part", json!({"name":"New Lead", "instrument":"Float Synth", "bars":"1-4", "notes":"1:1 C5 4 80\n2:1 E5 4 80\n3:1 G5 4 80\n4:1 E5 4 80"})),
+        finish("Done"),
+    ]).before_request(1, move || {
+        let current = serde_json::to_value(facade.query_state().unwrap()).unwrap();
+        assert_eq!(current["revision"], before_json["revision"], "denial must happen BEFORE the first mutation, not at run_end");
+        assert_eq!(current["tracks"], before_json["tracks"]);
+        assert_eq!(current["history"], before_json["history"]);
+    });
+    let mut route = serde_json::to_value(edit_route()).unwrap();
+    route["existing_clip_edits_requested"] = json!(false);
+    route["requires_new_track"] = json!(true);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Float Synthだけで4小節の短いリードを作り、直接反映してください。サンプルやループの検索・追加は禁止です。",
+        serde_json::from_value(route).unwrap(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    let feedback = format!("{:?}", requests[1].1);
+    assert!(
+        feedback.contains("preserve_existing_clips"),
+        "specific executable intent denial required: {feedback}"
+    );
+    let after = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+    let before = serde_json::to_value(before).unwrap();
+    for track in before["tracks"].as_array().unwrap() {
+        assert_eq!(
+            after["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track_id"] == track["track_id"]),
+            Some(track)
+        );
+    }
+    assert_eq!(
+        after["tracks"].as_array().unwrap().len(),
+        before["tracks"].as_array().unwrap().len() + 1
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn new_material_rejects_ambiguous_existing_track_name_before_creation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 A4 4 70"}),
+        )
+        .unwrap();
+    let before = booted.facade.revision().unwrap();
+    let facade = booted.facade.clone();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 C5 4 80"}),
+        ),
+        call("ask_user", json!({"question":"Stopped"})),
+    ])
+    .before_request(1, move || {
+        assert_eq!(
+            facade.revision().unwrap(),
+            before,
+            "same-name creation must be rejected before it can misdirect subsequent note tools"
+        );
+    });
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a new lead",
+        RoutePlan {
+            existing_clip_edits_requested: false,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(format!("{:?}", requests[1].1).contains("distinct new name"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn unmet_new_track_obligation_replans_before_terminal_instead_of_run_end_partial() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Bass","instrument":"Float Synth","bars":"1-4","notes":"1:1 C2 4 70"}),
+        )
+        .unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("set_track_mix", json!({"track":"Bass","gain_db":-2})),
+        finish("All done"),
+        call(
+            "create_midi_part",
+            json!({"name":"New Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 C5 4 70"}),
+        ),
+        finish("All done"),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Lower Bass and add a new Lead track",
+        RoutePlan {
+            requires_new_track: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "missing structural obligations must be offered for repair before terminal"
+    );
+    assert!(
+        project_snapshot(&booted.facade)
+            .tracks()
+            .iter()
+            .any(|t| t.name() == "New Lead")
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn prose_cannot_bypass_unmet_new_track_replanning() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Bass","instrument":"Float Synth","bars":"1-4","notes":"1:1 C2 4 70"}),
+        )
+        .unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("set_track_mix", json!({"track":"Bass","gain_db":-2})),
+        prose("All done", None),
+        call(
+            "create_midi_part",
+            json!({"name":"New Lead","instrument":"Float Synth","bars":"1-4","notes":"1:1 C5 4 70"}),
+        ),
+        finish("All done"),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Lower Bass and add a new Lead track",
+        RoutePlan {
+            requires_new_track: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "missing structural obligations must be offered for repair before terminal"
+    );
+    assert!(
+        project_snapshot(&booted.facade)
+            .tracks()
+            .iter()
+            .any(|t| t.name() == "New Lead")
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn moving_new_audio_off_unchanged_empty_source_verifies_only_retained_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let project = project_snapshot(&booted.facade);
+    let source = project
+        .tracks()
+        .iter()
+        .find(|t| t.kind() == float_core::TrackKind::Audio)
+        .unwrap();
+    let original_clip = &source.clips()[0];
+    let source_id = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(float_core::Batch::new(
+            "Empty baseline source",
+            vec![float_core::Command::AddTrack(float_core::AddTrack {
+                id: source_id,
+                kind: float_core::TrackKind::Audio,
+                name: "Transit".into(),
+            })],
+        ))
+        .unwrap();
+    let new_clip = float_core::ClipId::from_uuid(uuid::Uuid::new_v4());
+    let new_track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    let add = float_core::Command::AddClip(float_core::AddClip {
+        track: source_id,
+        clip: new_clip,
+        placement: original_clip.placement,
+        extent: original_clip.extent,
+        content: original_clip.content.clone(),
+    });
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "edit_commands",
+            json!({"label":"Add audio", "commands":[add]}),
+        ),
+        call(
+            "edit_commands",
+            json!({"label":"Move new audio onto its own track","commands":[
+                float_core::Command::AddTrack(float_core::AddTrack {id:new_track,kind:float_core::TrackKind::Audio,name:"New Audio".into()}),
+                float_core::Command::MoveClip(float_core::MoveClip {clip:new_clip,to:original_clip.placement,track:Some(new_track)})
+            ]}),
+        ),
+        finish("Done"),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Add new audio on a new track",
+        RoutePlan {
+            existing_clip_edits_requested: false,
+            requires_new_track: true,
+            ..edit_route()
+        },
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        run_artifact(&result).content
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn clip_intent_allows_explicit_existing_and_mixed_edits_with_one_undo() {
+    for mixed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted.facade.agent_call("create_midi_part".into(), json!({"name":"Lead", "instrument":"Float Synth", "bars":"1-4", "notes":"1:1 A4 4 70"})).unwrap();
+        let before = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+        let mut steps = vec![call(
+            "write_notes",
+            json!({"track":"Lead", "bars":"1-4", "mode":"replace_range", "notes":"1:1 C5 4 90\n2:1 E5 4 90"}),
+        )];
+        if mixed {
+            steps.push(call("create_midi_part", json!({"name":"New Bass", "instrument":"Float Synth", "bars":"1-4", "notes":"1:1 C2 4 80"})));
+        }
+        steps.push(finish("Done"));
+        let provider = ScriptedProvider::new(steps);
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            if mixed {
+                "Replace existing Lead notes and add a new Bass track"
+            } else {
+                "Replace the existing Lead notes"
+            },
+            RoutePlan {
+                requires_new_track: mixed,
+                existing_clip_edits_requested: true,
+                ..edit_route()
+            },
+        );
+        let after = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+        assert_ne!(after["tracks"], before["tracks"]);
+        assert_eq!(run_artifact(&result).status, "completed");
+        booted.facade.undo(true).unwrap();
+        let undone = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+        assert_eq!(undone["tracks"], before["tracks"]);
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn clip_intent_raw_batch_cannot_partially_commit_tempo_before_clip_deletion_or_stage_it() {
+    for draft in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted.facade.agent_call("create_midi_part".into(), json!({"name":"Lead", "instrument":"Float Synth", "bars":"1-4", "notes":"1:1 A4 4 70"})).unwrap();
+        let project = project_snapshot(&booted.facade);
+        let track = project
+            .tracks()
+            .iter()
+            .find(|t| t.name() == "Lead")
+            .unwrap();
+        let before = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+        let facade = booted.facade.clone();
+        let expected = before.clone();
+        let provider = ScriptedProvider::new(vec![
+            call("find_tools", json!({"query":"raw command schema"})),
+            call(
+                "edit_commands",
+                json!({"label":"unauthorized arrangement", "commands":[
+                    {"kind":"set_tempo", "payload":{"bpm":128.0}},
+                    {"kind":"delete_clip", "payload":{"clip":track.clips()[0].id}}
+                ]}),
+            ),
+            call("ask_user", json!({"question":"Stopped"})),
+        ])
+        .before_request(2, move || {
+            let current = serde_json::to_value(facade.query_state().unwrap()).unwrap();
+            assert_eq!(current["revision"], expected["revision"]);
+            assert_eq!(current["tracks"], expected["tracks"]);
+            assert_eq!(current["history"], expected["history"]);
+        });
+        run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Add a new melody",
+            RoutePlan {
+                existing_clip_edits_requested: false,
+                draft_only: draft,
+                ..edit_route()
+            },
+        );
+        let requests = provider.requests.lock().unwrap();
+        let feedback = format!("{:?}", requests[2].1);
+        assert!(
+            feedback.contains("preserve_existing_clips"),
+            "must reach intent guard, not fail schema: {feedback}"
+        );
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn sample_consideration_g01_n01_i01_do_not_require_unrelated_search() {
+    for (prompt, instrument) in [
+        ("Bass gain only minus 2 dB", None),
+        (
+            "Float Synth only; no sample search or additions",
+            Some("Float Synth"),
+        ),
+        ("Create a soft bass using Float Synth", Some("Float Synth")),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted.facade.agent_call("create_midi_part".into(), json!({"name":"Bass","instrument":"Float Synth","bars":"1-1","notes":"1:1 C2 1 60"})).unwrap();
+        let edit = if let Some(instrument) = instrument {
+            call(
+                "create_midi_part",
+                json!({"name":"New part","instrument":instrument,"bars":"1-1","notes":"1:1 C3 1 80"}),
+            )
+        } else {
+            call("set_track_mix", json!({"track":"Bass","gain_change_db":-2}))
+        };
+        let provider = ScriptedProvider::new(vec![edit, finish("Done")]);
+        let result = run_scripted_with_route(&booted.facade, &provider, prompt, edit_route());
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert!(result.response.text.contains("Done"));
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn filtered_sample_search_exposes_exact_unfiltered_continuation_before_edit_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "search_loop_library",
+            json!({"query":"dry lo-fi drums","limit":3,"filters":{"mood":"calm"}}),
+        ),
+        call("ask_user", json!({"question":"Stopped"})),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create drums",
+        RoutePlan {
+            sample_consideration: true,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|m| matches!(m, HarnessMessage::ToolResult {name,content,is_error:false,..} if name == "search_loop_library" && content.contains("next_action") && content.contains("omit filters"))));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn sample_consideration_empty_library_is_grounded_and_prose_cannot_bypass() {
+    for end in [finish("Skipped samples"), prose("Skipped samples", None)] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let provider = ScriptedProvider::new(vec![
+            call(
+                "search_loop_library",
+                json!({"query":"dry lo-fi drums","limit":3}),
+            ),
+            call(
+                "create_midi_part",
+                json!({"name":"Drums","instrument":"Float Drums","bars":"1-1","notes":"1:1 C2 1 80"}),
+            ),
+            end,
+            call(
+                "finish",
+                json!({"message":"No registered candidates; used MIDI", "sample_decision":{"choice":"empty","reason":"The registered library search returned no candidates"}}),
+            ),
+        ]);
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Create dry drums",
+            RoutePlan {
+                sample_consideration: true,
+                ..edit_route()
+            },
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 4);
+        assert!(result.response.text.contains("No registered candidates"));
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+// Contract regressions use the typed route chosen by the intent classifier;
+// these scripted calls are not live-model evaluation.
+#[test]
+fn sample_consideration_c01_a01_cannot_finish_with_midi_only_or_bare_excuse() {
+    for prompt in [
+        "Create a dry lo-fi drum groove and soft bass",
+        "Add light shaker to the chorus",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let mut value = serde_json::to_value(edit_route()).unwrap();
+        value["sample_consideration"] = json!(true);
+        let route: RoutePlan = serde_json::from_value(value).unwrap();
+        let provider = ScriptedProvider::new(vec![
+            call(
+                "create_midi_part",
+                json!({"name":"Groove","instrument":"Float Drums","bars":"1-1","notes":"1:1 C2 1 90"}),
+            ),
+            finish("Samples would not fit; done."),
+            call(
+                "ask_user",
+                json!({"question":"Cannot inspect the library."}),
+            ),
+        ]);
+        let result = run_scripted_with_route(&booted.facade, &provider, prompt, route);
+        assert!(
+            provider.requests.lock().unwrap().len() >= 3,
+            "must reject an ungrounded completion"
+        );
+        assert_ne!(result.response.text, "Samples would not fit; done.");
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            !requests[1].0.iter().any(|name| name == "create_midi_part"),
+            "after a prerequisite rejection expose its missing operations, not the blocked edit"
+        );
+        assert!(
+            requests[1]
+                .0
+                .iter()
+                .any(|name| name == "search_loop_library")
+        );
+        assert!(
+            requests[1]
+                .0
+                .iter()
+                .any(|name| name == "inspect_loop_library_item")
+        );
+        booted.runtime.close_session().unwrap();
+    }
+}
+
 use crate::ai_provider::{AiModelInfo, BoxFuture};
 use crate::ai_tools::ToolChatResponse;
 use std::collections::VecDeque;
@@ -220,6 +704,8 @@ fn edit_route() -> RoutePlan {
         remember_preference: false,
         requires_new_track: false,
         requires_new_clip: false,
+        sample_consideration: false,
+        existing_clip_edits_requested: true,
         no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
         response_language: "en".into(),
         plan_kind: crate::jev_router::RoutePlanKind::Mix,
@@ -2922,6 +3408,7 @@ fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance
         .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
     booted.facade.import_media_path(&wav).unwrap();
     let track = project_snapshot(&booted.facade).tracks()[0].id();
+    let initial_revision = booted.facade.revision().unwrap();
     let facade = booted.facade.clone();
     let track_short = format!("t:{}", &track.as_uuid().simple().to_string()[..8]);
     let provider = ScriptedProvider::new(vec![
@@ -2956,21 +3443,82 @@ fn external_revision_after_analysis_requires_remeasurement_but_own_edits_advance
     );
     assert_eq!(run_artifact(&result).status, "completed");
     let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
     assert!(requests[2].1.iter().any(|message| matches!(
         message,
         HarnessMessage::ToolResult { name, is_error: true, content, .. }
             if name == "set_track_mix" && content.contains("measure_mix")
     )));
-    assert!(requests[2].1.iter().any(|message| matches!(
-        message,
-        HarnessMessage::ToolResult { name, content, .. }
-            if name == "measure_mix" && content.contains("measurement_completed")
-    )));
-    assert!(requests[4].1.iter().any(|message| matches!(
-        message,
-        HarnessMessage::ToolResult { name, is_error: false, .. }
-            if name == "set_track_mix"
-    )));
+    // Inspect each result on the immediately following request: older successful
+    // observations may legitimately be elided when the prompt grows.
+    let latest_result = |request: usize, tool: &str| -> Value {
+        let message = requests[request]
+            .1
+            .iter()
+            .rev()
+            .find(|message| matches!(message, HarnessMessage::ToolResult { name, .. } if name == tool))
+            .unwrap();
+        let HarnessMessage::ToolResult {
+            content, is_error, ..
+        } = message
+        else {
+            unreachable!()
+        };
+        assert!(!is_error, "{tool}: {content}");
+        serde_json::from_str(content.split_once("] ").unwrap().1)
+            .unwrap_or_else(|error| panic!("{tool}: {error}: {content}"))
+    };
+    for (request, revision) in [(1, initial_revision), (3, initial_revision + 1)] {
+        let measurement = latest_result(request, "measure_mix");
+        assert_eq!(measurement["measurement_completed"], true);
+        assert_eq!(measurement["source_revision"], revision);
+        assert_eq!(measurement["revision"], revision);
+        assert_eq!(measurement["fidelity"], "full");
+        assert!(measurement["range"]["end_sample"].as_u64().unwrap() > 0);
+    }
+    // The rejected edit must not commit; the two edits after remeasurement
+    // must both commit, advancing the analysis revision without another measure.
+    for (request, before) in [(4, initial_revision + 1), (5, initial_revision + 2)] {
+        let edit = latest_result(request, "set_track_mix");
+        assert_eq!(edit["outcome"], "committed");
+        assert_eq!(edit["base_revision"], before);
+        assert_eq!(edit["revision"], before + 1);
+    }
+    assert_eq!(
+        run_artifact(&result).content["edits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(booted.facade.revision().unwrap(), initial_revision + 3);
+    assert_eq!(
+        project_snapshot(&booted.facade).tracks()[0].volume(),
+        float_core::Db::new(-3.0).unwrap()
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn queued_import_exposes_specific_poll_instead_of_reimporting() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    let job = uuid::Uuid::new_v4().to_string();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"import_media_new_track"})),
+        call(
+            "import_media_new_track",
+            json!({"path":wav,"start_sample":0,"job_id":job}),
+        ),
+        call("get_import_status", json!({"job_id":job})),
+        finish("Done"),
+    ]);
+    run_scripted_with_route(&booted.facade, &provider, "Import audio", edit_route());
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[2].0.iter().any(|n| n == "get_import_status"));
+    assert!(requests[2].1.iter().any(|m| matches!(m, HarnessMessage::ToolResult { name, content, is_error:false, .. } if name == "import_media_new_track" && content.contains("next_action") && content.contains("get_import_status"))));
     booted.runtime.close_session().unwrap();
 }
 
@@ -4131,7 +4679,14 @@ fn a_new_midi_clip_satisfies_a_midi_clip_obligation() {
         "{}",
         result.response.text
     );
-    assert_eq!(project_snapshot(&booted.facade).tracks().len(), 1);
+    assert_eq!(
+        project_snapshot(&booted.facade)
+            .tracks()
+            .iter()
+            .filter(|t| t.kind() == float_core::TrackKind::Midi)
+            .count(),
+        1
+    );
     booted.runtime.close_session().unwrap();
 }
 
@@ -4324,12 +4879,42 @@ fn guarded_shared_sample_loads_use_and_advance_the_authorized_revision() {
 #[test]
 fn guarded_plugin_sound_load_binds_revision_records_edit_and_verifies_completion() {
     let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
+    // This fixture deliberately persists an unavailable fake VST3 and expects
+    // degraded verification. Use the permissive component service directly;
+    // default Music boot correctly rejects an uncompiled fake processor.
+    let project_dir = directory.path().join("unavailable-plugin.floatproj");
+    let (service, runtime, _) = float_tools::open_project_service(&project_dir, "test").unwrap();
+    drop(runtime);
+    let drafts = float_tools::DraftStore::default();
+    let api = Arc::new(float_tools::ToolApi::new_with_draft_store(
+        Arc::clone(&service),
+        "partner-unavailable-plugin-test",
+        float_core::PermissionLevel::ExecuteSafe,
+        None,
+        drafts.clone(),
+    ));
+    let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+    let facade = crate::facade::DesktopFacade::new(
+        service,
+        api,
+        project_dir,
+        "test",
+        None,
+        Some(0),
+        Arc::new(Mutex::new(Default::default())),
+    )
+    .with_sound_library(directory.path().to_path_buf(), catalog.clone());
+    let adapter: Arc<dyn float_tools::SharedAgentAdapter> =
+        Arc::new(crate::agent_adapter::DesktopAgentAdapter::new(
+            facade.clone(),
+            catalog,
+            directory.path().to_path_buf(),
+        ));
+    drafts.install_agent_adapter(&adapter);
     let plugin_id = "vst3:0123456789ABCDEF0123456789ABCDEF";
     let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
     let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
-    booted
-        .facade
+    facade
         .apply_batch(float_core::Batch::new(
             "Create drums",
             vec![
@@ -4371,7 +4956,7 @@ fn guarded_plugin_sound_load_binds_revision_records_edit_and_verifies_completion
         },
     )
     .unwrap();
-    let start = booted.facade.revision().unwrap();
+    let start = facade.revision().unwrap();
     let provider = ScriptedProvider::new(vec![
         call("find_tools", json!({"query": "load captured plugin sound"})),
         calls(vec![(
@@ -4386,7 +4971,7 @@ fn guarded_plugin_sound_load_binds_revision_records_edit_and_verifies_completion
     ]);
 
     let result = run_scripted_messages_with_route_and_config(
-        &booted.facade,
+        &facade,
         &provider,
         vec![AiChatRole {
             role: "user".into(),
@@ -4405,7 +4990,7 @@ fn guarded_plugin_sound_load_binds_revision_records_edit_and_verifies_completion
     assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 1);
     assert!(artifact.content["verification"].is_object());
     assert_eq!(artifact.content["verification"]["unavailable"], true);
-    assert_eq!(booted.facade.revision().unwrap(), start + 1);
+    assert_eq!(facade.revision().unwrap(), start + 1);
     let requests = provider.requests.lock().unwrap();
     assert!(
         requests[2].1.iter().any(|message| matches!(
@@ -4417,7 +5002,7 @@ fn guarded_plugin_sound_load_binds_revision_records_edit_and_verifies_completion
         requests[2].1
     );
     drop(requests);
-    booted.runtime.close_session().unwrap();
+    facade.shutdown_sound_capture();
 }
 
 #[test]
@@ -4683,6 +5268,90 @@ fn system_prompt_asks_for_a_sentence_before_tool_calls() {
     ));
     assert!(system.contains("960000 ticks per quarter note"));
     booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn registered_sample_discovery_is_available_for_composition_and_arrangement() {
+    // Scripted choices prove prompt injection and activation, not model initiative.
+    for prompt in [
+        "Compose a four-bar laid-back groove at the current tempo.",
+        "Give the chorus a light organic percussion layer without changing the melody.",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        let provider = ScriptedProvider::new(vec![
+            call("find_tools", json!({"query": "registered samples"})),
+            finish("候補を確認しました。"),
+        ]);
+        run_scripted_with_route(&booted.facade, &provider, prompt, edit_route());
+        let instructions = provider.system_instructions.lock().unwrap();
+        assert!(instructions[0].contains("## Registered samples"));
+        assert!(instructions[0].contains("明示的な検索指示を待たず登録サンプル"));
+        let requests = provider.requests.lock().unwrap();
+        for method in [
+            "search_loop_library",
+            "inspect_loop_library_item",
+            "load_loop_into_track",
+            "get_import_status",
+        ] {
+            assert!(requests[1].0.iter().any(|name| name == method), "{method}");
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn sample_guidance_does_not_force_imports_for_gain_or_explicit_no_samples() {
+    for (prompt, responses) in [
+        (
+            "Lower Bass by exactly 2 dB.",
+            vec![
+                call("set_track_mix", json!({"track":"Bass", "gain_db":-2.0})),
+                finish("ゲインを変更しました。"),
+            ],
+        ),
+        (
+            "Compose a short lead with Float Synth only; no samples.",
+            vec![
+                call(
+                    "create_midi_part",
+                    json!({"name":"Lead","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 80"}),
+                ),
+                finish("Float Synthで作成しました。"),
+            ],
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({
+                    "name":"Bass", "instrument":"Float Synth", "bars":"1-1", "notes":"1:1 C2 4 80"
+                }),
+            )
+            .unwrap();
+        let provider = ScriptedProvider::new(responses);
+        let result = run_scripted_with_route(&booted.facade, &provider, prompt, edit_route());
+        assert_eq!(
+            run_artifact(&result).status,
+            "completed",
+            "{}",
+            result.response.text
+        );
+        assert!(
+            project_snapshot(&booted.facade)
+                .tracks()
+                .iter()
+                .all(|track| { track.kind() != float_core::TrackKind::Audio })
+        );
+        let instructions = provider.system_instructions.lock().unwrap();
+        assert!(instructions[0].contains("simple gain/parameter edits"));
+        assert!(instructions[0].contains("no samples"));
+        assert!(instructions[0].contains("never replace a requested instrument with a sample"));
+        booted.runtime.close_session().unwrap();
+    }
 }
 
 #[test]

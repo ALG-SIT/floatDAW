@@ -10,6 +10,9 @@ pub enum SchedulingLevel {
     MacOsUserInteractive = 1,
     /// Windows MMCSS Pro Audio task request. This is not a deadline guarantee.
     WindowsProAudio = 2,
+    /// macOS Mach time-constraint (real-time) policy, the policy class of CoreAudio's
+    /// own IOProc threads. Distinct from QoS and from Apple Audio Workgroup membership.
+    MacOsTimeConstraint = 3,
 }
 
 /// Classified outcome of the platform scheduling request.
@@ -108,6 +111,10 @@ pub trait SchedulingGuard {
     /// Restore the prior OS state on the creating worker thread.
     fn restore(&mut self) -> Result<(), RestorationFailure>;
 
+    /// Re-applies the scheduling request for a new callback period, on the owning worker.
+    /// Providers without period-dependent parameters ignore it.
+    fn retune(&mut self, _callback_ns: u64) {}
+
     /// Consumes the capability with at most one final restoration attempt.
     /// Implementations must destroy native ownership before returning, with no hidden
     /// subsequent Drop retry. The result describes the last observable cleanup attempt.
@@ -164,6 +171,103 @@ impl SchedulingGuard for SandboxMacGuard {
     }
     fn finish(self: Box<Self>) -> Result<(), RestorationFailure> {
         self.0.finish().map_err(map_restore_failure)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SandboxMacTimeConstraintGuard(float_plugin_sandbox::MacTimeConstraintGuard);
+
+#[cfg(target_os = "macos")]
+fn map_time_constraint_restore_failure(
+    error: float_plugin_sandbox::MacTimeConstraintRestoreFailure,
+) -> RestorationFailure {
+    use float_plugin_sandbox::MacTimeConstraintRestoreFailure;
+    match error {
+        MacTimeConstraintRestoreFailure::Setter(status) => {
+            RestorationFailure::Native(status as u32)
+        }
+        MacTimeConstraintRestoreFailure::StillTimeConstrained => {
+            RestorationFailure::ReadbackMismatch
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SchedulingGuard for SandboxMacTimeConstraintGuard {
+    fn retune(&mut self, callback_ns: u64) {
+        // A failed retune keeps the previously applied (still real-time) policy.
+        let _ = self
+            .0
+            .retune(float_plugin_sandbox::MacTimeConstraint::for_callback_period(callback_ns));
+    }
+    fn restore(&mut self) -> Result<(), RestorationFailure> {
+        self.0
+            .restore()
+            .map_err(map_time_constraint_restore_failure)
+    }
+    fn finish(self: Box<Self>) -> Result<(), RestorationFailure> {
+        self.0.finish().map_err(map_time_constraint_restore_failure)
+    }
+}
+
+/// Nominal period used until the first live callback reports its real period.
+#[cfg(target_os = "macos")]
+const NOMINAL_TIME_CONSTRAINT_PERIOD_NS: u64 = 512 * 1_000_000_000 / 48_000;
+
+#[cfg(target_os = "macos")]
+fn request_macos_time_constraint() -> SchedulingApplication {
+    use float_plugin_sandbox::MacTimeConstraintStatus as Status;
+    let level = SchedulingLevel::MacOsTimeConstraint;
+    let native = float_plugin_sandbox::request_macos_worker_time_constraint(
+        float_plugin_sandbox::MacTimeConstraint::for_callback_period(
+            NOMINAL_TIME_CONSTRAINT_PERIOD_NS,
+        ),
+    );
+    let (reason, api_invocation, native_error) = match native.status {
+        Status::Applied => (
+            SchedulingReason::Applied,
+            ApiInvocationStatus::ReadbackConfirmed,
+            None,
+        ),
+        Status::Rejected(status) if matches!(status, 1 | 13) => (
+            SchedulingReason::PermissionDenied,
+            ApiInvocationStatus::Invoked,
+            Some(status as u32),
+        ),
+        Status::Rejected(status) => (
+            SchedulingReason::NativeFailure,
+            ApiInvocationStatus::Invoked,
+            Some(status as u32),
+        ),
+        Status::ReadbackFailed(status) => (
+            SchedulingReason::NativeFailure,
+            ApiInvocationStatus::ReadbackUnavailable,
+            (status != 0).then_some(status as u32),
+        ),
+        Status::TimebaseUnavailable(status) => (
+            SchedulingReason::NativeFailure,
+            ApiInvocationStatus::NotInvoked,
+            (status != 0).then_some(status as u32),
+        ),
+    };
+    let guard = native.guard;
+    SchedulingApplication {
+        report: SchedulingReport {
+            requested: Some(level),
+            effective: (reason == SchedulingReason::Applied).then_some(level),
+            reason,
+            api_invocation,
+            native_error,
+            restoration: if guard.is_some() {
+                RestorationStatus::Pending
+            } else {
+                RestorationStatus::NotRequired
+            },
+            restoration_error: None,
+        },
+        guard: guard.map(|guard| {
+            Box::new(SandboxMacTimeConstraintGuard(guard)) as Box<dyn SchedulingGuard>
+        }),
     }
 }
 
@@ -225,6 +329,9 @@ fn map_macos_report(
 impl SchedulingProvider for SandboxMacProvider {
     fn request(&self, level: SchedulingLevel) -> SchedulingApplication {
         use float_plugin_sandbox::MacRequestedQos;
+        if level == SchedulingLevel::MacOsTimeConstraint {
+            return request_macos_time_constraint();
+        }
         if level != SchedulingLevel::MacOsUserInteractive {
             return SchedulingApplication {
                 report: SchedulingReport::unavailable(Some(level)),
@@ -279,6 +386,9 @@ impl SchedulingResult {
             Self::Applied {
                 level: SchedulingLevel::WindowsProAudio,
             } => 3,
+            Self::Applied {
+                level: SchedulingLevel::MacOsTimeConstraint,
+            } => 4,
         }
     }
     pub(crate) const fn from_atomic_code(code: u8) -> Option<Self> {
@@ -290,6 +400,9 @@ impl SchedulingResult {
             }),
             3 => Some(Self::Applied {
                 level: SchedulingLevel::WindowsProAudio,
+            }),
+            4 => Some(Self::Applied {
+                level: SchedulingLevel::MacOsTimeConstraint,
             }),
             _ => None,
         }
@@ -427,7 +540,7 @@ mod adapter_tests {
             request_current_thread(SchedulingLevel::MacOsUserInteractive),
             SchedulingResult::Unsupported
         );
-        for code in 0..4 {
+        for code in 0..5 {
             assert_eq!(
                 SchedulingResult::from_atomic_code(code)
                     .unwrap()
@@ -435,6 +548,39 @@ mod adapter_tests {
                 code
             );
         }
+    }
+
+    #[test]
+    fn macos_provider_applies_and_restores_time_constraint_on_its_thread() {
+        std::thread::spawn(|| {
+            let application = SandboxMacProvider.request(SchedulingLevel::MacOsTimeConstraint);
+            assert_eq!(application.report.reason, SchedulingReason::Applied);
+            assert_eq!(
+                application.report.effective,
+                Some(SchedulingLevel::MacOsTimeConstraint)
+            );
+            assert_eq!(
+                application.report.api_invocation,
+                ApiInvocationStatus::ReadbackConfirmed
+            );
+            assert_eq!(
+                float_plugin_sandbox::macos_thread_is_time_constrained(),
+                Ok(true)
+            );
+            let mut guard = application.guard.unwrap();
+            guard.retune(2_666_666);
+            assert_eq!(
+                float_plugin_sandbox::macos_thread_is_time_constrained(),
+                Ok(true)
+            );
+            guard.finish().unwrap();
+            assert_eq!(
+                float_plugin_sandbox::macos_thread_is_time_constrained(),
+                Ok(false)
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

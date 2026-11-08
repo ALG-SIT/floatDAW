@@ -133,6 +133,47 @@ pub fn boot_runtime<P: StartupPrompter>(
     options: &BootOptions,
     prompter: &P,
 ) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
+    // Reject configuration before resolving/extracting a project or acquiring its lease.
+    let engine = crate::engine_policy::resolve_engine(
+        std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
+    )
+    .map_err(|error| {
+        release_reserved_container(&options.project_dir, options.force_new);
+        std::io::Error::other(error)
+    })?;
+    boot_runtime_with_resolved_engine(options, prompter, engine)
+}
+
+// Unsupported plug-in fixtures must select Legacy locally, never by mutating
+// process-global environment while the default-Music suite runs concurrently.
+#[cfg(test)]
+pub(crate) fn boot_legacy_fixture<P: StartupPrompter>(
+    options: &BootOptions,
+    prompter: &P,
+) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
+    boot_runtime_with_resolved_engine(
+        options,
+        prompter,
+        crate::engine_policy::ApplicationEngine::DiagnosticLegacy,
+    )
+}
+
+fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
+    options: &BootOptions,
+    prompter: &P,
+    engine: crate::engine_policy::ApplicationEngine,
+) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
+    let music_making = engine == crate::engine_policy::ApplicationEngine::Music;
+    let settings = crate::settings::load_settings(&options.config_dir.join("settings.json"))
+        .map_err(|error| {
+            release_reserved_container(&options.project_dir, options.force_new);
+            std::io::Error::other(format!("Invalid application settings: {error}"))
+        })?;
+    if !music_making {
+        eprintln!(
+            "float-desktop: diagnostic Legacy explicitly selected by FLOAT_MUSIC_MAKING_ENGINE=0; this is not Music migration qualification"
+        );
+    }
     let force_new = options.force_new;
     let location =
         match resolve_project_location(&options.project_dir, force_new, &options.work_root) {
@@ -145,8 +186,6 @@ pub fn boot_runtime<P: StartupPrompter>(
     let project_dir = &location.work_dir;
     let catalog = options.plugin_catalog.clone().unwrap_or_default();
     let should_scan_catalog = options.plugin_catalog.is_some();
-    let music_making =
-        std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref() == Some(std::ffi::OsStr::new("1"));
 
     // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
     let (session_guard, session_state) =
@@ -163,19 +202,7 @@ pub fn boot_runtime<P: StartupPrompter>(
         } else {
             approve_load_plan(prompter, project_dir)?
         };
-        // Sweep only validated current projects, after recovery selection and before
-        // constructing any runtime/Undo state. Keep the exclusive session lease held.
-        if matches!(&plan, ProjectOpenPlan::LoadCurrent(_)) {
-            // GC is maintenance: fail closed on corrupt metadata without preventing
-            // the valid project from opening or deleting unvalidated references.
-            let _ = session_guard
-                .as_ref()
-                .expect("startup owns session lease")
-                .run_startup_gc(float_persist::DEFAULT_GC_GRACE_SECONDS, now_unix_seconds());
-        }
-        let settings_path = options.config_dir.join("settings.json");
-        let settings = crate::settings::load_settings(&settings_path)
-            .unwrap_or_else(|_| crate::settings::AppSettings::default());
+        let sweep_current = matches!(&plan, ProjectOpenPlan::LoadCurrent(_));
         // Restore and scan before the engine inspects saved plug-in states. GUI
         // startup may already have completed its scan while the hub was open;
         // opening a project must not start the same discovery pass again.
@@ -195,7 +222,10 @@ pub fn boot_runtime<P: StartupPrompter>(
                 &options.app_version,
                 plan,
                 settings.plugins.disabled.clone(),
-            )?
+            )
+            .map_err(|error| std::io::Error::other(format!(
+                "Music engine could not open this project: {error}. No Legacy fallback was attempted; project processors and automation were not removed."
+            )))?
         } else {
             open_project_service_with_plugin_exclusions(
                 project_dir,
@@ -204,6 +234,13 @@ pub fn boot_runtime<P: StartupPrompter>(
                 settings.plugins.disabled.clone(),
             )?
         };
+        // Admission must succeed before maintenance can modify project storage.
+        if sweep_current {
+            let _ = session_guard
+                .as_ref()
+                .expect("startup owns session lease")
+                .run_startup_gc(float_persist::DEFAULT_GC_GRACE_SECONDS, now_unix_seconds());
+        }
         if force_new && let Some(container) = &location.container {
             // A new single-file project exists only once its first commit is packed.
             float_persist::container::pack_container(project_dir, container)?;
@@ -212,7 +249,8 @@ pub fn boot_runtime<P: StartupPrompter>(
         let initial_saved_revision = match decision {
             float_tools::ProjectOpenDecision::Created
             | float_tools::ProjectOpenDecision::LoadedCurrent => Some(opened_revision),
-            float_tools::ProjectOpenDecision::LoadedBackup => None,
+            float_tools::ProjectOpenDecision::LoadedBackup
+            | float_tools::ProjectOpenDecision::LoadedCurrentInitialized => None,
         };
 
         let project_sr = service.snapshot()?.project().meta().sample_rate();

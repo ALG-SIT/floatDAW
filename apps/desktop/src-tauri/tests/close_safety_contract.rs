@@ -41,8 +41,47 @@ fn application_menu_quit_routes_to_native_close_guard() {
     );
 }
 
+// Music correctly refuses new unavailable processors before any state/history mutation.
+// Music (default) and diagnostic Legacy must treat an unavailable inserted processor the
+// same way: the insert is accepted as a passthrough, but its state capture stays
+// incomplete, so the project stays dirty and a complete save refuses to close.
+// Each engine runs in a child so the suite's environment stays untouched; --exact and
+// the marker prevent recursion.
+fn engine_fixture_child(test: &str) -> bool {
+    const MARKER: &str = "FLOAT_TEST_PROCESSOR_FIXTURE_ENGINE";
+    if let Some(selected) = std::env::var_os(MARKER) {
+        assert_eq!(
+            std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
+            Some(selected.as_os_str())
+        );
+        return true;
+    }
+    for engine in ["1", "0"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(MARKER, engine)
+            .env("FLOAT_MUSIC_MAKING_ENGINE", engine)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "engine {engine} fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "engine {engine} child must execute the exact test"
+        );
+    }
+    false
+}
+
 #[test]
 fn incomplete_capture_stays_dirty_and_complete_save_refuses_to_close() {
+    if !engine_fixture_child("incomplete_capture_stays_dirty_and_complete_save_refuses_to_close") {
+        return;
+    }
     use float_core::{AddTrack, Batch, Command, InsertEffect, InstanceId, TrackId, TrackKind};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     use float_desktop::{AudioMode, DesktopError, HandoffDecision, decide_handoff};
@@ -99,6 +138,7 @@ fn incomplete_capture_stays_dirty_and_complete_save_refuses_to_close() {
         decide_handoff(true, &MessageDialogResult::Cancel),
         HandoffDecision::Cancel
     );
+    booted.runtime.shutdown().unwrap();
 }
 
 #[test]

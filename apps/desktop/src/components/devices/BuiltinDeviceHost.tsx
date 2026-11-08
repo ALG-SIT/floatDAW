@@ -6,6 +6,7 @@ import { CHORUS_PARAMS, ChorusDevice, SATURATOR_PARAMS, SaturatorDevice } from "
 import { DELAY_PARAMS, DelayDevice, REVERB_PARAMS, ReverbDevice } from "./SpaceDevices";
 import { DRUM_PARAMS, DrumDevice } from "./DrumDevice";
 import { SAMPLER_PARAMS, SamplerDevice } from "./SamplerDevice";
+import { PREAMP_PARAMS, PreampDevice } from "./PreampDevice";
 import { SynthEditorDevice } from "./SynthEditorDevice";
 import { useDeviceController, type ParamValues, type DeviceController } from "./useDeviceController";
 import { useEditorMeters, type DeviceMeters } from "./useEditorMeters";
@@ -36,6 +37,7 @@ interface DeviceEntry {
 }
 
 const DEVICES: Record<string, DeviceEntry> = {
+  "float.preamp": { required: PREAMP_PARAMS, component: PreampDevice },
   "float.eq": { required: EQ_PARAMS, component: EqDevice },
   "float.comp": { required: COMPRESSOR_PARAMS, component: CompressorDevice },
   "float.limiter": { required: LIMITER_PARAMS, component: LimiterDevice },

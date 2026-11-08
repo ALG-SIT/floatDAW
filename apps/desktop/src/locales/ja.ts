@@ -433,6 +433,7 @@ export const ja: Record<MessageKey, string> = {
   "effect.preamp.description": "クリーンとアナログ風を切り替え、入力・出力ゲインとドライブを調整します。",
   "effect.preamp.mode.clean": "クリーン",
   "effect.preamp.mode.analog": "アナログ",
+  "effect.preamp.cleanHint": "ドライブ値は保持され、アナログモードでのみ音に反映されます。",
   "synth.title": "Float シンセ",
   "synth.waveform": "波形",
   "synth.waveform.sine": "サイン",

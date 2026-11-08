@@ -7,6 +7,7 @@
 
 mod context;
 pub(crate) mod memory;
+mod sample_consideration;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -195,12 +196,16 @@ struct Run<'a> {
     /// Model-declared structural obligations, verified only against project IDs.
     requires_new_track: bool,
     requires_new_clip: bool,
+    preserve_existing_clips: bool,
     route_plan_kind: crate::jev_router::RoutePlanKind,
     no_change_guard: NoChangeGuard,
     no_change_guard_result: Option<bool>,
     no_change_guard_initial: Option<bool>,
     no_change_guard_revision: Option<u64>,
     guard_finish_repair_sent: bool,
+    structure_repair_sent: bool,
+    samples: sample_consideration::Consideration,
+    sample_prerequisite_blocked: bool,
     run_created_tracks: HashSet<uuid::Uuid>,
     run_created_clips: HashSet<uuid::Uuid>,
     /// A single repair turn is allowed when the model tries to edit first.
@@ -367,12 +372,18 @@ pub(crate) async fn run(
         project_inspection_revision: None,
         requires_new_track: route.requires_new_track,
         requires_new_clip: route.requires_new_clip,
+        preserve_existing_clips: !route.existing_clip_edits_requested,
         route_plan_kind: route.plan_kind,
         no_change_guard: route.no_change_guard.clone(),
         no_change_guard_result: None,
         no_change_guard_initial: None,
         no_change_guard_revision: None,
         guard_finish_repair_sent: false,
+        structure_repair_sent: false,
+        samples: sample_consideration::Consideration::new(
+            route.sample_consideration && project_edit_allowed,
+        ),
+        sample_prerequisite_blocked: false,
         run_created_tracks: HashSet::new(),
         run_created_clips: HashSet::new(),
         plan_repair_sent: false,
@@ -863,6 +874,10 @@ If information that blocks the work is missing, call ask_user. Use find_tools fo
 One note per line: `bar:beat pitch length velocity`. bar counts from 1 in the project's bars; beat counts quarter notes from 1 and may be fractional (2.5, 1+1/3); length is in quarter notes (1/2, 1/3 allowed); pitch is a note name (C4 = MIDI 60, C#4, Db4) or a MIDI number; velocity is 1-127.\n\
 Float Drums pad map (other notes stay silent): C2 (36) kick, D2 (38) snare, D#2 (39) clap, F#2 (42) closed hat, A#2 (46) open hat, F2 (41) low tom, A2 (45) mid tom, C3 (48) high tom.\n\
 Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
+## Registered samples\n\
+- For composition, arrangement, or sound selection where loops or one-shots would serve the requested musical role, proactively consider the user's registered local samples; do not wait for an explicit search instruction. Read sound-selection with read_skill and use find_tools with query \"registered samples\" to discover the search, inspection, load and import-status operations. This is not a requirement for simple gain/parameter edits. Honor \"no samples\" and explicit plug-in/instrument choices; never replace a requested instrument with a sample.\n\
+- Search with search_loop_library using a concise musical description (role, character, loop/one-shot), with project tempo and key only when known and supported by the fetched schema. Do not invent key or treat a similarity score, filename, inferred tempo/key, or filename fallback as proof of musical fit. Inspect a promising candidate with inspect_loop_library_item, including duration, format, level and available tempo/key evidence. If results are empty, unavailable or unsuitable, explain that limitation and continue with an appropriate permitted alternative; do not blindly import the first hit. Do not automatically change tempo or pitch to make a candidate fit.\n\
+- In Direct mode with edit permission and appropriate scope, choose a fitting candidate, inspect the load_loop_into_track schema, and load its returned stable ID into an existing audio track at an intentional position (create an audio track through the Command API if needed and authorized). Use the current revision. Poll the returned job with get_import_status until terminal completion, then inspect the resulting clip and new project revision before any further edit. The harness owns permissions, revision checks, import settling and the run's Undo group; never bypass them with a raw file path. In Draft or read-only mode, search/inspect and describe the candidate instead of importing. Verify the resulting audio; a started job is not a completed import.\n\n\
 ## Song sections\n\
 - For a request to create or arrange a whole song, establish named section starts (for example Intro, Verse, Chorus, Bridge, Outro) using markers at the actual musical boundaries. Read project_summary first: its markers include marker_id, bar, start_tick and the exact position. Reuse matching existing sections; do not add duplicate markers or erase the user's structure.\n\
 - A marker names the section beginning there; the next marker bounds that section. Keep a short local edit inside the requested section. A mix, instrument, or parameter adjustment does not authorize reorganizing sections. Do not invent sections for an imported recording without structural evidence or a user request.\n\
@@ -878,6 +893,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - Do not repeat a failed call unchanged; read the error and change the request.\n\
 - When a detail is not given but a sensible default exists (for example where to place a short part, or which instrument to use), choose it, say which you chose, and proceed; ask only when no reasonable choice exists.\n\
 - When the user explicitly says to ask if an edit target cannot be identified, a plausible guess is not enough. Use a target identified from project facts; otherwise call ask_user. Choosing defaults applies to unspecified nonblocking details, never to a required prerequisite or an explicit condition.\n\
+- Adding a new part does not authorize deleting, renaming or replacing an existing same-named track. Choose a distinct new track name and preserve the existing part unless the user explicitly requests replacement.\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
 - Honor every condition in the request. A conditional no-change guard is evaluated by the router and harness; never invent a condition in finish. If a guard cannot be represented or verified, ask_user without editing.\n\
@@ -887,6 +903,16 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
             skill_body(root)
         );
+        if self.requires_new_track {
+            prompt.push_str("\nThe requested outcome requires a NEW track. Compose with create_midi_part using a distinct name (for example New Lead), or add an audio track if needed. Editing or replacing notes on an existing Lead/Bass is not this request and cannot satisfy the new-track obligation. Preserve existing tracks.\n");
+        }
+        if self.preserve_existing_clips {
+            prompt.push_str("\nExecutable intent constraint preserve_existing_clips: all pre-request clips and notes must remain unchanged. Create independent new material with create_midi_part and a distinct name; do not use write_notes replace_range on an existing Lead. This constraint cannot be relaxed by update_plan or assistant prose.\n");
+        }
+        if self.samples.required {
+            prompt.push_str("\n## Required registered-sample consideration\n");
+            prompt.push_str(sample_consideration::INSTRUCTION);
+        }
         if self.plan_required {
             prompt.push_str("\n## Requested plan\nThe user explicitly requested a work plan. Before any project-changing tool or finish, call update_plan with concise steps in the user's language and a short public musical rationale. The harness will prevent project changes until a valid plan is recorded.\n");
         }
@@ -1208,10 +1234,33 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.progress("partner_thinking");
             self.model_calls += 1;
             self.progress_detail("partner_turn_started", json!({"turn": self.model_calls}));
+            // After an executable prerequisite rejection, narrow the next
+            // native tool menu to its missing evidence operations. Restore the
+            // normal menu as soon as actual search/inspection satisfies it.
+            let prerequisite_tools;
+            let tools = if self.sample_prerequisite_blocked && !self.samples.considered() {
+                prerequisite_tools = self
+                    .active
+                    .iter()
+                    .filter(|tool| {
+                        matches!(
+                            tool.name.as_str(),
+                            "search_loop_library"
+                                | "inspect_loop_library_item"
+                                | "get_loop_library_index_status"
+                                | "ask_user"
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &prerequisite_tools
+            } else {
+                &self.active
+            };
             let request = ToolChatRequest {
                 system: &self.system,
                 messages: &request_messages,
-                tools: &self.active,
+                tools,
                 require_tool: true,
                 on_stream: self.stream_callback(),
                 reasoning: self.reasoning,
@@ -1392,6 +1441,40 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     }
                     self.messages.push(HarnessMessage::User {
                         content: "[Harness] You were asked to edit the project, but no edit or Draft exists. Do not claim the edit was applied. Make the requested change now using the appropriate edit tool, or call ask_user only if a required detail is genuinely missing. You have one repair attempt.".into(),
+                    });
+                    continue;
+                }
+                if let Some(feedback) = self.new_track_completion_feedback().await {
+                    if self.structure_repair_sent {
+                        return self.stopped_terminal_or_input();
+                    }
+                    self.structure_repair_sent = true;
+                    self.messages.push(HarnessMessage::Assistant {
+                        text: response.text.clone(),
+                        tool_calls: Vec::new(),
+                        provider_echo: response.provider_echo.clone(),
+                    });
+                    self.messages.push(HarnessMessage::User {
+                        content: format!("[Harness] {feedback}"),
+                    });
+                    continue;
+                }
+                if self.samples.required
+                    && !self.samples.satisfied
+                    && !self.samples.accept(&Value::Null)
+                {
+                    if self.samples.repair_sent {
+                        self.note(("登録サンプルの検討を確認できず、完了扱いにしませんでした。", "Registered-sample consideration was not evidenced; the request is incomplete."));
+                        return self.stopped_terminal_or_input();
+                    }
+                    self.samples.repair_sent = true;
+                    self.messages.push(HarnessMessage::Assistant {
+                        text: response.text.clone(),
+                        tool_calls: Vec::new(),
+                        provider_echo: response.provider_echo.clone(),
+                    });
+                    self.messages.push(HarnessMessage::User {
+                        content: sample_consideration::INSTRUCTION.into(),
                     });
                     continue;
                 }
@@ -1890,6 +1973,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let guard_revision_before = self.no_change_guard_revision;
         let previous_edits = self.edits.len();
         let outcome = self.execute(call).await;
+        if matches!(
+            call.name.as_str(),
+            "search_loop_library" | "inspect_loop_library_item" | "load_loop_into_track"
+        ) {
+            self.samples
+                .observe(&call.name, &call.arguments, outcome_value(&outcome));
+        }
         if matches!(&outcome, Outcome::Result(_))
             && let Some(revision_before) = inspected_revision_before
             && self.facade.revision().ok() == Some(revision_before)
@@ -2023,6 +2113,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             return Outcome::Error(format!(
                 "{name} is unavailable because this route does not allow project edits."
             ));
+        }
+        if project_changing_tool(name) && !self.samples.considered() {
+            self.sample_prerequisite_blocked = true;
+            return Outcome::Error(self.samples.feedback());
         }
         match name {
             "finish" => self.finish_call(call).await,
@@ -2256,7 +2350,50 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let args = self.expand_short_ids(args).await;
         let args = self.bind_owned_ids(name, args);
         match self.call_api(name, args.clone()).await {
-            Ok(result) => {
+            Ok(mut result) => {
+                if self.samples.required && name == "search_loop_library" {
+                    let rows = result.get("results").and_then(Value::as_array);
+                    if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+                        result["next_action"] = json!({
+                            "tool":"inspect_loop_library_item",
+                            "candidate_ids":rows.iter().filter_map(|row| row["id"].as_str()).collect::<Vec<_>>(),
+                            "instruction":"Before editing or rejecting these candidates, inspect a promising returned ID. A mood/genre filter is an uncalibrated candidate filter, not proof of suitability. If the returned candidates do not serve the requested role, also try one bounded search for that role with limit 3 and omit filters; do not repeatedly tighten filters. Choose suitability yourself from actual inspection."
+                        });
+                    } else if rows.is_some()
+                        && args
+                            .get("filters")
+                            .and_then(Value::as_object)
+                            .is_some_and(|f| !f.is_empty())
+                    {
+                        result["next_action"] = json!({
+                            "tool":"search_loop_library",
+                            "arguments":{"query":args["query"],"limit":3},
+                            "instruction":"The filtered search is empty. Run this same-role bounded search and omit filters before concluding that no registered material fits; inspect a promising returned ID."
+                        });
+                    }
+                }
+                if matches!(
+                    name,
+                    "import_media_to_track" | "import_media_new_track" | "load_loop_into_track"
+                ) && result.get("job_id").and_then(Value::as_str).is_some()
+                {
+                    // A queued import is not a completed clip. Make the exact
+                    // read-only continuation available without another discovery
+                    // turn; repeating the load can create duplicate audio.
+                    if self.active_names.insert("get_import_status".into())
+                        && let Some(tool) = self
+                            .catalog
+                            .iter()
+                            .find(|t| t.method == "get_import_status")
+                    {
+                        self.active.push(tools::shared_tool_spec(tool));
+                    }
+                    result["next_action"] = json!({
+                        "tool":"get_import_status",
+                        "arguments":{"job_id":result["job_id"]},
+                        "instruction":"Poll this job until completed/failed/cancelled, then read back the clip. Do not repeat the load/import to check progress; that can add duplicate clips. get_import_status is callable on your next turn."
+                    });
+                }
                 self.track_effects(name, &args, &result);
                 if commits_project(name) {
                     self.edits.push(EditRecord {
@@ -2559,6 +2696,20 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             Ok(project) => project,
             Err(error) => return Outcome::Error(error),
         };
+        if self.preserve_existing_clips
+            && name == "create_midi_part"
+            && let Some(requested) = args.get("name").and_then(Value::as_str)
+            && project
+                .tracks()
+                .iter()
+                .any(|track| track.name().trim().to_lowercase() == requested.trim().to_lowercase())
+        {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(format!(
+                "preserve_existing_clips: '{}' already names an existing track. Nothing was applied. Replan create_midi_part with a distinct new name, for example New {}. Do not create an ambiguous duplicate or merge/delete the old part; later note tools must target the new track returned by creation.",
+                requested, requested
+            ));
+        }
         let catalog = self.sound_catalog().await;
         let compiled = match crate::agent_music_operations::compile_music_edit(
             name,
@@ -2659,6 +2810,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 "The project changed while {} was being prepared (someone else edited it). Nothing was applied; read the current state and make the edit again.",
                 edit.tool
             ));
+        }
+        if let Err(error) = self.check_clip_preservation(&batch).await {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(error);
         }
         if let Err(error) = self.check_scope(&batch).await {
             self.failed_edit_attempts += 1;
@@ -2803,6 +2958,61 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 Outcome::Error(tool_error_text(&error))
             }
         }
+    }
+
+    /// Validate the compiled candidate, never planner prose, before commit or staging.
+    /// New clips remain editable by this run; pre-request clips retain identity,
+    /// parent track, notes/audio and placement. Other permission/revision checks
+    /// still apply when explicit existing-clip work disables this obligation.
+    async fn check_clip_preservation(&self, batch: &float_core::Batch) -> Result<(), String> {
+        if !self.preserve_existing_clips {
+            return Ok(());
+        }
+        let original = self.request_project.as_ref().ok_or_else(|| {
+            "preserve_existing_clips: request snapshot unavailable; nothing applied.".to_owned()
+        })?;
+        let before = match self.mode {
+            Mode::Draft => self.draft_project().await?,
+            Mode::Direct => self
+                .current_project()
+                .await
+                .map(|(project, _)| project)
+                .ok_or_else(|| "The project state is unavailable.".to_owned())?,
+        };
+        let mut commands = if self.mode == Mode::Draft {
+            self.draft.commands.clone()
+        } else {
+            Vec::new()
+        };
+        commands.extend(batch.commands.iter().cloned());
+        let candidate = float_core::Batch::new(batch.label.clone(), commands);
+        let api = Arc::clone(&self.api);
+        let after = tokio::task::spawn_blocking(move || api.preview_project(candidate))
+            .await
+            .map_err(|_| "Partner tool worker failed".to_owned())?
+            .map_err(|error| tool_error_text(&error))?
+            .0;
+        for track in original.tracks() {
+            for clip in track.clips() {
+                let previous = before
+                    .tracks()
+                    .iter()
+                    .find(|t| t.id() == track.id())
+                    .and_then(|t| t.clips().iter().find(|c| c.id == clip.id));
+                let next = after
+                    .tracks()
+                    .iter()
+                    .find(|t| t.id() == track.id())
+                    .and_then(|t| t.clips().iter().find(|c| c.id == clip.id));
+                if previous != next {
+                    return Err(format!(
+                        "preserve_existing_clips: this request creates NEW material and does not authorize replacing or arranging existing clips on '{}'. Nothing in this batch was applied or staged. Replan with create_midi_part using a distinct new name (for example New Lead), or add a new clip without changing old notes. Do not retry replace_range on the existing part. Explicit existing-clip changes require a user request, not update_plan or assistant prose.",
+                        track.name()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rejects an edit that touches anything outside the user's selection.
@@ -3171,7 +3381,35 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
 
     // ----- finish, settle, verify -----
 
+    async fn new_track_completion_feedback(&self) -> Option<String> {
+        if !self.requires_new_track
+            || self.explicit_noop
+            || self.no_change_guard_initial == Some(true)
+            || !self.settle.pending_imports.is_empty()
+            || self.settle.recording_session_id.is_some()
+        {
+            return None;
+        }
+        let project = match self.mode {
+            Mode::Draft => self.draft_project().await.ok(),
+            Mode::Direct => self.current_project().await.map(|(project, _)| project),
+        }?;
+        if project
+            .tracks()
+            .iter()
+            .any(|track| self.run_created_tracks.contains(&track.id().as_uuid()))
+        {
+            return None;
+        }
+        Some("Not complete: the typed plan requires a NEW track, but none created by this run remains in the project. Imports into the old Audio track or edits to existing Lead/Bass do not fulfill that obligation. Continue the requested work on a distinct new track; for imported audio, create a new audio track and move this run's newly imported clip there with edit_commands using the exact schema/IDs. Respect the existing-clip intent constraint and the user's explicit existing-edit requests. Then verify and finish again; do not repeat the import or claim completion yet.".into())
+    }
+
     async fn finish_call(&mut self, call: &ToolCall) -> Outcome {
+        if !self.finish_declares_valid_noop(call)
+            && !self.samples.accept(&call.arguments["sample_decision"])
+        {
+            return Outcome::Error(self.samples.feedback());
+        }
         let requested_outcome = call
             .arguments
             .get("outcome")
@@ -3208,6 +3446,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let settled = self.settle.pending_imports.is_empty()
             && !self.settle.export_pending
             && self.settle.recording_session_id.is_none();
+        if let Some(feedback) = self.new_track_completion_feedback().await {
+            return Outcome::Error(feedback);
+        }
         if self.verification_retries == 0 && settled {
             let verification = self.verify().await;
             if let Some(verification) = verification
@@ -3288,6 +3529,15 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             });
         self.changed_tracks
             .values()
+            // Intermediate edits can return a pre-request track to its exact
+            // original state (e.g. importing then moving a new clip elsewhere).
+            // It is not a retained changed stem; an empty source also must not
+            // poison the bulk analysis of the actual new destination.
+            .filter(|track| {
+                let before = self.request_project.as_ref().and_then(|p| p.track(track.track_id));
+                let after = project.track(track.track_id);
+                before.is_none() || before != after
+            })
             .flat_map(|track| {
                 // Removed tracks cannot sound; deletion is a structural edit.
                 let present = project.track(track.track_id).is_some();
@@ -3361,7 +3611,58 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     .and_then(|result| result.pointer("/range/end_sample"))
                     .and_then(Value::as_u64);
                 if let Some((project, _)) = &project {
-                    for (track_id, name, range) in self.edited_ranges(project) {
+                    let edited_ranges = self.edited_ranges(project);
+                    let mut groups = std::collections::BTreeMap::<(u64, u64), Vec<String>>::new();
+                    for (track_id, _, range) in &edited_ranges {
+                        if let Some(track_id) = track_id {
+                            groups
+                                .entry((
+                                    range["start_sample"].as_u64().unwrap_or_default(),
+                                    range["end_sample"].as_u64().unwrap_or_default(),
+                                ))
+                                .or_default()
+                                .push(track_id.clone());
+                        }
+                    }
+                    let mut part_measurements = std::collections::BTreeMap::new();
+                    for ((start, end), mut ids) in groups {
+                        ids.sort();
+                        ids.dedup();
+                        for chunk in ids.chunks(32) {
+                            let targets = chunk
+                                .iter()
+                                .map(|id| json!({"type":"track", "track_id":id}))
+                                .collect::<Vec<_>>();
+                            let batch = self
+                                .call_api(
+                                    "analyze_audio_bulk",
+                                    json!({
+                                        "targets":targets, "kind":"full",
+                                        "range":{"start_sample":start,"end_sample":end}
+                                    }),
+                                )
+                                .await;
+                            for (index, id) in chunk.iter().enumerate() {
+                                let result =
+                                    batch.as_ref().map_err(Clone::clone).and_then(|batch| {
+                                        batch
+                                            .get("results")
+                                            .and_then(Value::as_array)
+                                            .filter(|results| results.len() == chunk.len())
+                                            .and_then(|results| results.get(index))
+                                            .cloned()
+                                            .ok_or_else(|| {
+                                                float_tools::ToolError::new(
+                                                    float_tools::ToolErrorCode::Internal,
+                                                    "Bulk analysis omitted an ordered result.",
+                                                )
+                                            })
+                                    });
+                                part_measurements.insert((id.clone(), start, end), result);
+                            }
+                        }
+                    }
+                    for (track_id, name, range) in edited_ranges {
                         let label = name.unwrap_or_else(|| "edit".into());
                         // An edit past the measured mix range is measured on
                         // its own range instead of passing unseen.
@@ -3384,12 +3685,19 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                         let Some(track_id) = track_id else {
                             continue;
                         };
-                        let part = self
-                            .call_api(
-                                "analyze_audio",
-                                json!({"target": {"type": "track", "track_id": track_id}, "kind": "full", "range": range}),
-                            )
-                            .await;
+                        let part = part_measurements
+                            .get(&(
+                                track_id.clone(),
+                                range["start_sample"].as_u64().unwrap_or_default(),
+                                range["end_sample"].as_u64().unwrap_or_default(),
+                            ))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                Err(float_tools::ToolError::new(
+                                    float_tools::ToolErrorCode::Internal,
+                                    "Bulk analysis target was not measured.",
+                                ))
+                            });
                         measurement_revisions_match &= part
                             .as_ref()
                             .ok()
@@ -3662,6 +3970,17 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             self.verification = self.verify().await;
         }
         let mut terminal = terminal;
+        if terminal == Terminal::Completed
+            && self.samples.required
+            && !self.samples.satisfied
+            && !self.explicit_noop
+        {
+            self.note((
+                "登録サンプルの検討を確認できず、完了扱いにしませんでした。",
+                "Registered-sample consideration was not evidenced; the request is incomplete.",
+            ));
+            terminal = self.stopped_terminal_or_input();
+        }
         if terminal == Terminal::Completed && !self.approvals.is_empty() {
             self.note((
                 "置き換えや削除を伴う変更は反映せず、承認待ちのDraftにしました。内容を確認して採用してください。",

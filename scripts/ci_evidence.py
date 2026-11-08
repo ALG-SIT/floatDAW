@@ -15,7 +15,7 @@ MAX_RESPONSE = 1_000_000
 MAX_CANDIDATES = 20
 MAX_ARTIFACT = 1_000_000
 MAX_JOBS = 100
-KNOWN_LANES = {'frontend', 'browser', 'rust', 'backend', 'platform', 'miri', 'training'}
+KNOWN_LANES = {'frontend', 'browser', 'rust', 'backend', 'miri', 'training'}
 JOB_NAMES = {
     'selector': 'Select required CI lanes', 'frontend': 'Frontend build and unit tests',
     'browser-ui': 'Mocked browser UI tests', 'rust-fmt': 'Rust formatting preflight',
@@ -23,8 +23,9 @@ JOB_NAMES = {
     'training': 'Python training and Rust ONNX contracts', 'backend': 'Headless backend acceptance',
     'miri': 'Miri shared-cell gate', 'gate': 'CI gate',
 }
-PLATFORM_NAMES = {'Platform build and native contracts (macos-latest)',
-                  'Platform build and native contracts (windows-latest)'}
+# macOS/Windows checks run locally (scripts/local_platform_checks.sh), not on Actions.
+# Evidence from older runs may still list the retired 'platform' lane; it is skipped,
+# never trusted, and must not abort the scan of newer candidates.
 
 
 def policy_fingerprint(root=None):
@@ -64,13 +65,16 @@ def _required_names(lanes, mode):
     from ci_gate import required_jobs
     logical = required_jobs(set(lanes), mode)
     names = {JOB_NAMES[job] for job in logical if job in JOB_NAMES}
-    if 'platform-build' in logical:
-        names.update(PLATFORM_NAMES)
     return names | {'CI gate'}
 
 
+def _known_lane_list(lanes):
+    return (isinstance(lanes, list) and all(isinstance(lane, str) for lane in lanes)
+            and len(lanes) == len(set(lanes)) and set(lanes) <= KNOWN_LANES)
+
+
 def jobs_satisfy_manifest(jobs, lanes, mode):
-    if not isinstance(jobs, list) or len(jobs) > MAX_JOBS:
+    if not _known_lane_list(lanes) or not isinstance(jobs, list) or len(jobs) > MAX_JOBS:
         return False
     conclusions = {}
     for job in jobs:
@@ -200,7 +204,7 @@ def find_reusable_evidence(tree, policy, required_lanes, api_url=None, repo=None
                 if not isinstance(evidence, dict):
                     continue
                 lanes = evidence.get('lanes')
-                if (not isinstance(lanes, list) or evidence.get('jobs') != sorted(_required_names(lanes, 'full'))
+                if (not _known_lane_list(lanes) or evidence.get('jobs') != sorted(_required_names(lanes, 'full'))
                         or not jobs_satisfy_manifest(jobs, lanes, 'full')):
                     continue
                 if evidence_matches(evidence, tree, policy, required_lanes, repo=repo, head_sha=head,

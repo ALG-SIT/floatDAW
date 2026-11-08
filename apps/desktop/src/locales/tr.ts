@@ -377,6 +377,7 @@ export const tr: Record<MessageKey, string> = {
   "effect.preamp.description": "Giriş/çıkış kazancı ve drive ile temiz veya analog tarzı giriş katı.",
   "effect.preamp.mode.clean": "Temiz",
   "effect.preamp.mode.analog": "Analog",
+  "effect.preamp.cleanHint": "Drive korunur; yalnızca Analog modda uygulanır.",
   "synth.title": "Float Synth",
   "synth.waveform": "Dalga formu",
   "synth.waveform.sine": "Sinüs",

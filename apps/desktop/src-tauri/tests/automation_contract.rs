@@ -87,6 +87,13 @@ fn headless_rpc_with_config(
 fn headless_single_file_rpc(
     test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
 ) {
+    headless_single_file_rpc_with_master(true, test);
+}
+
+fn headless_single_file_rpc_with_master(
+    include_master: bool,
+    test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
+) {
     use float_desktop::automation::{AutomationConfig, AutomationServer};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     let directory = tempfile::tempdir().unwrap();
@@ -102,8 +109,22 @@ fn headless_single_file_rpc(
         float_core::TimeSignature::new(4, 4).unwrap(),
     )
     .unwrap();
-    let project =
-        float_core::Project::new(meta, Vec::new(), Default::default(), Vec::new()).unwrap();
+    // Match a normal Music project's persisted initial state. An empty legacy
+    // container is initialized on load and is deliberately dirty until saved.
+    let (tracks, mixer) = if include_master {
+        let master = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+        (
+            vec![float_core::Track::new(
+                master,
+                float_core::TrackKind::Master,
+                "Master",
+            )],
+            float_core::MixerState::new(Some(master)),
+        )
+    } else {
+        (Vec::new(), float_core::MixerState::default())
+    };
+    let project = float_core::Project::new(meta, tracks, mixer, Vec::new()).unwrap();
     float_persist::save_project(
         &work_dir,
         &project,
@@ -294,15 +315,29 @@ fn sdk_instrument_rpc_rejects_second_instrument_but_allows_effect_and_product_na
                 {"kind":"insert_effect","payload":{"track":track,"instance":uuid::Uuid::new_v4(),"plugin_id":native,"at":1}}
             ]}}),
         );
-        assert!(rejected.unwrap_err().message.contains("instrument"));
+        assert!(
+            rejected
+                .unwrap_err()
+                .message
+                .contains("cannot contain multiple instruments")
+        );
         let after = facade.query_state().unwrap();
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.tracks.len(), before.tracks.len());
         let unresolved = dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Missing role","commands":[
             {"kind":"insert_effect","payload":{"track":track,"instance":uuid::Uuid::new_v4(),"plugin_id":"vst3:float.not-installed-role-probe","at":1}}
         ]}})).unwrap_err();
-        assert!(unresolved.message.contains("role is unresolved"));
-        assert_eq!(facade.query_state().unwrap().revision, before.revision);
+        // Music compiles the candidate before the unresolved-role CommandBus
+        // check. Missing processors fail closed at exact-instance admission.
+        assert_eq!(
+            unresolved.message,
+            "strict supported profile rejects compiled processor instance: the strict profile requires every persisted processor to have an exact compiled instance"
+        );
+        assert!(unresolved.tool_error.is_none());
+        let unchanged = facade.query_state().unwrap();
+        assert_eq!(unchanged.revision, before.revision);
+        assert_eq!(unchanged.tracks, before.tracks);
+        assert_eq!(unchanged.history, before.history);
         dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Effect","commands":[
             {"kind":"insert_effect","payload":{"track":track,"instance":uuid::Uuid::new_v4(),"plugin_id":fx,"at":1}}
         ]}})).unwrap();
@@ -769,7 +804,7 @@ fn headless_loop_listing_and_search_share_ids_and_reject_symlink_escapes() {
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
-    headless_rpc_with_config(|_, ctx, config_dir| {
+    headless_rpc_with_config(|facade, ctx, config_dir| {
         let approved = config_dir.join("approved-loops");
         let nested = approved.join("nested");
         let outside = config_dir.join("outside-loops");
@@ -855,6 +890,44 @@ fn headless_loop_listing_and_search_share_ids_and_reject_symlink_escapes() {
         let results = searched["results"].as_array().unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["id"], listed[0]["id"]);
+        let constraints = json!({"query":"", "limit":1, "filters":{"sample_kind":"unknown"}});
+        let automation = dispatch(ctx, "search_loop_library", &constraints).unwrap();
+        let shared = facade
+            .agent_call("search_loop_library".into(), constraints)
+            .unwrap();
+        for response in [automation, shared] {
+            assert_eq!(response["results"][0]["id"], listed[0]["id"]);
+            assert_eq!(
+                response["results"][0]["analysis"]["musical"]["sample_kind"]["value"],
+                "unknown"
+            );
+        }
+        assert_eq!(
+            dispatch(
+                ctx,
+                "search_loop_library",
+                &json!({"query":"", "filters":{"sample_kind":"loop"}})
+            )
+            .unwrap()["results"],
+            json!([])
+        );
+        assert!(
+            dispatch(
+                ctx,
+                "search_loop_library",
+                &json!({"query":"", "filters":{"bpm_min":150,"bpm_max":100}})
+            )
+            .is_err()
+        );
+        assert!(
+            facade
+                .agent_call(
+                    "search_loop_library".into(),
+                    json!({"query":"", "filters":{"key_tonic":12}})
+                )
+                .is_err()
+        );
+
         assert!(
             !results[0]["path"]
                 .as_str()
@@ -1002,6 +1075,42 @@ fn shared_import_preserves_authenticated_actor_and_source() {
 }
 
 #[test]
+fn empty_single_file_initialization_is_dirty_until_saved() {
+    use serde_json::json;
+
+    headless_single_file_rpc_with_master(false, |facade, _ctx| {
+        let before = facade.query_state().unwrap();
+        assert_eq!(before.revision, 0);
+        assert_eq!(before.tracks.len(), 1);
+        assert_eq!(before.tracks[0].kind, float_core::TrackKind::Master);
+        assert!(before.has_unsaved_changes);
+        assert!(facade.has_unsaved_changes().unwrap());
+        assert!(before.history.is_empty());
+        let master = before.tracks[0].track_id;
+        let saved = facade.agent_call("save_project".into(), json!({})).unwrap();
+        assert_eq!(saved["manifest"]["project_revision"], before.revision);
+        let after = facade.query_state().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.tracks, before.tracks);
+        assert!(!after.has_unsaved_changes);
+        assert!(!facade.has_unsaved_changes().unwrap());
+        let container = facade.container().unwrap();
+        let reopened = float_persist::container::open_container(
+            container,
+            &container.with_extension("initialization-verification-work"),
+        )
+        .unwrap();
+        let project: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(reopened.work_dir.join("project.json")).unwrap())
+                .unwrap();
+        assert_eq!(project["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(project["tracks"][0]["id"], json!(master));
+        assert_eq!(project["mixer"]["master_track"], json!(master));
+        assert_eq!(project["project_revision"], before.revision);
+    });
+}
+
+#[test]
 fn shared_save_packs_single_file_and_updates_saved_state() {
     use float_core::{AddTrack, Batch, Command, TrackId, TrackKind};
     use serde_json::json;
@@ -1108,14 +1217,20 @@ fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
     headless_rpc(|facade, ctx| {
         let a = uuid::Uuid::new_v4();
         let b = uuid::Uuid::new_v4();
-        let master = uuid::Uuid::new_v4();
+        let initial = facade.query_state().unwrap();
+        let masters = initial
+            .tracks
+            .iter()
+            .filter(|track| track.kind == float_core::TrackKind::Master)
+            .collect::<Vec<_>>();
+        assert_eq!(masters.len(), 1);
+        let master = masters[0].track_id;
         dispatch(
             ctx,
             "apply_batch",
             &json!({"batch":{"label":"Duplicate fixture","commands":[
                 {"kind":"add_track","payload":{"id":a,"kind":"audio","name":"A"}},
-                {"kind":"add_track","payload":{"id":b,"kind":"bus","name":"B"}},
-                {"kind":"add_track","payload":{"id":master,"kind":"master","name":"Master"}}
+                {"kind":"add_track","payload":{"id":b,"kind":"bus","name":"B"}}
             ]}}),
         )
         .unwrap();

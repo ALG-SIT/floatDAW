@@ -393,6 +393,7 @@ export const sv: Record<MessageKey, string> = {
   "effect.preamp.description": "Rent eller analogt ingångssteg med in-/utgångsgain och drive.",
   "effect.preamp.mode.clean": "Ren",
   "effect.preamp.mode.analog": "Analog",
+  "effect.preamp.cleanHint": "Drive sparas och används endast i analogt läge.",
   "synth.title": "Float Synth",
   "synth.waveform": "Vågform",
   "synth.waveform.sine": "Sinus",

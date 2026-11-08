@@ -383,6 +383,7 @@ export const es: Record<MessageKey, string> = {
   "effect.preamp.description": "Etapa de entrada limpia o analógica con ganancia de entrada/salida y drive.",
   "effect.preamp.mode.clean": "Limpio",
   "effect.preamp.mode.analog": "Analógico",
+  "effect.preamp.cleanHint": "El drive se conserva; solo se aplica en modo analógico.",
   "synth.title": "Float Synth",
   "synth.waveform": "Forma de onda",
   "synth.waveform.sine": "Senoidal",

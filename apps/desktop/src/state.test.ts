@@ -200,6 +200,7 @@ describe("reduceUiState", () => {
     };
     const runtimeProject = {
       ...project,
+      recording: { ...project.recording, armed_track: "audio", input_source: "device", count_in_bars: 2, input_level: 0.5 },
       backend: { ...project.backend!, actual_sample_rate: 44_100 },
       has_unsaved_changes: false,
       plugin_state_capture_deferred: false,
@@ -209,6 +210,21 @@ describe("reduceUiState", () => {
 
     const next = reduceUiState(state, { type: "runtime_snapshot", project: runtimeProject });
 
+    expect(next.project?.recording).toBe(runtimeProject.recording);
+    expect(next.project).toEqual({
+      ...project,
+      recording: runtimeProject.recording,
+      has_unsaved_changes: false,
+      plugin_state_capture_deferred: false,
+      plugin_state_capture_incomplete: false,
+    });
+    const disarmed = reduceUiState(next, {
+      type: "runtime_snapshot", project: { ...runtimeProject, recording: project.recording },
+    });
+    expect(disarmed.project?.recording).toBe(project.recording);
+    expect(reduceUiState(next, {
+      type: "runtime_snapshot", project: { ...runtimeProject, revision: 11, recording: project.recording },
+    })).toBe(next);
     expect(next.project).toMatchObject({
       revision: 10,
       has_unsaved_changes: false,
@@ -253,6 +269,7 @@ describe("reduceUiState", () => {
         backend: { ...runtimeProject.backend, state: "stale backend" },
         transport: { ...runtimeProject.transport, position_sample: 0 },
         save_status_sequence: 1,
+        recording: project.recording,
       },
     });
     expect(lateSnapshot.project?.plugin_state_capture_incomplete).toBe(true);
@@ -260,6 +277,7 @@ describe("reduceUiState", () => {
     expect(lateSnapshot.transport).toBe(movedTransport.transport);
     expect(lateSnapshot.transport?.position_sample).toBe(96_000);
     expect(lateSnapshot.backend).toBe(runtimeProject.backend);
+    expect(lateSnapshot.project?.recording).toBe(runtimeProject.recording);
     const lateFullSnapshot = reduceUiState(failedAutosave, {
       type: "project", project: { ...runtimeProject, save_status_sequence: 1 },
     });

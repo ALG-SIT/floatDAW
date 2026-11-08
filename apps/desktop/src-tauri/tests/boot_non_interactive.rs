@@ -87,7 +87,8 @@ fn fresh_project_boots_without_asking_anything() {
     assert!(prompter.asked().is_empty(), "a new project must not prompt");
     let state = facade.query_state().unwrap();
     assert_eq!(state.revision, 0);
-    assert!(state.tracks.is_empty());
+    assert_eq!(state.tracks.len(), 1);
+    assert_eq!(state.tracks[0].kind, TrackKind::Master);
     // The null audio host reports itself as running so transport-dependent code behaves as
     // with a device.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -187,7 +188,7 @@ fn unclean_shutdown_is_resolved_by_policy_not_dialog() {
             runtime, facade, ..
         } = boot_runtime(&options(&project, &config, false), &prompter).unwrap();
         assert_eq!(prompter.asked(), vec!["autosave"]);
-        assert_eq!(facade.query_state().unwrap().tracks.len(), 0);
+        assert_eq!(facade.query_state().unwrap().tracks.len(), 1); // explicit Master
         drop(runtime);
     }
 
@@ -198,7 +199,7 @@ fn unclean_shutdown_is_resolved_by_policy_not_dialog() {
             runtime, facade, ..
         } = boot_runtime(&options(&project, &config, false), &prompter).unwrap();
         assert_eq!(prompter.asked(), vec!["autosave"]);
-        assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+        assert_eq!(facade.query_state().unwrap().tracks.len(), 2);
         runtime.close_session().unwrap();
     }
 
@@ -321,7 +322,7 @@ fn single_file_project_round_trips_through_its_working_copy() {
     assert!(prompter.asked().is_empty());
     let state = facade.query_state().unwrap();
     assert_eq!(state.revision, 1);
-    assert_eq!(state.tracks.len(), 1);
+    assert_eq!(state.tracks.len(), 2); // Master + Audio
     assert_eq!(state.project_path, document);
     runtime.shutdown().unwrap();
 }
@@ -351,7 +352,7 @@ fn unsaved_single_file_work_survives_a_crash() {
         runtime, facade, ..
     } = boot_runtime(&options(&document, &config, false), &prompter).unwrap();
     assert_eq!(prompter.asked(), vec!["autosave"]);
-    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 2);
     assert_eq!(
         std::fs::read(&document).unwrap(),
         packed,
@@ -418,7 +419,7 @@ fn legacy_directory_project_opens_and_saves_in_place() {
     let BootedRuntime {
         runtime, facade, ..
     } = boot_existing(&legacy, &config);
-    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 2);
     assert_eq!(facade.query_state().unwrap().project_path, legacy);
     runtime.shutdown().unwrap();
 }
@@ -465,7 +466,7 @@ fn directory_project_converts_to_a_separate_single_file() {
     let BootedRuntime {
         runtime, facade, ..
     } = boot_existing(&converted, &config);
-    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 2);
     assert!(!facade.is_directory_project());
     assert!(matches!(
         facade.convert_to_single_file(&dir.path().join("Again.floatproj")),

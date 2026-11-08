@@ -32,6 +32,16 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def run(argv: list[str], *, env: dict[str, str], timeout: int = 60) -> str:
     completed = subprocess.run(
         argv,
@@ -70,6 +80,25 @@ def field(value: object, *path: str):
             return None
         current = current.get(part)
     return current
+
+
+def track_id_of(track: dict) -> object:
+    return track.get("track_id", track.get("id"))
+
+
+def content_tracks(overview: object) -> list[dict]:
+    """Tracks a production command can add or remove; the Music Master is mixer structure."""
+    if not isinstance(overview, dict):
+        return []
+    return [track for track in overview.get("tracks", [])
+            if isinstance(track, dict) and track.get("kind") != "master"]
+
+
+def master_track_ids(overview: object) -> set[object]:
+    if not isinstance(overview, dict):
+        return set()
+    return {track_id_of(track) for track in overview.get("tracks", [])
+            if isinstance(track, dict) and track.get("kind") == "master"}
 
 
 def band_rms_dbfs(bands: dict) -> float:
@@ -141,18 +170,23 @@ def main() -> int:
         while time.monotonic() < deadline:
             try:
                 overview = agent_call(cli, project, "get_project_overview", {}, env)
-                if isinstance(overview, dict) and overview.get("tracks"):
+                # Music projects already expose their explicit Master before the
+                # import commits, so wait for the imported content track itself.
+                if content_tracks(overview):
                     break
             except RuntimeError:
                 pass
             time.sleep(0.2)
-        require(isinstance(overview, dict) and len(overview.get("tracks", [])) == 1,
+        require(isinstance(overview, dict) and len(content_tracks(overview)) == 1,
                 "import_media_new_track did not commit one track")
+        initial_masters = master_track_ids(overview)
+        require(len(initial_masters) <= 1, "project overview exposed more than one Master track")
         initial_revision = int(overview["revision"])
-        track = overview["tracks"][0]
-        track_id = track.get("track_id", track.get("id"))
+        track = content_tracks(overview)[0]
+        track_id = track_id_of(track)
         require(isinstance(track_id, str), "project overview did not expose imported track ID")
         report["import_revision"] = initial_revision
+        report["master_track_count"] = len(initial_masters)
 
         catalog = agent_call(cli, project, "get_agent_tools", {}, env)
         require(isinstance(catalog, list), "get_agent_tools did not return an operation list")
@@ -293,10 +327,9 @@ def main() -> int:
             "change_ids": [chosen_change],
         }, env)
         after_merge = agent_call(cli, project, "get_project_overview", {}, env)
-        track_ids_after_merge = {
-            track.get("track_id", track.get("id")) for track in after_merge.get("tracks", [])
-        }
-        require(track_ids_after_merge == {track_id, candidate_ids[1]},
+        track_ids_after_merge = {track_id_of(track) for track in content_tracks(after_merge)}
+        require(track_ids_after_merge == {track_id, candidate_ids[1]}
+                and master_track_ids(after_merge) == initial_masters,
                 "partial merge changed tracks outside the selected change group")
         merged_revision = int(after_merge["revision"])
         require(merged_revision > initial_revision, "partial branch merge did not advance the project revision")
@@ -315,8 +348,9 @@ def main() -> int:
         }, env)
         agent_call(cli, project, "confirm_history", {"approval_id": history_approval["approval_id"]}, env)
         after_undo = agent_call(cli, project, "get_project_overview", {}, env)
-        undo_ids = {track.get("track_id", track.get("id")) for track in after_undo.get("tracks", [])}
-        require(undo_ids == {track_id}, "receipt-confirmed undo did not remove the merged candidate")
+        undo_ids = {track_id_of(track) for track in content_tracks(after_undo)}
+        require(undo_ids == {track_id} and master_track_ids(after_undo) == initial_masters,
+                "receipt-confirmed undo did not remove the merged candidate")
         undo_revision = int(after_undo["revision"])
         report["receipt_undo"] = {
             "revision_before": merged_revision,
@@ -333,6 +367,11 @@ def main() -> int:
         while discovery_file.exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         require(not discovery_file.exists(), "automation discovery remained after shutdown")
+        # The runtime removes its discovery file before the process exits and releases
+        # recovery/session.lock; relaunching in that window aborts with "operation would block".
+        while runtime_pid is not None and pid_alive(runtime_pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        require(runtime_pid is None or not pid_alive(runtime_pid), "runtime process remained after shutdown")
         relaunched = run([
             str(cli), "launch", "--project", str(project), "--no-audio", "--http-port", "0",
         ], env=env, timeout=30)

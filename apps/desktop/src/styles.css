@@ -239,7 +239,6 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
 .track-header .track-channel-controls-header > button { box-sizing:border-box; width:18px; padding:0; }
 .track-channel-controls-header .knob-value { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
 .track-channel-controls-header .channel-buttons { display:contents; }
-.track-header .track-channel-controls-header .channel-buttons button { width:18px; height:22px; min-height:22px; min-width:0; padding:2px; font-size:8px; }
 .track-header .track-channel-controls-header .track-input-select { grid-column:3 / -1; }
 .track-header > .peak-meter.horizontal { flex:0 0 3px; height:3px; min-height:3px; }
 /* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */

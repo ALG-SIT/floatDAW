@@ -71,9 +71,9 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 
 CIはDraft PRの作成・更新では、差分に対応するfrontend build/unitとRust fmtだけを実行する。`ready_for_review`でDraft状態が解除されると、選択された検証をすべて実行する。PRの更新時もイベントpayloadの`draft`を見て実行範囲を決める。
 
-CIはfrontend、mocked browser UI、Rust fmt/Clippy/tests、headless backend acceptance、platform build、Miri、Python trainingを独立したレーンとして選ぶ。trainingの変更ではPythonテストに加えてworkspace Rust testsを実行し、Rust ONNX契約も検証する。未知のパス、CI・build・依存設定、差分取得失敗、空差分、rename、削除は全レーンを選ぶ。安全なMarkdownだけの差分はselector以外を省略する。workflow自体にはpath filterを付けない。
+CIはfrontend、mocked browser UI、Rust fmt/Clippy/tests、headless backend acceptance、Miri、Python trainingを独立したレーンとして選ぶ。GitHub ActionsはLinuxだけで動かす。macOSとWindowsはrunnerの課金倍率が高いため、Rust crateやOS固有コードを変えたPRはマージ前に`scripts/local_platform_checks.sh --windows`でローカル検証し、結果をPRに書く（`docs/windows_build.md`）。trainingの変更ではPythonテストに加えてworkspace Rust testsを実行し、Rust ONNX契約も検証する。未知のパス、CI・build・依存設定、差分取得失敗、空差分、rename、削除は全レーンを選ぶ。安全なMarkdownだけの差分はselector以外を省略する。workflow自体にはpath filterを付けない。
 
-安全なMarkdownは混在差分からも除外する。Rust crateの変更では、core、DSP、media、persist、pluginなど依存関係の見落としを避けるためMiriも実行する。Rust fmtはOS依存パッケージ導入より前に実行し、Clippy成功後にRust tests、backend、platform、Miriを開始する。rust-testは独立runnerで動くため、Tauri/ALSA system package、Python 3.12とtraining requirements、desktop npm依存とfrontend buildをjob内で用意する。backendの実UI layout sweepもChromiumを必要とし、Playwright cacheをjob内でrestore/installする。Frontend build/unit成功後にmocked browser UIテストを開始する。`CI gate`はselectorを含む必須ジョブの実結果を照合し、失敗・cancelled・予期しないskipを成功として扱わない。
+安全なMarkdownは混在差分からも除外する。Rust crateの変更では、core、DSP、media、persist、pluginなど依存関係の見落としを避けるためMiriも実行する。Rust fmtはOS依存パッケージ導入より前に実行し、Clippy成功後にRust tests、backend、Miriを開始する。rust-testは独立runnerで動くため、Tauri/ALSA system package、Python 3.12とtraining requirements、desktop npm依存とfrontend buildをjob内で用意する。backendの実UI layout sweepもChromiumを必要とし、Playwright cacheをjob内でrestore/installする。Frontend build/unit成功後にmocked browser UIテストを開始する。`CI gate`はselectorを含む必須ジョブの実結果を照合し、失敗・cancelled・予期しないskipを成功として扱わない。
 
 Draft PRはReady for Reviewへ変更する前に全CIを通す必要はない。Ready後は選択されたCI gateを通し、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認してからマージする。main pushは通常、差分に対応するレーンを実行する。成功したReady PR runのCI gateが作るversion付き証拠artifactが、mainのcheckout tree、policy fingerprint、必要laneと一致し、GitHub API上のworkflow path、同一repository、source commit tree、run attempt、必要job conclusions、artifact所有runも一致する場合だけ、そのレーンを再利用する。API障害、証拠欠落、期限切れ、tree/policy/lane不一致ではmain検証を実行する。手動dispatchは全レーンを選び、毎週月曜の定期実行もmain全レーンを検証する。
 
@@ -102,7 +102,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。`cargo test --workspace`にはONNX fixtureを生成するテストがあるため、`training/requirements.txt`の導入も必須です。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
+GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。`cargo test --workspace`にはONNX fixtureを生成するテストがあるため、`training/requirements.txt`の導入も必須です。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。macOSとWindowsはCIで検証しないため、`scripts/local_platform_checks.sh --windows`の結果がマージ前の唯一の確認になります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
 
 ### 変更範囲別の追加チェック
 

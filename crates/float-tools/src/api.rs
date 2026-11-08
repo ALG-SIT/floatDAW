@@ -38,8 +38,8 @@ pub const TOOL_API_VERSION: &str = "0.1.0";
 /// MCP protocol revision used by the Phase 0 stdio server.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Default Core safety budget for one external batch.
-pub const DEFAULT_MAX_BATCH_SIZE: usize = 64;
-/// Bounded aggregate history budget, independent of each 64-command transaction.
+pub const DEFAULT_MAX_BATCH_SIZE: usize = 4096;
+/// Bounded aggregate history budget, configured independently of each transaction.
 pub const DEFAULT_MAX_HISTORY_SIZE: usize = 4096;
 
 /// Machine-readable Tool API error categories.
@@ -1039,6 +1039,70 @@ impl ToolApi {
         requested: Option<SampleRange>,
     ) -> ToolResult<AnalyzeAudioResult> {
         let snapshot = self.snapshot()?;
+        self.analyze_audio_from_snapshot(&snapshot, target, kind, requested, None)
+    }
+
+    /// Measures up to 32 targets from one immutable revision in input order.
+    /// At most two analyses run simultaneously (192 MB maximum stereo PCM,
+    /// plus bounded graph/DSP state). Single-target analysis is unchanged.
+    pub fn analyze_audio_bulk(
+        &self,
+        targets: Vec<AnalysisTarget>,
+        kind: AnalysisKind,
+        range: Option<SampleRange>,
+    ) -> ToolResult<AnalyzeAudioBulkResult> {
+        use float_engine::offline_batch::{self, BatchError};
+        if targets.is_empty() || targets.len() > 32 {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "Expected 1..=32 analysis targets.",
+            ));
+        }
+        let (snapshot, renderer) = self
+            .service
+            .offline_snapshot()
+            .map_err(map_service_thread_error)?;
+        let (results, peak_active_analyses) = offline_batch::ordered_map(
+            &targets,
+            offline_batch::worker_limit(targets.len()),
+            &std::sync::atomic::AtomicBool::new(false),
+            |_, target| {
+                self.analyze_audio_from_snapshot(&snapshot, *target, kind, range, Some(&renderer))
+            },
+        )
+        .map_err(|error| match error {
+            BatchError::Failed(error) => error,
+            BatchError::Cancelled | BatchError::WorkerUnavailable => ToolError::new(
+                ToolErrorCode::Internal,
+                "Offline analysis worker unavailable.",
+            ),
+        })?;
+        Ok(AnalyzeAudioBulkResult {
+            revision: snapshot.revision().get(),
+            peak_active_analyses,
+            results,
+        })
+    }
+
+    fn analyze_audio_from_snapshot(
+        &self,
+        snapshot: &float_engine::EngineSnapshot,
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+        requested: Option<SampleRange>,
+        renderer: Option<&float_engine::OfflineSnapshotRenderer>,
+    ) -> ToolResult<AnalyzeAudioResult> {
+        let render_project = |project: Project, range: SampleRange, target: Option<TrackId>| {
+            if let Some(renderer) = renderer {
+                renderer
+                    .render_project_target(&project, range.start_sample, range.end_sample, target)
+                    .map_err(map_service_error)
+            } else {
+                self.service
+                    .render_project_target(project, range.start_sample, range.end_sample, target)
+                    .map_err(map_service_thread_error)
+            }
+        };
         let range = match requested {
             None => resolve_analysis_range(snapshot.project(), target)?,
             Some(range) => {
@@ -1075,15 +1139,11 @@ impl ToolApi {
                     float_core::TrackKind::Bus | float_core::TrackKind::Master
                 ) {
                     let is_master = track.kind() == float_core::TrackKind::Master;
-                    let render = self
-                        .service
-                        .render_project_target(
-                            snapshot.project().clone(),
-                            range.start_sample,
-                            range.end_sample,
-                            (!is_master).then_some(track_id),
-                        )
-                        .map_err(map_service_thread_error)?;
+                    let render = render_project(
+                        snapshot.project().clone(),
+                        range,
+                        (!is_master).then_some(track_id),
+                    )?;
                     (
                         render,
                         (!is_master).then_some(track_id),
@@ -1095,12 +1155,17 @@ impl ToolApi {
                     )
                 } else {
                     let batch = track_isolation_batch(snapshot.project(), track_id)?;
-                    let project =
-                        self.draft_project_from_snapshot(&snapshot, batch, self.policy.clone())?;
-                    let render = self
-                        .service
-                        .render_project(project, range.start_sample, range.end_sample)
-                        .map_err(map_service_thread_error)?;
+                    // Isolation only proposes changes on a detached snapshot; it must
+                    // not inherit (or change) the live caller's edit permission.
+                    let project = self.draft_project_from_snapshot(
+                        snapshot,
+                        batch,
+                        CommandPolicy::for_level(
+                            PermissionLevel::ProposeOnly,
+                            DEFAULT_MAX_BATCH_SIZE,
+                        ),
+                    )?;
+                    let render = render_project(project, range, None)?;
                     (render, Some(track_id), AnalysisRenderScope::IsolatedTrack)
                 }
             }
@@ -1111,27 +1176,18 @@ impl ToolApi {
                     .ok_or_else(|| not_found("clip", json!(clip_id)))?;
                 let batch = clip_isolation_batch(snapshot.project(), track_id, clip_id)?;
                 let project = self.draft_project_from_snapshot(
-                    &snapshot,
+                    snapshot,
                     batch,
                     CommandPolicy::for_level(
                         PermissionLevel::ExecuteDestructiveRequiresConfirm,
                         DEFAULT_MAX_BATCH_SIZE,
                     ),
                 )?;
-                let render = self
-                    .service
-                    .render_project(project, range.start_sample, range.end_sample)
-                    .map_err(map_service_thread_error)?;
+                let render = render_project(project, range, None)?;
                 (render, Some(track_id), AnalysisRenderScope::IsolatedClip)
             }
             AnalysisTarget::Range { .. } => (
-                self.service
-                    .render_project(
-                        snapshot.project().clone(),
-                        range.start_sample,
-                        range.end_sample,
-                    )
-                    .map_err(map_service_thread_error)?,
+                render_project(snapshot.project().clone(), range, None)?,
                 None,
                 AnalysisRenderScope::ProjectMix,
             ),
@@ -4419,6 +4475,17 @@ pub struct AnalyzeAudioResult {
     pub analysis: AnalysisSummary,
 }
 
+/// Ordered measurements from one immutable project revision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AnalyzeAudioBulkResult {
+    /// Committed revision used by every result.
+    pub revision: u64,
+    /// Observed concurrently executing analysis operations, not CPU/thread capacity.
+    pub peak_active_analyses: usize,
+    /// Measurements in exactly the caller's target order.
+    pub results: Vec<AnalyzeAudioResult>,
+}
+
 /// Signal scope used by `analyze_audio` after resolving its target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -6409,6 +6476,73 @@ mod tests {
     }
 
     #[test]
+    fn bulk_analysis_matches_serial_and_preserves_order_and_revision() {
+        let (service, _) = test_api_with_drafts(DraftStore::default());
+        let api = ToolApi::new(service, "bulk-read-only", PermissionLevel::ReadOnly, None);
+        let targets = vec![
+            AnalysisTarget::Range {
+                range: SampleRange {
+                    start_sample: 0,
+                    end_sample: 256,
+                },
+            },
+            AnalysisTarget::Range {
+                range: SampleRange {
+                    start_sample: 32,
+                    end_sample: 128,
+                },
+            },
+        ];
+        let serial = targets
+            .iter()
+            .map(|target| api.analyze_audio(*target, AnalysisKind::Full).unwrap())
+            .collect::<Vec<_>>();
+        let bulk = api
+            .analyze_audio_bulk(targets.clone(), AnalysisKind::Full, None)
+            .unwrap();
+        assert_eq!(bulk.results, serial);
+        assert_eq!(bulk.revision, 0);
+        assert!((1..=2).contains(&bulk.peak_active_analyses));
+        let wire = api
+            .agent_call(
+                "analyze_audio_bulk",
+                json!({"targets": targets, "kind":"full"}),
+            )
+            .unwrap();
+        assert_eq!(wire["results"][0]["range"]["end_sample"], 256);
+        assert!(
+            api.analyze_audio_bulk(vec![targets[0]; 33], AnalysisKind::Full, None)
+                .is_err()
+        );
+        assert!(
+            api.agent_call(
+                "analyze_audio_bulk",
+                json!({"targets": targets, "kind": "full", "extra": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            api.analyze_audio_bulk(
+                vec![AnalysisTarget::Track {
+                    track_id: TrackId::from_uuid(test_uuid(999999))
+                }],
+                AnalysisKind::Full,
+                None
+            )
+            .is_err()
+        );
+        // A failed item must release the batch admission lease.
+        assert!(
+            api.analyze_audio_bulk(vec![targets[0]], AnalysisKind::Full, None)
+                .is_ok()
+        );
+        assert!(
+            api.analyze_audio_bulk(Vec::new(), AnalysisKind::Full, None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn analysis_and_preview_report_the_revision_used_for_rendering() {
         let (_service, api) = test_api_with_drafts(DraftStore::default());
         let analysis = api
@@ -6488,6 +6622,7 @@ mod tests {
                 latency_clamped: true,
                 raw_latency: 5000,
                 underruns: 42,
+                latency_replan_required: false,
             },
             PluginHealthSnapshot {
                 instance_id: instance,
@@ -6496,6 +6631,7 @@ mod tests {
                 latency_clamped: false,
                 raw_latency: 0,
                 underruns: 0,
+                latency_replan_required: false,
             },
         ];
 
@@ -6638,6 +6774,7 @@ mod tests {
             latency_clamped: true,
             raw_latency: 5000,
             underruns: 0,
+            latency_replan_required: false,
         }];
 
         let fidelity = preview_fidelity_with_health(&[], &health);

@@ -26,6 +26,8 @@ use float_core::{
 /// Stable semantic node identity. UUID-backed project identities remain unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeId {
+    /// Explicit silent audio source for a MIDI track awaiting its instrument.
+    Silence(TrackId),
     /// Source belonging to one project track.
     Source(TrackId),
     /// A persisted processor instance.
@@ -169,7 +171,8 @@ pub struct ProcessorModel {
     pub state_ref: Option<float_core::StateBlobRef>,
     /// Optional media references indexed by plugin media slot.
     pub media_slots: Vec<Option<float_core::MediaId>>,
-    /// Whether processing is enabled in the project.
+    /// Whether processing is enabled in the project. Disabling does not erase
+    /// declared latency: executors admitting bypass must provide its dry delay.
     pub enabled: bool,
     /// Plugin-reported intrinsic latency in sample frames.
     pub reported_latency_frames: u64,
@@ -350,6 +353,23 @@ pub fn lower_project(
     caps: &HashMap<InstanceId, InstanceCaps>,
     capacity: Capacity,
 ) -> Result<GraphIr, LowerError> {
+    lower_project_with_port_routes(project, caps, capacity, None)
+}
+
+/// Lowers a project whose plugin port routes were already resolved by the shared
+/// production route compiler.
+///
+/// With `admitted_port_sends`, a send that names a plugin bus is lowered only
+/// when its index in `project.mixer().sends()` is admitted; the compiler drops
+/// the others with `plugin_bus_route_unavailable`, so the semantic graph omits
+/// them too. Admitted routes keep the compiler's mono/stereo channel adaptation
+/// instead of requiring equal channel counts. Ordinary sends are unaffected.
+pub(crate) fn lower_project_with_port_routes(
+    project: &Project,
+    caps: &HashMap<InstanceId, InstanceCaps>,
+    capacity: Capacity,
+    admitted_port_sends: Option<&HashSet<usize>>,
+) -> Result<GraphIr, LowerError> {
     if let SampleFormat::Unsupported(tag) = capacity.sample_format {
         return Err(LowerError::UnsupportedSampleFormat(tag));
     }
@@ -403,13 +423,11 @@ pub fn lower_project(
         let gp = NodeId::GainPan(track.id());
         let pre = NodeId::PreFaderTap(track.id());
         let post = NodeId::PostFaderTap(track.id());
-        let instrument = if track.kind() == TrackKind::Midi {
-            let fx = track
-                .chain()
-                .first()
-                .ok_or(LowerError::UnsupportedSemantic(
-                    "MIDI track has no instrument",
-                ))?;
+        let instrument = if let Some(fx) = track
+            .chain()
+            .first()
+            .filter(|_| track.kind() == TrackKind::Midi)
+        {
             if !fx.plugin_id().is_instrument()
                 && !caps
                     .get(&fx.id())
@@ -451,6 +469,12 @@ pub fn lower_project(
                     pre_fader_requested: None,
                 });
                 edges.push(edge(instrument_node, mix, Tap::Main, 0.0, true, false));
+            } else if track.kind() == TrackKind::Midi {
+                // Keep the event source (and its clips) but never wire its event
+                // stream into an audio mix. Choosing an instrument is a later edit.
+                let silence = NodeId::Silence(track.id());
+                nodes.push(silence);
+                edges.push(edge(silence, mix, Tap::Main, 0.0, true, false));
             } else {
                 edges.push(edge(source, mix, Tap::Main, 0.0, true, false));
             }
@@ -496,7 +520,12 @@ pub fn lower_project(
             track.mute(),
         ));
     }
-    for send in project.mixer().sends() {
+    for (send_index, send) in project.mixer().sends().iter().enumerate() {
+        let port_route = send.source_output.is_some() || send.destination_input.is_some();
+        if port_route && admitted_port_sends.is_some_and(|admitted| !admitted.contains(&send_index))
+        {
+            continue;
+        }
         if !tracks.contains_key(&send.source) {
             return Err(LowerError::UnknownTrack(send.source));
         }
@@ -530,7 +559,7 @@ pub fn lower_project(
         let destination_channels = destination
             .map(|(instance, bus)| caps[&instance].input_channels[&bus])
             .unwrap_or(2);
-        if source_channels != destination_channels {
+        if source_channels != destination_channels && admitted_port_sends.is_none() {
             return Err(LowerError::ChannelMismatch {
                 source_channels,
                 destination_channels,

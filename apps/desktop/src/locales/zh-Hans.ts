@@ -391,6 +391,7 @@ export const zhHans: Record<MessageKey, string> = {
   "effect.preamp.description": "干净或模拟风格的输入级，可调输入/输出增益与驱动。",
   "effect.preamp.mode.clean": "干净",
   "effect.preamp.mode.analog": "模拟",
+  "effect.preamp.cleanHint": "保留驱动值，仅在模拟模式下生效。",
   "synth.title": "Float Synth",
   "synth.waveform": "波形",
   "synth.waveform.sine": "正弦波",

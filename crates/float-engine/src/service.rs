@@ -345,6 +345,9 @@ impl ExportArtifactFile {
 pub struct ExportArtifactProvenance {
     /// Manifest schema version.
     pub schema_version: u16,
+    /// Observed peak concurrently executing offline items (not configured capacity).
+    #[serde(default)]
+    pub peak_active_workers: usize,
     /// Unique identifier assigned before the render starts.
     pub job_id: String,
     /// Exact project identity captured with the rendered snapshot.
@@ -1913,6 +1916,7 @@ pub struct EngineService {
     export_active: Arc<AtomicBool>,
     export_cancel: Arc<AtomicBool>,
     offline_graph: Arc<Mutex<Option<OfflineGraphCache>>>,
+    bulk_analysis_active: Arc<AtomicBool>,
     /// Only populated while an async capture is pending; monotonically records
     /// touched instances, including A→B→A, without penalizing arrangement edits.
     capture_touched_instances: Option<std::collections::HashSet<InstanceId>>,
@@ -1924,6 +1928,45 @@ pub struct EngineService {
     capture_test_next: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
     #[cfg(test)]
     capture_test_current: Option<Arc<crate::plugin_capture::TestCaptureJob>>,
+}
+
+use crate::offline_batch;
+
+/// Immutable offline compiler/media inputs captured at one Service boundary.
+/// Each call creates independent mutable DSP and foreign plug-in child state.
+pub struct OfflineSnapshotRenderer {
+    compiler: GraphCompiler,
+    media: PlaybackMedia,
+    generation: u64,
+    batch_active: Arc<AtomicBool>,
+}
+
+impl Drop for OfflineSnapshotRenderer {
+    fn drop(&mut self) {
+        self.batch_active.store(false, Ordering::Release);
+    }
+}
+
+impl OfflineSnapshotRenderer {
+    /// Renders a caller-isolated project using the captured media and compiler.
+    pub fn render_project_target(
+        &self,
+        project: &Project,
+        start_sample: u64,
+        end_sample: u64,
+        master_sum_target: Option<TrackId>,
+    ) -> Result<OfflineRender, EngineServiceError> {
+        render_project_snapshot(
+            &Mutex::new(None),
+            &self.compiler,
+            project,
+            &self.media,
+            self.generation,
+            start_sample,
+            end_sample,
+            master_sum_target,
+        )
+    }
 }
 
 struct OfflineGraphCache {
@@ -1996,6 +2039,7 @@ fn prepare_offline_processors(
             (inputs, outputs)
         })
         .collect::<Vec<_>>();
+    let mut abandoned = vec![false; pending.len()];
     let started = Instant::now();
     let mut next_block = started;
     // Children whose file-read and CPU counters are readable extend the
@@ -2031,18 +2075,38 @@ fn prepare_offline_processors(
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
-        for ((instance, chain), (inputs, outputs)) in pending.iter().zip(&mut buffers) {
+        for (((instance, chain), (inputs, outputs)), abandoned) in
+            pending.iter().zip(&mut buffers).zip(&mut abandoned)
+        {
             if cancelled.load(Ordering::Acquire) {
                 return Err(EngineServiceError::ExportCancelled);
             }
+            if *abandoned {
+                continue;
+            }
+            // Music keeps a bypassed instance running with its wet output
+            // discarded; Legacy never runs it. Its failure therefore must not
+            // stop a render Legacy completes: stop warming it instead.
+            let discarded = graph.processor_output_discarded(*instance);
             if chain.health() != float_plugin_sandbox::PluginHealth::Available {
+                if discarded {
+                    *abandoned = true;
+                    continue;
+                }
                 return Err(EngineServiceError::OfflinePluginNotReady(*instance));
             }
             // Only silent buses; no project MIDI/automation, note chasing or
             // timeline advance. Child main threads keep pumping independently.
-            chain
+            if chain
                 .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
-                .map_err(|_| EngineServiceError::OfflinePluginProcessingFailed(*instance))?;
+                .is_err()
+            {
+                if discarded {
+                    *abandoned = true;
+                    continue;
+                }
+                return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
+            }
         }
         next_block += Duration::from_secs_f64(frames as f64 / f64::from(sample_rate));
         // Never catch up in a burst after a slow vendor call.
@@ -2068,9 +2132,11 @@ fn prepare_offline_processors(
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
         }
-        chain
-            .rebase_offline_render_after_warmup()
-            .map_err(|_| EngineServiceError::OfflinePluginNotReady(*instance))?;
+        if chain.rebase_offline_render_after_warmup().is_err()
+            && !graph.processor_output_discarded(*instance)
+        {
+            return Err(EngineServiceError::OfflinePluginNotReady(*instance));
+        }
     }
     // Retain actual Arcs, not pointer addresses which could be recycled. State/
     // parameter changes creating a new child require a fresh settling phase.
@@ -2262,6 +2328,21 @@ fn with_offline_graph_cancellable<T>(
     entry.graph.add_offline_loading_warnings(&instances);
     render(&entry.graph)
 }
+
+fn stem_render_project(project: &Project, track: &float_core::Track) -> (Project, Option<TrackId>) {
+    let mut isolated = project.clone();
+    let is_bus = track.kind() == float_core::TrackKind::Bus;
+    for candidate in isolated.tracks_mut() {
+        // Bus selects its full upstream return at the master input. Source
+        // stems retain established solo + sends + master-FX behavior.
+        candidate.set_solo(!is_bus && candidate.id() == track.id());
+    }
+    (isolated, is_bus.then_some(track.id()))
+}
+
+#[cfg(test)]
+#[path = "offline_batch_service_tests.rs"]
+mod offline_batch_service_tests;
 
 enum OfflineRenderResponse {
     Render(mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>),
@@ -2597,6 +2678,7 @@ impl EngineService {
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
             offline_graph: Arc::new(Mutex::new(None)),
+            bulk_analysis_active: Arc::new(AtomicBool::new(false)),
             capture_touched_instances: None,
             capture_outcome_sequence: 0,
             plugin_editor_epochs: PluginEditorEpochs::default(),
@@ -2818,6 +2900,7 @@ impl EngineService {
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
             offline_graph: Arc::new(Mutex::new(None)),
+            bulk_analysis_active: Arc::new(AtomicBool::new(false)),
             capture_touched_instances: None,
             capture_outcome_sequence: 0,
             plugin_editor_epochs: PluginEditorEpochs::default(),
@@ -3139,6 +3222,15 @@ impl EngineService {
         self.runtime.take_rt_processor()
     }
 
+    /// Detaches the RT processor with `config` and the automatic live callback budget.
+    #[cfg(test)]
+    pub(crate) fn take_rt_processor_with_live_budget_pool(
+        &mut self,
+        config: WorkerPoolConfig,
+    ) -> Option<RtProcessor> {
+        self.runtime.take_rt_processor_with_live_budget_pool(config)
+    }
+
     /// Detaches the one RT processor with an opt-in deadline-aware worker pool.
     pub fn take_rt_processor_with_worker_pool(
         &mut self,
@@ -3188,7 +3280,7 @@ impl EngineService {
         parameter: &str,
         value: f64,
     ) -> bool {
-        if self.strict_supported_profile {
+        if self.strict_supported_profile && !self.compiler.is_music_making_profile() {
             return false;
         }
         let Some(effect) = self
@@ -3220,7 +3312,9 @@ impl EngineService {
         value: f64,
         end: bool,
     ) -> Result<bool, EngineServiceError> {
-        if self.strict_supported_profile || !value.is_finite() {
+        if (self.strict_supported_profile && !self.compiler.is_music_making_profile())
+            || !value.is_finite()
+        {
             return Ok(false);
         }
         let project = self.bus.project();
@@ -3368,6 +3462,12 @@ impl EngineService {
                 }
             }
         };
+        if self.compiler.is_music_making_profile() {
+            return Ok(self.runtime.publish_music_automation_event(BlockEvent {
+                sample_offset: 0,
+                event,
+            })?);
+        }
         self.runtime.event_sender().send(
             1,
             BlockEvent {
@@ -3970,9 +4070,42 @@ impl EngineService {
         Ok(())
     }
 
+    /// Re-plans PDC after a Music plug-in's latency moved since compilation.
+    ///
+    /// Legacy updates its delay plan in place when plug-in health is polled.
+    /// Music's prepared semantic plan is immutable (and the shared staged
+    /// renderer isolates a stage whose latency differs from its plan), so the
+    /// unchanged project is recompiled reusing every live instance and published
+    /// at the next callback boundary. No project state, history or capture is
+    /// written. Returns whether a re-planned graph was published.
+    pub fn replan_music_latency_if_needed(&mut self) -> Result<bool, EngineServiceError> {
+        if !self.compiler.is_music_making_profile()
+            || !self
+                .runtime
+                .plugin_health()
+                .iter()
+                .any(|health| health.latency_replan_required)
+        {
+            return Ok(false);
+        }
+        let project = self.bus.project().clone();
+        let publication = self.runtime.begin_publication(&project)?;
+        let pool = self.runtime.publication_pool(&publication, &project);
+        let graph =
+            self.compiler
+                .compile_reusing(&project, &self.media, self.next_generation, &pool)?;
+        Self::register_graph_instruments(&mut self.bus, &project, &graph);
+        self.runtime.publish_reserved(publication, graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(true)
+    }
+
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
     pub fn preview_track_param(&self, track: TrackId, value: &TrackParam) -> bool {
-        if self.strict_supported_profile {
+        if self.strict_supported_profile
+            && (!self.compiler.is_music_making_profile()
+                || !matches!(value, TrackParam::Volume(_) | TrackParam::Pan(_)))
+        {
             return false;
         }
         if let TrackParam::Volume(volume) = value
@@ -4389,6 +4522,7 @@ impl EngineService {
             .map_err(EngineServiceError::ExportPublication)?;
         let initial_artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id: project.meta().project_id(),
             project_sample_rate_hz: project.meta().sample_rate(),
@@ -4427,6 +4561,13 @@ impl EngineService {
         self.export_cancel.store(false, Ordering::Release);
 
         thread::spawn(move || {
+            let progress_sink = Mutex::new(progress_callback);
+            let progress_callback = |progress| {
+                let callback = progress_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                callback(progress);
+            };
             let mut publication =
                 match StemExportPublication::new_for_recovery_id(&config.output_path, &job_id) {
                     Ok(publication) => publication,
@@ -4446,6 +4587,7 @@ impl EngineService {
                     }
                 };
             let result = (|| -> Result<ExportProgress, EngineServiceError> {
+                let mut peak_active_workers = 1;
                 let mut export_warnings = Vec::new();
                 let mut export_readiness_notes = Vec::new();
                 let mut rendered_project_frames = 0_u64;
@@ -4473,27 +4615,10 @@ impl EngineService {
                         .collect::<Vec<_>>();
 
                     let total_tracks = tracks_to_export.len();
+                    let mut jobs = Vec::with_capacity(total_tracks);
                     for (track_idx, track) in tracks_to_export.iter().enumerate() {
                         let track_name = track.name();
                         let track_id = track.id();
-
-                        let mut solo_project = project.clone();
-                        let master_sum_target = if track.kind() == float_core::TrackKind::Bus {
-                            // A bus stem processes the full upstream graph, then selects this
-                            // bus return at the master input. Bus solo flags do not mute source
-                            // tracks in the live mixer, and must not change that behavior here.
-                            for t in solo_project.tracks_mut() {
-                                t.set_solo(false);
-                            }
-                            Some(track_id)
-                        } else {
-                            // Preserve the established source-track solo/send/master-FX stem
-                            // semantics for audio and MIDI tracks.
-                            for t in solo_project.tracks_mut() {
-                                t.set_solo(t.id() == track_id);
-                            }
-                            None
-                        };
 
                         let sanitized_track = track_name
                             .chars()
@@ -4527,22 +4652,70 @@ impl EngineService {
                         let destination = publication.files.last().unwrap().destination.clone();
                         output_files.push((track_output_path.clone(), destination, Some(track_id)));
 
-                        let render_result = render_export_graph(
-                            &offline_graph,
-                            &compiler,
-                            &solo_project,
-                            &media,
-                            next_generation,
-                            export_render_request(start_sample, selected_end_sample, tail_frames)?,
-                            &config,
-                            &track_output_path,
-                            track_idx as f32 / total_tracks as f32,
-                            1.0 / total_tracks as f32,
-                            Some(track_name),
-                            master_sum_target,
-                            &progress_with_job,
-                            &export_cancel,
-                        )?;
+                        jobs.push((track_id, track_output_path, track_name.to_owned()));
+                    }
+                    let completed = Mutex::new(0);
+                    let (results, active_workers) = offline_batch::ordered_map(
+                        &jobs,
+                        offline_batch::worker_limit(total_tracks),
+                        &export_cancel,
+                        |_, (track_id, track_output_path, track_name)| {
+                            // Isolate only admitted work: queue descriptors are small, so
+                            // at most two isolated rendering jobs exist regardless of stem count.
+                            let track = project
+                                .track(*track_id)
+                                .expect("captured stem track exists");
+                            let (solo_project, master_sum_target) =
+                                stem_render_project(&project, track);
+                            // A fresh session per item, including foreign children. Sharing a
+                            // cached graph/pool here would share mutable plug-in state.
+                            let cache = Mutex::new(None);
+                            let result = render_export_graph(
+                                &cache,
+                                &compiler,
+                                &solo_project,
+                                &media,
+                                next_generation,
+                                export_render_request(
+                                    start_sample,
+                                    selected_end_sample,
+                                    tail_frames,
+                                )?,
+                                &config,
+                                track_output_path,
+                                0.0,
+                                1.0,
+                                Some(track_name),
+                                master_sum_target,
+                                &|_| {},
+                                &export_cancel,
+                            )?;
+                            let mut done = completed
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *done += 1;
+                            progress_with_job(ExportProgress {
+                                progress: *done as f32 / total_tracks as f32,
+                                current_track: Some(track_name.clone()),
+                                error: None,
+                                done: false,
+                                warnings: Vec::new(),
+                                readiness_notes: Vec::new(),
+                                degraded: false,
+                                artifact: None,
+                            });
+                            Ok(result)
+                        },
+                    )
+                    .map_err(|error| match error {
+                        offline_batch::BatchError::Failed(error) => error,
+                        offline_batch::BatchError::Cancelled => EngineServiceError::ExportCancelled,
+                        offline_batch::BatchError::WorkerUnavailable => {
+                            EngineServiceError::OfflineRenderWorkerUnavailable
+                        }
+                    })?;
+                    peak_active_workers = active_workers;
+                    for render_result in results {
                         export_warnings.extend(render_result.warnings);
                         export_readiness_notes.extend(render_result.readiness_notes);
                         rendered_project_frames = rendered_project_frames
@@ -4617,6 +4790,7 @@ impl EngineService {
 
                 let mut completed_artifact = initial_artifact.clone();
                 completed_artifact.rendered_project_frames = rendered_project_frames;
+                completed_artifact.peak_active_workers = peak_active_workers;
                 export_warnings.sort();
                 export_warnings.dedup();
                 export_readiness_notes.sort();
@@ -5247,6 +5421,11 @@ impl EngineService {
     /// Runs deferred graph reclamation from the Service thread.
     pub fn collect_retired(&mut self) {
         self.runtime.collect_retired();
+    }
+
+    /// Reports publication and callback adoption, including a deferred sandbox barrier.
+    pub fn activation_status(&self) -> crate::runtime::ActivationStatus {
+        self.runtime.activation_status()
     }
 
     /// Returns current graph publication/reclamation counters.
@@ -6025,6 +6204,7 @@ mod export_artifact_provenance_tests {
         );
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id,
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6091,6 +6271,7 @@ mod export_artifact_provenance_tests {
         assert!(ensure_manifest_destination_available(&sidecar).is_err());
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id,
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6129,6 +6310,7 @@ mod export_artifact_provenance_tests {
         let job_id = uuid::Uuid::new_v4().to_string();
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6288,6 +6470,7 @@ mod export_artifact_provenance_tests {
         std::fs::write(&sidecar, b"foreign manifest").unwrap();
         let provenance = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id,
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::nil()),
             project_sample_rate_hz: 48_000,
@@ -6328,6 +6511,7 @@ mod export_artifact_provenance_tests {
         let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::nil());
         let artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: first,
             project_id,
             project_sample_rate_hz: 48_000,
@@ -6367,6 +6551,7 @@ mod export_artifact_provenance_tests {
         let job_id = uuid::Uuid::new_v4().to_string();
         let artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id: float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
             project_sample_rate_hz: 48_000,
@@ -6489,6 +6674,7 @@ mod export_artifact_provenance_tests {
         let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0x8118));
         let mut artifact = ExportArtifactProvenance {
             schema_version: 1,
+            peak_active_workers: 0,
             job_id: job_id.clone(),
             project_id,
             project_sample_rate_hz: 48_000,
@@ -7890,8 +8076,8 @@ mod offline_graph_cache_tests {
                     tail_seconds: 0.0,
                 },
                 Box::new(move |progress| {
-                    // The first stem has finished staging when the second starts.
-                    if progress.current_track.as_deref() == Some("Second") {
+                    // Cancel at the first completed item regardless of scheduling order.
+                    if progress.current_track.is_some() {
                         cancelled.store(true, Ordering::Release);
                     }
                     let _ = sender.send(progress);
@@ -7901,7 +8087,7 @@ mod offline_graph_cache_tests {
         let mut first_completed = false;
         loop {
             let progress = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
-            if progress.current_track.as_deref() == Some("First") && progress.progress == 0.5 {
+            if progress.current_track.is_some() && progress.progress == 0.5 {
                 first_completed = true;
             }
             if progress.done {
@@ -10441,6 +10627,10 @@ enum ServiceRequest {
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
+    OfflineSnapshot {
+        response:
+            mpsc::SyncSender<Result<(EngineSnapshot, OfflineSnapshotRenderer), EngineServiceError>>,
+    },
     QueryPluginBusLayouts {
         response: mpsc::SyncSender<PluginBusLayoutSnapshot>,
     },
@@ -10855,6 +11045,20 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Captures project/revision/health and immutable render inputs atomically.
+    pub fn offline_snapshot(
+        &self,
+    ) -> Result<(EngineSnapshot, OfflineSnapshotRenderer), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::OfflineSnapshot { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?
+            .map_err(EngineServiceThreadError::Service)
     }
 
     /// Returns one atomic project/live-graph plug-in bus layout snapshot.
@@ -12311,11 +12515,21 @@ fn service_thread_loop(
     let mut pending_capture = None;
     let mut project_edits_frozen = false;
     let mut project_writes_sealed = false;
+    let mut latency_checked = Instant::now();
     loop {
         if let Some(result) = capture_worker.poll()
             && let Some(pending) = pending_capture.take()
         {
             finish_plugin_capture(&mut service, pending, result);
+        }
+        // Music re-plans a moved plug-in latency at a publication boundary, at
+        // most twice a second, and never during a capture or handoff freeze.
+        if !project_edits_frozen
+            && pending_capture.is_none()
+            && latency_checked.elapsed() >= Duration::from_millis(500)
+        {
+            latency_checked = Instant::now();
+            let _ = service.replan_music_latency_if_needed();
         }
         let request = match requests.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => request,
@@ -12368,6 +12582,19 @@ fn service_thread_loop(
             }
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
+            }
+            ServiceRequest::OfflineSnapshot { response } => {
+                if service.bulk_analysis_active.swap(true, Ordering::AcqRel) {
+                    let _ = response.send(Err(EngineServiceError::OfflineRenderBusy));
+                    continue;
+                }
+                let renderer = OfflineSnapshotRenderer {
+                    compiler: service.compiler.clone(),
+                    media: service.media.clone(),
+                    generation: service.next_generation,
+                    batch_active: Arc::clone(&service.bulk_analysis_active),
+                };
+                let _ = response.send(Ok((service.snapshot(), renderer)));
             }
             ServiceRequest::QueryPluginBusLayouts { response } => {
                 let _ = response.send(service.plugin_bus_layout_snapshot());

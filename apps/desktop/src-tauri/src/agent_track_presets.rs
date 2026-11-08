@@ -1832,8 +1832,156 @@ mod tests {
     }
 
     #[test]
-    fn track_preset_loads_across_projects_and_rejects_stale_or_blocked_loads_atomically() {
+    fn default_music_ordinary_send_preset_and_template_preserve_the_current_project() {
         use crate::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
+        use float_core::{
+            AddTrack, ApplyContext, Batch, Command, Db, TrackId, TrackKind, UpsertSend,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let boot = |name: &str| {
+            boot_runtime(
+                &BootOptions {
+                    project_dir: root.path().join(name),
+                    force_new: true,
+                    app_version: "music-preset-test".into(),
+                    config_dir: config.clone(),
+                    work_root: root.path().join("work"),
+                    audio: crate::AudioMode::Null,
+                    plugin_catalog: None,
+                },
+                &NonInteractivePrompter::default(),
+            )
+            .unwrap()
+        };
+        let source = boot("source");
+        let target = boot("target");
+        let created = source.facade.agent_call("create_midi_part".into(), serde_json::json!({
+            "name": "Supported synth", "instrument": "Float Synth", "bars": "1-1", "notes": "1:1 C4 1"
+        })).unwrap();
+        let track: TrackId =
+            serde_json::from_value(created["created"]["track_id"].clone()).unwrap();
+        source
+            .facade
+            .agent_call(
+                "add_effect".into(),
+                serde_json::json!({"track": track, "effect": "reverb"}),
+            )
+            .unwrap();
+        let bus = TrackId::from_uuid(Uuid::new_v4());
+        source
+            .facade
+            .apply_batch(Batch::new(
+                "ordinary send",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: bus,
+                        kind: TrackKind::Bus,
+                        name: "Bus".into(),
+                    }),
+                    Command::UpsertSend(UpsertSend {
+                        source: track,
+                        destination: bus,
+                        gain: Db::UNITY,
+                        enabled: true,
+                        pre_fader: false,
+                        source_output: None,
+                        destination_input: None,
+                    }),
+                ],
+            ))
+            .unwrap();
+        let before = source.facade.project_snapshot().unwrap();
+        assert_eq!(
+            before
+                .0
+                .tracks()
+                .iter()
+                .filter(|t| t.kind() == TrackKind::Master)
+                .count(),
+            1
+        );
+        let context = ApplyContext::execute(
+            float_core::Actor::AI {
+                session_id: Uuid::new_v4().to_string(),
+            },
+            float_core::Timestamp::new(1),
+            float_core::CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 64),
+        );
+        let saved = save_track_preset(
+            &source.facade,
+            &config,
+            SaveArgs {
+                track_id: track,
+                name: "Supported send".into(),
+                expected_revision: before.1.get(),
+            },
+            context.clone(),
+        )
+        .unwrap();
+        assert_eq!(saved["send_bus_count"], 1);
+        let entries = source.runtime.catalog.snapshot().plugins;
+        let revision = target.facade.project_snapshot().unwrap().1.get();
+        let loaded = load_track_preset(
+            &target.facade,
+            &entries,
+            &config,
+            decode(
+                serde_json::json!({"preset_id": saved["preset_id"], "expected_revision": revision}),
+            )
+            .unwrap(),
+            context.clone(),
+        )
+        .unwrap();
+        let loaded_id: TrackId = serde_json::from_value(loaded["track_id"].clone()).unwrap();
+        let after = target.facade.project_snapshot().unwrap();
+        assert_eq!(after.1.get(), revision + 1);
+        let chain = after.0.track(loaded_id).unwrap().chain();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].plugin_id().id, "float.synth");
+        assert_eq!(chain[1].plugin_id().id, "float.reverb");
+        assert_ne!(
+            chain[0].id(),
+            before.0.track(track).unwrap().chain()[0].id()
+        );
+        let sends = after.0.mixer().sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].source, loaded_id);
+        assert_ne!(sends[0].destination, bus);
+        assert_eq!(
+            after.0.track(sends[0].destination).unwrap().kind(),
+            TrackKind::Bus
+        );
+        assert!(sends[0].source_output.is_none());
+        assert!(sends[0].destination_input.is_none());
+        assert!(load_track_preset(&target.facade, &entries, &config,
+            decode(serde_json::json!({"preset_id": saved["preset_id"], "expected_revision": revision})).unwrap(), context).is_err());
+        assert_eq!(target.facade.project_snapshot().unwrap(), after);
+        let path = source.facade.project_dir().to_path_buf();
+        let template_count = float_tools::list_project_templates(&config).unwrap().len();
+        let template = crate::commands::save_template_snapshot(
+            &source.runtime,
+            &config,
+            "Supported Music",
+            "ordinary send",
+        )
+        .unwrap();
+        let templates = float_tools::list_project_templates(&config).unwrap();
+        assert_eq!(templates.len(), template_count + 1);
+        assert!(
+            templates
+                .iter()
+                .any(|entry| entry.id == template.id && entry.user_created)
+        );
+        assert_eq!(source.facade.project_dir(), path);
+        assert_eq!(source.facade.project_snapshot().unwrap(), before);
+        source.runtime.shutdown().unwrap();
+        target.runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn track_preset_loads_across_projects_and_rejects_stale_or_blocked_loads_atomically() {
+        use crate::boot::{BootOptions, NonInteractivePrompter, boot_legacy_fixture};
         use crate::plugin_catalog::{PluginCatalogEntry, PluginCatalogManager};
         use float_core::{
             AddTrack, ApplyContext, Batch, Command, Db, InsertEffect, Pan, PermissionLevel,
@@ -1875,9 +2023,11 @@ mod tests {
         catalog.publish_test_catalog(entries.clone());
         let prompter = NonInteractivePrompter::default();
         let source =
-            boot_runtime(&options(root.path(), "source", catalog.clone()), &prompter).unwrap();
+            boot_legacy_fixture(&options(root.path(), "source", catalog.clone()), &prompter)
+                .unwrap();
         let target =
-            boot_runtime(&options(root.path(), "target", catalog.clone()), &prompter).unwrap();
+            boot_legacy_fixture(&options(root.path(), "target", catalog.clone()), &prompter)
+                .unwrap();
 
         let source_track = TrackId::from_uuid(Uuid::new_v4());
         let bus_track = TrackId::from_uuid(Uuid::new_v4());

@@ -96,7 +96,11 @@ pub fn work_root() -> std::path::PathBuf {
 }
 
 pub(crate) fn builtin_only_catalog(no_audio: bool, music_engine: Option<&std::ffi::OsStr>) -> bool {
-    no_audio && music_engine == Some(std::ffi::OsStr::new("1"))
+    no_audio
+        && matches!(
+            crate::engine_policy::resolve_engine(music_engine),
+            Ok(crate::engine_policy::ApplicationEngine::Music)
+        )
 }
 
 fn headless_catalog(
@@ -217,10 +221,111 @@ mod catalog_selection_tests {
     use std::ffi::OsStr;
 
     #[test]
+    fn default_no_audio_music_suppresses_scan() {
+        assert_eq!(
+            crate::engine_policy::resolve_engine(None),
+            Ok(crate::engine_policy::ApplicationEngine::Music)
+        );
+        assert!(headless_catalog(true, None).is_none());
+    }
+
+    #[test]
+    fn music_no_audio_boot_excludes_cached_foreign_plugins() {
+        const CHILD: &str = "FLOAT_TEST_MUSIC_CATALOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut failures = Vec::new();
+            for engine in [None, Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "headless::catalog_selection_tests::music_no_audio_boot_excludes_cached_foreign_plugins",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env_remove("FLOAT_MUSIC_MAKING_ENGINE");
+                if let Some(engine) = engine {
+                    child.env("FLOAT_MUSIC_MAKING_ENGINE", engine);
+                }
+                let output = child.output().unwrap();
+                if !output.status.success() {
+                    failures.push(format!(
+                        "engine={engine:?}: {}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let id = "vst3:00112233445566778899AABBCCDDEEFF";
+        std::fs::write(
+            config.join("plugin-catalog.json"),
+            serde_json::to_vec(&vec![crate::plugin_catalog::PluginCatalogEntry {
+                id: id.into(),
+                name: "Cached instrument".into(),
+                backend: float_plugin::BackendKind::Vst3,
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let scan_guard = crate::plugin_catalog::AdmissionGuard::new();
+        let index_guard = crate::loop_search::AdmissionGuard::new();
+        let engine = std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE");
+        let options = crate::boot::BootOptions {
+            project_dir: directory.path().join("project"),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: config,
+            work_root: directory.path().join("work"),
+            audio: crate::AudioMode::Null,
+            plugin_catalog: headless_catalog(true, engine.as_deref()),
+        };
+        let booted =
+            crate::boot::boot_runtime(&options, &crate::boot::NonInteractivePrompter::default())
+                .unwrap();
+        // A Music project has an explicit Master; Legacy must not be substituted.
+        assert_eq!(booted.facade.query_state().unwrap().tracks.len(), 1);
+        let snapshot = booted.runtime.catalog.snapshot();
+        let has_builtin = snapshot
+            .plugins
+            .iter()
+            .any(|p| p.id == "builtin:float.synth" && p.available && p.enabled);
+        let has_foreign = snapshot.plugins.iter().any(|p| p.id == id);
+        booted.runtime.shutdown().unwrap();
+        assert_eq!(
+            (
+                scan_guard.count(),
+                index_guard.count(),
+                has_builtin,
+                has_foreign
+            ),
+            (0, 0, true, false)
+        );
+        assert!(options.plugin_catalog.is_none());
+        assert!(matches!(options.audio, crate::AudioMode::Null));
+    }
+
+    #[test]
     fn scan_is_suppressed_only_for_no_audio_music_engine() {
         assert!(headless_catalog(true, Some(OsStr::new("1"))).is_none());
-        assert!(headless_catalog(false, Some(OsStr::new("1"))).is_some());
-        assert!(headless_catalog(true, None).is_some());
+        for engine in [None, Some(OsStr::new("1")), Some(OsStr::new("0"))] {
+            assert!(headless_catalog(false, engine).is_some());
+        }
         assert!(headless_catalog(true, Some(OsStr::new("0"))).is_some());
+        for value in ["", "invalid", " 1"] {
+            let engine = Some(OsStr::new(value));
+            assert!(crate::engine_policy::resolve_engine(engine).is_err());
+            assert!(headless_catalog(true, engine).is_some());
+        }
     }
 }

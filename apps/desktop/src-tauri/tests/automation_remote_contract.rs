@@ -50,11 +50,64 @@ fn headless_rpc_with_config(
     runtime.shutdown().unwrap();
 }
 
+// Music exposes its routing Master in the same track list as user tracks.
+fn initial_music_master(facade: &float_desktop::DesktopFacade) -> (float_core::TrackId, u64) {
+    let state = facade.query_state().unwrap();
+    assert_eq!(state.tracks.len(), 1);
+    assert_eq!(state.tracks[0].kind, float_core::TrackKind::Master);
+    assert!(state.history.is_empty());
+    (state.tracks[0].track_id, state.revision)
+}
+
+fn assert_user_tracks(
+    facade: &float_desktop::DesktopFacade,
+    master: float_core::TrackId,
+    original: uuid::Uuid,
+    expected: usize,
+) {
+    let state = facade.query_state().unwrap();
+    assert_eq!(state.tracks.len(), 1 + expected, "Master plus user tracks");
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .filter(|track| track.kind == float_core::TrackKind::Master)
+            .map(|track| track.track_id)
+            .collect::<Vec<_>>(),
+        vec![master],
+    );
+    let users: Vec<_> = state
+        .tracks
+        .iter()
+        .filter(|track| track.track_id != master)
+        .collect();
+    assert!(
+        users
+            .iter()
+            .all(|track| track.kind == float_core::TrackKind::Audio)
+    );
+    assert_eq!(
+        users
+            .iter()
+            .filter(|track| track.track_id.as_uuid() == original)
+            .count(),
+        usize::from(expected > 0)
+    );
+    let ids: std::collections::HashSet<_> =
+        state.tracks.iter().map(|track| track.track_id).collect();
+    assert_eq!(
+        ids.len(),
+        state.tracks.len(),
+        "duplication must issue fresh IDs"
+    );
+}
+
 #[test]
 fn remote_duplicate_tracks_accepts_canonical_snake_case() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
     headless_rpc(|facade, ctx| {
+        let (master, initial_revision) = initial_music_master(facade);
         let id = uuid::Uuid::new_v4();
         dispatch(
             ctx,
@@ -65,6 +118,7 @@ fn remote_duplicate_tracks_accepts_canonical_snake_case() {
         )
         .unwrap();
         let before = facade.query_state().unwrap();
+        assert_eq!(before.revision, initial_revision + 1);
         let result = dispatch(
             ctx,
             "duplicate_tracks",
@@ -74,7 +128,7 @@ fn remote_duplicate_tracks_accepts_canonical_snake_case() {
         )
         .unwrap();
         assert_eq!(result["revision"], before.revision + 1);
-        assert_eq!(facade.query_state().unwrap().tracks.len(), 2);
+        assert_user_tracks(facade, master, id, 2);
         let description = dispatch(ctx, "describe", &json!({})).unwrap();
         assert_eq!(
             description["params"]["duplicate_tracks"],
@@ -88,6 +142,7 @@ fn remote_duplicate_tracks_aliases_are_compatible_but_unambiguous_and_strict() {
     use float_desktop::automation::dispatch;
     use serde_json::{Value, json};
     headless_rpc(|facade, ctx| {
+        let (master, initial_revision) = initial_music_master(facade);
         let id = uuid::Uuid::new_v4();
         dispatch(
             ctx,
@@ -98,6 +153,7 @@ fn remote_duplicate_tracks_aliases_are_compatible_but_unambiguous_and_strict() {
         )
         .unwrap();
         let before = facade.query_state().unwrap();
+        assert_eq!(before.revision, initial_revision + 1);
         let revision = before.revision;
         let mut invalid = vec![
             json!({"track_ids":[uuid::Uuid::new_v4()],"trackIds":[id],"base_revision":revision}),
@@ -144,7 +200,7 @@ fn remote_duplicate_tracks_aliases_are_compatible_but_unambiguous_and_strict() {
             }),
         )
         .unwrap();
-        assert_eq!(facade.query_state().unwrap().tracks.len(), 3);
+        assert_user_tracks(facade, master, id, 3);
     });
 }
 
@@ -153,6 +209,7 @@ fn remote_destructive_rpc_requires_a_boolean_decision_and_false_does_not_apply()
     use float_desktop::automation::dispatch;
     use serde_json::json;
     headless_rpc(|facade, ctx| {
+        let (master, initial_revision) = initial_music_master(facade);
         let id = uuid::Uuid::new_v4();
         dispatch(
             ctx,
@@ -163,6 +220,7 @@ fn remote_destructive_rpc_requires_a_boolean_decision_and_false_does_not_apply()
         )
         .unwrap();
         let revision = facade.revision().unwrap();
+        assert_eq!(revision, initial_revision + 1);
         let original = json!({"batch":{"label":"Delete Original","commands":[
             {"kind":"delete_track","payload":{"track":id}}
         ]},"base_revision":revision});
@@ -172,7 +230,7 @@ fn remote_destructive_rpc_requires_a_boolean_decision_and_false_does_not_apply()
             params["approve"] = approve;
             assert!(dispatch(ctx, "confirm_destructive", &params).is_err());
             assert_eq!(facade.revision().unwrap(), revision);
-            assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+            assert_user_tracks(facade, master, id, 1);
         }
         let mut params = original;
         params["approve"] = json!(false);
@@ -181,14 +239,14 @@ fn remote_destructive_rpc_requires_a_boolean_decision_and_false_does_not_apply()
             json!(null)
         );
         assert_eq!(facade.revision().unwrap(), revision);
-        assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+        assert_user_tracks(facade, master, id, 1);
         params["approve"] = json!(true);
         params["base_revision"] = json!(revision - 1);
         assert!(dispatch(ctx, "confirm_destructive", &params).is_err());
         assert_eq!(facade.revision().unwrap(), revision);
         params["base_revision"] = json!(revision);
         dispatch(ctx, "confirm_destructive", &params).unwrap();
-        assert_eq!(facade.query_state().unwrap().tracks.len(), 0);
+        assert_user_tracks(facade, master, id, 0);
         assert!(dispatch(ctx, "confirm_destructive", &params).is_err());
     });
 }
@@ -199,6 +257,7 @@ fn remote_history_approval_is_boolean_and_revision_bound() {
     use serde_json::json;
     for method in ["undo", "redo"] {
         headless_rpc(|facade, ctx| {
+            let (master, initial_revision) = initial_music_master(facade);
             let id = uuid::Uuid::new_v4();
             dispatch(
                 ctx,
@@ -208,6 +267,7 @@ fn remote_history_approval_is_boolean_and_revision_bound() {
                 ]}}),
             )
             .unwrap();
+            assert_eq!(facade.revision().unwrap(), initial_revision + 1);
             if method == "redo" {
                 dispatch(ctx, "confirm_destructive", &json!({"approve":true,
                     "base_revision":facade.revision().unwrap(),
@@ -270,7 +330,7 @@ fn remote_history_approval_is_boolean_and_revision_bound() {
             )
             .unwrap();
             assert_eq!(facade.revision().unwrap(), revision + 1);
-            assert_eq!(facade.query_state().unwrap().tracks.len(), 0);
+            assert_user_tracks(facade, master, id, 0);
             assert!(
                 dispatch(
                     ctx,
