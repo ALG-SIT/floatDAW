@@ -22,14 +22,18 @@ class LocalPlatformChecksTests(unittest.TestCase):
         self.assertNotIn("==> macOS", out)
         for command in (
             "cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins",
-            "cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::"
-            "input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1",
             "cargo test -p float-desktop --lib acp::executable::tests::"
             "windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1",
             "cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1",
         ):
             with self.subTest(command=command):
                 self.assertIn("{ " + command + " }", out)
+        # Real input injection needs the signed-in desktop session, not the ssh session.
+        self.assertIn("Invoke-DesktopStep 'cargo test -p float-plugin-sandbox --lib "
+                      "native_editor::windows_computer::tests::"
+                      "input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact "
+                      "--test-threads=1'", out)
+        self.assertIn("/IT /RU", out)
         degrade = ("$env:STEINBERG_VST3_SDK_DIR = 'missing-vst3-sdk-for-degrade-test'\n"
                    "Invoke-Step 'cargo test -p float-vst3 --lib native_callback_degrade_tests::"
                    "native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact'")

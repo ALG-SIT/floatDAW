@@ -5,6 +5,8 @@
 # --windows: also run the Windows command list on a Windows host over ssh. The commit is
 #   fetched into the remote repository and checked out in a dedicated detached worktree,
 #   so the remote main checkout's branch and uncommitted files are never touched.
+#   Tests that inject real input need an interactive desktop, which an ssh session lacks;
+#   they run as a one-shot scheduled task (/IT) in the signed-in user's session.
 #
 # Usage:
 #   scripts/local_platform_checks.sh [--windows | --windows-only] [--ref REF] [--host HOST]
@@ -45,7 +47,7 @@ cd "$repo_root"
 MACOS_CHECK='cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins'
 WINDOWS_COMMANDS=(
   "$MACOS_CHECK"
-  'cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1'
+  'DESKTOP cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1'
   'cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1'
   'cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1'
   'VST3_DEGRADE cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact'
@@ -80,6 +82,10 @@ for command in "${WINDOWS_COMMANDS[@]}"; do
 Invoke-Step '$command' { $command }
 Remove-Item Env:STEINBERG_VST3_SDK_DIR
 "
+  elif [ "${command#DESKTOP }" != "$command" ]; then
+    command=${command#DESKTOP }
+    ps_commands+="Invoke-DesktopStep '$command'
+"
   else
     ps_commands+="Invoke-Step '$command' { $command }
 "
@@ -96,6 +102,26 @@ function Invoke-Step([string]\$Label, [scriptblock]\$Block) {
   Say \"==> windows: \$Label\"
   & \$Block
   if (\$LASTEXITCODE -ne 0) { Say \"FAILED (\$LASTEXITCODE): \$Label\"; exit 1 }
+}
+# SendInput/focus tests fail with OperationFailed outside an interactive desktop.
+function Invoke-DesktopStep([string]\$Command) {
+  Say \"==> windows (desktop session): \$Command\"
+  if (-not (Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue |
+      Where-Object { \$_.UserName -like \"*\\\$env:USERNAME\" })) {
+    Say \"FAILED: \$env:USERNAME must be signed in to the Windows desktop for: \$Command\"; exit 1
+  }
+  \$base = Join-Path \$env:TEMP 'float-platform-desktop'
+  \$log = \"\$base.log\"; \$done = \"\$base.done\"; \$bat = \"\$base.cmd\"; \$task = 'FloatPlatformDesktopCheck'
+  Remove-Item -LiteralPath \$log, \$done -ErrorAction SilentlyContinue
+  Set-Content -Encoding ASCII -LiteralPath \$bat -Value @(
+    '@echo off', \"cd /d \`\"\$worktree\`\"\", \"\$Command > \`\"\$log\`\" 2>&1\", \"echo %ERRORLEVEL% > \`\"\$done\`\"\")
+  schtasks /Create /F /TN \$task /SC ONCE /ST 23:59 /IT /RU \$env:USERNAME /TR \$bat | Out-Null
+  schtasks /Run /TN \$task | Out-Null
+  for (\$i = 0; \$i -lt 720 -and -not (Test-Path -LiteralPath \$done); \$i++) { Start-Sleep -Seconds 5 }
+  schtasks /Delete /F /TN \$task | Out-Null
+  Get-Content -LiteralPath \$log -ErrorAction SilentlyContinue | ForEach-Object { Say \$_ }
+  \$code = (Get-Content -LiteralPath \$done -ErrorAction SilentlyContinue | Select-Object -First 1)
+  if (\$null -eq \$code -or \$code.Trim() -ne '0') { Say \"FAILED (\$code): \$Command\"; exit 1 }
 }
 Invoke-Step 'git fetch origin $sha' { git -C \$repo fetch --no-tags origin \$sha }
 if (Test-Path -LiteralPath \$worktree) {
