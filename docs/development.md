@@ -5,7 +5,7 @@ Float DAWの開発者向けに、起動、配布ビルド、品質ゲートを�
 ## 必要な環境
 
 - rustupとRust 1.97.0（edition 2024）、`rustfmt` / `clippy`。`rust-toolchain.toml`で自動選択する
-- Bun 1.4.4とNode.js 22（Node実行のスクリプトとACP用npmを含む）
+- Bun 1.4.4とNode.js 22（Node実行のスクリプト用。配布版のACP接続は、npmが無ければ固定版のNode.jsを自動取得する）
 - Tauri 2が要求するOS別のビルド環境
   - macOS: Xcode Command Line Tools
   - Linux: WebKitGTK 4.1、ALSA、OpenSSL、AppIndicator、librsvg、xdotool開発パッケージ
@@ -116,4 +116,4 @@ python3 -m venv /tmp/float-training-venv
 
 ### BunとNodeの実行境界
 
-依存はBun 1.4.4の`bun.lock`から`bun install --frozen-lockfile`で導入する。Node.js 22とnpmはNodeスクリプトと外部ACPアダプターの実行に引き続き必要。`bun run test`はVitestとNodeの`node --test`を実行し、Bunのテストランナーには置き換えない。Bunは未信頼依存のlifecycle scriptを停止する。`edgedriver`のinstallは自動実行しない（Edgeドライバを必要とする環境では別途準備・検証する）。`bun pm untrusted`で確認し、無条件に信頼しない。
+依存はBun 1.4.4の`bun.lock`から`bun install --frozen-lockfile`で導入する。Node.js 22とnpmはNodeスクリプトの実行に引き続き必要。外部ACPアダプターは、システムの`npx`が無い場合に`acp/node_runtime.rs`が取得する固定版Node.jsでも起動する。`bun run test`はVitestとNodeの`node --test`を実行し、Bunのテストランナーには置き換えない。Bunは未信頼依存のlifecycle scriptを停止する。`edgedriver`のinstallは自動実行しない（Edgeドライバを必要とする環境では別途準備・検証する）。`bun pm untrusted`で確認し、無条件に信頼しない。

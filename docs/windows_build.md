@@ -11,7 +11,7 @@ Windows 上でのネイティブビルドのみをサポートする。
 | --- | --- |
 | Visual Studio Build Tools の「C++ によるデスクトップ開発」 | `link.exe` と Windows SDK ヘッダ。`aws-lc-sys`（reqwest の TLS）、`blake3`、MP3エンコーダーのLAMEがC/アセンブラをコンパイルするため必須 |
 | Rust stable + `x86_64-pc-windows-msvc` | `rustup target add x86_64-pc-windows-msvc` |
-| Bun 1.4.4 / Node.js 22 以上 | Bunは依存管理用、Node.js/npmはNodeスクリプトとACP用 |
+| Bun 1.4.4 / Node.js 22 以上 | Bunは依存管理用、Node.js/npmはNodeスクリプト用（ACPはnpmが無ければ固定版Node.jsを自動取得） |
 | WebView2 ランタイム | 開発機での実行に必要。配布物側はインストーラーが面倒を見る（§4） |
 
 NSIS と WiX（MSI）は Tauri CLI が初回ビルド時に自動ダウンロードするため、事前インストールは不要。

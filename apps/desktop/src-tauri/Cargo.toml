@@ -77,6 +77,11 @@ rmcp = { version = "1.7.0", features = ["transport-streamable-http-server"] }
 tokio-stream = "0.1"
 uuid.workspace = true
 reqwest = { version = "0.13.4", features = ["json"] }
+# Private Node.js runtime for ACP adapters when npm is not installed.
+sha2.workspace = true
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 keyring = { version = "3", default-features = false }
 dotenvy = "0.15"
 tokio-util = { version = "0.7.18" }

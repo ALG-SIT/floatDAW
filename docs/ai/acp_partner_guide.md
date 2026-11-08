@@ -4,7 +4,7 @@ Partner画面の「エージェント」で、内蔵Partner、Codex、Claude Age
 
 ## 接続
 
-1. Node.jsとnpmをインストールする（またはOpenCode / Antigravityのローカルバイナリを配置する）。FloatはPATHから`npx`を探す。macOSではHomebrewの標準配置とログインシェルの設定も使う。OpenCodeやAntigravityでは、ローカルの実行可能バイナリ（`opencode`、`agy_acp_server.par` / `agy_acp_server.exe`）が見つかった場合は優先して直接起動し、見つからない場合は固定バージョンのnpmパッケージ（`opencode-ai@1.19.3`、`@bamoo456/antigravity-acp@0.1.1`）をフォールバックとして使用する。
+1. 事前のインストールは不要。FloatはまずPATHから`npx`を探す。macOSではHomebrewの標準配置とログインシェルの設定も使う。`npx`が見つからない場合は、初回接続時にnodejs.orgの公式Node.js（v24.22.2、SHA-256固定）を設定ディレクトリの`runtimes/`へ自動で取得し、以後はそれを使う。OpenCodeやAntigravityでは、ローカルの実行可能バイナリ（`opencode`、`agy_acp_server.par` / `agy_acp_server.exe`）が見つかった場合は優先して直接起動し、見つからない場合は固定バージョンのnpmパッケージ（`opencode-ai@1.19.3`、`@bamoo456/antigravity-acp@0.1.1`）をフォールバックとして使用する。
 2. Partner画面でCodex、Claude Agent、Antigravity、またはOpenCodeを選ぶ。
 3. 「接続」を押す。別の同意チェックやクラウド送信警告は表示しない。依頼は「送信」で実行し、ツールの実行許可と破壊的変更の承認は引き続き個別に行う。初回またはバイナリ未検出時は固定バージョンのACPアダプターをnpmから取得する。
 4. ログインが必要な場合は、画面の認証方法を選ぶ。サブスクを使う場合、Codexは「ChatGPT」、Claudeは「Claude Subscription」を選ぶ。
@@ -30,7 +30,7 @@ Partnerの対象ピッカーは表示しない。内蔵Partnerと外部エージ
 
 ## 接続できない場合
 
-- `npx`が見つからない: Node.jsとnpmを確認し、PATHを設定してFloatを起動し直す。
+- Node.jsの自動取得に失敗する: nodejs.orgへの接続を確認して再接続する。自動取得に対応しないOS・CPUでは、Node.jsをインストールしてFloatを起動し直す。
 - アダプターの取得に失敗する: npm registryへの接続を確認して再接続する。
 - ログイン後も失敗する: エージェント側の認証と課金設定を確認して再接続する。
 - 接続が終了した: 「切断」を押してから接続し直す。接続先が履歴の読み込みに対応していれば、接続後に以前の会話を選ぶ。
