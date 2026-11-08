@@ -24,7 +24,13 @@ test("symbols retain names and toggle semantics across transport and piano tools
   await runNativeMenuCommand(page, "view.settings");
   await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
-  await page.locator(".transport-options:not(.tempo-map-popover) summary").click();
+  // The toolbar now spans the window, so this popover is anchored above the
+  // track headers. Reopen it, then dismiss it like a user before using them.
+  const options = page.locator(".transport-options:not(.tempo-map-popover)");
+  await options.locator("summary").click();
+  await expect(options).toHaveAttribute("open", "");
+  await page.keyboard.press("Escape");
+  await expect(options).not.toHaveAttribute("open", "");
   await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
   const hitbox = (await page.locator('[data-clip-id="clip-Piano"]').first().boundingBox())!;
   await page.mouse.click(hitbox.x + 30, hitbox.y + 14);
