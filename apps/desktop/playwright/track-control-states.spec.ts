@@ -31,6 +31,12 @@ function shape(row: ReturnType<typeof measure>) {
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 for (const width of [1440, 1000]) {
   test(`Header/Mixer/Inspector states and single dispatch at ${width}px (mocked IPC)`, async ({ page }, info) => {
+    // ~1400 protocol round-trips (4 tracks x 3 surfaces x 2 buttons, each hovered,
+    // focused, toggled and re-measured on every surface) with SwiftShader. CI
+    // normally needs ~23s of the default 30s, and a runner ~1.6x slower across the
+    // whole suite runs out of budget mid-loop or at the final screenshot. The
+    // page is idle and stable there; the budget, not the product, is the limit.
+    test.setTimeout(90_000);
     await page.setViewportSize({ width, height: 1100 });
     await installTauriFixture(page, { tracks });
     await page.addInitScript(() => {
