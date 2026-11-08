@@ -342,11 +342,12 @@ fn music_foreign_clap_adoption_history_save_reopen_and_atomic_refusal() {
                     track,
                     name: "must not commit".into(),
                 }),
-                Command::InsertEffect(float_core::InsertEffect {
-                    track,
-                    instance: InstanceId::from_uuid(uuid::Uuid::from_u128(0xf020)),
-                    plugin_id: "clap:org.example.unsupported".into(),
-                    at: 1,
+                // An unknown CLAP descriptor now degrades like Legacy; a cycle
+                // over the retained self-CLAP chain remains unsupported.
+                Command::SetLoopRegion(float_core::SetLoopRegion {
+                    enabled: true,
+                    start_sample: 64,
+                    end_sample: 512,
                 }),
             ],
         ),

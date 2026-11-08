@@ -5646,7 +5646,7 @@ fn music_static_two_audio_tracks_sum_across_cycle() {
 }
 
 #[test]
-fn music_cycle_admits_own_pan_but_rejects_looped_clips_without_mutation() {
+fn music_cycle_admits_own_pan_and_looped_clips() {
     for shape in ["looped clip", "pan automation"] {
         let id = media_id(997);
         let source = [0.25_f32; 100];
@@ -5706,30 +5706,12 @@ fn music_cycle_admits_own_pan_but_rejects_looped_clips_without_mutation() {
                 CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
             ),
         );
-        if shape == "pan automation" {
-            result.expect("Music now admits own-pan cycles; nonempty PCM/PDC cases live in music_builtin_cycle_tests");
-            assert!(service.snapshot().revision() > before.revision());
-            assert!(service.project().loop_region().enabled());
-            assert_eq!(service.transport().position(), position);
-            service.shutdown().unwrap();
-            continue;
-        }
-        assert!(
-            matches!(
-                &result,
-                Err(EngineServiceError::Graph(
-                    GraphCompileError::UnsupportedProfile {
-                        feature: "loop",
-                        ..
-                    }
-                ))
-            ),
-            "{shape}: {result:?}"
-        );
-        let after = service.snapshot();
-        assert_eq!(after.revision(), before.revision(), "{shape}");
-        assert_eq!(after.project(), before.project(), "{shape}");
-        assert_eq!(after.history(), before.history(), "{shape}");
+        // 0.2.0: looped Audio clips are a pure function of the mapped source
+        // sample, so Music admits them in a cycle exactly like Legacy. PCM
+        // parity lives in tests/music_legacy_compat_020.rs.
+        result.unwrap_or_else(|error| panic!("{shape}: Music must admit the cycle: {error:?}"));
+        assert!(service.snapshot().revision() > before.revision(), "{shape}");
+        assert!(service.project().loop_region().enabled(), "{shape}");
         assert_eq!(service.transport().position(), position, "{shape}");
         service.shutdown().unwrap();
     }

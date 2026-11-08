@@ -536,8 +536,8 @@ fn music_builtin_cycle_live_ring_offsets_span_multiple_wraps() {
 
 #[test]
 fn music_builtin_cycle_unsupported_mixed_batches_are_atomic() {
+    // Looped Audio clips are admitted in a cycle (0.2.0 Legacy parity).
     for case in [
-        "looped audio",
         "foreign",
         "Master latency automation",
         "processor latency automation",
@@ -546,7 +546,7 @@ fn music_builtin_cycle_unsupported_mixed_batches_are_atomic() {
         let (project, media) = fixture(false, true);
         let track = project.tracks()[0].id();
         let master = project.mixer().master_track().unwrap();
-        let clip = project.tracks()[0].clips()[0].id;
+        let _clip = project.tracks()[0].clips()[0].id;
         let mut control = open(project.clone(), media.clone(), dir.path());
         let mut service = open(project, media, dir.path());
         let policy =
@@ -600,15 +600,12 @@ fn music_builtin_cycle_unsupported_mixed_batches_are_atomic() {
             }),
         ];
         match case {
-            "looped audio" => commands.push(Command::SetClipLoop(float_core::SetClipLoop {
-                clip,
-                looped: true,
-            })),
-            // Native VST3/AU cycles are admitted; retained CLAP keeps its refusal.
+            // Native VST3/AU cycles and CLAP descriptors that only degrade are
+            // admitted; a retained self-CLAP chain keeps its refusal.
             "foreign" => commands.push(Command::InsertEffect(float_core::InsertEffect {
                 track,
                 instance,
-                plugin_id: "clap:cycle-unsupported".into(),
+                plugin_id: "clap:dev.floatdaw.self-eq".into(),
                 at: 0,
             })),
             // Own Master pan and latency-safe processor lanes are now supported.
