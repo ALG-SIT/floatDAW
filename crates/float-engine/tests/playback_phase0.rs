@@ -4742,6 +4742,8 @@ fn worker_pool_generation_mismatch_is_an_xrun_and_recovers_on_the_next_block() {
     let mut rt = service
         .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
         .unwrap();
+    // Worker-only mode: nobody renders the mismatching job, so it is cancelled.
+    rt.set_worker_pool_rt_participation_for_test(false);
     let mut first = vec![0.0; 16];
     rt.process(&mut first);
     assert_eq!(rt.xrun_count(), 0);
@@ -4755,6 +4757,28 @@ fn worker_pool_generation_mismatch_is_an_xrun_and_recovers_on_the_next_block() {
     let mut recovered = vec![0.0; 16];
     rt.process(&mut recovered);
     assert_eq!(rt.xrun_count(), 1);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn worker_pool_generation_mismatch_is_rendered_by_the_callback_thread_without_xrun() {
+    let (project, media) = worker_pool_project();
+    let graph = GraphCompiler::new().compile(&project, &media, 0).unwrap();
+    let mut expected = vec![0.0; 32];
+    graph.render_offline_block(0, &mut expected[..16]);
+    graph.render_offline_block(8, &mut expected[16..]);
+    let mut service = build_service(project, media);
+    service.transport().play();
+    let mut rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
+        .unwrap();
+    let mut actual = vec![0.0; 32];
+    rt.process(&mut actual[..16]);
+    rt.force_next_worker_pool_generation_mismatch_for_test();
+    rt.process(&mut actual[16..]);
+    assert_samples_bit_exact(&actual, &expected);
+    assert_eq!(rt.xrun_count(), 0);
     drop(rt);
     service.shutdown().unwrap();
 }

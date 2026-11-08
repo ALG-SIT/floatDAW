@@ -111,6 +111,8 @@ fn music_multicore_public_master_pcm_and_worker_execution() {
         let expected = service.render_current(0, 1024).unwrap().samples;
         service.transport().play();
         let mut rt = explicit_pool(&mut service);
+        // Worker-only completion proves the source renders happen on worker threads.
+        rt.set_worker_pool_rt_participation_for_test(false);
         let mut actual = vec![0.0; 2048];
         no_alloc(|| rt.process(&mut actual));
         assert_ne!(
@@ -137,9 +139,57 @@ fn music_multicore_default_service_path_renders_on_workers() {
     let mut rt = service.take_rt_processor().unwrap();
     let mut actual = vec![0.0; 2048];
     no_alloc(|| rt.process(&mut actual));
-    assert_eq!(rt.worker_rendered_track_count(), 8);
+    // Workers and the callback thread share the tracks; every track renders once.
+    assert_eq!(
+        rt.worker_rendered_track_count() + rt.rt_rendered_track_count(),
+        8
+    );
+    assert_ne!(rt.worker_submission_watermark_for_test(), 0);
     assert_eq!(rt.xrun_count(), 0);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn music_multicore_held_workers_keep_default_pool_serial_equal_without_xruns() {
+    // A worker that never reaches its claims must not cost a single block: the
+    // callback thread renders the unclaimed tracks and PCM stays bit-identical.
+    let _budget = crate::worker_pool::m4_tests::test_budget_scope();
+    let dir = tempfile::tempdir().unwrap();
+    let (project, media) = many_fixture(8);
+    let mut parallel = service(project.clone(), media.clone(), dir.path());
+    let mut serial = service(project, media, dir.path());
+    parallel.transport().play();
+    serial.transport().play();
+    let mut rt = parallel.take_rt_processor().unwrap();
+    let mut reference = serial
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(0, 1, 1, 0))
+        .unwrap();
+    rt.hold_worker_pool_for_test(true);
+    let mut actual = [0.0; 1024];
+    let mut expected = [0.0; 1024];
+    for block in 0..12 {
+        no_alloc(|| {
+            rt.process(&mut actual);
+            reference.process(&mut expected);
+        });
+        assert_eq!(actual, expected, "block {block}");
+    }
+    assert_eq!(rt.xrun_count(), 0);
+    assert_eq!(rt.worker_rendered_track_count(), 0);
+    assert_eq!(rt.rt_rendered_track_count(), 12 * 8);
+    rt.hold_worker_pool_for_test(false);
+    for block in 12..24 {
+        no_alloc(|| {
+            rt.process(&mut actual);
+            reference.process(&mut expected);
+        });
+        assert_eq!(actual, expected, "block {block}");
+    }
+    assert_eq!(rt.xrun_count(), 0);
+    assert_eq!(
+        rt.worker_rendered_track_count() + rt.rt_rendered_track_count(),
+        24 * 8
+    );
 }
 
 #[test]
@@ -178,7 +228,10 @@ fn music_multicore_adoption_matches_serial_callback() {
             reference.active_generation_for_test()
         );
     }
-    assert_eq!(rt.worker_rendered_track_count(), 80);
+    assert_eq!(
+        rt.worker_rendered_track_count() + rt.rt_rendered_track_count(),
+        80
+    );
     assert_eq!(rt.xrun_count(), 0);
 }
 
@@ -190,6 +243,8 @@ fn music_multicore_deadline_inflight_does_not_replay_processors_and_recovers() {
     let mut service = service(project, media, dir.path());
     service.transport().play();
     let mut rt = explicit_pool(&mut service);
+    // Worker-only mode keeps in-flight worker jobs deterministic for this contract.
+    rt.set_worker_pool_rt_participation_for_test(false);
     let mut actual = [0.0; 1024];
     rt.process(&mut actual);
     let previous = actual;
@@ -250,6 +305,8 @@ fn music_multicore_deadline_without_publication_renders_each_source_once() {
     let mut service = service(project, media, dir.path());
     service.transport().play();
     let mut rt = explicit_pool(&mut service);
+    // Worker-only mode keeps in-flight worker jobs deterministic for this contract.
+    rt.set_worker_pool_rt_participation_for_test(false);
     let mut actual = [0.0; 1024];
     no_alloc(|| rt.process(&mut actual));
     let previous = actual;
@@ -338,7 +395,7 @@ fn music_multicore_content_time_loop_seek_and_meters_match_serial() {
         );
     }
     assert_eq!(rt.xrun_count(), 0);
-    assert!(rt.worker_rendered_track_count() >= 48);
+    assert!(rt.worker_rendered_track_count() + rt.rt_rendered_track_count() >= 48);
 }
 
 // Real built-in delay processors and public service preparation: no synthetic map history.
@@ -514,7 +571,7 @@ fn music_multicore_transport_history_boundary_and_normal_chunks() {
                 "lag={lag} frames={frames} block={block}"
             );
             assert_eq!(
-                rt.worker_rendered_track_count(),
+                rt.worker_rendered_track_count() + rt.rt_rendered_track_count(),
                 worker_tracks,
                 "only retained chunks may advance workers: lag={lag} frames={frames} block={block}"
             );
@@ -554,6 +611,8 @@ fn music_multicore_identity_failure_cannot_replay_previous_epoch() {
     let mut service = service(project, media, dir.path());
     service.transport().play();
     let mut rt = explicit_pool(&mut service);
+    // Worker-only mode keeps in-flight worker jobs deterministic for this contract.
+    rt.set_worker_pool_rt_participation_for_test(false);
     let mut actual = [0.0; 2048];
     rt.process(&mut actual);
     assert!(actual.iter().any(|v| *v != 0.0));
@@ -568,6 +627,19 @@ fn music_multicore_identity_failure_cannot_replay_previous_epoch() {
     assert_eq!(rt.xrun_count(), 1);
 }
 
+/// Whole-process user+system CPU seconds, read through `ps` (this crate forbids unsafe).
+fn bench_process_cpu_seconds() -> f64 {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "time=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    // Formats: "[[dd-]hh:]mm:ss.cc".
+    text.trim().split(':').fold(0.0, |total, part| {
+        total * 60.0 + part.parse::<f64>().unwrap()
+    })
+}
+
 #[test]
 #[ignore = "release same-fixture timing; run serial and parallel in separate processes"]
 fn music_multicore_release_benchmark() {
@@ -577,6 +649,23 @@ fn music_multicore_release_benchmark() {
         "use --release"
     );
     let mode = std::env::var("FLOAT_ENGINE_BENCH_MODE").unwrap();
+    // Run the callback loop like a CoreAudio IOProc thread, which is time-constrained;
+    // a default-QoS benchmark thread can land on efficiency cores and understate both
+    // serial and parallel callbacks unevenly.
+    #[cfg(target_os = "macos")]
+    let callback_thread_policy =
+        (std::env::var("FLOAT_ENGINE_BENCH_THREAD_TC").as_deref() == Ok("1")).then(|| {
+            float_plugin_sandbox::request_macos_worker_time_constraint(
+                float_plugin_sandbox::MacTimeConstraint::for_callback_period(
+                    512 * 1_000_000_000 / 48_000,
+                ),
+            )
+        });
+    #[cfg(target_os = "macos")]
+    println!(
+        "BENCH-THREAD time_constraint={:?}",
+        callback_thread_policy.as_ref().map(|policy| policy.status)
+    );
     let count: usize = std::env::var("FLOAT_ENGINE_BENCH_TRACKS")
         .unwrap()
         .parse()
@@ -594,6 +683,25 @@ fn music_multicore_release_benchmark() {
     service.transport().play();
     let mut rt = if mode == "parallel" {
         service.take_rt_processor().unwrap()
+    } else if mode == "parallel-workers" {
+        // The automatic profile with an explicit worker count, for core-count tuning.
+        let workers = std::env::var("FLOAT_ENGINE_BENCH_WORKERS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut config = crate::runtime::automatic_worker_pool_config(workers);
+        // Optional worker scheduling override: tc (default profile), qos, none.
+        match std::env::var("FLOAT_ENGINE_BENCH_SCHED").as_deref() {
+            Ok("qos") => {
+                config.scheduling_request =
+                    Some(crate::worker_pool::SchedulingLevel::MacOsUserInteractive);
+            }
+            Ok("none") => config.scheduling_request = None,
+            _ => {}
+        }
+        service
+            .take_rt_processor_with_live_budget_pool(config)
+            .unwrap()
     } else if mode == "parallel-throughput" {
         // Isolate no-loss throughput from callback-deadline stress. This configured
         // 1-second test budget is deliberately not a device-qualified profile.
@@ -629,6 +737,7 @@ fn music_multicore_release_benchmark() {
         rt.process(&mut output);
     }
     let before = rt.worker_rendered_track_count();
+    let rt_before = rt.rt_rendered_track_count();
     let xruns_before = rt.xrun_count();
     let started = Instant::now();
     let mut peak = 0.0_f32;
@@ -640,22 +749,69 @@ fn music_multicore_release_benchmark() {
         }
     }
     let elapsed = started.elapsed();
+    let throughput_rendered =
+        rt.worker_rendered_track_count() + rt.rt_rendered_track_count() - before - rt_before;
+    let throughput_xruns = rt.xrun_count() - xruns_before;
     println!(
-        "BENCH mode={mode} tracks={count} sample_rate=48000 frames=512 blocks={blocks} wall_ms={} callback_mean_us={} rendered_tracks={} xruns={} peak={peak}",
+        "BENCH mode={mode} tracks={count} sample_rate=48000 frames=512 blocks={blocks} wall_ms={} callback_mean_us={} rendered_tracks={} rt_rendered_tracks={} xruns={} peak={peak}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1_000_000.0 / f64::from(blocks),
         rt.worker_rendered_track_count() - before,
+        rt.rt_rendered_track_count() - rt_before,
         rt.xrun_count() - xruns_before
     );
     assert!(peak > 0.0);
-    if mode == "parallel" {
-        assert!(rt.worker_rendered_track_count() > before);
-    } else if mode == "parallel-throughput" {
-        assert_eq!(rt.xrun_count() - xruns_before, 0);
-        assert_eq!(
-            rt.worker_rendered_track_count() - before,
-            count as u64 * u64::from(blocks)
+    // Device-paced phases: callbacks are issued on the 512-frame/48 kHz period, so
+    // process CPU time over the phase is the real steady-state cost including idle
+    // worker behaviour between callbacks. Playing and transport-stopped are separate.
+    for phase in ["paced-playing", "paced-stopped"] {
+        if phase == "paced-stopped" {
+            service.transport().stop();
+            for _ in 0..8 {
+                rt.process(&mut output);
+            }
+        }
+        let period = Duration::from_nanos(512 * 1_000_000_000 / 48_000);
+        let callbacks = 282_u32; // About three seconds.
+        let xruns_before = rt.xrun_count();
+        let spins_before = rt.worker_idle_spin_count();
+        let parks_before = rt.worker_park_count();
+        let cpu_before = bench_process_cpu_seconds();
+        let started = Instant::now();
+        let mut max_callback = Duration::ZERO;
+        let mut total_callback = Duration::ZERO;
+        let mut over_deadline = 0_u32;
+        for index in 0..callbacks {
+            let due = started + period * index;
+            while Instant::now() < due {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+            let callback_start = Instant::now();
+            rt.process(&mut output);
+            let spent = callback_start.elapsed();
+            if spent > period {
+                over_deadline += 1;
+            }
+            max_callback = max_callback.max(spent);
+            total_callback += spent;
+        }
+        let wall = started.elapsed().as_secs_f64();
+        let cpu = bench_process_cpu_seconds() - cpu_before;
+        println!(
+            "BENCH-PACED mode={mode} tracks={count} phase={phase} callbacks={callbacks} wall_s={wall:.3} process_cpu_s={cpu:.3} cpu_percent={:.1} callback_mean_us={:.1} callback_max_us={:.1} over_deadline={over_deadline} xruns={} worker_idle_spins={} worker_parks={}",
+            cpu / wall * 100.0,
+            total_callback.as_secs_f64() * 1_000_000.0 / f64::from(callbacks),
+            max_callback.as_secs_f64() * 1_000_000.0,
+            rt.xrun_count() - xruns_before,
+            rt.worker_idle_spin_count() - spins_before,
+            rt.worker_park_count() - parks_before,
         );
+    }
+    if mode == "parallel" || mode == "parallel-workers" {
+        assert!(rt.worker_rendered_track_count() + rt.rt_rendered_track_count() > before);
+    } else if mode == "parallel-throughput" {
+        assert_eq!(throughput_xruns, 0);
+        assert_eq!(throughput_rendered, count as u64 * u64::from(blocks));
     }
 }
 

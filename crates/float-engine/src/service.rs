@@ -3199,6 +3199,15 @@ impl EngineService {
         self.runtime.take_rt_processor()
     }
 
+    /// Detaches the RT processor with `config` and the automatic live callback budget.
+    #[cfg(test)]
+    pub(crate) fn take_rt_processor_with_live_budget_pool(
+        &mut self,
+        config: WorkerPoolConfig,
+    ) -> Option<RtProcessor> {
+        self.runtime.take_rt_processor_with_live_budget_pool(config)
+    }
+
     /// Detaches the one RT processor with an opt-in deadline-aware worker pool.
     pub fn take_rt_processor_with_worker_pool(
         &mut self,

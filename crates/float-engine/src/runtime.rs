@@ -672,14 +672,10 @@ impl PlaybackRuntime {
         let graph = self.graph.current.get();
         if graph.is_music_parallel_profile()
             && graph.can_render_static_tracks_parallel()
-            && graph.parallel_track_count() >= 8
+            && graph.parallel_track_count() > AUTOMATIC_SERIAL_TRACK_THRESHOLD
         {
             drop(graph);
-            let mut processor = self.take_rt_processor_with_worker_pool(
-                WorkerPoolConfig::new(2, 4096, 256, usize::MAX).with_serial_track_threshold(7),
-            )?;
-            processor.automatic_worker_budget = true;
-            return Some(processor);
+            return self.take_rt_processor_with_automatic_worker_pool(automatic_worker_count());
         }
         let output_tap = self.output_tap_sink.take();
         self.event_receiver.take().map(|events| RtProcessor {
@@ -716,6 +712,28 @@ impl PlaybackRuntime {
             post_render_seek_for_test: None,
             pdc_history_copy: crate::graph::PdcHistoryCopy::NotAttempted,
         })
+    }
+
+    /// Takes the processor with the automatic Music pool profile and `workers` threads.
+    ///
+    /// The callback budget follows the live callback; workers request the platform's
+    /// real-time scheduling class. Exposed for same-profile measurements.
+    pub(crate) fn take_rt_processor_with_automatic_worker_pool(
+        &mut self,
+        workers: usize,
+    ) -> Option<RtProcessor> {
+        self.take_rt_processor_with_live_budget_pool(automatic_worker_pool_config(workers))
+    }
+
+    /// Takes the processor with `config` and a callback budget that follows the live
+    /// callback, as the automatic profile does.
+    pub(crate) fn take_rt_processor_with_live_budget_pool(
+        &mut self,
+        config: WorkerPoolConfig,
+    ) -> Option<RtProcessor> {
+        let mut processor = self.take_rt_processor_with_worker_pool(config)?;
+        processor.automatic_worker_budget = true;
+        Some(processor)
     }
 
     /// Moves the single RT processor into an audio backend callback with an opt-in worker pool.
@@ -1533,6 +1551,35 @@ struct OutputTransition {
     initialized: bool,
 }
 
+/// Track count at or below which the automatic Music pool stays serial.
+///
+/// With callback-thread work sharing the pool cannot be slower than serial by more than
+/// its fixed publication/mix overhead; this threshold keeps very small graphs, where that
+/// overhead is not amortized, on the serial renderer.
+pub(crate) const AUTOMATIC_SERIAL_TRACK_THRESHOLD: usize = 7;
+
+/// Worker threads for the automatic Music pool: the callback thread renders too, so
+/// `workers + 1` cores share the tracks. Bounded by the process worker budget and kept
+/// below the core count so the device, UI and plug-in threads keep headroom.
+pub(crate) fn automatic_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .saturating_sub(1)
+        .div_ceil(3)
+        .clamp(1, AUTOMATIC_MAX_WORKERS)
+}
+
+const AUTOMATIC_MAX_WORKERS: usize = 4;
+
+pub(crate) fn automatic_worker_pool_config(workers: usize) -> WorkerPoolConfig {
+    let config = WorkerPoolConfig::new(workers, 4096, 256, usize::MAX)
+        .with_serial_track_threshold(AUTOMATIC_SERIAL_TRACK_THRESHOLD);
+    #[cfg(target_os = "macos")]
+    let config =
+        config.with_scheduling_request(crate::worker_pool::SchedulingLevel::MacOsTimeConstraint);
+    config
+}
+
 /// RT-owned processor. Only this type reads `SharedCell` and consumes block events.
 pub struct RtProcessor {
     current: Arc<SharedCell<CompiledGraph>>,
@@ -2234,6 +2281,34 @@ impl RtProcessor {
         self.worker_pool
             .as_ref()
             .map_or(0, DeadlineWorkerPool::rendered_track_count)
+    }
+
+    /// Source-track renders the callback thread performed itself through work sharing.
+    pub fn rt_rendered_track_count(&self) -> u64 {
+        self.worker_pool
+            .as_ref()
+            .map_or(0, DeadlineWorkerPool::rt_rendered_track_count)
+    }
+
+    /// Idle spin iterations of worker threads (bounded per wake; zero when parked).
+    pub fn worker_idle_spin_count(&self) -> u64 {
+        self.worker_pool
+            .as_ref()
+            .map_or(0, DeadlineWorkerPool::worker_idle_spin_count)
+    }
+
+    /// Number of times worker threads blocked on their wake primitive.
+    pub fn worker_park_count(&self) -> u64 {
+        self.worker_pool
+            .as_ref()
+            .map_or(0, DeadlineWorkerPool::worker_park_count)
+    }
+
+    #[doc(hidden)]
+    pub fn set_worker_pool_rt_participation_for_test(&mut self, enabled: bool) {
+        if let Some(pool) = &mut self.worker_pool {
+            pool.set_rt_participation_for_test(enabled);
+        }
     }
 
     /// Returns worker-pool deadline misses observed by this RT processor.
