@@ -91,14 +91,53 @@ fn service(project: Project, media: PlaybackMedia, dir: &std::path::Path) -> Eng
     .unwrap()
 }
 
+/// Callback budget of `explicit_pool`: a 50 ms absolute adoption window.
+const EXPLICIT_CALLBACK_NS: u64 = 100_000_000;
+const EXPLICIT_RESERVE_NS: u64 = 50_000_000;
+
 fn explicit_pool(service: &mut EngineService) -> RtProcessor {
     service
         .take_rt_processor_with_worker_pool(
             WorkerPoolConfig::new(2, 4096, 256, 100_000_000)
-                .with_callback_budget(100_000_000, 50_000_000, crate::BudgetProvenance::Configured)
+                .with_callback_budget(
+                    EXPLICIT_CALLBACK_NS,
+                    EXPLICIT_RESERVE_NS,
+                    crate::BudgetProvenance::Configured,
+                )
                 .unwrap(),
         )
         .unwrap()
+}
+
+/// Renders a block that must complete on the workers, then waits until every worker
+/// has visited it.
+///
+/// Such a block is a precondition, not a deadline contract. The callback wakes only the
+/// first worker and each woken worker wakes the next, so a host stall of the callback or
+/// of that first worker (cold thread start, preemption, VM steal) longer than the 50 ms
+/// adoption window turns a worker-only block into a serial render or a late fallback with
+/// no worker renders at all. The window is widened for this one block and restored for
+/// the caller's deadline-sensitive blocks, which then start with every worker running.
+fn process_settled_worker_block(rt: &mut RtProcessor, output: &mut [f32]) {
+    let budget = |callback_ns, reserve_ns| {
+        crate::worker_pool::CallbackBudget::new(
+            callback_ns,
+            reserve_ns,
+            crate::BudgetProvenance::Configured,
+        )
+        .unwrap()
+    };
+    rt.set_worker_pool_callback_budget_for_test(budget(20_000_000_000, 10_000_000_000));
+    rt.process(output);
+    rt.set_worker_pool_callback_budget_for_test(budget(EXPLICIT_CALLBACK_NS, EXPLICIT_RESERVE_NS));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rt.workers_claimed_for_test() {
+        assert!(
+            Instant::now() < deadline,
+            "a worker never visited the settled block"
+        );
+        std::thread::yield_now();
+    }
 }
 
 #[test]
@@ -114,7 +153,7 @@ fn music_multicore_public_master_pcm_and_worker_execution() {
         // Worker-only completion proves the source renders happen on worker threads.
         rt.set_worker_pool_rt_participation_for_test(false);
         let mut actual = vec![0.0; 2048];
-        no_alloc(|| rt.process(&mut actual));
+        no_alloc(|| process_settled_worker_block(&mut rt, &mut actual));
         assert_ne!(
             rt.worker_submission_watermark_for_test(),
             0,
@@ -246,9 +285,10 @@ fn music_multicore_deadline_inflight_does_not_replay_processors_and_recovers() {
     // Worker-only mode keeps in-flight worker jobs deterministic for this contract.
     rt.set_worker_pool_rt_participation_for_test(false);
     let mut actual = [0.0; 1024];
-    rt.process(&mut actual);
+    process_settled_worker_block(&mut rt, &mut actual);
     let previous = actual;
     assert_eq!(rt.worker_rendered_track_count(), 8);
+    assert_eq!(rt.xrun_count(), 0);
     rt.hold_worker_pool_for_test(true);
     rt.set_worker_pool_deadline_spin_limit_for_test(usize::MAX);
     let missed_at = Instant::now();
@@ -289,7 +329,7 @@ fn music_multicore_deadline_inflight_does_not_replay_processors_and_recovers() {
     // Publication replaced current before the held workers acquired their graph.
     // The generation gate cancels that old job rather than processing candidate state.
     assert_eq!(rt.worker_rendered_track_count(), 8);
-    no_alloc(|| rt.process(&mut actual));
+    no_alloc(|| process_settled_worker_block(&mut rt, &mut actual));
     assert_eq!(rt.worker_rendered_track_count(), 16);
     assert_eq!(rt.xrun_count(), 1); // Adoption quiescence is silence, not a second submitted worker xrun.
     assert_ne!(rt.active_generation_for_test(), generation);
@@ -308,8 +348,10 @@ fn music_multicore_deadline_without_publication_renders_each_source_once() {
     // Worker-only mode keeps in-flight worker jobs deterministic for this contract.
     rt.set_worker_pool_rt_participation_for_test(false);
     let mut actual = [0.0; 1024];
-    no_alloc(|| rt.process(&mut actual));
+    no_alloc(|| process_settled_worker_block(&mut rt, &mut actual));
     let previous = actual;
+    assert_eq!(rt.worker_rendered_track_count(), 8);
+    assert_eq!(rt.xrun_count(), 0);
     rt.active_graph_for_test().unwrap().take_track_meters();
     rt.hold_worker_pool_for_test(true);
     rt.set_worker_pool_deadline_spin_limit_for_test(usize::MAX);
@@ -343,7 +385,7 @@ fn music_multicore_deadline_without_publication_renders_each_source_once() {
         "fallback must not process Master again"
     );
     rt.set_worker_pool_deadline_spin_limit_for_test(100_000_000);
-    no_alloc(|| rt.process(&mut actual));
+    no_alloc(|| process_settled_worker_block(&mut rt, &mut actual));
     assert_eq!(rt.worker_rendered_track_count(), 24);
     assert_eq!(rt.xrun_count(), 2);
 }
@@ -614,15 +656,16 @@ fn music_multicore_identity_failure_cannot_replay_previous_epoch() {
     // Worker-only mode keeps in-flight worker jobs deterministic for this contract.
     rt.set_worker_pool_rt_participation_for_test(false);
     let mut actual = [0.0; 2048];
-    rt.process(&mut actual);
+    process_settled_worker_block(&mut rt, &mut actual);
     assert!(actual.iter().any(|v| *v != 0.0));
+    assert_eq!(rt.worker_rendered_track_count(), 8);
     assert!(service.transport().seek(0));
     rt.force_next_worker_pool_generation_mismatch_for_test();
-    no_alloc(|| rt.process(&mut actual));
+    no_alloc(|| process_settled_worker_block(&mut rt, &mut actual));
     assert_eq!(actual, [0.0; 2048]);
     assert_eq!(rt.worker_rendered_track_count(), 8);
     assert_eq!(rt.xrun_count(), 1);
-    no_alloc(|| rt.process(&mut actual));
+    no_alloc(|| process_settled_worker_block(&mut rt, &mut actual));
     assert_eq!(rt.worker_rendered_track_count(), 16);
     assert_eq!(rt.xrun_count(), 1);
 }

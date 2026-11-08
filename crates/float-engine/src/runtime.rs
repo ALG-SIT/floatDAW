@@ -2400,6 +2400,17 @@ impl RtProcessor {
             .sandbox_activation_quiescent_for_test(instance)
     }
 
+    /// Replaces the worker pool's wall-clock callback budget for subsequent callbacks.
+    #[cfg(test)]
+    pub(crate) fn set_worker_pool_callback_budget_for_test(
+        &mut self,
+        budget: crate::worker_pool::CallbackBudget,
+    ) {
+        if let Some(pool) = &mut self.worker_pool {
+            pool.set_callback_budget_for_test(budget);
+        }
+    }
+
     #[doc(hidden)]
     pub fn set_worker_pool_deadline_spin_limit_for_test(&mut self, limit: usize) {
         if let Some(pool) = &mut self.worker_pool {
