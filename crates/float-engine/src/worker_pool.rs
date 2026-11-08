@@ -1121,6 +1121,12 @@ impl DeadlineWorkerPool {
         }
     }
 
+    /// Replaces the wall-clock callback budget used by subsequent callbacks.
+    #[cfg(test)]
+    pub(crate) fn set_callback_budget_for_test(&mut self, budget: CallbackBudget) {
+        self.callback_budget = Some(budget);
+    }
+
     #[doc(hidden)]
     pub fn set_deadline_spin_limit_for_test(&mut self, limit: usize) {
         self.deadline_spin_limit = limit;
