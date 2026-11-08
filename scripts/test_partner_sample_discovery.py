@@ -17,7 +17,7 @@ SKILLS = ROOT / "crates/float-tools/skills"
 class SampleDiscoveryContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        cls.directory = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None)
         directory = Path(cls.directory.name)
         source = (PARTNER / "tools.rs").read_text()
         ranking = source[source.index("fn expand_japanese_query_keywords"):source.index("#[cfg(test)]")]

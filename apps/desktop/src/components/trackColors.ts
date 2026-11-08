@@ -4,8 +4,13 @@ export const trackColor = (index: number) => TRACK_COLORS[index % TRACK_COLORS.l
 /** UI-only preferences, keyed by stable track ID (the existing localStorage contract). */
 export type TrackColors = Readonly<Record<string, string>>;
 
+/** Renderers parse `#RRGGBB` directly; anything else falls back to the palette. */
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+export const isTrackColor = (value: unknown): value is string => typeof value === "string" && HEX_COLOR.test(value);
+
 export function resolveTrackColor(trackId: string, colors?: TrackColors): string {
-  if (colors?.[trackId]) return colors[trackId];
+  const persisted = colors?.[trackId];
+  if (isTrackColor(persisted)) return persisted;
   // Deterministic across filtering, reordering and reload without persisted musical state.
   let hash = 0;
   for (let i = 0; i < trackId.length; i++) hash = (Math.imul(hash, 31) + trackId.charCodeAt(i)) >>> 0;
@@ -13,5 +18,5 @@ export function resolveTrackColor(trackId: string, colors?: TrackColors): string
 }
 
 export function resolveClipColor(color: string | null | undefined, trackId: string, colors?: TrackColors): string {
-  return color || resolveTrackColor(trackId, colors);
+  return isTrackColor(color) ? color : resolveTrackColor(trackId, colors);
 }

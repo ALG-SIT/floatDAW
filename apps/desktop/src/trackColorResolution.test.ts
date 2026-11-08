@@ -15,3 +15,10 @@ it("shares palette overrides without replacing explicit clip colors", () => {
   expect(resolveClipColor(undefined, "bass", saved)).toBe("#91a38a");
   expect(resolveClipColor("#c48872", "bass", saved)).toBe("#c48872");
 });
+it("ignores malformed persisted and clip colors instead of passing them to renderers", () => {
+  const fallback = resolveTrackColor("bass");
+  const saved = JSON.parse(JSON.stringify({ bass: "red", keys: 42, pad: "#12345", lead: "#zzzzzz" }));
+  for (const id of ["bass", "keys", "pad", "lead"]) expect(resolveTrackColor(id, saved)).toBe(resolveTrackColor(id));
+  expect(resolveClipColor("rgb(1,2,3)", "bass", saved)).toBe(fallback);
+  expect(resolveClipColor("#ABCDEF", "bass", saved)).toBe("#ABCDEF");
+});
