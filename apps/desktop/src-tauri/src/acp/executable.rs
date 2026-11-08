@@ -1,4 +1,5 @@
 //! Resolve npm for GUI launches, without changing the application's environment.
+//! Without a system npm, Float DAW provides its own Node.js runtime (see `node_runtime`).
 use std::{ffi::OsString, path::PathBuf};
 
 #[derive(Clone)]
@@ -289,7 +290,15 @@ impl Launcher {
         }
     }
 
+    /// The user's npx when installed, otherwise Float DAW's private Node.js runtime.
     pub async fn resolve() -> Result<Self, String> {
+        match Self::resolve_system().await {
+            Some(launcher) => Ok(launcher),
+            None => super::node_runtime::ensure().await,
+        }
+    }
+
+    async fn resolve_system() -> Option<Self> {
         let name = if cfg!(windows) { "npx.cmd" } else { "npx" };
         let paths = std::env::var_os("PATH")
             .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
@@ -308,9 +317,11 @@ impl Launcher {
             .find(|path| path.is_absolute() && path.is_file())
         {
             #[cfg(windows)]
-            return Self::windows_npm(executable, &paths);
+            if let Ok(launcher) = Self::windows_npm(executable, &paths) {
+                return Some(launcher);
+            }
             #[cfg(not(windows))]
-            return Ok(Self::at(executable));
+            return Some(Self::at(executable));
         }
         // Finder does not inherit a user's nvm/mise shell setup. Run only this fixed lookup,
         // never any model/user text, and retain only the absolute executable path.
@@ -335,12 +346,12 @@ impl Launcher {
                         && path.file_name().is_some_and(|n| n == "npx")
                         && path.is_file()
                     {
-                        return Ok(Self::at(path));
+                        return Some(Self::at(path));
                     }
                 }
             }
         }
-        Err("Node.js/npm was not found. Install Node.js and restart Float DAW.".into())
+        None
     }
 
     #[cfg(any(windows, test))]

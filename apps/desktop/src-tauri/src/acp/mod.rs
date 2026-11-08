@@ -4,6 +4,7 @@ pub(crate) mod errors;
 mod executable;
 mod jobs;
 mod login;
+mod node_runtime;
 mod process;
 mod tools;
 
@@ -691,7 +692,9 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         use std::os::unix::process::CommandExt;
         command.as_std_mut().process_group(0);
     }
-    let mut child = command.spawn().map_err(|_| "Cannot start ACP adapter. Install Node.js/npm and ensure npx is on the application PATH.".to_owned())?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Cannot start ACP adapter.".to_owned())?;
     let process_group = ProcessGroup(child.id());
     let mut stdin = child.stdin.take().ok_or("Cannot open agent input")?;
     let stdout = child.stdout.take().ok_or("Cannot open agent output")?;

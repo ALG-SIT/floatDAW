@@ -75,7 +75,7 @@ bun install --frozen-lockfile
 bun run tauri dev
 ```
 
-Rustは`rust-toolchain.toml`で指定した1.97.0をrustupで自動選択する。Bun 1.4.4、Node.js 22（NodeスクリプトとACP用npm）と、OSに応じたTauriのビルド環境を使う。セットアップ、配布ビルド、テストは[開発ガイド](docs/development.md)にまとめている。Windowsの梱包は[Windowsビルドガイド](docs/windows_build.md)を参照する。
+Rustは`rust-toolchain.toml`で指定した1.97.0をrustupで自動選択する。Bun 1.4.4、Node.js 22（Nodeスクリプト用。ACP接続ではNode.jsが無ければアプリが自動で用意する）と、OSに応じたTauriのビルド環境を使う。セットアップ、配布ビルド、テストは[開発ガイド](docs/development.md)にまとめている。Windowsの梱包は[Windowsビルドガイド](docs/windows_build.md)を参照する。
 
 ## 設計と開発
 
