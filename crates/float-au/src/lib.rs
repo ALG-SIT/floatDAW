@@ -1090,7 +1090,136 @@ pub fn scan_components() -> Result<Vec<AuDescriptor>, AuError> {
 pub struct AuProcessor {
     owner: Arc<AuProcessorOwner>,
     pending_parameters: Vec<(u32, u32, f64)>,
+    pending_midi: Vec<AuMidiEvent>,
     transport_context: AuTransportContext,
+}
+
+/// Fixed capacity for the prepared native parameter-offset queue.
+const MAX_PENDING_PARAMETER_EVENTS: usize = 4096;
+/// Fixed capacity for MIDI retained while a block is split for parameters.
+const MAX_PENDING_MIDI_EVENTS: usize = 4096;
+
+/// Native side effects of one parameter-split render, abstracted for tests.
+trait SplitRenderTarget {
+    fn apply_parameter(&mut self, parameter_id: u32, value: f64) -> Result<(), AuError>;
+    fn dispatch_midi(&mut self, event: AuMidiEvent) -> Result<(), AuError>;
+    fn render_span(&mut self, start: usize, end: usize) -> Result<(), AuError>;
+}
+
+/// Renders `frames` as consecutive spans split at parameter offsets.
+///
+/// `parameters` must be sorted by offset with every offset below `frames`;
+/// `midi` must be stably sorted by offset. Before each span renders, the MIDI
+/// events whose offset falls in `[start, end)` are dispatched with the offset
+/// rebased to the span start, because `MusicDeviceMIDIEvent` offsets address
+/// only the next render call. Events at or beyond `frames` go to the final
+/// span, rebased the same way, so they stay past that render's end as before.
+fn drive_split_render(
+    parameters: &[(u32, u32, f64)],
+    midi: &[AuMidiEvent],
+    frames: usize,
+    target: &mut impl SplitRenderTarget,
+) -> Result<(), AuError> {
+    let mut start = 0;
+    let mut parameter = 0;
+    let mut event = 0;
+    while start < frames {
+        while parameter < parameters.len() && parameters[parameter].1 as usize == start {
+            let (id, _, value) = parameters[parameter];
+            target.apply_parameter(id, value)?;
+            parameter += 1;
+        }
+        let end = parameters.get(parameter).map_or(frames, |e| e.1 as usize);
+        while event < midi.len() && (end == frames || (midi[event].sample_offset as usize) < end) {
+            let mut rebased = midi[event];
+            rebased.sample_offset -= start as u32;
+            target.dispatch_midi(rebased)?;
+            event += 1;
+        }
+        target.render_span(start, end)?;
+        start = end;
+    }
+    Ok(())
+}
+
+/// Retains one MIDI event for a split render, stably ordered by offset.
+///
+/// Fails closed like the parameter queue when the preallocated capacity is
+/// full; inserting within capacity never allocates.
+fn retain_split_midi(queue: &mut Vec<AuMidiEvent>, event: AuMidiEvent) -> Result<(), AuError> {
+    if queue.len() == queue.capacity() {
+        return Err(AuError::InvalidBuffer);
+    }
+    let index = queue.partition_point(|queued| queued.sample_offset <= event.sample_offset);
+    queue.insert(index, event);
+    Ok(())
+}
+
+/// Production [`SplitRenderTarget`]: the native unit plus caller-owned buses.
+struct NativeSplitTarget<'p, 'i, 'ib, 'o, 'ob> {
+    processor: &'p mut AuProcessor,
+    inputs: &'i [AuInputBus<'ib>],
+    outputs: &'o mut [AuOutputBus<'ob>],
+}
+
+impl SplitRenderTarget for NativeSplitTarget<'_, '_, '_, '_, '_> {
+    fn apply_parameter(&mut self, parameter_id: u32, value: f64) -> Result<(), AuError> {
+        self.processor
+            .inner_mut()
+            .set_parameter(parameter_id, value, 0)
+    }
+
+    fn dispatch_midi(&mut self, event: AuMidiEvent) -> Result<(), AuError> {
+        self.processor.inner_mut().send_midi_event(
+            event.status,
+            event.data1,
+            event.data2,
+            event.sample_offset,
+        )
+    }
+
+    fn render_span(&mut self, start: usize, end: usize) -> Result<(), AuError> {
+        let inputs = self.inputs;
+        let span_inputs: [AuInputBus<'_>; MAX_AUDIO_BUSES] = std::array::from_fn(|index| {
+            inputs.get(index).map_or(
+                AuInputBus {
+                    channels: 2,
+                    left: None,
+                    right: None,
+                },
+                |bus| AuInputBus {
+                    channels: bus.channels,
+                    left: bus.left.map(|s| &s[start..end]),
+                    right: bus.right.map(|s| &s[start..end]),
+                },
+            )
+        });
+        let output_count = self.outputs.len();
+        let mut iter = self.outputs.iter_mut();
+        let mut span_outputs: [AuOutputBus<'_>; MAX_AUDIO_BUSES] = std::array::from_fn(|_| {
+            iter.next().map_or(
+                AuOutputBus {
+                    channels: 1,
+                    left: &mut [],
+                    right: &mut [],
+                },
+                |bus| AuOutputBus {
+                    channels: bus.channels,
+                    left: &mut bus.left[start..end],
+                    right: if bus.channels == 2 {
+                        &mut bus.right[start..end]
+                    } else {
+                        &mut []
+                    },
+                },
+            )
+        });
+        self.processor.set_parameter_span_context(start);
+        self.processor.inner_mut().process_buses(
+            &span_inputs[..inputs.len()],
+            &mut span_outputs[..output_count],
+        )
+    }
 }
 
 /// Render context requested before an Audio Unit initializes its resources.
@@ -1257,7 +1386,8 @@ impl AuProcessor {
             platform::AuProcessorInner::instantiate(descriptor, sample_rate, max_frames, mode)?;
         Ok((
             Self {
-                pending_parameters: Vec::with_capacity(4096),
+                pending_parameters: Vec::with_capacity(MAX_PENDING_PARAMETER_EVENTS),
+                pending_midi: Vec::with_capacity(MAX_PENDING_MIDI_EVENTS),
                 transport_context: AuTransportContext::default(),
                 owner: Arc::new(AuProcessorOwner {
                     inner: UnsafeCell::new(inner),
@@ -1270,6 +1400,7 @@ impl AuProcessor {
     /// Clears accumulated DSP history while retaining the loaded AU state.
     pub fn reset(&mut self) -> Result<(), AuError> {
         self.pending_parameters.clear();
+        self.pending_midi.clear();
         self.inner_mut().reset()
     }
 
@@ -1497,65 +1628,28 @@ impl AuProcessor {
             .is_some_and(|e| e.1 as usize >= frames)
         {
             self.pending_parameters.clear();
+            self.pending_midi.clear();
             return Err(AuError::InvalidBuffer);
         }
-        let mut start = 0;
-        let mut event = 0;
-        while start < frames {
-            while event < self.pending_parameters.len()
-                && self.pending_parameters[event].1 as usize == start
-            {
-                let (id, _, value) = self.pending_parameters[event];
-                self.inner_mut().set_parameter(id, value, 0)?;
-                event += 1;
-            }
-            let end = self
-                .pending_parameters
-                .get(event)
-                .map_or(frames, |e| e.1 as usize);
-            let span_inputs: [AuInputBus<'_>; MAX_AUDIO_BUSES] = std::array::from_fn(|index| {
-                inputs.get(index).map_or(
-                    AuInputBus {
-                        channels: 2,
-                        left: None,
-                        right: None,
-                    },
-                    |bus| AuInputBus {
-                        channels: bus.channels,
-                        left: bus.left.map(|s| &s[start..end]),
-                        right: bus.right.map(|s| &s[start..end]),
-                    },
-                )
-            });
-            let output_count = outputs.len();
-            let mut iter = outputs.iter_mut();
-            let mut span_outputs: [AuOutputBus<'_>; MAX_AUDIO_BUSES] = std::array::from_fn(|_| {
-                iter.next().map_or(
-                    AuOutputBus {
-                        channels: 1,
-                        left: &mut [],
-                        right: &mut [],
-                    },
-                    |bus| AuOutputBus {
-                        channels: bus.channels,
-                        left: &mut bus.left[start..end],
-                        right: if bus.channels == 2 {
-                            &mut bus.right[start..end]
-                        } else {
-                            &mut []
-                        },
-                    },
-                )
-            });
-            self.set_parameter_span_context(start);
-            self.inner_mut().process_buses(
-                &span_inputs[..inputs.len()],
-                &mut span_outputs[..output_count],
-            )?;
-            start = end;
-        }
+        // Taking the preallocated queues moves them without allocating, so the
+        // target may borrow the processor; they are restored with capacity.
+        let parameters = std::mem::take(&mut self.pending_parameters);
+        let midi = std::mem::take(&mut self.pending_midi);
+        let result = drive_split_render(
+            &parameters,
+            &midi,
+            frames,
+            &mut NativeSplitTarget {
+                processor: self,
+                inputs,
+                outputs,
+            },
+        );
+        self.pending_parameters = parameters;
+        self.pending_midi = midi;
         self.pending_parameters.clear();
-        Ok(())
+        self.pending_midi.clear();
+        result
     }
 
     /// Sends one sample-offset MIDI event through the Audio Unit music-device API.
@@ -1575,7 +1669,16 @@ impl AuProcessor {
     }
 
     /// Sends one typed sample-offset MIDI event through the Audio Unit music-device API.
+    ///
+    /// While nonzero-offset parameter events are pending, the block will render
+    /// as split spans, so MIDI is retained (bounded, stably ordered by offset)
+    /// and dispatched before its span with a rebased offset. Callers schedule a
+    /// block's parameter automation before its MIDI. Without pending
+    /// parameters the event is forwarded immediately, as for an unsplit render.
     pub fn send_midi(&mut self, event: AuMidiEvent) -> Result<(), AuError> {
+        if !self.pending_parameters.is_empty() {
+            return retain_split_midi(&mut self.pending_midi, event);
+        }
         self.inner_mut().send_midi_event(
             event.status,
             event.data1,
@@ -3404,6 +3507,93 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::AuOutputBus;
+    use super::{AuError, AuMidiEvent, SplitRenderTarget, drive_split_render, retain_split_midi};
+
+    #[derive(Debug, PartialEq)]
+    enum NativeCall {
+        Parameter(u32, f64),
+        Midi(u8, u32),
+        Render(usize, usize),
+    }
+
+    #[derive(Default)]
+    struct RecordingTarget(Vec<NativeCall>);
+
+    impl SplitRenderTarget for RecordingTarget {
+        fn apply_parameter(&mut self, parameter_id: u32, value: f64) -> Result<(), AuError> {
+            self.0.push(NativeCall::Parameter(parameter_id, value));
+            Ok(())
+        }
+
+        fn dispatch_midi(&mut self, event: AuMidiEvent) -> Result<(), AuError> {
+            self.0
+                .push(NativeCall::Midi(event.data1, event.sample_offset));
+            Ok(())
+        }
+
+        fn render_span(&mut self, start: usize, end: usize) -> Result<(), AuError> {
+            self.0.push(NativeCall::Render(start, end));
+            Ok(())
+        }
+    }
+
+    fn note(key: u8, sample_offset: u32) -> AuMidiEvent {
+        AuMidiEvent {
+            status: 0x90,
+            data1: key,
+            data2: 100,
+            sample_offset,
+        }
+    }
+
+    #[test]
+    fn split_midi_retention_is_stable_by_offset_and_bounded() {
+        let mut queue = Vec::with_capacity(4);
+        for event in [note(64, 96), note(60, 0), note(62, 37), note(63, 37)] {
+            retain_split_midi(&mut queue, event).unwrap();
+        }
+        let keys: Vec<_> = queue.iter().map(|e| (e.data1, e.sample_offset)).collect();
+        assert_eq!(keys, [(60, 0), (62, 37), (63, 37), (64, 96)]);
+        assert!(matches!(
+            retain_split_midi(&mut queue, note(65, 1)),
+            Err(AuError::InvalidBuffer)
+        ));
+        assert_eq!((queue.len(), queue.capacity()), (4, 4));
+    }
+
+    #[test]
+    fn split_render_dispatches_midi_before_its_span_with_rebased_offset() {
+        use NativeCall::{Midi, Parameter, Render};
+        let parameters = [(7, 37, 0.5), (7, 64, 0.25)];
+        // Stably offset-sorted, as AuProcessor::send_midi retains them; 200 is
+        // past the 128-frame block and keeps its past-the-end position.
+        let midi = [
+            note(60, 0),
+            note(61, 36),
+            note(62, 37),
+            note(63, 37),
+            note(64, 96),
+            note(65, 200),
+        ];
+        let mut target = RecordingTarget::default();
+        drive_split_render(&parameters, &midi, 128, &mut target).unwrap();
+        assert_eq!(
+            target.0,
+            [
+                Midi(60, 0),
+                Midi(61, 36),
+                Render(0, 37),
+                Parameter(7, 0.5),
+                Midi(62, 0),
+                Midi(63, 0),
+                Render(37, 64),
+                Parameter(7, 0.25),
+                Midi(64, 32),
+                Midi(65, 136),
+                Render(64, 128),
+            ]
+        );
+    }
 
     #[test]
     fn audio_unit_output_silence_flag_clears_reused_buffers() {
