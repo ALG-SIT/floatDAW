@@ -42,97 +42,44 @@ fn application_menu_quit_routes_to_native_close_guard() {
 }
 
 // Music correctly refuses new unavailable processors before any state/history mutation.
-fn assert_music_missing_processor_is_atomic() {
-    use float_core::{AddTrack, Batch, Command, InsertEffect, InstanceId, TrackId, TrackKind};
-    use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
-    let dir = tempfile::tempdir().unwrap();
-    let booted = boot_runtime(
-        &BootOptions {
-            project_dir: dir.path().join("music-admission.floatproj"),
-            force_new: true,
-            app_version: "close-test".into(),
-            config_dir: dir.path().join("config"),
-            work_root: dir.path().join("work"),
-            audio: float_desktop::AudioMode::Null,
-            plugin_catalog: None,
-        },
-        &NonInteractivePrompter::default(),
-    )
-    .unwrap();
-    let before = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
-    let track = TrackId::from_uuid(uuid::Uuid::new_v4());
-    let error = booted
-        .facade
-        .apply_batch(Batch::new(
-            "missing plugin",
-            vec![
-                Command::AddTrack(AddTrack {
-                    id: track,
-                    kind: TrackKind::Midi,
-                    name: "Missing".into(),
-                }),
-                Command::InsertEffect(InsertEffect {
-                    track,
-                    instance: InstanceId::from_uuid(uuid::Uuid::new_v4()),
-                    plugin_id: "vst3:missing-capture-test".into(),
-                    at: 0,
-                }),
-            ],
-        ))
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("exact compiled instance"),
-        "{error:?}"
-    );
-    let after = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
-    for key in [
-        "revision",
-        "tracks",
-        "history",
-        "can_undo",
-        "can_redo",
-        "has_unsaved_changes",
-    ] {
-        assert_eq!(after[key], before[key], "Music admission changed {key}");
-    }
-    booted.runtime.shutdown().unwrap();
-}
-
-// Only these unavailable-processor fixtures need the diagnostic Legacy backend.
-// Keep the suite's environment untouched; --exact and the marker prevent recursion.
-fn legacy_fixture_child(test: &str) -> bool {
-    const MARKER: &str = "FLOAT_TEST_LEGACY_PROCESSOR_FIXTURE";
+// Music (default) and diagnostic Legacy must treat an unavailable inserted processor the
+// same way: the insert is accepted as a passthrough, but its state capture stays
+// incomplete, so the project stays dirty and a complete save refuses to close.
+// Each engine runs in a child so the suite's environment stays untouched; --exact and
+// the marker prevent recursion.
+fn engine_fixture_child(test: &str) -> bool {
+    const MARKER: &str = "FLOAT_TEST_PROCESSOR_FIXTURE_ENGINE";
     if let Some(selected) = std::env::var_os(MARKER) {
-        assert_eq!(selected, std::ffi::OsStr::new(test));
         assert_eq!(
             std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
-            Some(std::ffi::OsStr::new("0"))
+            Some(selected.as_os_str())
         );
         return true;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(MARKER, test)
-        .env("FLOAT_MUSIC_MAKING_ENGINE", "0")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "Legacy fixture failed: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
-        "Legacy child must execute the exact test"
-    );
+    for engine in ["1", "0"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(MARKER, engine)
+            .env("FLOAT_MUSIC_MAKING_ENGINE", engine)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "engine {engine} fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "engine {engine} child must execute the exact test"
+        );
+    }
     false
 }
 
 #[test]
 fn incomplete_capture_stays_dirty_and_complete_save_refuses_to_close() {
-    if !legacy_fixture_child("incomplete_capture_stays_dirty_and_complete_save_refuses_to_close") {
-        assert_music_missing_processor_is_atomic();
+    if !engine_fixture_child("incomplete_capture_stays_dirty_and_complete_save_refuses_to_close") {
         return;
     }
     use float_core::{AddTrack, Batch, Command, InsertEffect, InstanceId, TrackId, TrackKind};
