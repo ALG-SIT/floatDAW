@@ -6622,6 +6622,7 @@ mod tests {
                 latency_clamped: true,
                 raw_latency: 5000,
                 underruns: 42,
+                latency_replan_required: false,
             },
             PluginHealthSnapshot {
                 instance_id: instance,
@@ -6630,6 +6631,7 @@ mod tests {
                 latency_clamped: false,
                 raw_latency: 0,
                 underruns: 0,
+                latency_replan_required: false,
             },
         ];
 
@@ -6772,6 +6774,7 @@ mod tests {
             latency_clamped: true,
             raw_latency: 5000,
             underruns: 0,
+            latency_replan_required: false,
         }];
 
         let fidelity = preview_fidelity_with_health(&[], &health);

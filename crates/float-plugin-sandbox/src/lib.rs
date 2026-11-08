@@ -3509,6 +3509,42 @@ impl SandboxGainChain {
         self.offline_rendering_enabled
     }
 
+    /// Replaces the reported bus layout, role and parameters of an in-process
+    /// chain so host qualification of native READY shapes (mono main buses,
+    /// adapters that report every output as main, AU instrument parameters)
+    /// can be tested without the native plug-in.
+    /// Never used for a child-backed chain; tests only.
+    #[doc(hidden)]
+    pub fn with_reported_layout_for_test(
+        mut self,
+        inputs: Vec<SandboxBusDescriptor>,
+        outputs: Vec<SandboxBusDescriptor>,
+        is_instrument: bool,
+        accepts_midi: bool,
+        parameters: Vec<SandboxParameterInfo>,
+    ) -> Self {
+        assert!(
+            !self.cross_process,
+            "test layouts never replace a child READY"
+        );
+        self.plugin_parameters = parameters;
+        self.bus_inputs = inputs;
+        self.bus_outputs = outputs;
+        self.is_instrument = is_instrument;
+        self.accepts_midi = accepts_midi;
+        self
+    }
+
+    /// Moves the child-published dynamic latency, as a native plug-in does when
+    /// its persisted state or a parameter changes its latency after READY.
+    /// Tests only; the child's physical delay is not changed.
+    #[doc(hidden)]
+    pub fn add_child_delay_for_test(&self, frames: u32) {
+        self.transport
+            .child_delay_samples()
+            .fetch_add(frames, Ordering::AcqRel);
+    }
+
     /// Returns the fixed input and sidechain bus layout reported by the child.
     pub fn input_bus_descriptors(&self) -> &[SandboxBusDescriptor] {
         &self.bus_inputs

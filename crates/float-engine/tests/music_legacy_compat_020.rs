@@ -99,8 +99,25 @@ fn effect(id: u128, backend: PluginBackendKind, plugin: &str) -> EffectInstance 
     )
 }
 
-fn project(mut tracks: Vec<Track>, sends: Vec<SendRoute>, loop_region: LoopRegion) -> Project {
-    tracks.push(Track::new(track_id(MASTER), TrackKind::Master, "Master"));
+fn project(tracks: Vec<Track>, sends: Vec<SendRoute>, loop_region: LoopRegion) -> Project {
+    project_with_master_chain(tracks, sends, loop_region, Vec::new())
+}
+
+fn project_with_master_chain(
+    mut tracks: Vec<Track>,
+    sends: Vec<SendRoute>,
+    loop_region: LoopRegion,
+    master_chain: Vec<EffectInstance>,
+) -> Project {
+    tracks.push(Track::from_parts(
+        track_id(MASTER),
+        TrackKind::Master,
+        "Master",
+        Vec::new(),
+        master_chain,
+        Vec::new(),
+        TrackMixState::default(),
+    ));
     let meta = ProjectMeta::new(
         1,
         ProjectId::from_uuid(uid(0x0200_00ff)),
@@ -587,4 +604,45 @@ fn sandboxed_sidechain_and_aux_routes_match_legacy() {
         renders.push(pcm);
     }
     assert_bit_exact(&renders[1], &renders[0]);
+}
+
+/// Sandboxed VST3 effects on an Audio track and on the Master chain: Music
+/// must plan PDC and render the master stage exactly as Legacy does.
+#[test]
+fn sandboxed_track_and_master_chain_match_legacy() {
+    let _guard = SANDBOX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(plugin_host().is_some());
+    let multibus = "dev.floatdaw.sandbox-multibus-test";
+    let project = project_with_master_chain(
+        vec![
+            audio_track(
+                0x1e,
+                vec![audio_clip(0x11e, MEDIA_B, 0, 4_096, 4_096, false)],
+                vec![effect(0x171, PluginBackendKind::Vst3, multibus)],
+            ),
+            audio_track(
+                0x1f,
+                vec![audio_clip(0x11f, MEDIA, 0, 3_000, 301, false)],
+                vec![],
+            ),
+        ],
+        vec![],
+        LoopRegion::default(),
+        vec![effect(0x172, PluginBackendKind::Vst3, multibus)],
+    );
+    let dir = temp_dir();
+    let mut realtime = Vec::new();
+    for engine in [Engine::Legacy, Engine::Music] {
+        let mut service = service(project.clone(), engine, dir.path());
+        realtime.push(render(&mut service, 64));
+    }
+    let onset = |pcm: &[f32]| pcm.iter().position(|v| *v != 0.0).map(|i| i / 2);
+    eprintln!(
+        "realtime onset legacy={:?} music={:?}",
+        onset(&realtime[0]),
+        onset(&realtime[1])
+    );
+    assert_bit_exact(&realtime[1], &realtime[0]);
 }

@@ -3021,16 +3021,19 @@ mod platform {
         let context = unsafe { &*(ref_con.cast::<InputContext>()) };
         // SAFETY: AudioUnit supplies a valid AudioBufferList for the configured non-interleaved format.
         let data = unsafe { &mut *data };
-        if data.mNumberBuffers < 2 {
-            return -50;
-        }
         let bus_index = _bus_number as usize;
         if bus_index >= MAX_AUDIO_BUSES {
             return -50;
         }
         let input = context.buses[bus_index];
         let frames = number_frames as usize;
-        if input.channels == 0 || input.frames < frames || input.channels > 2 {
+        // A mono input element (negotiated mono stream format) pulls exactly
+        // one non-interleaved buffer; only a stereo element pulls two.
+        if input.channels == 0
+            || input.frames < frames
+            || input.channels > 2
+            || data.mNumberBuffers < input.channels
+        {
             return -50;
         }
         for channel in 0..input.channels as usize {
