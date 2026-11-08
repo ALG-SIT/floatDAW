@@ -6,6 +6,9 @@ use float_core::{
     TrackId, TrackKind,
 };
 use float_desktop::AudioMode;
+
+/// Mirrors float-engine's private MAX_MUSIC_NATIVE_LANES_PER_INSTANCE.
+const MUSIC_NATIVE_LANES_PER_INSTANCE: usize = 32;
 use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
 
 fn options(project: &Path, config: &Path, force_new: bool) -> BootOptions {
@@ -20,7 +23,22 @@ fn options(project: &Path, config: &Path, force_new: bool) -> BootOptions {
     }
 }
 
-fn legacy_project(unsupported_plugin: bool) -> Project {
+const UNAVAILABLE_AU: &str = "float.test.unavailable.application-admission";
+
+fn unavailable_effect(instance: float_core::InstanceId) -> float_core::EffectInstance {
+    float_core::EffectInstance::new(
+        instance,
+        float_core::PluginId {
+            backend: float_core::PluginBackendKind::Au,
+            id: UNAVAILABLE_AU.into(),
+        },
+        "retained-slot",
+        0,
+    )
+}
+
+/// One Audio track whose AU effect carries `native_lanes` active parameter lanes.
+fn legacy_project_with(effect: Option<(float_core::InstanceId, usize)>) -> Project {
     let meta = ProjectMeta::new(
         float_persist::SCHEMA_VERSION,
         ProjectId::from_uuid(uuid::Uuid::new_v4()),
@@ -29,28 +47,47 @@ fn legacy_project(unsupported_plugin: bool) -> Project {
         TimeSignature::new(4, 4).unwrap(),
     )
     .unwrap();
-    let tracks = if unsupported_plugin {
-        vec![Track::from_parts(
-            TrackId::from_uuid(uuid::Uuid::new_v4()),
-            TrackKind::Audio,
-            "Unavailable processor must be preserved",
-            vec![],
-            vec![float_core::EffectInstance::new(
-                float_core::InstanceId::from_uuid(uuid::Uuid::new_v4()),
-                float_core::PluginId {
-                    backend: float_core::PluginBackendKind::Au,
-                    id: "float.test.unavailable.application-admission".into(),
-                },
-                "retained-slot",
-                0,
-            )],
-            vec![],
-            Default::default(),
-        )]
-    } else {
-        vec![]
+    let tracks = match effect {
+        Some((instance, native_lanes)) => {
+            let lanes = (0..native_lanes)
+                .map(|n| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": uuid::Uuid::new_v4(),
+                        "target": {
+                            "kind": "plugin",
+                            "instance_id": instance,
+                            "stable_slot_id": "retained-slot",
+                            "plugin_id": {"backend": "au", "id": UNAVAILABLE_AU},
+                            "param_id": format!("au:{}", n + 1)
+                        },
+                        "timebase": "absolute_sample",
+                        "state": {"state": "active"},
+                        "points": [
+                            {"at": {"type": "absolute", "start": 0}, "value": 0.5, "curve": {"curve": "hold"}}
+                        ]
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            vec![Track::from_parts(
+                TrackId::from_uuid(uuid::Uuid::new_v4()),
+                TrackKind::Audio,
+                "Unavailable processor must be preserved",
+                vec![],
+                vec![unavailable_effect(instance)],
+                lanes,
+                Default::default(),
+            )]
+        }
+        None => vec![],
     };
     Project::new(meta, tracks, MixerState::default(), vec![]).unwrap()
+}
+
+fn legacy_project(unsupported_plugin: bool) -> Project {
+    legacy_project_with(
+        unsupported_plugin.then(|| (float_core::InstanceId::from_uuid(uuid::Uuid::new_v4()), 0)),
+    )
 }
 
 #[test]
@@ -143,6 +180,7 @@ fn application_engine_boot_contract() {
     );
     reopened.runtime.shutdown().unwrap();
 
+    // Unavailable processors open under both engines as retained passthroughs.
     let unsupported_path = dir.path().join("unsupported");
     float_persist::save_project(
         &unsupported_path,
@@ -154,9 +192,70 @@ fn application_engine_boot_contract() {
     let bytes = std::fs::read(unsupported_path.join("project.json")).unwrap();
     let history = b"deliberately malformed history suffix\n";
     std::fs::write(unsupported_path.join("history.jsonl"), history).unwrap();
-    let result = boot_runtime(&options(&unsupported_path, &config, false), &prompter);
+    let opened = boot_runtime(&options(&unsupported_path, &config, false), &prompter)
+        .expect("unavailable processors must not refuse the project");
+    let state = opened.facade.query_state().unwrap();
+    let track = state
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("audio track retained");
+    let [effect] = track.effects.as_slice() else {
+        panic!(
+            "unavailable processor must be retained: {:?}",
+            track.effects
+        );
+    };
+    assert_eq!(effect.plugin_id().id, UNAVAILABLE_AU);
+    let health = track
+        .plugin_health
+        .iter()
+        .find(|health| health.instance_id == effect.id().as_uuid().to_string())
+        .expect("unavailable processor reports health");
+    assert_eq!(
+        health.status,
+        float_tools::PluginHealthStatus::Unavailable,
+        "{health:?}"
+    );
+    // Admitted opens repair the corrupted audit suffix to its valid (empty)
+    // prefix exactly as Legacy does; project.json is never rewritten on open.
+    assert!(
+        std::fs::read(unsupported_path.join("history.jsonl"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::read(unsupported_path.join("project.json")).unwrap(),
+        bytes
+    );
+    opened.runtime.shutdown().unwrap();
+    assert_eq!(
+        std::fs::read(unsupported_path.join("project.json")).unwrap(),
+        bytes
+    );
+
+    // Music refuses lanes beyond its per-instance native budget without
+    // silently switching engines; Legacy still opens the same project.
+    let refused_path = dir.path().join("refused");
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    float_persist::save_project(
+        &refused_path,
+        &legacy_project_with(Some((instance, MUSIC_NATIVE_LANES_PER_INSTANCE + 1))),
+        ProjectRevision::ZERO,
+        "old",
+    )
+    .unwrap();
+    let bytes = std::fs::read(refused_path.join("project.json")).unwrap();
+    std::fs::write(refused_path.join("history.jsonl"), history).unwrap();
+    let result = boot_runtime(&options(&refused_path, &config, false), &prompter);
     if legacy {
-        result.unwrap().runtime.shutdown().unwrap();
+        let opened = result.expect("Legacy opens projects Music refuses");
+        let state = opened.facade.query_state().unwrap();
+        assert_eq!(
+            state.tracks[0].automation.len(),
+            MUSIC_NATIVE_LANES_PER_INSTANCE + 1
+        );
+        opened.runtime.shutdown().unwrap();
     } else {
         let error = result
             .err()
@@ -164,12 +263,16 @@ fn application_engine_boot_contract() {
             .to_string();
         assert!(error.contains("Music engine"), "{error}");
         assert!(error.contains("No Legacy fallback"), "{error}");
+        assert!(
+            error.contains("native automation lanes per VST3/AU instance"),
+            "{error}"
+        );
         assert_eq!(
-            std::fs::read(unsupported_path.join("project.json")).unwrap(),
+            std::fs::read(refused_path.join("project.json")).unwrap(),
             bytes
         );
         assert_eq!(
-            std::fs::read(unsupported_path.join("history.jsonl")).unwrap(),
+            std::fs::read(refused_path.join("history.jsonl")).unwrap(),
             history
         );
     }
