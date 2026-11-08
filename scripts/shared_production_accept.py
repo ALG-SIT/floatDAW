@@ -32,6 +32,16 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def run(argv: list[str], *, env: dict[str, str], timeout: int = 60) -> str:
     completed = subprocess.run(
         argv,
@@ -357,6 +367,11 @@ def main() -> int:
         while discovery_file.exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         require(not discovery_file.exists(), "automation discovery remained after shutdown")
+        # The runtime removes its discovery file before the process exits and releases
+        # recovery/session.lock; relaunching in that window aborts with "operation would block".
+        while runtime_pid is not None and pid_alive(runtime_pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        require(runtime_pid is None or not pid_alive(runtime_pid), "runtime process remained after shutdown")
         relaunched = run([
             str(cli), "launch", "--project", str(project), "--no-audio", "--http-port", "0",
         ], env=env, timeout=30)

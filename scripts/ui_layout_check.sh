@@ -80,9 +80,16 @@ for _ in {1..50}; do [[ -f "$DISCOVERY" ]] && break; sleep 0.1; done
 
 # A long gain readout is the widest the knob labels ever get.
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" add-track "Layout track" audio >/dev/null
-TRACK=$(FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" state \
-  | sed -n 's/.*"track_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-[[ -n "$TRACK" ]] || fail "could not read the track id back"
+# Music projects expose an explicit Master track at tracks[0]; the Mixer sorts it last.
+# Resolve the added content track by name from parsed JSON so the effects land on the
+# same track the UI selects below, not on the Master bus.
+TRACK=$(FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" state | python3 -c '
+import json, sys
+tracks = json.load(sys.stdin).get("tracks", [])
+ids = [t["track_id"] for t in tracks if t.get("kind") != "master" and t.get("name") == "Layout track"]
+print(ids[0] if ids else "")
+')
+[[ -n "$TRACK" ]] || fail "could not read the Layout track id back"
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
   "{\"batch\":{\"label\":\"layout\",\"commands\":[{\"kind\":\"set_track_param\",\"payload\":{\"track\":\"$TRACK\",\"value\":{\"type\":\"volume\",\"value\":-12.3}}}]}}" >/dev/null
 
@@ -194,12 +201,15 @@ echo "Mixer check: $REPORT_MIXER"
 floatui screenshot "$WORK_DIR/layout-mixer.png" >/dev/null
 
 # 2. Select track programmatically (clicking center of track-header would hit solo button)
-floatui eval '(() => {
-  const strip = document.querySelector(".channel-strip");
-  if (strip) strip.click();
-  else {
-    const title = document.querySelector(".track-header-title");
-    if (title) title.click();
+floatui eval '(async () => {
+  const strip = Array.from(document.querySelectorAll(".channel-strip:not(.master-strip)"))
+    .find(el => el.textContent && el.textContent.includes("Layout track"));
+  if (!strip) throw new Error("Layout track channel strip not found");
+  strip.click();
+  const deadline = Date.now() + 5000;
+  while (strip.getAttribute("aria-current") !== "true") {
+    if (Date.now() >= deadline) throw new Error("Layout track strip did not become the selected track");
+    await new Promise(resolve => setTimeout(resolve, 20));
   }
 })()' >/dev/null
 
