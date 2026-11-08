@@ -118,6 +118,21 @@ pub use platform_scheduling_macos::{
     request_current_thread as request_macos_worker_qos,
 };
 
+/// Thread-bound macOS Mach time-constraint (real-time) policy for DSP workers.
+#[cfg(target_os = "macos")]
+#[path = "platform_scheduling/macos_time_constraint.rs"]
+pub mod platform_scheduling_macos_time_constraint;
+
+#[cfg(target_os = "macos")]
+pub use platform_scheduling_macos_time_constraint::{
+    MacTimeConstraintGuard, TimeConstraint as MacTimeConstraint,
+    TimeConstraintApplication as MacTimeConstraintApplication,
+    TimeConstraintRestoreFailure as MacTimeConstraintRestoreFailure,
+    TimeConstraintStatus as MacTimeConstraintStatus,
+    current_thread_is_time_constrained as macos_thread_is_time_constrained,
+    request_current_thread as request_macos_worker_time_constraint,
+};
+
 use memmap2::{MmapMut, MmapOptions};
 use thiserror::Error;
 

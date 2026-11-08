@@ -394,6 +394,8 @@ fn m4_v3_worker_loop_unwind_finalizes_guard_before_public_terminal_report() {
     pool.control
         .test_panic_after_scheduling
         .store(true, Ordering::Release);
+    // An idle worker is parked; it reaches the injected unwind only after a wake.
+    pool.wake_worker(0);
     // Join the intentionally panicked worker here, before the ordinary reaper takes
     // ownership. No process-wide hooks or quarantined budget contaminate other tests.
     assert!(pool.handles.pop().unwrap().join().is_err());

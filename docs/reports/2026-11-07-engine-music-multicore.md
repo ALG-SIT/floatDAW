@@ -84,3 +84,35 @@ Apple M4 Max、16 CPU、macOS 27.3、48 kHz、stereo 512 frames、内蔵EQを持
 別に、通常の`take_rt_processor`が設定する実callback相当の予算でも、待機なしのstress計測を実行した。8 Audioは3 runともxrun 0で、平均170.106 μs/callback、user 2.100秒、sys 0.013秒だった。32 Audioはxrunが1774/524/440、実worker render数が74688/114448/117088だった。この32 Audioの測定はfallbackでsource処理を省略した区間を含むため、速度向上の根拠から外した。通常予算での32 Audio、OS scheduling、device待機、SRCを含む認定は残る。raw logは`multicore-bench-*.log`、全24 runの値と集計は`multicore-benchmark-results.json`に保存する。
 
 今回の変更は、対応グラフで実workerがAudioを処理し、直列Master/PDC/meterへ接続する有限単位である。通常Musicの全面移行と性能認定は、上記の残り項目に従って扱う。
+
+## 2026-11-08 追記: 自動worker poolの安定化
+
+### 変更
+
+- **worker待機**: 発行後は最大256回の`spin_loop`のみ行い、その後`std::thread::park`でblockする。callback threadは発行時に`unpark`を1回だけ呼び、起床したworkerが残りtrackがあれば次のworkerを起こす(wake chaining)。macOSのstd parkerはdispatch semaphoreで実装され、`unpark`はallocation・lockを伴わない。停止中もcallbackは走るが、workerはparkしたまま0 spinで待つ。
+- **work sharing**: track claimを64bit word(32bit job tag/16bit track数/16bit next index)のCASで配る。callback threadも同じclaim counterから未claimのtrackを取り自分でrenderする。workerが遅れても未claimのtrackはcallback threadが処理するため、出力は直列とbit一致する。旧実装の「前blockを1回複製してその後無音」は、workerがtrackをclaim済みのままadoption期限を越えた場合(DSP stateを二重renderできない)だけに縮小した。
+- **期限前判定**: callback開始時点ですでにadoption期限を越えている場合や準備中に越えた場合は、時刻記録もleaseも行わず`false`を返し、呼び出し側が直列renderする。
+- **RT scheduling**: macOSではworkerがMach `THREAD_TIME_CONSTRAINT_POLICY`(period=callback周期、computation/constraintは周期から算出、preemptible)を要求し、live callback周期が判明した時点で再設定する。終了時に元のpolicyへ戻す。これはQoSとも、Apple Audio Workgroupへの参加とも別物である。**Audio Workgroupへの参加は未実装**。
+- **worker数**: `available_parallelism()-1`を3で割り切り上げ、1〜4にclampする(M4 Max 16 CPUでは4)。callback threadもrenderするため、実際の並列度はworker+1。8 track以上で自動有効化する条件は維持した。
+
+### release計測(paced)
+
+benchmarkに、512 frames/48 kHzの周期(約10.67 ms)でsleepしながら282 callback(約3秒)を処理する`paced-playing`と、transport停止で同じ処理を行う`paced-stopped`を追加した。CPU%は区間前後の`/bin/ps`のprocess CPU時間差から求める。旧binary(`e263013`)と新binaryを同じfixture・別processで3回ずつ交互に実行した。計測中は別agentのbuildでload averageが10〜16あり、max値はノイズを含む。
+
+| Audio | binary | mode | playing CPU% | stopped CPU% | paced平均 μs | paced xrun | throughput平均 μs | throughput xrun |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 旧 | serial | 3.0–3.3 | 2.7 | 328–347 | 0 | 308–332 | 0 |
+| 8 | 旧 | parallel | 151–167 | 71–166 | 382–717 | 3/3/48 | 132–265 | 1280/118/1650 |
+| 8 | 新 | serial | 3.0 | 2.3–2.7 | 316–323 | 0 | 304–368 | 0 |
+| 8 | 新 | parallel | 3.7–4.0 | 2.3–2.7 | 154–206 | 0 | 154–202 | 0 |
+| 32 | 旧 | serial | 9.0–10.0 | 7.0–8.0 | 980–1130 | 0 | 936–1058 | 0 |
+| 32 | 旧 | parallel | 171–173 | 201–205 | 656–702 | 9/0 | 368–496 | 0/448 |
+| 32 | 新 | serial | 9.3 | 7.3–7.7 | 967–1050 | 0 | 948–1077 | 0 |
+| 32 | 新 | parallel | 9.9–11.0 | 7.0–8.3 | 331–357 | 0 | 322–457 | 0 |
+
+旧parallel 32の3回目は起動直後にpanicし(旧binary側)、2 runのみ記録した。新parallelはidle CPUが直列と同水準になり、xrunは全run 0、平均callback時間は8 trackで約0.5倍、32 trackで約0.33倍になった。停止中の32 track parallelの平均callback時間が直列並みなのは、停止中はsource renderが走らず並列化対象がないためである。raw logは作業時のscratchに保存し、repositoryには入れていない。
+
+### 残り
+
+- 実device(CoreAudio IOProc thread)上での長時間再生、buffer 64/128 framesでの計測、Audio Workgroup参加は未検証・未実装。
+- workerがclaim済みtrackの途中で長時間止まる場合は、DSP stateの二重renderを避けるため1 block分のfallback(前block複製)が残る。
