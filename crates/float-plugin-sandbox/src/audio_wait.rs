@@ -181,6 +181,105 @@ impl Drop for Primitive {
 }
 
 #[cfg(target_os = "macos")]
+pub(super) struct LocalWake {
+    api: MacApi,
+    bell: AtomicU32,
+    waiter: AtomicU32,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl LocalWake {
+    pub(super) fn new() -> Option<Self> {
+        mac_api().map(|api| Self {
+            api,
+            bell: AtomicU32::new(0),
+            waiter: AtomicU32::new(0),
+            pending: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn begin_pass(&self) {
+        self.pending.swap(false, Ordering::Acquire);
+    }
+
+    pub(super) fn notify(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.bell.fetch_add(1, Ordering::SeqCst);
+        if self.waiter.swap(0, Ordering::SeqCst) != 0 {
+            // SAFETY: this process-local aligned word remains alive in Service;
+            // size 4 and flags 0 match the private wait below. No lazy resolution.
+            unsafe {
+                (self.api.wake)(self.bell.as_ptr().cast(), 4, 0);
+            }
+        }
+    }
+
+    pub(super) fn wait(&self, timeout: Duration) {
+        let expected = self.bell.load(Ordering::SeqCst);
+        self.waiter.store(1, Ordering::SeqCst);
+        if !self.pending.load(Ordering::Acquire) && self.bell.load(Ordering::SeqCst) == expected {
+            // SAFETY: live aligned process-local atomic, public os_sync ABI;
+            // private flag 0 and Mach absolute-time clock 32. Bounded wait only.
+            unsafe {
+                (self.api.wait)(
+                    self.bell.as_ptr().cast(),
+                    u64::from(expected),
+                    4,
+                    0,
+                    32,
+                    timeout.as_nanos() as u64,
+                );
+            }
+        }
+        self.waiter.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod local_wake_tests {
+    use super::*;
+
+    #[test]
+    fn private_notification_covers_each_enrollment_boundary() {
+        for boundary in 0..4 {
+            let Some(kick) = LocalWake::new() else { return };
+            kick.begin_pass();
+            if boundary == 0 {
+                kick.notify();
+            }
+            let expected = kick.bell.load(Ordering::SeqCst);
+            if boundary == 1 {
+                kick.notify();
+            }
+            kick.waiter.store(1, Ordering::SeqCst);
+            if boundary == 2 {
+                kick.notify();
+            }
+            let pending = kick.pending.load(Ordering::Acquire);
+            if boundary == 3 {
+                kick.notify();
+            }
+            assert!(pending || kick.bell.load(Ordering::SeqCst) != expected);
+        }
+    }
+
+    #[test]
+    fn private_notification_behind_scan_survives_until_next_pass() {
+        let Some(kick) = LocalWake::new() else { return };
+        kick.begin_pass();
+        for _ in 0..64 {
+            kick.notify();
+        }
+        assert!(kick.pending.load(Ordering::Acquire));
+        kick.begin_pass();
+        assert!(!kick.pending.load(Ordering::Acquire));
+        kick.notify();
+        assert!(kick.pending.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct MacApi {
     wait: unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize, u32, u32, u64) -> i32,

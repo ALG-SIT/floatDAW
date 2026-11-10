@@ -129,6 +129,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ready_by_child[index] += u64::from(receipt.ready);
             std::hint::black_box(receipt);
         }
+        float_plugin_sandbox::flush_audio_wakes();
         ready
     };
     let mut ready_by_child = vec![0_u64; children];
@@ -173,6 +174,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     ready_by_child.fill(0);
     let mut timings = Vec::with_capacity((seconds / period * 2.0) as usize + 1);
+    #[cfg(all(feature = "wake-latency-probe", unix))]
+    let mut wake_latencies = Vec::with_capacity((seconds / period * 2.0) as usize * children + 1);
     let mut overruns = 0_u64;
     let start = Instant::now();
     let mut blocks = 0_u64;
@@ -189,6 +192,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         ready_receipts += callback(&mut ready_by_child);
         let end = Instant::now();
         timings.push(end.duration_since(begin).as_nanos() as u64);
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        for chain in &chains {
+            let latency = chain.input_start_latency_ns_for_test();
+            if latency != 0 {
+                wake_latencies.push(latency);
+            }
+        }
         if end > scheduled + Duration::from_secs_f64(period) {
             overruns += 1;
         }
@@ -258,6 +268,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         "deadline_overruns":if mode=="paced" {Some(overruns)} else {None},
         "sandbox_underruns":after-before
     });
+    #[cfg(all(feature = "wake-latency-probe", unix))]
+    let result = {
+        wake_latencies.sort_unstable();
+        let mut result = result;
+        result["wake_latency_samples"] = json!(wake_latencies.len());
+        if !wake_latencies.is_empty() {
+            result["wake_latency_p50_ns"] = json!(percentile(&wake_latencies, 0.5));
+            result["wake_latency_p99_ns"] = json!(percentile(&wake_latencies, 0.99));
+            result["wake_latency_max_ns"] = json!(wake_latencies.last());
+        }
+        result
+    };
     let out = value("--json", "sandbox-ipc.json")?;
     std::fs::write(out, serde_json::to_vec_pretty(&result)?)?;
     println!("{}", json!({"event":"measured","result":result}));
