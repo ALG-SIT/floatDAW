@@ -59,7 +59,7 @@ pub struct MappingRegion {
     pub offset: u64,
     /// Full region capacity across the ring.
     pub bytes: u64,
-    /// Per-slot stride; zero for the legacy control envelope.
+    /// Per-slot stride; zero for non-ring control regions (legacy envelope and doorbell).
     pub slot_stride_bytes: u64,
     /// Required byte alignment.
     pub alignment: u32,
@@ -106,7 +106,6 @@ impl LayoutManifest {
                 || region.offset < previous_end
                 || end > self.mapping_bytes
                 || required > region.bytes
-                || (index != 0 && region.slot_stride_bytes == 0)
                 || self.regions[..index]
                     .iter()
                     .any(|prior| prior.name == region.name)
