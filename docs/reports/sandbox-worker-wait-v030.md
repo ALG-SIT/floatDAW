@@ -131,7 +131,7 @@ scheduler/cache effects, rather than measuring isolated syscall instruction
 cost. B is retained: wake dispatch is the larger component. The corresponding
 128-frame skip-wake probe stalled because its 2.67 ms period is shorter than
 the 3 ms backstop; its deceptively cheap stalled timings are excluded.
-All four 256-frame variants continued publishing and producing audio.
+All four 256-frame variants published every block and returned ready receipts.
 
 The selected service uses the public `os_sync` API with process-private flag 0
 on macOS. A pending latch is cleared before scanning and checked again after
@@ -164,14 +164,73 @@ lock that table. Each upgraded target retains its mapping and OS primitive
 through the wake. Full capacity fails setup. A process-lifetime `OnceLock`
 lets RT borrow the initialized thread handle without Arc cloning/reclamation.
 The first real transport starts the thread off RT. With no targets, macOS
-uses a 3 ms idle wait and other platforms park; registration wakes it off RT. It is detached, so process exit
-never waits for a join. Private test registries also exercise explicit shutdown.
+uses a 3 ms idle wait and other platforms park; registration wakes it off RT.
+It is detached, so process exit never waits for a join. Private test registries also exercise explicit shutdown.
 Local-only fixtures and the pre-14.4 macOS fallback retain their prior behavior.
 
 The optional Unix `wake-latency-probe` feature timestamps input publication and
 the child's first observation using the shared monotonic clock. The benchmark
 collects preallocated samples outside the host callback's timing span. Normal
 builds contain neither timestamps nor probe clock reads.
+
+## Release IPC acceptance
+
+Apple M4 Max, macOS 27.3, Rust 1.97.0, release, 48 kHz. Each window lasts
+10 s; stages are interleaved. S0 uses the coordinator-provided 0.2.0 binaries,
+d56 uses an isolated build of d56a1b30, and final is source
+`4144fa4bad5089926737c7b90048b34033aca125`. The table reports medians of the
+qualified paired repeats; CPU is child user+system cores.
+
+| Buffer | Children | Repeats | S0 p50/p99 us | d56 p50/p99 us | Final p50/p99 us | Child CPU final/d56 | Strict gate |
+| ---: | ---: | ---: | --- | --- | --- | ---: | --- |
+| 128 | 8 | 3 | 21.000/53.916 | 36.000/135.625 | 15.750/28.084 | 0.601 | PASS |
+| 128 | 32 | 4 | 68.375/106.001 | 159.770/492.833 | 62.917/113.188 | 0.640 | PASS |
+| 128 | 64 | 3 | 129.083/213.541 | 274.208/936.542 | 130.958/219.084 | 0.738 | PASS |
+| 256 | 8 | 4 | 32.730/100.958 | 60.105/178.625 | 27.791/45.374 | 0.546 | PASS |
+| 256 | 32 | 3 | 113.625/170.833 | 195.041/692.333 | 112.167/175.708 | 0.680 | PASS |
+| 256 | 64 | 6 | 220.667/326.667 | 389.854/1245.271 | 228.313/347.000 | 0.739 | PASS |
+| 512 | 8 | 3 | 66.417/181.209 | 101.292/282.917 | 49.375/69.791 | 0.496 | PASS |
+| 512 | 32 | 3 | 203.041/287.750 | 301.417/1049.875 | 198.000/256.208 | 0.652 | PASS |
+| 512 | 64 | 3 | 396.750/518.416 | 631.417/1992.166 | 398.333/496.917 | 0.693 | PASS |
+| 1024 | 8 | 3 | 123.625/371.333 | 141.208/464.208 | 84.875/103.292 | 0.482 | PASS |
+| 1024 | 32 | 3 | 363.417/493.708 | 485.000/1776.000 | 331.000/400.750 | 0.602 | PASS |
+| 1024 | 64 | 3 | 675.208/787.375 | 840.334/3374.000 | 665.416/768.750 | 0.663 | PASS |
+
+All 12 performance cells pass: the worst host p50/p99 increases at 32/64 children are
+3.47% / 6.78% versus S0. Child CPU is
+0.482–0.739x d56. All 51 final-candidate 10 s windows have zero
+submission failures, sandbox underruns and host deadline overruns, with every
+child publishing the full window and returning progressing receipts.
+
+All 153 attempts are retained. Ten S0 controls stalled or had incomplete
+publication/receipt counts, including controls whose legacy `valid` flag was
+true; their entire stage triples are excluded. A bounded requalification
+cohort supplies complete controls. The initial 256/64 three-repeat p99 ratio
+was +10.96%; one predeclared precision extension retains all six pairs,
+including the original slow windows. Selection uses progress/error checks,
+never timing. `qualified/raw-table.md` and `qualified/summary.json` retain every
+qualified value, rejected attempt and cohort identity.
+
+## Publish-to-child-start latency
+
+The Unix probe and normal binaries are interleaved for three 4 s repeats per
+buffer with 64 children. Both profiles complete every publication with zero
+underruns, deadline overruns and submission failures. Probe values sample the
+last observed child-start interval; CLOCK_MONOTONIC resolution is 1 us.
+The normal profile supplies the acceptance timing above.
+
+| Buffer | Start p50 us | Start p99 us | Largest observed us | Period ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 89 | 184 | 515 | 2.667 |
+| 256 | 59 | 126 | 353 | 5.333 |
+| 512 | 41 | 85 | 134 | 10.667 |
+| 1024 | 39 | 79 | 104 | 21.333 |
+
+A 250 us service-backstop trial reduced root-process CPU but worsened host
+p99: 128/32 was 113000 → 156959 ns and 256/64 was 338459 → 358417 ns
+(three interleaved 4 s repeats). The selected interval stays 50 us.
+`timer-ab/raw.json` preserves all values; `private-latency/latency-validated.json`
+contains latency triplets, sample counts and normal/probe host percentiles.
 
 ## Verification
 
@@ -207,3 +266,10 @@ with their respective machines. Windows acceptance must cover MMCSS handoff,
 process-local kick latency, fallback timer rounding and event-handle lifetime
 under load. macOS pre-14.4 fallback, Audio Workgroup integration and real-project
 end-to-end callback qualification remain separate from synthetic IPC timing.
+## Evidence
+
+The durable evidence root is `~/.hermes/projects/float-daw/engine-030-20261111/evidence/mac/wake-fanout-4144fa4b/`. It contains `qualified/summary.json`,
+`qualified/raw-table.md`, all original window JSON/logs, `decomposition.json`,
+`private-latency/latency-validated.json`, `private-gates/results.json`, native
+foreground/background comparisons, source/binary SHA-256 manifests and the
+measurement drivers. Relative paths above resolve from this root.
