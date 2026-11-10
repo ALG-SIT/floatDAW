@@ -21,9 +21,9 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
 
-def command_text(args):
+def command_text(args, cwd=None):
     try:
-        return subprocess.check_output(args, cwd=ROOT, text=True, stderr=subprocess.STDOUT).strip()
+        return subprocess.check_output(args, cwd=cwd or ROOT, text=True, stderr=subprocess.STDOUT).strip()
     except (OSError, subprocess.CalledProcessError) as exc:
         return 'unavailable: ' + str(exc)
 
@@ -58,9 +58,16 @@ def provenance(binaries) -> dict[str, Any]:
             for chunk in iter(lambda: stream.read(1024 * 1024), b''):
                 h.update(chunk)
         hashes[name] = dict(path=str(path), sha256=h.hexdigest())
-    status = command_text(['git', 'status', '--porcelain'])
-    return dict(git_commit=command_text(['git', 'rev-parse', 'HEAD']),
-                git_status_porcelain=status, git_clean=status == '', binaries=hashes,
+    # The measured source is the checkout that produced the binaries, which may
+    # differ from the checkout holding this runner (e.g. stage comparisons).
+    source = Path(next(iter(hashes.values()))['path']).parent if hashes else ROOT
+    status = command_text(['git', 'status', '--porcelain'], cwd=source)
+    runner_status = command_text(['git', 'status', '--porcelain'])
+    return dict(git_commit=command_text(['git', 'rev-parse', 'HEAD'], cwd=source),
+                git_status_porcelain=status, git_clean=status == '',
+                source_toplevel=command_text(['git', 'rev-parse', '--show-toplevel'], cwd=source),
+                runner_git_commit=command_text(['git', 'rev-parse', 'HEAD']),
+                runner_git_clean=runner_status == '', binaries=hashes,
                 platform=platform.platform(), os_version=platform.version(), cpu_model=cpu,
                 logical_cores=psutil.cpu_count(), rustc=command_text(['rustc', '--version']),
                 python=platform.python_version(), psutil=psutil.__version__, argv=sys.argv,
@@ -117,8 +124,15 @@ class TreeSampler:
             first = self.first[key]
             row = dict(pid=last['pid'], name=last['name'])
             for field in ('user_seconds', 'sys_seconds', 'context_switches'):
-                row[field] = (counter_delta(first[field], last[field])
-                              if first[field] is not None and last[field] is not None else None)
+                if first[field] is None or last[field] is None:
+                    row[field] = None
+                elif field == 'context_switches' and last[field] < first[field]:
+                    # Windows reports the sum over live threads only, so a thread
+                    # exit lowers it. Disclose as unavailable instead of failing.
+                    row[field] = None
+                    self.errors.add(f"context switches decreased for pid {last['pid']}")
+                else:
+                    row[field] = counter_delta(first[field], last[field])
             rows.append(row)
         totals = {field: (sum(r[field] for r in rows) if all(r[field] is not None for r in rows) else None)
                   for field in ('user_seconds', 'sys_seconds', 'context_switches')}
