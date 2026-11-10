@@ -249,7 +249,9 @@ fn run_audio_host(
                 buffer_size,
                 response,
             }) => {
-                control.service.transport().stop();
+                // Reopening the device pauses callbacks, not the timeline's play
+                // state. A stop here changes the transport identity before the
+                // shared sandbox graph can quiesce and permanently blocks adoption.
                 let _ = stream.stop();
                 drop(stream);
                 rt_slot = processor_return.recv().ok();
@@ -417,7 +419,7 @@ fn run_null_audio_host(
         status: Arc::clone(&status),
         service: Arc::clone(&service),
     };
-    apply_plugin_block_frames(&null_control, buffer_size as usize);
+    let _ = apply_plugin_block_frames(&null_control, buffer_size as usize);
     let mut deadline = std::time::Instant::now();
     loop {
         let budget = Duration::from_secs_f64(f64::from(buffer_size) / f64::from(sample_rate));
@@ -429,8 +431,8 @@ fn run_null_audio_host(
                 response,
                 ..
             }) => {
-                // Mirror the device path: reconfiguration is never audible mid-playback.
-                service.transport().stop();
+                // Match the device path: a backend change is not a transport
+                // command. Keep the sandbox's frozen transport identity continuous.
                 let next_sr = next_sr.max(1);
                 if next_sr != project_sr {
                     match service.update_sample_rate(next_sr) {
@@ -442,11 +444,15 @@ fn run_null_audio_host(
                         }
                     }
                 }
+                let next_buffer = next_buffer.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
+                if let Err(error) = apply_plugin_block_frames(&null_control, next_buffer as usize) {
+                    let _ = response.send(Err(error));
+                    continue;
+                }
                 sample_rate = next_sr;
-                buffer_size = next_buffer.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
+                buffer_size = next_buffer;
                 block.resize(buffer_size as usize * STEREO, 0.0);
                 apply_status(sample_rate, buffer_size);
-                apply_plugin_block_frames(&null_control, buffer_size as usize);
                 let _ = response.send(Ok(()));
                 deadline = std::time::Instant::now();
                 continue;
@@ -622,7 +628,12 @@ fn open_stream(
         return Err(error.to_string());
     }
 
-    apply_plugin_block_frames(control, engine_frames);
+    if let Err(error) = apply_plugin_block_frames(control, engine_frames) {
+        let _ = stream.stop();
+        drop(stream);
+        *rt_slot = return_receiver.recv().ok();
+        return Err(error);
+    }
     activated.store(true, Ordering::Release);
 
     let detail = if device_sr != sample_rate {
@@ -744,22 +755,25 @@ fn build_resampled_callback(
     Ok((callback, input_max))
 }
 
-/// Tells the engine how many frames a callback renders so sandboxed plug-ins
-/// receive whole callbacks. A failure keeps the previous graph playing and is
-/// surfaced in the backend status rather than failing the stream.
-fn apply_plugin_block_frames(control: &AudioHostControl, frames: usize) {
-    match control.service.set_plugin_block_frames(frames) {
-        Ok(Ok(_)) => {}
-        // The compile error can name plug-in state paths, so only its fact is surfaced.
-        Ok(Err(_)) => record_event(
-            &control.status,
-            BackendEvent::StreamError {
-                kind: float_engine::AudioErrorKind::Backend,
-                message: format!("plug-in block size update to {frames} frames failed"),
-            },
+/// Admits a block-size candidate before the host commits its new configuration.
+/// Failure is reported to the caller as well as the backend event history.
+fn apply_plugin_block_frames(control: &AudioHostControl, frames: usize) -> Result<(), String> {
+    let result = match control.service.set_plugin_block_frames(frames) {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(_)) => format!(
+            "plug-in block size {frames} cannot be admitted; previous audio configuration retained"
         ),
-        Err(_) => {}
-    }
+        Err(_) => "audio service unavailable during block size update".to_owned(),
+    };
+    // A vendor error can contain private state paths; report only the fact.
+    record_event(
+        &control.status,
+        BackendEvent::StreamError {
+            kind: float_engine::AudioErrorKind::UnsupportedConfiguration,
+            message: result.clone(),
+        },
+    );
+    Err(result)
 }
 
 fn build_chunked_callback(mut callback: RtCallback) -> RtCallback {
@@ -834,6 +848,167 @@ fn record_callback_buffer(status: &Arc<Mutex<BackendStatusView>>, frames: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buffer_reconfiguration_preserves_playing_transport_with_master_latency() {
+        const CHILD: &str = "FLOAT_BUFFER_SWITCH_LOCAL_TENANT";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate the control-plane regression from child scheduling and
+            // inherited host overrides. The existing deterministic tenant falls
+            // back locally when its explicitly selected executable cannot start.
+            let invalid_host = tempfile::NamedTempFile::new().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["runtime::tests::buffer_reconfiguration_preserves_playing_transport_with_master_latency", "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("FLOAT_PLUGIN_HOST_PATH", invalid_host.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("isolated buffer-switch regression timed out");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use float_core::{
+            AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
+            CommandBus, Db, EffectInstance, InstanceId, MediaAsset, MediaId, MediaStorageMode,
+            MixerState, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime,
+            StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+        };
+        use float_engine::EngineService;
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        let master_id = TrackId::from_uuid(Uuid::from_u128(1));
+        let master = Track::from_parts(
+            master_id,
+            TrackKind::Master,
+            "Master",
+            vec![],
+            vec![EffectInstance::new(
+                InstanceId::from_uuid(Uuid::from_u128(2)),
+                PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "dev.floatdaw.sandbox-gain-test".into(),
+                },
+                "latency-fixture",
+                1344,
+            )],
+            vec![],
+            TrackMixState::default(),
+        );
+        let media_id = MediaId::from_uuid(Uuid::from_u128(4));
+        let clip = Clip::new(
+            ClipId::from_uuid(Uuid::from_u128(5)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(480_000).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media_id, SampleTime::ZERO, 480_000, StretchMode::None)
+                    .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let source = Track::from_parts(
+            TrackId::from_uuid(Uuid::from_u128(6)),
+            TrackKind::Audio,
+            "constant",
+            vec![clip],
+            vec![],
+            vec![],
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(Uuid::from_u128(3)),
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![source, master],
+            MixerState::new(Some(master_id)),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/constant.wav",
+                "constant",
+                MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        let media = HashMap::from([(
+            media_id,
+            float_media::MediaBuffer::new(Arc::<[f32]>::from(vec![0.25; 480_000]), 1, 48_000)
+                .unwrap(),
+        )]);
+        let mut engine = EngineService::new(CommandBus::new(project), media, 64).unwrap();
+        engine.set_plugin_block_frames(256).unwrap();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let service = Arc::new(service);
+        let status = Arc::new(Mutex::new(BackendStatusView::default()));
+        let host = AudioHost::start(
+            rt,
+            AudioMode::Null,
+            (None, MasterOutputMapping::default()),
+            48_000,
+            256,
+            Arc::clone(&status),
+            Arc::clone(&service),
+        );
+        let transport = service.transport();
+        transport.play();
+        let wait_for_progress = || {
+            let start = transport.position();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while transport.position() < start.saturating_add(4096)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                transport.is_playing(),
+                "audio reconfiguration must not issue a stop"
+            );
+            assert!(
+                transport.position() > start,
+                "playing transport must advance"
+            );
+        };
+        wait_for_progress();
+        for frames in [128, 512, 256] {
+            eprintln!("reconfigure to {frames}, position={}", transport.position());
+            host.reconfigure(None, MasterOutputMapping::default(), 48_000, frames)
+                .unwrap();
+            // Reproduce the reported playing=true/frozen state even if an old
+            // AudioHost incorrectly stopped playback during reconfiguration.
+            assert!(transport.play());
+            wait_for_progress();
+            assert_eq!(status.lock().unwrap().actual_buffer_size, Some(frames));
+        }
+        drop(host);
+        service.shutdown_shared().unwrap();
+    }
+
     #[test]
     fn observed_callback_size_replaces_nominal_status_without_growing_detail() {
         let status = Arc::new(Mutex::new(super::BackendStatusView {
