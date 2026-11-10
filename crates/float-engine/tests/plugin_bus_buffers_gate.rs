@@ -78,9 +78,7 @@ fn sandbox_event_publication_and_generation_checks_do_not_allocate() {
                 sample_offset: 1,
                 data: [if block % 2 == 0 { 0x90 } else { 0x80 }, 60, 100],
             }));
-            for frame in 0..frames {
-                assert!(chain.set_input_frame(frame, 0.25, -0.25));
-            }
+            assert!(chain.set_input_block(std::iter::repeat_n((0.25, -0.25), frames)));
             let _ = chain.process_block_rt(frames);
             let _ = chain.process_bus_buffers_rt_block(
                 frames,

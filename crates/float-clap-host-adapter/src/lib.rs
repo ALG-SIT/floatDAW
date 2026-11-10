@@ -925,6 +925,37 @@ impl RetainedClapChain {
         valid
     }
 
+    /// Copies a complete prepared input block with one admission check.
+    ///
+    /// The iterator must cover exactly the interval admitted by `begin_block`.
+    /// Samples remain private until `process_checked`; no sample arithmetic is
+    /// performed. Like the scalar setter, this never waits for control access.
+    pub fn set_input_block(&self, input: impl ExactSizeIterator<Item = (f32, f32)>) -> bool {
+        if self.block_admission.load(Ordering::Acquire) != 1
+            || self
+                .access
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        // SAFETY: the same existing UnsafeCell access boundary as set_input_frame;
+        // `access` excludes reentry and graph publication excludes control access.
+        let state = unsafe { &mut *self.state.get() };
+        let valid = input.len() == state.frames;
+        if valid {
+            for (destination, (left, right)) in state.audio[..state.frames * 2]
+                .chunks_exact_mut(2)
+                .zip(input)
+            {
+                destination[0] = left;
+                destination[1] = right;
+            }
+        }
+        self.access.store(false, Ordering::Release);
+        valid
+    }
+
     /// Appends a generated/direct point, recording target-local loss on refusal.
     ///
     /// FIFO owners must instead use `try_push_parameter_event` and retain their
@@ -2244,6 +2275,94 @@ mod tests {
 #[cfg(test)]
 mod checked_chain_tests {
     use super::*;
+
+    fn hostblock_chain() -> RetainedClapChain {
+        let path = std::env::var_os("FLOAT_SELF_CLAP_PATH").expect("explicit same-WT fixture");
+        RetainedClapChain::load(
+            path,
+            48_000,
+            256,
+            256,
+            &[RetainedClapSpec {
+                plugin_id: "dev.floatdaw.self-eq".into(),
+                state: None,
+                initial_parameters: vec![],
+            }],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires same-WT FLOAT_SELF_CLAP_PATH"]
+    fn hostblock_input_matches_scalar_bits_and_rejects_invalid_admission() {
+        let chain = hostblock_chain();
+        let audio = (0..256)
+            .map(|i| {
+                (
+                    f32::from_bits(0x8000_0000 + i),
+                    f32::from_bits(0x3f00_0000 + i),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(chain.begin_block(256));
+        for (frame, &(left, right)) in audio.iter().enumerate() {
+            assert!(chain.set_input_frame(frame, left, right));
+        }
+        let snapshot = || {
+            (0..256)
+                .map(|frame| {
+                    let (left, right) = chain.output_frame(frame).unwrap();
+                    (left.to_bits(), right.to_bits())
+                })
+                .collect::<Vec<_>>()
+        };
+        let scalar = snapshot();
+        assert!(chain.begin_block(256));
+        assert!(chain.set_input_block(audio.iter().copied()));
+        assert_eq!(scalar, snapshot());
+        assert!(!chain.set_input_block(audio[..255].iter().copied()));
+        assert!(!chain.begin_block(257));
+        assert!(!chain.set_input_block(audio.iter().copied()));
+        assert!(chain.begin_block(7));
+        assert!(chain.set_input_block(audio[..7].iter().copied()));
+    }
+
+    #[test]
+    #[ignore = "release hosted input sanity timing; requires same-WT FLOAT_SELF_CLAP_PATH"]
+    fn hostblock_input_microbenchmark() {
+        let chains = (0..65).map(|_| hostblock_chain()).collect::<Vec<_>>();
+        let input = (0..256)
+            .map(|i| (i as f32, -(i as f32)))
+            .collect::<Vec<_>>();
+        for block_write in [false, true] {
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for _ in 0..300 {
+                    for chain in &chains {
+                        assert!(chain.begin_block(256));
+                        if block_write {
+                            assert!(chain.set_input_block(input.iter().map(|&(left, right)| (
+                                std::hint::black_box(left),
+                                std::hint::black_box(right),
+                            ))));
+                        } else {
+                            for (frame, &(left, right)) in input.iter().enumerate() {
+                                assert!(chain.set_input_frame(
+                                    frame,
+                                    std::hint::black_box(left),
+                                    std::hint::black_box(right)
+                                ));
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "hostblock_input_block_write={block_write} ns_per_65x256_callback={}",
+                    start.elapsed().as_nanos() / 300
+                );
+            }
+        }
+    }
 
     fn copy_failure<T: Copy>(value: T) -> (T, T) {
         (value, value)

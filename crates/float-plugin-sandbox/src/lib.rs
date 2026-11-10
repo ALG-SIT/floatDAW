@@ -1418,8 +1418,7 @@ trait BusSinks {
     fn index(&self, bus: usize) -> u32;
     fn channels(&self, bus: usize) -> u32;
     fn valid(&self, bus: usize, block_frames: usize) -> bool;
-    fn set_left(&mut self, bus: usize, frame: usize, value: f32);
-    fn set_right(&mut self, bus: usize, frame: usize, value: f32);
+    fn copy_bus(&mut self, bus: usize, frames: usize, left: &[u8], right: &[u8]);
     fn zero(&mut self, frames: usize);
 }
 
@@ -1462,11 +1461,19 @@ impl BusSinks for [SandboxOutputBus<'_>] {
             && (bus.channels != 2 || bus.right.len() >= block_frames)
             && (bus.channels != 1 || bus.right.is_empty())
     }
-    fn set_left(&mut self, bus: usize, frame: usize, value: f32) {
-        self[bus].left[frame] = value;
-    }
-    fn set_right(&mut self, bus: usize, frame: usize, value: f32) {
-        self[bus].right[frame] = value;
+    fn copy_bus(&mut self, bus: usize, frames: usize, left: &[u8], right: &[u8]) {
+        fn copy_plane(destination: &mut [f32], source: &[u8]) {
+            let copied = source.len() / 4;
+            for (sample, bytes) in destination[..copied].iter_mut().zip(source.chunks_exact(4)) {
+                *sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            destination[copied..].fill(0.0);
+        }
+        let bus = &mut self[bus];
+        copy_plane(&mut bus.left[..frames], left);
+        if bus.channels == 2 {
+            copy_plane(&mut bus.right[..frames], right);
+        }
     }
     fn zero(&mut self, frames: usize) {
         zero_sandbox_outputs(self, frames);
@@ -1517,12 +1524,23 @@ impl BusSinks for AtomicSinks<'_> {
     fn valid(&self, bus: usize, block_frames: usize) -> bool {
         <[SandboxBusBuffer] as BusSources>::valid(self.0, bus, block_frames)
     }
-    fn set_left(&mut self, bus: usize, frame: usize, value: f32) {
-        self.0[bus].left[frame].store(value.to_bits(), Ordering::Relaxed);
-    }
-    fn set_right(&mut self, bus: usize, frame: usize, value: f32) {
-        if let Some(sample) = self.0[bus].right.get(frame) {
-            sample.store(value.to_bits(), Ordering::Relaxed);
+    fn copy_bus(&mut self, bus: usize, frames: usize, left: &[u8], right: &[u8]) {
+        fn copy_plane(destination: &[AtomicU32], source: &[u8]) {
+            let copied = source.len() / 4;
+            for (sample, bytes) in destination[..copied].iter().zip(source.chunks_exact(4)) {
+                sample.store(
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                    Ordering::Relaxed,
+                );
+            }
+            for sample in &destination[copied..] {
+                sample.store(0, Ordering::Relaxed);
+            }
+        }
+        let bus = &self.0[bus];
+        copy_plane(&bus.left[..frames], left);
+        if bus.channels == 2 {
+            copy_plane(&bus.right[..frames], right);
         }
     }
     fn zero(&mut self, frames: usize) {
@@ -5425,6 +5443,24 @@ impl SandboxGainChain {
         true
     }
 
+    /// Copies a prepared stereo block under one submission admission guard.
+    ///
+    /// This stages samples only; `process_block_rt` retains the existing release
+    /// publication and receipt protocol. Shared staging samples remain atomic.
+    pub fn set_input_block(&self, input: impl ExactSizeIterator<Item = (f32, f32)>) -> bool {
+        let Some(_submission) = self.begin_submission() else {
+            return false;
+        };
+        if input.len() > self.block_frames {
+            return false;
+        }
+        for (destination, (left, right)) in self.input_block.chunks_exact(CHANNELS).zip(input) {
+            destination[0].store(left.to_bits(), Ordering::Relaxed);
+            destination[1].store(right.to_bits(), Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Reserves the next input sequence for publication.
     ///
     /// The event slot that pushes made after this publication will target is
@@ -6503,14 +6539,12 @@ impl SandboxGainChain {
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         for position in 0..outputs.count() {
             let index = outputs.index(position) as usize;
-            let channels = outputs.channels(position);
-            for frame in 0..previous_frames.min(self.block_frames) {
-                let (left, right) = self.transport.bus_output_frame(expected, index, frame);
-                outputs.set_left(position, frame, left);
-                if channels == 2 {
-                    outputs.set_right(position, frame, right);
-                }
-            }
+            let frames = previous_frames.min(self.block_frames);
+            // The output slot is owned by this reader until end_output_read.
+            // Decode/validate the bus once, not once per sample. Payload bytes
+            // are immutable under that ownership; only the destination may be atomic.
+            let (left, right) = self.transport.bus_output_planes(expected, index, frames);
+            outputs.copy_bus(position, frames, left, right);
         }
         self.transport.end_output_read(expected);
         self.output_sequence.store(expected, Ordering::Release);
@@ -6628,10 +6662,11 @@ impl SandboxGainChain {
         let samples = input.len().min(output.len()).min(BLOCK_SAMPLES);
         let frames = samples / CHANNELS;
         let _ = self.begin_block(frames);
-        for frame in 0..frames {
-            let offset = frame * CHANNELS;
-            let _ = self.set_input_frame(frame, input[offset], input[offset + 1]);
-        }
+        let _ = self.set_input_block(
+            input[..frames * CHANNELS]
+                .chunks_exact(CHANNELS)
+                .map(|frame| (frame[0], frame[1])),
+        );
         let ready = self.process_block_rt(frames);
         for frame in 0..frames {
             let offset = frame * CHANNELS;
@@ -11541,6 +11576,44 @@ impl SandboxTransport {
         }
     }
 
+    /// Returns validated immutable channel bytes while the output slot is owned
+    /// by the reader. An absent/malformed bus is represented by empty planes.
+    fn bus_output_planes(&self, sequence: u64, bus: usize, frames: usize) -> (&[u8], &[u8]) {
+        if bus >= MAX_AUDIO_BUSES {
+            return (&[], &[]);
+        }
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let record_offset = v2_bus_record_offset(block, true, bus);
+        let Ok(record) =
+            protocol_v2::BusRecord::decode(&self.mmap[record_offset..record_offset + 32])
+        else {
+            return (&[], &[]);
+        };
+        let expected_channels = self
+            .atomic_u32(bus_descriptor_offset(SandboxBusDirection::Output, bus) + 8)
+            .load(Ordering::Acquire);
+        if record.bus_id != bus as u32
+            || record.channels != expected_channels
+            || record.format != 1
+            || record.flags != 2
+            || record.audio_offset != v2_bus_audio_offset(block, true, bus) as u64
+            || record.channel_stride_bytes != (MAX_SANDBOX_BLOCK_FRAMES * 4) as u32
+        {
+            return (&[], &[]);
+        }
+        let bytes = frames
+            .min(MAX_SANDBOX_BLOCK_FRAMES)
+            .min(record.capacity_frames as usize)
+            * 4;
+        let base = record.audio_offset as usize;
+        let right = base + V2_BUS_AUDIO_BYTES / 2;
+        (
+            &self.mmap[base..base + bytes],
+            &self.mmap[right..right + bytes],
+        )
+    }
+
+    #[cfg(test)]
     fn bus_output_frame(&self, sequence: u64, bus: usize, frame: usize) -> (f32, f32) {
         if bus >= MAX_AUDIO_BUSES || frame >= MAX_SANDBOX_BLOCK_FRAMES {
             return (0.0, 0.0);
@@ -17387,6 +17460,236 @@ mod editor_event_tests {
             chain.transport.input_owner_load(1),
             protocol_v2::SlotOwner::Ready as u32
         );
+    }
+
+    fn hostblock_fixture(frames: usize) -> (SandboxGainChain, SandboxBlockContext) {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.bus_outputs = (0..3)
+            .map(|index| SandboxBusDescriptor {
+                index,
+                direction: SandboxBusDirection::Output,
+                role: SandboxBusRole::Main,
+                channels: if index == 1 { 1 } else { 2 },
+                active: true,
+                name: format!("bus {index}"),
+            })
+            .collect();
+        chain
+            .transport
+            .initialize_bus_descriptors(&chain.bus_inputs, &chain.bus_outputs);
+        make_input_ready(&chain.transport, 1, frames);
+        assert!(chain.transport.begin_output_block(1));
+        let bits = [0x8000_0000, 0x0000_0001, 0x7fc0_0123, 0x3f80_0000];
+        let left = (0..frames)
+            .map(|i| f32::from_bits(bits[i % bits.len()]))
+            .collect::<Vec<_>>();
+        let right = (0..frames).map(|i| -(i as f32)).collect::<Vec<_>>();
+        for bus in 0..3 {
+            chain.transport.write_bus_output(
+                1,
+                bus,
+                if bus == 1 { 1 } else { 2 },
+                frames,
+                &left,
+                &right,
+            );
+        }
+        chain.transport.publish_output_block(1);
+        let header = chain.transport.read_output_header(1).unwrap();
+        let context = SandboxBlockContext {
+            session_id: header.session_id,
+            stream_epoch: header.stream_epoch,
+            transport_epoch: header.transport_epoch,
+            plan_revision: header.plan_revision,
+            state_epoch: header.state_epoch,
+            render_start: header.delivery_render_start,
+            delivery_render_start: header.delivery_render_start + frames as u64,
+        };
+        (chain, context)
+    }
+
+    #[test]
+    fn hostblock_plane_copy_matches_scalar_for_malformed_and_short_bus_records() {
+        let (chain, _) = hostblock_fixture(7);
+        assert!(chain.transport.begin_output_read(1));
+        let offset = v2_bus_record_offset(1, true, 0);
+        let original =
+            protocol_v2::BusRecord::decode(&chain.transport.mmap[offset..offset + 32]).unwrap();
+        for mutation in 0..10 {
+            let mut record = original;
+            match mutation {
+                0 => {}
+                1 => record.bus_id = 4,
+                2 => record.channels = 1,
+                3 => record.format = 9,
+                4 => record.flags = 1,
+                5 => record.audio_offset += 4,
+                6 => record.channel_stride_bytes += 4,
+                7 => record.capacity_frames = 0,
+                8 => record.capacity_frames = 3,
+                9 => record.capacity_frames = u32::MAX,
+                _ => unreachable!(),
+            }
+            chain.transport.write_v2_bytes(offset, &record.encode());
+            let output = SandboxBusBuffer::new(0, 2, 16);
+            let (left, right) = chain.transport.bus_output_planes(1, 0, 16);
+            AtomicSinks(std::slice::from_ref(&output)).copy_bus(0, 16, left, right);
+            let mut left_plain = [1.0; 16];
+            let mut right_plain = [1.0; 16];
+            let mut plain = [SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut left_plain,
+                right: &mut right_plain,
+            }];
+            plain.as_mut_slice().copy_bus(0, 16, left, right);
+            for frame in 0..16 {
+                let (left, right) = chain.transport.bus_output_frame(1, 0, frame);
+                assert_eq!(
+                    output.left()[frame].load(Ordering::Relaxed),
+                    left.to_bits(),
+                    "mutation={mutation} frame={frame}"
+                );
+                assert_eq!(
+                    output.right()[frame].load(Ordering::Relaxed),
+                    right.to_bits()
+                );
+                assert_eq!(left_plain[frame].to_bits(), left.to_bits());
+                assert_eq!(right_plain[frame].to_bits(), right.to_bits());
+            }
+        }
+        chain.transport.end_output_read(1);
+    }
+
+    #[test]
+    fn hostblock_staging_matches_scalar_bits_and_honors_submission_barrier() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let audio = (0..7)
+            .map(|i| {
+                (
+                    f32::from_bits(0x8000_0000 + i),
+                    f32::from_bits(0x7fc0_0000 + i),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(chain.begin_block(7));
+        for (frame, &(left, right)) in audio.iter().enumerate() {
+            assert!(chain.set_input_frame(frame, left, right));
+        }
+        let scalar = chain
+            .input_block
+            .iter()
+            .map(|sample| sample.load(Ordering::Relaxed))
+            .collect::<Vec<_>>();
+        assert!(chain.begin_block(7));
+        assert!(chain.set_input_block(audio.iter().copied()));
+        assert_eq!(
+            scalar,
+            chain
+                .input_block
+                .iter()
+                .map(|sample| sample.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        );
+        assert!(!chain.set_input_block(std::iter::repeat_n((0.0, 0.0), chain.block_frames() + 1)));
+        chain
+            .submission_gate
+            .store(ACTIVATION_CLOSED, Ordering::Release);
+        assert!(!chain.set_input_block(audio.iter().copied()));
+    }
+
+    #[test]
+    fn hostblock_receipt_multibus_partial_bits_and_underrun() {
+        let (chain, context) = hostblock_fixture(7);
+        let outputs = (0..3)
+            .map(|bus| SandboxBusBuffer::new(bus, if bus == 1 { 1 } else { 2 }, 16))
+            .collect::<Vec<_>>();
+        let mut sinks = AtomicSinks(&outputs);
+        assert_eq!(
+            chain.read_rt_receipt(2, context, &mut sinks, 16, true, false, true),
+            SandboxBlockStatus::Ready
+        );
+        let bits = [0x8000_0000, 0x0000_0001, 0x7fc0_0123, 0x3f80_0000];
+        for output in &outputs {
+            for frame in 0..16 {
+                assert_eq!(
+                    output.left()[frame].load(Ordering::Relaxed),
+                    if frame < 7 { bits[frame % 4] } else { 0 }
+                );
+                if output.channels == 2 {
+                    assert_eq!(
+                        output.right()[frame].load(Ordering::Relaxed),
+                        if frame < 7 {
+                            (-(frame as f32)).to_bits()
+                        } else {
+                            0
+                        }
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            chain.read_rt_receipt(3, context, &mut sinks, 16, true, false, true),
+            SandboxBlockStatus::Failed
+        );
+        for output in &outputs {
+            assert!(
+                output
+                    .left()
+                    .iter()
+                    .all(|sample| sample.load(Ordering::Relaxed) == 0)
+            );
+            assert!(
+                output
+                    .right()
+                    .iter()
+                    .all(|sample| sample.load(Ordering::Relaxed) == 0)
+            );
+        }
+        assert_eq!(chain.underrun_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "release host-side receipt sanity timing; no child DSP"]
+    fn hostblock_receipt_microbenchmark() {
+        const CHAINS: usize = 65;
+        const FRAMES: usize = 256;
+        const CALLBACKS: usize = 300;
+        let fixtures = (0..CHAINS)
+            .map(|_| hostblock_fixture(FRAMES))
+            .collect::<Vec<_>>();
+        let outputs = (0..CHAINS)
+            .map(|_| SandboxBusBuffer::new(0, 2, FRAMES))
+            .collect::<Vec<_>>();
+        for _ in 0..5 {
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..CALLBACKS {
+                // Re-arm the identical receipt outside the timed section. Only this
+                // thread accesses the anonymous fixture; production uses the owner CAS.
+                for (chain, _) in &fixtures {
+                    chain
+                        .transport
+                        .output_owner_store(1, protocol_v2::SlotOwner::Ready);
+                }
+                let start = Instant::now();
+                for ((chain, context), output) in fixtures.iter().zip(&outputs) {
+                    let mut sinks = AtomicSinks(std::slice::from_ref(output));
+                    assert_eq!(
+                        std::hint::black_box(
+                            chain.read_rt_receipt(
+                                2, *context, &mut sinks, FRAMES, true, false, true
+                            )
+                        ),
+                        SandboxBlockStatus::Ready
+                    );
+                }
+                elapsed += start.elapsed();
+            }
+            eprintln!(
+                "hostblock_receipt_ns_per_65x256_callback={}",
+                elapsed.as_nanos() / CALLBACKS as u128
+            );
+        }
     }
 
     #[test]
