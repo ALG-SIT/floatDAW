@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
-from bench_common import median_cells, counter_delta
+from bench_common import median_cells, counter_delta, TreeSampler
 from engine_bench import Runtime
 
 
@@ -43,6 +43,33 @@ class AccountingTests(unittest.TestCase):
     def test_counter_reset_is_not_a_negative_success(self):
         with self.assertRaises(ValueError):
             counter_delta(10, 2)
+
+    def test_decreasing_context_switches_are_unavailable_not_failure(self):
+        sampler = TreeSampler.__new__(TreeSampler)
+        sampler.errors = set()
+        sampler.started = 0.0
+        key = (7, 1.0)
+        first = dict(pid=7, name='child', user_seconds=1.0, sys_seconds=2.0, context_switches=100)
+        last = dict(pid=7, name='child', user_seconds=1.5, sys_seconds=2.5, context_switches=40)
+        sampler.first, sampler.last = {key: first}, {key: last}
+        sampler.poll = lambda: None
+        with patch('bench_common.time.monotonic', return_value=1.0):
+            out = sampler.finish()
+        self.assertIsNone(out['context_switches'])
+        self.assertAlmostEqual(out['user_seconds'], 0.5)
+        self.assertTrue(sampler.errors)
+
+    def test_cpu_time_decrease_still_fails(self):
+        sampler = TreeSampler.__new__(TreeSampler)
+        sampler.errors = set()
+        sampler.started = 0.0
+        key = (7, 1.0)
+        first = dict(pid=7, name='child', user_seconds=2.0, sys_seconds=2.0, context_switches=1)
+        last = dict(pid=7, name='child', user_seconds=1.0, sys_seconds=2.5, context_switches=2)
+        sampler.first, sampler.last = {key: first}, {key: last}
+        sampler.poll = lambda: None
+        with self.assertRaises(ValueError):
+            sampler.finish()
 
 
 if __name__ == '__main__':
