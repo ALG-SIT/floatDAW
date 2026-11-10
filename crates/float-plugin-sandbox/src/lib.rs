@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod audio_wait;
 mod editor_stacking;
 #[cfg(test)]
 mod offline_reset_tests;
@@ -26,6 +27,8 @@ mod protocol_v2_tests;
 #[cfg(test)]
 #[path = "recovery_acceptance_tests.rs"]
 mod recovery_acceptance_tests;
+#[cfg(test)]
+mod wait_tests;
 /// Whether this platform provides scoped native editor capture and input.
 /// Other hosting, parameter editing and VST3 preset operations remain independent.
 pub fn editor_computer_use_supported() -> bool {
@@ -44,7 +47,7 @@ struct AudioWorkerScheduling {
 
 #[cfg(windows)]
 impl AudioWorkerScheduling {
-    fn enter_pro_audio() -> Option<Self> {
+    fn enter_pro_audio(_transport: &SandboxTransport) -> Option<Self> {
         use windows_sys::Win32::System::Threading::{
             AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
             AvSetMmThreadPriority,
@@ -86,12 +89,38 @@ impl Drop for AudioWorkerScheduling {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+struct AudioWorkerScheduling {
+    _guard: MacTimeConstraintGuard,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 struct AudioWorkerScheduling;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 impl AudioWorkerScheduling {
-    fn enter_pro_audio() -> Option<Self> {
+    fn enter_pro_audio(transport: &SandboxTransport) -> Option<Self> {
+        let period = transport.worker_period_ns();
+        // Reserve only 1/8 period (at least the kernel's 50 us minimum),
+        // rather than claiming half a callback for every one of many children.
+        // Completion may use the whole period; preemptible=true in the adapter.
+        let policy = MacTimeConstraint {
+            period_ns: period,
+            computation_ns: (period / 8).max(50_000),
+            constraint_ns: period,
+        };
+        let application = request_macos_worker_time_constraint(policy);
+        if application.status != MacTimeConstraintStatus::Applied {
+            // Dropping a successful-but-unverified guard restores standard policy.
+            return None;
+        }
+        application.guard.map(|guard| Self { _guard: guard })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl AudioWorkerScheduling {
+    fn enter_pro_audio(_transport: &SandboxTransport) -> Option<Self> {
         None
     }
 }
@@ -290,7 +319,10 @@ const V2_SUBSPAN_BYTES: usize = V2_SUBSPAN_CAPACITY * V2_SUBSPAN_RECORD_BYTES;
 const V2_AUDIO_BASE: usize = V2_SUBSPAN_BASE + SANDBOX_RING_BLOCKS * V2_SUBSPAN_BYTES;
 const V2_BUS_AUDIO_BYTES: usize = MAX_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS * 4;
 const V2_AUDIO_SLOT_BYTES: usize = MAX_AUDIO_BUSES * V2_BUS_AUDIO_BYTES * 2;
-const MAPPED_LEN: usize = V2_AUDIO_BASE + SANDBOX_RING_BLOCKS * V2_AUDIO_SLOT_BYTES;
+// Dedicated cache-line-aligned doorbell region; no legacy offsets change.
+const DOORBELL_BASE: usize = (V2_AUDIO_BASE + SANDBOX_RING_BLOCKS * V2_AUDIO_SLOT_BYTES + 63) & !63;
+const WAITER_OFFSET: usize = DOORBELL_BASE + 4;
+const MAPPED_LEN: usize = DOORBELL_BASE + 64;
 
 fn v2_header_offset(block: usize) -> usize {
     V2_HEADERS_BASE + block * V2_HEADER_BYTES
@@ -3062,7 +3094,13 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(latency_samples)?;
+        transport.set_worker_preparation(options);
         let mut command = sandbox_command(executable.as_ref());
+        #[cfg(windows)]
+        command.env(
+            "FLOAT_SANDBOX_WAKE_EVENT",
+            audio_wait::event_name(transport.session_id),
+        );
         command
             .arg("--tenant")
             .arg(tenant)
@@ -3152,7 +3190,13 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
+        transport.set_worker_preparation(options);
         let mut command = sandbox_command(executable.as_ref());
+        #[cfg(windows)]
+        command.env(
+            "FLOAT_SANDBOX_WAKE_EVENT",
+            audio_wait::event_name(transport.session_id),
+        );
         command
             .arg("--tenant")
             .arg(VST3_TENANT)
@@ -3220,7 +3264,13 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
+        transport.set_worker_preparation(options);
         let mut command = sandbox_command(executable.as_ref());
+        #[cfg(windows)]
+        command.env(
+            "FLOAT_SANDBOX_WAKE_EVENT",
+            audio_wait::event_name(transport.session_id),
+        );
         command
             .arg("--tenant")
             .arg(AU_TENANT)
@@ -6661,7 +6711,47 @@ impl Drop for SandboxGainChain {
     }
 }
 
-/// Idle pacing for a sandbox child's block loop.
+/// Bounded, host-woken child idle wait. IdleBackoff is only the old-OS fallback.
+struct ChildWait {
+    fallback: IdleBackoff,
+}
+
+impl ChildWait {
+    fn new() -> Self {
+        Self {
+            fallback: IdleBackoff::new(),
+        }
+    }
+
+    fn woke(&mut self) {
+        self.fallback.woke();
+    }
+
+    fn idle(&mut self, transport: &SandboxTransport, last: u64) {
+        if !transport.wait_primitive.available() {
+            self.fallback.idle();
+            return;
+        }
+        let bell = transport.atomic_u32(DOORBELL_BASE);
+        let waiter = transport.atomic_u32(WAITER_OFFSET);
+        if let Some(expected) = audio_wait::prepare(bell, waiter, transport.input_sequence(), last)
+        {
+            transport.wait_primitive.wait(bell, expected);
+            waiter.store(0, Ordering::SeqCst);
+        }
+    }
+
+    // Control barriers and a busy output slot also need pacing, even if there
+    // is already a new input. They are retried after at most the same 3 ms.
+    fn pause(&mut self, transport: &SandboxTransport) {
+        self.idle(
+            transport,
+            transport.input_sequence().load(Ordering::Acquire),
+        );
+    }
+}
+
+/// Idle pacing for a sandbox child's block loop (compatibility fallback only).
 ///
 /// The child has one callback period to pick up a new block, so it spins briefly
 /// after the last one. Spinning unconditionally costs a full core per hosted
@@ -7602,7 +7692,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     });
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
     let mut delay = new_delay(&transport);
     let mut probe_gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire)) as f32;
@@ -7611,7 +7701,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     type PendingContinuity = (u64, u64, u64, u64, u64, u64, u64, u64);
     let mut pending_continuity: Option<PendingContinuity> = None;
     let mut last_continuity_generation = 0_u64;
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     'audio: while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -7732,7 +7822,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -7742,7 +7832,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
         }
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         if let Some(gate) = gate_map.as_ref()
@@ -8029,9 +8119,9 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
     let mut auxiliary = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -8072,7 +8162,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -8082,7 +8172,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
         }
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
@@ -8154,9 +8244,9 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
     let mut output = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -8183,7 +8273,7 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -8193,7 +8283,7 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
         }
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let frames = transport
@@ -8405,7 +8495,7 @@ fn run_vst3_processor_worker(
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
     control_generation: Arc<AtomicU64>,
 ) -> Result<(), SandboxError> {
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     let mut last_sequence = 0_u64;
     let mut event_cursor = Vst3EventCursor::default();
     let mut awaiting_epoch_reset = None;
@@ -8415,7 +8505,7 @@ fn run_vst3_processor_worker(
     let mut bus_output_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_output_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
     // Coalesce restores by parameter while stopped. The fixed array keeps a
     // preset/Undo burst bounded and preserves every distinct parameter.
@@ -8622,19 +8712,19 @@ fn run_vst3_processor_worker(
         // a reset, leave pause acknowledgement available but do not consume
         // another input until main has completed the deferred reset.
         if transport.pending_epoch_reset().is_some() {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         if let Some(epoch) = awaiting_epoch_reset {
             if !transport.rebase_producer_after_epoch_ack(epoch) {
-                idle.idle();
+                idle.pause(&transport);
                 continue;
             }
             awaiting_epoch_reset = None;
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -8650,7 +8740,7 @@ fn run_vst3_processor_worker(
         }
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let frames = transport
@@ -10172,7 +10262,7 @@ fn run_au_processor_worker(
     accepts_midi: bool,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     let mut last_sequence = 0_u64;
     let mut events = Box::new(InputEventCollector::new());
     let bus_descriptor = processor.audio_bus_descriptor();
@@ -10181,7 +10271,7 @@ fn run_au_processor_worker(
     let mut bus_output_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_output_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
@@ -10301,7 +10391,7 @@ fn run_au_processor_worker(
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -10311,7 +10401,7 @@ fn run_au_processor_worker(
         }
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let frames = transport
@@ -10970,6 +11060,7 @@ impl FixedDelay {
 }
 
 struct SandboxTransport {
+    wait_primitive: audio_wait::Primitive,
     _file: File,
     mmap: MmapMut,
     path: PathBuf,
@@ -11014,6 +11105,7 @@ impl SandboxTransport {
         file.set_len(MAPPED_LEN as u64)?;
         let mmap = map_file_mut(&file)?;
         let transport = Self {
+            wait_primitive: audio_wait::Primitive::new(transport_session_id(&path), true)?,
             _file: file,
             mmap,
             session_id: transport_session_id(&path),
@@ -11043,6 +11135,7 @@ impl SandboxTransport {
         file.set_len(MAPPED_LEN as u64)?;
         let mmap = map_file_mut(&file)?;
         let transport = Self {
+            wait_primitive: audio_wait::Primitive::new(transport_session_id(&path), true)?,
             _file: file,
             mmap,
             session_id: transport_session_id(&path),
@@ -11076,6 +11169,7 @@ impl SandboxTransport {
         }
         let mmap = map_file_mut(&file)?;
         Ok(Self {
+            wait_primitive: audio_wait::Primitive::new(transport_session_id(path.as_ref()), false)?,
             _file: file,
             mmap,
             session_id: transport_session_id(path.as_ref()),
@@ -11105,6 +11199,7 @@ impl SandboxTransport {
         }
         let mmap = map_file_mut(&file)?;
         Ok(Self {
+            wait_primitive: audio_wait::Primitive::new(transport_session_id(path.as_ref()), false)?,
             _file: file,
             mmap,
             session_id: transport_session_id(path.as_ref()),
@@ -11121,7 +11216,33 @@ impl SandboxTransport {
         })
     }
 
+    fn set_worker_preparation(&self, options: SandboxPrepareOptions) {
+        self.atomic_u64(DOORBELL_BASE + 8)
+            .store(options.sample_rate.to_bits(), Ordering::Release);
+        self.atomic_u32(DOORBELL_BASE + 16)
+            .store(options.max_block_frames as u32, Ordering::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn worker_period_ns(&self) -> u64 {
+        let rate = f64::from_bits(self.atomic_u64(DOORBELL_BASE + 8).load(Ordering::Acquire));
+        let frames = self.atomic_u32(DOORBELL_BASE + 16).load(Ordering::Acquire);
+        let period = (f64::from(frames) * 1_000_000_000.0 / rate) as u64;
+        period.clamp(100_000, 50_000_000)
+    }
+
+    fn ring_audio_doorbell(&self) -> bool {
+        audio_wait::publish(
+            &self.wait_primitive,
+            self.atomic_u32(DOORBELL_BASE),
+            self.atomic_u32(WAITER_OFFSET),
+        )
+    }
+
     fn initialize(&self, latency_samples: u32) {
+        self.set_worker_preparation(SandboxPrepareOptions::default());
+        self.atomic_u32(DOORBELL_BASE).store(0, Ordering::Relaxed);
+        self.atomic_u32(WAITER_OFFSET).store(0, Ordering::Relaxed);
         self.uncertain_parameter_sequence()
             .store(0, Ordering::Release);
         self.input_sequence().store(0, Ordering::Release);
@@ -11605,6 +11726,7 @@ impl SandboxTransport {
             return;
         }
         self.input_sequence().store(sequence, Ordering::Release);
+        self.ring_audio_doorbell();
     }
 
     fn initialize_au_parameter_domains(
@@ -13476,6 +13598,7 @@ fn ipc_v2_layout_manifest() -> protocol_v2::LayoutManifest {
                 V2_AUDIO_SLOT_BYTES,
                 4,
             ),
+            region("audio_doorbell", DOORBELL_BASE, 64, 0, 64),
         ],
     }
 }
