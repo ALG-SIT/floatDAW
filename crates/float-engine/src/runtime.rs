@@ -1711,6 +1711,9 @@ impl RtProcessor {
             );
         }
         self.process_untapped(output, started);
+        // One physical callback boundary, after all graph chunks and workers.
+        // Per-child publication only sets flags; fan-out owns the child wakes.
+        float_plugin_sandbox::flush_audio_wakes();
         // Receiver offsets belong to this admitted physical callback, not to
         // graph chunks or loop/transport segments. Keep this under CallbackGuard
         // so capture cannot observe a partially completed callback boundary.

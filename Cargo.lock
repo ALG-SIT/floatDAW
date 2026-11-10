@@ -1934,6 +1934,7 @@ dependencies = [
  "image",
  "libc",
  "memmap2",
+ "rtrb",
  "serde",
  "serde_json",
  "sha2",

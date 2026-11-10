@@ -29,6 +29,17 @@ mod protocol_v2_tests;
 mod recovery_acceptance_tests;
 #[cfg(test)]
 mod wait_tests;
+mod wake_fanout;
+
+/// Flushes pending sandbox notifications once after a host audio callback.
+///
+/// Publication itself never wakes a child. This nonblocking, allocation-free
+/// boundary makes at most one process-local wake, independent of child count.
+/// Hosts without an explicit boundary retain the fan-out timer backstop.
+pub fn flush_audio_wakes() {
+    wake_fanout::flush();
+}
+
 /// Whether this platform provides scoped native editor capture and input.
 /// Other hosting, parameter editing and VST3 preset operations remain independent.
 pub fn editor_computer_use_supported() -> bool {
@@ -48,6 +59,10 @@ struct AudioWorkerScheduling {
 #[cfg(windows)]
 impl AudioWorkerScheduling {
     fn enter_pro_audio(_transport: &SandboxTransport) -> Option<Self> {
+        Self::enter_mmcss()
+    }
+
+    fn enter_mmcss() -> Option<Self> {
         use windows_sys::Win32::System::Threading::{
             AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
             AvSetMmThreadPriority,
@@ -2954,6 +2969,15 @@ impl SandboxGainChain {
     #[doc(hidden)]
     pub fn input_submission_sequence_for_test(&self) -> u64 {
         self.transport.input_sequence().load(Ordering::Acquire)
+    }
+
+    /// Last publish-to-child-start latency, for opt-in Unix benchmark probes.
+    #[cfg(all(feature = "wake-latency-probe", unix))]
+    #[doc(hidden)]
+    pub fn input_start_latency_ns_for_test(&self) -> u64 {
+        self.transport
+            .atomic_u64(DOORBELL_BASE + 32)
+            .load(Ordering::Acquire)
     }
     /// Observes actual helper completion without consuming receipts or changing admission.
     #[doc(hidden)]
@@ -7865,6 +7889,15 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
             idle.pause(&transport);
@@ -8205,6 +8238,15 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
             idle.pause(&transport);
@@ -8316,6 +8358,15 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
             idle.pause(&transport);
@@ -8773,6 +8824,15 @@ fn run_vst3_processor_worker(
             event_cursor.audio_retired(sequence);
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
             idle.pause(&transport);
@@ -10434,6 +10494,15 @@ fn run_au_processor_worker(
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
             idle.pause(&transport);
@@ -11095,9 +11164,10 @@ impl FixedDelay {
 }
 
 struct SandboxTransport {
-    wait_primitive: audio_wait::Primitive,
+    wake_target: Option<Arc<wake_fanout::Target>>,
+    wait_primitive: Arc<audio_wait::Primitive>,
     _file: File,
-    mmap: MmapMut,
+    mmap: Arc<MmapMut>,
     path: PathBuf,
     session_id: u64,
     remove_on_drop: bool,
@@ -11109,6 +11179,20 @@ struct SandboxTransport {
     producer_initialized: std::sync::atomic::AtomicBool,
     producer_rebase_authorized: std::sync::atomic::AtomicBool,
     producer_gap: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(feature = "wake-latency-probe", unix))]
+fn probe_monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid initialized out pointer; monotonic clock is shared by all
+    // processes. This optional probe is absent from normal production builds.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+    }
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 fn transport_session_id(path: &Path) -> u64 {
@@ -11138,9 +11222,13 @@ impl SandboxTransport {
             .create_new(true)
             .open(&path)?;
         file.set_len(MAPPED_LEN as u64)?;
-        let mmap = map_file_mut(&file)?;
-        let transport = Self {
-            wait_primitive: audio_wait::Primitive::new(transport_session_id(&path), true)?,
+        let mmap = Arc::new(map_file_mut(&file)?);
+        let mut transport = Self {
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(&path),
+                true,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(&path),
@@ -11156,6 +11244,12 @@ impl SandboxTransport {
             producer_gap: std::sync::atomic::AtomicBool::new(false),
         };
         transport.initialize(latency_samples);
+        if transport.wait_primitive.available() {
+            transport.wake_target = Some(wake_fanout::register(
+                transport.wait_primitive.clone(),
+                transport.mmap.clone(),
+            )?);
+        }
         Ok(transport)
     }
 
@@ -11168,9 +11262,13 @@ impl SandboxTransport {
             .truncate(true)
             .open(&path)?;
         file.set_len(MAPPED_LEN as u64)?;
-        let mmap = map_file_mut(&file)?;
+        let mmap = Arc::new(map_file_mut(&file)?);
         let transport = Self {
-            wait_primitive: audio_wait::Primitive::new(transport_session_id(&path), true)?,
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(&path),
+                true,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(&path),
@@ -11202,9 +11300,13 @@ impl SandboxTransport {
                     .to_owned(),
             ));
         }
-        let mmap = map_file_mut(&file)?;
+        let mmap = Arc::new(map_file_mut(&file)?);
         Ok(Self {
-            wait_primitive: audio_wait::Primitive::new(transport_session_id(path.as_ref()), false)?,
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(path.as_ref()),
+                false,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(path.as_ref()),
@@ -11232,9 +11334,13 @@ impl SandboxTransport {
                     .to_owned(),
             ));
         }
-        let mmap = map_file_mut(&file)?;
+        let mmap = Arc::new(map_file_mut(&file)?);
         Ok(Self {
-            wait_primitive: audio_wait::Primitive::new(transport_session_id(path.as_ref()), false)?,
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(path.as_ref()),
+                false,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(path.as_ref()),
@@ -11267,11 +11373,16 @@ impl SandboxTransport {
     }
 
     fn ring_audio_doorbell(&self) -> bool {
-        audio_wait::publish(
-            &self.wait_primitive,
-            self.atomic_u32(DOORBELL_BASE),
-            self.atomic_u32(WAITER_OFFSET),
-        )
+        if let Some(target) = &self.wake_target {
+            target.publish();
+            true
+        } else {
+            audio_wait::publish(
+                &self.wait_primitive,
+                self.atomic_u32(DOORBELL_BASE),
+                self.atomic_u32(WAITER_OFFSET),
+            )
+        }
     }
 
     fn initialize(&self, latency_samples: u32) {
@@ -11798,6 +11909,9 @@ impl SandboxTransport {
         ) {
             return;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        self.atomic_u64(DOORBELL_BASE + 24)
+            .store(probe_monotonic_ns(), Ordering::Relaxed);
         self.input_sequence().store(sequence, Ordering::Release);
         self.ring_audio_doorbell();
     }
@@ -13322,11 +13436,15 @@ impl SandboxTransport {
     }
 
     fn atomic_u32(&self, offset: usize) -> &AtomicU32 {
+        Self::mapping_atomic_u32(&self.mmap, offset)
+    }
+
+    fn mapping_atomic_u32(mapping: &MmapMut, offset: usize) -> &AtomicU32 {
         assert_eq!(offset % std::mem::align_of::<AtomicU32>(), 0);
-        assert!(offset + std::mem::size_of::<AtomicU32>() <= self.mmap.len());
+        assert!(offset + std::mem::size_of::<AtomicU32>() <= mapping.len());
         // SAFETY: offsets are fixed, aligned, within the live mmap, and used only as
         // atomics for cross-process synchronization.
-        unsafe { &*(self.mmap.as_ptr().add(offset).cast::<AtomicU32>()) }
+        unsafe { &*(mapping.as_ptr().add(offset).cast::<AtomicU32>()) }
     }
 
     fn atomic_i32(&self, offset: usize) -> &std::sync::atomic::AtomicI32 {
