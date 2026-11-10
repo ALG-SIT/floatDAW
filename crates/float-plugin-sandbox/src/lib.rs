@@ -7855,7 +7855,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
             idle.idle(&transport, last_sequence);
             continue;
@@ -8195,7 +8195,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
             idle.idle(&transport, last_sequence);
             continue;
@@ -8306,7 +8306,7 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
             idle.idle(&transport, last_sequence);
             continue;
@@ -8757,7 +8757,7 @@ fn run_vst3_processor_worker(
             }
             awaiting_epoch_reset = None;
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
             idle.idle(&transport, last_sequence);
             continue;
@@ -10424,7 +10424,7 @@ fn run_au_processor_worker(
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
             idle.idle(&transport, last_sequence);
             continue;
@@ -13067,6 +13067,30 @@ impl SandboxTransport {
                 self.input_owner_store(block, protocol_v2::SlotOwner::Empty);
             }
         }
+    }
+
+    // A publication is a queue tail, not a latest-wins mailbox. A delayed
+    // worker must consume older READY inputs before the tail: skipping them
+    // strands their owners at ring wrap and makes activation quiescence fail.
+    // Only published generations are eligible; the host may already be staging
+    // the next slot. The subsequent begin_output_block still acquires ownership
+    // and validates the exact generation/header before any processor work.
+    fn next_pending_input_sequence(&self, last_sequence: u64) -> u64 {
+        let published = self.input_sequence().load(Ordering::Acquire);
+        if published <= last_sequence {
+            return published;
+        }
+        let retired = self.retired_input_sequence().load(Ordering::Acquire);
+        let mut next = published;
+        for block in 0..SANDBOX_RING_BLOCKS {
+            if self.input_owner_load(block) == protocol_v2::SlotOwner::Ready as u32 {
+                let generation = self.input_generation(block).load(Ordering::Acquire);
+                if generation > last_sequence && generation > retired && generation < next {
+                    next = generation;
+                }
+            }
+        }
+        next
     }
 
     fn output_sequence(&self) -> &AtomicU64 {
@@ -16317,6 +16341,54 @@ mod editor_event_tests {
         assert_eq!(header.request_id, 3);
         assert_eq!(header.input_render_start, 192);
         assert_eq!(header.status, 2);
+    }
+
+    #[test]
+    fn worker_drains_ready_inputs_in_publication_order() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        for sequence in 1..=4 {
+            make_input_ready(&transport, sequence, 64);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            transport
+                .input_stream_epoch(block)
+                .store(1, Ordering::Release);
+            transport
+                .input_render_start(block)
+                .store((sequence - 1) * 64, Ordering::Release);
+        }
+        transport.input_sequence().store(4, Ordering::Release);
+        for sequence in 1..=4 {
+            assert_eq!(
+                transport.next_pending_input_sequence(sequence - 1),
+                sequence
+            );
+            assert!(transport.begin_output_block(sequence));
+            transport.publish_output_block(sequence);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            assert_eq!(
+                transport.input_owner_load(block),
+                protocol_v2::SlotOwner::Empty as u32
+            );
+            assert_eq!(transport.read_output_header(block).unwrap().status, 0);
+        }
+        assert_eq!(transport.next_pending_input_sequence(4), 4);
+    }
+
+    #[test]
+    fn worker_queue_selection_respects_wrap_retirement_and_publication_tail() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        for sequence in 7..=10 {
+            make_input_ready(&transport, sequence, 64);
+        }
+        transport.input_sequence().store(9, Ordering::Release);
+        assert_eq!(transport.next_pending_input_sequence(6), 7);
+        assert_eq!(transport.next_pending_input_sequence(7), 8);
+        transport
+            .retired_input_sequence()
+            .store(8, Ordering::Release);
+        assert_eq!(transport.next_pending_input_sequence(6), 9);
+        // Generation 10 is staged but not published, so it cannot wake/advance DSP.
+        assert_eq!(transport.next_pending_input_sequence(9), 9);
     }
 
     #[test]

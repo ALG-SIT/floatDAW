@@ -1387,28 +1387,27 @@ fn note_off_published_while_the_child_is_behind_still_releases_the_voice() {
     assert!(wait_for_sounding_voices(&chain, 2.0));
 
     stall_probe(&chain, 150.0);
-    // These blocks are published while the child sleeps; it wakes to the
-    // last one and used to process only that, never seeing the note-off.
+    // These blocks are published while the child sleeps. It must drain every
+    // queued input in order, including the note-off, after the stall ends.
     assert!(chain.push_note_event(probe_note(60, false)));
     publish_quickly(&chain);
     publish_quickly(&chain);
     publish_quickly(&chain);
-    // Four new blocks yield three skipped blocks: the latest block is
-    // processed normally and is not included in recovered_blocks.
+    // Keep all four pending blocks inside the ring until the stall is over.
     publish_quickly(&chain);
-    // Publish nothing more until the stall is over, keeping the skipped
-    // blocks inside the recoverable ring window.
     std::thread::sleep(Duration::from_millis(200));
 
     // Key 64 is still held, so a panic release would read 0 instead of 1.
     assert!(
         wait_for_sounding_voices(&chain, 1.0),
-        "skipped note-off was not replayed: {:?}",
+        "queued note-off was not delivered: {:?}",
         chain.input_event_diagnostics()
     );
     let diagnostics = chain.input_event_diagnostics();
-    assert!(diagnostics.recovered_blocks >= 3, "{diagnostics:?}");
+    assert_eq!(diagnostics.recovered_blocks, 0, "{diagnostics:?}");
     assert_eq!(diagnostics.lost_blocks, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.dropped_events, 0, "{diagnostics:?}");
+    assert_eq!(diagnostics.forced_releases, 0, "{diagnostics:?}");
 }
 
 #[test]
