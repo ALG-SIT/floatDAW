@@ -143,9 +143,15 @@ fn doorbell_layout_and_old_mapping_handshake_are_rejected() {
     }
     assert!(shorten_mapping(&mut peer));
     assert!(validate_ipc_v2_startup(Some(&peer.to_string()), 128).is_err());
-    let transport = SandboxTransport::anonymous(0).unwrap();
-    transport._file.set_len(DOORBELL_BASE as u64).unwrap();
-    assert!(SandboxTransport::open(transport.path()).is_err());
+    // An older host creates a file that ends where the doorbell region begins.
+    // Build that file directly: Windows cannot shrink a file while it is mapped.
+    let path = unique_transport_path();
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(DOORBELL_BASE as u64).unwrap();
+    drop(file);
+    let opened = SandboxTransport::open(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(opened.is_err());
 }
 
 #[cfg(target_os = "macos")]

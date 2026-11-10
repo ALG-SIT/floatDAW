@@ -33,6 +33,14 @@ impl Target {
         WORK.store(true, Ordering::Release);
     }
 
+    /// Wakes the child now from a non-RT caller instead of waiting for the
+    /// fan-out service. Offline rendering waits for each block's output, so
+    /// the service backstop would otherwise add its interval (rounded up to
+    /// the OS timer resolution on Windows) to every block.
+    pub(super) fn wake_now(&self) {
+        self.drain();
+    }
+
     fn drain(&self) {
         if self.pending.0.load(Ordering::Relaxed) && self.pending.0.swap(false, Ordering::Acquire) {
             // Acquire input BEFORE ringing the shared bell. Clear pending BEFORE
@@ -348,6 +356,28 @@ mod tests {
         target.drain();
         assert_eq!(bell.load(Ordering::SeqCst), 1);
         assert_eq!(waiter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn offline_publication_wakes_without_the_service() {
+        let mut transport = SandboxTransport::anonymous(0).unwrap();
+        let target = target();
+        // No service runs here, so only the direct non-RT wake can ring.
+        transport.mmap = target.mapping.clone();
+        transport.wake_target = Some(target.clone());
+        let bell = transport.atomic_u32(DOORBELL_BASE);
+        let waiter = transport.atomic_u32(super::super::WAITER_OFFSET);
+        waiter.store(1, Ordering::SeqCst);
+        transport.input_sequence().store(1, Ordering::Release);
+        assert!(transport.ring_audio_doorbell());
+        assert_eq!(bell.load(Ordering::SeqCst), 0);
+        transport.wake_audio_worker_now();
+        assert_eq!(bell.load(Ordering::SeqCst), 1);
+        assert_eq!(waiter.load(Ordering::SeqCst), 0);
+        assert!(!target.pending.0.load(Ordering::SeqCst));
+        // Nothing pending: a second direct wake must not ring again.
+        transport.wake_audio_worker_now();
+        assert_eq!(bell.load(Ordering::SeqCst), 1);
     }
 
     #[test]
