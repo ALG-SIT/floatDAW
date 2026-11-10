@@ -22,21 +22,34 @@ fn service_with_plugin(
     plugin_id: &str,
     music: bool,
 ) -> (EngineService, tempfile::TempDir) {
+    service_with_children(latency, plugin_id, music, 1)
+}
+
+fn service_with_children(
+    latency: u32,
+    plugin_id: &str,
+    music: bool,
+    children: usize,
+) -> (EngineService, tempfile::TempDir) {
     let master_id = TrackId::from_uuid(Uuid::from_u128(1));
     let master = Track::from_parts(
         master_id,
         TrackKind::Master,
         "Master",
         vec![],
-        vec![EffectInstance::new(
-            InstanceId::from_uuid(Uuid::from_u128(2)),
-            PluginId {
-                backend: PluginBackendKind::Vst3,
-                id: plugin_id.into(),
-            },
-            "latency-fixture",
-            latency,
-        )],
+        (0..children)
+            .map(|index| {
+                EffectInstance::new(
+                    InstanceId::from_uuid(Uuid::from_u128(2 + index as u128 * 16)),
+                    PluginId {
+                        backend: PluginBackendKind::Vst3,
+                        id: plugin_id.into(),
+                    },
+                    "latency-fixture",
+                    if index == 0 { latency } else { 0 },
+                )
+            })
+            .collect(),
         vec![],
         TrackMixState::default(),
     );
@@ -105,6 +118,31 @@ fn service_with_plugin(
     (service, project_dir)
 }
 
+fn require_same_worktree_host() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let target = root.join("target").canonicalize().unwrap();
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let profile = executable.parent().unwrap().parent().unwrap();
+    assert_eq!(profile.parent().unwrap(), target);
+    let expected = profile.join("float-plugin-host").canonicalize().unwrap();
+    let host =
+        std::env::var_os("FLOAT_PLUGIN_HOST").expect("build and select this worktree's test host");
+    assert_eq!(
+        std::path::PathBuf::from(host).canonicalize().unwrap(),
+        expected
+    );
+    // Discovery gives this optional override priority over FLOAT_PLUGIN_HOST.
+    if let Some(path) = std::env::var_os("FLOAT_PLUGIN_HOST_PATH") {
+        assert_eq!(
+            std::path::PathBuf::from(path).canonicalize().unwrap(),
+            expected
+        );
+    }
+}
+
 fn callback(rt: &mut RtProcessor, output: &mut [f32]) {
     rt.process(output);
     // Give an actual child one callback period, not a burst of 16 requests.
@@ -122,7 +160,7 @@ fn buffer_switch_during_playback_keeps_advancing() {
 #[test]
 fn inadmissible_buffer_change_keeps_previous_graph_playing() {
     use float_plugin_sandbox::{SandboxGainChain, SandboxQuiescenceTestGate};
-    std::env::var_os("FLOAT_PLUGIN_HOST").expect("build and select this worktree's test host");
+    require_same_worktree_host();
     let gate = SandboxQuiescenceTestGate::new().unwrap();
     struct Release<'a>(&'a SandboxQuiescenceTestGate);
     impl Drop for Release<'_> {
@@ -188,13 +226,138 @@ fn inadmissible_buffer_change_keeps_previous_graph_playing() {
     service.shutdown().unwrap();
 }
 
+#[cfg(unix)]
+struct PausedChildren(Vec<String>);
+
+#[cfg(unix)]
+impl PausedChildren {
+    fn new(expected: usize) -> Self {
+        let host = std::env::var("FLOAT_PLUGIN_HOST").unwrap();
+        let processes = std::process::Command::new("ps")
+            .args(["-axo", "pid=,ppid=,args="])
+            .output()
+            .unwrap();
+        assert!(processes.status.success());
+        let pids = String::from_utf8(processes.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?;
+                let parent = fields.next()?.parse::<u32>().ok()?;
+                (parent == std::process::id() && fields.next()? == host).then(|| pid.to_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(pids.len(), expected, "must use real same-worktree children");
+        eprintln!("native children={pids:?}, host={host}");
+        let paused = Self(pids);
+        assert!(
+            std::process::Command::new("kill")
+                .arg("-STOP")
+                .args(&paused.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let states = std::process::Command::new("ps")
+                .args(["-o", "state=", "-p", &paused.0.join(",")])
+                .output()
+                .unwrap();
+            let states = String::from_utf8(states.stdout).unwrap();
+            if states.lines().count() == expected
+                && states.lines().all(|state| state.trim().starts_with('T'))
+            {
+                return paused;
+            }
+            assert!(Instant::now() < deadline, "owned children did not stop");
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PausedChildren {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .arg("-CONT")
+            .args(&self.0)
+            .status();
+    }
+}
+
 fn check_switch(latency: u32) {
-    let (mut service, _project_dir) = service(latency);
+    check_switches(latency, &[128, 512, 1024, 256]);
+}
+
+#[test]
+fn growing_buffer_during_playback_is_accepted() {
+    check_switches(1344, &[512, 256]);
+}
+
+fn check_switches(latency: u32, switches: &[usize]) {
+    check_switches_with_children(latency, switches, 1);
+}
+
+#[test]
+fn several_children_accept_buffer_switches_during_playback() {
+    check_switches_with_children(1344, &[128, 512, 1024, 256], 3);
+}
+
+fn check_switches_with_children(latency: u32, switches: &[usize], children: usize) {
+    // Each case owns its complete process tree, independently of parallel tests.
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "native_buffer_switch_case",
+            "--nocapture",
+        ])
+        .env(
+            "FLOAT_BUFFER_SWITCH_CASE",
+            format!(
+                "{latency}:{children}:{}",
+                switches
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        )
+        .output()
+        .unwrap();
+    eprintln!("{}", String::from_utf8_lossy(&result.stdout));
+    eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.status.success(), "native buffer switch case failed");
+}
+
+#[test]
+#[ignore = "subprocess case; selected by the public-path regression tests"]
+fn native_buffer_switch_case() {
+    let case = std::env::var("FLOAT_BUFFER_SWITCH_CASE").unwrap();
+    let mut parts = case.split(':');
+    let latency = parts.next().unwrap().parse::<u32>().unwrap();
+    let children = parts.next().unwrap().parse::<usize>().unwrap();
+    let switches = parts
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|value| value.parse::<usize>().unwrap())
+        .collect::<Vec<_>>();
+    require_same_worktree_host();
+    let (mut service, _project_dir) = if children == 1 {
+        service(latency)
+    } else {
+        service_with_children(latency, "dev.floatdaw.sandbox-gain-test", true, children)
+    };
     service.set_plugin_block_frames(256).unwrap();
     let transport = service.transport();
     let mut rt = service.take_rt_processor().unwrap();
     let mut output = vec![0.0; 256 * 2];
-    callback(&mut rt, &mut output);
+    for _ in 0..16 {
+        callback(&mut rt, &mut output);
+    }
     transport.play();
     for _ in 0..16 {
         callback(&mut rt, &mut output);
@@ -202,9 +365,27 @@ fn check_switch(latency: u32) {
     assert!(transport.position() > 0);
     assert!(output.iter().any(|sample| sample.abs() > 0.1));
 
-    for frames in [128, 512, 256] {
+    // A paced backend may catch up two adjacent callbacks after a scheduling
+    // delay. The helper must drain both publications, not strand the older
+    // READY slot by jumping straight to the newest input_sequence.
+    #[cfg(unix)]
+    {
+        let paused = PausedChildren::new(children);
+        rt.process(&mut output);
+        rt.process(&mut output);
+        drop(paused);
+    }
+    for _ in 0..16 {
+        callback(&mut rt, &mut output);
+    }
+
+    for &frames in &switches {
         // Backend reconfiguration is not a transport command: retain play state.
         assert!(service.set_plugin_block_frames(frames).unwrap());
+        assert!(
+            !service.set_plugin_block_frames(frames).unwrap(),
+            "requested processing quantum must be committed"
+        );
         output.resize(frames * 2, 0.0);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -217,11 +398,11 @@ fn check_switch(latency: u32) {
                 break;
             }
         }
-        transport.play();
         let start = transport.position();
         for _ in 0..16 {
             callback(&mut rt, &mut output);
         }
+        assert_eq!(transport.position() - start, (frames * 16) as u64);
         let status = service.activation_status();
         eprintln!(
             "latency={latency}, frames={frames}, position={start}->{}; activation={status:?}",
