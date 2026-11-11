@@ -392,8 +392,10 @@ impl Pluck {
             }
         }
         self.dirty = active;
-        let x = ((sum + body) * self.level * (1.0 + 0.1 * self.modulation + 0.1 * self.pressure))
-            as f32;
+        let x = ((sum + body)
+            * self.level
+            * (if self.model == 2 { 1.01 } else { 1.0 })
+            * (1.0 + 0.1 * self.modulation + 0.1 * self.pressure)) as f32;
         *left += x;
         *right += x;
     }

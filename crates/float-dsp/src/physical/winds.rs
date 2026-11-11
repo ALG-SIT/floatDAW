@@ -494,7 +494,9 @@ impl super::PhysicalModel for Winds {
                 self.bend * f64::from(self.bend_range),
             );
         }
-        let output = (sum * self.parameters[LEVEL]) as f32;
+        let output = (sum
+            * self.parameters[LEVEL]
+            * [1.4, 1.08, 1.08][self.parameters[MODEL] as usize]) as f32;
         *left += output;
         *right += output;
     }

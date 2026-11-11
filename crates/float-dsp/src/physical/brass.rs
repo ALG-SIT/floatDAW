@@ -485,7 +485,8 @@ impl PhysicalModel for Brass {
                 }
             }
         }
-        let output = (sum * self.parameters[12]) as f32;
+        let output =
+            (sum * self.parameters[12] * [1.2, 1.0, 1.0][self.parameters[0] as usize]) as f32;
         *left += output;
         *right += output;
     }

@@ -122,7 +122,12 @@ pub fn tuning(case: &Case) {
                 for partial in 1..=6 {
                     let target = target_partial(note, partial);
                     let actual = spectral_partial(&a[(rate / 5) as usize..], rate, target);
-                    assert!((1200.0 * (actual / target).log2()).abs() < 5.0);
+                    let cents = 1200.0 * (actual / target).log2();
+                    eprintln!(
+                        "{} model={} rate={rate} note={note} partial={partial} cents={cents:.4}",
+                        case.id, case.model
+                    );
+                    assert!(cents.abs() < 5.0);
                 }
                 // The first partial already verifies the stretched fundamental.
                 // Inharmonic strings need not satisfy an equal-tempered
@@ -277,6 +282,16 @@ pub fn timbre(case: &Case) {
 pub fn levels(case: &Case) {
     for (count, max_controllers) in [(1, false), (1, true), (10, true)] {
         let mut p = instrument(case, 48_000);
+        if count == 10 {
+            for parameter in p.registration().parameters {
+                if parameter.id == "poly" {
+                    p.set_parameter("poly", parameter.max);
+                }
+                if parameter.id == "mono_legato" {
+                    p.set_parameter("mono_legato", 0.0);
+                }
+            }
+        }
         if max_controllers {
             p.control_change_scoped(1, 127, 0);
             p.channel_pressure(127);
@@ -301,6 +316,12 @@ pub fn levels(case: &Case) {
             assert!(v > 0.0);
             if count == 1 {
                 assert!((0.125..=0.502).contains(&v), "peak={v}");
+                if !max_controllers && !matches!(case.id, "float.strings" | "float.mallets") {
+                    assert!(
+                        (-13.5..=-10.5).contains(&(20.0 * peak[0].max(peak[1]).log10())),
+                        "default single peak={peak:?}"
+                    );
+                }
             }
         }
     }
