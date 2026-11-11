@@ -213,6 +213,10 @@ struct AirColumn {
     dc_in: f64,
     dc_out: f64,
     dc_pole: f64,
+    steady: f64,
+    steady_slew: f64,
+    glitch_target: f64,
+    air_gain_target: f64,
     glitch: f64,
     servo: f64,
     // Reed.
@@ -319,6 +323,10 @@ impl AirColumn {
             dc_in: 0.0,
             dc_out: 0.0,
             dc_pole: 1.0 - TAU * 15.0 / rate,
+            steady: 0.0,
+            steady_slew: TAU * 12.0 / rate,
+            glitch_target: 1.0,
+            air_gain_target: 0.0,
             glitch: 1.0,
             servo: 1.0 / (0.015 * rate),
             reed: [0.0; 2],
@@ -354,7 +362,7 @@ impl AirColumn {
             dark_floor: 1.0,
             dark_floor_target: 1.0,
             air: [OnePole::default(), OnePole::default()],
-            air_gain: 0.0,
+            air_gain: -1.0,
             air_hz: 0.0,
             fill: 0.0,
             flow_mean: 0.0,
@@ -415,6 +423,12 @@ impl AirColumn {
         self.filter_hz = 0.0;
         self.dc_in = 0.0;
         self.dc_out = 0.0;
+        self.steady = 0.0;
+        self.glitch_target = 1.0;
+        self.glitch = 1.0;
+        self.air_gain_target = 0.0;
+        // Negative marks "not yet voiced": the first control update snaps to its target.
+        self.air_gain = -1.0;
         self.reed = [0.0; 2];
         self.mouth = 0.0;
         self.apex_tone.reset();
@@ -712,13 +726,16 @@ impl AirColumn {
             self.dark[0].lowpass(dark_hz.min(rate * 0.3), 0.541, rate);
             self.dark[1].lowpass(dark_hz.min(rate * 0.3), 1.307, rate);
         }
-        self.air_gain = air_gain;
+        self.air_gain_target = air_gain;
+        if self.air_gain < 0.0 {
+            self.air_gain = air_gain;
+        }
         if air_hz > 0.0 && (air_hz / self.air_hz.max(1.0e-9) - 1.0).abs() > 0.01 {
             self.air_hz = air_hz;
             self.air[0].set(air_hz.min(rate * 0.3), rate);
             self.air[1].set(air_hz.min(rate * 0.3), rate);
         }
-        self.glitch = glitch;
+        self.glitch_target = glitch;
         self.gain_target = OUTPUT[model]
             * note_gain(model, hz)
             * drive_gain(model, self.effort)
@@ -760,8 +777,12 @@ impl AirColumn {
         let white = self.noise.next();
         let coloured = self.noise_low.process(white);
         let coloured = coloured - self.noise_high.process(coloured);
-        let reflected =
-            self.lattice.process(self.wall.process(arriving)) * self.loop_gain * self.glitch;
+        // A pad in transit leaks part of the reflection. That energy is lost
+        // inside the tube; it must not appear in the radiated difference.
+        self.glitch += (self.glitch_target - self.glitch) * self.slew;
+        let whole = self.lattice.process(self.wall.process(arriving)) * self.loop_gain;
+        let reflected = whole * self.glitch;
+        let absorbed = whole - reflected;
         let click = white * self.transition * 0.004;
         let radiated = if model == FLUTE {
             self.jet_gain += (self.jet_gain_target - self.jet_gain) * self.slew;
@@ -776,7 +797,7 @@ impl AirColumn {
                     .tanh()
                     - self.jet_bias);
             self.bore.push(returning + flow + click);
-            arriving - returning + self.hiss_band.process(white) * self.hiss
+            arriving - returning - absorbed + self.hiss_band.process(white) * self.hiss
         } else {
             self.gamma += (self.gamma_target - self.gamma) * self.slew;
             let incoming = -reflected;
@@ -813,11 +834,14 @@ impl AirColumn {
             let pulsation = flow - self.flow_mean;
             self.swing = (self.swing * self.swing_decay).max(pulsation.abs());
             // The steady flow that feeds the bore is not radiated.
-            let standing = arriving + incoming;
+            let standing = arriving + incoming - absorbed;
             self.dc_out += (standing - self.dc_out) * self.flow_slew;
             standing - self.dc_out + pulsation * self.fill + coloured * flow.abs() * self.hiss
         };
-        let mut voiced = radiated;
+        // The steady flow through the instrument is not sound.
+        self.steady += (radiated - self.steady) * self.steady_slew;
+        let mut voiced = radiated - self.steady;
+        self.air_gain += (self.air_gain_target - self.air_gain) * self.slew;
         if self.air_gain > 0.0 {
             // Each stage rises 6 dB per octave above the corner.
             for stage in &mut self.air {
