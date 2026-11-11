@@ -10,14 +10,26 @@ fn main() -> io::Result<()> {
     let output =
         env::var("FLOAT_PHYSICAL_DEMO_OUT").unwrap_or_else(|_| "tmp/physical-p1/demo".into());
     fs::create_dir_all(&output)?;
-    let id = env::args().nth(1).unwrap_or_else(|| "float.pluck".into());
-    let registration = float_dsp::physical::registration(&id).ok_or_else(|| {
+    let ids: Vec<String> = env::args().skip(1).collect();
+    if ids.is_empty() {
+        for registration in float_dsp::physical::REGISTRY {
+            render(&output, registration.id)?;
+        }
+    } else {
+        for id in ids {
+            render(&output, &id)?;
+        }
+    }
+    Ok(())
+}
+fn render(output: &str, id: &str) -> io::Result<()> {
+    let registration = float_dsp::physical::registration(id).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "unknown physical instrument")
     })?;
     let model_parameter = registration.parameters.iter().find(|p| p.id == "model");
     let (first, last) = model_parameter.map_or((0, 0), |p| (p.min as i32, p.max as i32));
     for model in first..=last {
-        let mut instrument = PhysicalInstrument::new(&id, 48_000).unwrap();
+        let mut instrument = PhysicalInstrument::new(id, 48_000).unwrap();
         if model_parameter.is_some() {
             instrument.set_parameter("model", f64::from(model));
         }
@@ -46,7 +58,11 @@ fn main() -> io::Result<()> {
         file.write_all(&16_u16.to_le_bytes())?;
         file.write_all(b"data")?;
         file.write_all(&bytes.to_le_bytes())?;
-        let notes = if id == "float.strings" {
+        let notes = if id == "float.piano" {
+            [
+                48, 55, 64, 67, 72, 67, 64, 55, 45, 52, 60, 64, 69, 64, 60, 52,
+            ]
+        } else if id == "float.strings" {
             let transpose = [12_i16, 5, -7, -19][model as usize];
             [
                 55_i16, 57, 58, 62, 60, 58, 57, 55, 53, 55, 57, 58, 57, 53, 50, 55,
@@ -67,7 +83,22 @@ fn main() -> io::Result<()> {
                 48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
             ]
         };
+        let notes = notes.map(|note| {
+            note + if id == "float.mallets" {
+                [0, 12, 36, 7, 12][model as usize]
+            } else {
+                0
+            }
+        });
         for i in 0..frames {
+            if id == "float.mallets" && model == 1 {
+                if i % 96_000 == 0 {
+                    instrument.control_change(64, 127);
+                }
+                if i % 96_000 == 84_000 {
+                    instrument.control_change(64, 0);
+                }
+            }
             if id == "float.piano" {
                 if i == 0 || i == 192_000 {
                     instrument.control_change(64, 127);
@@ -110,6 +141,8 @@ fn main() -> io::Result<()> {
                     notes[i / 24_000],
                     if id == "float.piano" {
                         [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8]
+                    } else if id == "float.brass" {
+                        [60, 85, 110, 100, 127, 90, 75, 65][i / 24_000 % 8]
                     } else {
                         100
                     },
