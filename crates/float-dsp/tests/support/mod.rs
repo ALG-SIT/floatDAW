@@ -6,7 +6,7 @@ pub const CASES: &[Case] = &[
     Case {
         id: "float.epiano",
         model: 0,
-        notes: &[33, 48, 60, 72, 88],
+        notes: &[28, 33, 48, 60, 72, 88, 100],
         envelope: &[
             (
                 33,
@@ -34,7 +34,7 @@ pub const CASES: &[Case] = &[
     Case {
         id: "float.epiano",
         model: 1,
-        notes: &[33, 48, 60, 72, 88],
+        notes: &[33, 48, 60, 72, 88, 96],
         envelope: &[
             (33, Decay { min: 2.5, max: 7.0 }),
             (60, Decay { min: 2.0, max: 5.5 }),
