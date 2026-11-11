@@ -1001,12 +1001,16 @@ impl PlaybackRuntime {
         }
         source.begin_sandbox_activation_quiesce(candidate);
         loop {
-            if source.sandbox_activation_recreate_required(candidate) || Instant::now() >= deadline
-            {
+            let recreate_required = source.sandbox_activation_recreate_required(candidate);
+            if recreate_required || Instant::now() >= deadline {
                 // No candidate was published. Restore submission to the actual
                 // old graph rather than leaving its helper behind a closed gate.
                 source.resume_sandbox_activation_quiesce(candidate);
-                return Err(ActivationDeferredReason::Busy);
+                return Err(if recreate_required {
+                    ActivationDeferredReason::RecreateRequired
+                } else {
+                    ActivationDeferredReason::Busy
+                });
             }
             if source.sandbox_activation_quiescent(candidate) {
                 return Ok(guard);
@@ -2643,6 +2647,87 @@ mod plugin_parameter_cache_tests {
         )
         .unwrap();
         (project, media)
+    }
+
+    #[test]
+    fn activation_admission_busy_error_does_not_prescribe_recovery() {
+        assert_eq!(
+            crate::EngineServiceError::GraphActivationNotAdmissible.to_string(),
+            "audio graph activation is busy; retry the edit"
+        );
+    }
+
+    #[test]
+    fn activation_admission_distinguishes_input_gap_recovery_from_busy() {
+        use float_plugin_sandbox::SandboxBusBuffer;
+
+        let (project, media) = project(0.0, 0.0, 0.5, false);
+        let compiler = GraphCompiler::default();
+        let graph = compiler.compile(&project, &media, 1).unwrap();
+        let chain = Arc::clone(&graph.sandbox_capture_targets(&project)[0].chain);
+        chain.process_block_rt(64);
+        let wait = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !chain.input_submission_completed_for_test() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(chain.input_submission_completed_for_test());
+        };
+        wait();
+        // A rejected packet advances the producer interval but is not published.
+        // The next real child receipt therefore reports the same sticky InputGap
+        // observed during native startup, rather than merely unfinished work.
+        let mut context = chain.prepare_block_context(64, 0, 0, 0).unwrap();
+        context.session_id ^= 1;
+        let input = SandboxBusBuffer::new(0, 2, chain.block_frames());
+        let output = SandboxBusBuffer::new(0, 2, chain.block_frames());
+        assert!(
+            !chain
+                .process_bus_buffers_rt_block_with_context(64, &[input], &[output], context)
+                .ready
+        );
+        chain.process_block_rt(64);
+        wait();
+        assert!(chain.has_input_gap());
+
+        let mut runtime = PlaybackRuntime::new(graph, 256);
+        let rt = runtime.take_rt_processor().unwrap();
+        let publication = runtime.begin_publication(&project).unwrap();
+        let candidate = compiler
+            .compile_reusing(
+                &project,
+                &media,
+                2,
+                &runtime.publication_pool(&publication, &project),
+            )
+            .unwrap();
+        let reason = runtime
+            .prepare_graph_activation(&candidate, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            reason,
+            ActivationDeferredReason::RecreateRequired,
+            "a completed InputGap requires recovery, not another timed retry"
+        );
+        let error = crate::EngineServiceError::from(reason);
+        assert!(matches!(
+            error,
+            crate::EngineServiceError::GraphActivationRecoveryRequired
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("stop playback and save the project")
+        );
+        assert!(
+            chain.prepare_block_context(64, 0, 0, 0).is_some(),
+            "failed admission must reopen the original publisher"
+        );
+        assert_eq!(runtime.graph.current.get().generation(), 1);
+        drop(publication);
+        drop(rt);
+        runtime.shutdown().unwrap();
     }
 
     #[test]

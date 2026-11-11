@@ -153,6 +153,16 @@ target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗�
 ```
 
 `plugin_health[].underruns` は測定区間の前後差で評価し、`capture` の dropped/xrun とは区別する。
+
+トラックのsoloなどの編集で `audio graph activation is busy` が返った場合は、処理中のcallback／helperが完了してから再試行する。
+`audio graph activation requires plug-in recovery` は別の状態であり、待機だけで解消するとは限らない。
+起動中にhelperが入力区間を取りこぼすと、healthが `available` でも最終レシートに `InputGap` が残り、安全なgraph切替を拒否する。
+停止中に `floatctl --project P save_project '{}'` を実行すると、既存のstate capture経路がガード下でInputGapを再armする。
+`state` の `plugin_state_capture_incomplete`／`plugin_state_capture_deferred` がともにfalseであることを確認し、元の編集を再試行する。
+回復できない場合はプロジェクトを開き直す。停止中の外部state captureを伴うautosave（120秒間隔）でも回復する場合があるが、
+固定時間待ちをロード完了の判定として使わない。再生中のSaveは外部state captureを延期するため、この回復手順の代用にはならない。
+この手順はベンダーのサンプルロード完了や発音を保証しないので、音源ごとのMIDI区間をcaptureして別に確認する。
+
 保存後は `project.json` の各 chain の `state_ref` が null でないこと、`query_state` の
 `plugin_state_capture_incomplete` が false であることを確認する（ベンダー state の保存漏れ検出）。
 Windows の live preset 検証ではエディタを開いたまま vendor browser からプリセットを選び、

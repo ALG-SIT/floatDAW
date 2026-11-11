@@ -110,7 +110,7 @@ fn invalid_final_helper_receipt_rejects_edit_without_stranding_playback() {
     assert!(
         matches!(
             result,
-            Err(float_engine::EngineServiceError::GraphActivationNotAdmissible)
+            Err(float_engine::EngineServiceError::GraphActivationRecoveryRequired)
         ),
         "an invalid final receipt must be rejected before committing: {result:?}"
     );
@@ -227,6 +227,7 @@ fn real_project_edit_keeps_transport_usable() {
             matches!(
                 error,
                 float_engine::EngineServiceError::GraphActivationNotAdmissible
+                    | float_engine::EngineServiceError::GraphActivationRecoveryRequired
             ),
             "unexpected rejection: {error}"
         );

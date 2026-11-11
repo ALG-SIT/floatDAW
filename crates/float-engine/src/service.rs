@@ -1600,9 +1600,14 @@ pub enum EngineServiceError {
     /// The dedicated offline render worker has stopped unexpectedly.
     #[error("offline render worker is unavailable")]
     OfflineRenderWorkerUnavailable,
-    /// A retained helper could not prove a safe graph handoff; the edit was not committed.
-    #[error("audio graph activation is busy or requires plug-in recovery; retry the edit")]
+    /// A retained helper is still busy; the edit was not committed.
+    #[error("audio graph activation is busy; retry the edit")]
     GraphActivationNotAdmissible,
+    /// A completed helper receipt cannot authorize handoff; waiting alone cannot repair it.
+    #[error(
+        "audio graph activation requires plug-in recovery; stop playback and save the project before retrying the edit; reopen the project if recovery remains incomplete"
+    )]
+    GraphActivationRecoveryRequired,
     /// The bounded stopped-only plug-in capture is occupied by another snapshot.
     #[error("plug-in state capture is busy; retry after the current save finishes")]
     PluginCaptureBusy,
@@ -1653,6 +1658,18 @@ pub enum EngineServiceError {
             .join(", ")
     )]
     ExportPluginsUnavailable(Vec<UnavailableExportPlugin>),
+}
+
+impl From<crate::ActivationDeferredReason> for EngineServiceError {
+    fn from(reason: crate::ActivationDeferredReason) -> Self {
+        match reason {
+            crate::ActivationDeferredReason::RecreateRequired => {
+                Self::GraphActivationRecoveryRequired
+            }
+            crate::ActivationDeferredReason::Busy
+            | crate::ActivationDeferredReason::HelperTimeout => Self::GraphActivationNotAdmissible,
+        }
+    }
 }
 
 /// A plug-in that blocked an export because it could not start.
@@ -3802,7 +3819,7 @@ impl EngineService {
                         graph,
                         capture.as_ref().map(|capture| &capture.control_guard),
                     )
-                    .map_err(|_| EngineServiceError::GraphActivationNotAdmissible)
+                    .map_err(EngineServiceError::from)
             })
             .transpose()?;
         self.bus = staged_bus;
@@ -5359,7 +5376,7 @@ impl EngineService {
                         graph,
                         capture.as_ref().map(|capture| &capture.control_guard),
                     )
-                    .map_err(|_| EngineServiceError::GraphActivationNotAdmissible)
+                    .map_err(EngineServiceError::from)
             })
             .transpose()?;
         self.bus = candidate;
@@ -5476,7 +5493,7 @@ impl EngineService {
                         graph,
                         capture.as_ref().map(|capture| &capture.control_guard),
                     )
-                    .map_err(|_| EngineServiceError::GraphActivationNotAdmissible)
+                    .map_err(EngineServiceError::from)
             })
             .transpose()?;
         self.bus = candidate;
