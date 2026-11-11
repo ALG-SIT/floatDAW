@@ -481,6 +481,32 @@ fn refresh_with_settings_using_budget<P: Send>(
     settings: &AppSettings,
     max_index_bytes: usize,
     prepare: impl Fn(&LoopEntry) -> P + Sync,
+    embed_batch: impl FnMut(
+        &Path,
+        &[(LoopEntry, u64, u128)],
+        Vec<P>,
+    ) -> (
+        Vec<Option<crate::sound_embedding::SoundEmbedding>>,
+        Vec<Option<crate::sound_embedding::SoundEmbeddingError>>,
+        Option<crate::sound_embedding::SoundEmbeddingError>,
+    ),
+) -> Result<Value, String> {
+    refresh_with_analysis(
+        config_dir,
+        settings,
+        max_index_bytes,
+        prepare,
+        &analyze_file,
+        embed_batch,
+    )
+}
+
+fn refresh_with_analysis<P: Send>(
+    config_dir: &Path,
+    settings: &AppSettings,
+    max_index_bytes: usize,
+    prepare: impl Fn(&LoopEntry) -> P + Sync,
+    analyze: &(impl Fn(&Path) -> Value + Sync),
     mut embed_batch: impl FnMut(
         &Path,
         &[(LoopEntry, u64, u128)],
@@ -513,15 +539,17 @@ fn refresh_with_settings_using_budget<P: Send>(
     }
     let mut kept = Vec::with_capacity(entries.len());
     let mut pending = Vec::new();
+    let mut reusable = std::collections::HashMap::new();
     for entry in entries {
         let (size, modified_ns) = file_stamp(Path::new(&entry.path));
-        if let Some(mut old) = previous.get(&entry.path).cloned()
-            && !needs_embedding_refresh(&old, size, modified_ns, active_space.as_ref())
+        if let Some(old) = previous.get(&entry.path)
+            && !needs_embedding_refresh(old, size, modified_ns, active_space.as_ref())
         {
+            let mut old = old.clone();
             old.entry = entry;
             // Analyzer revisions do not invalidate expensive model vectors.
             if needs_musical_refresh(&old.analysis) {
-                old.analysis = analyze_file(Path::new(&old.entry.path));
+                old.analysis = analyze(Path::new(&old.entry.path));
                 if file_stamp(Path::new(&old.entry.path)) != (size, modified_ns) {
                     old.analysis = Value::Null;
                     old.embedding = None;
@@ -530,6 +558,9 @@ fn refresh_with_settings_using_budget<P: Send>(
             }
             kept.push(old);
         } else {
+            if let Some(old) = previous.get(&entry.path) {
+                reusable.insert(entry.path.clone(), old);
+            }
             pending.push((entry, size, modified_ns));
         }
     }
@@ -552,12 +583,16 @@ fn refresh_with_settings_using_budget<P: Send>(
     let batch = crate::sound_embedding::MAX_AUDIO_BATCH;
     let pending_ref = &pending;
     let prepare_ref = &prepare;
+    let analyze_pending = |entry: &LoopEntry, size, modified_ns| {
+        reusable_analysis(entry, size, modified_ns, &reusable, analyze)
+    };
+    let analyze_pending_ref = &analyze_pending;
     std::thread::scope(|scope| -> Result<(), String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
         scope.spawn(move || {
             let workers = prefetch_workers();
             for (chunk_index, chunk) in pending_ref.chunks(batch).enumerate() {
-                let prepared = prepare_chunk(chunk, workers, prepare_ref);
+                let prepared = prepare_chunk(chunk, workers, prepare_ref, analyze_pending_ref);
                 if sender.send((chunk_index, prepared)).is_err() {
                     break;
                 }
@@ -619,7 +654,7 @@ fn refresh_with_settings_using_budget<P: Send>(
                     stored.modified_ns = current_modified_ns;
                     stored.embedding = None;
                     stored.embedding_failure = None;
-                    stored.analysis = analyze_file(Path::new(&entry.path));
+                    stored.analysis = analyze(Path::new(&entry.path));
                 }
             }
             if let Some(error) = batch_error {
@@ -649,7 +684,7 @@ fn refresh_with_settings_using_budget<P: Send>(
                             size: *size,
                             modified_ns: *modified_ns,
                             embedding: None,
-                            analysis: analyze_file(Path::new(&entry.path)),
+                            analysis: analyze_pending(entry, *size, *modified_ns),
                             embedding_failure: None,
                         });
                     }
@@ -805,11 +840,31 @@ fn prefetch_workers() -> usize {
         .clamp(2, 6)
 }
 
+fn reusable_analysis(
+    entry: &LoopEntry,
+    size: u64,
+    modified_ns: u128,
+    reusable: &std::collections::HashMap<String, &IndexedLoop>,
+    analyze: &(impl Fn(&Path) -> Value + Sync),
+) -> Value {
+    let path = Path::new(&entry.path);
+    if let Some(old) = reusable.get(&entry.path)
+        && (old.size, old.modified_ns) == (size, modified_ns)
+        && !needs_musical_refresh(&old.analysis)
+        && old.analysis["analysis"].is_object()
+        && file_stamp(path) == (size, modified_ns)
+    {
+        return old.analysis.clone();
+    }
+    analyze(path)
+}
+
 /// Analyzes and prepares one batch in parallel, keeping the input order.
 fn prepare_chunk<P: Send>(
     chunk: &[(LoopEntry, u64, u128)],
     workers: usize,
     prepare: &(impl Fn(&LoopEntry) -> P + Sync),
+    analyze: &(impl Fn(&LoopEntry, u64, u128) -> Value + Sync),
 ) -> Vec<(Value, P)> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots = chunk
@@ -821,10 +876,10 @@ fn prepare_chunk<P: Send>(
             scope.spawn(|| {
                 loop {
                     let position = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((entry, _, _)) = chunk.get(position) else {
+                    let Some((entry, size, modified_ns)) = chunk.get(position) else {
                         break;
                     };
-                    let result = (analyze_file(Path::new(&entry.path)), prepare(entry));
+                    let result = (analyze(entry, *size, *modified_ns), prepare(entry));
                     *slots[position]
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
@@ -2015,6 +2070,565 @@ mod tests {
             writer.write_sample(sample).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    fn reuse_fixture(count: usize) -> (tempfile::TempDir, AppSettings, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loops");
+        std::fs::create_dir(&root).unwrap();
+        let first = root.join("loop-000.wav");
+        write_rhythm_wav(&first, 1);
+        for i in 1..count {
+            std::fs::copy(&first, root.join(format!("loop-{i:03}.wav"))).unwrap();
+        }
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders.push(root);
+        let entries = list_approved_library(&settings)
+            .into_iter()
+            .map(|entry| {
+                let (size, modified_ns) = file_stamp(Path::new(&entry.path));
+                let analysis = analyze_file(Path::new(&entry.path));
+                IndexedLoop {
+                    entry,
+                    size,
+                    modified_ns,
+                    embedding: None,
+                    analysis,
+                    embedding_failure: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let analyses = entries.iter().map(|e| e.analysis.clone()).collect();
+        write_index(
+            &dir.path().join(INDEX_FILE),
+            &LoopIndex {
+                version: INDEX_VERSION,
+                entries,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        (dir, settings, analyses)
+    }
+
+    #[test]
+    fn metadata_reuse_a1_single_retry() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        let (dir, settings, analyses) = reuse_fixture(1);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let prepares = std::sync::atomic::AtomicUsize::new(0);
+        let mut embeds = 0;
+        let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+        let mut vector = test_embedding();
+        vector.model_id = space.model_id.clone();
+        vector.revision = space.revision.clone();
+        vector.space_profile = space.profile.clone();
+        vector.preprocessing =
+            Some(float_sound_embedding::preprocess::PREPROCESSING_PROFILE.into());
+        let analyze = |path: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            analyze_file(path)
+        };
+        for _ in 0..2 {
+            refresh_with_analysis(
+                dir.path(),
+                &settings,
+                MAX_INDEX_BYTES as usize,
+                |_| {
+                    prepares.fetch_add(1, Ordering::SeqCst);
+                },
+                &analyze,
+                |_, chunk, _| {
+                    embeds += chunk.len();
+                    (
+                        vec![Some(vector.clone()); chunk.len()],
+                        vec![None; chunk.len()],
+                        None,
+                    )
+                },
+            )
+            .unwrap();
+        }
+        let stored = read_index(&dir.path().join(INDEX_FILE));
+        let mut actual = stored.entries[0].analysis.clone();
+        actual
+            .as_object_mut()
+            .unwrap()
+            .remove("acoustic_candidates");
+        assert_eq!(actual, analyses[0]);
+        assert_eq!(prepares.load(Ordering::SeqCst), 1);
+        assert_eq!(embeds, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "A1 unnecessary analysis");
+    }
+
+    #[test]
+    fn metadata_reuse_a2_terminal_remainder_and_retry() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        let count = crate::sound_embedding::MAX_AUDIO_BATCH + 1;
+        let (dir, settings, analyses) = reuse_fixture(count);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let analyze = |path: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            analyze_file(path)
+        };
+        let mut embeds = 0;
+        let result = refresh_with_analysis(
+            dir.path(),
+            &settings,
+            MAX_INDEX_BYTES as usize,
+            |_| (),
+            &analyze,
+            |_, chunk, _| {
+                embeds += 1;
+                (
+                    vec![None; chunk.len()],
+                    vec![None; chunk.len()],
+                    Some(crate::sound_embedding::SoundEmbeddingError {
+                        code: "timeout".into(),
+                        message: "timeout".into(),
+                    }),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(embeds, 1);
+        assert_eq!(result["total"], count);
+        assert!(
+            result["last_error"]
+                .as_str()
+                .unwrap()
+                .starts_with("timeout:")
+        );
+        let stored = read_index(&dir.path().join(INDEX_FILE));
+        assert_eq!(stored.entries.len(), count);
+        let mut last = stored.entries.last().unwrap().analysis.clone();
+        last.as_object_mut().unwrap().remove("acoustic_candidates");
+        assert_eq!(last, *analyses.last().unwrap());
+        let status = get_loop_library_index_status(dir.path());
+        assert_eq!(status["retry_pending"], true);
+        assert_eq!(status["vectorization"]["processed"], 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "A2 timeout analysis");
+        let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+        let mut vector = test_embedding();
+        vector.model_id = space.model_id.clone();
+        vector.revision = space.revision.clone();
+        vector.space_profile = space.profile.clone();
+        vector.preprocessing =
+            Some(float_sound_embedding::preprocess::PREPROCESSING_PROFILE.into());
+        let retry = refresh_with_analysis(
+            dir.path(),
+            &settings,
+            MAX_INDEX_BYTES as usize,
+            |_| (),
+            &analyze,
+            |_, chunk, _| {
+                (
+                    vec![Some(vector.clone()); chunk.len()],
+                    vec![None; chunk.len()],
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(retry["embedded"], count);
+        assert_eq!(retry["indexed"], count);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "A2 unnecessary analysis including terminal remainder and retry"
+        );
+    }
+
+    #[test]
+    fn metadata_reuse_a3_terminal_codes() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        for code in ["not_available", "invalid_model_output"] {
+            clear_retry_deadlines();
+            let count = crate::sound_embedding::MAX_AUDIO_BATCH + 1;
+            let (dir, settings, analyses) = reuse_fixture(count);
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let mut embeds = 0;
+            let result = refresh_with_analysis(
+                dir.path(),
+                &settings,
+                MAX_INDEX_BYTES as usize,
+                |_| (),
+                &|path| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    analyze_file(path)
+                },
+                |_, chunk, _| {
+                    embeds += 1;
+                    (
+                        vec![None; chunk.len()],
+                        vec![None; chunk.len()],
+                        Some(crate::sound_embedding::SoundEmbeddingError {
+                            code: code.into(),
+                            message: "injected".into(),
+                        }),
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(embeds, 1);
+            assert!(result["last_error"].as_str().unwrap().starts_with(code));
+            let status = get_loop_library_index_status(dir.path());
+            assert_eq!(status["retry_pending"], true);
+            assert_eq!(status["vectorization"]["processed"], 0);
+            let stored = read_index(&dir.path().join(INDEX_FILE));
+            assert_eq!(stored.entries.len(), count);
+            let mut last = stored.entries.last().unwrap().analysis.clone();
+            last.as_object_mut().unwrap().remove("acoustic_candidates");
+            assert_eq!(last, *analyses.last().unwrap());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let deadline = if code == "not_available" {
+                &LAST_UNAVAILABLE
+            } else {
+                &LAST_INVALID_MODEL_OUTPUT
+            };
+            assert!(
+                deadline
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_reuse_a4_invalid_and_low_confidence() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        for case in [
+            "size",
+            "mtime",
+            "old_revision",
+            "missing_revision",
+            "null",
+            "decode_unavailable",
+            "low_confidence",
+            "silence",
+        ] {
+            let (dir, settings, _) = reuse_fixture(1);
+            let path = dir.path().join(INDEX_FILE);
+            let mut index = read_index(&path);
+            let item = &mut index.entries[0];
+            match case {
+                "size" => item.size += 1,
+                "mtime" => item.modified_ns += 1,
+                "old_revision" => item.analysis["musical"]["analyzer_version"] = json!(0),
+                "missing_revision" => {
+                    item.analysis["musical"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("analyzer_version");
+                }
+                "null" => item.analysis = Value::Null,
+                "decode_unavailable" => {
+                    item.analysis =
+                        json!({"musical": MusicalMetadata::unknown("decode_unavailable")})
+                }
+                "low_confidence" => {
+                    item.analysis["musical"] =
+                        json!(MusicalMetadata::unknown("insufficient_evidence"));
+                }
+                "silence" => {
+                    let audio = Path::new(&item.entry.path);
+                    let spec = hound::WavSpec {
+                        channels: 1,
+                        sample_rate: 11025,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    };
+                    let mut writer = hound::WavWriter::create(audio, spec).unwrap();
+                    for _ in 0..11025 {
+                        writer.write_sample(0i16).unwrap();
+                    }
+                    writer.finalize().unwrap();
+                    (item.size, item.modified_ns) = file_stamp(audio);
+                    item.analysis = analyze_file(audio);
+                    assert_eq!(item.analysis["musical"]["sample_kind"]["basis"], "silence");
+                    assert!(item.analysis["analysis"].is_object());
+                }
+                _ => unreachable!(),
+            }
+            write_index(&path, &index).unwrap();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            refresh_with_analysis(
+                dir.path(),
+                &settings,
+                MAX_INDEX_BYTES as usize,
+                |_| (),
+                &|path| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    analyze_file(path)
+                },
+                |_, chunk, _| (vec![None; chunk.len()], vec![None; chunk.len()], None),
+            )
+            .unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(!matches!(case, "low_confidence" | "silence")),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_reuse_a5_space_and_analyzer() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        for old_analyzer in [true, false] {
+            let (dir, settings, _) = reuse_fixture(1);
+            let path = dir.path().join(INDEX_FILE);
+            let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+            let mut vector = test_embedding();
+            vector.model_id = space.model_id.clone();
+            vector.revision = space.revision.clone();
+            vector.space_profile = space.profile.clone();
+            vector.preprocessing =
+                Some(float_sound_embedding::preprocess::PREPROCESSING_PROFILE.into());
+            let mut index = read_index(&path);
+            if old_analyzer {
+                index.entries[0].analysis["musical"]["analyzer_version"] = json!(0);
+            } else {
+                vector.revision = "old-model".into();
+            }
+            index.entries[0].embedding = Some(vector.clone());
+            write_index(&path, &index).unwrap();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let prepares = std::sync::atomic::AtomicUsize::new(0);
+            let mut embeds = 0;
+            let mut new_vector = vector.clone();
+            new_vector.revision = space.revision.clone();
+            refresh_with_analysis(
+                dir.path(),
+                &settings,
+                MAX_INDEX_BYTES as usize,
+                |_| {
+                    prepares.fetch_add(1, Ordering::SeqCst);
+                },
+                &|path| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    analyze_file(path)
+                },
+                |_, chunk, _| {
+                    embeds += chunk.len();
+                    (
+                        vec![Some(new_vector.clone()); chunk.len()],
+                        vec![None; chunk.len()],
+                        None,
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(old_analyzer));
+            assert_eq!(prepares.load(Ordering::SeqCst), usize::from(!old_analyzer));
+            assert_eq!(embeds, usize::from(!old_analyzer));
+            assert_eq!(
+                read_index(&path).entries[0].embedding,
+                Some(if old_analyzer { vector } else { new_vector })
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_reuse_a6_failure_retry() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        for case in ["current", "old", "item_error"] {
+            let (dir, settings, _) = reuse_fixture(1);
+            let path = dir.path().join(INDEX_FILE);
+            let active = crate::sound_embedding::active_audio_space_for(dir.path()).ok();
+            let mut index = read_index(&path);
+            if case != "item_error" {
+                index.entries[0].embedding_failure = Some(EmbeddingFailureCache {
+                    code: "invalid_input".into(),
+                    space: active.as_ref().map_or_else(String::new, space_key),
+                    worker: if case == "current" {
+                        EMBEDDING_WORKER_VERSION
+                    } else {
+                        EMBEDDING_WORKER_VERSION - 1
+                    },
+                });
+            }
+            write_index(&path, &index).unwrap();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let prepares = std::sync::atomic::AtomicUsize::new(0);
+            let mut embeds = 0;
+            for _ in 0..2 {
+                refresh_with_analysis(
+                    dir.path(),
+                    &settings,
+                    MAX_INDEX_BYTES as usize,
+                    |_| {
+                        prepares.fetch_add(1, Ordering::SeqCst);
+                    },
+                    &|path| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        analyze_file(path)
+                    },
+                    |_, chunk, _| {
+                        embeds += chunk.len();
+                        (
+                            vec![None; chunk.len()],
+                            vec![
+                                Some(crate::sound_embedding::SoundEmbeddingError {
+                                    code: "item_error".into(),
+                                    message: "injected".into()
+                                });
+                                chunk.len()
+                            ],
+                            None,
+                        )
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{case}");
+            assert_eq!(
+                prepares.load(Ordering::SeqCst),
+                if case == "current" { 0 } else { 2 },
+                "{case}"
+            );
+            assert_eq!(embeds, if case == "current" { 0 } else { 2 }, "{case}");
+        }
+    }
+
+    #[test]
+    fn metadata_reuse_a7_file_changes_during_embedding() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        let (dir, settings, original) = reuse_fixture(1);
+        let index_path = dir.path().join(INDEX_FILE);
+        let audio = PathBuf::from(&read_index(&index_path).entries[0].entry.path);
+        let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
+        let mut vector = test_embedding();
+        vector.model_id = space.model_id.clone();
+        vector.revision = space.revision.clone();
+        vector.space_profile = space.profile.clone();
+        vector.preprocessing =
+            Some(float_sound_embedding::preprocess::PREPROCESSING_PROFILE.into());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let analyze = |path: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            analyze_file(path)
+        };
+        refresh_with_analysis(
+            dir.path(),
+            &settings,
+            MAX_INDEX_BYTES as usize,
+            |_| (),
+            &analyze,
+            |_, chunk, _| {
+                let spec = hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 11025,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                };
+                let mut writer = hound::WavWriter::create(&audio, spec).unwrap();
+                for _ in 0..1102 {
+                    writer.write_sample(0i16).unwrap();
+                }
+                writer.finalize().unwrap();
+                (
+                    vec![Some(vector.clone()); chunk.len()],
+                    vec![None; chunk.len()],
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        let changed = read_index(&index_path);
+        let item = &changed.entries[0];
+        assert!(item.embedding.is_none());
+        assert_eq!((item.size, item.modified_ns), file_stamp(&audio));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut actual = item.analysis.clone();
+        actual
+            .as_object_mut()
+            .unwrap()
+            .remove("acoustic_candidates");
+        assert_ne!(actual, original[0]);
+        assert_eq!(actual, analyze_file(&audio));
+        refresh_with_analysis(
+            dir.path(),
+            &settings,
+            MAX_INDEX_BYTES as usize,
+            |_| (),
+            &analyze,
+            |_, chunk, _| {
+                (
+                    vec![Some(vector.clone()); chunk.len()],
+                    vec![None; chunk.len()],
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        let stable = read_index(&index_path);
+        assert!(stable.entries[0].embedding.is_some());
+        assert_eq!(
+            (stable.entries[0].size, stable.entries[0].modified_ns),
+            file_stamp(&audio)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn metadata_reuse_a8_partial_snapshot() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let _restore = RestoreRetryDeadlines::clear();
+        let (dir, settings, analyses) = reuse_fixture(1);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut snapshots = 0;
+        refresh_with_analysis(
+            dir.path(),
+            &settings,
+            MAX_INDEX_BYTES as usize,
+            |_| (),
+            &|path| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                analyze_file(path)
+            },
+            |config, chunk, _| {
+                let snapshot = read_index(&config.join(INDEX_FILE));
+                assert_eq!(snapshot.entries.len(), 1);
+                assert!(snapshot.entries[0].embedding.is_none());
+                assert_eq!(snapshot.entries[0].analysis, analyses[0]);
+                snapshots += 1;
+                (vec![None; chunk.len()], vec![None; chunk.len()], None)
+            },
+        )
+        .unwrap();
+        assert_eq!(snapshots, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn metadata_reuse_a8_legacy_index_roundtrip() {
+        let _guard = SEARCH_TEST_GUARD.lock().unwrap();
+        let (dir, _, _) = reuse_fixture(1);
+        let path = dir.path().join(INDEX_FILE);
+        let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding_failure");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let index = read_index(&path);
+        assert_eq!(index.version, INDEX_VERSION);
+        assert_eq!(index.entries.len(), 1);
+        assert!(index.entries[0].embedding_failure.is_none());
+        write_index(&path, &index).unwrap();
+        let reread = read_index(&path);
+        assert_eq!(reread.entries.len(), 1);
+        assert_eq!(reread.entries[0].analysis, index.entries[0].analysis);
     }
 
     #[test]
@@ -3294,7 +3908,12 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let prepared = prepare_chunk(&entries, 3, &|entry: &LoopEntry| entry.id.clone());
+        let prepared = prepare_chunk(
+            &entries,
+            3,
+            &|entry: &LoopEntry| entry.id.clone(),
+            &|entry, _, _| analyze_file(Path::new(&entry.path)),
+        );
         assert_eq!(
             prepared
                 .iter()
