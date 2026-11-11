@@ -36,12 +36,25 @@ fn main() -> io::Result<()> {
         file.write_all(&16_u16.to_le_bytes())?;
         file.write_all(b"data")?;
         file.write_all(&bytes.to_le_bytes())?;
-        let notes = [
-            48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
-        ];
+        let notes = if id == "float.brass" {
+            // Concert-pitch idiomatic registers: trumpet, tenor trombone, horn.
+            let root = [60, 48, 53][model as usize];
+            [0, 7, 12, 9, 7, 4, 2, 0, 5, 9, 12, 14, 12, 9, 7, 0].map(|n| root + n)
+        } else {
+            [
+                48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
+            ]
+        };
         for i in 0..frames {
             if i % 24_000 == 0 && i / 24_000 < notes.len() {
-                instrument.note_on(notes[i / 24_000], 100);
+                instrument.note_on(
+                    notes[i / 24_000],
+                    if id == "float.brass" {
+                        [60, 85, 110, 100, 127, 90, 75, 65][(i / 24_000) % 8]
+                    } else {
+                        100
+                    },
+                );
             }
             if i >= 22_000 && (i - 22_000) % 24_000 == 0 && (i - 22_000) / 24_000 < notes.len() {
                 instrument.note_off(notes[(i - 22_000) / 24_000]);
