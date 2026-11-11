@@ -268,6 +268,24 @@ mod capture_tests {
     }
 
     #[test]
+    fn loop_snapshot_keeps_last_complete_region_during_publication() {
+        let (transport, state) = transport_pair();
+        transport.set_loop(true, 100, 200);
+        let previous = state.loop_region_or((false, 0, 0));
+        state.publish_loop(false, 1000, 2000, || {
+            assert_eq!(state.loop_region_or(previous), previous);
+        });
+        assert_eq!(state.loop_region_or(previous), (false, 1000, 2000));
+        state.publish_loop(true, 3000, 4000, || {
+            assert_eq!(
+                state.loop_region_or((false, 1000, 2000)),
+                (false, 1000, 2000)
+            );
+        });
+        assert_eq!(state.loop_region_or(previous), (true, 3000, 4000));
+    }
+
+    #[test]
     fn seek_during_callback_wins_over_old_position_publication() {
         let (transport, state) = transport_pair();
         transport.seek(100);
@@ -520,6 +538,7 @@ pub(crate) struct TransportState {
     seek_epoch: AtomicU64,
     stop_epoch: AtomicU64,
     live_input_revision: AtomicU64,
+    loop_version: AtomicU64,
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -536,6 +555,7 @@ impl TransportState {
             seek_epoch: AtomicU64::new(0),
             stop_epoch: AtomicU64::new(0),
             live_input_revision: AtomicU64::new(0),
+            loop_version: AtomicU64::new(0),
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
@@ -597,10 +617,56 @@ impl TransportState {
                 .compare_exchange(previous, position, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// One bounded read; a preempted non-RT writer never stalls the callback.
+    pub(crate) fn loop_region_or(&self, previous: (bool, u64, u64)) -> (bool, u64, u64) {
+        // SeqCst gives the version and atomic payload one total order, including
+        // the reader's closing check (Acquire alone would not order earlier reads).
+        let version = self.loop_version.load(Ordering::SeqCst);
+        if version & 1 != 0 {
+            return previous;
+        }
+        let region = (
+            self.loop_enabled.load(Ordering::SeqCst),
+            self.loop_start.load(Ordering::SeqCst),
+            self.loop_end.load(Ordering::SeqCst),
+        );
+        if self.loop_version.load(Ordering::SeqCst) == version {
+            region
+        } else {
+            previous
+        }
+    }
+
     pub(crate) fn set_loop(&self, enabled: bool, start: u64, end: u64) {
-        self.loop_enabled.store(enabled, Ordering::Release);
-        self.loop_start.store(start, Ordering::Release);
-        self.loop_end.store(end, Ordering::Release);
+        self.publish_loop(enabled, start, end, || {});
+    }
+
+    fn publish_loop(&self, enabled: bool, start: u64, end: u64, after_start: impl FnOnce()) {
+        // All callers are non-RT, including project-loop synchronization. Serialize
+        // those writers here rather than relying only on TransportControl's flag.
+        let version = loop {
+            let version = self.loop_version.load(Ordering::SeqCst);
+            if version & 1 == 0
+                && self
+                    .loop_version
+                    .compare_exchange(
+                        version,
+                        version.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                break version;
+            }
+            std::hint::spin_loop();
+        };
+        self.loop_enabled.store(enabled, Ordering::SeqCst);
+        self.loop_start.store(start, Ordering::SeqCst);
+        after_start();
+        self.loop_end.store(end, Ordering::SeqCst);
+        self.loop_version
+            .store(version.wrapping_add(2), Ordering::SeqCst);
     }
 }
 

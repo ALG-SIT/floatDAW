@@ -700,6 +700,7 @@ impl PlaybackRuntime {
             transition: OutputTransition::default(),
             active_parameter_revision: 0,
             active_seek_epoch: 0,
+            last_loop_region: (false, 0, 0),
             active_stop_epoch: 0,
             pending_timeline_stop_release: false,
             transport_epoch: 0,
@@ -773,6 +774,7 @@ impl PlaybackRuntime {
                 transition: OutputTransition::default(),
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
+                last_loop_region: (false, 0, 0),
                 active_stop_epoch: 0,
                 pending_timeline_stop_release: false,
                 transport_epoch: 0,
@@ -1665,6 +1667,7 @@ pub struct RtProcessor {
     transition: OutputTransition,
     active_parameter_revision: u64,
     active_seek_epoch: u64,
+    last_loop_region: (bool, u64, u64),
     active_stop_epoch: u64,
     // Observing a stop is not delivery: graph adoption or PDC can defer rendering.
     pending_timeline_stop_release: bool,
@@ -1782,9 +1785,8 @@ impl RtProcessor {
             self.transition.initialized = false;
             self.active_seek_epoch = seek_epoch;
         }
-        let loop_enabled = self.transport.loop_enabled();
-        let loop_start = self.transport.loop_start();
-        let loop_end = self.transport.loop_end();
+        self.last_loop_region = self.transport.loop_region_or(self.last_loop_region);
+        let (loop_enabled, loop_start, loop_end) = self.last_loop_region;
 
         // Take adoption ownership before reading the published graph, so a Service
         // publication cannot replace it between this read and the adoption below.
