@@ -652,8 +652,8 @@ fn bus_fader_public_refusals_preserve_live_state_and_stereo() {
     ));
     assert_eq!(service.project().tracks()[0].name(), "renamed");
     let redone = service.runtime.published_graph_for_test();
-    assert!(redone.generation() > published.generation());
-    assert!(!std::ptr::eq(&*redone, &*published));
+    assert_eq!(redone.generation(), published.generation());
+    assert!(std::ptr::eq(&*redone, &*published));
     assert!(std::ptr::eq(
         rt.active_graph_for_test().unwrap(),
         &*published
@@ -661,7 +661,6 @@ fn bus_fader_public_refusals_preserve_live_state_and_stereo() {
     const TRANSITION: usize = 720;
     const STEADY: usize = 512;
     assert!(position + TRANSITION + STEADY <= FRAMES);
-    let previous = [0, 1].map(|channel| expected_sample(&source, position - 1, channel));
     let mut actual = vec![0.0; (TRANSITION + STEADY) * 2];
     for block in actual.chunks_mut(BLOCK * 2) {
         rt.process(block);
@@ -671,11 +670,8 @@ fn bus_fader_public_refusals_preserve_live_state_and_stereo() {
         let frame = i / 2;
         let channel = i % 2;
         let current = expected_sample(&source, position + frame, channel);
-        let expected = if frame < TRANSITION {
-            previous[channel] + (current - previous[channel]) * frame as f32 / TRANSITION as f32
-        } else {
-            current
-        };
+        // Redo only renames: uninterrupted output, not a graph transition.
+        let expected = current;
         assert!(
             (sample - expected).abs() <= 1.0e-6,
             "redo frame {} channel {channel}: {sample} != {expected}",

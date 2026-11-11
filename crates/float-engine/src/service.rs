@@ -156,6 +156,24 @@ fn default_export_tail_seconds() -> f32 {
     2.0
 }
 
+fn commands_are_metadata_only(commands: &[Command]) -> bool {
+    !commands.is_empty()
+        && commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::RenameTrack(_)
+                    | Command::SetCreativeIntent(_)
+                    | Command::SetCreativeIntentVector(_)
+                    | Command::SetTrackGroupCollapsed(_)
+                    | Command::SetClipColor(_)
+                    | Command::AddMarker(_)
+                    | Command::MoveMarker(_)
+                    | Command::RenameMarker(_)
+                    | Command::DeleteMarker(_)
+            )
+        })
+}
+
 fn commands_are_mix_only(commands: &[Command]) -> bool {
     !commands.is_empty()
         && commands.iter().all(|command| {
@@ -1561,6 +1579,9 @@ pub enum EngineServiceError {
     /// The dedicated offline render worker has stopped unexpectedly.
     #[error("offline render worker is unavailable")]
     OfflineRenderWorkerUnavailable,
+    /// A retained helper could not prove a safe graph handoff; the edit was not committed.
+    #[error("audio graph activation is busy or requires plug-in recovery; retry the edit")]
+    GraphActivationNotAdmissible,
     /// The bounded stopped-only plug-in capture is occupied by another snapshot.
     #[error("plug-in state capture is busy; retry after the current save finishes")]
     PluginCaptureBusy,
@@ -3570,14 +3591,7 @@ impl EngineService {
                 .iter()
                 .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = commands_are_mix_only(&batch.commands);
-        let metadata_only = batch.commands.iter().all(|command| {
-            matches!(
-                command,
-                Command::RenameTrack(_)
-                    | Command::SetCreativeIntent(_)
-                    | Command::SetCreativeIntentVector(_)
-            )
-        });
+        let metadata_only = commands_are_metadata_only(&batch.commands);
         let capture_edits = batch
             .commands
             .iter()
@@ -3634,6 +3648,15 @@ impl EngineService {
         else {
             unreachable!("propose context must return a draft");
         };
+        if metadata_only {
+            // View/project annotations are ordinary persisted, undoable commands,
+            // but never a request to recover, capture or publish the audio graph.
+            let result = staged_bus.commit_draft(draft, context)?;
+            self.bus = staged_bus;
+            self.log_committed_entry(result.revision());
+            self.notify_revision();
+            return Ok(result);
+        }
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), draft.project())?;
         if loop_only {
@@ -3747,6 +3770,20 @@ impl EngineService {
             staged_bus.validate_draft_instruments(&draft)?;
         }
         let result = staged_bus.commit_draft(draft, context)?;
+        // Do not commit a generation that the callback can only defer forever.
+        // Validate retained helper receipts while the old graph is still authoritative;
+        // failed admission reopens it, without changing project/history/transport.
+        let _activation_guard = graph
+            .as_ref()
+            .map(|graph| {
+                self.runtime
+                    .prepare_graph_activation(
+                        graph,
+                        capture.as_ref().map(|capture| &capture.control_guard),
+                    )
+                    .map_err(|_| EngineServiceError::GraphActivationNotAdmissible)
+            })
+            .transpose()?;
         self.bus = staged_bus;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
@@ -3776,9 +3813,6 @@ impl EngineService {
             let updated = self.runtime.set_effect_enabled(&edit.enabled)
                 && self.runtime.update_mix_parameters(self.bus.project());
             debug_assert!(updated);
-        } else if metadata_only {
-            // Names/creative intent do not change DSP controls. Replaying every
-            // effect parameter here would invalidate untouched capture origins.
         } else if mix_only {
             // Shape was preflighted before CommandBus commit. This path only writes
             // track/clip mix atomics and never replays plug-in parameter queues.
@@ -5160,7 +5194,7 @@ impl EngineService {
         )?;
         let _callback_guard = self
             .runtime
-            .prepare_block_size_activation(
+            .prepare_graph_activation(
                 &graph,
                 capture.as_ref().map(|capture| &capture.control_guard),
             )
@@ -5195,6 +5229,11 @@ impl EngineService {
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.undo(policy, confirmed)?;
+        if commands_are_metadata_only(&epoch_commands) {
+            self.bus = candidate;
+            self.notify_revision();
+            return Ok(result);
+        }
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         if loop_only {
@@ -5241,6 +5280,17 @@ impl EngineService {
             )?;
             Some((publication, graph))
         };
+        let _activation_guard = graph
+            .as_ref()
+            .map(|(_, graph)| {
+                self.runtime
+                    .prepare_graph_activation(
+                        graph,
+                        capture.as_ref().map(|capture| &capture.control_guard),
+                    )
+                    .map_err(|_| EngineServiceError::GraphActivationNotAdmissible)
+            })
+            .transpose()?;
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
@@ -5296,6 +5346,11 @@ impl EngineService {
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.redo(policy, confirmed)?;
+        if commands_are_metadata_only(&epoch_commands) {
+            self.bus = candidate;
+            self.notify_revision();
+            return Ok(result);
+        }
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         if loop_only {
@@ -5342,6 +5397,17 @@ impl EngineService {
             )?;
             Some((publication, graph))
         };
+        let _activation_guard = graph
+            .as_ref()
+            .map(|(_, graph)| {
+                self.runtime
+                    .prepare_graph_activation(
+                        graph,
+                        capture.as_ref().map(|capture| &capture.control_guard),
+                    )
+                    .map_err(|_| EngineServiceError::GraphActivationNotAdmissible)
+            })
+            .transpose()?;
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
