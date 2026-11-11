@@ -201,18 +201,18 @@ pub const CASES: &[Case] = &[
             (
                 33,
                 Decay {
-                    min: 5.0,
-                    max: 13.0,
+                    min: 20.0,
+                    max: 50.0,
                 },
             ),
             (
                 60,
                 Decay {
-                    min: 4.0,
-                    max: 10.0,
+                    min: 12.0,
+                    max: 26.0,
                 },
             ),
-            (88, Decay { min: 2.0, max: 7.0 }),
+            (88, Decay { min: 4.5, max: 9.0 }),
         ],
         early: (0.5, 1.0),
         late: (3.5, 4.0),
@@ -226,9 +226,21 @@ pub const CASES: &[Case] = &[
         model: 1,
         notes: &[33, 48, 60, 72, 88, 96],
         envelope: &[
-            (33, Decay { min: 2.5, max: 7.0 }),
-            (60, Decay { min: 2.0, max: 5.5 }),
-            (88, Decay { min: 1.2, max: 4.0 }),
+            (
+                33,
+                Decay {
+                    min: 18.0,
+                    max: 45.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 5.5,
+                    max: 12.0,
+                },
+            ),
+            (88, Decay { min: 2.0, max: 4.5 }),
         ],
         early: (0.5, 1.0),
         late: (3.5, 4.0),

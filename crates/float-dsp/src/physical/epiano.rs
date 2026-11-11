@@ -1,14 +1,23 @@
-//! Hammer-excited tine/tonebar and reed electric pianos with nonlinear pickups.
+//! Hammer-struck tine (Rhodes-like) and reed (Wurlitzer-like) electric pianos.
 //!
-//! Uses a reduced six-coordinate cantilever normal-mode system with finite
-//! velocity-dependent hammer contact, followed by spatial flux/charge conversion
-//! and its time derivative. The two near-fundamental coordinates approximate
-//! coupled tine/tonebar sustain, not the isolated tonebar's eigenfrequency.
-//! Physical reference: Pfeifle, DAFx-17, "Real-time Physical Model of a Wurlitzer
-//! and Rhodes Electric Piano" (https://dafx.de/paper-archive/2017/papers/DAFx17_paper_79.pdf).
-//! This compact reduction omits full beam geometry, reciprocal hammer contact,
-//! measured pickup field maps, cabinet response, and key/pedal mechanical noise.
-use super::core::{Biquad, DcBlocker, ModalBank};
+//! Each voice is a small modal system (fundamental, tonebar/torsional partner,
+//! assembly sub-mode and two inharmonic cantilever overtones) struck by a
+//! felt-compression force pulse whose duration depends on register, hammer
+//! speed and tip hardness. The summed displacement moves in front of a
+//! geometric pickup model: magnetic flux `(1+u²)^-1/2` differentiated in time
+//! for the tine piano, electrode-slot capacitance `(1+u²)^-3/2` above the input
+//! RC corner for the reed piano. Tine amplitude, pickup rest offset and decay
+//! rates were fitted per register to free multisample recordings (jRhodes3d,
+//! a 1977 Mark I, and G. Sullivan's Wurlitzer 200 set); they are analysis
+//! references only and no sample data is embedded. The pickup, preamp and
+//! damper-quenched release run at 88.2 kHz or above at every host rate.
+//!
+//! Physical background: Pfeifle, DAFx-17, "Real-time Physical Model of a
+//! Wurlitzer and Rhodes Electric Piano"
+//! (https://dafx.de/paper-archive/2017/papers/DAFx17_paper_79.pdf).
+//! Still reduced: no reciprocal hammer/tine contact, no sympathetic coupling
+//! through the harp, and the cabinet is a plain bandwidth limit.
+use super::core::{Biquad, DcBlocker, Noise};
 use super::voice::{Voice, VoicePool};
 use crate::ParameterMetadata;
 use std::f64::consts::{PI, TAU};
@@ -143,201 +152,451 @@ pub const PARAMETERS: &[ParameterMetadata] = &[
     },
 ];
 
-// The six coordinates are mechanical normal modes, not continuously driven
-// oscillators. A finite hammer force drives their displacement Green functions.
-// The tine and tonebar share a near-degenerate fundamental, with different loss;
-// cantilever bending modes supply the short, inharmonic strike transient.
-// Reduced spatial flux/charge laws around the adjustable pickup resting point.
-// This is not a measured per-key FEM field map (see the realism limitations).
-fn pickup_flux(x: f64, reed: bool, gap: f64, offset: f64) -> f64 {
-    if !reed {
-        // Local magnetic-flux Taylor expansion: off-axis even harmonics and
-        // cubic curvature, becoming appreciable at large tine displacement.
-        x + offset * gap * x * x + 0.75 * gap * gap * x * x * x
+const MODES: usize = 5;
+/// Tine amplitude at full velocity, in pickup-gap units, fitted per register
+/// to the harmonic ladders of a recorded 1977 Rhodes Mark I (see module docs).
+const TINE_AMPLITUDE: [(f64, f64); 8] = [
+    (29.0, 4.2),
+    (45.0, 3.4),
+    (62.0, 1.65),
+    (71.0, 1.1),
+    (76.0, 0.5),
+    (86.0, 0.4),
+    (96.0, 0.45),
+    (108.0, 0.35),
+];
+/// Reed amplitude at full velocity in electrode-gap units, fitted to a
+/// recorded Wurlitzer 200.
+const REED_AMPLITUDE: [(f64, f64); 7] = [
+    (33.0, 6.0),
+    (45.0, 5.0),
+    (52.0, 4.4),
+    (61.0, 3.3),
+    (73.0, 1.5),
+    (85.0, 0.9),
+    (96.0, 0.7),
+];
+/// Halfband decimator, odd taps on one side of the centre (79 taps, 105 dB).
+const HALFBAND: [f64; 20] = [
+    0.317_395_509_45,
+    -0.103_388_415_99,
+    0.059_229_846_324,
+    -0.039_456_335_063,
+    0.027_941_637_661,
+    -0.020_307_642_452,
+    0.014_878_433_04,
+    -0.010_870_355_175,
+    0.007_860_958_269_9,
+    -0.005_593_783_084_3,
+    0.003_896_830_794_3,
+    -0.002_644_216_800_1,
+    0.001_738_331_267_5,
+    -0.001_100_119_679_4,
+    0.000_664_970_955_02,
+    -0.000_379_715_611_37,
+    0.000_201_689_147_06,
+    -0.000_097_084_718_459,
+    0.000_040_434_175_874,
+    -0.000_013_607_475_32,
+];
+
+fn note_hz(note: f64) -> f64 {
+    440.0 * 2.0_f64.powf((note - 69.0) / 12.0)
+}
+
+/// Deterministic per-key manufacturing spread in [0, 1).
+fn key_spread(note: u8, salt: u32) -> f64 {
+    let mut x = (u32::from(note) + 1).wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x85eb_ca6b);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2c1b_3c6d);
+    x ^= x >> 12;
+    x = x.wrapping_mul(0x297a_2d39);
+    x ^= x >> 15;
+    f64::from(x >> 8) / f64::from(1_u32 << 24)
+}
+
+/// Fundamental displacement amplitude of a full-velocity strike, gap units.
+fn full_amplitude(reed: bool, note: f64) -> f64 {
+    let table: &[(f64, f64)] = if reed {
+        &REED_AMPLITUDE
     } else {
-        // Differential electrostatic capacitance, regularized beyond normal
-        // displacement; electrode imbalance creates the asymmetric reed bark.
-        let z = gap * x;
-        x * (1.0 + offset * z + z * z) / (1.0 + 0.18 * z * z)
+        &TINE_AMPLITUDE
+    };
+    if note <= table[0].0 {
+        return table[0].1;
+    }
+    for pair in table.windows(2) {
+        if note <= pair[1].0 {
+            let t = (note - pair[0].0) / (pair[1].0 - pair[0].0);
+            return pair[0].1 * (pair[1].1 / pair[0].1).powf(t);
+        }
+    }
+    table[table.len() - 1].1
+}
+
+/// Fundamental amplitude decay in dB/s with the damper lifted.
+fn decay_rate(reed: bool, note: f64) -> f64 {
+    if reed {
+        let x = 3.0 * 2.0_f64.powf((note - 44.0) / 12.5);
+        if x > 15.0 {
+            15.0 + 0.35 * (x - 15.0)
+        } else {
+            x
+        }
+    } else {
+        1.7 * 2.0_f64.powf((note - 45.0).max(0.0) / 20.0)
+            * 2.0_f64.powf((note - 86.0).max(0.0) / 5.0)
     }
 }
 
+/// Normalized pickup transfer. `shape` is `1/sqrt(1+u²)`: the magnetic flux
+/// through the coil for a tine tip at lateral position `u` (gap units), and
+/// its cube is the reed/electrode-slot capacitance.
+#[inline]
+fn pickup_shape(u: f64) -> f64 {
+    1.0 / (1.0 + u * u).sqrt()
+}
+
+/// Peak pickup output of a sinusoidal displacement, used only to level keys.
+fn pickup_peak(reed: bool, amplitude: f64, rest: f64) -> f64 {
+    let (mut low, mut high, mut slope) = (f64::MAX, f64::MIN, 0.0_f64);
+    for i in 0..96 {
+        let (sin, cos) = (TAU * f64::from(i) / 96.0).sin_cos();
+        let u = rest + amplitude * sin;
+        let shape = pickup_shape(u);
+        let cube = shape * shape * shape;
+        low = low.min(cube);
+        high = high.max(cube);
+        slope = slope.max((u * cube * amplitude * cos).abs());
+    }
+    if reed { 0.5 * (high - low) } else { slope }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mode {
+    re: f64,
+    im: f64,
+    cos: f64,
+    sin: f64,
+    gain: f64,
+}
+
 struct ElectricVoice {
-    modes: ModalBank<6>,
-    filters: [Biquad; 2],
-    dc: DcBlocker,
+    modes: [Mode; MODES],
+    hammer: [f64; 3],
+    hammer_pole: f64,
+    strike_left: usize,
+    noise: Noise,
+    thump: f64,
+    thump_decay: f64,
+    thump_filter: [f64; 2],
+    thump_pole: f64,
+    charge: f64,
+    charge_pole: f64,
+    previous: f64,
+    primed: bool,
     rate: f64,
+    oversampling: usize,
     p: [f64; 14],
+    key_gain: [f64; 2],
+    reed: bool,
     note: u8,
     bend: f64,
     velocity: f64,
-    contact: usize,
-    strike: usize,
-    flight: usize,
+    amplitude: f64,
+    voltage_scale: f64,
+    damped: bool,
+    loss: f64,
+    drag: f64,
     age: usize,
     release_left: usize,
-    release_gain: f64,
-    release_step: f64,
+    fade: usize,
     active: bool,
     measured: f64,
-    previous_flux: f64,
-    voltage_scale: f64,
+    /// Last output and its decaying remainder after the voice is stolen, so
+    /// a stolen voice never steps to zero.
+    last: f64,
+    steal: f64,
 }
 impl ElectricVoice {
-    fn new(rate: f64) -> Self {
+    fn new(rate: f64, oversampling: usize) -> Self {
         Self {
-            modes: ModalBank::default(),
-            filters: [Biquad::lowpass(rate * 2.0, rate * 0.40, 0.707); 2],
-            dc: DcBlocker::new(12.0, rate * 2.0),
-            rate,
+            modes: [Mode::default(); MODES],
+            hammer: [0.0; 3],
+            hammer_pole: 0.0,
+            strike_left: 0,
+            noise: Noise::new(1),
+            thump: 0.0,
+            thump_decay: 0.0,
+            thump_filter: [0.0; 2],
+            thump_pole: 0.0,
+            charge: 0.0,
+            charge_pole: 0.0,
+            previous: 0.0,
+            primed: false,
+            rate: rate * oversampling as f64,
+            oversampling,
             p: std::array::from_fn(|i| PARAMETERS[i].default),
+            key_gain: [1.0; 2],
+            reed: false,
             note: 60,
             bend: 0.0,
             velocity: 0.0,
-            contact: 1,
-            strike: 0,
-            flight: 0,
+            amplitude: 0.0,
+            voltage_scale: 1.0,
+            damped: false,
+            loss: 0.0,
+            drag: 1.0,
             age: 0,
             release_left: 0,
-            release_gain: 1.0,
-            release_step: 1.0,
+            fade: 0,
             active: false,
             measured: 0.0,
-            previous_flux: 0.0,
-            voltage_scale: 1.0,
+            last: 0.0,
+            steal: 0.0,
         }
     }
+    fn fade_length(&self) -> usize {
+        (self.rate * 0.02) as usize
+    }
+    /// Recomputes modal frequencies, losses and strike gains. Rotations keep
+    /// their state, so retuning or damping a ringing note is click-free.
     fn configure_modes(&mut self) {
-        let f = 440.0
-            * 2.0_f64.powf((f64::from(self.note) - 69.0 + self.bend + self.p[12] / 100.0) / 12.0);
-        self.voltage_scale = self.rate * 2.0 / (TAU * f);
-        let reed = self.p[0] >= 0.5;
-        let t60 = (if reed { 3.5 } else { 6.5 })
-            * (261.6256 / f).powf(0.23).clamp(0.48, 1.65)
-            * self.p[3];
-        let ratios = if reed {
-            [1.0, 1.001, 6.267, 17.55, 34.39, 56.84]
+        let note = f64::from(self.note);
+        let cents = (key_spread(self.note, 1) - 0.5) * 2.0;
+        let f = note_hz(note + self.bend + (self.p[12] + cents) / 100.0);
+        let omega = TAU * f / self.rate;
+        self.voltage_scale = 1.0 / omega;
+        let reed = self.reed;
+        let rate = decay_rate(reed, note) / self.p[3];
+        let beat = 0.25 + 0.45 * key_spread(self.note, 2);
+        let partner = self.p[2] * if reed { 0.12 } else { 0.3 };
+        // (frequency, decay dB/s, pickup-referred strike weight)
+        let modes: [(f64, f64, f64); MODES] = if reed {
+            let second = 4.5 + 0.5 * key_spread(self.note, 3);
+            let short = 400.0 * 2.0_f64.powf((note - 60.0) / 14.0);
+            [
+                (f, rate, 1.0 - partner),
+                (f + 2.0 * beat, rate * 0.8, partner),
+                (0.0, 0.0, 0.0),
+                (f * second, short, 0.7 / second),
+                (f * 16.2, short * 2.5, 0.35 / 16.2),
+            ]
         } else {
-            [1.0, 1.0005, 6.267, 17.55, 34.39, 56.84]
+            let slope = ((note - 76.0) / 15.0).clamp(0.0, 1.0);
+            let second = 7.35 - 1.05 * slope + 0.12 * (key_spread(self.note, 3) - 0.5);
+            let bell = 50.0 * 2.0_f64.powf((note - 62.0) / 7.0).clamp(0.4, 12.0);
+            let bell_weight = 10.0_f64.powf((key_spread(self.note, 6) - 0.5) * 0.6);
+            let sub = 0.43 + 0.08 * key_spread(self.note, 4);
+            [
+                (f, rate, 1.0 - partner),
+                (f + beat, rate * 0.75, partner),
+                (f * sub, 200.0, 0.035 / sub),
+                (f * second, bell, bell_weight / second),
+                (f * 20.5, bell * 2.5, 0.6 / 20.5),
+            ]
         };
-        let gains = [
-            1.0,
-            self.p[2] * if reed { 0.12 } else { 0.38 },
-            0.035 * self.velocity,
-            0.008 * self.velocity,
-            0.002 * self.velocity,
-            0.0005 * self.velocity,
-        ];
-        for i in 0..6 {
-            let hz = f * ratios[i];
-            // Suppress modes outside the useful mechanical/pickup bandwidth;
-            // never fold a clamped resonator back into the audible range.
-            let gain = if hz < self.rate * 0.40 { gains[i] } else { 0.0 };
-            let loss = if i == 0 {
-                1.0
-            } else if i == 1 {
-                1.6
-            } else {
-                0.055 / (i - 1) as f64
-            };
-            self.modes.set_mode(
-                i,
-                self.rate * 2.0,
-                hz,
-                t60 * loss,
-                gain * (TAU * hz / (self.rate * 2.0)).sin(),
-            );
+        let damper = if self.damped {
+            // Felt on the vibrating element: every mode is quenched, upper
+            // modes first; heavier bass tines and reeds take longer to stop.
+            60.0 / (1.2 * self.p[10] * (130.0 / f).powf(0.3).clamp(0.7, 1.5))
+        } else {
+            0.0
+        };
+        let pole = self.hammer_pole;
+        let response =
+            |w: f64| ((1.0 - pole) / (1.0 - 2.0 * pole * w.cos() + pole * pole).sqrt()).powi(3);
+        let unit = self.amplitude / response(omega);
+        self.loss = if self.damped {
+            0.0
+        } else {
+            rate * if reed { 0.8 } else { 0.35 }
+        };
+        for (i, (mode, (hz, loss, weight))) in self.modes.iter_mut().zip(modes).enumerate() {
+            let audible = hz > 0.0 && hz < self.rate / self.oversampling as f64 * 0.42;
+            let loss = loss.max(damper * if i < 2 { 1.0 } else { 2.0 });
+            let radius = 10.0_f64.powf(-loss / (20.0 * self.rate));
+            let (sin, cos) = (TAU * hz / self.rate).sin_cos();
+            mode.cos = radius * cos;
+            mode.sin = radius * sin;
+            mode.gain = if audible { unit * weight } else { 0.0 };
         }
     }
-    fn sample(&mut self, pressure: f64) -> f64 {
+    /// Adds this voice to `bus`, one entry per internal (oversampled) sample.
+    fn render(&mut self, rest: f64, inverse_gap: f64, bus: &mut [f64; 2]) {
         if !self.active {
-            return 0.0;
+            return;
         }
-        if self.release_left > 0 {
-            self.release_left -= 1;
-            self.release_gain *= self.release_step;
-            if self.release_left == 0 {
-                self.reset();
-                return 0.0;
-            }
-        }
-        // Hammer travel is not electronic latency: heavier bass actions take
-        // longer to reach the resonator, and soft strikes travel more slowly.
-        // Its register dependence also avoids unrealistically phase-locked attacks.
-        if self.flight > 0 {
-            self.flight -= 1;
-            return 0.0;
-        }
-        let mut out = 0.0;
-        for _ in 0..2 {
-            let force = if self.strike < self.contact {
-                self.strike += 1;
-                (PI * self.strike as f64 / (self.contact + 1) as f64).sin() * PI
-                    / (2.0 * self.contact as f64)
-                    * self.velocity
+        let mut last = 0.0;
+        for slot in bus.iter_mut().take(self.oversampling) {
+            let force = if self.strike_left > 0 {
+                self.strike_left -= 1;
+                let pole = self.hammer_pole;
+                let mut x = if self.age == 0 { 1.0 } else { 0.0 };
+                for state in &mut self.hammer {
+                    *state = pole * *state + (1.0 - pole) * x;
+                    x = *state;
+                }
+                x
             } else {
                 0.0
             };
-            let x = self.modes.process(force) * self.release_gain;
-            let gap = 0.20 + 0.62 * (1.0 - self.p[5]);
-            let offset = self.p[4] * (1.0 + pressure * 0.15);
-            let pickup = pickup_flux(x, self.p[0] >= 0.5, gap, offset);
-            // Faraday induction (tine), or capacitive charge current (reed):
-            // voltage follows the time derivative, not the displacement itself.
-            // Divide by fundamental angular frequency for keyboard gain balance.
-            let voltage = (pickup - self.previous_flux) * self.voltage_scale;
-            self.previous_flux = pickup;
-            let preamp = 1.0 + 4.0 * self.p[9];
-            let driven =
-                voltage * preamp / ((1.0 + self.p[9] * (voltage * preamp).abs()) * preamp.sqrt());
-            out = self.dc.process(driven);
-            for filter in &mut self.filters {
-                out = filter.process(out);
+            if self.age & 31 == 0 {
+                // Losses grow with excursion (air drag, clamp friction): loud
+                // notes shed their bark faster than the linear decay alone.
+                let [a, b, ..] = self.modes;
+                let excursion = (a.re + b.re).hypot(a.im + b.im);
+                self.drag = 10.0_f64.powf(-self.loss * excursion / (20.0 * self.rate));
+            }
+            self.age += 1;
+            for mode in &mut self.modes[..2] {
+                mode.re *= self.drag;
+                mode.im *= self.drag;
+            }
+            let mut x = 0.0;
+            for mode in &mut self.modes {
+                let re = mode.cos * mode.re - mode.sin * mode.im + force * mode.gain;
+                mode.im = mode.sin * mode.re + mode.cos * mode.im;
+                mode.re = re;
+                x += mode.im;
+            }
+            let shape = pickup_shape(rest + x * inverse_gap);
+            let mut out = if self.reed {
+                // Polarized capacitive pickup into a high-impedance input:
+                // the voltage follows the capacitance above the RC corner.
+                let capacitance = shape * shape * shape;
+                if !self.primed {
+                    self.charge = capacitance;
+                }
+                self.charge = capacitance + self.charge_pole * (self.charge - capacitance);
+                capacitance - self.charge
+            } else {
+                // Faraday induction: voltage is the time derivative of flux,
+                // referred to the fundamental so keys keep a common scale.
+                if !self.primed {
+                    self.previous = shape;
+                }
+                let voltage = (shape - self.previous) * self.voltage_scale;
+                self.previous = shape;
+                voltage
+            };
+            self.primed = true;
+            out *= self.key_gain[usize::from(self.reed)];
+            if self.thump > 1e-7 {
+                // Key-bed and damper-felt knock, microphonically coupled.
+                let mut x = self.noise.sample() * self.thump;
+                self.thump *= self.thump_decay;
+                for state in &mut self.thump_filter {
+                    *state = x + self.thump_pole * (*state - x);
+                    x = *state;
+                }
+                out += x;
+            }
+            if self.release_left > 0 {
+                self.release_left -= 1;
+                if self.release_left == 0 {
+                    self.fade = self.fade_length();
+                }
+            } else if self.fade > 0 {
+                self.fade -= 1;
+                out *= self.fade as f64 / self.fade_length() as f64;
+                if self.fade == 0 {
+                    self.reset();
+                    return;
+                }
+            }
+            if self.steal != 0.0 {
+                out += self.steal;
+                self.steal *= 0.999;
+                if self.steal.abs() < 1e-9 {
+                    self.steal = 0.0;
+                }
+            }
+            *slot += out;
+            last = out;
+        }
+        self.last = last;
+        self.measured = self.measured * 0.999 + last.abs() * 0.001;
+        if self.age & 0xff == 0 && self.fade == 0 && self.release_left == 0 {
+            let energy: f64 = self.modes.iter().map(|m| m.re * m.re + m.im * m.im).sum();
+            if energy < 1e-12 && self.strike_left == 0 {
+                self.fade = self.fade_length();
             }
         }
-        self.age += 1;
-        if self.age > (self.rate * 50.0 * self.p[3]) as usize {
-            self.reset();
-            return 0.0;
-        }
-        self.measured = self.measured * 0.999 + out.abs() * 0.001;
-        // Fixed per-voice gain, never normalized by concurrent voice count.
-        out * if self.p[0] < 0.5 { 0.165 } else { 0.19 }
+    }
+    fn knock(&mut self, level: f64, seconds: f64, cutoff: f64) {
+        self.thump = self.thump.max(level);
+        self.thump_decay = (-1.0 / (seconds * self.rate)).exp();
+        self.thump_pole = (-TAU * cutoff / self.rate).exp();
     }
 }
 impl Voice for ElectricVoice {
     fn start(&mut self, note: u8, velocity: u8) {
+        let carried = if self.active { self.last } else { 0.0 };
         self.reset();
+        self.steal = carried;
         self.note = note.min(127);
-        self.velocity = (f64::from(velocity.min(127)) / 127.0).powf(self.p[11]);
-        let f = 440.0 * 2.0_f64.powf((f64::from(self.note) - 69.0) / 12.0);
-        // Felt compression shortens contact with hammer speed. Contact is
-        // expressed in seconds and scaled for the shorter treble tines/reeds.
-        let seconds = (0.00018 + 0.00075 * (1.0 - self.p[1])) / (0.35 + self.velocity.sqrt())
-            * (261.6256 / f).sqrt().clamp(0.22, 2.5);
-        self.contact = (seconds * self.rate * 2.0).round().max(2.0) as usize;
-        self.flight = (self.rate * 0.012 * (261.6256 / f).sqrt().clamp(0.35, 2.5)
-            / (0.5 + 0.5 * self.velocity.sqrt())) as usize;
+        self.reed = self.p[0] >= 0.5;
+        let strike = f64::from(velocity.min(127)) / 127.0;
+        self.velocity = strike;
+        let reed = self.reed;
+        let key = f64::from(self.note);
+        let f = note_hz(key);
+        let exponent = self.p[11];
+        self.amplitude = full_amplitude(reed, key)
+            * strike.powf(exponent)
+            * (0.94 + 0.12 * key_spread(self.note, 5));
+        // Felt/neoprene compression: the contact shortens with hammer speed,
+        // with tip hardness and toward the lighter treble hammers.
+        // The light tip leaves after a fixed fraction of the period, so the
+        // overtone "bell" keeps a similar share in every register.
+        let contact = (if reed { 0.7 } else { 0.5 } / (TAU * f)).min(0.003)
+            * 2.0_f64.powf(1.0 - 2.0 * self.p[1])
+            / (0.8 + 0.3 * strike.sqrt());
+        self.hammer_pole = (-1.0 / (contact * self.rate).max(0.5)).exp();
+        self.strike_left = (contact * self.rate * 30.0) as usize + 8;
+        self.charge_pole = (-TAU * 150.0 / self.rate).exp();
+        self.noise = Noise::new(0x51ed_270b ^ (u32::from(self.note) << 8) ^ u32::from(velocity));
+        self.knock(0.004 * strike.powf(1.5), 0.006, 700.0);
         self.configure_modes();
         self.active = true;
     }
     fn release(&mut self) {
-        self.release_left = (self.rate * self.p[10]).max(1.0) as usize;
-        self.release_step = (-12.0 / self.release_left as f64).exp();
+        if !self.active || self.damped {
+            return;
+        }
+        self.damped = true;
+        self.configure_modes();
+        let f = note_hz(f64::from(self.note));
+        let scale = (130.0 / f).powf(0.3).clamp(0.7, 1.5);
+        self.release_left = (self.rate * 2.6 * self.p[10] * scale).max(1.0) as usize;
+        let ringing = self.modes[0].re.hypot(self.modes[0].im) / self.amplitude.max(1e-9);
+        self.knock(
+            0.0012 * (0.25 + ringing.min(1.0)) * self.velocity.sqrt(),
+            0.012,
+            350.0,
+        );
     }
     fn reset(&mut self) {
-        self.modes.reset();
-        self.dc.reset();
-        for filter in &mut self.filters {
-            filter.reset();
+        for mode in &mut self.modes {
+            mode.re = 0.0;
+            mode.im = 0.0;
         }
-        self.strike = 0;
-        self.flight = 0;
+        self.hammer = [0.0; 3];
+        self.strike_left = 0;
+        self.thump = 0.0;
+        self.thump_filter = [0.0; 2];
+        self.charge = 0.0;
+        self.previous = 0.0;
+        self.primed = false;
+        self.damped = false;
+        self.drag = 1.0;
         self.age = 0;
         self.release_left = 0;
-        self.release_gain = 1.0;
+        self.fade = 0;
         self.measured = 0.0;
-        self.previous_flux = 0.0;
+        self.last = 0.0;
+        self.steal = 0.0;
         self.active = false;
     }
     fn active(&self) -> bool {
@@ -348,11 +607,51 @@ impl Voice for ElectricVoice {
     }
 }
 
-/// Thirty-two-voice physical electric piano, with stereo tremolo and drive.
+/// Symmetric 79-tap halfband 2:1 decimator shared by all voices.
+struct Decimator {
+    history: [f64; 128],
+    position: usize,
+}
+impl Decimator {
+    const CENTRE: usize = 39;
+    fn new() -> Self {
+        Self {
+            history: [0.0; 128],
+            position: 0,
+        }
+    }
+    fn reset(&mut self) {
+        self.history = [0.0; 128];
+    }
+    fn process(&mut self, pair: [f64; 2]) -> f64 {
+        for sample in pair {
+            self.position = (self.position + 1) & 127;
+            self.history[self.position] = sample;
+        }
+        let at = |back: usize| self.history[(self.position + 128 - back) & 127];
+        let mut out = 0.5 * at(Self::CENTRE);
+        for (i, tap) in HALFBAND.iter().enumerate() {
+            let offset = 2 * i + 1;
+            out += tap * (at(Self::CENTRE - offset) + at(Self::CENTRE + offset));
+        }
+        out
+    }
+}
+
+/// Thirty-two-voice physical electric piano, with preamp and tremolo.
 pub struct Epiano {
     voices: VoicePool<ElectricVoice, 32>,
     p: [f64; 14],
     rate: f64,
+    oversampling: usize,
+    key_gain: [[f64; 128]; 2],
+    decimator: Decimator,
+    dc: DcBlocker,
+    tone: [Biquad; 2],
+    rest: f64,
+    inverse_gap: f64,
+    smoothing: f64,
+    tail: usize,
     phase: f64,
     bend_value: u16,
     bend_range: u8,
@@ -363,19 +662,93 @@ impl Epiano {
     /// Constructs all modal voices outside the audio callback.
     pub fn new(sample_rate: u32) -> Self {
         let rate = f64::from(sample_rate.max(1));
-        Self {
-            voices: VoicePool::new(|| ElectricVoice::new(rate)),
+        // The pickup nonlinearity always runs at 88.2 kHz or above so its
+        // harmonics alias equally little at every host rate.
+        let oversampling = if rate < 70_000.0 { 2 } else { 1 };
+        let key_gain = std::array::from_fn(|model| {
+            std::array::from_fn(|note| {
+                let reed = model == 1;
+                let key = note as f64;
+                let rest = if reed { 0.8 } else { 0.6 };
+                let peak = pickup_peak(reed, full_amplitude(reed, key), rest);
+                let tilt = 10.0_f64.powf(-0.08 * (key - 72.0).max(0.0) / 20.0);
+                tilt * if reed { 0.165 } else { 0.265 } / peak
+            })
+        });
+        let mut piano = Self {
+            voices: VoicePool::new(|| ElectricVoice::new(rate, oversampling)),
             p: std::array::from_fn(|i| PARAMETERS[i].default),
             rate,
+            oversampling,
+            key_gain,
+            decimator: Decimator::new(),
+            dc: DcBlocker::new(8.0, rate * oversampling as f64),
+            tone: [Biquad::lowpass(rate, 1000.0, 0.7); 2],
+            rest: 0.0,
+            inverse_gap: 1.0,
+            smoothing: 1.0 - (-1.0 / (0.015 * rate)).exp(),
+            tail: 0,
             phase: 0.0,
             bend_value: 8192,
             bend_range: 2,
             modulation: 0.0,
             pressure: 0.0,
-        }
+        };
+        piano.voice_tone();
+        let (rest, inverse_gap) = piano.pickup_targets();
+        piano.rest = rest;
+        piano.inverse_gap = inverse_gap;
+        piano
     }
     fn bend(&self) -> f64 {
         (f64::from(self.bend_value) - 8192.0) / 8192.0 * f64::from(self.bend_range)
+    }
+    fn reed(&self) -> bool {
+        self.p[0] >= 0.5
+    }
+    /// Pickup rest offset and inverse gap, both in units of the nominal gap.
+    fn pickup_targets(&self) -> (f64, f64) {
+        let rest = self.p[4] * (1.0 + 0.15 * self.pressure) * if self.reed() { 1.6 } else { 1.2 };
+        (rest, 0.55 / self.p[5])
+    }
+    /// Output-stage bandwidth: harp/preamp for the tine piano, the small
+    /// built-in amplifier and speakers for the reed piano.
+    fn voice_tone(&mut self) {
+        let internal = self.rate * self.oversampling as f64;
+        let (cutoff, q) = if self.reed() {
+            (6_500.0, 0.6)
+        } else {
+            (10_500.0, 0.6)
+        };
+        self.tone = [
+            Biquad::lowpass(internal, cutoff, q),
+            Biquad::lowpass(internal, cutoff * 1.6, 0.7),
+        ];
+    }
+    fn flush(&mut self) {
+        self.decimator.reset();
+        self.dc.reset();
+        for filter in &mut self.tone {
+            filter.reset();
+        }
+        self.tail = 0;
+    }
+    fn bus(&mut self, sample: f64) -> f64 {
+        let drive = self.p[9];
+        let mut y = sample;
+        if drive > 0.0 {
+            // Summed-signal preamplifier with asymmetric soft saturation and
+            // fixed headroom; exactly linear at zero drive.
+            let gain = 1.0 + 6.0 * drive;
+            let x = y * 4.0 * gain;
+            let bend = if x > 0.0 { x } else { -0.7 * x };
+            y = x / ((1.0 + drive * bend) * gain.sqrt() * 4.0);
+        }
+        y = self.dc.process(y);
+        for filter in &mut self.tone {
+            y = filter.process(y);
+        }
+        y
     }
 }
 impl super::PhysicalModel for Epiano {
@@ -386,15 +759,20 @@ impl super::PhysicalModel for Epiano {
         let Some(i) = PARAMETERS.iter().position(|p| p.id == id) else {
             return false;
         };
-        self.p[i] =
+        let value =
             if i == 0 { value.round() } else { value }.clamp(PARAMETERS[i].min, PARAMETERS[i].max);
+        let changed = self.p[i] != value;
+        self.p[i] = value;
+        if i == 0 && changed {
+            self.voice_tone();
+        }
         self.voices.for_each_mut(|v| {
-            // Model and contact geometry are latched at strike; output and
-            // pickup controls can be automated while a note rings.
+            // Model, strike and contact geometry are latched at the strike;
+            // mechanical losses and tuning follow automation while ringing.
             if i != 0 {
                 v.p[i] = self.p[i];
             }
-            if v.active && matches!(i, 2 | 3 | 12) {
+            if v.active && matches!(i, 2 | 3 | 10 | 12) {
                 v.configure_modes();
             }
         });
@@ -408,9 +786,17 @@ impl super::PhysicalModel for Epiano {
     }
     fn note_on_scoped(&mut self, note: u8, velocity: u8, scope: u8) {
         let bend = self.bend();
+        let index = usize::from(note.min(127));
+        let key_gain = [self.key_gain[0][index], self.key_gain[1][index]];
+        if !self.voices.active() && self.tail == 0 {
+            let (rest, inverse_gap) = self.pickup_targets();
+            self.rest = rest;
+            self.inverse_gap = inverse_gap;
+        }
         self.voices.note_on_with(note, velocity, scope, |v| {
             v.p = self.p;
             v.bend = bend;
+            v.key_gain = key_gain;
         });
     }
     fn note_off_scoped(&mut self, note: u8, scope: u8) {
@@ -420,7 +806,13 @@ impl super::PhysicalModel for Epiano {
         match controller {
             1 => self.modulation = f64::from(value.min(127)) / 127.0,
             64 => self.voices.sustain(scope, value >= 64),
-            120 | 123 => self.voices.all_notes_off(scope),
+            120 | 123 => {
+                self.voices.all_notes_off(scope);
+                if !self.voices.active() {
+                    // Nothing is left to mask the output stage: cut it too.
+                    self.flush();
+                }
+            }
             _ => {}
         }
     }
@@ -446,20 +838,51 @@ impl super::PhysicalModel for Epiano {
     }
     fn reset(&mut self) {
         self.voices.reset();
+        self.flush();
         self.phase = 0.0;
     }
     fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
-        if !self.voices.active() {
+        let tail = (self.rate * 0.03) as usize;
+        if self.voices.active() {
+            self.tail = tail;
+        } else if self.tail == 0 {
             return;
+        } else {
+            self.tail -= 1;
+            if self.tail == 0 {
+                // Flush the shared output stage so silence is exact.
+                self.flush();
+                return;
+            }
         }
-        let mut sum = 0.0;
-        self.voices.for_each_mut(|v| sum += v.sample(self.pressure));
+        let (rest, inverse_gap) = self.pickup_targets();
+        self.rest += self.smoothing * (rest - self.rest);
+        self.inverse_gap += self.smoothing * (inverse_gap - self.inverse_gap);
+        let (rest, inverse_gap) = (self.rest, self.inverse_gap);
+        let mut bus = [0.0; 2];
+        self.voices
+            .for_each_mut(|v| v.render(rest, inverse_gap, &mut bus));
+        let mut sum = if self.oversampling == 2 {
+            let pair = [self.bus(bus[0]), self.bus(bus[1])];
+            self.decimator.process(pair)
+        } else {
+            self.bus(bus[0])
+        };
+        sum *= self.p[13] * (self.tail as f64 / tail as f64).min(1.0);
         let depth = (self.p[7] + self.modulation * 0.6).min(1.0);
-        let l = 1.0 - depth * 0.5 * (1.0 + self.phase.sin());
-        let r = 1.0 - depth * 0.5 * (1.0 + (self.phase + PI * self.p[8]).sin());
+        let (l, r) = if self.reed() {
+            // Single-channel amplitude tremolo; width only offsets the phase
+            // of the second output by up to a quarter cycle.
+            (self.phase.sin(), (self.phase + 0.5 * PI * self.p[8]).sin())
+        } else {
+            // Suitcase-style vibrato: a rounded square wave alternating the
+            // two channels.
+            let shape = |phase: f64| (2.5 * phase.sin()).tanh() / 2.5_f64.tanh();
+            (shape(self.phase), shape(self.phase + PI * self.p[8]))
+        };
         self.phase = (self.phase + TAU * self.p[6] / self.rate) % TAU;
-        *left += (sum * self.p[13] * l) as f32;
-        *right += (sum * self.p[13] * r) as f32;
+        *left += (sum * (1.0 - depth * 0.5 * (1.0 + l))) as f32;
+        *right += (sum * (1.0 - depth * 0.5 * (1.0 + r))) as f32;
     }
 }
 
@@ -468,45 +891,6 @@ mod tests {
     use super::super::PhysicalModel;
     use super::*;
 
-    #[test]
-    fn pickup_oversampling_reduces_folded_third_harmonic() {
-        fn alias(reed: bool, oversampling: usize) -> f64 {
-            let rate = 48_000.0 * oversampling as f64;
-            let mut filters = [Biquad::lowpass(rate, 19_200.0, 0.707); 2];
-            let (mut re, mut im, mut prev) = (0.0, 0.0, 0.0);
-            // 9 kHz fundamental: the third harmonic folds to 21 kHz at 1x.
-            // Coherent one-second analysis after a 100 ms filter warm-up.
-            for i in 0..52_800 {
-                let mut y = 0.0;
-                for sub in 0..oversampling {
-                    let time = (i * oversampling + sub) as f64 / rate;
-                    let x = 0.9 * (TAU * 9000.0 * time).sin();
-                    let flux = pickup_flux(x, reed, 0.7, 0.5);
-                    y = (flux - prev) * rate / (TAU * 9000.0);
-                    prev = flux;
-                    if oversampling > 1 {
-                        for filter in &mut filters {
-                            y = filter.process(y);
-                        }
-                    }
-                }
-                if i >= 4800 {
-                    let phase = TAU * 21_000.0 * i as f64 / 48_000.0;
-                    re += y * phase.cos();
-                    im += y * phase.sin();
-                }
-            }
-            re.hypot(im) / 24_000.0
-        }
-        for reed in [false, true] {
-            let (native, doubled) = (alias(reed, 1), alias(reed, 2));
-            let reduction = 20.0 * (doubled / native).log10();
-            eprintln!(
-                "pickup reed={reed} alias21k_1x={native:.6} alias21k_2x={doubled:.6} reduction_db={reduction:.2}"
-            );
-            assert!(reduction < -10.0);
-        }
-    }
     #[test]
     fn headroom_at_all_rates_without_a_limiter() {
         for rate in [44_100, 48_000, 88_200, 96_000] {
@@ -585,11 +969,23 @@ mod tests {
                 }
             }
             a.control_change_scoped(120, 0, 0);
-            for _ in 0..4800 {
-                let (mut l, mut r, mut bl, mut br) = (0.0, 0.0, 0.0, 0.0);
+            // The cut voice leaves only the linear tail of the shared output
+            // stage (decimator latency, DC blocker, amplifier bandwidth): it
+            // must stay below the voice's own level and settle to the 8 Hz DC
+            // blocker's residue (below -66 dBFS) within 20 ms.
+            for frame in 0..4800 {
+                let (mut l, mut r, mut bl, mut br) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
                 a.process_frame(&mut l, &mut r);
                 b.process_frame(&mut bl, &mut br);
-                assert_eq!((l, r), (bl, br));
+                let limit = match frame {
+                    0..48 => 0.3,
+                    48..960 => 0.02,
+                    _ => 5e-4,
+                };
+                assert!(
+                    (l - bl).abs() < limit && (r - br).abs() < limit,
+                    "frame={frame} {l} {bl}"
+                );
             }
             a.control_change_scoped(123, 0, 16);
             assert!(!a.has_live_notes());
@@ -611,62 +1007,5 @@ mod tests {
         let mut count = 0;
         p.voices.for_each_mut(|v| count += usize::from(v.active()));
         assert_eq!(count, 32);
-    }
-    #[test]
-    #[ignore = "writes measurement probes inside the owned worktree"]
-    fn measurement_probes() {
-        use std::io::Write;
-        std::fs::create_dir_all("../../tmp/epiano/probes").unwrap();
-        for model in 0..2 {
-            for velocity in [20, 60, 100, 127] {
-                let mut p = Epiano::new(48_000);
-                p.set_parameter("model", model as f64);
-                p.note_on_scoped(60, velocity, 0);
-                let mut file = std::io::BufWriter::new(
-                    std::fs::File::create(format!(
-                        "../../tmp/epiano/probes/{model}-{velocity}.f32"
-                    ))
-                    .unwrap(),
-                );
-                for _ in 0..480_000 {
-                    let (mut l, mut r) = (0.0, 0.0);
-                    p.process_frame(&mut l, &mut r);
-                    file.write_all(&l.to_le_bytes()).unwrap();
-                }
-            }
-            for note in 48..58 {
-                let mut p = Epiano::new(48_000);
-                p.set_parameter("model", model as f64);
-                p.note_on_scoped(note, 127, 0);
-                let mut file = std::io::BufWriter::new(
-                    std::fs::File::create(format!(
-                        "../../tmp/epiano/probes/key-{model}-{note}.f32"
-                    ))
-                    .unwrap(),
-                );
-                for _ in 0..48_000 {
-                    let (mut l, mut r) = (0.0, 0.0);
-                    p.process_frame(&mut l, &mut r);
-                    file.write_all(&l.to_le_bytes()).unwrap();
-                }
-            }
-            for count in [1, 10] {
-                let mut p = Epiano::new(48_000);
-                p.set_parameter("model", model as f64);
-                for note in 48..48 + count {
-                    p.note_on_scoped(note, 127, 0);
-                }
-                let mut peak = 0.0_f32;
-                for _ in 0..48_000 {
-                    let (mut l, mut r) = (0.0, 0.0);
-                    p.process_frame(&mut l, &mut r);
-                    peak = peak.max(l.abs()).max(r.abs());
-                }
-                eprintln!(
-                    "epiano model={model} notes={count} peak={peak} dbfs={}",
-                    20.0 * peak.log10()
-                );
-            }
-        }
     }
 }
