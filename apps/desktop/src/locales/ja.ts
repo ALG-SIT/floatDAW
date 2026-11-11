@@ -1667,7 +1667,7 @@ export const physicalJa = {
   "physical.float.strings.3": "コントラバス",
   "physical.float.winds.0": "フルート",
   "physical.float.winds.1": "クラリネット",
-  "physical.float.winds.2": "サックス",
+  "physical.float.winds.2": "アルトサックス",
   "physical.float.brass.0": "トランペット",
   "physical.float.brass.1": "トロンボーン",
   "physical.float.brass.2": "ホルン",

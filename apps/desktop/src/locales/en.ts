@@ -1674,7 +1674,7 @@ export const physicalEn = {
   "physical.float.strings.3": "Contrabass",
   "physical.float.winds.0": "Flute",
   "physical.float.winds.1": "Clarinet",
-  "physical.float.winds.2": "Sax",
+  "physical.float.winds.2": "Alto Sax",
   "physical.float.brass.0": "Trumpet",
   "physical.float.brass.1": "Trombone",
   "physical.float.brass.2": "Horn",

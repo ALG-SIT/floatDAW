@@ -57,6 +57,7 @@ instruments! {
     pluck, Pluck, "float.pluck", "Float Plucked Strings", 16;
     epiano, Epiano, "float.epiano", "Float Electric Piano", 32;
     strings, Strings, "float.strings", "Float Bowed Strings", 8;
+    winds, Winds, "float.winds", "Float Winds", 4;
 }
 /// Returns the registration for an implemented instrument.
 pub fn registration(id: &str) -> Option<&'static PhysicalRegistration> {

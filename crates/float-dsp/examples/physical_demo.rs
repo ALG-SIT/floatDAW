@@ -52,6 +52,12 @@ fn main() -> io::Result<()> {
                 55_i16, 57, 58, 62, 60, 58, 57, 55, 53, 55, 57, 58, 57, 53, 50, 55,
             ]
             .map(|note| (note + transpose) as u8)
+        } else if id == "float.winds" {
+            // Concert-pitch breath phrase, inside all three models' ranges.
+            instrument.set_parameter("vibrato", 0.18);
+            [
+                72, 74, 76, 79, 81, 79, 76, 74, 71, 74, 77, 79, 83, 81, 77, 72,
+            ]
         } else {
             [
                 48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
