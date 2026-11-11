@@ -25,6 +25,12 @@ fn main() -> io::Result<()> {
             instrument.set_parameter("tremolo_depth", 0.25);
             instrument.set_parameter("drive", if model == 1 { 0.18 } else { 0.04 });
         }
+        if id == "float.strings" {
+            instrument.set_parameter("mono_legato", 1.0);
+            instrument.set_parameter("ensemble", 0.35);
+            instrument.set_parameter("vibrato", 14.0);
+            instrument.set_parameter("vibrato_delay", 0.22);
+        }
         let frames = 48_000 * 10;
         let mut file = File::create(Path::new(&output).join(format!("{}-{}.wav", id, model)))?;
         let bytes = (frames * 4) as u32;
@@ -40,9 +46,17 @@ fn main() -> io::Result<()> {
         file.write_all(&16_u16.to_le_bytes())?;
         file.write_all(b"data")?;
         file.write_all(&bytes.to_le_bytes())?;
-        let notes = [
-            48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
-        ];
+        let notes = if id == "float.strings" {
+            let transpose = [12_i16, 5, -7, -19][model as usize];
+            [
+                55_i16, 57, 58, 62, 60, 58, 57, 55, 53, 55, 57, 58, 57, 53, 50, 55,
+            ]
+            .map(|note| (note + transpose) as u8)
+        } else {
+            [
+                48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
+            ]
+        };
         for i in 0..frames {
             if id == "float.piano" {
                 if i == 0 || i == 192_000 {
@@ -84,12 +98,13 @@ fn main() -> io::Result<()> {
             if id != "float.epiano" && i % 24_000 == 0 && i / 24_000 < notes.len() {
                 instrument.note_on(notes[i / 24_000], if id == "float.piano" { [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8] } else { 100 });
             }
+            let note_length = if id == "float.strings" { 26_400 } else { 22_000 };
             if id != "float.epiano"
-                && i >= 22_000
-                && (i - 22_000) % 24_000 == 0
-                && (i - 22_000) / 24_000 < notes.len()
+                && i >= note_length
+                && (i - note_length) % 24_000 == 0
+                && (i - note_length) / 24_000 < notes.len()
             {
-                instrument.note_off(notes[(i - 22_000) / 24_000]);
+                instrument.note_off(notes[(i - note_length) / 24_000]);
             }
             let (mut l, mut r) = (0.0, 0.0);
             instrument.process_frame(&mut l, &mut r);
