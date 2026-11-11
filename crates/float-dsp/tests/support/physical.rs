@@ -308,6 +308,20 @@ pub fn levels(case: &Case) {
 /// Times full polyphony while every note remains held and producing audio.
 pub fn performance(case: &Case) {
     let mut p = instrument(case, 48_000);
+    // Metadata declares maximum polyphony; mono defaults must be explicitly disabled.
+    for parameter in p.registration().parameters {
+        match parameter.id {
+            "poly" => {
+                assert_eq!(parameter.max as usize, case.polyphony);
+                assert!(p.set_parameter("poly", parameter.max));
+            }
+            "mono_legato" => {
+                assert!(p.set_parameter("mono_legato", 0.0));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(p.registration().polyphony, case.polyphony);
     for n in 0..case.polyphony {
         p.note_on_scoped(48 + n as u8, 127, 16);
     }

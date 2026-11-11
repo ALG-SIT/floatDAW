@@ -1,6 +1,9 @@
 pub mod physical;
 
-use physical::{Case, EnvelopeCheck::Decay};
+use physical::{
+    Case,
+    EnvelopeCheck::{Decay, Sustain},
+};
 
 fn piano_partial(note: u8, n: usize) -> f64 {
     let b = 0.0001 + 0.0002 * 2.0_f64.powf((f64::from(note) - 60.0) / 9.0);
