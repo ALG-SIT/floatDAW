@@ -54,6 +54,7 @@ macro_rules! instruments {
 }
 instruments! {
     pluck, Pluck, "float.pluck", "Float Plucked Strings", 16;
+    epiano, Epiano, "float.epiano", "Float Electric Piano", 32;
 }
 /// Returns the registration for an implemented instrument.
 pub fn registration(id: &str) -> Option<&'static PhysicalRegistration> {

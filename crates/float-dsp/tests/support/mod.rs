@@ -4,6 +4,50 @@ use physical::{Case, EnvelopeCheck::Decay};
 
 pub const CASES: &[Case] = &[
     Case {
+        id: "float.epiano",
+        model: 0,
+        notes: &[33, 48, 60, 72, 88],
+        envelope: &[
+            (
+                33,
+                Decay {
+                    min: 5.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (88, Decay { min: 2.0, max: 7.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 0.7,
+        polyphony: 32,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.epiano",
+        model: 1,
+        notes: &[33, 48, 60, 72, 88],
+        envelope: &[
+            (33, Decay { min: 2.5, max: 7.0 }),
+            (60, Decay { min: 2.0, max: 5.5 }),
+            (88, Decay { min: 1.2, max: 4.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 0.7,
+        polyphony: 32,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
         id: "float.pluck",
         model: 0,
         notes: &[40, 52, 64, 76, 88],
