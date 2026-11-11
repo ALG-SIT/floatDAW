@@ -2503,7 +2503,16 @@ mod tests {
     fn metadata_reuse_a7_file_changes_during_embedding() {
         let _guard = SEARCH_TEST_GUARD.lock().unwrap();
         let _restore = RestoreRetryDeadlines::clear();
+        let _admission = AdmissionGuard::new();
+        struct RestoreIndexing(bool);
+        impl Drop for RestoreIndexing {
+            fn drop(&mut self) {
+                INDEXING.store(self.0, Ordering::Release);
+            }
+        }
+        let _indexing = RestoreIndexing(INDEXING.swap(true, Ordering::AcqRel));
         let (dir, settings, original) = reuse_fixture(1);
+        crate::settings::save_settings(&dir.path().join("settings.json"), &settings).unwrap();
         let index_path = dir.path().join(INDEX_FILE);
         let audio = PathBuf::from(&read_index(&index_path).entries[0].entry.path);
         let space = crate::sound_embedding::active_audio_space_for(dir.path()).unwrap();
@@ -2536,6 +2545,16 @@ mod tests {
                     writer.write_sample(0i16).unwrap();
                 }
                 writer.finalize().unwrap();
+                let stale = read_index(&index_path);
+                let id = &stale.entries[0].entry.id;
+                assert!(
+                    inspect(dir.path(), id)
+                        .unwrap_err()
+                        .contains("retry inspection shortly")
+                );
+                let results =
+                    search_filtered(dir.path(), "", 10, &SampleFilters::default()).unwrap();
+                assert!(results["results"].as_array().unwrap().is_empty());
                 (
                     vec![Some(vector.clone()); chunk.len()],
                     vec![None; chunk.len()],
