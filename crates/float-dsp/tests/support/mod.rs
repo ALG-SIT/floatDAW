@@ -6,9 +6,10 @@ use physical::{
 };
 
 fn piano_partial(note: u8, n: usize) -> f64 {
-    let b = 0.0001 + 0.0002 * 2.0_f64.powf((f64::from(note) - 60.0) / 9.0);
-    let n = n as f64;
-    440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0) * n * (1.0 + b * n * n).sqrt()
+    float_dsp::physical::piano::partial_frequency(note, n, false)
+}
+fn upright_partial(note: u8, n: usize) -> f64 {
+    float_dsp::physical::piano::partial_frequency(note, n, true)
 }
 
 pub const CASES: &[Case] = &[
@@ -66,7 +67,7 @@ pub const CASES: &[Case] = &[
         silence_seconds: 2.0,
         polyphony: 48,
         budget: 0.50,
-        partial_target: Some(piano_partial),
+        partial_target: Some(upright_partial),
     },
     Case {
         id: "float.pluck",

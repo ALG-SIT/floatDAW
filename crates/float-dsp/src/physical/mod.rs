@@ -1,5 +1,6 @@
 //! Physical-model instruments and their reusable DSP primitives.
 pub mod core;
+pub mod modal;
 pub mod voice;
 // Explicit declarations let cargo fmt discover every instrument module.
 pub mod brass;
