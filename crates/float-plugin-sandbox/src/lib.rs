@@ -735,6 +735,20 @@ pub enum SandboxError {
     UnknownParameter(String),
 }
 
+/// Leading text of the error for a child that exited on its own before `ready`.
+const STARTUP_EXIT_BEFORE_READY: &str = "sandbox exited before ready";
+
+impl SandboxError {
+    /// Whether the child process itself exited before reporting readiness.
+    ///
+    /// That is the plug-in (or the host build) refusing to load, as opposed to a
+    /// startup timeout or a spawn failure, which depend on machine load and may
+    /// succeed when tried again.
+    pub fn is_child_startup_exit(&self) -> bool {
+        matches!(self, Self::SharedMemory(message) if message.starts_with(STARTUP_EXIT_BEFORE_READY))
+    }
+}
+
 #[cfg(any(feature = "vst3-child", feature = "au-child", test))]
 fn finish_native_worker(
     join_result: std::thread::Result<Result<(), SandboxError>>,
@@ -2002,7 +2016,7 @@ fn read_ready_with_timeout(
         Ok(Err(error)) => match wait_for_child_exit(&mut child, SANDBOX_STARTUP_EXIT_GRACE) {
             Ok(Some(status)) => {
                 return Err(SandboxError::SharedMemory(format!(
-                    "sandbox exited before ready ({}): {error}",
+                    "{STARTUP_EXIT_BEFORE_READY} ({}): {error}",
                     describe_exit_status(status)
                 )));
             }

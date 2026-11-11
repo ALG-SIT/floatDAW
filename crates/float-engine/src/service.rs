@@ -4241,6 +4241,10 @@ impl EngineService {
             }
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
+        // An explicit retry starts refused sandbox children again; ordinary
+        // edits do not (see `GraphCompiler::retry_foreign_starts`).
+        self.compiler
+            .retry_foreign_starts(instance.as_ref().map(std::slice::from_ref));
         let retry_instances = if let Some(instance) = instance {
             vec![instance]
         } else {
