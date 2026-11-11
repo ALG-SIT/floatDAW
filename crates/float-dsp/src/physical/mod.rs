@@ -53,6 +53,7 @@ macro_rules! instruments {
     };
 }
 instruments! {
+    piano, Piano, "float.piano", "Float Piano", 48;
     pluck, Pluck, "float.pluck", "Float Plucked Strings", 16;
 }
 /// Returns the registration for an implemented instrument.

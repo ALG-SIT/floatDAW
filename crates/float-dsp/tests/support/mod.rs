@@ -2,7 +2,69 @@ pub mod physical;
 
 use physical::{Case, EnvelopeCheck::Decay};
 
+fn piano_partial(note: u8, n: usize) -> f64 {
+    let b = 0.0001 + 0.0002 * 2.0_f64.powf((f64::from(note) - 60.0) / 9.0);
+    let n = n as f64;
+    440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0) * n * (1.0 + b * n * n).sqrt()
+}
+
 pub const CASES: &[Case] = &[
+    Case {
+        id: "float.piano",
+        model: 0,
+        notes: &[21, 36, 48, 60, 72, 84, 96],
+        envelope: &[
+            (
+                21,
+                Decay {
+                    min: 10.0,
+                    max: 40.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 18.0,
+                },
+            ),
+            (96, Decay { min: 1.0, max: 7.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 2.0,
+        polyphony: 48,
+        budget: 0.50,
+        partial_target: Some(piano_partial),
+    },
+    Case {
+        id: "float.piano",
+        model: 1,
+        notes: &[21, 36, 48, 60, 72, 84, 96],
+        envelope: &[
+            (
+                21,
+                Decay {
+                    min: 8.0,
+                    max: 32.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 3.0,
+                    max: 15.0,
+                },
+            ),
+            (96, Decay { min: 0.8, max: 6.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 2.0,
+        polyphony: 48,
+        budget: 0.50,
+        partial_target: Some(piano_partial),
+    },
     Case {
         id: "float.pluck",
         model: 0,

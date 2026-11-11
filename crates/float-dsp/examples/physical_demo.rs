@@ -36,12 +36,31 @@ fn main() -> io::Result<()> {
         file.write_all(&16_u16.to_le_bytes())?;
         file.write_all(b"data")?;
         file.write_all(&bytes.to_le_bytes())?;
-        let notes = [
-            48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
-        ];
+        let notes = if id == "float.piano" {
+            [
+                48, 55, 64, 67, 72, 67, 64, 55, 45, 52, 60, 64, 69, 64, 60, 52,
+            ]
+        } else {
+            [
+                48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
+            ]
+        };
         for i in 0..frames {
+            if id == "float.piano" {
+                if i == 0 || i == 192_000 {
+                    instrument.control_change(64, 127);
+                }
+                if i == 184_000 || i == 376_000 {
+                    instrument.control_change(64, 0);
+                }
+            }
             if i % 24_000 == 0 && i / 24_000 < notes.len() {
-                instrument.note_on(notes[i / 24_000], 100);
+                let velocity = if id == "float.piano" {
+                    [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8]
+                } else {
+                    100
+                };
+                instrument.note_on(notes[i / 24_000], velocity);
             }
             if i >= 22_000 && (i - 22_000) % 24_000 == 0 && (i - 22_000) / 24_000 < notes.len() {
                 instrument.note_off(notes[(i - 22_000) / 24_000]);
