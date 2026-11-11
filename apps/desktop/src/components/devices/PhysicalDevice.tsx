@@ -37,7 +37,7 @@ export function PhysicalDevice({ ctl, meters, parameters, pluginId }: DeviceProp
     : [];
 
   return (
-    <div className="device-layout device-physical">
+    <div className="device-layout device-physical" aria-label={labels[`physical.${id}.name` as keyof typeof physicalEn]}>
       {model && <DeviceSegmented ctl={ctl} id="model" label={labels["physical.model"]} options={options} />}
       <div className="device-controls-row">
         {GROUPS.map((group) => {
