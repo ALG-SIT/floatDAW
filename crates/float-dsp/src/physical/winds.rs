@@ -496,7 +496,7 @@ impl super::PhysicalModel for Winds {
         }
         let output = (sum
             * self.parameters[LEVEL]
-            * [1.4, 1.08, 1.08][self.parameters[MODEL] as usize]) as f32;
+            * [1.24, 1.05, 1.05][self.parameters[MODEL] as usize]) as f32;
         *left += output;
         *right += output;
     }
