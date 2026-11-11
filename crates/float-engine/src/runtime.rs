@@ -945,14 +945,24 @@ impl PlaybackRuntime {
             .with_foreign_from(published)
     }
 
-    /// Freezes callbacks and validates shared helper ownership before a device
-    /// block-size change is committed. Failed admission reopens the old graph;
+    /// Freezes callbacks and validates shared helper ownership before a graph
+    /// replacement is committed. Failed admission reopens the old graph;
     /// successful admission stays frozen until the reserved publication is made.
-    pub(crate) fn prepare_block_size_activation(
+    pub(crate) fn prepare_graph_activation(
         &self,
         candidate: &CompiledGraph,
         existing_guard: Option<&PluginControlCaptureGuard>,
     ) -> Result<Option<PluginControlCaptureGuard>, ActivationDeferredReason> {
+        // No callback has been constructed, so no old audio publisher can race
+        // adoption. Closing helpers here would also reject post-commit controls
+        // until a callback that does not exist reopens them.
+        // An asynchronous stopped capture already owns callback exclusion. Keep
+        // its existing edit/touched-instance protocol rather than nesting a freeze.
+        if self.event_receiver.is_some()
+            || (existing_guard.is_none() && self.transport.plugin_state_capture_active())
+        {
+            return Ok(None);
+        }
         let published = self.graph.current.get();
         let source = self
             .rt_metrics
@@ -2652,7 +2662,7 @@ mod plugin_parameter_cache_tests {
         let guard = PluginControlCaptureGuard::begin(&runtime.rt_metrics).unwrap();
         assert!(
             runtime
-                .prepare_block_size_activation(&candidate, Some(&guard))
+                .prepare_graph_activation(&candidate, Some(&guard))
                 .unwrap()
                 .is_none()
         );
