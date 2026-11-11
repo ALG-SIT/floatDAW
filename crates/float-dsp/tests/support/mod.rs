@@ -9,7 +9,7 @@ fn piano_partial(note: u8, n: usize) -> f64 {
 }
 
 pub const CASES: &[Case] = &[
-Case {
+    Case {
         id: "float.piano",
         model: 0,
         notes: &[21, 36, 48, 60, 72, 84, 96],
@@ -37,7 +37,7 @@ Case {
         budget: 0.50,
         partial_target: Some(piano_partial),
     },
-Case {
+    Case {
         id: "float.piano",
         model: 1,
         notes: &[21, 36, 48, 60, 72, 84, 96],
@@ -65,7 +65,7 @@ Case {
         budget: 0.50,
         partial_target: Some(piano_partial),
     },
-Case {
+    Case {
         id: "float.pluck",
         model: 0,
         notes: &[40, 52, 64, 76, 88],
@@ -99,7 +99,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.pluck",
         model: 1,
         notes: &[40, 52, 64, 76, 88],
@@ -133,7 +133,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.pluck",
         model: 2,
         notes: &[28, 40, 52, 64, 76],
@@ -167,7 +167,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.pluck",
         model: 3,
         notes: &[24, 36, 48, 60, 72, 84, 96],
@@ -189,7 +189,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.epiano",
         model: 0,
         notes: &[28, 33, 48, 60, 72, 88, 100],
@@ -217,7 +217,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.epiano",
         model: 1,
         notes: &[33, 48, 60, 72, 88, 96],
@@ -233,7 +233,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.strings",
         model: 0,
         notes: &[55, 67, 79, 91, 100],
@@ -249,7 +249,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.strings",
         model: 1,
         notes: &[48, 60, 72, 84, 88],
@@ -265,7 +265,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.strings",
         model: 2,
         notes: &[36, 48, 60, 72, 84],
@@ -281,7 +281,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.strings",
         model: 3,
         notes: &[28, 40, 52, 64, 67],
@@ -297,7 +297,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.winds",
         model: 0,
         notes: &[60, 72, 84, 96],
@@ -313,7 +313,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.winds",
         model: 1,
         notes: &[50, 62, 74, 86, 94],
@@ -329,7 +329,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.winds",
         model: 2,
         notes: &[49, 61, 73, 85, 88],
@@ -345,7 +345,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.brass",
         model: 0,
         notes: &[54, 60, 67, 74, 82],
@@ -361,7 +361,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.brass",
         model: 1,
         notes: &[40, 48, 55, 62, 70],
@@ -377,7 +377,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.brass",
         model: 2,
         notes: &[35, 43, 53, 65, 77],
@@ -393,7 +393,7 @@ Case {
         budget: 0.30,
         partial_target: None,
     },
-Case {
+    Case {
         id: "float.mallets",
         model: 0,
         notes: &[48, 60, 72],
@@ -413,7 +413,7 @@ Case {
                 * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
         }),
     },
-Case {
+    Case {
         id: "float.mallets",
         model: 1,
         notes: &[48, 60, 72],
@@ -451,7 +451,7 @@ Case {
                 * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
         }),
     },
-Case {
+    Case {
         id: "float.mallets",
         model: 2,
         notes: &[60, 72, 84],
@@ -489,7 +489,7 @@ Case {
                 * [1.0, 2.76, 5.4, 8.93, 13.34, 18.64][n - 1]
         }),
     },
-Case {
+    Case {
         id: "float.mallets",
         model: 3,
         notes: &[48, 60, 72],
@@ -536,7 +536,7 @@ Case {
                 ][n - 1]
         }),
     },
-Case {
+    Case {
         id: "float.mallets",
         model: 4,
         notes: &[36, 48, 59],

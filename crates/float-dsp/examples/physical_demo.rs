@@ -106,9 +106,20 @@ fn main() -> io::Result<()> {
                 }
             }
             if id != "float.epiano" && i % 24_000 == 0 && i / 24_000 < notes.len() {
-                instrument.note_on(notes[i / 24_000], if id == "float.piano" { [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8] } else { 100 });
+                instrument.note_on(
+                    notes[i / 24_000],
+                    if id == "float.piano" {
+                        [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8]
+                    } else {
+                        100
+                    },
+                );
             }
-            let note_length = if id == "float.strings" { 26_400 } else { 22_000 };
+            let note_length = if id == "float.strings" {
+                26_400
+            } else {
+                22_000
+            };
             if id != "float.epiano"
                 && i >= note_length
                 && (i - note_length) % 24_000 == 0

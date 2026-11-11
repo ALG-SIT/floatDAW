@@ -193,9 +193,11 @@ impl Voice for StringVoice {
         // Fixed headroom, independent of the number of active notes: adding or
         // releasing another voice must never change the gain of a ringing string.
         // Normalize impulse energy for period and sample rate at the reference note.
-        self.amplitude =
-            f64::from(velocity) / 127.0 * [0.1805, 0.19475, 0.16625, 0.2128][self.model] * 29.05
-                * (self.rate / 48_000.0) * (130.8128 / frequency);
+        self.amplitude = f64::from(velocity) / 127.0
+            * [0.1805, 0.19475, 0.16625, 0.2128][self.model]
+            * 29.05
+            * (self.rate / 48_000.0)
+            * (130.8128 / frequency);
         self.excitation_pending = true;
         self.active = true;
     }
@@ -390,9 +392,8 @@ impl Pluck {
             }
         }
         self.dirty = active;
-        let x = ((sum + body)
-            * self.level
-            * (1.0 + 0.1 * self.modulation + 0.1 * self.pressure)) as f32;
+        let x = ((sum + body) * self.level * (1.0 + 0.1 * self.modulation + 0.1 * self.pressure))
+            as f32;
         *left += x;
         *right += x;
     }

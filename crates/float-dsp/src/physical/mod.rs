@@ -1,6 +1,14 @@
 //! Physical-model instruments and their reusable DSP primitives.
 pub mod core;
 pub mod voice;
+// Explicit declarations let cargo fmt discover every instrument module.
+pub mod brass;
+pub mod epiano;
+pub mod mallets;
+pub mod piano;
+pub mod pluck;
+pub mod strings;
+pub mod winds;
 
 use crate::{ParameterMetadata, StereoProcessor};
 
@@ -44,7 +52,6 @@ pub trait PhysicalModel: Send {
 }
 macro_rules! instruments {
     ($( $module:ident, $type:ident, $id:literal, $name:literal, $polyphony:expr; )+) => {
-        $(pub mod $module;)+
         /// The complete catalog of implemented physical instruments.
         pub static REGISTRY: &[PhysicalRegistration] = &[$(PhysicalRegistration {
             id: $id, name: $name, parameters: $module::PARAMETERS,
