@@ -417,7 +417,9 @@ impl Bar {
         }
         self.bank.trim(1.0e-9);
         self.measured = f64::from(self.bank.level());
-        if self.bank.is_empty() {
+        // A voice taken by a note with no audible partial still has to
+        // finish fading out the sound it replaced.
+        if self.bank.is_empty() && self.steal == (0.0, 0.0) {
             self.reset();
         }
     }
@@ -584,7 +586,7 @@ impl Voice for Bar {
             * (0.000_06 * (pitch - 60.0).abs() + 0.000_3 * hash01(u32::from(note), 91)))
             as usize;
         self.fade = ((0.05 * self.rate) as usize).max(1);
-        self.active = count > 0;
+        self.active = count > 0 || self.steal != (0.0, 0.0);
         if self.active {
             self.maintain();
         }
@@ -795,25 +797,57 @@ mod tests {
         }
     }
 
+    /// Fills every voice at velocity 127, steals the oldest at its crest with
+    /// a velocity-1 note, and subtracts the same render without the steal.
+    /// Returns (step of that difference on the steal frame, the stolen voice's
+    /// largest step in the 10 ms before, the stolen voice's last output, and
+    /// the energy of difference + stolen voice over the stolen voice's energy
+    /// 20-50 ms later), left channel. The last is near zero only if the
+    /// oldest voice really was taken.
+    fn steal_step() -> (f32, f32, f32, f32) {
+        let make = |voices: usize| {
+            let mut p = Mallets::new(48_000);
+            for i in 0..voices {
+                p.note_on_scoped(45 + i as u8, 127, 0);
+            }
+            p
+        };
+        let solo = run(&mut make(1), 4_200);
+        let at = (1_200..1_700)
+            .max_by(|&a, &b| solo[a - 1].0.total_cmp(&solo[b - 1].0))
+            .unwrap();
+        let twin = run(&mut make(24), at + 2_400);
+        let mut p = make(24);
+        let mut stolen = run(&mut p, at);
+        p.note_on_scoped(96, 1, 0);
+        stolen.extend(run(&mut p, 2_400));
+        let effect: Vec<f32> = stolen.iter().zip(&twin).map(|(a, b)| a.0 - b.0).collect();
+        assert!(effect[..at].iter().all(|x| *x == 0.0));
+        let usual = solo[at - 480..at]
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).abs())
+            .fold(0.0_f32, f32::max);
+        let (mut error, mut reference) = (0.0, 0.0);
+        for i in at + 960..at + 2_400 {
+            error += (effect[i] + solo[i].0).powi(2);
+            reference += solo[i].0.powi(2);
+        }
+        (effect[at].abs(), usual, solo[at - 1].0, error / reference)
+    }
+
     #[test]
     fn a_stolen_voice_does_not_step() {
-        let largest = |x: &[(f32, f32)]| {
-            x.windows(2)
-                .map(|w| (w[1].0 - w[0].0).abs())
-                .fold(0.0_f32, f32::max)
-        };
-        let mut p = Mallets::new(48_000);
-        for note in 40..64 {
-            p.note_on_scoped(note, 127, 0);
-        }
-        run(&mut p, 2000);
-        let before = largest(&run(&mut p, 2000));
-        // The twenty-fifth note takes over a sounding voice. Cutting that
-        // voice off would add a step of up to its amplitude (about 0.2); the
-        // new blow alone steps by at most 0.06.
-        p.note_on_scoped(70, 127, 0);
-        let after = largest(&run(&mut p, 2000));
-        assert!(after < before + 0.08, "before={before} after={after}");
+        // Source: the stolen voice's own slope (`usual`). Tolerance: 25 % for
+        // the slope it would have had, plus 2 % of its amplitude for the first
+        // sample of the 2 ms fade (1.04 % at 48 kHz). Cutting the voice off
+        // steps by its whole amplitude.
+        let (step, usual, stolen, closure) = steal_step();
+        assert!(stolen > 0.02, "stolen voice too quiet to judge: {stolen}");
+        assert!(closure < 0.01, "the oldest voice was not taken: {closure}");
+        assert!(
+            step <= 1.25 * usual + 0.02 * stolen,
+            "step={step} usual={usual} stolen={stolen}"
+        );
     }
 
     #[test]

@@ -209,6 +209,11 @@ fn second_order(ratio: f64, q: f64, high: bool) -> f64 {
 }
 
 struct LipVoice {
+    /// Last output, and what is left of it after the voice was taken for a
+    /// new note: a stolen voice fades over a few milliseconds instead of
+    /// stepping to zero.
+    last: f64,
+    steal: f64,
     bore: DelayLine,
     path: DelayLine,
     lip: Filter,
@@ -312,6 +317,8 @@ impl LipVoice {
             harmonic: 1.0,
             harmonic_old: 1.0,
             harmonic_fade: 1.0,
+            last: 0.0,
+            steal: 0.0,
             pole: 0.0,
             block: 0.0,
             drive: 0.0,
@@ -336,6 +343,8 @@ impl LipVoice {
         }
     }
     fn clear(&mut self) {
+        self.last = 0.0;
+        self.steal = 0.0;
         self.bore.reset();
         self.path.reset();
         for filter in [
@@ -637,6 +646,7 @@ pub struct Brass {
     decimator: HalfBand,
     parameters: [f64; 13],
     rate: f64,
+    steal_decay: f64,
     age: u64,
     sustain: u32,
     held: [[u8; 128]; 32],
@@ -656,6 +666,7 @@ impl Brass {
             decimator: HalfBand::new(),
             parameters: std::array::from_fn(|i| PARAMETERS[i].default),
             rate,
+            steal_decay: (-1.0 / (0.002 * rate)).exp(),
             age: 0,
             sustain: 0,
             held: [[0; 128]; 32],
@@ -756,7 +767,9 @@ impl PhysicalModel for Brass {
         let model = self.parameters[0] as usize;
         let expression = self.pressure + self.breath[s];
         let v = &mut self.voices[index];
+        let carried = v.last;
         v.clear();
+        v.steal = carried;
         self.age = self.age.wrapping_add(1);
         v.age = self.age;
         v.scope = scope;
@@ -867,13 +880,22 @@ impl PhysicalModel for Brass {
             if v.active {
                 let s = v.scope as usize;
                 for sample in &mut pair {
-                    *sample += v.tick(
+                    let mut x = v.tick(
                         self.rate,
                         &self.parameters,
                         self.bend,
                         self.pressure + self.breath[s],
                         self.modulation[s],
                     );
+                    if v.steal != 0.0 {
+                        x += v.steal;
+                        v.steal *= self.steal_decay;
+                        if v.steal.abs() < 1.0e-9 {
+                            v.steal = 0.0;
+                        }
+                    }
+                    v.last = if v.active { x } else { 0.0 };
+                    *sample += x;
                 }
             }
         }

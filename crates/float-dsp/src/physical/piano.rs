@@ -303,6 +303,10 @@ fn radiation(hz: f64, params: &[f64; 12], key: f64, seed: u32, spread: f64) -> R
     }
 }
 
+/// Time constant, in seconds, of the fade that carries a stolen voice's last
+/// output to zero.
+const STEAL_FADE: f64 = 0.002;
+
 struct PianoVoice {
     bank: ModeBank,
     rate: f64,
@@ -327,6 +331,12 @@ struct PianoVoice {
     longitudinal: Option<(usize, f64)>,
     knock: f64,
     countdown: u32,
+    /// Last output, and what is left of it after the voice was taken for a
+    /// new note: a stolen voice fades over a few milliseconds instead of
+    /// stepping to zero.
+    last: (f32, f32),
+    steal: (f32, f32),
+    steal_decay: f32,
 }
 impl PianoVoice {
     fn new(rate: f64) -> Self {
@@ -353,6 +363,9 @@ impl PianoVoice {
             longitudinal: None,
             knock: 0.0,
             countdown: 0,
+            last: (0.0, 0.0),
+            steal: (0.0, 0.0),
+            steal_decay: (-1.0 / (STEAL_FADE * rate)).exp() as f32,
         }
     }
     /// Returns left, right and the hammer force scaled for the soundboard knock.
@@ -362,7 +375,7 @@ impl PianoVoice {
             return (0.0, 0.0, 0.0);
         }
         let mut knock = 0.0;
-        let (left, right) = if self.hammer_left > 0 {
+        let (mut left, mut right) = if self.hammer_left > 0 {
             self.hammer_left -= 1;
             let dt = 1.0 / self.rate;
             let compression = (self.hammer_x - self.string_x).clamp(-1.0, 0.004);
@@ -400,10 +413,20 @@ impl PianoVoice {
         self.countdown += 1;
         if self.countdown >= 64 {
             self.countdown = 0;
-            if self.bank.trim(SILENCE) == 0 && self.hammer_left == 0 {
+            if self.bank.trim(SILENCE) == 0 && self.hammer_left == 0 && self.steal == (0.0, 0.0) {
                 self.live = false;
             }
         }
+        if self.steal.0 != 0.0 || self.steal.1 != 0.0 {
+            left += self.steal.0;
+            right += self.steal.1;
+            self.steal.0 *= self.steal_decay;
+            self.steal.1 *= self.steal_decay;
+            if self.steal.0.abs() + self.steal.1.abs() < 1.0e-9 {
+                self.steal = (0.0, 0.0);
+            }
+        }
+        self.last = if self.live { (left, right) } else { (0.0, 0.0) };
         (left, right, knock)
     }
     /// Lets a damper (or a new strike of the same key) absorb the vibration.
@@ -425,7 +448,9 @@ impl PianoVoice {
 }
 impl Voice for PianoVoice {
     fn start(&mut self, note: u8, velocity: u8) {
+        let carried = self.last;
         self.reset();
+        self.steal = carried;
         self.note = note;
         let params = self.params;
         let upright = params[P_MODEL] > 0.5;
@@ -587,6 +612,8 @@ impl Voice for PianoVoice {
         self.touched = false;
         self.longitudinal = None;
         self.countdown = 0;
+        self.last = (0.0, 0.0);
+        self.steal = (0.0, 0.0);
     }
     fn active(&self) -> bool {
         self.live

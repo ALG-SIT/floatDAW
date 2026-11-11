@@ -834,6 +834,12 @@ struct BowVoice {
     index: u32,
     /// Corner-rounding filter memory per string (two cascaded poles).
     tone: [[f64; 2]; STRINGS],
+    /// Last output, and what is left of it after the voice was taken for a
+    /// new note: a stolen voice fades over a few milliseconds instead of
+    /// stepping to zero.
+    last: [f64; 2],
+    steal: [f64; 2],
+    steal_decay: f64,
 }
 impl BowVoice {
     fn new(rate: f64, internal_rate: f64, index: u32) -> Self {
@@ -871,6 +877,9 @@ impl BowVoice {
             measured: 0.0,
             index,
             tone: [[0.0; 2]; STRINGS],
+            last: [0.0; 2],
+            steal: [0.0; 2],
+            steal_decay: (-1.0 / (0.002 * rate)).exp(),
         }
     }
     fn reset(&mut self) {
@@ -891,6 +900,8 @@ impl BowVoice {
         self.measured = 0.0;
         self.dynamic = 0.0;
         self.tone = [[0.0; 2]; STRINGS];
+        self.last = [0.0; 2];
+        self.steal = [0.0; 2];
     }
     fn release(&mut self, rate: f64, family: &Family, seconds: f64) {
         if self.released {
@@ -1064,6 +1075,16 @@ impl BowVoice {
             *x *= fade * family.gain;
         }
         self.measured = 0.999 * self.measured + 0.001 * result[0].abs();
+        if self.steal[0] != 0.0 || self.steal[1] != 0.0 {
+            for (x, carried) in result.iter_mut().zip(&mut self.steal) {
+                *x += *carried;
+                *carried *= self.steal_decay;
+            }
+            if self.steal[0].abs() + self.steal[1].abs() < 1.0e-9 {
+                self.steal = [0.0; 2];
+            }
+        }
+        self.last = result;
         result
     }
 }
@@ -1216,7 +1237,9 @@ impl PhysicalModel for Strings {
         self.bows = self.bows.wrapping_add(1);
         let expression = self.expression[scope as usize];
         let v = &mut self.voices[i];
+        let carried = v.last;
         v.reset();
+        v.steal = carried;
         v.active = true;
         v.down = true;
         v.scope = scope;

@@ -167,6 +167,11 @@ struct Controls {
 }
 
 struct AirColumn {
+    /// Last output, and what is left of it after the voice was taken for a
+    /// new note: a stolen voice fades over a few milliseconds instead of
+    /// stepping to zero.
+    last: f64,
+    steal: f64,
     // Allocation.
     active: bool,
     scope: u8,
@@ -375,9 +380,13 @@ impl AirColumn {
             gain_target: 0.0,
             slew: 1.0 - (-1.0 / (0.0015 * rate)).exp(),
             countdown: 0,
+            last: 0.0,
+            steal: 0.0,
         }
     }
     fn clear(&mut self) {
+        self.last = 0.0;
+        self.steal = 0.0;
         self.bore.reset();
         self.jet.reset();
         self.jet_tone.reset();
@@ -879,6 +888,7 @@ pub struct Winds {
     voices: [AirColumn; 4],
     parameters: [f64; 14],
     internal: f64,
+    steal_decay: f64,
     oversample: usize,
     decimator: Halfband,
     room: Delay,
@@ -913,6 +923,7 @@ impl Winds {
             voices: std::array::from_fn(|_| AirColumn::new(internal)),
             parameters: std::array::from_fn(|i| PARAMETERS[i].default),
             internal,
+            steal_decay: (-1.0 / (0.002 * internal)).exp(),
             oversample,
             decimator: Halfband::new(),
             room: Delay::new((rate * 0.04) as usize + 8),
@@ -1038,7 +1049,9 @@ impl super::PhysicalModel for Winds {
                 })
         };
         let v = &mut self.voices[index];
+        let carried = v.last;
         v.start(note, velocity, scope, self.age);
+        v.steal = carried;
         v.age = self.age;
     }
     fn note_off_scoped(&mut self, note: u8, scope: u8) {
@@ -1189,7 +1202,16 @@ impl super::PhysicalModel for Winds {
                     }
                 }
                 v.countdown -= 1;
-                sum += v.tick(model);
+                let mut x = v.tick(model);
+                if v.steal != 0.0 {
+                    x += v.steal;
+                    v.steal *= self.steal_decay;
+                    if v.steal.abs() < 1.0e-9 {
+                        v.steal = 0.0;
+                    }
+                }
+                v.last = x;
+                sum += x;
             }
             if self.oversample == 2 {
                 self.decimator.push(sum);

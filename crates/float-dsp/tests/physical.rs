@@ -64,6 +64,139 @@ fn levels() {
         physical::levels(case);
     }
 }
+/// Families whose voices add linearly from independent per-note state, so
+/// that the steal's effect on the old voices can be isolated exactly.
+const ADDITIVE: [&str; 3] = ["float.piano", "float.pluck", "float.mallets"];
+/// Velocities of (the other voices, the new note) for the two steal scenes.
+const STEAL_QUIET: (u8, u8) = (1, 1);
+const STEAL_LOUD: (u8, u8) = (64, 127);
+/// Limits for one steal. Source: the waveform before the steal moves by
+/// `usual` per sample; the steal may not move the output faster than that.
+/// Tolerance: 25 % for the slope the voice would have had on the next sample,
+/// plus 2 % of the stolen voice's amplitude for the first sample of a fade
+/// (a 2 ms exponential fade at 44.1 kHz moves 1.13 %).
+fn steal_faults(
+    case: &physical::Case,
+    quiet: &physical::StealMeasurement,
+    loud: &physical::StealMeasurement,
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut check = |name: &str, m: &physical::StealMeasurement, value: f64, usual: f64| {
+        let amplitude = m.stolen.0.abs().max(m.stolen.1.abs());
+        let limit = 1.25 * usual + 0.02 * amplitude;
+        if value > limit {
+            faults.push(format!("{name}={value:.5} limit={limit:.5}"));
+        }
+        if amplitude < 0.02 {
+            faults.push(format!("stolen voice too quiet to judge: {amplitude:.5}"));
+        }
+    };
+    // Under load, the whole output across the steal frame.
+    check("loud.raw_boundary", loud, loud.raw_boundary, loud.raw_usual);
+    // The steal's effect on the old voices, isolated by subtraction. It is
+    // only that if the effect is the oldest voice's removal: `closure`.
+    let limit = if ADDITIVE.contains(&case.id) {
+        1.0e-3
+    } else {
+        0.2
+    };
+    let decomposed = loud.closure <= limit;
+    if decomposed {
+        check("loud.boundary", loud, loud.boundary, loud.usual);
+        check("loud.after", loud, loud.after, loud.usual_through);
+    }
+    // Every other voice and the new note at velocity 1. Where that leaves the
+    // stolen voice and little else (`remaining`, -7 dB), the whole output is
+    // judged across the steal frame and for 50 ms.
+    let alone = quiet.remaining <= 0.2;
+    if alone {
+        check(
+            "quiet.raw_boundary",
+            quiet,
+            quiet.raw_boundary,
+            quiet.raw_usual,
+        );
+        check("quiet.raw_after", quiet, quiet.raw_after, quiet.raw_usual);
+    }
+    // One of the two must have shown that the oldest voice was taken.
+    if !(decomposed || alone && !ADDITIVE.contains(&case.id)) {
+        faults.push(format!(
+            "steal not isolated: loud.closure={:.1e} quiet.remaining={:.1e}",
+            loud.closure, quiet.remaining
+        ));
+    }
+    faults
+}
+#[test]
+fn a_stolen_voice_does_not_step_at_the_steal_boundary() {
+    let mut failures = Vec::new();
+    for case in CASES {
+        for rate in [44_100, 48_000, 96_000] {
+            for crest in [true, false] {
+                let quiet = physical::steal_measurement(case, rate, crest, STEAL_QUIET, 0.0);
+                let loud = physical::steal_measurement(case, rate, crest, STEAL_LOUD, 0.0);
+                let faults = steal_faults(case, &quiet, &loud);
+                eprintln!(
+                    "steal {} model={} rate={rate} crest={crest} quiet: stolen={:.4} usual={:.5} boundary={:.5} after={:.5} | loud: stolen={:.4} raw_usual={:.5} raw_boundary={:.5} usual={:.5} boundary={:.5} after={:.5} closure={:.1e} remaining={:.1e} {}",
+                    case.id,
+                    case.model,
+                    quiet.stolen.0,
+                    quiet.raw_usual,
+                    quiet.raw_boundary,
+                    quiet.raw_after,
+                    loud.stolen.0,
+                    loud.raw_usual,
+                    loud.raw_boundary,
+                    loud.usual,
+                    loud.boundary,
+                    loud.after,
+                    loud.closure,
+                    quiet.remaining,
+                    if faults.is_empty() { "ok" } else { "FAULT" }
+                );
+                if !faults.is_empty() {
+                    failures.push(format!(
+                        "{} model={} rate={rate} crest={crest}: {}",
+                        case.id,
+                        case.model,
+                        faults.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+/// The steal measurement must see a step: 0.20 added to the output from the
+/// steal frame onwards (the size the review injected) is a fault in every
+/// model in the loud scene alone, and in the quiet scene alone wherever that
+/// scene is judged.
+#[test]
+fn the_steal_measurement_detects_an_injected_step() {
+    for case in CASES {
+        for crest in [true, false] {
+            let clean = |scene| physical::steal_measurement(case, 48_000, crest, scene, 0.0);
+            let stepped = |scene| physical::steal_measurement(case, 48_000, crest, scene, 0.20);
+            let loud = steal_faults(case, &clean(STEAL_QUIET), &stepped(STEAL_LOUD));
+            assert!(
+                !loud.is_empty(),
+                "{} model={} crest={crest}",
+                case.id,
+                case.model
+            );
+            // The quiet scene is judged only where it leaves the stolen voice alone.
+            if clean(STEAL_QUIET).remaining <= 0.2 {
+                let quiet = steal_faults(case, &stepped(STEAL_QUIET), &clean(STEAL_LOUD));
+                assert!(
+                    !quiet.is_empty(),
+                    "{} model={} crest={crest}",
+                    case.id,
+                    case.model
+                );
+            }
+        }
+    }
+}
 #[test]
 #[ignore = "release-mode full-polyphony performance measurement"]
 fn full_polyphony_realtime_factor() {
