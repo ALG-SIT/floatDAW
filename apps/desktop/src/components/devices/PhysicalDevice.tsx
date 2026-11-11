@@ -46,7 +46,7 @@ export function PhysicalDevice({ ctl, meters, parameters, pluginId }: DeviceProp
             <section key={group} className="physical-group" aria-label={labels[`physical.${group}`]}>
               <h3>{labels[`physical.${group}`]}</h3>
               <div className="device-knob-group">
-                {members.map((parameter) => <DeviceKnob key={parameter.id} ctl={ctl} id={parameter.id} label={parameter.name} format={(value) => formatParameter(value, parameter)} />)}
+                {members.map((parameter) => <DeviceKnob key={parameter.id} ctl={ctl} id={parameter.id} label={labels[`physical.parameter.${parameter.id}` as keyof typeof physicalEn] ?? parameter.name} format={(value) => formatParameter(value, parameter)} />)}
               </div>
             </section>
           );

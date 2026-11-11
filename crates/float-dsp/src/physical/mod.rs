@@ -61,8 +61,8 @@ macro_rules! instruments {
 }
 instruments! {
     piano, Piano, "float.piano", "Float Piano", 48;
-    pluck, Pluck, "float.pluck", "Float Plucked Strings", 16;
     epiano, Epiano, "float.epiano", "Float Electric Piano", 32;
+    pluck, Pluck, "float.pluck", "Float Pluck", 16;
     strings, Strings, "float.strings", "Float Bowed Strings", 8;
     winds, Winds, "float.winds", "Float Winds", 4;
     brass, Brass, "float.brass", "Float Brass", 4;
