@@ -176,7 +176,9 @@ fn rms(x: &[f32]) -> f64 {
 pub fn centroid(x: &[f32], rate: f64) -> f64 {
     let mut weighted = 0.0;
     let mut total = 0.0;
-    for bin in 1..=400 {
+    // The window duration determines bin spacing, not an arbitrary 4 kHz
+    // cutoff: treble fundamentals can have their next partial above that band.
+    for bin in 1..=x.len() / 2 {
         let angle = -std::f64::consts::TAU * bin as f64 / x.len() as f64;
         let (step_i, step_r) = angle.sin_cos();
         let (mut re, mut im, mut cr, mut ci) = (0.0, 0.0, 1.0, 0.0);
@@ -193,6 +195,18 @@ pub fn centroid(x: &[f32], rate: f64) -> f64 {
     }
     weighted / total
 }
+#[test]
+fn centroid_includes_treble_harmonics_above_four_khz() {
+    let rate = 48_000.0;
+    let samples: Vec<f32> = (0..4800)
+        .map(|i| {
+            let phase = std::f64::consts::TAU * f64::from(i) / rate;
+            ((4000.0 * phase).sin() + (8000.0 * phase).sin()) as f32
+        })
+        .collect();
+    assert!((centroid(&samples, rate) - 6000.0).abs() < 10.0);
+}
+
 /// Measures velocity brightness and per-register T60 from rendered audio.
 pub fn timbre(case: &Case) {
     for rate in [44_100, 48_000, 88_200, 96_000] {

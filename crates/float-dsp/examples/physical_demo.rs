@@ -21,6 +21,10 @@ fn main() -> io::Result<()> {
         if model_parameter.is_some() {
             instrument.set_parameter("model", f64::from(model));
         }
+        if id == "float.epiano" {
+            instrument.set_parameter("tremolo_depth", 0.25);
+            instrument.set_parameter("drive", if model == 1 { 0.18 } else { 0.04 });
+        }
         let frames = 48_000 * 10;
         let mut file = File::create(Path::new(&output).join(format!("{}-{}.wav", id, model)))?;
         let bytes = (frames * 4) as u32;
@@ -36,15 +40,9 @@ fn main() -> io::Result<()> {
         file.write_all(&16_u16.to_le_bytes())?;
         file.write_all(b"data")?;
         file.write_all(&bytes.to_le_bytes())?;
-        let notes = if id == "float.piano" {
-            [
-                48, 55, 64, 67, 72, 67, 64, 55, 45, 52, 60, 64, 69, 64, 60, 52,
-            ]
-        } else {
-            [
-                48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
-            ]
-        };
+        let notes = [
+            48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
+        ];
         for i in 0..frames {
             if id == "float.piano" {
                 if i == 0 || i == 192_000 {
@@ -54,15 +52,43 @@ fn main() -> io::Result<()> {
                     instrument.control_change(64, 0);
                 }
             }
-            if i % 24_000 == 0 && i / 24_000 < notes.len() {
-                let velocity = if id == "float.piano" {
-                    [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8]
-                } else {
-                    100
-                };
-                instrument.note_on(notes[i / 24_000], velocity);
+
+            if id == "float.epiano" && i < 384_000 {
+                // Four syncopated minor/ninth voicings, alternating soft and
+                // hard attacks, with a sustained low note under each chord.
+                let chords = [
+                    [45, 55, 60, 64, 71],
+                    [50, 57, 60, 65, 69],
+                    [43, 53, 57, 62, 69],
+                    [48, 55, 59, 64, 67],
+                ];
+                let bar = i / 96_000;
+                let tick = i % 96_000;
+                if tick == 0 {
+                    instrument.note_on(chords[bar][0], 78);
+                }
+                if tick == 12_000 || tick == 60_000 {
+                    for &note in &chords[bar][1..] {
+                        instrument.note_on(note, if tick == 12_000 { 65 } else { 120 });
+                    }
+                }
+                if tick == 42_000 || tick == 87_000 {
+                    for &note in &chords[bar][1..] {
+                        instrument.note_off(note);
+                    }
+                }
+                if tick == 90_000 {
+                    instrument.note_off(chords[bar][0]);
+                }
             }
-            if i >= 22_000 && (i - 22_000) % 24_000 == 0 && (i - 22_000) / 24_000 < notes.len() {
+            if id != "float.epiano" && i % 24_000 == 0 && i / 24_000 < notes.len() {
+                instrument.note_on(notes[i / 24_000], if id == "float.piano" { [92, 68, 80, 74, 105, 72, 78, 64][i / 24_000 % 8] } else { 100 });
+            }
+            if id != "float.epiano"
+                && i >= 22_000
+                && (i - 22_000) % 24_000 == 0
+                && (i - 22_000) / 24_000 < notes.len()
+            {
                 instrument.note_off(notes[(i - 22_000) / 24_000]);
             }
             let (mut l, mut r) = (0.0, 0.0);

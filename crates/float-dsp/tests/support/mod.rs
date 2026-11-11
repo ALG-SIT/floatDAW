@@ -9,7 +9,7 @@ fn piano_partial(note: u8, n: usize) -> f64 {
 }
 
 pub const CASES: &[Case] = &[
-    Case {
+Case {
         id: "float.piano",
         model: 0,
         notes: &[21, 36, 48, 60, 72, 84, 96],
@@ -37,7 +37,7 @@ pub const CASES: &[Case] = &[
         budget: 0.50,
         partial_target: Some(piano_partial),
     },
-    Case {
+Case {
         id: "float.piano",
         model: 1,
         notes: &[21, 36, 48, 60, 72, 84, 96],
@@ -65,7 +65,7 @@ pub const CASES: &[Case] = &[
         budget: 0.50,
         partial_target: Some(piano_partial),
     },
-    Case {
+Case {
         id: "float.pluck",
         model: 0,
         notes: &[40, 52, 64, 76, 88],
@@ -99,7 +99,7 @@ pub const CASES: &[Case] = &[
         budget: 0.30,
         partial_target: None,
     },
-    Case {
+Case {
         id: "float.pluck",
         model: 1,
         notes: &[40, 52, 64, 76, 88],
@@ -133,7 +133,7 @@ pub const CASES: &[Case] = &[
         budget: 0.30,
         partial_target: None,
     },
-    Case {
+Case {
         id: "float.pluck",
         model: 2,
         notes: &[28, 40, 52, 64, 76],
@@ -167,7 +167,7 @@ pub const CASES: &[Case] = &[
         budget: 0.30,
         partial_target: None,
     },
-    Case {
+Case {
         id: "float.pluck",
         model: 3,
         notes: &[24, 36, 48, 60, 72, 84, 96],
@@ -186,6 +186,50 @@ pub const CASES: &[Case] = &[
         late: (3.5, 4.0),
         silence_seconds: 15.1,
         polyphony: 16,
+        budget: 0.30,
+        partial_target: None,
+    },
+Case {
+        id: "float.epiano",
+        model: 0,
+        notes: &[28, 33, 48, 60, 72, 88, 100],
+        envelope: &[
+            (
+                33,
+                Decay {
+                    min: 5.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (88, Decay { min: 2.0, max: 7.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 0.7,
+        polyphony: 32,
+        budget: 0.30,
+        partial_target: None,
+    },
+Case {
+        id: "float.epiano",
+        model: 1,
+        notes: &[33, 48, 60, 72, 88, 96],
+        envelope: &[
+            (33, Decay { min: 2.5, max: 7.0 }),
+            (60, Decay { min: 2.0, max: 5.5 }),
+            (88, Decay { min: 1.2, max: 4.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 0.7,
+        polyphony: 32,
         budget: 0.30,
         partial_target: None,
     },
