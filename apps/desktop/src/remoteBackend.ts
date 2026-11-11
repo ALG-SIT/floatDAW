@@ -133,8 +133,15 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
     const ready = new Promise<void>(resolve => { sseReadyWaiters.add(resolve); });
     if (sseAbortController) return ready;
 
-    sseAbortController = new AbortController();
-    const signal = sseAbortController.signal;
+    const controller = new AbortController();
+    sseAbortController = controller;
+    const signal = controller.signal;
+    signal.addEventListener("abort", () => {
+      if (sseAbortController === controller) {
+        sseAbortController = null;
+        sseConnected = false;
+      }
+    }, { once: true });
 
     const headers: Record<string, string> = {
       Accept: "text/event-stream",
@@ -152,6 +159,10 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           signal,
         });
 
+        if (signal.aborted) {
+          await response.body?.cancel();
+          return;
+        }
         if (!response.ok || !response.body) {
           throw new Error(`SSE connection failed with status ${response.status}`);
         }
@@ -162,7 +173,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
 
         while (!signal.aborted) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || signal.aborted) break;
 
           buffer += decoder.decode(value, { stream: true });
           const messages = buffer.split(/\r?\n\r?\n/);
@@ -207,14 +218,19 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
             }
           }
         }
-      } catch (err) {
-        if (!signal.aborted) {
-          sseConnected = false;
-          // Retry connection after delay
-          setTimeout(connect, 1000);
-        }
+      } catch {
+        // Read failures and clean EOF both end an unexpected connection.
       } finally {
-        sseConnected = false;
+        if (sseAbortController === controller) {
+          sseConnected = false;
+          if (!signal.aborted) {
+            // Keep one controller/retry owner across attempts. A listen during
+            // backoff waits for the next connected frame instead of starting twice.
+            setTimeout(connect, 1000);
+          } else {
+            sseAbortController = null;
+          }
+        }
       }
     };
 
