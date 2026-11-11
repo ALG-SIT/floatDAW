@@ -16,7 +16,7 @@
 //! Decay rates, inharmonicity and the radiated spectrum tilt were fitted to
 //! the University of Iowa MIS Steinway recordings (pp/mf/ff, 16 keys).
 use super::PhysicalModel;
-use super::modal::{Mode, ModeBank, hash01, interpolate, soft_limit};
+use super::modal::{Mode, ModeBank, hash01, interpolate};
 use super::voice::{Voice, VoicePool};
 use crate::ParameterMetadata;
 use std::f64::consts::{PI, TAU};
@@ -238,6 +238,28 @@ fn late_rate(m: f64, n: f64, upright: bool) -> f64 {
     rate.clamp(0.4, 90.0) * if upright { 1.3 } else { 1.0 }
 }
 
+/// Formant-like soundboard ripple (dB), fixed in frequency so neighbouring keys share it.
+fn ripple_db(hz: f64, size: f64, upright: bool, channel: u32) -> f64 {
+    let u = (hz * size / 100.0).log2();
+    let model = if upright { 40 } else { 0 };
+    let phase = |k: u32| TAU * hash01(model + channel * 8 + k, 77);
+    3.4 * (TAU * u * 2.9 + phase(0)).sin()
+        + 2.4 * (TAU * u * 7.1 + phase(1)).sin()
+        + 1.6 * (TAU * u * 17.3 + phase(2)).sin()
+}
+/// Voicing: a technician evens out key-to-key loudness, so the board ripple
+/// colours each note without making one key louder than its neighbour.
+fn voicing(f0: f64, b: f64, size: f64, upright: bool) -> f64 {
+    let mean = (1..=6)
+        .map(|n| {
+            let n = f64::from(n);
+            let hz = f0 * n * (1.0 + b * n * n).sqrt();
+            0.5 * (ripple_db(hz, size, upright, 0) + ripple_db(hz, size, upright, 1))
+        })
+        .sum::<f64>()
+        / 6.0;
+    10.0_f64.powf(-mean.clamp(-6.0, 6.0) / 20.0)
+}
 /// Stereo soundboard response sampled at one partial frequency.
 struct Radiation {
     left: (f64, f64),
@@ -259,15 +281,7 @@ fn radiation(hz: f64, params: &[f64; 12], key: f64, seed: u32, spread: f64) -> R
     } else {
         1.0
     };
-    // Formant-like ripple fixed in frequency, so neighbouring keys share it.
-    let u = (hz * size / 100.0).log2();
-    let model = if upright { 40 } else { 0 };
-    let ripple = |channel: u32| {
-        let phase = |k: u32| TAU * hash01(model + channel * 8 + k, 77);
-        3.4 * (TAU * u * 2.9 + phase(0)).sin()
-            + 2.4 * (TAU * u * 7.1 + phase(1)).sin()
-            + 1.6 * (TAU * u * 17.3 + phase(2)).sin()
-    };
+    let ripple = |channel: u32| ripple_db(hz, size, upright, channel);
     let gain = OUTPUT * low * high * lid * boxy;
     let width = params[P_WIDTH] / 0.65;
     let pan = (0.30 * key * width).clamp(-0.6, 0.6);
@@ -435,6 +449,7 @@ impl Voice for PianoVoice {
         let soft = if self.soft { 0.45 } else { 1.0 };
         self.felt_k = 10.0_f64.powf(interpolate(&FELT_STIFFNESS, m))
             * 2.0_f64.powf((params[P_HARDNESS] - 0.5) * 4.0)
+            * if upright { 1.8 } else { 1.0 }
             * soft;
         self.felt_p = interpolate(&FELT_EXPONENT, m);
         let beta = interpolate(&STRIKE, m) * if upright { 0.9 } else { 1.0 };
@@ -444,8 +459,9 @@ impl Voice for PianoVoice {
         self.hammer_left =
             (self.rate * (0.03 * 2.0_f64.powf(-(m - 21.0) / 30.0)).clamp(0.004, 0.03)) as usize;
         let impedance = 2.0 * f0 / tune * string_mass;
-        let trim =
-            10.0_f64.powf(interpolate(&KEY_TRIM, m) / 20.0) * if upright { 1.33 } else { 1.0 };
+        let trim = 10.0_f64.powf(interpolate(&KEY_TRIM, m) / 20.0)
+            * voicing(f0 / tune, b, params[P_SIZE], upright)
+            * if upright { 1.03 } else { 1.0 };
         self.knock = (0.4 + 4.0 * params[P_NOISE])
             * 10.0_f64.powf((-30.0 + 0.36 * (m - 21.0)) / 20.0)
             * if upright { 1.5 } else { 1.0 }
@@ -926,10 +942,10 @@ impl PhysicalModel for Piano {
                 right += b;
             }
         }
-        let gain =
-            (self.params[P_LEVEL] * (1.0 + 0.05 * self.modulation + 0.05 * self.pressure)) as f32;
-        *l += soft_limit(left * gain);
-        *r += soft_limit(right * gain);
+        // An acoustic piano has no aftertouch or modulation response.
+        let gain = self.params[P_LEVEL] as f32;
+        *l += left * gain;
+        *r += right * gain;
     }
 }
 

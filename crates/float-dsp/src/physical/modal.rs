@@ -265,21 +265,6 @@ pub fn interpolate(table: &[(f64, f64)], x: f64) -> f64 {
     table[table.len() - 1].1
 }
 
-/// Level below which [`soft_limit`] is exactly transparent.
-pub const LIMIT_KNEE: f32 = 0.7;
-/// Polyphonic headroom: identity up to [`LIMIT_KNEE`], then a smooth
-/// saturation that never exceeds full scale. Stateless, so it cannot pump.
-#[inline]
-pub fn soft_limit(x: f32) -> f32 {
-    let magnitude = x.abs();
-    if magnitude <= LIMIT_KNEE {
-        x
-    } else {
-        let over = (magnitude - LIMIT_KNEE) / (1.0 - LIMIT_KNEE);
-        (LIMIT_KNEE + (1.0 - LIMIT_KNEE) * over.tanh()).copysign(x)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
