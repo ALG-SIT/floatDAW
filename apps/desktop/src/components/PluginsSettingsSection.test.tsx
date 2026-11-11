@@ -70,6 +70,7 @@ describe("PluginsSettingsSection", () => {
     ],
     status: {
       phase: "ready",
+      pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1,
       scan_id: 1,
       discovered: 4,
       stage: null,
@@ -198,7 +199,7 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [defaultCatalog.plugins[0], midiEffect],
-          status: { phase: "ready", scan_id: 7, discovered: 2, stage: null, error: null },
+          status: { pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, phase: "ready", scan_id: 7, discovered: 2, stage: null, error: null },
         } satisfies PluginCatalogSnapshot;
       }
       if (cmd === "get_app_settings") {
@@ -224,7 +225,7 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [],
-          status: { phase: "idle", scan_id: 0, discovered: 0, stage: null, error: null },
+          status: { phase: "idle", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 0, discovered: 0, stage: null, error: null },
         };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
@@ -254,13 +255,13 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "start_plugin_scan") {
         currentPhase = "scanning";
         discovered = 2;
-        return { phase: "scanning", scan_id: 2, discovered: 2, stage: null, error: null };
+        return { phase: "scanning", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 2, discovered: 2, stage: null, error: null };
       }
       if (cmd === "get_plugin_scan_status") {
         if (currentPhase === "scanning") {
           currentPhase = "ready";
           discovered = 4;
-          return { phase: "ready", scan_id: 2, discovered: 4, stage: null, error: null };
+          return { phase: "ready", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 2, discovered: 4, stage: null, error: null };
         }
         return { phase: currentPhase, scan_id: 2, discovered, stage: null, error: null };
       }
@@ -305,21 +306,21 @@ describe("PluginsSettingsSection", () => {
         if (catalogLoads === 1) {
           return {
             plugins: [],
-            status: { phase: "timed_out", worker_running: true, scan_id: 5, discovered: 2, stage: "validating", error: "status request timed out" },
+            status: { phase: "timed_out", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, worker_running: true, scan_id: 5, discovered: 2, stage: "validating", error: "status request timed out" },
           };
         }
         return {
           ...defaultCatalog,
-          status: { phase: "ready", worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null },
+          status: { phase: "ready", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null },
         };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
       if (cmd === "get_plugin_scan_status") {
         statusPolls += 1;
         if (statusPolls === 1) {
-          return { phase: "timed_out", worker_running: true, scan_id: 5, discovered: 3, stage: "validating", error: "status request timed out" };
+          return { phase: "timed_out", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, worker_running: true, scan_id: 5, discovered: 3, stage: "validating", error: "status request timed out" };
         }
-        return { phase: "ready", worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null };
+        return { phase: "ready", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, worker_running: false, scan_id: 5, discovered: 4, stage: null, error: null };
       }
       return null;
     });
@@ -346,8 +347,27 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).toContain("Pro-Q 3");
     expect(onPluginCatalogChange).toHaveBeenLastCalledWith(expect.objectContaining({
       plugins: defaultCatalog.plugins,
-      status: expect.objectContaining({ phase: "ready", worker_running: false }),
+      status: expect.objectContaining({ phase: "ready", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, worker_running: false }),
     }));
+  });
+
+  it("reloads a same-count catalog replacement when revision changes during a scan", async () => {
+    let loads = 0;
+    const status = { phase: "timed_out", worker_running: true, scan_id: 1, discovered: 1, stage: "validating", error: null, pass_index: 2, remaining_bundles: 3, stop_reason: null, catalog_revision: 2 };
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        loads++;
+        return { plugins: [{ ...defaultCatalog.plugins[0], id: loads === 1 ? "old" : "new", name: loads === 1 ? "Old plugin" : "New plugin" }], status: { ...status, catalog_revision: loads } };
+      }
+      if (cmd === "get_plugin_scan_status") return status;
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
+    });
+    await renderSection();
+    expect(container.textContent).toContain("Old plugin");
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(container.textContent).toContain("New plugin");
+    expect(container.textContent).not.toContain("Old plugin");
   });
 
   it("shows visible error on scan failure and timeout with retry option", async () => {
@@ -355,7 +375,7 @@ describe("PluginsSettingsSection", () => {
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [],
-          status: { phase: "failed", scan_id: 1, discovered: 0, stage: null, error: "Scanner terminated unexpectedly" },
+          status: { phase: "failed", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 1, discovered: 0, stage: null, error: "Scanner terminated unexpectedly" },
         };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
@@ -389,7 +409,7 @@ describe("PluginsSettingsSection", () => {
   it("surfaces a scan status polling failure instead of pretending the scan finished", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
-        return { plugins: [], status: { phase: "scanning", scan_id: 1, discovered: 0, stage: null, error: null } };
+        return { plugins: [], status: { phase: "scanning", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 1, discovered: 0, stage: null, error: null } };
       }
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
       if (cmd === "get_plugin_scan_status") throw new Error("scan status unavailable");

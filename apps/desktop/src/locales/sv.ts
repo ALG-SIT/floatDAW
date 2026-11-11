@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Kontrollerar i bakgrunden (omgång {pass}).",
+  "plugins.remainingBundles": "{count} paket återstår att kontrollera.",
+  "plugins.discoveryWaiting": "Väntar på AU/CLAP-sökning. Sök igen när den är klar eller starta om appen.",
+  "plugins.stopNoProgress": "Kontrollen stoppades utan framsteg. Sök igen i inställningarna.",
+  "plugins.stopDiscoveryTimeout": "Tidsgränsen för sökning nåddes. Sök igen i inställningarna.",
+  "plugins.stopLockTimeout": "Låset är inte tillgängligt. Sök igen i inställningarna.",
+  "plugins.stopWorkerFailed": "Kontrollen misslyckades. Sök igen i inställningarna.",
+  "plugins.reopenAfterScan": "Öppna projektet igen efter sökningen om en okontrollerad plug-in hindrade öppning.",
   "export.preflightPath": "Välj en sökväg för utdatafilen (inte bara blanktecken).",
   "export.preflightTail": "Ange en ändlig längd för effektsvansen mellan 0 och 120 sekunder.",
   "export.preflightLoop": "Ange ett icke-tomt loopintervall innan du exporterar loopen.",

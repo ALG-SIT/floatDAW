@@ -2057,10 +2057,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   useEffect(() => {
     if (!pluginCatalogScanActive) return;
     let cancelled = false;
+    let revision: number | undefined;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
       const status = await invoke<PluginScanStatus>("get_plugin_scan_status").catch(() => null);
       if (cancelled) return;
+      if (status && status.catalog_revision !== revision) {
+        revision = status.catalog_revision;
+        await refreshExpensiveMetadata();
+        if (cancelled) return;
+      }
       if (status?.worker_running || status?.phase === "scanning") {
         timer = setTimeout(() => void poll(), 800);
         return;

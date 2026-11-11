@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "백그라운드에서 검사 중 (제{pass}회).",
+  "plugins.remainingBundles": "검사하지 않은 번들 {count}개.",
+  "plugins.discoveryWaiting": "AU/CLAP 검색 응답을 기다리는 중입니다. 완료 후 다시 검색하거나 앱을 재시작하세요.",
+  "plugins.stopNoProgress": "진행이 없어 검사를 중단했습니다. 설정에서 다시 검색하세요.",
+  "plugins.stopDiscoveryTimeout": "검색 시간이 초과되었습니다. 설정에서 다시 검색하세요.",
+  "plugins.stopLockTimeout": "잠금을 얻지 못했습니다. 설정에서 다시 검색하세요.",
+  "plugins.stopWorkerFailed": "검사 작업이 실패했습니다. 설정에서 다시 검색하세요.",
+  "plugins.reopenAfterScan": "미검사 플러그인으로 프로젝트를 열지 못했다면 검사 후 다시 여세요.",
   "export.preflightPath": "출력 파일 경로를 입력하세요(공백만 입력할 수 없습니다).",
   "export.preflightTail": "이펙트 테일 길이를 0~120초 범위의 유한한 숫자로 입력하세요.",
   "export.preflightLoop": "루프를 내보내기 전에 길이가 있는 루프 범위를 설정하세요.",

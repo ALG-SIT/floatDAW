@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Controle op de achtergrond (ronde {pass}).",
+  "plugins.remainingBundles": "Nog {count} bundels niet gecontroleerd.",
+  "plugins.discoveryWaiting": "Wachten op AU/CLAP-detectie. Scan opnieuw na afloop of herstart de app.",
+  "plugins.stopNoProgress": "Controle gestopt zonder voortgang. Scan opnieuw via instellingen.",
+  "plugins.stopDiscoveryTimeout": "Detectietijd verstreken. Scan opnieuw via instellingen.",
+  "plugins.stopLockTimeout": "Vergrendeling niet beschikbaar. Scan opnieuw via instellingen.",
+  "plugins.stopWorkerFailed": "Controle mislukt. Scan opnieuw via instellingen.",
+  "plugins.reopenAfterScan": "Open een project dat door een ongecontroleerde plug-in niet opende opnieuw na de scan.",
   "export.preflightPath": "Kies een pad voor het uitvoerbestand (niet alleen witruimte).",
   "export.preflightTail": "Voer een eindige duur voor de effectstaart in tussen 0 en 120 seconden.",
   "export.preflightLoop": "Stel een niet-leeg loopbereik in voordat je de loop exporteert.",

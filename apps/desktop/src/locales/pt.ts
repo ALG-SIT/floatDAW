@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Verificação em segundo plano (passagem {pass}).",
+  "plugins.remainingBundles": "Restam {count} bundles por verificar.",
+  "plugins.discoveryWaiting": "À espera da deteção AU/CLAP. Examine novamente após terminar ou reinicie a aplicação.",
+  "plugins.stopNoProgress": "Verificação parada sem progresso. Examine novamente nas definições.",
+  "plugins.stopDiscoveryTimeout": "Tempo de deteção esgotado. Examine novamente nas definições.",
+  "plugins.stopLockTimeout": "Bloqueio indisponível. Examine novamente nas definições.",
+  "plugins.stopWorkerFailed": "Falha na verificação. Examine novamente nas definições.",
+  "plugins.reopenAfterScan": "Se um projeto não abriu por um plug-in não verificado, abra-o novamente após a verificação.",
   "export.preflightPath": "Escolha um caminho para o arquivo de saída (não apenas espaços em branco).",
   "export.preflightTail": "Insira uma duração finita para a cauda dos efeitos entre 0 e 120 segundos.",
   "export.preflightLoop": "Defina um intervalo de loop não vazio antes de exportar o loop.",

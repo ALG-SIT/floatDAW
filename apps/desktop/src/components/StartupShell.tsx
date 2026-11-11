@@ -1,3 +1,4 @@
+import { PluginScanNotice } from "./PluginScanNotice";
 import { AppIcon } from "./AppIcon";
 import { handleNativeTextEdit } from "../nativeTextEdit";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -69,6 +70,7 @@ export function StartupShell({
   const [skipProjectStartOnReady, setSkipProjectStartOnReady] = useState(false);
   const [pluginScanStatus, setPluginScanStatus] = useState<PluginScanStatus | null>(null);
   const [pluginScanChecked, setPluginScanChecked] = useState(false);
+  const scanDeadlinePassed = useRef(false);
 
   const [pendingProjectName, setPendingProjectName] = useState<string | null>(() =>
     resolveProjectName(initialProjectChoice, initialRecentProjects ?? []),
@@ -91,6 +93,7 @@ export function StartupShell({
       try {
         const status = await invoke<PluginScanStatus>("get_plugin_scan_status");
         if (!active) return;
+        if (status.phase === "timed_out") scanDeadlinePassed.current = true;
         setPluginScanStatus(status);
         setPluginScanChecked(true);
         if (status.worker_running || status.phase === "scanning" || status.phase === "idle") {
@@ -375,16 +378,19 @@ export function StartupShell({
     if (!disablePolling && !pluginScanChecked) {
       return <PluginScanStartupView status={null} />;
     }
-    if (pluginScanStatus?.phase === "scanning") {
+    if (pluginScanStatus?.phase === "scanning" && !scanDeadlinePassed.current) {
       return <PluginScanStartupView status={pluginScanStatus} />;
     }
-    return <App
-      skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)}
-      pluginCatalogVersion={pluginScanStatus ? `${pluginScanStatus.scan_id}:${pluginScanStatus.phase}:${pluginScanStatus.discovered}:${Boolean(pluginScanStatus.worker_running)}` : undefined}
-    />;
+    return <>
+      <PluginScanNotice status={pluginScanStatus} />
+      <App
+        skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)}
+        pluginCatalogVersion={pluginScanStatus ? String(pluginScanStatus.catalog_revision) : undefined}
+      />
+    </>;
   }
 
-  if (!disablePolling && pluginScanStatus?.phase === "scanning") {
+  if (!disablePolling && pluginScanStatus?.phase === "scanning" && !scanDeadlinePassed.current) {
     return <PluginScanStartupView status={pluginScanStatus} />;
   }
   // 2. Loading phase -> Elegant loading screen without fake cancel
@@ -425,6 +431,8 @@ export function StartupShell({
           <p className="startup-error-detail">
             {startupState.error || t("hub.startupErrorUnknown")}
           </p>
+          <PluginScanNotice status={pluginScanStatus} />
+          {pluginScanStatus?.phase === "ready" && pluginScanStatus.scan_id > 0 && <p>{t("plugins.reopenAfterScan")}</p>}
           <div className="startup-error-actions">
             <button
               type="button"
@@ -449,6 +457,8 @@ export function StartupShell({
 
   // 4. Hub phase -> Full-window StartupHub
   return (
+    <>
+    <PluginScanNotice status={pluginScanStatus} />
     <StartupHub
       startupState={startupState}
       lastError={lastError}
@@ -463,6 +473,7 @@ export function StartupShell({
       onClearError={() => setLastError(null)}
       busy={busy}
     />
+    </>
   );
 }
 
