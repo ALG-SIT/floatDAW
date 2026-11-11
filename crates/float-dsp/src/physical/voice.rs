@@ -1,5 +1,7 @@
 //! Fixed-capacity voice allocation and scoped sustain.
 
+use super::core::{ChordShare, settle_chord};
+
 /// A voice controlled by the pool.
 pub trait Voice {
     /// Start a note, replacing any previous sound.
@@ -12,6 +14,14 @@ pub trait Voice {
     fn active(&self) -> bool;
     /// Approximate instantaneous level used to choose a released voice to steal.
     fn level(&self) -> f64;
+    /// Amplitude the chord budget follows; the stealing level by default.
+    fn chord_level(&self) -> f64 {
+        self.level()
+    }
+    /// The voice's share of the chord budget, if the instrument uses one.
+    fn chord(&mut self) -> Option<&mut ChordShare> {
+        None
+    }
 }
 
 struct Slot<V> {
@@ -28,6 +38,8 @@ pub struct VoicePool<V, const N: usize> {
     slots: [Slot<V>; N],
     sustain: u32,
     age: u64,
+    /// Notes have started since the chord budget was last shared out.
+    unsettled: bool,
 }
 impl<V: Voice, const N: usize> VoicePool<V, N> {
     /// Creates all voices before entering the audio callback.
@@ -43,7 +55,26 @@ impl<V: Voice, const N: usize> VoicePool<V, N> {
             }),
             sustain: 0,
             age: 0,
+            unsettled: false,
         }
+    }
+    /// Shares the chord budget among the notes started since the last call.
+    /// Call once per frame before sampling the voices.
+    pub fn settle_chord(&mut self) {
+        if !self.unsettled {
+            return;
+        }
+        self.unsettled = false;
+        settle_chord(|f| {
+            for s in &mut self.slots {
+                if s.voice.active() {
+                    let level = s.voice.chord_level();
+                    if let Some(share) = s.voice.chord() {
+                        f(share, level);
+                    }
+                }
+            }
+        });
     }
     /// Starts a scoped note, stealing the quietest released voice, then the oldest.
     pub fn note_on(&mut self, note: u8, velocity: u8, scope: u8) {
@@ -93,6 +124,7 @@ impl<V: Voice, const N: usize> VoicePool<V, N> {
         let slot = &mut self.slots[index];
         configure(&mut slot.voice);
         slot.voice.start(note, velocity);
+        self.unsettled = true;
         slot.note = note;
         slot.scope = scope;
         slot.age = self.age;

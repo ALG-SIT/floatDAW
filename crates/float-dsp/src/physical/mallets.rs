@@ -9,6 +9,7 @@
 //! resonator tube that takes several periods to fill, and the vibraphone motor
 //! shutters that tube only.
 use super::PhysicalModel;
+use super::core::{ChordShare, ChordTable};
 use super::modal::{Mode, ModeBank, hash01, interpolate};
 use super::voice::{Voice, VoicePool};
 use crate::ParameterMetadata;
@@ -381,6 +382,7 @@ struct Bar {
     steal: (f64, f64),
     steal_decay: f64,
     measured: f64,
+    chord: ChordShare,
     active: bool,
 }
 
@@ -406,6 +408,7 @@ impl Bar {
             steal: (0.0, 0.0),
             steal_decay: (-1.0 / (0.002 * rate)).exp(),
             measured: 0.0,
+            chord: ChordShare::NONE,
             active: false,
         }
     }
@@ -417,6 +420,7 @@ impl Bar {
         }
         self.bank.trim(1.0e-9);
         self.measured = f64::from(self.bank.level());
+        self.chord.track(self.measured.sqrt());
         // A voice taken by a note with no audible partial still has to
         // finish fading out the sound it replaced.
         if self.bank.is_empty() && self.steal == (0.0, 0.0) {
@@ -463,6 +467,8 @@ impl Bar {
                 right *= gain;
             }
         }
+        left *= self.chord.gain();
+        right *= self.chord.gain();
         if self.steal.0 != 0.0 || self.steal.1 != 0.0 {
             left += self.steal.0;
             right += self.steal.1;
@@ -476,6 +482,43 @@ impl Bar {
         (left, right)
     }
 }
+
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 5] = [
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.5223, 0.3728, 0.2982, 0.2873, 0.2713, 0.2573, 0.1886, 0.2203,
+        ],
+    },
+    ChordTable {
+        exponent: 1.8,
+        cost: [
+            0.5436, 0.3893, 0.3608, 0.2435, 0.2509, 0.2040, 0.1689, 0.2287,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.7178, 0.5379, 0.4719, 0.3072, 0.3237, 0.3830, 0.1385, 0.1385,
+        ],
+    },
+    ChordTable {
+        exponent: 1.4,
+        cost: [
+            0.4518, 0.3928, 0.3224, 0.1933, 0.0853, 0.0346, 0.0105, 0.0105,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.4282, 0.4326, 0.3182, 0.3098, 0.2279, 0.1904, 0.0966, 0.0966,
+        ],
+    },
+];
 
 impl Voice for Bar {
     fn start(&mut self, note: u8, velocity: u8) {
@@ -587,6 +630,11 @@ impl Voice for Bar {
             as usize;
         self.fade = ((0.05 * self.rate) as usize).max(1);
         self.active = count > 0 || self.steal != (0.0, 0.0);
+        self.chord.begin(
+            &CHORD_COST[model],
+            pitch,
+            f64::from(velocity.clamp(1, 127)) / 127.0,
+        );
         if self.active {
             self.maintain();
         }
@@ -630,6 +678,13 @@ impl Voice for Bar {
 
     fn level(&self) -> f64 {
         self.measured
+    }
+    fn chord_level(&self) -> f64 {
+        // The bank reports a squared magnitude.
+        self.measured.sqrt()
+    }
+    fn chord(&mut self) -> Option<&mut ChordShare> {
+        Some(&mut self.chord)
     }
 }
 
@@ -724,6 +779,7 @@ impl PhysicalModel for Mallets {
         self.phase = 0.0;
     }
     fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
+        self.voices.settle_chord();
         if !self.voices.active() {
             return;
         }
@@ -807,7 +863,11 @@ mod tests {
     fn steal_step() -> (f32, f32, f32, f32) {
         let make = |voices: usize| {
             let mut p = Mallets::new(48_000);
-            for i in 0..voices {
+            // The oldest note starts a frame before the rest: it has the chord
+            // budget to itself and the same gain in every render.
+            p.note_on_scoped(45, 127, 0);
+            run(&mut p, 1);
+            for i in 1..voices {
                 p.note_on_scoped(45 + i as u8, 127, 0);
             }
             p

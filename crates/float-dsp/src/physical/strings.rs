@@ -15,6 +15,7 @@
 //! per-mode stereo gains so vibrato modulates level and timbre as harmonics
 //! cross resonances.
 use super::PhysicalModel;
+use super::core::{ChordShare, ChordTable, settle_chord};
 use crate::ParameterMetadata;
 use std::f64::consts::{PI, TAU};
 
@@ -839,6 +840,7 @@ struct BowVoice {
     /// stepping to zero.
     last: [f64; 2],
     steal: [f64; 2],
+    chord: ChordShare,
     steal_decay: f64,
 }
 impl BowVoice {
@@ -879,6 +881,7 @@ impl BowVoice {
             tone: [[0.0; 2]; STRINGS],
             last: [0.0; 2],
             steal: [0.0; 2],
+            chord: ChordShare::NONE,
             steal_decay: (-1.0 / (0.002 * rate)).exp(),
         }
     }
@@ -1072,9 +1075,10 @@ impl BowVoice {
             }
         }
         for x in &mut result {
-            *x *= fade * family.gain;
+            *x *= fade * family.gain * self.chord.gain();
         }
         self.measured = 0.999 * self.measured + 0.001 * result[0].abs();
+        self.chord.track(self.measured);
         if self.steal[0] != 0.0 || self.steal[1] != 0.0 {
             for (x, carried) in result.iter_mut().zip(&mut self.steal) {
                 *x += *carried;
@@ -1089,6 +1093,37 @@ impl BowVoice {
     }
 }
 
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 4] = [
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.1311, 0.2556, 0.4098, 0.4873, 0.5280, 0.5232, 0.5279, 0.5279,
+        ],
+    },
+    ChordTable {
+        exponent: 1.8,
+        cost: [
+            0.2530, 0.1436, 0.3306, 0.4004, 0.4368, 0.4779, 0.2715, 0.2715,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.1791, 0.2982, 0.2791, 0.4235, 0.4669, 0.6721, 0.2361, 0.2361,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.3910, 0.2558, 0.3622, 0.3131, 0.3955, 0.1721, 0.1035, 0.1035,
+        ],
+    },
+];
+
 /// Eight-voice bowed string instrument: violin, viola, cello and contrabass.
 ///
 /// Controllers: velocity sets the attack and the dynamic; CC11 (expression)
@@ -1096,6 +1131,8 @@ impl BowVoice {
 /// it; CC1 (modulation) deepens the vibrato; CC64 sustains.
 pub struct Strings {
     voices: [BowVoice; 8],
+    /// Notes have started since the chord budget was last shared out.
+    unsettled: bool,
     designs: [BodyDesign; 2],
     held: [[u64; 128]; 32],
     held_count: [[u8; 128]; 32],
@@ -1128,6 +1165,7 @@ impl Strings {
         let internal = rate * steps as f64;
         let mut s = Self {
             voices: std::array::from_fn(|i| BowVoice::new(rate, internal, i as u32)),
+            unsettled: false,
             designs: [BodyDesign::new(), BodyDesign::new()],
             held: [[0; 128]; 32],
             held_count: [[0; 128]; 32],
@@ -1236,10 +1274,14 @@ impl PhysicalModel for Strings {
             });
         self.bows = self.bows.wrapping_add(1);
         let expression = self.expression[scope as usize];
+        let model = (self.params[P_MODEL] as usize).min(3);
+        self.unsettled = true;
         let v = &mut self.voices[i];
         let carried = v.last;
         v.reset();
         v.steal = carried;
+        v.chord
+            .begin(&CHORD_COST[model], f64::from(note), 0.4 + 0.6 * velocity);
         v.active = true;
         v.down = true;
         v.scope = scope;
@@ -1350,6 +1392,16 @@ impl PhysicalModel for Strings {
         self.bows = 0;
     }
     fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
+        if self.unsettled {
+            self.unsettled = false;
+            settle_chord(|f| {
+                for v in &mut self.voices {
+                    if v.active {
+                        f(&mut v.chord, v.measured);
+                    }
+                }
+            });
+        }
         let mut out = [0.0; 2];
         for v in &mut self.voices {
             if v.active {

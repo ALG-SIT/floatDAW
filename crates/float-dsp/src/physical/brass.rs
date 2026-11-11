@@ -23,7 +23,7 @@
 //! and pressure carry slow player-like fluctuation, and overlapping notes slur
 //! with a valve dip (trumpet, horn) or a slide glide (trombone).
 use super::PhysicalModel;
-use super::core::{DelayLine, Noise};
+use super::core::{ChordShare, ChordTable, DelayLine, Noise, settle_chord};
 use super::oversample::HalfBand;
 use crate::{ParameterMetadata, flush_denormal};
 use std::f64::consts::TAU;
@@ -214,6 +214,7 @@ struct LipVoice {
     /// stepping to zero.
     last: f64,
     steal: f64,
+    chord: ChordShare,
     bore: DelayLine,
     path: DelayLine,
     lip: Filter,
@@ -319,6 +320,7 @@ impl LipVoice {
             harmonic_fade: 1.0,
             last: 0.0,
             steal: 0.0,
+            chord: ChordShare::NONE,
             pole: 0.0,
             block: 0.0,
             drive: 0.0,
@@ -619,6 +621,7 @@ impl LipVoice {
             * model.gain
             * 0.176;
         self.measured += 0.001 * (output.abs() - self.measured);
+        self.chord.track(self.measured);
         output
     }
 }
@@ -640,9 +643,36 @@ fn tube_harmonic(model: usize, frequency: f64) -> f64 {
     (frequency / MODELS[model].open - 0.02).ceil().max(1.0)
 }
 
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 3] = [
+    ChordTable {
+        exponent: 1.8,
+        cost: [
+            0.4689, 0.2804, 0.4652, 0.3243, 0.5938, 0.4950, 0.2677, 0.2677,
+        ],
+    },
+    ChordTable {
+        exponent: 1.4,
+        cost: [
+            0.3698, 0.2998, 0.2915, 0.2982, 0.3774, 0.2908, 0.1824, 0.1824,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.3924, 0.4942, 0.5166, 0.6116, 0.5605, 0.4558, 0.3510, 0.3510,
+        ],
+    },
+];
+
 /// Four preallocated brass voices, with scoped mono legato by default.
 pub struct Brass {
     voices: [LipVoice; 4],
+    /// Notes have started since the chord budget was last shared out.
+    unsettled: bool,
     decimator: HalfBand,
     parameters: [f64; 13],
     rate: f64,
@@ -663,6 +693,7 @@ impl Brass {
         let rate = 2.0 * f64::from(sample_rate.max(1));
         Self {
             voices: std::array::from_fn(|_| LipVoice::new(rate)),
+            unsettled: false,
             decimator: HalfBand::new(),
             parameters: std::array::from_fn(|i| PARAMETERS[i].default),
             rate,
@@ -766,10 +797,16 @@ impl PhysicalModel for Brass {
         });
         let model = self.parameters[0] as usize;
         let expression = self.pressure + self.breath[s];
+        self.unsettled = true;
         let v = &mut self.voices[index];
         let carried = v.last;
         v.clear();
         v.steal = carried;
+        v.chord.begin(
+            &CHORD_COST[model.min(2)],
+            f64::from(note),
+            0.4 + 0.6 * f64::from(velocity.min(127)) / 127.0,
+        );
         self.age = self.age.wrapping_add(1);
         v.age = self.age;
         v.scope = scope;
@@ -875,6 +912,16 @@ impl PhysicalModel for Brass {
         self.age = 0;
     }
     fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
+        if self.unsettled {
+            self.unsettled = false;
+            settle_chord(|f| {
+                for v in &mut self.voices {
+                    if v.active {
+                        f(&mut v.chord, v.measured);
+                    }
+                }
+            });
+        }
         let mut pair = [0.0; 2];
         for v in &mut self.voices {
             if v.active {
@@ -886,7 +933,7 @@ impl PhysicalModel for Brass {
                         self.bend,
                         self.pressure + self.breath[s],
                         self.modulation[s],
-                    );
+                    ) * v.chord.gain();
                     if v.steal != 0.0 {
                         x += v.steal;
                         v.steal *= self.steal_decay;

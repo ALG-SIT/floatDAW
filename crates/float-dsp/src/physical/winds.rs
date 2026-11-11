@@ -20,6 +20,7 @@
 #[path = "winds_dsp.rs"]
 mod dsp;
 
+use super::core::{ChordShare, ChordTable, settle_chord};
 use crate::ParameterMetadata;
 use dsp::{Biquad, Delay, Halfband, OnePole, Rng, cmul};
 use std::f64::consts::TAU;
@@ -172,6 +173,7 @@ struct AirColumn {
     /// stepping to zero.
     last: f64,
     steal: f64,
+    chord: ChordShare,
     // Allocation.
     active: bool,
     scope: u8,
@@ -382,6 +384,7 @@ impl AirColumn {
             countdown: 0,
             last: 0.0,
             steal: 0.0,
+            chord: ChordShare::NONE,
         }
     }
     fn clear(&mut self) {
@@ -865,6 +868,7 @@ impl AirColumn {
         }
         let output = voiced * self.gain;
         self.measured = self.measured * 0.999 + output.abs() * 0.001;
+        self.chord.track(self.measured);
         output
     }
 }
@@ -883,9 +887,36 @@ const ROOM_RIGHT: [(f64, f64); 4] = [
     (0.0343, -0.05),
 ];
 
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 3] = [
+    ChordTable {
+        exponent: 1.8,
+        cost: [
+            0.7550, 0.4503, 0.5681, 0.3788, 0.3165, 0.3715, 0.2858, 0.4014,
+        ],
+    },
+    ChordTable {
+        exponent: 1.1,
+        cost: [
+            0.0132, 0.0959, 0.2623, 0.2697, 0.2841, 0.3119, 0.3689, 0.3689,
+        ],
+    },
+    ChordTable {
+        exponent: 1.2,
+        cost: [
+            0.2900, 0.2590, 0.2400, 0.2752, 0.2876, 0.2824, 0.2413, 0.2760,
+        ],
+    },
+];
+
 /// Four preallocated air columns with independently scoped mono legato.
 pub struct Winds {
     voices: [AirColumn; 4],
+    /// Notes have started since the chord budget was last shared out.
+    unsettled: bool,
     parameters: [f64; 14],
     internal: f64,
     steal_decay: f64,
@@ -921,6 +952,7 @@ impl Winds {
         room_tone.set(4500.0, rate);
         Self {
             voices: std::array::from_fn(|_| AirColumn::new(internal)),
+            unsettled: false,
             parameters: std::array::from_fn(|i| PARAMETERS[i].default),
             internal,
             steal_decay: (-1.0 / (0.002 * internal)).exp(),
@@ -1048,10 +1080,14 @@ impl super::PhysicalModel for Winds {
                         .0
                 })
         };
+        let table = &CHORD_COST[(self.parameters[MODEL] as usize).min(2)];
+        let scale = 0.4 + 0.6 * f64::from(velocity.min(127)) / 127.0;
+        self.unsettled = true;
         let v = &mut self.voices[index];
         let carried = v.last;
         v.start(note, velocity, scope, self.age);
         v.steal = carried;
+        v.chord.begin(table, f64::from(note), scale);
         v.age = self.age;
     }
     fn note_off_scoped(&mut self, note: u8, scope: u8) {
@@ -1160,6 +1196,16 @@ impl super::PhysicalModel for Winds {
         self.bend = 0.0;
     }
     fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
+        if self.unsettled {
+            self.unsettled = false;
+            settle_chord(|f| {
+                for v in &mut self.voices {
+                    if v.active {
+                        f(&mut v.chord, v.measured);
+                    }
+                }
+            });
+        }
         let mut sounding = false;
         let mut live = false;
         for v in &self.voices {
@@ -1202,7 +1248,7 @@ impl super::PhysicalModel for Winds {
                     }
                 }
                 v.countdown -= 1;
-                let mut x = v.tick(model);
+                let mut x = v.tick(model) * v.chord.gain();
                 if v.steal != 0.0 {
                     x += v.steal;
                     v.steal *= self.steal_decay;

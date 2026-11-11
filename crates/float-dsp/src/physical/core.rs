@@ -538,6 +538,116 @@ impl<const N: usize> Body<N> {
     }
 }
 
+/// Full-scale budget shared by the voices of one instrument.
+pub const CHORD_BUDGET: f64 = 1.0;
+/// Load above which a single new note no longer starts at full gain: the
+/// last 40 % of the budget is handed out in proportion to what is left.
+const CHORD_KNEE: f64 = 0.4 * CHORD_BUDGET;
+
+/// How one model's notes add up in a chord.
+///
+/// A chord of velocity-127 notes is taken to peak at no more than
+/// `(sum of cost(note)^exponent)^(1 / exponent)` times the target level. An
+/// exponent of 1 is voices whose peaks coincide; 2 is voices that add in
+/// power. The tables are fitted to measured chords of one to ten notes.
+#[derive(Clone, Copy, Debug)]
+pub struct ChordTable {
+    /// Exponent of the sum.
+    pub exponent: f64,
+    /// Cost of one velocity-127 note at notes 24, 36, ... 108.
+    pub cost: [f64; 8],
+}
+impl ChordTable {
+    /// Cost of a velocity-127 note, linear between the table's notes.
+    pub fn cost(&self, note: f64) -> f64 {
+        let x = ((note - 24.0) / 12.0).clamp(0.0, 7.0);
+        let i = (x as usize).min(6);
+        self.cost[i] + (x - i as f64) * (self.cost[i + 1] - self.cost[i])
+    }
+}
+
+/// One voice's share of the instrument's full-scale budget.
+///
+/// Dense fortissimo chords add up to more than full scale, and nothing after
+/// the voices may turn the level down. So each note is given a gain when it
+/// starts and keeps it for its whole life: notes that start on the same frame
+/// share what the sounding voices have left of the budget equally, and a note
+/// that finds the budget nearly used starts quieter. A sounding note is never
+/// rescaled, and notes that fit in the budget are not scaled at all.
+#[derive(Clone, Copy, Debug)]
+pub struct ChordShare {
+    /// The note's cost at gain 1, already raised to `exponent`.
+    load: f64,
+    exponent: f64,
+    /// Gain of this note, fixed on its first frame.
+    gain: f64,
+    /// Largest level the voice has reported since the note started.
+    peak: f64,
+    settled: bool,
+}
+impl ChordShare {
+    /// A share that asks for nothing.
+    pub const NONE: Self = Self {
+        load: 0.0,
+        exponent: 1.0,
+        gain: 1.0,
+        peak: 0.0,
+        settled: true,
+    };
+    /// Starts a note; `scale` is its level against a velocity-127 note.
+    pub fn begin(&mut self, table: &ChordTable, note: f64, scale: f64) {
+        *self = Self {
+            load: (table.cost(note) * scale).powf(table.exponent),
+            exponent: table.exponent,
+            gain: 1.0,
+            peak: 0.0,
+            settled: false,
+        };
+    }
+    /// The note's gain.
+    pub fn gain(&self) -> f64 {
+        self.gain
+    }
+    /// Reports the voice's level, so that the largest one is known when the
+    /// budget is next shared out. Call it as often as the level is updated.
+    pub fn track(&mut self, level: f64) {
+        self.peak = self.peak.max(level);
+    }
+    /// Budget still held by the note while its voice reports `level`.
+    fn held(&mut self, level: f64) -> f64 {
+        self.peak = self.peak.max(level);
+        let remaining = if self.peak > 0.0 {
+            level / self.peak
+        } else {
+            1.0
+        };
+        self.load * (self.gain * remaining).powf(self.exponent)
+    }
+}
+/// Gives every note that has started since the last call its gain.
+/// `visit` calls its argument once for each sounding voice with the voice's
+/// share and its current level (an amplitude), and is run twice.
+pub fn settle_chord(mut visit: impl FnMut(&mut dyn FnMut(&mut ChordShare, f64))) {
+    let (mut held, mut asked) = (0.0, 0.0);
+    visit(&mut |share, level| {
+        if share.settled {
+            held += share.held(level);
+        } else {
+            asked += share.load;
+        }
+    });
+    if asked <= 0.0 {
+        return;
+    }
+    let part = ((CHORD_BUDGET - held).max(0.0) / asked.max(CHORD_KNEE)).min(1.0);
+    visit(&mut |share, _| {
+        if !share.settled {
+            share.gain = part.powf(1.0 / share.exponent);
+            share.settled = true;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +696,112 @@ mod tests {
             envelope.next_value();
         }
         assert_eq!(envelope.next_value(), 0.0);
+    }
+    fn flat(exponent: f64) -> ChordTable {
+        ChordTable {
+            exponent,
+            cost: [1.0; 8],
+        }
+    }
+    fn shares(costs: &[f64]) -> Vec<(ChordShare, f64)> {
+        costs
+            .iter()
+            .map(|&cost| {
+                let mut share = ChordShare::NONE;
+                share.begin(&flat(1.0), 60.0, cost);
+                (share, 1.0)
+            })
+            .collect()
+    }
+    fn settle(voices: &mut [(ChordShare, f64)]) {
+        settle_chord(|f| {
+            for (share, level) in voices.iter_mut() {
+                f(share, *level);
+            }
+        });
+    }
+    #[test]
+    fn notes_inside_the_budget_keep_full_gain() {
+        let mut voices = shares(&[0.1; 6]);
+        settle(&mut voices);
+        assert!(voices.iter().all(|(share, _)| share.gain() == 1.0));
+        // Another note that still fits is not scaled either.
+        voices.extend(shares(&[0.1]));
+        settle(&mut voices);
+        assert_eq!(voices[6].0.gain(), 1.0);
+    }
+    #[test]
+    fn a_simultaneous_chord_shares_the_budget_equally() {
+        let mut voices = shares(&[0.14; 10]);
+        settle(&mut voices);
+        let total: f64 = voices.iter().map(|(share, _)| 0.14 * share.gain()).sum();
+        assert!((total - CHORD_BUDGET).abs() < 1.0e-12);
+        assert!(voices.iter().all(|(s, _)| s.gain() == voices[0].0.gain()));
+    }
+    #[test]
+    fn late_notes_never_exceed_the_budget_and_never_rescale_earlier_ones() {
+        let mut voices: Vec<(ChordShare, f64)> = Vec::new();
+        let mut gains = Vec::new();
+        for _ in 0..40 {
+            voices.extend(shares(&[0.3]));
+            settle(&mut voices);
+            let now: Vec<f64> = voices.iter().map(|(share, _)| share.gain()).collect();
+            assert_eq!(&now[..gains.len()], &gains[..]);
+            gains = now;
+            let total: f64 = gains.iter().map(|gain| 0.3 * gain).sum();
+            assert!(total <= CHORD_BUDGET + 1.0e-12, "total={total}");
+        }
+        // With the budget used up, a new note has nothing left to take.
+        assert!(gains[..4].iter().all(|&gain| gain > 0.0));
+        assert!(gains.windows(2).all(|pair| pair[1] <= pair[0]));
+    }
+    #[test]
+    fn a_decayed_voice_returns_its_budget() {
+        let mut voices = shares(&[0.5, 0.5]);
+        settle(&mut voices);
+        // Both voices fall to a tenth of the level they had.
+        for voice in &mut voices {
+            voice.0.track(1.0);
+            voice.1 = 0.1;
+        }
+        voices.extend(shares(&[0.5]));
+        settle(&mut voices);
+        assert_eq!(voices[2].0.gain(), 1.0);
+    }
+    #[test]
+    fn chord_cost_interpolates_and_clamps() {
+        let table = ChordTable {
+            exponent: 1.0,
+            cost: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        };
+        assert_eq!(table.cost(0.0), 1.0);
+        assert_eq!(table.cost(30.0), 1.5);
+        assert_eq!(table.cost(127.0), 8.0);
+    }
+    #[test]
+    fn voices_that_add_in_power_share_the_squared_budget() {
+        // Sixteen notes of cost 0.5 with exponent 2: load 16 * 0.25 = 4, so
+        // each gets gain 1/2 and the predicted peak sqrt(16 * 0.0625) = 1.
+        let mut voices: Vec<(ChordShare, f64)> = (0..16)
+            .map(|_| {
+                let mut share = ChordShare::NONE;
+                share.begin(&flat(2.0), 60.0, 0.5);
+                (share, 1.0)
+            })
+            .collect();
+        settle(&mut voices);
+        assert!(voices.iter().all(|(s, _)| (s.gain() - 0.5).abs() < 1.0e-12));
+        // Four such notes fit: 4 * 0.25 = 1.
+        let mut voices: Vec<(ChordShare, f64)> = voices[..4]
+            .iter()
+            .map(|_| {
+                let mut share = ChordShare::NONE;
+                share.begin(&flat(2.0), 60.0, 0.5);
+                (share, 1.0)
+            })
+            .collect();
+        settle(&mut voices);
+        assert!(voices.iter().all(|(s, _)| s.gain() == 1.0));
     }
     #[test]
     fn noise_is_seeded_and_ramp_reaches_target() {

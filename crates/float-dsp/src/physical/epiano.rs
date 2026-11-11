@@ -17,7 +17,7 @@
 //! (https://dafx.de/paper-archive/2017/papers/DAFx17_paper_79.pdf).
 //! Still reduced: no reciprocal hammer/tine contact, no sympathetic coupling
 //! through the harp, and the cabinet is a plain bandwidth limit.
-use super::core::{Biquad, DcBlocker, Noise};
+use super::core::{Biquad, ChordShare, ChordTable, DcBlocker, Noise};
 use super::voice::{Voice, VoicePool};
 use crate::ParameterMetadata;
 use std::f64::consts::{PI, TAU};
@@ -317,6 +317,7 @@ struct ElectricVoice {
     /// a stolen voice never steps to zero.
     last: f64,
     steal: f64,
+    chord: ChordShare,
 }
 impl ElectricVoice {
     fn new(rate: f64, oversampling: usize) -> Self {
@@ -354,6 +355,7 @@ impl ElectricVoice {
             measured: 0.0,
             last: 0.0,
             steal: 0.0,
+            chord: ChordShare::NONE,
         }
     }
     fn fade_length(&self) -> usize {
@@ -505,6 +507,7 @@ impl ElectricVoice {
                     return;
                 }
             }
+            out *= self.chord.gain();
             if self.steal != 0.0 {
                 out += self.steal;
                 self.steal *= 0.999;
@@ -517,6 +520,7 @@ impl ElectricVoice {
         }
         self.last = last;
         self.measured = self.measured * 0.999 + last.abs() * 0.001;
+        self.chord.track(self.measured);
         if self.age & 0xff == 0 && self.fade == 0 && self.release_left == 0 {
             let energy: f64 = self.modes.iter().map(|m| m.re * m.re + m.im * m.im).sum();
             if energy < 1e-12 && self.strike_left == 0 {
@@ -539,6 +543,11 @@ impl Voice for ElectricVoice {
         self.reed = self.p[0] >= 0.5;
         let strike = f64::from(velocity.min(127)) / 127.0;
         self.velocity = strike;
+        self.chord.begin(
+            &CHORD_COST[usize::from(self.reed)],
+            f64::from(self.note),
+            strike,
+        );
         let reed = self.reed;
         let key = f64::from(self.note);
         let f = note_hz(key);
@@ -605,7 +614,29 @@ impl Voice for ElectricVoice {
     fn level(&self) -> f64 {
         self.measured
     }
+    fn chord(&mut self) -> Option<&mut ChordShare> {
+        Some(&mut self.chord)
+    }
 }
+
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 2] = [
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.5063, 0.3300, 0.4832, 0.5133, 0.4836, 0.4225, 0.3516, 0.3516,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.2376, 0.3117, 0.3115, 0.3207, 0.3657, 0.2619, 0.1989, 0.1989,
+        ],
+    },
+];
 
 /// Symmetric 79-tap halfband 2:1 decimator shared by all voices.
 struct Decimator {
@@ -842,6 +873,7 @@ impl super::PhysicalModel for Epiano {
         self.phase = 0.0;
     }
     fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
+        self.voices.settle_chord();
         let tail = (self.rate * 0.03) as usize;
         if self.voices.active() {
             self.tail = tail;

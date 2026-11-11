@@ -11,6 +11,7 @@
 //! broadband radiation of the body is a fixed response in absolute frequency
 //! applied to every partial. The bass is an electric bass: no body, a pickup
 //! position comb and the pickup's resonant low-pass.
+use super::core::{ChordShare, ChordTable};
 use super::modal::{Mode, ModeBank, hash01, interpolate};
 use super::voice::{Voice, VoicePool};
 use crate::ParameterMetadata;
@@ -309,6 +310,7 @@ struct StringVoice {
     steal: (f64, f64),
     steal_decay: f64,
     measured: f64,
+    chord: ChordShare,
     active: bool,
 }
 
@@ -338,6 +340,7 @@ impl StringVoice {
             steal: (0.0, 0.0),
             steal_decay: (-1.0 / (0.002 * rate)).exp(),
             measured: 0.0,
+            chord: ChordShare::NONE,
             active: false,
         }
     }
@@ -365,6 +368,7 @@ impl StringVoice {
         self.strings.trim(1.0e-8);
         let body = f64::from(self.body.level());
         self.measured = f64::from(self.strings.level()).max(body);
+        self.chord.track(self.measured.sqrt());
         // A voice taken by an inaudible note still finishes fading out the
         // sound it replaced.
         if self.strings.is_empty() && body < 2.0e-9 && self.steal == (0.0, 0.0) {
@@ -424,6 +428,8 @@ impl StringVoice {
                 right *= gain;
             }
         }
+        left *= self.chord.gain();
+        right *= self.chord.gain();
         if self.steal.0 != 0.0 || self.steal.1 != 0.0 {
             left += self.steal.0;
             right += self.steal.1;
@@ -438,6 +444,37 @@ impl StringVoice {
     }
 }
 
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 4] = [
+    ChordTable {
+        exponent: 1.8,
+        cost: [
+            0.7063, 0.4421, 0.3629, 0.3891, 0.3634, 0.2877, 0.2884, 0.2884,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.7332, 0.3089, 0.3349, 0.3192, 0.3350, 0.2462, 0.3897, 0.3897,
+        ],
+    },
+    ChordTable {
+        exponent: 1.6,
+        cost: [
+            0.4390, 0.3221, 0.3067, 0.2583, 0.2900, 0.2755, 0.3168, 0.3168,
+        ],
+    },
+    ChordTable {
+        exponent: 1.5,
+        cost: [
+            0.6362, 0.4185, 0.2343, 0.2582, 0.2576, 0.3853, 0.2243, 0.3386,
+        ],
+    },
+];
+
 impl Voice for StringVoice {
     fn start(&mut self, note: u8, velocity: u8) {
         let carried = if self.active { self.last } else { (0.0, 0.0) };
@@ -449,6 +486,7 @@ impl Voice for StringVoice {
         let pitch = f64::from(note);
         let frequency = note_hz(pitch);
         let velocity = f64::from(velocity.clamp(1, 127)) / 127.0;
+        self.chord.begin(&CHORD_COST[model], pitch, velocity);
         // Which string plays the note, and at which fret.
         let (string, fret) = spec
             .open
@@ -686,6 +724,13 @@ impl Voice for StringVoice {
     fn level(&self) -> f64 {
         self.measured
     }
+    fn chord_level(&self) -> f64 {
+        // The banks report a squared magnitude.
+        self.measured.sqrt()
+    }
+    fn chord(&mut self) -> Option<&mut ChordShare> {
+        Some(&mut self.chord)
+    }
 }
 
 /// Sixteen-voice plucked-string instrument.
@@ -797,6 +842,7 @@ impl Pluck {
 
     /// Adds one synthesized frame to a stereo frame.
     pub fn process_frame(&mut self, left: &mut f32, right: &mut f32) {
+        self.voices.settle_chord();
         if !self.voices.active() {
             return;
         }
@@ -917,7 +963,11 @@ mod tests {
     fn steal_step() -> (f32, f32, f32, f32) {
         let make = |voices: usize| {
             let mut p = Pluck::new(48_000);
-            for i in 0..voices {
+            // The oldest note starts a frame before the rest: it has the chord
+            // budget to itself and the same gain in every render.
+            p.note_on_scoped(45, 127, 0);
+            run(&mut p, 1);
+            for i in 1..voices {
                 p.note_on_scoped(45 + i as u8, 127, 0);
             }
             p

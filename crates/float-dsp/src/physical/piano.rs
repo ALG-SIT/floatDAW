@@ -16,6 +16,7 @@
 //! Decay rates, inharmonicity and the radiated spectrum tilt were fitted to
 //! the University of Iowa MIS Steinway recordings (pp/mf/ff, 16 keys).
 use super::PhysicalModel;
+use super::core::{ChordShare, ChordTable};
 use super::modal::{Mode, ModeBank, hash01, interpolate};
 use super::voice::{Voice, VoicePool};
 use crate::ParameterMetadata;
@@ -336,6 +337,7 @@ struct PianoVoice {
     /// stepping to zero.
     last: (f32, f32),
     steal: (f32, f32),
+    chord: ChordShare,
     steal_decay: f32,
 }
 impl PianoVoice {
@@ -365,6 +367,7 @@ impl PianoVoice {
             countdown: 0,
             last: (0.0, 0.0),
             steal: (0.0, 0.0),
+            chord: ChordShare::NONE,
             steal_decay: (-1.0 / (STEAL_FADE * rate)).exp() as f32,
         }
     }
@@ -413,10 +416,15 @@ impl PianoVoice {
         self.countdown += 1;
         if self.countdown >= 64 {
             self.countdown = 0;
+            self.chord.track(f64::from(self.bank.level()).sqrt());
             if self.bank.trim(SILENCE) == 0 && self.hammer_left == 0 && self.steal == (0.0, 0.0) {
                 self.live = false;
             }
         }
+        let share = self.chord.gain() as f32;
+        left *= share;
+        right *= share;
+        knock *= share;
         if self.steal.0 != 0.0 || self.steal.1 != 0.0 {
             left += self.steal.0;
             right += self.steal.1;
@@ -454,6 +462,11 @@ impl Voice for PianoVoice {
         self.note = note;
         let params = self.params;
         let upright = params[P_MODEL] > 0.5;
+        self.chord.begin(
+            &CHORD_COST[usize::from(upright)],
+            f64::from(note),
+            f64::from(velocity.clamp(1, 127)) / 127.0,
+        );
         let m = f64::from(note).clamp(21.0, 108.0);
         let key = (m - 64.5) / 43.5;
         let tune = 2.0_f64.powf(params[P_TUNE] / 1200.0) * self.bend;
@@ -621,7 +634,33 @@ impl Voice for PianoVoice {
     fn level(&self) -> f64 {
         f64::from(self.bank.level())
     }
+    fn chord_level(&self) -> f64 {
+        // The bank reports a squared magnitude.
+        f64::from(self.bank.level()).sqrt()
+    }
+    fn chord(&mut self) -> Option<&mut ChordShare> {
+        Some(&mut self.chord)
+    }
 }
+
+/// Chord budget tables, one per model.
+/// Source: tools/chord/calibrate.py on the raw chord peaks in
+/// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
+/// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+const CHORD_COST: [ChordTable; 2] = [
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.2961, 0.2146, 0.5002, 0.3424, 0.2849, 0.7630, 0.5431, 0.5431,
+        ],
+    },
+    ChordTable {
+        exponent: 2.0,
+        cost: [
+            0.3040, 0.2791, 0.3892, 0.5421, 0.5385, 0.7689, 0.4518, 0.4518,
+        ],
+    },
+];
 
 const KNOCK_MODES: usize = 48;
 const OPEN_MODES: usize = 96;
@@ -948,6 +987,7 @@ impl PhysicalModel for Piano {
         self.soft = 0;
     }
     fn process_frame(&mut self, l: &mut f32, r: &mut f32) {
+        self.voices.settle_chord();
         let mut force = [0.0_f32; 32];
         let mut bridge = [0.0_f32; 32];
         let mut busy = 0_u32;

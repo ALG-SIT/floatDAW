@@ -64,6 +64,75 @@ fn levels() {
         physical::levels(case);
     }
 }
+/// Ten-note velocity-127 chords stay inside full scale in every register and
+/// voicing, not only in the 48..57 cluster of `levels`.
+/// Source of the limit: the family brief (a ten-note ff chord must not clip);
+/// 1.0 is full scale. Tolerance: none.
+#[test]
+fn ten_note_chords_stay_inside_full_scale() {
+    let results: Vec<Vec<physical::ChordPeak>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|worker| {
+                scope.spawn(move || {
+                    CASES
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| i % 4 == worker)
+                        .map(|(i, case)| (i, physical::chord_peaks(case)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<_> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        all.sort_by_key(|(i, _)| *i);
+        all.into_iter().map(|(_, peaks)| peaks).collect()
+    });
+    let mut faults = Vec::new();
+    for (case, peaks) in CASES.iter().zip(&results) {
+        let worst = peaks
+            .iter()
+            .max_by(|a, b| a.peak.total_cmp(&b.peak))
+            .unwrap();
+        eprintln!(
+            "chord {} model={} worst={:.6} at {} base={} rate={} stagger={} velocity={} notes={}",
+            case.id,
+            case.model,
+            worst.peak,
+            worst.voicing,
+            worst.base,
+            worst.rate,
+            worst.stagger,
+            worst.velocity,
+            worst.count
+        );
+        for chord in peaks {
+            eprintln!(
+                "chord-row {} model={} {} base={} rate={} stagger={} velocity={} notes={} peak={:.6}",
+                case.id,
+                case.model,
+                chord.voicing,
+                chord.base,
+                chord.rate,
+                chord.stagger,
+                chord.velocity,
+                chord.count,
+                chord.peak
+            );
+            if chord.peak > 1.0 {
+                faults.push(format!("{} model={} {chord:?}", case.id, case.model));
+            }
+        }
+    }
+    assert!(
+        faults.is_empty(),
+        "{} chords above full scale:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
+}
 /// Families whose voices add linearly from independent per-note state, so
 /// that the steal's effect on the old voices can be isolated exactly.
 const ADDITIVE: [&str; 3] = ["float.piano", "float.pluck", "float.mallets"];
