@@ -2651,9 +2651,11 @@ fn process_legacy_sandbox_audio(
             .copy_from_slice(&samples[offset * 2..(offset + chunk_frames) * 2]);
 
         let _ = chain.begin_block(chunk_frames);
-        for frame in 0..chunk_frames {
-            let _ = chain.set_input_frame(frame, input[frame * 2], input[frame * 2 + 1]);
-        }
+        let _ = chain.set_input_block(
+            input[..chunk_frames * 2]
+                .chunks_exact(2)
+                .map(|frame| (frame[0], frame[1])),
+        );
         let ready = chain.process_block_rt(chunk_frames);
 
         queue_previous_block(delay, delay.previous_frames, ready, |frame| {

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod audio_wait;
 mod editor_stacking;
 #[cfg(test)]
 mod offline_reset_tests;
@@ -26,6 +27,19 @@ mod protocol_v2_tests;
 #[cfg(test)]
 #[path = "recovery_acceptance_tests.rs"]
 mod recovery_acceptance_tests;
+#[cfg(test)]
+mod wait_tests;
+mod wake_fanout;
+
+/// Flushes pending sandbox notifications once after a host audio callback.
+///
+/// Publication itself never wakes a child. This nonblocking, allocation-free
+/// boundary makes at most one process-local wake, independent of child count.
+/// Hosts without an explicit boundary retain the fan-out timer backstop.
+pub fn flush_audio_wakes() {
+    wake_fanout::flush();
+}
+
 /// Whether this platform provides scoped native editor capture and input.
 /// Other hosting, parameter editing and VST3 preset operations remain independent.
 pub fn editor_computer_use_supported() -> bool {
@@ -44,7 +58,11 @@ struct AudioWorkerScheduling {
 
 #[cfg(windows)]
 impl AudioWorkerScheduling {
-    fn enter_pro_audio() -> Option<Self> {
+    fn enter_pro_audio(_transport: &SandboxTransport) -> Option<Self> {
+        Self::enter_mmcss()
+    }
+
+    fn enter_mmcss() -> Option<Self> {
         use windows_sys::Win32::System::Threading::{
             AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
             AvSetMmThreadPriority,
@@ -86,12 +104,38 @@ impl Drop for AudioWorkerScheduling {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+struct AudioWorkerScheduling {
+    _guard: MacTimeConstraintGuard,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 struct AudioWorkerScheduling;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 impl AudioWorkerScheduling {
-    fn enter_pro_audio() -> Option<Self> {
+    fn enter_pro_audio(transport: &SandboxTransport) -> Option<Self> {
+        let period = transport.worker_period_ns();
+        // Reserve only 1/8 period (at least the kernel's 50 us minimum),
+        // rather than claiming half a callback for every one of many children.
+        // Completion may use the whole period; preemptible=true in the adapter.
+        let policy = MacTimeConstraint {
+            period_ns: period,
+            computation_ns: (period / 8).max(50_000),
+            constraint_ns: period,
+        };
+        let application = request_macos_worker_time_constraint(policy);
+        if application.status != MacTimeConstraintStatus::Applied {
+            // Dropping a successful-but-unverified guard restores standard policy.
+            return None;
+        }
+        application.guard.map(|guard| Self { _guard: guard })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl AudioWorkerScheduling {
+    fn enter_pro_audio(_transport: &SandboxTransport) -> Option<Self> {
         None
     }
 }
@@ -290,7 +334,10 @@ const V2_SUBSPAN_BYTES: usize = V2_SUBSPAN_CAPACITY * V2_SUBSPAN_RECORD_BYTES;
 const V2_AUDIO_BASE: usize = V2_SUBSPAN_BASE + SANDBOX_RING_BLOCKS * V2_SUBSPAN_BYTES;
 const V2_BUS_AUDIO_BYTES: usize = MAX_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS * 4;
 const V2_AUDIO_SLOT_BYTES: usize = MAX_AUDIO_BUSES * V2_BUS_AUDIO_BYTES * 2;
-const MAPPED_LEN: usize = V2_AUDIO_BASE + SANDBOX_RING_BLOCKS * V2_AUDIO_SLOT_BYTES;
+// Dedicated cache-line-aligned doorbell region; no legacy offsets change.
+const DOORBELL_BASE: usize = (V2_AUDIO_BASE + SANDBOX_RING_BLOCKS * V2_AUDIO_SLOT_BYTES + 63) & !63;
+const WAITER_OFFSET: usize = DOORBELL_BASE + 4;
+const MAPPED_LEN: usize = DOORBELL_BASE + 64;
 
 fn v2_header_offset(block: usize) -> usize {
     V2_HEADERS_BASE + block * V2_HEADER_BYTES
@@ -1386,8 +1433,7 @@ trait BusSinks {
     fn index(&self, bus: usize) -> u32;
     fn channels(&self, bus: usize) -> u32;
     fn valid(&self, bus: usize, block_frames: usize) -> bool;
-    fn set_left(&mut self, bus: usize, frame: usize, value: f32);
-    fn set_right(&mut self, bus: usize, frame: usize, value: f32);
+    fn copy_bus(&mut self, bus: usize, frames: usize, left: &[u8], right: &[u8]);
     fn zero(&mut self, frames: usize);
 }
 
@@ -1430,11 +1476,19 @@ impl BusSinks for [SandboxOutputBus<'_>] {
             && (bus.channels != 2 || bus.right.len() >= block_frames)
             && (bus.channels != 1 || bus.right.is_empty())
     }
-    fn set_left(&mut self, bus: usize, frame: usize, value: f32) {
-        self[bus].left[frame] = value;
-    }
-    fn set_right(&mut self, bus: usize, frame: usize, value: f32) {
-        self[bus].right[frame] = value;
+    fn copy_bus(&mut self, bus: usize, frames: usize, left: &[u8], right: &[u8]) {
+        fn copy_plane(destination: &mut [f32], source: &[u8]) {
+            let copied = source.len() / 4;
+            for (sample, bytes) in destination[..copied].iter_mut().zip(source.chunks_exact(4)) {
+                *sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            destination[copied..].fill(0.0);
+        }
+        let bus = &mut self[bus];
+        copy_plane(&mut bus.left[..frames], left);
+        if bus.channels == 2 {
+            copy_plane(&mut bus.right[..frames], right);
+        }
     }
     fn zero(&mut self, frames: usize) {
         zero_sandbox_outputs(self, frames);
@@ -1485,12 +1539,23 @@ impl BusSinks for AtomicSinks<'_> {
     fn valid(&self, bus: usize, block_frames: usize) -> bool {
         <[SandboxBusBuffer] as BusSources>::valid(self.0, bus, block_frames)
     }
-    fn set_left(&mut self, bus: usize, frame: usize, value: f32) {
-        self.0[bus].left[frame].store(value.to_bits(), Ordering::Relaxed);
-    }
-    fn set_right(&mut self, bus: usize, frame: usize, value: f32) {
-        if let Some(sample) = self.0[bus].right.get(frame) {
-            sample.store(value.to_bits(), Ordering::Relaxed);
+    fn copy_bus(&mut self, bus: usize, frames: usize, left: &[u8], right: &[u8]) {
+        fn copy_plane(destination: &[AtomicU32], source: &[u8]) {
+            let copied = source.len() / 4;
+            for (sample, bytes) in destination[..copied].iter().zip(source.chunks_exact(4)) {
+                sample.store(
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                    Ordering::Relaxed,
+                );
+            }
+            for sample in &destination[copied..] {
+                sample.store(0, Ordering::Relaxed);
+            }
+        }
+        let bus = &self.0[bus];
+        copy_plane(&bus.left[..frames], left);
+        if bus.channels == 2 {
+            copy_plane(&bus.right[..frames], right);
         }
     }
     fn zero(&mut self, frames: usize) {
@@ -2905,6 +2970,15 @@ impl SandboxGainChain {
     pub fn input_submission_sequence_for_test(&self) -> u64 {
         self.transport.input_sequence().load(Ordering::Acquire)
     }
+
+    /// Last publish-to-child-start latency, for opt-in Unix benchmark probes.
+    #[cfg(all(feature = "wake-latency-probe", unix))]
+    #[doc(hidden)]
+    pub fn input_start_latency_ns_for_test(&self) -> u64 {
+        self.transport
+            .atomic_u64(DOORBELL_BASE + 32)
+            .load(Ordering::Acquire)
+    }
     /// Observes actual helper completion without consuming receipts or changing admission.
     #[doc(hidden)]
     pub fn input_submission_completed_for_test(&self) -> bool {
@@ -3062,7 +3136,13 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(latency_samples)?;
+        transport.set_worker_preparation(options);
         let mut command = sandbox_command(executable.as_ref());
+        #[cfg(windows)]
+        command.env(
+            "FLOAT_SANDBOX_WAKE_EVENT",
+            audio_wait::event_name(transport.session_id),
+        );
         command
             .arg("--tenant")
             .arg(tenant)
@@ -3152,7 +3232,13 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
+        transport.set_worker_preparation(options);
         let mut command = sandbox_command(executable.as_ref());
+        #[cfg(windows)]
+        command.env(
+            "FLOAT_SANDBOX_WAKE_EVENT",
+            audio_wait::event_name(transport.session_id),
+        );
         command
             .arg("--tenant")
             .arg(VST3_TENANT)
@@ -3220,7 +3306,13 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
+        transport.set_worker_preparation(options);
         let mut command = sandbox_command(executable.as_ref());
+        #[cfg(windows)]
+        command.env(
+            "FLOAT_SANDBOX_WAKE_EVENT",
+            audio_wait::event_name(transport.session_id),
+        );
         command
             .arg("--tenant")
             .arg(AU_TENANT)
@@ -5375,6 +5467,24 @@ impl SandboxGainChain {
         true
     }
 
+    /// Copies a prepared stereo block under one submission admission guard.
+    ///
+    /// This stages samples only; `process_block_rt` retains the existing release
+    /// publication and receipt protocol. Shared staging samples remain atomic.
+    pub fn set_input_block(&self, input: impl ExactSizeIterator<Item = (f32, f32)>) -> bool {
+        let Some(_submission) = self.begin_submission() else {
+            return false;
+        };
+        if input.len() > self.block_frames {
+            return false;
+        }
+        for (destination, (left, right)) in self.input_block.chunks_exact(CHANNELS).zip(input) {
+            destination[0].store(left.to_bits(), Ordering::Relaxed);
+            destination[1].store(right.to_bits(), Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Reserves the next input sequence for publication.
     ///
     /// The event slot that pushes made after this publication will target is
@@ -5938,6 +6048,9 @@ impl SandboxGainChain {
             return Err(SandboxOfflineBlockError { output_frames });
         }
         let status = self.process_buses_rt_impl(frames, inputs, outputs, context, subspans, true);
+        // Offline callers have no physical-callback flush and wait for this
+        // block's output next time, so wake the child directly.
+        self.transport.wake_audio_worker_now();
         let block = SandboxBusBlock {
             output_frames,
             ready: status == SandboxBlockStatus::Ready,
@@ -6453,14 +6566,12 @@ impl SandboxGainChain {
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         for position in 0..outputs.count() {
             let index = outputs.index(position) as usize;
-            let channels = outputs.channels(position);
-            for frame in 0..previous_frames.min(self.block_frames) {
-                let (left, right) = self.transport.bus_output_frame(expected, index, frame);
-                outputs.set_left(position, frame, left);
-                if channels == 2 {
-                    outputs.set_right(position, frame, right);
-                }
-            }
+            let frames = previous_frames.min(self.block_frames);
+            // The output slot is owned by this reader until end_output_read.
+            // Decode/validate the bus once, not once per sample. Payload bytes
+            // are immutable under that ownership; only the destination may be atomic.
+            let (left, right) = self.transport.bus_output_planes(expected, index, frames);
+            outputs.copy_bus(position, frames, left, right);
         }
         self.transport.end_output_read(expected);
         self.output_sequence.store(expected, Ordering::Release);
@@ -6578,10 +6689,11 @@ impl SandboxGainChain {
         let samples = input.len().min(output.len()).min(BLOCK_SAMPLES);
         let frames = samples / CHANNELS;
         let _ = self.begin_block(frames);
-        for frame in 0..frames {
-            let offset = frame * CHANNELS;
-            let _ = self.set_input_frame(frame, input[offset], input[offset + 1]);
-        }
+        let _ = self.set_input_block(
+            input[..frames * CHANNELS]
+                .chunks_exact(CHANNELS)
+                .map(|frame| (frame[0], frame[1])),
+        );
         let ready = self.process_block_rt(frames);
         for frame in 0..frames {
             let offset = frame * CHANNELS;
@@ -6661,7 +6773,47 @@ impl Drop for SandboxGainChain {
     }
 }
 
-/// Idle pacing for a sandbox child's block loop.
+/// Bounded, host-woken child idle wait. IdleBackoff is only the old-OS fallback.
+struct ChildWait {
+    fallback: IdleBackoff,
+}
+
+impl ChildWait {
+    fn new() -> Self {
+        Self {
+            fallback: IdleBackoff::new(),
+        }
+    }
+
+    fn woke(&mut self) {
+        self.fallback.woke();
+    }
+
+    fn idle(&mut self, transport: &SandboxTransport, last: u64) {
+        if !transport.wait_primitive.available() {
+            self.fallback.idle();
+            return;
+        }
+        let bell = transport.atomic_u32(DOORBELL_BASE);
+        let waiter = transport.atomic_u32(WAITER_OFFSET);
+        if let Some(expected) = audio_wait::prepare(bell, waiter, transport.input_sequence(), last)
+        {
+            transport.wait_primitive.wait(bell, expected);
+            waiter.store(0, Ordering::SeqCst);
+        }
+    }
+
+    // Control barriers and a busy output slot also need pacing, even if there
+    // is already a new input. They are retried after at most the same 3 ms.
+    fn pause(&mut self, transport: &SandboxTransport) {
+        self.idle(
+            transport,
+            transport.input_sequence().load(Ordering::Acquire),
+        );
+    }
+}
+
+/// Idle pacing for a sandbox child's block loop (compatibility fallback only).
 ///
 /// The child has one callback period to pick up a new block, so it spins briefly
 /// after the last one. Spinning unconditionally costs a full core per hosted
@@ -7602,7 +7754,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     });
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
     let mut delay = new_delay(&transport);
     let mut probe_gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire)) as f32;
@@ -7611,7 +7763,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
     type PendingContinuity = (u64, u64, u64, u64, u64, u64, u64, u64);
     let mut pending_continuity: Option<PendingContinuity> = None;
     let mut last_continuity_generation = 0_u64;
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     'audio: while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -7730,9 +7882,9 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -7740,9 +7892,18 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         if let Some(gate) = gate_map.as_ref()
@@ -8029,9 +8190,9 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
     let mut auxiliary = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -8070,9 +8231,9 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -8080,9 +8241,18 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
@@ -8154,9 +8324,9 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
     let mut output = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -8181,9 +8351,9 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -8191,9 +8361,18 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let frames = transport
@@ -8405,7 +8584,7 @@ fn run_vst3_processor_worker(
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
     control_generation: Arc<AtomicU64>,
 ) -> Result<(), SandboxError> {
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     let mut last_sequence = 0_u64;
     let mut event_cursor = Vst3EventCursor::default();
     let mut awaiting_epoch_reset = None;
@@ -8415,7 +8594,7 @@ fn run_vst3_processor_worker(
     let mut bus_output_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_output_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
     // Coalesce restores by parameter while stopped. The fixed array keeps a
     // preset/Undo burst bounded and preserves every distinct parameter.
@@ -8622,19 +8801,19 @@ fn run_vst3_processor_worker(
         // a reset, leave pause acknowledgement available but do not consume
         // another input until main has completed the deferred reset.
         if transport.pending_epoch_reset().is_some() {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         if let Some(epoch) = awaiting_epoch_reset {
             if !transport.rebase_producer_after_epoch_ack(epoch) {
-                idle.idle();
+                idle.pause(&transport);
                 continue;
             }
             awaiting_epoch_reset = None;
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -8648,9 +8827,18 @@ fn run_vst3_processor_worker(
             event_cursor.audio_retired(sequence);
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let frames = transport
@@ -10172,7 +10360,7 @@ fn run_au_processor_worker(
     accepts_midi: bool,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
-    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     let mut last_sequence = 0_u64;
     let mut events = Box::new(InputEventCollector::new());
     let bus_descriptor = processor.audio_bus_descriptor();
@@ -10181,7 +10369,7 @@ fn run_au_processor_worker(
     let mut bus_output_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_output_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
-    let mut idle = IdleBackoff::new();
+    let mut idle = ChildWait::new();
     let mut parent = ParentWatch::new();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
@@ -10299,9 +10487,9 @@ fn run_au_processor_worker(
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
-        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        let sequence = transport.next_pending_input_sequence(last_sequence);
         if sequence == last_sequence {
-            idle.idle();
+            idle.idle(&transport, last_sequence);
             continue;
         }
         let retired = transport.retired_input_sequence().load(Ordering::Acquire);
@@ -10309,9 +10497,18 @@ fn run_au_processor_worker(
             last_sequence = sequence;
             continue;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        transport.atomic_u64(DOORBELL_BASE + 32).store(
+            probe_monotonic_ns().saturating_sub(
+                transport
+                    .atomic_u64(DOORBELL_BASE + 24)
+                    .load(Ordering::Relaxed),
+            ),
+            Ordering::Release,
+        );
         idle.woke();
         if !transport.begin_output_block(sequence) {
-            idle.idle();
+            idle.pause(&transport);
             continue;
         }
         let frames = transport
@@ -10970,8 +11167,10 @@ impl FixedDelay {
 }
 
 struct SandboxTransport {
+    wake_target: Option<Arc<wake_fanout::Target>>,
+    wait_primitive: Arc<audio_wait::Primitive>,
     _file: File,
-    mmap: MmapMut,
+    mmap: Arc<MmapMut>,
     path: PathBuf,
     session_id: u64,
     remove_on_drop: bool,
@@ -10983,6 +11182,20 @@ struct SandboxTransport {
     producer_initialized: std::sync::atomic::AtomicBool,
     producer_rebase_authorized: std::sync::atomic::AtomicBool,
     producer_gap: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(feature = "wake-latency-probe", unix))]
+fn probe_monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid initialized out pointer; monotonic clock is shared by all
+    // processes. This optional probe is absent from normal production builds.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+    }
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 fn transport_session_id(path: &Path) -> u64 {
@@ -11012,8 +11225,13 @@ impl SandboxTransport {
             .create_new(true)
             .open(&path)?;
         file.set_len(MAPPED_LEN as u64)?;
-        let mmap = map_file_mut(&file)?;
-        let transport = Self {
+        let mmap = Arc::new(map_file_mut(&file)?);
+        let mut transport = Self {
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(&path),
+                true,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(&path),
@@ -11029,6 +11247,12 @@ impl SandboxTransport {
             producer_gap: std::sync::atomic::AtomicBool::new(false),
         };
         transport.initialize(latency_samples);
+        if transport.wait_primitive.available() {
+            transport.wake_target = Some(wake_fanout::register(
+                transport.wait_primitive.clone(),
+                transport.mmap.clone(),
+            )?);
+        }
         Ok(transport)
     }
 
@@ -11041,8 +11265,13 @@ impl SandboxTransport {
             .truncate(true)
             .open(&path)?;
         file.set_len(MAPPED_LEN as u64)?;
-        let mmap = map_file_mut(&file)?;
+        let mmap = Arc::new(map_file_mut(&file)?);
         let transport = Self {
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(&path),
+                true,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(&path),
@@ -11074,8 +11303,13 @@ impl SandboxTransport {
                     .to_owned(),
             ));
         }
-        let mmap = map_file_mut(&file)?;
+        let mmap = Arc::new(map_file_mut(&file)?);
         Ok(Self {
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(path.as_ref()),
+                false,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(path.as_ref()),
@@ -11103,8 +11337,13 @@ impl SandboxTransport {
                     .to_owned(),
             ));
         }
-        let mmap = map_file_mut(&file)?;
+        let mmap = Arc::new(map_file_mut(&file)?);
         Ok(Self {
+            wake_target: None,
+            wait_primitive: Arc::new(audio_wait::Primitive::new(
+                transport_session_id(path.as_ref()),
+                false,
+            )?),
             _file: file,
             mmap,
             session_id: transport_session_id(path.as_ref()),
@@ -11121,7 +11360,45 @@ impl SandboxTransport {
         })
     }
 
+    fn set_worker_preparation(&self, options: SandboxPrepareOptions) {
+        self.atomic_u64(DOORBELL_BASE + 8)
+            .store(options.sample_rate.to_bits(), Ordering::Release);
+        self.atomic_u32(DOORBELL_BASE + 16)
+            .store(options.max_block_frames as u32, Ordering::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn worker_period_ns(&self) -> u64 {
+        let rate = f64::from_bits(self.atomic_u64(DOORBELL_BASE + 8).load(Ordering::Acquire));
+        let frames = self.atomic_u32(DOORBELL_BASE + 16).load(Ordering::Acquire);
+        let period = (f64::from(frames) * 1_000_000_000.0 / rate) as u64;
+        period.clamp(100_000, 50_000_000)
+    }
+
+    /// Non-RT only: deliver a pending fan-out wake to this child immediately.
+    fn wake_audio_worker_now(&self) {
+        if let Some(target) = &self.wake_target {
+            target.wake_now();
+        }
+    }
+
+    fn ring_audio_doorbell(&self) -> bool {
+        if let Some(target) = &self.wake_target {
+            target.publish();
+            true
+        } else {
+            audio_wait::publish(
+                &self.wait_primitive,
+                self.atomic_u32(DOORBELL_BASE),
+                self.atomic_u32(WAITER_OFFSET),
+            )
+        }
+    }
+
     fn initialize(&self, latency_samples: u32) {
+        self.set_worker_preparation(SandboxPrepareOptions::default());
+        self.atomic_u32(DOORBELL_BASE).store(0, Ordering::Relaxed);
+        self.atomic_u32(WAITER_OFFSET).store(0, Ordering::Relaxed);
         self.uncertain_parameter_sequence()
             .store(0, Ordering::Release);
         self.input_sequence().store(0, Ordering::Release);
@@ -11420,6 +11697,44 @@ impl SandboxTransport {
         }
     }
 
+    /// Returns validated immutable channel bytes while the output slot is owned
+    /// by the reader. An absent/malformed bus is represented by empty planes.
+    fn bus_output_planes(&self, sequence: u64, bus: usize, frames: usize) -> (&[u8], &[u8]) {
+        if bus >= MAX_AUDIO_BUSES {
+            return (&[], &[]);
+        }
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let record_offset = v2_bus_record_offset(block, true, bus);
+        let Ok(record) =
+            protocol_v2::BusRecord::decode(&self.mmap[record_offset..record_offset + 32])
+        else {
+            return (&[], &[]);
+        };
+        let expected_channels = self
+            .atomic_u32(bus_descriptor_offset(SandboxBusDirection::Output, bus) + 8)
+            .load(Ordering::Acquire);
+        if record.bus_id != bus as u32
+            || record.channels != expected_channels
+            || record.format != 1
+            || record.flags != 2
+            || record.audio_offset != v2_bus_audio_offset(block, true, bus) as u64
+            || record.channel_stride_bytes != (MAX_SANDBOX_BLOCK_FRAMES * 4) as u32
+        {
+            return (&[], &[]);
+        }
+        let bytes = frames
+            .min(MAX_SANDBOX_BLOCK_FRAMES)
+            .min(record.capacity_frames as usize)
+            * 4;
+        let base = record.audio_offset as usize;
+        let right = base + V2_BUS_AUDIO_BYTES / 2;
+        (
+            &self.mmap[base..base + bytes],
+            &self.mmap[right..right + bytes],
+        )
+    }
+
+    #[cfg(test)]
     fn bus_output_frame(&self, sequence: u64, bus: usize, frame: usize) -> (f32, f32) {
         if bus >= MAX_AUDIO_BUSES || frame >= MAX_SANDBOX_BLOCK_FRAMES {
             return (0.0, 0.0);
@@ -11604,7 +11919,11 @@ impl SandboxTransport {
         ) {
             return;
         }
+        #[cfg(all(feature = "wake-latency-probe", unix))]
+        self.atomic_u64(DOORBELL_BASE + 24)
+            .store(probe_monotonic_ns(), Ordering::Relaxed);
         self.input_sequence().store(sequence, Ordering::Release);
+        self.ring_audio_doorbell();
     }
 
     fn initialize_au_parameter_domains(
@@ -12874,6 +13193,30 @@ impl SandboxTransport {
         }
     }
 
+    // A publication is a queue tail, not a latest-wins mailbox. A delayed
+    // worker must consume older READY inputs before the tail: skipping them
+    // strands their owners at ring wrap and makes activation quiescence fail.
+    // Only published generations are eligible; the host may already be staging
+    // the next slot. The subsequent begin_output_block still acquires ownership
+    // and validates the exact generation/header before any processor work.
+    fn next_pending_input_sequence(&self, last_sequence: u64) -> u64 {
+        let published = self.input_sequence().load(Ordering::Acquire);
+        if published <= last_sequence {
+            return published;
+        }
+        let retired = self.retired_input_sequence().load(Ordering::Acquire);
+        let mut next = published;
+        for block in 0..SANDBOX_RING_BLOCKS {
+            if self.input_owner_load(block) == protocol_v2::SlotOwner::Ready as u32 {
+                let generation = self.input_generation(block).load(Ordering::Acquire);
+                if generation > last_sequence && generation > retired && generation < next {
+                    next = generation;
+                }
+            }
+        }
+        next
+    }
+
     fn output_sequence(&self) -> &AtomicU64 {
         self.atomic_u64(OUTPUT_SEQUENCE)
     }
@@ -13127,11 +13470,15 @@ impl SandboxTransport {
     }
 
     fn atomic_u32(&self, offset: usize) -> &AtomicU32 {
+        Self::mapping_atomic_u32(&self.mmap, offset)
+    }
+
+    fn mapping_atomic_u32(mapping: &MmapMut, offset: usize) -> &AtomicU32 {
         assert_eq!(offset % std::mem::align_of::<AtomicU32>(), 0);
-        assert!(offset + std::mem::size_of::<AtomicU32>() <= self.mmap.len());
+        assert!(offset + std::mem::size_of::<AtomicU32>() <= mapping.len());
         // SAFETY: offsets are fixed, aligned, within the live mmap, and used only as
         // atomics for cross-process synchronization.
-        unsafe { &*(self.mmap.as_ptr().add(offset).cast::<AtomicU32>()) }
+        unsafe { &*(mapping.as_ptr().add(offset).cast::<AtomicU32>()) }
     }
 
     fn atomic_i32(&self, offset: usize) -> &std::sync::atomic::AtomicI32 {
@@ -13476,6 +13823,7 @@ fn ipc_v2_layout_manifest() -> protocol_v2::LayoutManifest {
                 V2_AUDIO_SLOT_BYTES,
                 4,
             ),
+            region("audio_doorbell", DOORBELL_BASE, 64, 0, 64),
         ],
     }
 }
@@ -16124,6 +16472,54 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn worker_drains_ready_inputs_in_publication_order() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        for sequence in 1..=4 {
+            make_input_ready(&transport, sequence, 64);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            transport
+                .input_stream_epoch(block)
+                .store(1, Ordering::Release);
+            transport
+                .input_render_start(block)
+                .store((sequence - 1) * 64, Ordering::Release);
+        }
+        transport.input_sequence().store(4, Ordering::Release);
+        for sequence in 1..=4 {
+            assert_eq!(
+                transport.next_pending_input_sequence(sequence - 1),
+                sequence
+            );
+            assert!(transport.begin_output_block(sequence));
+            transport.publish_output_block(sequence);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            assert_eq!(
+                transport.input_owner_load(block),
+                protocol_v2::SlotOwner::Empty as u32
+            );
+            assert_eq!(transport.read_output_header(block).unwrap().status, 0);
+        }
+        assert_eq!(transport.next_pending_input_sequence(4), 4);
+    }
+
+    #[test]
+    fn worker_queue_selection_respects_wrap_retirement_and_publication_tail() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        for sequence in 7..=10 {
+            make_input_ready(&transport, sequence, 64);
+        }
+        transport.input_sequence().store(9, Ordering::Release);
+        assert_eq!(transport.next_pending_input_sequence(6), 7);
+        assert_eq!(transport.next_pending_input_sequence(7), 8);
+        transport
+            .retired_input_sequence()
+            .store(8, Ordering::Release);
+        assert_eq!(transport.next_pending_input_sequence(6), 9);
+        // Generation 10 is staged but not published, so it cannot wake/advance DSP.
+        assert_eq!(transport.next_pending_input_sequence(9), 9);
+    }
+
+    #[test]
     fn quiesce_latches_recreate_for_completed_input_gap_receipt() {
         let chain = SandboxGainChain::local_fallback(0);
         assert!(!chain.process_block_rt(64));
@@ -17264,6 +17660,236 @@ mod editor_event_tests {
             chain.transport.input_owner_load(1),
             protocol_v2::SlotOwner::Ready as u32
         );
+    }
+
+    fn hostblock_fixture(frames: usize) -> (SandboxGainChain, SandboxBlockContext) {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.bus_outputs = (0..3)
+            .map(|index| SandboxBusDescriptor {
+                index,
+                direction: SandboxBusDirection::Output,
+                role: SandboxBusRole::Main,
+                channels: if index == 1 { 1 } else { 2 },
+                active: true,
+                name: format!("bus {index}"),
+            })
+            .collect();
+        chain
+            .transport
+            .initialize_bus_descriptors(&chain.bus_inputs, &chain.bus_outputs);
+        make_input_ready(&chain.transport, 1, frames);
+        assert!(chain.transport.begin_output_block(1));
+        let bits = [0x8000_0000, 0x0000_0001, 0x7fc0_0123, 0x3f80_0000];
+        let left = (0..frames)
+            .map(|i| f32::from_bits(bits[i % bits.len()]))
+            .collect::<Vec<_>>();
+        let right = (0..frames).map(|i| -(i as f32)).collect::<Vec<_>>();
+        for bus in 0..3 {
+            chain.transport.write_bus_output(
+                1,
+                bus,
+                if bus == 1 { 1 } else { 2 },
+                frames,
+                &left,
+                &right,
+            );
+        }
+        chain.transport.publish_output_block(1);
+        let header = chain.transport.read_output_header(1).unwrap();
+        let context = SandboxBlockContext {
+            session_id: header.session_id,
+            stream_epoch: header.stream_epoch,
+            transport_epoch: header.transport_epoch,
+            plan_revision: header.plan_revision,
+            state_epoch: header.state_epoch,
+            render_start: header.delivery_render_start,
+            delivery_render_start: header.delivery_render_start + frames as u64,
+        };
+        (chain, context)
+    }
+
+    #[test]
+    fn hostblock_plane_copy_matches_scalar_for_malformed_and_short_bus_records() {
+        let (chain, _) = hostblock_fixture(7);
+        assert!(chain.transport.begin_output_read(1));
+        let offset = v2_bus_record_offset(1, true, 0);
+        let original =
+            protocol_v2::BusRecord::decode(&chain.transport.mmap[offset..offset + 32]).unwrap();
+        for mutation in 0..10 {
+            let mut record = original;
+            match mutation {
+                0 => {}
+                1 => record.bus_id = 4,
+                2 => record.channels = 1,
+                3 => record.format = 9,
+                4 => record.flags = 1,
+                5 => record.audio_offset += 4,
+                6 => record.channel_stride_bytes += 4,
+                7 => record.capacity_frames = 0,
+                8 => record.capacity_frames = 3,
+                9 => record.capacity_frames = u32::MAX,
+                _ => unreachable!(),
+            }
+            chain.transport.write_v2_bytes(offset, &record.encode());
+            let output = SandboxBusBuffer::new(0, 2, 16);
+            let (left, right) = chain.transport.bus_output_planes(1, 0, 16);
+            AtomicSinks(std::slice::from_ref(&output)).copy_bus(0, 16, left, right);
+            let mut left_plain = [1.0; 16];
+            let mut right_plain = [1.0; 16];
+            let mut plain = [SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut left_plain,
+                right: &mut right_plain,
+            }];
+            plain.as_mut_slice().copy_bus(0, 16, left, right);
+            for frame in 0..16 {
+                let (left, right) = chain.transport.bus_output_frame(1, 0, frame);
+                assert_eq!(
+                    output.left()[frame].load(Ordering::Relaxed),
+                    left.to_bits(),
+                    "mutation={mutation} frame={frame}"
+                );
+                assert_eq!(
+                    output.right()[frame].load(Ordering::Relaxed),
+                    right.to_bits()
+                );
+                assert_eq!(left_plain[frame].to_bits(), left.to_bits());
+                assert_eq!(right_plain[frame].to_bits(), right.to_bits());
+            }
+        }
+        chain.transport.end_output_read(1);
+    }
+
+    #[test]
+    fn hostblock_staging_matches_scalar_bits_and_honors_submission_barrier() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let audio = (0..7)
+            .map(|i| {
+                (
+                    f32::from_bits(0x8000_0000 + i),
+                    f32::from_bits(0x7fc0_0000 + i),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(chain.begin_block(7));
+        for (frame, &(left, right)) in audio.iter().enumerate() {
+            assert!(chain.set_input_frame(frame, left, right));
+        }
+        let scalar = chain
+            .input_block
+            .iter()
+            .map(|sample| sample.load(Ordering::Relaxed))
+            .collect::<Vec<_>>();
+        assert!(chain.begin_block(7));
+        assert!(chain.set_input_block(audio.iter().copied()));
+        assert_eq!(
+            scalar,
+            chain
+                .input_block
+                .iter()
+                .map(|sample| sample.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        );
+        assert!(!chain.set_input_block(std::iter::repeat_n((0.0, 0.0), chain.block_frames() + 1)));
+        chain
+            .submission_gate
+            .store(ACTIVATION_CLOSED, Ordering::Release);
+        assert!(!chain.set_input_block(audio.iter().copied()));
+    }
+
+    #[test]
+    fn hostblock_receipt_multibus_partial_bits_and_underrun() {
+        let (chain, context) = hostblock_fixture(7);
+        let outputs = (0..3)
+            .map(|bus| SandboxBusBuffer::new(bus, if bus == 1 { 1 } else { 2 }, 16))
+            .collect::<Vec<_>>();
+        let mut sinks = AtomicSinks(&outputs);
+        assert_eq!(
+            chain.read_rt_receipt(2, context, &mut sinks, 16, true, false, true),
+            SandboxBlockStatus::Ready
+        );
+        let bits = [0x8000_0000, 0x0000_0001, 0x7fc0_0123, 0x3f80_0000];
+        for output in &outputs {
+            for frame in 0..16 {
+                assert_eq!(
+                    output.left()[frame].load(Ordering::Relaxed),
+                    if frame < 7 { bits[frame % 4] } else { 0 }
+                );
+                if output.channels == 2 {
+                    assert_eq!(
+                        output.right()[frame].load(Ordering::Relaxed),
+                        if frame < 7 {
+                            (-(frame as f32)).to_bits()
+                        } else {
+                            0
+                        }
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            chain.read_rt_receipt(3, context, &mut sinks, 16, true, false, true),
+            SandboxBlockStatus::Failed
+        );
+        for output in &outputs {
+            assert!(
+                output
+                    .left()
+                    .iter()
+                    .all(|sample| sample.load(Ordering::Relaxed) == 0)
+            );
+            assert!(
+                output
+                    .right()
+                    .iter()
+                    .all(|sample| sample.load(Ordering::Relaxed) == 0)
+            );
+        }
+        assert_eq!(chain.underrun_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "release host-side receipt sanity timing; no child DSP"]
+    fn hostblock_receipt_microbenchmark() {
+        const CHAINS: usize = 65;
+        const FRAMES: usize = 256;
+        const CALLBACKS: usize = 300;
+        let fixtures = (0..CHAINS)
+            .map(|_| hostblock_fixture(FRAMES))
+            .collect::<Vec<_>>();
+        let outputs = (0..CHAINS)
+            .map(|_| SandboxBusBuffer::new(0, 2, FRAMES))
+            .collect::<Vec<_>>();
+        for _ in 0..5 {
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..CALLBACKS {
+                // Re-arm the identical receipt outside the timed section. Only this
+                // thread accesses the anonymous fixture; production uses the owner CAS.
+                for (chain, _) in &fixtures {
+                    chain
+                        .transport
+                        .output_owner_store(1, protocol_v2::SlotOwner::Ready);
+                }
+                let start = Instant::now();
+                for ((chain, context), output) in fixtures.iter().zip(&outputs) {
+                    let mut sinks = AtomicSinks(std::slice::from_ref(output));
+                    assert_eq!(
+                        std::hint::black_box(
+                            chain.read_rt_receipt(
+                                2, *context, &mut sinks, FRAMES, true, false, true
+                            )
+                        ),
+                        SandboxBlockStatus::Ready
+                    );
+                }
+                elapsed += start.elapsed();
+            }
+            eprintln!(
+                "hostblock_receipt_ns_per_65x256_callback={}",
+                elapsed.as_nanos() / CALLBACKS as u128
+            );
+        }
     }
 
     #[test]

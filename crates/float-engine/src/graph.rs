@@ -3271,7 +3271,13 @@ impl GraphCompiler {
                     CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument()
                 )
             });
-            let stage_bytes = staged_chain_payload_bytes(&processors, block_frames);
+            let hosted_input_bytes = if hosted_chain.is_some() {
+                block_frames.saturating_mul(std::mem::size_of::<AtomicStereoSample>())
+            } else {
+                0
+            };
+            let stage_bytes = staged_chain_payload_bytes(&processors, block_frames)
+                .saturating_add(hosted_input_bytes);
             staged_payload_reserved = staged_payload_reserved.saturating_add(stage_bytes);
             let minimum_bytes =
                 BufferPlan::minimum_payload_bytes(compiled_track_count, block_frames);
@@ -3333,6 +3339,13 @@ impl GraphCompiler {
                 pending_external_midi_reset: AtomicBool::new(false),
                 automation,
                 track_automation,
+                hosted_input_scratch: if hosted_chain.is_some() {
+                    (0..block_frames)
+                        .map(|_| AtomicStereoSample::default())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 hosted_chain,
                 compensated_delay: std::sync::atomic::AtomicU32::new(0),
                 gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
@@ -3352,6 +3365,9 @@ impl GraphCompiler {
                             .is_some_and(|bus| solo_buses.contains(bus)),
                 ),
                 last_midi_sample: AtomicI64::new(i64::MIN),
+                external_event_cursor: SampleEventCursor::new(),
+                external_note_on_cursor: SampleEventCursor::new(),
+                external_note_off_cursor: SampleEventCursor::new(),
                 nonfinite_samples_before_sanitization: AtomicU64::new(0),
             });
         }
@@ -7779,6 +7795,9 @@ impl CompiledGraph {
                 // Leave live/timeline release bookkeeping unacknowledged as well.
                 continue;
             }
+            for sample in track.hosted_input_scratch.iter().take(frames) {
+                sample.store(0.0, 0.0);
+            }
             if track.live_midi_reset.load(Ordering::Acquire) == 1 && track.reset_live_midi(0) {
                 let _ = track.live_midi_reset.compare_exchange(
                     1,
@@ -7852,7 +7871,7 @@ impl CompiledGraph {
             for (track_index, track) in self.tracks.iter().enumerate() {
                 if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
                     if track.hosted_chain.is_some() {
-                        track.render_hosted_input_sample(
+                        let (left, right) = track.render_hosted_input_sample(
                             timeline_sample,
                             &self.transport_map,
                             render_frame,
@@ -7860,6 +7879,7 @@ impl CompiledGraph {
                             self.note_chase_enabled.load(Ordering::Relaxed),
                             SourceRenderMode { idle, offline },
                         );
+                        track.hosted_input_scratch[frame_offset].store(left, right);
                     } else if let Some(staged) = &track.staged {
                         let source_sample = self
                             .transport_map
@@ -8012,14 +8032,13 @@ impl CompiledGraph {
                 let master = &self.tracks[master_index];
                 let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
                 if master.hosted_chain.is_some() {
-                    master.set_hosted_input_sample(
+                    master.apply_hosted_input_automation(
                         timeline_sample,
                         &self.transport_map,
                         render_frame_base + frame as u64,
                         frame,
-                        left,
-                        right,
                     );
+                    master.hosted_input_scratch[frame].store(left, right);
                 } else if let Some(staged) = &master.staged {
                     master.apply_staged_foreign_automation(
                         master,
@@ -8141,14 +8160,13 @@ impl CompiledGraph {
             }
             let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
             if track.hosted_chain.is_some() {
-                track.set_hosted_input_sample(
+                track.apply_hosted_input_automation(
                     timeline_sample,
                     &self.transport_map,
                     render_frame_base + frame as u64,
                     frame,
-                    left,
-                    right,
                 );
+                track.hosted_input_scratch[frame].store(left, right);
             } else if let Some(staged) = &track.staged {
                 track.process_staged_input_prefix(
                     staged,
@@ -8902,6 +8920,11 @@ impl CompiledGraph {
         let Some(chain) = &track.hosted_chain else {
             return Ok(());
         };
+        let _ = chain.set_input_block(
+            track.hosted_input_scratch[..frames]
+                .iter()
+                .map(AtomicStereoSample::load),
+        );
         if let Err(failure) = chain.process_checked() {
             for frame in 0..frames {
                 let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
@@ -8929,6 +8952,11 @@ impl CompiledGraph {
         let Some(chain) = &track.hosted_chain else {
             return Ok(());
         };
+        let _ = chain.set_input_block(
+            track.hosted_input_scratch[..frames]
+                .iter()
+                .map(AtomicStereoSample::load),
+        );
         if let Err(failure) = chain.process_checked() {
             output.fill(0.0);
             return Err(self.hosted_chain_failure(track_index, failure));
@@ -9939,6 +9967,8 @@ struct CompiledTrack {
     automation: Vec<CompiledAutomation>,
     track_automation: Vec<CompiledTrackParam>,
     hosted_chain: Option<Arc<RetainedClapChain>>,
+    /// Prepared input must not be visible to routes before processed output is published.
+    hosted_input_scratch: Vec<AtomicStereoSample>,
     chain_latency: std::sync::atomic::AtomicU32,
     compensated_delay: std::sync::atomic::AtomicU32,
     gain_db_bits: AtomicU64,
@@ -9951,6 +9981,9 @@ struct CompiledTrack {
     mute: AtomicBool,
     audible_by_solo: AtomicBool,
     last_midi_sample: AtomicI64,
+    external_event_cursor: SampleEventCursor,
+    external_note_on_cursor: SampleEventCursor,
+    external_note_off_cursor: SampleEventCursor,
     nonfinite_samples_before_sanitization: AtomicU64,
 }
 
@@ -10718,14 +10751,12 @@ impl CompiledTrack {
         }
     }
 
-    fn set_hosted_input_sample(
+    fn apply_hosted_input_automation(
         &self,
         timeline_sample: i64,
         transport_map: &crate::transport_map::TransportMap,
         render_frame: u64,
         frame_offset: usize,
-        left: f32,
-        right: f32,
     ) {
         let Some(chain) = &self.hosted_chain else {
             return;
@@ -10749,7 +10780,6 @@ impl CompiledTrack {
                 );
             }
         }
-        let _ = chain.set_input_frame(frame_offset, left, right);
     }
 
     fn render_hosted_input_sample(
@@ -10760,10 +10790,10 @@ impl CompiledTrack {
         frame_offset: usize,
         note_chase_enabled: bool,
         mode: SourceRenderMode,
-    ) {
+    ) -> (f32, f32) {
         let SourceRenderMode { idle, offline } = mode;
         let Some(chain) = &self.hosted_chain else {
-            return;
+            return (0.0, 0.0);
         };
         let mut left = 0.0;
         let mut right = 0.0;
@@ -10809,7 +10839,7 @@ impl CompiledTrack {
                 );
             }
         }
-        let _ = chain.set_input_frame(frame_offset, left, right);
+        (left, right)
     }
 
     fn queue_external_midi_events(
@@ -10900,7 +10930,10 @@ impl CompiledTrack {
                 }
             }
         }
-        for event in self.midi_events_at(source_sample) {
+        let events = self
+            .external_event_cursor
+            .range(&self.midi_events, source_sample, |event| event.sample);
+        for event in &self.midi_events[events] {
             if event.event_at(source_sample) {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].midi_event_external(
@@ -10915,7 +10948,12 @@ impl CompiledTrack {
                 }
             }
         }
-        for &note_index in self.note_off_indices_at(source_sample) {
+        let note_offs = self.external_note_off_cursor.range(
+            &self.midi_note_off_indices,
+            source_sample,
+            |&index| self.midi_notes[index].end_sample,
+        );
+        for &note_index in &self.midi_note_off_indices[note_offs] {
             let note = &self.midi_notes[note_index];
             for &processor in &self.external_midi_processors {
                 let sent = self.processors[processor].note_off_external(
@@ -10929,7 +10967,10 @@ impl CompiledTrack {
                 }
             }
         }
-        for note in self.note_ons_at(source_sample) {
+        let note_ons =
+            self.external_note_on_cursor
+                .range(&self.midi_notes, source_sample, |note| note.start_sample);
+        for note in &self.midi_notes[note_ons] {
             if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.external_midi_processors {
                     let sent = self.processors[processor].note_on_external(
@@ -13049,9 +13090,19 @@ impl BufferPlan {
             .unwrap_or(usize::MAX);
         let stage_bytes = tracks
             .iter()
-            .filter_map(|track| track.staged.as_ref())
-            .try_fold(0usize, |sum, staged| {
-                sum.checked_add(staged.allocated_bytes())
+            .try_fold(0usize, |sum, track| {
+                sum.checked_add(
+                    track
+                        .staged
+                        .as_ref()
+                        .map_or(0, StagedChain::allocated_bytes),
+                )?
+                .checked_add(
+                    track
+                        .hosted_input_scratch
+                        .len()
+                        .checked_mul(std::mem::size_of::<AtomicStereoSample>())?,
+                )
             })
             .unwrap_or(usize::MAX);
         let delay_bytes = tracks
@@ -13624,6 +13675,45 @@ struct CompiledMidiEvent {
     muted: AtomicBool,
 }
 
+/// Index into an immutable sorted event list, owned by the graph's single RT
+/// consumer. Atomics keep CompiledGraph Sync; these fields publish no payload.
+/// A contiguous transport-map run needs one lower-bound search, then only a
+/// cursor walk. Repeated samples, seeks, negative preroll and loop wraps rebase.
+struct SampleEventCursor {
+    previous: AtomicI64,
+    end: std::sync::atomic::AtomicUsize,
+}
+
+impl SampleEventCursor {
+    fn new() -> Self {
+        Self {
+            previous: AtomicI64::new(i64::MIN),
+            end: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn range<T>(
+        &self,
+        sorted: &[T],
+        sample: i64,
+        mut sample_of: impl FnMut(&T) -> i64,
+    ) -> std::ops::Range<usize> {
+        let previous = self.previous.load(Ordering::Relaxed);
+        let first = if previous != i64::MIN && previous.checked_add(1) == Some(sample) {
+            self.end.load(Ordering::Relaxed)
+        } else {
+            sorted.partition_point(|item| sample_of(item) < sample)
+        };
+        let mut end = first;
+        while end < sorted.len() && sample_of(&sorted[end]) == sample {
+            end += 1;
+        }
+        self.end.store(end, Ordering::Relaxed);
+        self.previous.store(sample, Ordering::Relaxed);
+        first..end
+    }
+}
+
 fn equal_sample_range_by<T>(
     sorted: &[T],
     sample: i64,
@@ -13635,8 +13725,51 @@ fn equal_sample_range_by<T>(
 }
 
 #[cfg(test)]
+#[path = "graph/hostblock_regression_tests.rs"]
+mod hostblock_regression_tests;
+
+#[cfg(test)]
 mod midi_event_index_tests {
     use super::{CompiledMidiEvent, CompiledMidiNote, equal_sample_range_by};
+
+    #[test]
+    fn hostblock_cursor_matches_scalar_ranges_through_blocks_wrap_seek_and_segments() {
+        let sorted = [
+            -10,
+            -1,
+            0,
+            0,
+            3,
+            7,
+            7,
+            127,
+            128,
+            255,
+            256,
+            257,
+            900,
+            i64::MAX,
+        ];
+        let cursor = super::SampleEventCursor::new();
+        let sequences = [
+            (-16..520).collect::<Vec<_>>(), // crosses 128/256 callback boundaries
+            (0..300).map(|i| i % 7).collect(), // repeated loop shorter than a block
+            vec![900, 901, 3, 4, 4, -10, -9, 127, 128, 255, 256, 0], // seeks/segment changes
+            vec![i64::MIN, i64::MIN + 1, i64::MAX, i64::MIN],
+        ];
+        for sequence in sequences {
+            for sample in sequence {
+                assert_eq!(
+                    cursor.range(&sorted, sample, |s| *s),
+                    equal_sample_range_by(&sorted, sample, |s| *s),
+                    "sample={sample}"
+                );
+            }
+        }
+        let empty = super::SampleEventCursor::new();
+        assert_eq!(empty.range::<i64>(&[], 0, |s| *s), 0..0);
+    }
+
     use float_core::MidiEventKind;
     use std::sync::atomic::AtomicBool;
 
@@ -14084,7 +14217,7 @@ mod hosted_clap_process_failure_tests {
     const SAMPLE_RATE: u32 = 48_000;
     const BLOCK_FRAMES: usize = 128;
 
-    fn hosted_graph(on_master: bool) -> (CompiledGraph, InstanceId) {
+    pub(super) fn hosted_graph(on_master: bool) -> (CompiledGraph, InstanceId) {
         assert!(
             self_clap_binary_path().is_some(),
             "set FLOAT_SELF_CLAP_PATH to the built selfCLAP fixture"
@@ -14671,7 +14804,7 @@ mod stop_release_queue_tests {
         .unwrap()
     }
 
-    fn external_midi_graph() -> CompiledGraph {
+    pub(super) fn external_midi_graph() -> CompiledGraph {
         let project = external_midi_project("MIDI test");
         let mut graph = GraphCompiler::new()
             .with_disabled_backends(DisabledPluginBackends::NONE)

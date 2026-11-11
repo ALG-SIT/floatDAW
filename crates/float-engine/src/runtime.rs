@@ -945,6 +945,62 @@ impl PlaybackRuntime {
             .with_foreign_from(published)
     }
 
+    /// Freezes callbacks and validates shared helper ownership before a device
+    /// block-size change is committed. Failed admission reopens the old graph;
+    /// successful admission stays frozen until the reserved publication is made.
+    pub(crate) fn prepare_block_size_activation(
+        &self,
+        candidate: &CompiledGraph,
+        existing_guard: Option<&PluginControlCaptureGuard>,
+    ) -> Result<Option<PluginControlCaptureGuard>, ActivationDeferredReason> {
+        let published = self.graph.current.get();
+        let source = self
+            .rt_metrics
+            .actual_graph()
+            .and_then(|(address, _)| {
+                self.graph
+                    .retained
+                    .as_ref()
+                    .filter(|retained| GraphRuntime::graph_address(&retained.graph) == address)
+                    .map(|retained| Shared::clone(&retained.graph))
+            })
+            .unwrap_or(published);
+        if !source.has_shared_sandbox_instances(candidate) {
+            return Ok(None);
+        }
+        // A staged CLAP state capture already owns the same callback freeze.
+        // Keep that caller-owned guard instead of attempting a nested capture.
+        let guard = if existing_guard.is_some() {
+            None
+        } else {
+            Some(
+                PluginControlCaptureGuard::begin(&self.rt_metrics)
+                    .ok_or(ActivationDeferredReason::Busy)?,
+            )
+        };
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while !source.state_is_quiescent() {
+            if Instant::now() >= deadline {
+                return Err(ActivationDeferredReason::Busy);
+            }
+            std::thread::yield_now();
+        }
+        source.begin_sandbox_activation_quiesce(candidate);
+        loop {
+            if source.sandbox_activation_recreate_required(candidate) || Instant::now() >= deadline
+            {
+                // No candidate was published. Restore submission to the actual
+                // old graph rather than leaving its helper behind a closed gate.
+                source.resume_sandbox_activation_quiesce(candidate);
+                return Err(ActivationDeferredReason::Busy);
+            }
+            if source.sandbox_activation_quiescent(candidate) {
+                return Ok(guard);
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// Publishes a graph compiled under `publication`, consuming the reservation.
     ///
     /// Expects a PDC-coherent graph, as [`Self::publish`] does.
@@ -1655,6 +1711,9 @@ impl RtProcessor {
             );
         }
         self.process_untapped(output, started);
+        // One physical callback boundary, after all graph chunks and workers.
+        // Per-child publication only sets flags; fan-out owns the child wakes.
+        float_plugin_sandbox::flush_audio_wakes();
         // Receiver offsets belong to this admitted physical callback, not to
         // graph chunks or loop/transport segments. Keep this under CallbackGuard
         // so capture cannot observe a partially completed callback boundary.
@@ -2565,6 +2624,49 @@ mod plugin_parameter_cache_tests {
         )
         .unwrap();
         (project, media)
+    }
+
+    #[test]
+    fn block_size_admission_reuses_an_existing_capture_guard() {
+        let (project, media) = project(0.0, 0.0, 0.5, false);
+        let compiler = GraphCompiler::default().with_max_block_frames(128);
+        let graph = compiler.compile(&project, &media, 1).unwrap();
+        let mut runtime = PlaybackRuntime::new(graph, 256);
+        let publication = runtime.begin_publication(&project).unwrap();
+        let candidate = compiler
+            .with_max_block_frames(64)
+            .compile_reusing(
+                &project,
+                &media,
+                2,
+                &runtime.publication_pool(&publication, &project),
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .graph
+                .current
+                .get()
+                .has_shared_sandbox_instances(&candidate)
+        );
+        let guard = PluginControlCaptureGuard::begin(&runtime.rt_metrics).unwrap();
+        assert!(
+            runtime
+                .prepare_block_size_activation(&candidate, Some(&guard))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            PluginControlCaptureGuard::begin(&runtime.rt_metrics).is_none(),
+            "admission must keep the caller's capture freeze intact"
+        );
+        runtime.publish_reserved(publication, candidate);
+        drop(guard);
+        assert!(
+            PluginControlCaptureGuard::begin(&runtime.rt_metrics).is_some(),
+            "the caller releases the callback freeze after publication"
+        );
+        runtime.shutdown().unwrap();
     }
 
     fn runtime(project: &Project, media: &PlaybackMedia) -> PlaybackRuntime {

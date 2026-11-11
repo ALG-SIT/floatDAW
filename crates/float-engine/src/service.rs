@@ -53,7 +53,7 @@ struct QueuedParameterEdit {
 
 struct StagedEditCapture {
     _guard: crate::transport::PluginStateCaptureGuard,
-    _control_guard: crate::runtime::PluginControlCaptureGuard,
+    control_guard: crate::runtime::PluginControlCaptureGuard,
     captured: crate::graph::ExternalPluginStateCapture,
     commit: Option<MaintenanceCommitResult>,
 }
@@ -1515,6 +1515,12 @@ pub enum EngineServiceError {
         "stop transport and finish native plug-in edits before retrying; live plug-in state could not be captured"
     )]
     PluginStateCaptureRequired,
+    /// A device block-size candidate could not safely adopt the live helpers.
+    #[error("plug-in block size {frames} cannot be admitted; the previous graph remains active")]
+    PluginBlockSizeNotAdmissible {
+        /// Requested processing quantum in audio frames.
+        frames: usize,
+    },
     /// Event validation or queueing failed.
     #[error(transparent)]
     Event(#[from] EventQueueError),
@@ -3901,7 +3907,7 @@ impl EngineService {
         }
         Ok(Some(StagedEditCapture {
             _guard: guard,
-            _control_guard: control_guard,
+            control_guard,
             captured,
             commit,
         }))
@@ -4236,7 +4242,7 @@ impl EngineService {
             };
             Some(StagedEditCapture {
                 _guard: guard,
-                _control_guard: control_guard,
+                control_guard,
                 captured,
                 commit,
             })
@@ -5130,6 +5136,10 @@ impl EngineService {
     /// known or changes. Live sandbox instances are adopted, so native editor
     /// state is kept; only the graph's latency FIFOs are rebuilt. Returns whether
     /// a new graph was published.
+    ///
+    /// Shared helpers must pass a bounded ownership barrier before publication.
+    /// If they cannot, returns `PluginBlockSizeNotAdmissible` without changing
+    /// the compiler, project, published graph, or previous processing quantum.
     pub fn set_plugin_block_frames(&mut self, frames: usize) -> Result<bool, EngineServiceError> {
         let compiler = self.compiler.clone().with_max_block_frames(frames);
         if compiler.max_block_frames() == self.compiler.max_block_frames() {
@@ -5148,6 +5158,13 @@ impl EngineService {
                 .runtime
                 .publication_pool(&publication, candidate.project()),
         )?;
+        let _callback_guard = self
+            .runtime
+            .prepare_block_size_activation(
+                &graph,
+                capture.as_ref().map(|capture| &capture.control_guard),
+            )
+            .map_err(|_| EngineServiceError::PluginBlockSizeNotAdmissible { frames })?;
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.compiler = compiler;
