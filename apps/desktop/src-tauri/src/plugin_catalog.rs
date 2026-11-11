@@ -176,6 +176,8 @@ pub struct PluginCatalogManager {
     test_scan: Option<
         Arc<dyn Fn() -> float_plugin::Vst3CatalogReport + Send + Sync + std::panic::RefUnwindSafe>,
     >,
+    #[cfg(test)]
+    test_backend_wait: Option<Arc<dyn Fn(BackendKind) + Send + Sync + std::panic::RefUnwindSafe>>,
 }
 
 impl std::fmt::Debug for PluginCatalogManager {
@@ -383,8 +385,16 @@ impl PluginCatalogManager {
                     } else {
                         BuiltInBackend.scan(&[])
                     };
+                    #[cfg(test)]
+                    if let Some(wait) = &manager.test_backend_wait {
+                        wait(BackendKind::Clap);
+                    }
                     if !mocked {
                         descriptors.extend(ClapBackend.scan(&clap_paths));
+                    }
+                    #[cfg(test)]
+                    if let Some(wait) = &manager.test_backend_wait {
+                        wait(BackendKind::Au);
                     }
                     let au_error = match if mocked {
                         Ok(Vec::new())
@@ -847,6 +857,332 @@ fn scan_error_message(
 mod tests {
     use super::*;
     use float_plugin::PluginId;
+
+    #[test]
+    fn clap_wait_then_continuation_retains_request_ownership() {
+        backend_wait_then_continuation_retains_request_ownership(BackendKind::Clap);
+    }
+
+    #[test]
+    fn au_wait_then_continuation_retains_request_ownership() {
+        backend_wait_then_continuation_retains_request_ownership(BackendKind::Au);
+    }
+
+    fn backend_wait_then_continuation_retains_request_ownership(backend: BackendKind) {
+        let directory = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let (pass_tx, pass_rx) = std::sync::mpsc::channel();
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let report_rx = Mutex::new(report_rx);
+        let manager = PluginCatalogManager {
+            test_backend_wait: Some(Arc::new(move |current| {
+                if current == backend {
+                    entered_tx.send(()).unwrap();
+                    resume_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+            })),
+            test_scan: Some(Arc::new(move || {
+                pass_tx.send(()).unwrap();
+                report_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+            })),
+            ..Default::default()
+        };
+        manager.restore_cache(directory.path(), &[]).unwrap();
+        let settings = crate::settings::PluginSettings::default();
+        manager.start_scan(&settings).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        manager.lock_state().started =
+            Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        let check = |pass| {
+            let status = manager.snapshot().status;
+            assert_eq!(status.phase, PluginScanPhase::TimedOut);
+            assert!(status.worker_running);
+            assert_eq!(status.scan_id, 1);
+            assert_eq!(status.pass_index, pass);
+            assert!(
+                manager.start_scan(&settings).is_err(),
+                "overlapping worker admitted at {backend:?}, pass {pass}"
+            );
+            assert!(
+                acquire_catalog_scan_lock(
+                    &directory.path().join("plugin-catalog.json"),
+                    Duration::ZERO
+                )
+                .is_err()
+            );
+        };
+        check(1);
+        assert!(
+            pass_rx.try_recv().is_err(),
+            "VST3 began before backend returned"
+        );
+        resume_tx.send(()).unwrap();
+        pass_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        report_tx
+            .send(float_plugin::Vst3CatalogReport {
+                uninspected: 1,
+                timed_out: true,
+                discovery_complete: true,
+                ..Default::default()
+            })
+            .unwrap();
+        pass_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        check(2);
+        report_tx
+            .send(float_plugin::Vst3CatalogReport {
+                discovery_complete: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(wait_for_scan(&manager).phase, PluginScanPhase::Ready);
+        assert_eq!(manager.snapshot().status.scan_id, 1);
+        assert!(entered_rx.try_recv().is_err());
+        assert!(pass_rx.try_recv().is_err());
+    }
+
+    /// Run alone: the cache override belongs to this test process, never the user.
+    #[test]
+    #[ignore = "requires SDK-enabled scanner/host and FLOAT_SCAN_ACCEPTANCE_BUNDLE; run alone with isolated HOME/cache"]
+    fn uninspected_external_project_preserves_missing_state_then_reopens_after_continuation() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("vst3-cache");
+        // The runner sets FLOAT_VST3_CACHE_DIR to a private empty directory.
+        let cache = std::env::var_os("FLOAT_VST3_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or(cache);
+        assert!(
+            !cache.join("float-vst3-scan-cache.json").exists(),
+            "run with an empty private cache"
+        );
+        assert!(float_plugin::use_vst3_cache_dir(cache.clone()));
+        let bundle = PathBuf::from(
+            std::env::var_os("FLOAT_SCAN_ACCEPTANCE_BUNDLE").expect("SDK fixture bundle required"),
+        );
+        assert!(bundle.is_dir());
+        let descriptors = Vst3Backend.scan_in(std::slice::from_ref(&bundle), &cache);
+        let descriptor = descriptors
+            .iter()
+            .find(|d| d.capability == float_plugin::PluginCapability::Effect)
+            .expect("real SDK effect must scan")
+            .clone();
+        let plugin_id = format!("vst3:{}", descriptor.plugin_id.id);
+        let _indexer = crate::loop_search::AdmissionGuard::new();
+        let project_dir = std::env::var_os("FLOAT_SCAN_ACCEPTANCE_PROJECT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("project"));
+        assert!(
+            !project_dir.exists(),
+            "fixture output must be a new disposable path"
+        );
+        let options = crate::boot::BootOptions {
+            project_dir,
+            force_new: true,
+            app_version: "scan-acceptance".into(),
+            config_dir: directory.path().join("config"),
+            work_root: directory.path().join("working"),
+            audio: crate::runtime::AudioMode::Null,
+            plugin_catalog: None,
+        };
+        let prompter = crate::boot::NonInteractivePrompter::default();
+        let prepared = crate::boot::boot_runtime(&options, &prompter).unwrap();
+        let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+        let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+        prepared
+            .facade
+            .apply_batch(float_core::Batch::new(
+                "Prepare SDK dependency",
+                vec![
+                    float_core::Command::AddTrack(float_core::AddTrack {
+                        id: track,
+                        kind: float_core::TrackKind::Audio,
+                        name: "SDK dependency".into(),
+                    }),
+                    float_core::Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: plugin_id.clone(),
+                        at: 0,
+                    }),
+                ],
+            ))
+            .unwrap();
+        prepared.facade.save_project().unwrap();
+        let expected = serde_json::to_value(prepared.facade.query_state().unwrap()).unwrap();
+        prepared.facade.shutdown_sound_capture();
+        prepared.runtime.close_session().unwrap();
+        drop(prepared);
+        fn durable_files(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            fn visit(
+                root: &Path,
+                at: &Path,
+                files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+            ) {
+                for entry in std::fs::read_dir(at).unwrap() {
+                    let path = entry.unwrap().path();
+                    let relative = path.strip_prefix(root).unwrap();
+                    // Session leases and automation discovery are transient, not song data.
+                    if relative.starts_with("recovery")
+                        || relative.starts_with(".floatdaw")
+                        || relative.starts_with("gc")
+                        || relative.starts_with("autosave")
+                    {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        visit(root, &path, files);
+                    } else {
+                        files.insert(relative.to_owned(), std::fs::read(&path).unwrap());
+                    }
+                }
+            }
+            let mut files = std::collections::BTreeMap::new();
+            visit(root, root, &mut files);
+            files
+        }
+        let before = durable_files(&options.project_dir);
+        assert!(
+            before
+                .keys()
+                .any(|p| p.to_string_lossy().contains("plugin")
+                    || p.to_string_lossy().contains("state")),
+            "saved external blob required"
+        );
+        assert!(before.contains_key(Path::new("history.jsonl")));
+        std::fs::remove_file(cache.join("float-vst3-scan-cache.json")).unwrap();
+        assert!(float_plugin::resolve_vst3_target(&descriptor.plugin_id.id).is_none());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let scan_cache = cache.clone();
+        let manager = PluginCatalogManager {
+            test_scan: Some(Arc::new(move || {
+                let pass = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                entered_tx.send(pass).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+                if pass == 0 {
+                    float_plugin::Vst3CatalogReport {
+                        uninspected: 1,
+                        timed_out: true,
+                        discovery_complete: true,
+                        ..Default::default()
+                    }
+                } else {
+                    float_plugin::Vst3CatalogReport {
+                        plugins: Vst3Backend.scan_in(std::slice::from_ref(&bundle), &scan_cache),
+                        discovery_complete: true,
+                        ..Default::default()
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        crate::discover_native_startup(&options.config_dir, Some(&manager), false);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        resume_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        manager.lock_state().started =
+            Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(manager.snapshot().status.phase, PluginScanPhase::TimedOut);
+        let admission = AdmissionGuard::new();
+        let options = crate::boot::BootOptions {
+            force_new: false,
+            plugin_catalog: Some(manager.clone()),
+            ..options
+        };
+        let missing = crate::boot::boot_runtime(&options, &prompter).unwrap();
+        let missing_state = serde_json::to_value(missing.facade.query_state().unwrap()).unwrap();
+        let saved_track = expected["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track_id"] == track.as_uuid().to_string())
+            .unwrap();
+        let missing_track = missing_state["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track_id"] == track.as_uuid().to_string())
+            .unwrap();
+        assert_eq!(missing_track["effects"], saved_track["effects"]);
+        assert_eq!(missing_state["revision"], expected["revision"]);
+        assert_eq!(missing_track["plugin_health"][0]["status"], "unavailable");
+        assert_eq!(
+            missing_track["plugin_health"][0]["reason"],
+            "plugin_unavailable"
+        );
+        assert_eq!(durable_files(&options.project_dir), before);
+        let autosave = missing.facade.autosave(1).unwrap();
+        let mut autosaved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&autosave).unwrap()).unwrap();
+        let committed: serde_json::Value =
+            serde_json::from_slice(&before[Path::new("project.json")]).unwrap();
+        assert!(autosaved["tracks"].is_array());
+        assert!(committed["tracks"].is_array());
+        // Recovery generations add only their lineage to the ordinary project schema.
+        assert!(
+            autosaved
+                .as_object_mut()
+                .unwrap()
+                .remove("recovery_base_manifest_hash")
+                .is_some()
+        );
+        assert_eq!(
+            autosaved, committed,
+            "autosave must retain unresolved processor and opaque state reference"
+        );
+        assert_eq!(
+            durable_files(&options.project_dir),
+            before,
+            "missing load/autosave must not overwrite project, history, or state blobs"
+        );
+        missing.facade.shutdown_sound_capture();
+        missing.runtime.close_session().unwrap();
+        drop(missing);
+        resume_tx.send(()).unwrap();
+        assert_eq!(wait_for_scan(&manager).phase, PluginScanPhase::Ready);
+        assert!(
+            manager
+                .snapshot()
+                .plugins
+                .iter()
+                .any(|p| p.id == plugin_id && p.available)
+        );
+        assert_eq!(
+            durable_files(&options.project_dir),
+            before,
+            "catalog completion must not rewrite the song"
+        );
+        // Explicit user retry, through the same boot entry used by selected Hub/--project opens.
+        let reopened = crate::boot::boot_runtime(&options, &prompter).unwrap();
+        let observed = serde_json::to_value(reopened.facade.query_state().unwrap()).unwrap();
+        assert_eq!(observed["revision"], expected["revision"]);
+        assert_eq!(observed["tracks"], expected["tracks"]);
+        assert_eq!(durable_files(&options.project_dir), before);
+        assert_eq!(admission.count(), 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(manager.snapshot().status.scan_id, 1);
+        reopened.facade.shutdown_sound_capture();
+        reopened.runtime.close_session().unwrap();
+        eprintln!(
+            "SDK dependency: unavailable -> unchanged project/history/blob and autosave -> continued scan -> explicit Music reopen; 2 passes, scan_id=1"
+        );
+    }
 
     #[test]
     fn gui_startup_continuation_does_not_restart_or_mutate_an_open_builtin_project() {
