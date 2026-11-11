@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::fence;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use float_dsp::physical::{self, PhysicalInstrument};
 use float_dsp::{
     BiquadCoefficients, CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor,
     DELAY_PARAMETERS, DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS,
@@ -464,6 +465,82 @@ const fn scoped_midi_voice(channel: u8, live: bool) -> u8 {
     (channel & 0x0f) | if live { 0x10 } else { 0 }
 }
 
+/// Exclusive physical DSP state used by the serialized audio graph callbacks.
+/// Parameter writes use a separate atomic mailbox and never acquire DSP state.
+pub struct RtPhysical {
+    state: crossbeam_utils::atomic::AtomicCell<Option<Box<PhysicalInstrument>>>,
+    parameters: &'static [ParameterMetadata],
+    pending: Box<[AtomicU64]>,
+    dirty: AtomicU64,
+    live_notes: AtomicBool,
+}
+
+struct PhysicalGuard<'a> {
+    owner: &'a RtPhysical,
+    state: Option<Box<PhysicalInstrument>>,
+}
+impl Drop for PhysicalGuard<'_> {
+    fn drop(&mut self) {
+        assert!(self.owner.state.swap(self.state.take()).is_none());
+    }
+}
+impl RtPhysical {
+    fn new(instrument: PhysicalInstrument) -> Self {
+        assert!(crossbeam_utils::atomic::AtomicCell::<
+            Option<Box<PhysicalInstrument>>,
+        >::is_lock_free());
+        let parameters = instrument.registration().parameters;
+        assert!(parameters.len() <= 64);
+        Self {
+            state: crossbeam_utils::atomic::AtomicCell::new(Some(Box::new(instrument))),
+            parameters,
+            pending: parameters
+                .iter()
+                .map(|p| AtomicU64::new(p.default.to_bits()))
+                .collect(),
+            dirty: AtomicU64::new(0),
+            live_notes: AtomicBool::new(false),
+        }
+    }
+    fn with_state<R>(&self, f: impl FnOnce(&mut PhysicalInstrument) -> R) -> R {
+        // Graph processing, MIDI and resets are serialized by the audio callback.
+        // Contention is a violated host contract, never an accepted dropped event.
+        let mut guard = PhysicalGuard {
+            owner: self,
+            state: Some(
+                self.state
+                    .swap(None)
+                    .expect("physical DSP callbacks must be serialized"),
+            ),
+        };
+        let state = guard.state.as_deref_mut().expect("physical DSP state");
+        let dirty = self.dirty.swap(0, Ordering::AcqRel);
+        for (index, parameter) in self.parameters.iter().enumerate() {
+            if dirty & (1_u64 << index) != 0 {
+                state.set_parameter(
+                    parameter.id,
+                    f64::from_bits(self.pending[index].load(Ordering::Acquire)),
+                );
+            }
+        }
+        let result = f(state);
+        self.live_notes
+            .store(state.has_live_notes(), Ordering::Release);
+        result
+    }
+    fn set_parameter(&self, id: &str, value: f64) -> bool {
+        let Some(index) = self.parameters.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        if !value.is_finite() {
+            return false;
+        }
+        self.pending[index].store(value.to_bits(), Ordering::Release);
+        self.dirty.fetch_or(1_u64 << index, Ordering::Release);
+        true
+    }
+}
+
 /// Lock-free processor handle stored directly in the compiled audio graph.
 ///
 /// Parameters and signal history use atomics because the graph is published as
@@ -479,6 +556,8 @@ pub enum RtPluginProcessor {
     DrumSynth(Box<DrumSynth>),
     /// Float eight-zone polyphonic sampler.
     Sampler(Box<Sampler>),
+    /// Registered physical-model instrument.
+    Physical(Box<RtPhysical>),
     /// Float stereo feedback delay.
     StereoDelay(Box<StereoDelay>),
     /// Float Freeverb-style reverberator.
@@ -540,7 +619,10 @@ impl RtPluginProcessor {
             "float.gate" => Self::NoiseGate(Box::new(NoiseGate::new(sample_rate))),
             "float.preamp" => Self::Preamp(Box::new(Preamp::new(sample_rate))),
             "test.latency" => Self::Delay(RtDelay::new(latency_samples)),
-            _ => return Err(PluginError::NotFound(id.to_owned())),
+            _ => match PhysicalInstrument::new(id, sample_rate) {
+                Some(instrument) => Self::Physical(Box::new(RtPhysical::new(instrument))),
+                None => return Err(PluginError::NotFound(id.to_owned())),
+            },
         };
         for (parameter, value) in parameters {
             processor.set_parameter(parameter, *value)?;
@@ -636,6 +718,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.set_parameter(id, value),
             Self::DrumSynth(processor) => processor.set_parameter(id, value),
             Self::Sampler(processor) => processor.set_parameter(id, value),
+            Self::Physical(processor) => processor.set_parameter(id, value),
             Self::StereoDelay(processor) => processor.set_parameter(id, value),
             Self::Reverb(processor) => processor.set_parameter(id, value),
             Self::Limiter(processor) => processor.set_parameter(id, value),
@@ -657,6 +740,7 @@ impl RtPluginProcessor {
             Self::Synth(_) => SYNTH_PARAMETERS,
             Self::DrumSynth(_) => DRUM_PARAMETERS,
             Self::Sampler(_) => SAMPLER_PARAMETERS,
+            Self::Physical(processor) => processor.parameters,
             Self::StereoDelay(_) => DELAY_PARAMETERS,
             Self::Reverb(_) => REVERB_PARAMETERS,
             Self::Limiter(_) => LIMITER_PARAMETERS,
@@ -695,6 +779,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.process_frame(left, right),
             Self::DrumSynth(processor) => processor.process_frame(left, right),
             Self::Sampler(processor) => processor.process_frame(left, right),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.process_frame(left, right))
+            }
             Self::StereoDelay(processor) => processor.process_frame(left, right),
             Self::Reverb(processor) => processor.process_frame(left, right),
             Self::Limiter(processor) => processor.process_frame(left, right),
@@ -708,7 +795,10 @@ impl RtPluginProcessor {
 
     /// Returns whether this processor accepts MIDI note events and generates audio.
     pub fn is_instrument(&self) -> bool {
-        matches!(self, Self::Synth(_) | Self::DrumSynth(_) | Self::Sampler(_))
+        matches!(
+            self,
+            Self::Synth(_) | Self::DrumSynth(_) | Self::Sampler(_) | Self::Physical(_)
+        )
     }
 
     /// Starts one MIDI note when this processor is an instrument.
@@ -717,6 +807,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_on(note, velocity),
             Self::DrumSynth(processor) => processor.note_on(note, velocity),
             Self::Sampler(processor) => processor.note_on(note, velocity),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.note_on(note, velocity))
+            }
             _ => {}
         }
     }
@@ -727,6 +820,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_off(note),
             Self::DrumSynth(processor) => processor.note_off(note),
             Self::Sampler(processor) => processor.note_off(note),
+            Self::Physical(processor) => processor.with_state(|state| state.note_off(note)),
             _ => {}
         }
     }
@@ -743,6 +837,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_on_scoped(note, velocity, scope),
             Self::DrumSynth(processor) => processor.note_on(note, velocity),
             Self::Sampler(processor) => processor.note_on_scoped(note, velocity, scope),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.note_on_scoped(note, velocity, scope))
+            }
             _ => {}
         }
     }
@@ -754,6 +851,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_off_scoped(note, scope),
             Self::DrumSynth(processor) => processor.note_off(note),
             Self::Sampler(processor) => processor.note_off_scoped(note, scope),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.note_off_scoped(note, scope))
+            }
             _ => {}
         }
     }
@@ -763,6 +863,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.has_live_notes(),
             Self::Sampler(processor) => processor.has_live_notes(),
+            Self::Physical(processor) => processor.live_notes.load(Ordering::Acquire),
             _ => false,
         }
     }
@@ -773,6 +874,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.pitch_bend(value),
             Self::DrumSynth(processor) => processor.pitch_bend(value),
             Self::Sampler(processor) => processor.pitch_bend(value),
+            Self::Physical(processor) => processor.with_state(|state| state.pitch_bend(value)),
             _ => {}
         }
     }
@@ -782,6 +884,9 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.set_pitch_bend_range(value),
             Self::Sampler(processor) => processor.set_pitch_bend_range(value),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.set_pitch_bend_range(value))
+            }
             _ => {}
         }
     }
@@ -792,6 +897,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.control_change(controller, value),
             Self::DrumSynth(processor) => processor.control_change(controller, value),
             Self::Sampler(processor) => processor.control_change(controller, value),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.control_change(controller, value))
+            }
             _ => {}
         }
     }
@@ -803,6 +911,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.control_change_scoped(controller, value, scope),
             Self::DrumSynth(processor) => processor.control_change(controller, value),
             Self::Sampler(processor) => processor.control_change_scoped(controller, value, scope),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.control_change_scoped(controller, value, scope))
+            }
             _ => {}
         }
     }
@@ -813,6 +924,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.channel_pressure(value),
             Self::DrumSynth(processor) => processor.channel_pressure(value),
             Self::Sampler(processor) => processor.channel_pressure(value),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.channel_pressure(value))
+            }
             _ => {}
         }
     }
@@ -823,6 +937,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.reset(),
             Self::DrumSynth(processor) => processor.reset(),
             Self::Sampler(processor) => processor.reset(),
+            Self::Physical(processor) => processor.with_state(|state| state.reset()),
             _ => {}
         }
     }
@@ -835,6 +950,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.reset(),
             Self::DrumSynth(processor) => processor.reset(),
             Self::Sampler(processor) => processor.reset(),
+            Self::Physical(processor) => processor.with_state(|state| state.reset()),
             Self::StereoDelay(processor) => processor.reset(),
             Self::Reverb(processor) => processor.reset(),
             Self::Limiter(processor) => processor.reset(),
@@ -1371,6 +1487,20 @@ impl PluginBackend for BuiltInBackend {
             },
             bundle_path: None,
         })
+        .chain(
+            physical::REGISTRY
+                .iter()
+                .map(|registration| PluginDescriptor {
+                    plugin_id: PluginId {
+                        backend: BackendKind::BuiltIn,
+                        id: registration.id.to_owned(),
+                    },
+                    name: registration.name.to_owned(),
+                    stereo_audio_effect: true,
+                    capability: PluginCapability::Instrument,
+                    bundle_path: None,
+                }),
+        )
         .collect()
     }
 
@@ -1395,7 +1525,17 @@ impl PluginBackend for BuiltInBackend {
             "float.chorus" => Ok(Box::new(DspInstance::chorus(sample_rate))),
             "float.gate" => Ok(Box::new(DspInstance::gate(sample_rate))),
             "float.preamp" => Ok(Box::new(DspInstance::preamp(sample_rate))),
-            _ => Err(PluginError::NotFound(id.id.clone())),
+            _ => physical::registration(&id.id)
+                .map(|registration| {
+                    Box::new(DspInstance {
+                        kind: registration.id,
+                        core: DspCore::Physical(Box::new(
+                            PhysicalInstrument::new(registration.id, sample_rate)
+                                .expect("registered physical instrument"),
+                        )),
+                    }) as Box<dyn PluginInstance>
+                })
+                .ok_or_else(|| PluginError::NotFound(id.id.clone())),
         }
     }
 }
@@ -1406,6 +1546,7 @@ enum DspCore {
     Synth(Box<PolySynth>),
     DrumSynth(Box<DrumSynth>),
     Sampler(Box<Sampler>),
+    Physical(Box<PhysicalInstrument>),
     Delay(Box<StereoDelay>),
     Reverb(Box<Reverb>),
     Limiter(Box<Limiter>),
@@ -1507,6 +1648,7 @@ impl DspInstance {
             DspCore::Synth(value) => value.as_ref(),
             DspCore::DrumSynth(value) => value.as_ref(),
             DspCore::Sampler(value) => value.as_ref(),
+            DspCore::Physical(value) => value.as_ref(),
             DspCore::Delay(value) => value.as_ref(),
             DspCore::Reverb(value) => value.as_ref(),
             DspCore::Limiter(value) => value.as_ref(),
@@ -1524,6 +1666,7 @@ impl DspInstance {
             DspCore::Synth(value) => value.as_mut(),
             DspCore::DrumSynth(value) => value.as_mut(),
             DspCore::Sampler(value) => value.as_mut(),
+            DspCore::Physical(value) => value.as_mut(),
             DspCore::Delay(value) => value.as_mut(),
             DspCore::Reverb(value) => value.as_mut(),
             DspCore::Limiter(value) => value.as_mut(),
@@ -1549,6 +1692,7 @@ impl PluginInstance for DspInstance {
             DspCore::Synth(_) => SYNTH_PARAMETERS,
             DspCore::DrumSynth(_) => DRUM_PARAMETERS,
             DspCore::Sampler(_) => SAMPLER_PARAMETERS,
+            DspCore::Physical(ref value) => value.registration().parameters,
             DspCore::Delay(_) => DELAY_PARAMETERS,
             DspCore::Reverb(_) => REVERB_PARAMETERS,
             DspCore::Limiter(_) => LIMITER_PARAMETERS,
@@ -3264,6 +3408,52 @@ mod tests {
 
         processor.control_change_scoped(64, 0, 0, true);
         assert!(!processor.has_live_notes());
+    }
+
+    #[test]
+    fn physical_parameter_mailbox_survives_busy_dsp_state() {
+        for registration in physical::REGISTRY {
+            let physical =
+                RtPhysical::new(PhysicalInstrument::new(registration.id, 48_000).unwrap());
+            let parameter = &registration.parameters[0];
+            physical.with_state(|_| {
+                assert!(physical.set_parameter(parameter.id, parameter.min));
+                assert!(physical.set_parameter(parameter.id, parameter.max));
+            });
+            physical.with_state(|state| {
+                assert_eq!(state.parameter(parameter.id), Some(parameter.max));
+            });
+            assert!(!physical.set_parameter(parameter.id, f64::NAN));
+            assert!(!physical.set_parameter("unknown", 0.0));
+        }
+    }
+
+    #[test]
+    fn physical_registry_catalog_and_state_roundtrip() {
+        let backend = BuiltInBackend;
+        let catalog = backend.scan(&[]);
+        for registration in physical::REGISTRY {
+            let descriptor = catalog
+                .iter()
+                .find(|item| item.plugin_id.id == registration.id)
+                .unwrap();
+            assert_eq!(descriptor.capability, PluginCapability::Instrument);
+            assert_eq!(descriptor.name, registration.name);
+            let mut instance = backend.instantiate(&descriptor.plugin_id, 48_000).unwrap();
+            assert_eq!(instance.parameters(), registration.parameters);
+            for parameter in registration.parameters {
+                instance.set_parameter(parameter.id, parameter.min).unwrap();
+            }
+            let state = instance.save_state().unwrap();
+            let mut restored = backend.instantiate(&descriptor.plugin_id, 48_000).unwrap();
+            restored.load_state(&state).unwrap();
+            for parameter in registration.parameters {
+                assert_eq!(
+                    instance.parameter(parameter.id),
+                    restored.parameter(parameter.id)
+                );
+            }
+        }
     }
 
     #[test]

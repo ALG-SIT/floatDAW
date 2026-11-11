@@ -1,0 +1,562 @@
+pub mod physical;
+
+use physical::{
+    Case,
+    EnvelopeCheck::{Decay, Sustain},
+};
+
+fn piano_partial(note: u8, n: usize) -> f64 {
+    let b = 0.0001 + 0.0002 * 2.0_f64.powf((f64::from(note) - 60.0) / 9.0);
+    let n = n as f64;
+    440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0) * n * (1.0 + b * n * n).sqrt()
+}
+
+pub const CASES: &[Case] = &[
+    Case {
+        id: "float.piano",
+        model: 0,
+        notes: &[21, 36, 48, 60, 72, 84, 96],
+        envelope: &[
+            (
+                21,
+                Decay {
+                    min: 10.0,
+                    max: 40.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 18.0,
+                },
+            ),
+            (96, Decay { min: 1.0, max: 7.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 2.0,
+        polyphony: 48,
+        budget: 0.50,
+        partial_target: Some(piano_partial),
+    },
+    Case {
+        id: "float.piano",
+        model: 1,
+        notes: &[21, 36, 48, 60, 72, 84, 96],
+        envelope: &[
+            (
+                21,
+                Decay {
+                    min: 8.0,
+                    max: 32.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 3.0,
+                    max: 15.0,
+                },
+            ),
+            (96, Decay { min: 0.8, max: 6.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 2.0,
+        polyphony: 48,
+        budget: 0.50,
+        partial_target: Some(piano_partial),
+    },
+    Case {
+        id: "float.pluck",
+        model: 0,
+        notes: &[40, 52, 64, 76, 88],
+        envelope: &[
+            (
+                40,
+                Decay {
+                    min: 2.00,
+                    max: 4.55,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 1.84,
+                    max: 4.16,
+                },
+            ),
+            (
+                88,
+                Decay {
+                    min: 1.44,
+                    max: 4.16,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 1.0,
+        polyphony: 16,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.pluck",
+        model: 1,
+        notes: &[40, 52, 64, 76, 88],
+        envelope: &[
+            (
+                40,
+                Decay {
+                    min: 2.72,
+                    max: 5.72,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 2.40,
+                    max: 5.20,
+                },
+            ),
+            (
+                88,
+                Decay {
+                    min: 2.1,
+                    max: 5.59,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 1.0,
+        polyphony: 16,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.pluck",
+        model: 2,
+        notes: &[28, 40, 52, 64, 76],
+        envelope: &[
+            (
+                28,
+                Decay {
+                    min: 2.00,
+                    max: 4.29,
+                },
+            ),
+            (
+                52,
+                Decay {
+                    min: 2.08,
+                    max: 4.55,
+                },
+            ),
+            (
+                76,
+                Decay {
+                    min: 1.84,
+                    max: 4.29,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 1.0,
+        polyphony: 16,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.pluck",
+        model: 3,
+        notes: &[24, 36, 48, 60, 72, 84, 96],
+        envelope: &[
+            (24, Decay { min: 5.0, max: 8.0 }),
+            (
+                60,
+                Decay {
+                    min: 4.40,
+                    max: 9.36,
+                },
+            ),
+            (96, Decay { min: 2.3, max: 9.5 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 15.1,
+        polyphony: 16,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.epiano",
+        model: 0,
+        notes: &[28, 33, 48, 60, 72, 88, 100],
+        envelope: &[
+            (
+                33,
+                Decay {
+                    min: 5.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (88, Decay { min: 2.0, max: 7.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 0.7,
+        polyphony: 32,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.epiano",
+        model: 1,
+        notes: &[33, 48, 60, 72, 88, 96],
+        envelope: &[
+            (33, Decay { min: 2.5, max: 7.0 }),
+            (60, Decay { min: 2.0, max: 5.5 }),
+            (88, Decay { min: 1.2, max: 4.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (3.5, 4.0),
+        silence_seconds: 0.7,
+        polyphony: 32,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 0,
+        notes: &[55, 67, 79, 91, 100],
+        envelope: &[
+            (55, Sustain { min: 0.8, max: 1.2 }),
+            (79, Sustain { min: 0.8, max: 1.2 }),
+            (100, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 1,
+        notes: &[48, 60, 72, 84, 88],
+        envelope: &[
+            (48, Sustain { min: 0.8, max: 1.2 }),
+            (72, Sustain { min: 0.8, max: 1.2 }),
+            (88, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 2,
+        notes: &[36, 48, 60, 72, 84],
+        envelope: &[
+            (36, Sustain { min: 0.8, max: 1.2 }),
+            (60, Sustain { min: 0.8, max: 1.2 }),
+            (84, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 3,
+        notes: &[28, 40, 52, 64, 67],
+        envelope: &[
+            (28, Sustain { min: 0.8, max: 1.2 }),
+            (52, Sustain { min: 0.8, max: 1.2 }),
+            (67, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.winds",
+        model: 0,
+        notes: &[60, 72, 84, 96],
+        envelope: &[
+            (60, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+            (79, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+            (96, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (1.5, 2.0),
+        silence_seconds: 0.5,
+        polyphony: 4,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.winds",
+        model: 1,
+        notes: &[50, 62, 74, 86, 94],
+        envelope: &[
+            (50, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+            (72, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+            (94, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (1.5, 2.0),
+        silence_seconds: 0.5,
+        polyphony: 4,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.winds",
+        model: 2,
+        notes: &[49, 61, 73, 85, 88],
+        envelope: &[
+            (49, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+            (69, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+            (88, physical::EnvelopeCheck::Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (1.5, 2.0),
+        silence_seconds: 0.5,
+        polyphony: 4,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.brass",
+        model: 0,
+        notes: &[54, 60, 67, 74, 82],
+        envelope: &[
+            (54, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+            (67, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+            (82, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+        ],
+        early: (0.5, 0.7),
+        late: (1.0, 1.2),
+        silence_seconds: 0.6,
+        polyphony: 4,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.brass",
+        model: 1,
+        notes: &[40, 48, 55, 62, 70],
+        envelope: &[
+            (40, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+            (55, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+            (70, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+        ],
+        early: (0.5, 0.7),
+        late: (1.0, 1.2),
+        silence_seconds: 0.6,
+        polyphony: 4,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.brass",
+        model: 2,
+        notes: &[35, 43, 53, 65, 77],
+        envelope: &[
+            (35, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+            (53, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+            (77, physical::EnvelopeCheck::Sustain { min: 0.9, max: 1.1 }),
+        ],
+        early: (0.5, 0.7),
+        late: (1.0, 1.2),
+        silence_seconds: 0.6,
+        polyphony: 4,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.mallets",
+        model: 0,
+        notes: &[48, 60, 72],
+        envelope: &[
+            (48, Decay { min: 2.0, max: 5.0 }),
+            (60, Decay { min: 2.0, max: 5.0 }),
+            (72, Decay { min: 2.0, max: 5.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 15.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 1,
+        notes: &[48, 60, 72],
+        envelope: &[
+            (
+                48,
+                Decay {
+                    min: 6.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 6.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                72,
+                Decay {
+                    min: 6.0,
+                    max: 13.0,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 1.1,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 2,
+        notes: &[60, 72, 84],
+        envelope: &[
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (
+                72,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (
+                84,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 29.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 2.76, 5.4, 8.93, 13.34, 18.64][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 3,
+        notes: &[48, 60, 72],
+        envelope: &[
+            (
+                48,
+                Decay {
+                    min: 9.0,
+                    max: 20.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 9.0,
+                    max: 20.0,
+                },
+            ),
+            (
+                72,
+                // Dominant fourth flexural mode: 14 s / 1.42, shortened
+                // by the high register. An orchestral chime still rings >7 s.
+                Decay {
+                    min: 7.0,
+                    max: 13.0,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 57.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [
+                    2.0 / 8.933,
+                    5.512 / 8.933,
+                    10.808 / 8.933,
+                    2.0,
+                    26.70 / 8.933,
+                    37.30 / 8.933,
+                ][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 4,
+        notes: &[36, 48, 59],
+        envelope: &[
+            (36, Decay { min: 1.8, max: 5.0 }),
+            (48, Decay { min: 1.8, max: 5.0 }),
+            (59, Decay { min: 1.8, max: 5.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 13.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 6.267, 17.55, 34.39, 56.84, 84.91][n - 1]
+        }),
+    },
+];

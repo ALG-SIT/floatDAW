@@ -17,6 +17,8 @@ float-dsp = { path = "../float-dsp" }
 float-vst3 = { path = "../float-vst3" }
 float-plugin-sandbox = { path = "../float-plugin-sandbox" }
 blake3.workspace = true
+# AtomicCell provides lock-free ownership transfer; MIT OR Apache-2.0.
+crossbeam-utils = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -899,13 +899,14 @@ pub fn builtin_effect_parameters(
         "float.chorus" => Some(float_dsp::CHORUS_PARAMETERS),
         "float.gate" => Some(float_dsp::GATE_PARAMETERS),
         "float.preamp" => Some(float_dsp::PREAMP_PARAMETERS),
-        _ => None,
+        _ => float_dsp::physical::registration(plugin_id).map(|entry| entry.parameters),
     }
 }
 
 /// Returns whether the provider-defined plug-in identifier is a built-in instrument.
 pub fn is_builtin_instrument(plugin_id: &str) -> bool {
     matches!(plugin_id, "float.synth" | "float.drums" | "float.sampler")
+        || float_dsp::physical::registration(plugin_id).is_some()
 }
 
 impl PluginId {
