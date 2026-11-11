@@ -102,6 +102,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
 
   let sseAbortController: AbortController | null = null;
   let sseConnected = false;
+  const sseReadyWaiters = new Set<() => void>();
 
   function dispatchToListeners(eventName: string, payload: unknown) {
     const listeners = eventListeners.get(eventName);
@@ -127,8 +128,10 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
     }
   }
 
-  function startSseStream() {
-    if (sseConnected || sseAbortController) return;
+  function startSseStream(): Promise<void> {
+    if (sseConnected) return Promise.resolve();
+    const ready = new Promise<void>(resolve => { sseReadyWaiters.add(resolve); });
+    if (sseAbortController) return ready;
 
     sseAbortController = new AbortController();
     const signal = sseAbortController.signal;
@@ -153,7 +156,6 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           throw new Error(`SSE connection failed with status ${response.status}`);
         }
 
-        sseConnected = true;
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -167,6 +169,13 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           buffer = messages.pop() ?? "";
 
           for (const message of messages) {
+            // http_events registers the subscriber before emitting this frame.
+            // Headers alone do not acknowledge that the stream is usable.
+            if (message.trim() === ": connected") {
+              sseConnected = true;
+              for (const resolve of sseReadyWaiters) resolve();
+              sseReadyWaiters.clear();
+            }
             if (!message.trim() || message.startsWith(":")) continue;
 
             const lines = message.split(/\r?\n/);
@@ -210,6 +219,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
     };
 
     void connect();
+    return ready;
   }
 
   async function invokeRpc(cmd: string, body: string, keepalive = false): Promise<unknown> {
@@ -285,7 +295,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         }
         map.set(listenerId, handlerId);
 
-        startSseStream();
+        await startSseStream();
         return listenerId;
       }
 
