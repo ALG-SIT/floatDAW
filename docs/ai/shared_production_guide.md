@@ -92,6 +92,20 @@ commitに失敗したtakeを再試行するときも同じIDを使う。
 `get_plugin_catalog`は`query`（名前とIDの部分一致）、`role`、`usable_only`で絞り込み、`limit`（既定50、最大200）と
 `offset`で分けて返す。`total_matching`と`next_offset`で残りを確認する。結果にプラグインのbundle pathは含めない。
 
+内蔵の物理モデル音源は次の7種類である。`create_midi_part`の`instrument`と`insert_effect`の`plugin_id`には、表の`builtin:`付きIDを渡す。UIの物理モデルエディターは日本語／英語の名前を表示し、カタログと`list_sounds`はレジストリの英語名を返す。
+
+| ID | 英語名 | 日本語表示 | モデル数 |
+| --- | --- | --- | ---: |
+| `builtin:float.piano` | Float Piano | Float ピアノ | 2 |
+| `builtin:float.epiano` | Float Electric Piano | Float エレクトリックピアノ | 2 |
+| `builtin:float.pluck` | Float Pluck | Float プラック | 4 |
+| `builtin:float.strings` | Float Bowed Strings | Float 弓弦楽器 | 4 |
+| `builtin:float.winds` | Float Winds | Float 木管楽器 | 3 |
+| `builtin:float.brass` | Float Brass | Float 金管楽器 | 3 |
+| `builtin:float.mallets` | Float Mallets | Float マレット | 5 |
+
+`inspect_track`または`get_parameter_metadata`で現在のパラメータと範囲を取得する。`model`は0始まりの選択値で、各音源の範囲に従う。`set_effect_params`、または`execute_commands`へ渡す`set_effect_param` Commandでモデルと音色を変更し、通常の保存処理で保持する。DSPレジストリを元にした実行時メタデータが正であり、外部プラグインのスキャンはこれらの内蔵音源には不要である。
+
 読み込み／書き出しは非同期である。開始応答がpendingでも処理完了とは限らないため、
 `get_import_status({"job_id":"..."})`や`get_export_status({})`で終端状態を確認する。内部Partnerもpendingのまま制作完了とは報告しない。
 

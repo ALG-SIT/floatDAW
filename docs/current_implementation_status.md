@@ -15,12 +15,13 @@ Float DAWの実装を調べる開発者向けに、機能、コード、設計�
 
 | 機能 | 実装 | 設計・検証資料 |
 | --- | --- | --- |
-| 物理モデル音源 | `crates/float-dsp`、`crates/float-plugin`、`crates/float-core` | レジストリから音源とパラメータを公開し、MIDI再生とプラグイン状態の保存・復元に対応。Float Pianoはグランド／アップライト、48鍵同時発音、非線形ハンマー・分散弦・共鳴板・ペダル共鳴を実装。ライブノート判定は試聴スコープの発音とリリースを含む |
+| 物理モデル音源・ピアノ `float.piano` | `crates/float-dsp`、`crates/float-plugin`、`crates/float-core` | レジストリから音源とパラメータを公開し、MIDI再生とプラグイン状態の保存・復元に対応。Float Pianoはグランド／アップライト、48鍵同時発音、非線形ハンマー・分散弦・共鳴板・ペダル共鳴を実装。ライブノート判定は試聴スコープの発音とリリースを含む |
 | 電気ピアノ `float.epiano` | `crates/float-dsp/src/physical/epiano.rs` | タイン／リードの打撃モードと非線形ピックアップ、32音、ステレオトレモロ、ドライブ |
+| 撥弦 `float.pluck` | `crates/float-dsp/src/physical/pluck.rs` | ナイロンギター、スチールギター、エレクトリックベース、ハープ。16音、パームミュートとレベル制御 |
 | 弓奏弦 `float.strings` | `crates/float-dsp/src/physical/strings.rs` | バイオリン、ビオラ、チェロ、コントラバス。弓位置で分割した波動ガイドと摩擦接点、胴共鳴、遅延ビブラート、単音レガート、4本のアンサンブル。8音ポリフォニー |
-| Float Winds | `crates/float-dsp/src/physical/winds.rs` | フルート・クラリネット・アルトサックスの自励波導路、息圧・レガート・最大4声に対応 |
-| Float Brass | `crates/float-dsp/src/physical/brass.rs` | 唇の共振と管の帰還によるトランペット・トロンボーン・ホルン、モノレガートと最大4声に対応 |
-| Float Mallets | `crates/float-dsp/src/physical/mallets.rs` | マリンバ、ビブラフォン、グロッケンシュピール、チューブラーベル、カリンバ。24声の部分音モデル、接触硬度、共鳴管、モーターとペダル制御 |
+| Float Winds `float.winds` | `crates/float-dsp/src/physical/winds.rs` | フルート・クラリネット・アルトサックスの自励波導路、息圧・レガート・最大4声に対応 |
+| Float Brass `float.brass` | `crates/float-dsp/src/physical/brass.rs` | 唇の共振と管の帰還によるトランペット・トロンボーン・ホルン、モノレガートと最大4声に対応 |
+| Float Mallets `float.mallets` | `crates/float-dsp/src/physical/mallets.rs` | マリンバ、ビブラフォン、グロッケンシュピール、チューブラーベル、カリンバ。24声の部分音モデル、接触硬度、共鳴管、モーターとペダル制御 |
 | 内蔵DSPとサンプラー | `crates/float-dsp`、`crates/float-engine` | [サンプラーのゾーン](adr/0092-builtin-sampler-zone-mapping.md) |
 | CLAP、VST3、AUと子ホスト | plugin関連crateとdesktopのAdapter | [プラグインの状態と寿命](adr/0094-plugin-production-lifecycle.md)、[オフライン処理](adr/0103-native-offline-plugin-processing-modes.md) |
 | レンダー、解析、比較 | `crates/float-tools`、`crates/float-dsp` | [全曲スペクトル](adr/0100-whole-file-spectrum-analysis.md)、[検証手順](ai/agent_verification_guide.md) |
