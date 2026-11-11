@@ -73,6 +73,20 @@ pub enum PluginScanStage {
     Validating,
 }
 
+/// Reason an incomplete scan stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginScanStopReason {
+    /// Consecutive passes did not reduce the remaining count.
+    NoProgress,
+    /// Bundle enumeration did not complete within the budget.
+    DiscoveryTimeout,
+    /// The process-wide scan lock could not be acquired in time.
+    LockTimeout,
+    /// The worker failed to start or terminated unexpectedly.
+    WorkerFailed,
+}
+
 /// Progress and failure information for plug-in discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginScanStatus {
@@ -86,6 +100,14 @@ pub struct PluginScanStatus {
     pub stage: Option<PluginScanStage>,
     /// Whether the original scan worker is still active, including after its timeout.
     pub worker_running: bool,
+    /// Current pass, starting at one.
+    pub pass_index: u32,
+    /// Remaining bundles when enumeration completed.
+    pub remaining_bundles: Option<usize>,
+    /// Reason an incomplete scan stopped.
+    pub stop_reason: Option<PluginScanStopReason>,
+    /// Generation of the published catalog.
+    pub catalog_revision: u64,
     /// Failure or timeout detail safe for the UI.
     pub error: Option<String>,
 }
@@ -150,6 +172,10 @@ impl Drop for PluginCatalogSubscription {
 #[derive(Clone, Default)]
 pub struct PluginCatalogManager {
     state: Arc<Mutex<CatalogState>>,
+    #[cfg(test)]
+    test_scan: Option<
+        Arc<dyn Fn() -> float_plugin::Vst3CatalogReport + Send + Sync + std::panic::RefUnwindSafe>,
+    >,
 }
 
 impl std::fmt::Debug for PluginCatalogManager {
@@ -169,6 +195,10 @@ impl Default for CatalogState {
                 discovered: 0,
                 stage: None,
                 worker_running: false,
+                pass_index: 1,
+                remaining_bundles: None,
+                stop_reason: None,
+                catalog_revision: 0,
                 error: None,
             },
             started: None,
@@ -195,7 +225,8 @@ impl PluginCatalogManager {
     /// Populate a private catalog without discovering external plug-ins.
     pub(crate) fn seed_builtin_only(&self, disabled: &[String]) {
         let mut state = self.lock_state();
-        state.plugins = catalog_entries(BuiltInBackend.scan(&[]), disabled);
+        let plugins = catalog_entries(BuiltInBackend.scan(&[]), disabled);
+        replace_catalog(&mut state, plugins);
         state.disabled = disabled.to_vec();
         state.status.phase = PluginScanPhase::Ready;
         state.status.discovered = state.plugins.len();
@@ -243,6 +274,7 @@ impl PluginCatalogManager {
                 }
             }
             if changed {
+                state.status.catalog_revision = state.status.catalog_revision.saturating_add(1);
                 state.subscribers.clone()
             } else {
                 Vec::new()
@@ -322,6 +354,9 @@ impl PluginCatalogManager {
         state.status.discovered = 0;
         state.status.stage = Some(PluginScanStage::Discovering);
         state.status.error = None;
+        state.status.pass_index = 1;
+        state.status.remaining_bundles = None;
+        state.status.stop_reason = None;
         state.started = Some(std::time::Instant::now());
         let manager = self.clone();
         let vst3_paths = settings.vst3_paths.clone();
@@ -332,127 +367,158 @@ impl PluginCatalogManager {
         std::thread::Builder::new()
             .name("float-plugin-scan".to_owned())
             .spawn(move || {
-                let mut scan_lock = None;
-                let (previous_plugins, result) = match cache_path
+                let lock = cache_path
                     .as_deref()
                     .map(|path| acquire_catalog_scan_lock(path, lock_wait_timeout))
-                    .transpose()
-                {
-                    Err(error) => (previous_plugins, Ok(Err(error))),
-                    Ok(lock) => {
-                        scan_lock = lock;
-                        // Another process may have completed a newer scan after
-                        // this manager restored its startup cache. Read it only
-                        // after acquiring the process lock to avoid overwriting
-                        // that complete catalog with stale partial VST3 entries.
-                        let previous_plugins =
-                            latest_scan_catalog(cache_path.as_deref(), previous_plugins);
-                        let result = std::panic::catch_unwind(|| {
-                            let mut descriptors = BuiltInBackend.scan(&[]);
-                            descriptors.extend(ClapBackend.scan(&clap_paths));
-                            let au_error = match AuBackend.scan_detailed() {
-                                Ok(plugins) => {
-                                    descriptors.extend(plugins);
-                                    None
-                                }
-                                Err(error) => Some(error),
-                            };
-                            // Show fast discovery immediately while isolated VST3 children run.
-                            let interim = manager.state.lock().ok().and_then(|mut state| {
-                                if state.status.scan_id != scan_id {
-                                    return None;
-                                }
-                                let mut plugins =
-                                    catalog_entries(descriptors.clone(), &state.disabled);
-                                merge_previous_partial_vst3(
-                                    &mut plugins,
-                                    &previous_plugins,
-                                    &[],
-                                    &state.disabled,
-                                );
-                                state.plugins = plugins;
-                                state.status.discovered = state.plugins.len();
-                                state.status.stage = Some(PluginScanStage::Validating);
-                                Some(state.subscribers.clone())
-                            });
-                            if let Some(subscribers) = interim {
-                                notify_subscribers(subscribers);
-                            }
-                            let report =
-                                Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
-                            descriptors.extend(report.plugins);
-                            Ok::<_, String>((
-                                descriptors,
-                                report.failures,
-                                report.timed_out,
-                                report.uninspected,
-                                au_error,
-                            ))
-                        });
-                        (previous_plugins, result)
+                    .transpose();
+                let result = std::panic::catch_unwind(|| -> Result<(), String> {
+                    let _scan_lock = lock?;
+                    let mut previous = latest_scan_catalog(cache_path.as_deref(), previous_plugins);
+                    #[cfg(test)]
+                    let mocked = manager.test_scan.is_some();
+                    #[cfg(not(test))]
+                    let mocked = false;
+                    let mut descriptors = if mocked {
+                        Vec::new()
+                    } else {
+                        BuiltInBackend.scan(&[])
+                    };
+                    if !mocked {
+                        descriptors.extend(ClapBackend.scan(&clap_paths));
                     }
-                };
-                let Ok(mut state) = manager.state.lock() else {
-                    return;
-                };
-                if state.status.scan_id != scan_id {
-                    return;
-                }
-                match result {
-                    Ok(Ok((descriptors, failures, timed_out, uninspected, au_error))) => {
-                        let mut plugins = catalog_entries(descriptors, &state.disabled);
-                        if timed_out {
+                    let au_error = match if mocked {
+                        Ok(Vec::new())
+                    } else {
+                        AuBackend.scan_detailed()
+                    } {
+                        Ok(plugins) => {
+                            descriptors.extend(plugins);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    };
+                    {
+                        let mut state = manager.lock_state();
+                        let mut plugins = catalog_entries(descriptors.clone(), &state.disabled);
+                        merge_previous_partial_vst3(&mut plugins, &previous, &[], &state.disabled);
+                        replace_catalog(&mut state, plugins);
+                        state.status.discovered = state.plugins.len();
+                        state.status.stage = Some(PluginScanStage::Validating);
+                        let subscribers = state.subscribers.clone();
+                        drop(state);
+                        notify_subscribers(subscribers);
+                    }
+                    let mut last_remaining = None;
+                    loop {
+                        #[cfg(test)]
+                        let report = if let Some(scan) = &manager.test_scan {
+                            scan()
+                        } else {
+                            Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27))
+                        };
+                        #[cfg(not(test))]
+                        let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
+                        let remaining = report.discovery_complete.then_some(report.uninspected);
+                        let stop = if remaining.is_none() {
+                            Some(PluginScanStopReason::DiscoveryTimeout)
+                        } else if report.uninspected > 0
+                            && last_remaining.is_some_and(|last| report.uninspected >= last)
+                        {
+                            Some(PluginScanStopReason::NoProgress)
+                        } else {
+                            None
+                        };
+                        let continuing = stop.is_none() && report.uninspected > 0;
+                        let mut state = manager.lock_state();
+                        let mut all = descriptors.clone();
+                        all.extend(report.plugins);
+                        let mut plugins = catalog_entries(all, &state.disabled);
+                        if report.timed_out || !report.discovery_complete || report.uninspected > 0
+                        {
                             merge_previous_partial_vst3(
                                 &mut plugins,
-                                &previous_plugins,
-                                &failures,
+                                &previous,
+                                &report.failures,
                                 &state.disabled,
                             );
                         }
-                        append_scan_failures(&mut plugins, &failures, &state.disabled);
-                        state.status.phase = if timed_out {
-                            PluginScanPhase::TimedOut
-                        } else if failures.is_empty() && au_error.is_none() {
-                            PluginScanPhase::Ready
-                        } else {
-                            PluginScanPhase::Failed
-                        };
-                        state.status.error =
-                            scan_error_message(timed_out, uninspected, failures.len(), au_error);
-                        state.status.discovered = plugins.len();
-                        state.status.stage = None;
-                        state.plugins = plugins;
+                        append_scan_failures(&mut plugins, &report.failures, &state.disabled);
+                        replace_catalog(&mut state, plugins);
+                        state.status.discovered = state.plugins.len();
+                        state.status.remaining_bundles = remaining;
+                        state.status.stop_reason = stop.clone();
+                        if !continuing {
+                            state.status.phase = if stop.is_some() {
+                                PluginScanPhase::TimedOut
+                            } else if report.failures.is_empty() && au_error.is_none() {
+                                PluginScanPhase::Ready
+                            } else {
+                                PluginScanPhase::Failed
+                            };
+                            state.status.error = if stop
+                                == Some(PluginScanStopReason::DiscoveryTimeout)
+                            {
+                                Some(
+                                    "plugin bundle discovery exceeded the scan deadline".to_owned(),
+                                )
+                            } else {
+                                scan_error_message(
+                                    stop.is_some(),
+                                    report.uninspected,
+                                    report.failures.len(),
+                                    au_error.clone(),
+                                )
+                            };
+                            state.status.stage = None;
+                            state.started = None;
+                        } else if scan_slot_expired(state.started) {
+                            state.status.phase = PluginScanPhase::TimedOut;
+                        }
                         if let Some(path) = &state.cache_path {
                             let _ = save_catalog(path, &state.plugins);
                         }
+                        previous = state.plugins.clone();
+                        let subscribers = state.subscribers.clone();
+                        drop(state);
+                        notify_subscribers(subscribers);
+                        if !continuing {
+                            break;
+                        }
+                        last_remaining = remaining;
+                        let mut state = manager.lock_state();
+                        state.status.pass_index = state.status.pass_index.saturating_add(1);
                     }
-                    Ok(Err(error)) => {
-                        state.status.phase = if error.starts_with(SCAN_LOCK_TIMEOUT_PREFIX) {
-                            PluginScanPhase::TimedOut
-                        } else {
-                            PluginScanPhase::Failed
-                        };
-                        state.status.stage = None;
-                        state.status.error = Some(error);
-                        state.started = None;
-                    }
-                    Err(_) => {
-                        state.status.phase = PluginScanPhase::Failed;
-                        state.status.stage = None;
-                        state.status.error =
-                            Some("plugin scanner terminated unexpectedly".to_owned());
-                    }
+                    Ok(())
+                });
+                if !matches!(result, Ok(Ok(()))) {
+                    let mut state = manager.lock_state();
+                    let error = match result {
+                        Ok(Err(error)) => error,
+                        _ => "plugin scanner terminated unexpectedly".to_owned(),
+                    };
+                    let lock_timeout = error.starts_with(SCAN_LOCK_TIMEOUT_PREFIX);
+                    state.status.phase = if lock_timeout {
+                        PluginScanPhase::TimedOut
+                    } else {
+                        PluginScanPhase::Failed
+                    };
+                    state.status.stop_reason = Some(if lock_timeout {
+                        PluginScanStopReason::LockTimeout
+                    } else {
+                        PluginScanStopReason::WorkerFailed
+                    });
+                    state.status.error = Some(error);
+                    state.status.stage = None;
+                    state.started = None;
+                    let subscribers = state.subscribers.clone();
+                    drop(state);
+                    notify_subscribers(subscribers);
                 }
-                state.started = None;
-                state.status.stage = None;
-                let publication = state.subscribers.clone();
-                drop(state);
-                drop(scan_lock);
-                notify_subscribers(publication);
             })
             .map_err(|error| {
                 state.started = None;
                 state.status.phase = PluginScanPhase::Failed;
+                state.status.stop_reason = Some(PluginScanStopReason::WorkerFailed);
                 state.status.stage = None;
                 state.status.error = Some(format!("could not start plugin scanner: {error}"));
                 format!("could not start plugin scanner: {error}")
@@ -477,6 +543,7 @@ impl PluginCatalogManager {
                 state.disabled.push(id.to_owned());
             }
             if changed {
+                state.status.catalog_revision = state.status.catalog_revision.saturating_add(1);
                 state.subscribers.clone()
             } else {
                 Vec::new()
@@ -498,6 +565,7 @@ impl PluginCatalogManager {
                 entry.enabled = enabled;
             }
             if changed {
+                state.status.catalog_revision = state.status.catalog_revision.saturating_add(1);
                 state.subscribers.clone()
             } else {
                 Vec::new()
@@ -511,7 +579,7 @@ impl PluginCatalogManager {
     pub(crate) fn publish_test_catalog(&self, plugins: Vec<PluginCatalogEntry>) {
         let subscribers = {
             let mut state = self.lock_state();
-            state.plugins = plugins;
+            replace_catalog(&mut state, plugins);
             state.status.phase = PluginScanPhase::Ready;
             // A published catalog counts as scanned: boot must not start a real
             // discovery pass that would replace the fixture with installed plug-ins.
@@ -565,6 +633,13 @@ fn intercept_admission() -> bool {
         }
         None => false,
     })
+}
+
+fn replace_catalog(state: &mut CatalogState, plugins: Vec<PluginCatalogEntry>) {
+    if state.plugins != plugins {
+        state.status.catalog_revision = state.status.catalog_revision.saturating_add(1);
+        state.plugins = plugins;
+    }
 }
 
 fn snapshot_of(state: &CatalogState) -> PluginCatalogSnapshot {
@@ -772,6 +847,287 @@ fn scan_error_message(
 mod tests {
     use super::*;
     use float_plugin::PluginId;
+
+    #[test]
+    fn gui_startup_continuation_does_not_restart_or_mutate_an_open_builtin_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        let (called_tx, called_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let manager = PluginCatalogManager {
+            test_scan: Some(Arc::new(move || {
+                let index = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                called_tx.send(index).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                let remaining = [89, 64, 0][index];
+                float_plugin::Vst3CatalogReport {
+                    plugins: (0..=index)
+                        .map(|n| {
+                            PluginDescriptor::effect(
+                                float_plugin::PluginId {
+                                    backend: BackendKind::Vst3,
+                                    id: format!("gui-class-{n}"),
+                                },
+                                format!("GUI Class {n}"),
+                            )
+                        })
+                        .collect(),
+                    uninspected: remaining,
+                    timed_out: remaining > 0,
+                    discovery_complete: true,
+                    ..Default::default()
+                }
+            })),
+            ..Default::default()
+        };
+        let _indexer = crate::loop_search::AdmissionGuard::new();
+        crate::discover_native_startup(&config, Some(&manager), false);
+        assert_eq!(called_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        let admission = AdmissionGuard::new();
+        let options = crate::boot::BootOptions {
+            project_dir: directory.path().join("project"),
+            force_new: true,
+            app_version: "scan-test".into(),
+            config_dir: config,
+            work_root: directory.path().join("working"),
+            audio: crate::runtime::AudioMode::Null,
+            plugin_catalog: Some(manager.clone()),
+        };
+        let prompter = crate::boot::NonInteractivePrompter {
+            on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+            on_backup: crate::boot::BackupPolicy::Abort,
+        };
+        let booted = crate::boot::boot_runtime(&options, &prompter).unwrap();
+        let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+        let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let builtin_state = float_plugin::PluginBackend::instantiate(
+            &BuiltInBackend,
+            &PluginId {
+                backend: BackendKind::BuiltIn,
+                id: "float.eq".into(),
+            },
+            48_000,
+        )
+        .unwrap()
+        .save_state()
+        .unwrap();
+        let state_ref =
+            float_persist::store_plugin_state(&options.project_dir, &builtin_state).unwrap();
+        booted
+            .facade
+            .apply_batch(float_core::Batch::new(
+                "Prepare a built-in project during scan",
+                vec![
+                    float_core::Command::AddTrack(float_core::AddTrack {
+                        id: track,
+                        kind: float_core::TrackKind::Audio,
+                        name: "Built-in project".into(),
+                    }),
+                    float_core::Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: "builtin:float.eq".into(),
+                        at: 0,
+                    }),
+                    float_core::Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                        instance,
+                        preset_ref: state_ref.hash.clone(),
+                        clear_parameter_overrides: true,
+                    }),
+                ],
+            ))
+            .unwrap();
+        booted.facade.save_project().unwrap();
+        let before = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+        let project_before = std::fs::read(options.project_dir.join("project.json")).unwrap();
+        let history_before =
+            std::fs::read(options.project_dir.join("history.jsonl")).unwrap_or_default();
+        for next in 1..3 {
+            resume_tx.send(()).unwrap();
+            assert_eq!(
+                called_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                next
+            );
+        }
+        resume_tx.send(()).unwrap();
+        let status = wait_for_scan(&manager);
+        let after = serde_json::to_value(booted.facade.query_state().unwrap()).unwrap();
+        assert_eq!(status.phase, PluginScanPhase::Ready);
+        assert_eq!(status.scan_id, 1);
+        assert_eq!(manager.snapshot().plugins.len(), 3);
+        assert_eq!(admission.count(), 0, "project open requested another scan");
+        assert_eq!(before["revision"], after["revision"]);
+        assert_eq!(before["tracks"], after["tracks"]);
+        assert_eq!(
+            std::fs::read(options.project_dir.join("project.json")).unwrap(),
+            project_before
+        );
+        assert_eq!(
+            std::fs::read(options.project_dir.join("history.jsonl")).unwrap_or_default(),
+            history_before
+        );
+        assert_eq!(
+            float_persist::load_plugin_state(&options.project_dir, &state_ref).unwrap(),
+            builtin_state
+        );
+        booted.facade.shutdown_sound_capture();
+        booted.runtime.close_session().unwrap();
+        drop(booted);
+        let options = crate::boot::BootOptions {
+            force_new: false,
+            ..options
+        };
+        let reopened = crate::boot::boot_runtime(&options, &prompter).unwrap();
+        let reopened_state = serde_json::to_value(reopened.facade.query_state().unwrap()).unwrap();
+        assert_eq!(reopened_state["revision"], after["revision"]);
+        assert_eq!(reopened_state["tracks"], after["tracks"]);
+        assert_eq!(
+            admission.count(),
+            0,
+            "reopening a verified project requested another scan"
+        );
+        assert_eq!(manager.snapshot().status.scan_id, 1);
+        reopened.facade.shutdown_sound_capture();
+        reopened.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn pass_publications_keep_one_worker_lock_and_live_preferences_after_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let (called_tx, called_rx) = std::sync::mpsc::channel();
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let report_rx = Mutex::new(report_rx);
+        let manager = PluginCatalogManager {
+            test_scan: Some(Arc::new(move || {
+                called_tx.send(()).unwrap();
+                report_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+            })),
+            ..Default::default()
+        };
+        manager.restore_cache(directory.path(), &[]).unwrap();
+        let subscription = manager.subscribe();
+        let settings = crate::settings::PluginSettings::default();
+        assert_eq!(manager.start_scan(&settings).unwrap(), 1);
+        called_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let descriptor = |id: &str| {
+            PluginDescriptor::effect(
+                float_plugin::PluginId {
+                    backend: BackendKind::Vst3,
+                    id: id.into(),
+                },
+                id,
+            )
+        };
+        report_tx
+            .send(float_plugin::Vst3CatalogReport {
+                plugins: vec![descriptor("a")],
+                timed_out: true,
+                uninspected: 3,
+                discovery_complete: true,
+                ..Default::default()
+            })
+            .unwrap();
+        called_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first = manager.snapshot();
+        assert_eq!(
+            first
+                .plugins
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vst3:a"]
+        );
+        assert_eq!(
+            read_catalog(&directory.path().join("plugin-catalog.json")).unwrap(),
+            first.plugins
+        );
+        assert!(first.status.worker_running);
+        assert_eq!(first.status.pass_index, 2);
+        assert!(manager.start_scan(&settings).is_err());
+        // The process lock is retained across passes, not reacquired per pass.
+        assert!(
+            acquire_catalog_scan_lock(
+                &directory.path().join("plugin-catalog.json"),
+                Duration::ZERO
+            )
+            .is_err()
+        );
+        manager.set_enabled("vst3:a", false).unwrap();
+        manager.lock_state().started =
+            Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(manager.snapshot().status.phase, PluginScanPhase::TimedOut);
+        assert!(
+            manager
+                .start_scan(&settings)
+                .unwrap_err()
+                .contains("still running")
+        );
+        report_tx
+            .send(float_plugin::Vst3CatalogReport {
+                plugins: vec![descriptor("a"), descriptor("b")],
+                timed_out: true,
+                uninspected: 2,
+                discovery_complete: true,
+                ..Default::default()
+            })
+            .unwrap();
+        called_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = manager.snapshot();
+        assert_eq!(second.status.phase, PluginScanPhase::TimedOut);
+        assert!(second.status.worker_running);
+        assert_eq!(second.status.scan_id, 1);
+        assert_eq!(second.status.pass_index, 3);
+        assert!(second.status.catalog_revision > first.status.catalog_revision);
+        assert!(
+            !second
+                .plugins
+                .iter()
+                .find(|p| p.id == "vst3:a")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            read_catalog(&directory.path().join("plugin-catalog.json")).unwrap(),
+            second.plugins
+        );
+        subscription.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            subscription.latest_snapshot().unwrap().plugins,
+            second.plugins
+        );
+        report_tx
+            .send(float_plugin::Vst3CatalogReport {
+                plugins: vec![descriptor("a"), descriptor("b"), descriptor("c")],
+                discovery_complete: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while manager.snapshot().status.worker_running {
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let final_snapshot = manager.snapshot();
+        assert_eq!(final_snapshot.status.phase, PluginScanPhase::Ready);
+        assert_eq!(final_snapshot.plugins.len(), 3);
+        assert!(!final_snapshot.plugins[0].enabled);
+        assert_eq!(
+            read_catalog(&directory.path().join("plugin-catalog.json")).unwrap(),
+            final_snapshot.plugins
+        );
+        assert!(called_rx.try_recv().is_err());
+    }
 
     #[test]
     fn catalog_cache_restores_entries_and_applies_current_preferences() {
@@ -1046,6 +1402,142 @@ mod tests {
             subscription.recv_timeout(Duration::from_millis(10)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
+    }
+
+    fn scripted_scan(
+        remaining: Vec<usize>,
+    ) -> (PluginCatalogManager, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let manager = PluginCatalogManager {
+            test_scan: Some(Arc::new(move || {
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                let left = remaining[index.min(remaining.len() - 1)];
+                float_plugin::Vst3CatalogReport {
+                    plugins: (0..=index)
+                        .map(|n| {
+                            PluginDescriptor::effect(
+                                float_plugin::PluginId {
+                                    backend: BackendKind::Vst3,
+                                    id: format!("class-{n}"),
+                                },
+                                format!("Class {n}"),
+                            )
+                        })
+                        .collect(),
+                    timed_out: left > 0,
+                    uninspected: left,
+                    discovery_complete: true,
+                    ..Default::default()
+                }
+            })),
+            ..Default::default()
+        };
+        (manager, calls)
+    }
+
+    fn wait_for_scan(manager: &PluginCatalogManager) -> PluginScanStatus {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = manager.snapshot().status;
+            if !status.worker_running {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "scan did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn continuation_recovers_three_passes() {
+        let (manager, calls) = scripted_scan(vec![89, 64, 0]);
+        manager
+            .start_scan(&crate::settings::PluginSettings::default())
+            .unwrap();
+        let status = wait_for_scan(&manager);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(status.phase, PluginScanPhase::Ready);
+        assert_eq!(
+            manager
+                .snapshot()
+                .plugins
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vst3:class-0", "vst3:class-1", "vst3:class-2"]
+        );
+    }
+
+    #[test]
+    fn continuation_stops_after_equal_counts() {
+        let (manager, calls) = scripted_scan(vec![3, 3]);
+        manager
+            .start_scan(&crate::settings::PluginSettings::default())
+            .unwrap();
+        let status = wait_for_scan(&manager);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(status.phase, PluginScanPhase::TimedOut);
+        assert_eq!(status.stop_reason, Some(PluginScanStopReason::NoProgress));
+        assert_eq!(status.remaining_bundles, Some(3));
+    }
+
+    #[test]
+    fn continuation_stops_after_progress_then_equal() {
+        let (manager, calls) = scripted_scan(vec![3, 2, 2]);
+        manager
+            .start_scan(&crate::settings::PluginSettings::default())
+            .unwrap();
+        let status = wait_for_scan(&manager);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(status.phase, PluginScanPhase::TimedOut);
+        assert_eq!(status.stop_reason, Some(PluginScanStopReason::NoProgress));
+        assert_eq!(status.remaining_bundles, Some(2));
+    }
+
+    #[test]
+    fn continuation_stops_when_discovery_is_incomplete() {
+        let manager = PluginCatalogManager {
+            test_scan: Some(Arc::new(|| float_plugin::Vst3CatalogReport {
+                timed_out: true,
+                uninspected: 1,
+                discovery_complete: false,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        manager
+            .start_scan(&crate::settings::PluginSettings::default())
+            .unwrap();
+        let status = wait_for_scan(&manager);
+        assert_eq!(status.pass_index, 1);
+        assert_eq!(status.remaining_bundles, None);
+        assert_eq!(
+            status.stop_reason,
+            Some(PluginScanStopReason::DiscoveryTimeout)
+        );
+    }
+
+    #[test]
+    fn catalog_revision_tracks_same_size_replacements_and_enablement() {
+        let manager = PluginCatalogManager::default();
+        let entry = |id: &str| PluginCatalogEntry {
+            id: id.into(),
+            backend: BackendKind::BuiltIn,
+            name: id.into(),
+            role: PluginCapability::Effect,
+            available: true,
+            availability_reason: None,
+            enabled: true,
+            bundle_path: None,
+        };
+        manager.publish_test_catalog(vec![entry("first")]);
+        let first = manager.snapshot().status.catalog_revision;
+        manager.publish_test_catalog(vec![entry("second")]);
+        let second = manager.snapshot().status.catalog_revision;
+        assert!(second > first);
+        manager.set_enabled("second", false).unwrap();
+        assert!(manager.snapshot().status.catalog_revision > second);
     }
 
     #[test]

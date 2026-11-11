@@ -134,7 +134,8 @@ describe("SettingsModal", () => {
           ],
           status: {
             phase: "ready",
-            scan_id: null,
+            scan_id: 1,
+            pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1,
             discovered: 1,
             stage: null,
             error: null,

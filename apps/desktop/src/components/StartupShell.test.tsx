@@ -169,7 +169,7 @@ describe("StartupShell", () => {
         return { phase: "ready", error: null } as StartupState;
       }
       if (cmd === "get_plugin_scan_status") {
-        return { phase: "scanning", scan_id: 1, discovered: 3, stage: null, error: null };
+        return { phase: "scanning", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 1, discovered: 3, stage: null, error: null };
       }
       return null;
     });
@@ -189,7 +189,7 @@ describe("StartupShell", () => {
         return { phase: "ready", error: null } as StartupState;
       }
       if (cmd === "get_plugin_scan_status") {
-        return { phase: "timed_out", scan_id: 1, discovered: 2, stage: null, error: "Scan exceeded the deadline" };
+        return { phase: "timed_out", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1, scan_id: 1, discovered: 2, stage: null, error: "Scan exceeded the deadline" };
       }
       return null;
     });
@@ -209,9 +209,9 @@ describe("StartupShell", () => {
         if (cmd === "get_plugin_scan_status") {
           statusPolls += 1;
           if (statusPolls === 1) {
-            return { phase: "timed_out", worker_running: true, scan_id: 9, discovered: 2, stage: "validating", error: "Scan exceeded the deadline" };
+            return { phase: "timed_out", worker_running: true, scan_id: 9, discovered: 2, stage: "validating", error: "Scan exceeded the deadline", pass_index: 1, remaining_bundles: null, stop_reason: null, catalog_revision: 1 };
           }
-          return { phase: "timed_out", worker_running: false, scan_id: 9, discovered: 4, stage: null, error: "Scan exceeded the deadline" };
+          return { phase: "timed_out", worker_running: false, scan_id: 9, discovered: 4, stage: null, error: "Scan exceeded the deadline", pass_index: 2, remaining_bundles: null, stop_reason: null, catalog_revision: 2 };
         }
         return null;
       });
@@ -219,14 +219,14 @@ describe("StartupShell", () => {
       await renderShell();
       expect(container.textContent).not.toContain("Scan exceeded the deadline");
       const editor = container.querySelector('[data-testid="daw-app-editor"]');
-      expect(editor?.getAttribute("data-plugin-catalog-version")).toBe("9:timed_out:2:true");
+      expect(editor?.getAttribute("data-plugin-catalog-version")).toBe("1");
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(250);
       });
       expect(statusPolls).toBe(2);
       expect(container.querySelector('[data-testid="daw-app-editor"]')?.getAttribute("data-plugin-catalog-version"))
-        .toBe("9:timed_out:4:false");
+        .toBe("2");
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1000);
@@ -236,6 +236,31 @@ describe("StartupShell", () => {
       await act(async () => { root.unmount(); });
       vi.useRealTimers();
     }
+  });
+
+  it("shows continuing passes without remounting the editor and uses catalog revision", async () => {
+    vi.useFakeTimers();
+    try {
+      let polls = 0;
+      mockInvoke.mockImplementation(async (cmd) => {
+        if (cmd === "get_startup_state") return { phase: "ready", error: null };
+        if (cmd === "get_plugin_scan_status") {
+          polls++;
+          return { phase: "timed_out", worker_running: polls < 3, scan_id: 9, discovered: 2, stage: "validating", error: null, pass_index: polls, remaining_bundles: 4, stop_reason: polls < 3 ? null : "no_progress", catalog_revision: polls };
+        }
+        return null;
+      });
+      await renderShell();
+      const editor = container.querySelector('[data-testid="daw-app-editor"]');
+      expect(container.textContent).toContain("Pass 1");
+      expect(container.textContent).toContain("4 bundles");
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(container.querySelector('[data-testid="daw-app-editor"]')).toBe(editor);
+      expect(container.textContent).toContain("Pass 2");
+      expect(editor?.getAttribute("data-plugin-catalog-version")).toBe("2");
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(container.textContent).toContain("Rescan");
+    } finally { await act(async () => { root.unmount(); }); vi.useRealTimers(); }
   });
 
   it("renders Error view when startup state is error", async () => {

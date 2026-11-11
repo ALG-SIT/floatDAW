@@ -48,6 +48,12 @@ GUIとheadlessの通常一覧も、検索・解析と同じ実体パスの検査
 
 同じ設定を使う複数プロセスのスキャンは、カタログと同じ場所のOSファイルロックで直列化する。ロック取得後にカタログを読み直し、先に終了したプロセスの検証済み結果を保持してから探索と保存を行う。
 
+一つの要求では`scan_id`と開始時刻を固定し、built-in・CLAP・AUを一度だけ探索する。VST3の27秒パスは未検査bundle数が減る間だけ同じworker内で継続する。初回に残件数が得られた場合は追加パスを一度許す。以後、残件数が同じか増えた場合は`timed_out/no_progress`で終了する。列挙途中の期限切れは`discovery_timeout`とし、残件数をnullで返す。ロック取得の期限切れは`lock_timeout`、workerの異常終了は`worker_failed`で返す。CLAP・AUの応答待ちでも30秒後は状態取得と画面操作を続け、worker枠は保持する。
+
+要求全体でプロセス間ロックを保持し、各パスでcatalogを保存して既存購読へ通知する。`pass_index`と`remaining_bundles`はパス番号と未検査bundle数を示し、descriptor件数と区別する。`catalog_revision`は内容またはenablementの変更ごとに増加し、同件数のID置換もAppと設定画面へ反映する。
+
+CLIは`worker_running=true`なら`timed_out`でもpollだけを行う。停止理由を持つ終端では部分catalogと理由を返し、自動再要求を終了する。新フィールドのない旧backendに対しては、従来の要求全体budget内の再試行を維持する。
+
 ## パネル操作
 
 左の島にInspector、Loops、Sectionsを、右の島にPartner、History、Analysisを、下の島に詳細エディターを表示する。コンパクトな画面では左右のパネルを切り替えて編集領域を確保する。閉じている島を開くボタンはツールバーへ置き、開いている間は島内の閉じるボタンだけを表示する。

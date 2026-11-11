@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Analizando en segundo plano (pasada {pass}).",
+  "plugins.remainingBundles": "Quedan {count} paquetes sin examinar.",
+  "plugins.discoveryWaiting": "Esperando la detección de AU/CLAP. Vuelve a analizar al terminar o reinicia la aplicación.",
+  "plugins.stopNoProgress": "Análisis detenido sin avance. Vuelve a analizar en ajustes.",
+  "plugins.stopDiscoveryTimeout": "Tiempo de detección agotado. Vuelve a analizar en ajustes.",
+  "plugins.stopLockTimeout": "Bloqueo no disponible. Vuelve a analizar en ajustes.",
+  "plugins.stopWorkerFailed": "Falló el análisis. Vuelve a analizar en ajustes.",
+  "plugins.reopenAfterScan": "Si un proyecto no se abrió por un plug-in sin examinar, vuelve a abrirlo tras el análisis.",
   "export.preflightPath": "Elige una ruta de archivo de salida (no solo espacios en blanco).",
   "export.preflightTail": "Introduce una duración finita para la cola de efectos entre 0 y 120 segundos.",
   "export.preflightLoop": "Define un rango de bucle no vacío antes de exportar el bucle.",

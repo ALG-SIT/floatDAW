@@ -3794,6 +3794,8 @@ pub struct Vst3CatalogReport {
     pub timed_out: bool,
     /// Candidates left uninspected when the total discovery budget expired.
     pub uninspected: usize,
+    /// Whether bundle enumeration completed, making the remaining count meaningful.
+    pub discovery_complete: bool,
 }
 
 impl Vst3Backend {
@@ -3831,135 +3833,233 @@ impl Vst3Backend {
                 return report;
             }
         }
-        paths.sort();
-        paths.dedup();
-        let cache_directory = cache_dir();
-        let mut cache = load_cache(&cache_directory);
-        let mut blacklist = load_blacklist(&cache_directory);
-        let mut blacklist_dirty = false;
         let scanner = discover_scanner_binary();
-        let candidate_count = paths.len();
-        for (index, path) in paths.into_iter().enumerate() {
-            if std::time::Instant::now() >= deadline {
+        scan_catalog_candidates(
+            paths,
+            &cache_dir(),
+            deadline,
+            std::time::Instant::now,
+            |paths, timeout| scan_vst3_isolated_with_timeout(&scanner, paths, timeout),
+        )
+    }
+}
+
+// Shared production scanner boundary; injected time and scanner keep deadline tests deterministic.
+fn scan_catalog_candidates(
+    mut paths: Vec<PathBuf>,
+    cache_directory: &Path,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut scan: impl FnMut(
+        &[PathBuf],
+        std::time::Duration,
+    ) -> Result<Vec<PluginDescriptor>, Vst3ScanError>,
+) -> Vst3CatalogReport {
+    let mut report = Vst3CatalogReport {
+        discovery_complete: true,
+        ..Default::default()
+    };
+    paths.sort();
+    paths.dedup();
+    let mut cache = load_cache(cache_directory);
+    let mut blacklist = load_blacklist(cache_directory);
+    let mut blacklist_dirty = false;
+    let candidate_count = paths.len();
+    for (index, path) in paths.into_iter().enumerate() {
+        if now() >= deadline {
+            report.timed_out = true;
+            report.uninspected = candidate_count - index;
+            report.failures.push(PluginScanFailure {
+                bundle: path,
+                reason: "scan deadline exceeded".into(),
+            });
+            break;
+        }
+        // A rescan continues past unchanged, successfully inspected bundles.
+        // Old/failed cache entries never count as availability evidence.
+        let fingerprint = match file_mtime_and_hash_until(&path, Some(deadline)) {
+            Ok(Some(fingerprint)) => fingerprint,
+            Ok(None) | Err(FingerprintError::Io) => {
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: "plugin bundle could not be fingerprinted".into(),
+                });
+                continue;
+            }
+            Err(FingerprintError::Deadline) => {
                 report.timed_out = true;
                 report.uninspected = candidate_count - index;
                 report.failures.push(PluginScanFailure {
                     bundle: path,
-                    reason: "scan deadline exceeded".into(),
+                    reason: "scan deadline exceeded while fingerprinting".into(),
                 });
                 break;
             }
-            // A rescan continues past unchanged, successfully inspected bundles.
-            // Old/failed cache entries never count as availability evidence.
-            let fingerprint = match file_mtime_and_hash_until(&path, Some(deadline)) {
-                Ok(Some(fingerprint)) => fingerprint,
-                Ok(None) | Err(FingerprintError::Io) => {
-                    report.failures.push(PluginScanFailure {
-                        bundle: path,
-                        reason: "plugin bundle could not be fingerprinted".into(),
-                    });
-                    continue;
+        };
+        let path_key = path.to_string_lossy().into_owned();
+        if let Some(entry) = cache.entries.get_mut(&path_key)
+            && entry.matches_and_migrate(&fingerprint)
+        {
+            report.plugins.extend(entry.descriptors.iter().cloned());
+            continue;
+        }
+        if blacklist.contains(&path_key, &fingerprint) {
+            report.failures.push(PluginScanFailure {
+                bundle: path,
+                reason: "bundle skipped after a previous scanner crash".into(),
+            });
+            continue;
+        }
+        blacklist_dirty |= blacklist.entries.remove(&path_key).is_some();
+        let remaining = deadline.saturating_duration_since(now());
+        // Never shorten the per-bundle validation contract to the tail of a
+        // pass. Carry the candidate forward instead of recording a false failure.
+        if remaining < std::time::Duration::from_secs(5) {
+            report.timed_out = true;
+            report.uninspected = candidate_count - index;
+            break;
+        }
+        match scan(
+            std::slice::from_ref(&path),
+            remaining.min(std::time::Duration::from_secs(5)),
+        ) {
+            Ok(mut descriptors) => {
+                for descriptor in &mut descriptors {
+                    descriptor.bundle_path = Some(path.clone());
                 }
-                Err(FingerprintError::Deadline) => {
-                    report.timed_out = true;
-                    report.uninspected = candidate_count - index;
-                    report.failures.push(PluginScanFailure {
-                        bundle: path,
-                        reason: "scan deadline exceeded while fingerprinting".into(),
-                    });
-                    break;
-                }
-            };
-            let path_key = path.to_string_lossy().into_owned();
-            if let Some(entry) = cache.entries.get_mut(&path_key)
-                && entry.matches_and_migrate(&fingerprint)
-            {
-                report.plugins.extend(entry.descriptors.iter().cloned());
-                continue;
+                cache.entries.insert(
+                    path_key,
+                    ScanCacheEntry {
+                        mtime: fingerprint.mtime,
+                        hash: fingerprint.hash,
+                        verified: true,
+                        descriptors: descriptors.clone(),
+                    },
+                );
+                report.plugins.extend(descriptors);
             }
-            if blacklist.contains(&path_key, &fingerprint) {
-                report.failures.push(PluginScanFailure {
-                    bundle: path,
-                    reason: "bundle skipped after a previous scanner crash".into(),
-                });
-                continue;
-            }
-            blacklist_dirty |= blacklist.entries.remove(&path_key).is_some();
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                report.timed_out = true;
-                report.uninspected = candidate_count - index;
-                report.failures.push(PluginScanFailure {
-                    bundle: path,
-                    reason: "scan deadline exceeded".into(),
-                });
-                break;
-            }
-            match scan_vst3_isolated_with_timeout(
-                &scanner,
-                std::slice::from_ref(&path),
-                remaining.min(std::time::Duration::from_secs(5)),
-            ) {
-                Ok(mut descriptors) => {
-                    for descriptor in &mut descriptors {
-                        descriptor.bundle_path = Some(path.clone());
-                    }
+            Err(error) => {
+                if matches!(error, Vst3ScanError::Crashed) {
+                    blacklist_dirty = true;
+                    blacklist
+                        .entries
+                        .insert(path_key.clone(), fingerprint.clone());
                     cache.entries.insert(
                         path_key,
                         ScanCacheEntry {
                             mtime: fingerprint.mtime,
                             hash: fingerprint.hash,
-                            verified: true,
-                            descriptors: descriptors.clone(),
+                            verified: false,
+                            descriptors: Vec::new(),
                         },
                     );
-                    report.plugins.extend(descriptors);
                 }
-                Err(error) => {
-                    if matches!(error, Vst3ScanError::Crashed) {
-                        blacklist_dirty = true;
-                        blacklist
-                            .entries
-                            .insert(path_key.clone(), fingerprint.clone());
-                        cache.entries.insert(
-                            path_key,
-                            ScanCacheEntry {
-                                mtime: fingerprint.mtime,
-                                hash: fingerprint.hash,
-                                verified: false,
-                                descriptors: Vec::new(),
-                            },
-                        );
-                    }
-                    report.failures.push(PluginScanFailure {
-                        bundle: path,
-                        reason: match error {
-                            Vst3ScanError::TimedOut => "plugin scanner timed out",
-                            Vst3ScanError::Rejected => {
-                                "bundle is incompatible or this build has no VST3 SDK"
-                            }
-                            Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
-                            Vst3ScanError::OutputTooLarge => {
-                                "plugin scanner response was too large"
-                            }
-                            _ => "plugin scanner could not inspect this bundle",
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: match error {
+                        Vst3ScanError::TimedOut => "plugin scanner timed out",
+                        Vst3ScanError::Rejected => {
+                            "bundle is incompatible or this build has no VST3 SDK"
                         }
-                        .to_owned(),
-                    });
-                }
+                        Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
+                        Vst3ScanError::OutputTooLarge => "plugin scanner response was too large",
+                        _ => "plugin scanner could not inspect this bundle",
+                    }
+                    .to_owned(),
+                });
             }
         }
-        save_cache(&cache_directory, &cache);
-        if blacklist_dirty {
-            save_blacklist(&cache_directory, &blacklist);
-        }
-        report
     }
+    save_cache(cache_directory, &cache);
+    if blacklist_dirty {
+        save_blacklist(cache_directory, &blacklist);
+    }
+    report
 }
 
 #[cfg(test)]
 mod catalog_cache_trust_tests {
     use super::*;
+
+    #[test]
+    fn last_uncached_bundle_defers_short_remainder_then_succeeds_without_failure_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Healthy.vst3");
+        std::fs::write(&bundle, b"healthy module").unwrap();
+        let now = std::time::Instant::now();
+        let mut calls = Vec::new();
+        let first = scan_catalog_candidates(
+            vec![bundle.clone()],
+            directory.path(),
+            now + std::time::Duration::from_secs(1),
+            || now,
+            |_, timeout| {
+                calls.push(timeout);
+                Err(Vst3ScanError::TimedOut)
+            },
+        );
+        assert_eq!(
+            (calls.len(), first.uninspected, first.failures.len()),
+            (0, 1, 0),
+            "a healthy last candidate must not become a short-budget timeout failure"
+        );
+        assert!(first.timed_out && first.discovery_complete);
+        let descriptor = PluginDescriptor::effect(
+            PluginId {
+                backend: BackendKind::Vst3,
+                id: "healthy-class".into(),
+            },
+            "Healthy",
+        );
+        let second = scan_catalog_candidates(
+            vec![bundle.clone()],
+            directory.path(),
+            now + std::time::Duration::from_secs(27),
+            || now,
+            |_, timeout| {
+                assert_eq!(timeout, std::time::Duration::from_secs(5));
+                calls.push(timeout);
+                Ok(vec![descriptor.clone()])
+            },
+        );
+        assert_eq!(second.plugins.len(), 1);
+        assert!(second.failures.is_empty() && !second.timed_out);
+        assert_eq!(second.uninspected, 0);
+        // A later pass reuses verified successes without starting the scanner again,
+        // even when fewer than five seconds remain.
+        let cached = scan_catalog_candidates(
+            vec![bundle],
+            directory.path(),
+            now + std::time::Duration::from_secs(1),
+            || now,
+            |_, _| panic!("verified bundle was rescanned"),
+        );
+        assert_eq!(cached.plugins.len(), 1);
+        assert!(cached.failures.is_empty());
+        assert_eq!(calls, vec![std::time::Duration::from_secs(5)]);
+    }
+
+    #[test]
+    fn full_five_second_scanner_timeout_is_a_real_failure_not_remaining_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Hung.vst3");
+        std::fs::write(&bundle, b"hung module").unwrap();
+        let now = std::time::Instant::now();
+        let report = scan_catalog_candidates(
+            vec![bundle],
+            directory.path(),
+            now + std::time::Duration::from_secs(27),
+            || now,
+            |_, timeout| {
+                assert_eq!(timeout, std::time::Duration::from_secs(5));
+                Err(Vst3ScanError::TimedOut)
+            },
+        );
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].reason, "plugin scanner timed out");
+        assert_eq!(report.uninspected, 0);
+        assert!(!report.timed_out);
+    }
 
     #[test]
     fn product_name_lookup_requires_verified_current_metadata_and_supports_bundle_alias() {

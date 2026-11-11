@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Analisi in background (passaggio {pass}).",
+  "plugins.remainingBundles": "{count} bundle ancora da esaminare.",
+  "plugins.discoveryWaiting": "In attesa del rilevamento AU/CLAP. Ripeti la scansione al termine o riavvia l’app.",
+  "plugins.stopNoProgress": "Analisi interrotta senza progresso. Ripeti la scansione nelle impostazioni.",
+  "plugins.stopDiscoveryTimeout": "Tempo di rilevamento scaduto. Ripeti la scansione nelle impostazioni.",
+  "plugins.stopLockTimeout": "Blocco non disponibile. Ripeti la scansione nelle impostazioni.",
+  "plugins.stopWorkerFailed": "Analisi non riuscita. Ripeti la scansione nelle impostazioni.",
+  "plugins.reopenAfterScan": "Se un progetto non si è aperto per un plug-in non esaminato, riaprilo dopo la scansione.",
   "export.preflightPath": "Scegli un percorso per il file di uscita (non solo spazi vuoti).",
   "export.preflightTail": "Inserisci una durata finita per la coda degli effetti compresa tra 0 e 120 secondi.",
   "export.preflightLoop": "Imposta un intervallo di loop non vuoto prima di esportare il loop.",

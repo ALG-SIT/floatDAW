@@ -10,6 +10,7 @@ import type {
   PluginScanStatus,
   PluginSettings,
 } from "../types";
+import { PluginScanNotice } from "./PluginScanNotice";
 import { Icon } from "./Icon";
 import { CloseButton } from "./CloseButton";
 
@@ -58,6 +59,7 @@ export function PluginsSettingsSection({
   }, [catalog, onPluginCatalogChange]);
 
   const activeRef = useRef(true);
+  const revisionRef = useRef<number | undefined>(undefined);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearTimer = useCallback(() => {
@@ -72,6 +74,7 @@ export function PluginsSettingsSection({
     try {
       const snapshot = await invoke<PluginCatalogSnapshot>("get_plugin_catalog");
       if (!activeRef.current) return;
+      revisionRef.current = snapshot.status.catalog_revision;
       setCatalog(snapshot);
       if (isPluginScanRunning(snapshot.status)) {
         setIsScanning(true);
@@ -124,7 +127,12 @@ export function PluginsSettingsSection({
         const status = await invoke<PluginScanStatus>("get_plugin_scan_status");
         if (!pollMounted || !activeRef.current) return;
 
-        setCatalog((prev) => (prev ? { ...prev, status } : null));
+        if (status.catalog_revision !== revisionRef.current) {
+          await loadCatalog();
+          if (!pollMounted || !activeRef.current) return;
+        } else {
+          setCatalog((prev) => (prev ? { ...prev, status } : null));
+        }
 
         if (isPluginScanRunning(status)) {
           pollTimerRef.current = setTimeout(() => {
@@ -283,6 +291,7 @@ export function PluginsSettingsSection({
         </div>
       )}
 
+      <PluginScanNotice status={scanStatus ?? null} />
       {/* Top action / scan status bar */}
       <div className="plugins-top-bar">
         <div className="plugins-scan-info">

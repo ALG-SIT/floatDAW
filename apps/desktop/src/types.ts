@@ -1048,6 +1048,10 @@ export interface PluginScanStatus {
   /** The scan worker may remain active after the reporting deadline. */
   worker_running?: boolean;
   scan_id: number;
+  pass_index: number;
+  remaining_bundles: number | null;
+  stop_reason: "no_progress" | "discovery_timeout" | "lock_timeout" | "worker_failed" | null;
+  catalog_revision: number;
   discovered: number;
   stage: "discovering" | "validating" | null;
   error: string | null;

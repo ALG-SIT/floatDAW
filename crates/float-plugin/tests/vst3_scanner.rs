@@ -93,6 +93,29 @@ fn fake_scanner_timeout_and_oversize_output_are_bounded() {
     assert!(matches!(error, Vst3ScanError::OutputTooLarge), "{error:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn full_five_second_timeout_terminates_and_reaps_owned_scanner_pid() {
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("scanner.pid");
+    let hang = fake_scanner(
+        temp.path(),
+        "owned-five-second-hang",
+        &format!("printf '%s' $$ > '{}'\nsleep 30", pid_file.display()),
+        "",
+    );
+    let error = scan_vst3_isolated_with_timeout(&hang, &[], Duration::from_secs(5)).unwrap_err();
+    assert!(matches!(error, Vst3ScanError::TimedOut));
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "owned scanner {pid} was not reaped");
+}
+
 #[test]
 fn complete_json_survives_post_response_nonzero_exit_but_malformed_output_does_not() {
     let temp = tempfile::tempdir().unwrap();

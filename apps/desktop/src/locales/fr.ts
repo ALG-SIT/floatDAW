@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Analyse en arrière-plan (passe {pass}).",
+  "plugins.remainingBundles": "{count} bundles restent à examiner.",
+  "plugins.discoveryWaiting": "En attente de la détection AU/CLAP. Relancez après sa fin ou redémarrez l’application.",
+  "plugins.stopNoProgress": "Analyse arrêtée sans progression. Relancez-la dans les réglages.",
+  "plugins.stopDiscoveryTimeout": "Délai de détection dépassé. Relancez dans les réglages.",
+  "plugins.stopLockTimeout": "Verrou indisponible. Relancez dans les réglages.",
+  "plugins.stopWorkerFailed": "Échec de l’analyse. Relancez dans les réglages.",
+  "plugins.reopenAfterScan": "Si un projet n’a pas pu être ouvert à cause d’un plug-in non examiné, rouvrez-le après l’analyse.",
   "export.preflightPath": "Choisissez un chemin de fichier de sortie (pas uniquement des espaces).",
   "export.preflightTail": "Saisissez une durée de queue des effets finie comprise entre 0 et 120 secondes.",
   "export.preflightLoop": "Définissez une plage de boucle non vide avant d’exporter la boucle.",
