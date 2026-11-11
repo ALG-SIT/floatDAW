@@ -39,7 +39,23 @@ fn main() -> io::Result<()> {
         let notes = [
             48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
         ];
+        // Keep each mallet phrase in its acoustic register. Glockenspiel
+        // sounds three octaves above the generic bass-clef arpeggio.
+        let transpose = if id == "float.mallets" {
+            [0, 12, 36, 7, 12][model as usize]
+        } else {
+            0
+        };
+        let notes = notes.map(|note| note + transpose);
         for i in 0..frames {
+            if id == "float.mallets" && model == 1 {
+                if i % 96_000 == 0 {
+                    instrument.control_change(64, 127);
+                }
+                if i % 96_000 == 84_000 {
+                    instrument.control_change(64, 0);
+                }
+            }
             if i % 24_000 == 0 && i / 24_000 < notes.len() {
                 instrument.note_on(notes[i / 24_000], 100);
             }

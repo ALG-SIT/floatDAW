@@ -127,4 +127,167 @@ pub const CASES: &[Case] = &[
         budget: 0.30,
         partial_target: None,
     },
+    Case {
+        id: "float.mallets",
+        model: 0,
+        notes: &[48, 60, 72],
+        envelope: &[
+            (48, Decay { min: 2.0, max: 5.0 }),
+            (60, Decay { min: 2.0, max: 5.0 }),
+            (72, Decay { min: 2.0, max: 5.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 15.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 1,
+        notes: &[48, 60, 72],
+        envelope: &[
+            (
+                48,
+                Decay {
+                    min: 6.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 6.0,
+                    max: 13.0,
+                },
+            ),
+            (
+                72,
+                Decay {
+                    min: 6.0,
+                    max: 13.0,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 1.1,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 2,
+        notes: &[60, 72, 84],
+        envelope: &[
+            (
+                60,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (
+                72,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+            (
+                84,
+                Decay {
+                    min: 4.0,
+                    max: 10.0,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 29.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 2.76, 5.4, 8.93, 13.34, 18.64][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 3,
+        notes: &[48, 60, 72],
+        envelope: &[
+            (
+                48,
+                Decay {
+                    min: 9.0,
+                    max: 20.0,
+                },
+            ),
+            (
+                60,
+                Decay {
+                    min: 9.0,
+                    max: 20.0,
+                },
+            ),
+            (
+                72,
+                // Dominant fourth flexural mode: 14 s / 1.42, shortened
+                // by the high register. An orchestral chime still rings >7 s.
+                Decay {
+                    min: 7.0,
+                    max: 13.0,
+                },
+            ),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 57.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [
+                    2.0 / 8.933,
+                    5.512 / 8.933,
+                    10.808 / 8.933,
+                    2.0,
+                    26.70 / 8.933,
+                    37.30 / 8.933,
+                ][n - 1]
+        }),
+    },
+    Case {
+        id: "float.mallets",
+        model: 4,
+        notes: &[36, 48, 59],
+        envelope: &[
+            (36, Decay { min: 1.8, max: 5.0 }),
+            (48, Decay { min: 1.8, max: 5.0 }),
+            (59, Decay { min: 1.8, max: 5.0 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.5, 3.0),
+        silence_seconds: 13.0,
+        polyphony: 24,
+        budget: 0.30,
+        partial_target: Some(|note, n| {
+            440.0
+                * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
+                * [1.0, 6.267, 17.55, 34.39, 56.84, 84.91][n - 1]
+        }),
+    },
 ];
