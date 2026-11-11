@@ -508,11 +508,10 @@ impl Voice for StringVoice {
             tuned[n - 1] = partial;
             count = n;
         }
-        // Low strings carry more energy than high ones (the bass reference
-        // falls 0.14 dB per semitone from E1 to C5, tools/pluck/out_ref.txt).
-        let register_gain = 10.0_f64.powf((-0.14 * (pitch - 48.0)).clamp(-3.0, 3.0) / 20.0);
-        let scale =
-            spec.level * register_gain / (0.5 * power).sqrt().max(1.0e-9) * velocity.powf(1.4);
+        // Normalising the fortissimo spectrum by its power leaves the peak level
+        // falling about 0.1 dB per semitone, close to the 0.14 dB per semitone
+        // of the bass reference (tools/pluck/out_ref.txt); no extra tilt is added.
+        let scale = spec.level / (0.5 * power).sqrt().max(1.0e-9) * velocity.powf(1.4);
 
         // Pass 2: configure and pluck the string modes.
         for n in 1..=count {
