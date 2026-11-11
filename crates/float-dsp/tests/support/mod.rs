@@ -403,46 +403,60 @@ pub const CASES: &[Case] = &[
         id: "float.mallets",
         model: 0,
         notes: &[48, 60, 72],
+        // Fundamental T60 fitted on the Iowa MIS marimba (yarn, ff): 3.28 s at C3,
+        // 1.35 s at C4, 0.98 s at C5, so the windows sit inside the first 0.7 s.
+        // A rosewood bar rings far less than the 2-5 s the first model assumed.
         envelope: &[
-            (48, Decay { min: 2.0, max: 5.0 }),
-            (60, Decay { min: 2.0, max: 5.0 }),
-            (72, Decay { min: 2.0, max: 5.0 }),
+            (48, Decay { min: 2.5, max: 4.3 }),
+            (60, Decay { min: 1.0, max: 1.8 }),
+            (
+                72,
+                Decay {
+                    min: 0.75,
+                    max: 1.3,
+                },
+            ),
         ],
-        early: (0.5, 1.0),
-        late: (2.5, 3.0),
+        early: (0.1, 0.3),
+        late: (0.5, 0.7),
         silence_seconds: 15.0,
         polyphony: 24,
         budget: 0.30,
+        // Above the fundamental only the torsional mode near 3f and the tuned
+        // 4f flexural mode outlast the first 0.2 s on every test note.
         partial_target: Some(|note, n| {
             440.0
                 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
-                * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
+                * [1.0, 3.0, 4.0, 1.0, 3.0, 4.0][n - 1]
         }),
     },
     Case {
         id: "float.mallets",
         model: 1,
         notes: &[48, 60, 72],
+        // Fundamental T60 fitted on the Iowa MIS vibraphone (pedal down, ff):
+        // 19.3 s at C4, 15.4 s at C5, 17.2 s at C6. C3 could not be fitted and is
+        // extrapolated to 22 s.
         envelope: &[
             (
                 48,
                 Decay {
-                    min: 6.0,
-                    max: 13.0,
+                    min: 15.0,
+                    max: 30.0,
                 },
             ),
             (
                 60,
                 Decay {
-                    min: 6.0,
-                    max: 13.0,
+                    min: 14.5,
+                    max: 25.0,
                 },
             ),
             (
                 72,
                 Decay {
-                    min: 6.0,
-                    max: 13.0,
+                    min: 11.5,
+                    max: 20.0,
                 },
             ),
         ],
@@ -451,48 +465,42 @@ pub const CASES: &[Case] = &[
         silence_seconds: 1.1,
         polyphony: 24,
         budget: 0.30,
+        // The fourth and fifth flexural modes are gone within 0.2 s.
         partial_target: Some(|note, n| {
             440.0
                 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
-                * [1.0, 4.0, 10.0, 18.0, 28.0, 40.0][n - 1]
+                * [1.0, 4.0, 10.0, 1.0, 4.0, 10.0][n - 1]
         }),
     },
     Case {
         id: "float.mallets",
         model: 2,
-        notes: &[60, 72, 84],
+        notes: &[79, 91, 103],
+        // Notes cover the instrument's real range (G5-C8). Fundamental T60 fitted
+        // on the Iowa MIS bells: 9.3 s at C6, 3.1 s at B7.
         envelope: &[
             (
-                60,
+                79,
                 Decay {
-                    min: 4.0,
-                    max: 10.0,
+                    min: 7.5,
+                    max: 14.0,
                 },
             ),
-            (
-                72,
-                Decay {
-                    min: 4.0,
-                    max: 10.0,
-                },
-            ),
-            (
-                84,
-                Decay {
-                    min: 4.0,
-                    max: 10.0,
-                },
-            ),
+            (91, Decay { min: 5.3, max: 9.5 }),
+            (103, Decay { min: 3.0, max: 5.3 }),
         ],
         early: (0.5, 1.0),
         late: (2.5, 3.0),
         silence_seconds: 29.0,
         polyphony: 24,
         budget: 0.30,
+        // Measured second partial: 3.13 f at C6 falling to 2.86 f at B7 (thick
+        // bars), not the thin-bar 2.76 f. Higher modes die within 0.2 s.
         partial_target: Some(|note, n| {
+            let second = 3.13 - 0.27 * ((f64::from(note) - 84.0) / 23.0).clamp(0.0, 1.0);
             440.0
                 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
-                * [1.0, 2.76, 5.4, 8.93, 13.34, 18.64][n - 1]
+                * [1.0, second, 1.0, second, 1.0, second][n - 1]
         }),
     },
     Case {
@@ -529,17 +537,12 @@ pub const CASES: &[Case] = &[
         silence_seconds: 57.0,
         polyphony: 24,
         budget: 0.30,
+        // Ratios measured on the VSCO-2 CE chimes (C4: 2.01, 2.97, 4.09 against
+        // a strike note one octave below mode four).
         partial_target: Some(|note, n| {
             440.0
                 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
-                * [
-                    2.0 / 8.933,
-                    5.512 / 8.933,
-                    10.808 / 8.933,
-                    2.0,
-                    26.70 / 8.933,
-                    37.30 / 8.933,
-                ][n - 1]
+                * [0.2239, 0.617, 1.22, 2.0, 2.97, 4.09][n - 1]
         }),
     },
     Case {
@@ -556,10 +559,12 @@ pub const CASES: &[Case] = &[
         silence_seconds: 13.0,
         polyphony: 24,
         budget: 0.30,
+        // The clamped-bar overtones above 6.267 f die within 0.2 s; 2 f is the
+        // soundbox partial measured on the kalimba recording.
         partial_target: Some(|note, n| {
             440.0
                 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0)
-                * [1.0, 6.267, 17.55, 34.39, 56.84, 84.91][n - 1]
+                * [1.0, 2.0, 6.267, 1.0, 2.0, 6.267][n - 1]
         }),
     },
 ];
