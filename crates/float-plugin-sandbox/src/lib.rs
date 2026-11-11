@@ -6048,6 +6048,9 @@ impl SandboxGainChain {
             return Err(SandboxOfflineBlockError { output_frames });
         }
         let status = self.process_buses_rt_impl(frames, inputs, outputs, context, subspans, true);
+        // Offline callers have no physical-callback flush and wait for this
+        // block's output next time, so wake the child directly.
+        self.transport.wake_audio_worker_now();
         let block = SandboxBusBlock {
             output_frames,
             ready: status == SandboxBlockStatus::Ready,
@@ -11370,6 +11373,13 @@ impl SandboxTransport {
         let frames = self.atomic_u32(DOORBELL_BASE + 16).load(Ordering::Acquire);
         let period = (f64::from(frames) * 1_000_000_000.0 / rate) as u64;
         period.clamp(100_000, 50_000_000)
+    }
+
+    /// Non-RT only: deliver a pending fan-out wake to this child immediately.
+    fn wake_audio_worker_now(&self) {
+        if let Some(target) = &self.wake_target {
+            target.wake_now();
+        }
     }
 
     fn ring_audio_doorbell(&self) -> bool {

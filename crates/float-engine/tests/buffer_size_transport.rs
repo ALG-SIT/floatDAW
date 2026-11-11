@@ -127,7 +127,10 @@ fn require_same_worktree_host() {
     let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
     let profile = executable.parent().unwrap().parent().unwrap();
     assert_eq!(profile.parent().unwrap(), target);
-    let expected = profile.join("float-plugin-host").canonicalize().unwrap();
+    let expected = profile
+        .join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX))
+        .canonicalize()
+        .unwrap();
     let host =
         std::env::var_os("FLOAT_PLUGIN_HOST").expect("build and select this worktree's test host");
     assert_eq!(
