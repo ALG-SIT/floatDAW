@@ -58,6 +58,10 @@ fn main() -> io::Result<()> {
             [
                 72, 74, 76, 79, 81, 79, 76, 74, 71, 74, 77, 79, 83, 81, 77, 72,
             ]
+        } else if id == "float.brass" {
+            // Concert-pitch idiomatic registers: trumpet, tenor trombone, horn.
+            let root = [60, 48, 53][model as usize];
+            [0, 7, 12, 9, 7, 4, 2, 0, 5, 9, 12, 14, 12, 9, 7, 0].map(|n| root + n)
         } else {
             [
                 48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
