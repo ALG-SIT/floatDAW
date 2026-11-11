@@ -923,6 +923,58 @@ mod tests {
     use super::super::PhysicalModel;
     use super::*;
 
+    /// Restored from the model before the rewrite. The old form drove
+    /// `pickup_flux` and two biquads; neither exists any more, so the same
+    /// measurement is made on what replaced them: the pickup nonlinearity
+    /// (`pickup_shape`, its cube for the reed, differentiated for the tine)
+    /// run at twice the rate through the halfband `Decimator`, against the
+    /// same nonlinearity run at 48 kHz. A 9 kHz tine puts its third harmonic
+    /// at 27 kHz, which folds to 21 kHz at 48 kHz. The criterion is unchanged:
+    /// oversampling must lower the folded line by more than 10 dB.
+    #[test]
+    fn pickup_oversampling_reduces_folded_third_harmonic() {
+        fn alias(reed: bool, oversampling: usize) -> f64 {
+            let rate = 48_000.0 * oversampling as f64;
+            let mut decimator = Decimator::new();
+            let (mut re, mut im, mut previous) = (0.0, 0.0, 0.0);
+            // Coherent one-second analysis after a 100 ms warm-up.
+            for i in 0..52_800 {
+                let mut pair = [0.0; 2];
+                for (sub, slot) in pair.iter_mut().enumerate().take(oversampling) {
+                    let time = (i * oversampling + sub) as f64 / rate;
+                    let shape = pickup_shape(0.5 + 0.9 * (TAU * 9000.0 * time).sin());
+                    *slot = if reed {
+                        shape * shape * shape
+                    } else {
+                        let flux = shape;
+                        let voltage = (flux - previous) * rate / (TAU * 9000.0);
+                        previous = flux;
+                        voltage
+                    };
+                }
+                let y = if oversampling == 2 {
+                    decimator.process(pair)
+                } else {
+                    pair[0]
+                };
+                if i >= 4800 {
+                    let phase = TAU * 21_000.0 * i as f64 / 48_000.0;
+                    re += y * phase.cos();
+                    im += y * phase.sin();
+                }
+            }
+            re.hypot(im) / 24_000.0
+        }
+        for reed in [false, true] {
+            let (native, doubled) = (alias(reed, 1), alias(reed, 2));
+            let reduction = 20.0 * (doubled / native).log10();
+            eprintln!(
+                "pickup reed={reed} alias21k_1x={native:.6} alias21k_2x={doubled:.6} reduction_db={reduction:.2}"
+            );
+            assert!(native > 1.0e-4, "the test tone must fold at 1x: {native}");
+            assert!(reduction < -10.0);
+        }
+    }
     #[test]
     fn headroom_at_all_rates_without_a_limiter() {
         for rate in [44_100, 48_000, 88_200, 96_000] {

@@ -121,6 +121,10 @@ pub fn tuning(case: &Case) {
             if let Some(target_partial) = case.partial_target {
                 for partial in 1..=6 {
                     let target = target_partial(note, partial);
+                    if target <= 0.0 {
+                        // The model has fewer distinct long-lived partials.
+                        continue;
+                    }
                     let actual = spectral_partial(&a[(rate / 5) as usize..], rate, target);
                     let cents = 1200.0 * (actual / target).log2();
                     eprintln!(

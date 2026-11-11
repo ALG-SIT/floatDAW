@@ -219,7 +219,8 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             let upper = |ratio: f64| (0.40 * (1000.0 / (f * ratio)).powf(1.1)).min(t1);
             l.push(1.0, 0.0, t1, 1, true);
             l.push(4.0, -12.0, upper(4.0), 2, false);
-            l.push(10.0, -5.0, upper(10.0), 3, false);
+            // 9.942 measured on the Iowa MIS marimba at C4.
+            l.push(9.942, -5.0, upper(10.0), 3, false);
             l.push(19.2, -14.0, upper(19.2), 4, false);
             l.push(30.5, -22.0, upper(30.5), 5, false);
             // Torsional mode near 3f (measured -25 dB, 0.6 s at C4).
@@ -230,11 +231,13 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             l.buildup = 0.012 * (C4 / f).sqrt();
         }
         1 => {
-            // Aluminium bar: the fundamental rings 12-22 s, 4f for seconds,
+            // Aluminium bar: the fundamental rings 12-28 s, 4f for seconds,
             // 10f starts as loud as the fundamental and lasts about 0.5 s.
+            // C3 has no usable partial fit; its 27.5 s is the two-window RMS
+            // T60 of the Iowa MIS recording (reports/bounds-evidence).
             let t1 = interpolate(
                 &[
-                    (48.0, 22.0),
+                    (48.0, 27.5),
                     (60.0, 19.3),
                     (72.0, 15.4),
                     (84.0, 14.0),
@@ -269,8 +272,13 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
                 &[
                     (60.0, 13.0),
                     (72.0, 12.0),
+                    // Fundamental T60 fitted on the Iowa MIS bells: G5 7.93 s,
+                    // C6 9.27 s, G6 16.8 s, G7 3.33 s, B7 3.13 s. The bars are
+                    // not a smooth series; G6 rings twice as long as C6.
+                    (79.0, 7.93),
                     (84.0, 9.3),
-                    (96.0, 5.5),
+                    (91.0, 16.8),
+                    (103.0, 3.33),
                     (107.0, 3.1),
                 ],
                 pitch,
@@ -327,7 +335,9 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             );
             let shorter = (C4 / f).sqrt();
             l.push(1.0, 0.0, t1, 1, false);
-            l.push(6.267, -3.0, (0.3 * shorter).min(t1), 2, false);
+            // 6.4115 measured on the kalimba recording at C4; the ideal
+            // clamped bar gives 6.267.
+            l.push(6.4115, -3.0, (0.3 * shorter).min(t1), 2, false);
             l.push(17.55, -14.0, (0.08 * shorter).min(t1), 3, false);
             l.push(34.39, -26.0, (0.04 * shorter).min(t1), 4, false);
             l.push(2.0, -13.0, (1.0_f64).min(t1), 0, false);
@@ -342,7 +352,18 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
 
 /// Second-partial ratio of a glockenspiel bar at a MIDI pitch.
 fn glockenspiel_second(pitch: f64) -> f64 {
-    interpolate(&[(84.0, 3.13), (107.0, 2.86)], pitch)
+    // Measured on the Iowa MIS bells: G5 3.202, C6 3.125, G6 3.008, G7 2.879,
+    // B7 2.864 (reports/bounds-evidence/bounds_extra.py).
+    interpolate(
+        &[
+            (79.0, 3.202),
+            (84.0, 3.13),
+            (91.0, 3.008),
+            (103.0, 2.879),
+            (107.0, 2.864),
+        ],
+        pitch,
+    )
 }
 
 /// Relative displacement of flexural mode `order` at point `x` along the bar.
@@ -832,7 +853,7 @@ mod tests {
             let mut p = Mallets::new(48_000);
             p.note_on_scoped(60, velocity, 0);
             let x = run(&mut p, 2400);
-            partial(&x, 48_000.0, 10.0 * C4) / partial(&x, 48_000.0, C4)
+            partial(&x, 48_000.0, 9.942 * C4) / partial(&x, 48_000.0, C4)
         };
         let (soft, hard) = (ratio(25), ratio(127));
         assert!(hard > 10.0 * soft, "soft={soft} hard={hard}");

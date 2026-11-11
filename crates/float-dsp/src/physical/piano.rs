@@ -165,16 +165,50 @@ const NEPER: f64 = 0.115_129_254_649_702_3;
 /// Converts modal string velocity times impedance to output level.
 const OUTPUT: f64 = 0.0125;
 
-/// Inharmonicity coefficient B fitted to the Iowa Steinway (grand); the
-/// upright's shorter bass strings are stiffer.
+/// log10 of the inharmonicity coefficient B fitted to the Iowa MIS Steinway
+/// (`Piano.{ff,mf}.*.aiff`, tools/piano/out/ref_fit2.txt), by MIDI note: the
+/// mean of the ff and mf fits. At Gb6 and C7 the ff fits (9.9e-4, 1.5e-2)
+/// disagree with their neighbours and the mf fits are used. C8 continues the
+/// octave ratio of the treble; the single C8 fit (5.9e-2) is not used.
+const INHARMONICITY: [(f64, f64); 15] = [
+    (21.0, -3.5686),
+    (24.0, -3.5935),
+    (30.0, -3.9393),
+    (36.0, -3.9031),
+    (42.0, -3.8539),
+    (48.0, -3.9208),
+    (54.0, -3.7212),
+    (60.0, -3.4815),
+    (66.0, -3.2291),
+    (72.0, -2.9788),
+    (78.0, -2.7959),
+    (84.0, -2.5768),
+    (90.0, -2.3665),
+    (96.0, -2.0),
+    (108.0, -1.5272),
+];
+/// Inharmonicity coefficient B of a key. No upright was measured: its shorter
+/// strings are taken to be 2.2 times stiffer at A0, falling to 1.15 times from
+/// C3 upwards.
 pub fn inharmonicity(note: u8, upright: bool) -> f64 {
     let m = f64::from(note);
-    let treble = 1.0e-4 * 2.0_f64.powf((m - 48.0) / 7.3);
-    let bass = 2.3e-4 * 2.0_f64.powf(-(m - 21.0) / 10.0);
-    if upright {
-        treble * 1.15 + bass * 2.2
+    let mut log = INHARMONICITY[INHARMONICITY.len() - 1].1;
+    if m <= INHARMONICITY[0].0 {
+        log = INHARMONICITY[0].1;
     } else {
-        treble + bass
+        for pair in INHARMONICITY.windows(2) {
+            if m <= pair[1].0 {
+                let t = (m - pair[0].0) / (pair[1].0 - pair[0].0);
+                log = pair[0].1 + t * (pair[1].1 - pair[0].1);
+                break;
+            }
+        }
+    }
+    let b = 10.0_f64.powf(log);
+    if upright {
+        b * (2.2 - 1.05 * ((m - 21.0) / 27.0).clamp(0.0, 1.0))
+    } else {
+        b
     }
 }
 /// Frequency of transverse partial `n` (1-based) of an equal-tempered key.
@@ -647,11 +681,13 @@ impl Voice for PianoVoice {
 /// Source: tools/chord/calibrate.py on the raw chord peaks in
 /// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
 /// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+/// The grand's costs at C5 and C6 were then raised by 8 %: with the measured
+/// inharmonicity table the C5 cluster reached 1.002 at 44.1 kHz.
 const CHORD_COST: [ChordTable; 2] = [
     ChordTable {
         exponent: 2.0,
         cost: [
-            0.2961, 0.2146, 0.5002, 0.3424, 0.2849, 0.7630, 0.5431, 0.5431,
+            0.2961, 0.2146, 0.5002, 0.3424, 0.3077, 0.8240, 0.5431, 0.5431,
         ],
     },
     ChordTable {
@@ -1027,6 +1063,55 @@ mod tests {
                 (l, r)
             })
             .collect()
+    }
+    /// Restored from the model before the rewrite, which checked the top key
+    /// at four rates; the battery's piano notes stop at C7. The expectation is
+    /// the stiff-string closed form `f0 sqrt(1 + B)` with B written out here
+    /// (2.97e-2: the treble trend of the Iowa fits continued to C8, see
+    /// `INHARMONICITY`), not taken from the model's own function.
+    /// Tolerance: 5 cents, as before.
+    #[test]
+    fn piano_top_key_tuning() {
+        for rate in [44_100_u32, 48_000, 88_200, 96_000] {
+            let mut p = Piano::new(rate);
+            p.note_on_scoped(108, 100, 0);
+            let x: Vec<f32> = frames(&mut p, rate as usize)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect();
+            let target = 4186.009 * (1.0_f64 + 2.97e-2).sqrt();
+            // Largest spectral line within 2 % of the target, 1 Hz grid then
+            // parabolic refinement, on 0.2-1.0 s.
+            let tail = &x[(rate / 5) as usize..];
+            let line = |hz: f64| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, &v) in tail.iter().enumerate() {
+                    let w =
+                        0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / tail.len() as f64).cos();
+                    let phase = std::f64::consts::TAU * hz * i as f64 / f64::from(rate);
+                    re += w * f64::from(v) * phase.cos();
+                    im += w * f64::from(v) * phase.sin();
+                }
+                re.hypot(im)
+            };
+            let (mut best, mut top) = (target, 0.0);
+            let mut hz = target * 0.98;
+            while hz <= target * 1.02 {
+                let level = line(hz);
+                if level > top {
+                    (best, top) = (hz, level);
+                }
+                hz += 1.0;
+            }
+            let (a, c) = (line(best - 1.0), line(best + 1.0));
+            let actual = best + 0.5 * (a - c) / (a - 2.0 * top + c);
+            let cents = 1200.0 * (actual / target).log2();
+            eprintln!("C8 rate={rate} hz={actual:.3} cents={cents:.3}");
+            assert!(
+                top > 0.0 && cents.abs() < 5.0,
+                "C8 rate={rate} cents={cents}"
+            );
+        }
     }
     #[test]
     fn hammer_contact_shortens_with_velocity_and_register() {

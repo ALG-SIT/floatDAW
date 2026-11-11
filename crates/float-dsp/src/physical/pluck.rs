@@ -228,14 +228,45 @@ fn loss(model: usize, note: f64, frequency: f64, wound: bool) -> f64 {
                 + base * (frequency / 4200.0).powi(3)
         }
         2 => {
-            1.8 * 2.0_f64.powf((note - 28.0) / 36.0)
-                + (40.0 - 20.0 * ((note - 28.0) / 48.0).clamp(0.0, 1.0)) * khz.powf(1.5)
+            // The two-window RMS T60 of the bass reference is 19-27 s at
+            // MIDI 35, 14.7-23.4 s at 52 and 8.7-10.2 s at 72 (tools/pluck
+            // meas.py, ff/mf/pp); the first fit was 1.3-2.3 times too lossy
+            // between those notes.
+            piecewise(&BASS_LOSS_FIT, note)
+                * (1.8 * 2.0_f64.powf((note - 28.0) / 36.0)
+                    + (40.0 - 20.0 * ((note - 28.0) / 48.0).clamp(0.0, 1.0)) * khz.powf(1.5))
         }
         _ => {
-            2.35 * 2.0_f64.powf((note - 36.0) / 17.0)
-                + 16.0 * ((note - 36.0) / 24.0).clamp(0.25, 1.0) * khz.powf(1.1)
+            // The harp reference rings 5.1 s at MIDI 72 and still 4.35 s at
+            // 83 (two-window RMS T60), then 1.1 s at 95 (early fit).
+            piecewise(&HARP_LOSS_FIT, note)
+                * (2.35 * 2.0_f64.powf((note - 36.0) / 17.0)
+                    + 16.0 * ((note - 36.0) / 24.0).clamp(0.25, 1.0) * khz.powf(1.1))
         }
     }
+}
+/// Loss correction by MIDI note that brings the RMS T60 onto the reference.
+const BASS_LOSS_FIT: [(f64, f64); 5] = [
+    (28.0, 0.80),
+    (40.0, 0.50),
+    (52.0, 0.40),
+    (64.0, 0.52),
+    (76.0, 0.74),
+];
+const HARP_LOSS_FIT: [(f64, f64); 3] = [(72.0, 1.0), (84.0, 0.62), (96.0, 1.0)];
+/// Piecewise-linear interpolation, held constant beyond the end points.
+fn piecewise(points: &[(f64, f64)], x: f64) -> f64 {
+    let last = points[points.len() - 1];
+    if x <= points[0].0 {
+        return points[0].1;
+    }
+    for pair in points.windows(2) {
+        if x <= pair[1].0 {
+            let t = (x - pair[0].0) / (pair[1].0 - pair[0].0);
+            return pair[0].1 + t * (pair[1].1 - pair[0].1);
+        }
+    }
+    last.1
 }
 
 /// Smooth pseudo-random ripple in `[-1, 1]` on a sixth-octave grid: the dense

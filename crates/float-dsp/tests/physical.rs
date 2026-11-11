@@ -46,6 +46,55 @@ fn tuning() {
         physical::tuning(case);
     }
 }
+/// Bar modes that are gone before the battery's 0.2-0.8 s tuning window:
+/// `(model, note, ratio to the fundamental)`, checked on the first 0.15 s by
+/// `early_bar_modes_are_present_and_in_tune`. Sources: marimba C4 9.942 and
+/// vibraphone C4 10.002, Iowa MIS recordings recomputed in
+/// reports/bounds-evidence/bounds-ref-results.txt; glockenspiel C6 6.21 and
+/// 9.72, Iowa MIS bells (reports/mallets.md). Tolerance: 5 cents.
+const EARLY_BAR_MODES: &[(usize, u8, f64)] = &[
+    (0, 60, 9.942),
+    (1, 60, 10.002),
+    (2, 84, 6.21),
+    (2, 84, 9.72),
+];
+/// The strike modes of a bar are gone before the 0.2-0.8 s window of `tuning`.
+/// They are checked here on the first 0.15 s: within 5 cents of the measured
+/// ratio, and present (more than 1 % of the fundamental's spectral line).
+#[test]
+fn early_bar_modes_are_present_and_in_tune() {
+    let line = |x: &[f32], rate: u32, hz: f64| {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &v) in x.iter().enumerate() {
+            let window = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / x.len() as f64).cos();
+            let phase = std::f64::consts::TAU * hz * i as f64 / f64::from(rate);
+            re += f64::from(v) * window * phase.cos();
+            im += f64::from(v) * window * phase.sin();
+        }
+        re.hypot(im)
+    };
+    for &(model, note, ratio) in EARLY_BAR_MODES {
+        for rate in [44_100, 48_000, 88_200, 96_000] {
+            let x = physical::render("float.mallets", model, rate, note, 127, 0.15);
+            let fundamental = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0);
+            let target = fundamental * ratio;
+            let actual = physical::spectral_partial(&x, rate, target);
+            let cents = 1200.0 * (actual / target).log2();
+            let presence = line(&x, rate, actual) / line(&x, rate, fundamental);
+            eprintln!(
+                "early-mode model={model} note={note} ratio={ratio} rate={rate} cents={cents:.3} presence={presence:.4}"
+            );
+            assert!(
+                cents.abs() < 5.0,
+                "model={model} ratio={ratio} cents={cents}"
+            );
+            assert!(
+                presence > 0.01,
+                "model={model} ratio={ratio} presence={presence}"
+            );
+        }
+    }
+}
 #[test]
 fn lifecycle() {
     for case in CASES {
