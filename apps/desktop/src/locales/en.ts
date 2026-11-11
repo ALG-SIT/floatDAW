@@ -1650,3 +1650,37 @@ export const en = {
 } as const;
 
 export type MessageKey = keyof typeof en;
+
+/** Physical instrument labels. */
+export const physicalEn = {
+  "physical.model": "Model",
+  "physical.tone": "Tone",
+  "physical.envelope": "Envelope",
+  "physical.performance": "Performance",
+  "physical.output": "Output",
+  "physical.other": "Other",
+  "physical.modelFallback": "Model {number}",
+  "physical.float.piano.0": "Grand",
+  "physical.float.piano.1": "Upright",
+  "physical.float.epiano.0": "Tine",
+  "physical.float.epiano.1": "Reed",
+  "physical.float.pluck.0": "Nylon guitar",
+  "physical.float.pluck.1": "Steel guitar",
+  "physical.float.pluck.2": "Electric bass",
+  "physical.float.pluck.3": "Harp",
+  "physical.float.strings.0": "Violin",
+  "physical.float.strings.1": "Viola",
+  "physical.float.strings.2": "Cello",
+  "physical.float.strings.3": "Contrabass",
+  "physical.float.winds.0": "Flute",
+  "physical.float.winds.1": "Clarinet",
+  "physical.float.winds.2": "Sax",
+  "physical.float.brass.0": "Trumpet",
+  "physical.float.brass.1": "Trombone",
+  "physical.float.brass.2": "Horn",
+  "physical.float.mallets.0": "Marimba",
+  "physical.float.mallets.1": "Vibraphone",
+  "physical.float.mallets.2": "Glockenspiel",
+  "physical.float.mallets.3": "Tubular bells",
+  "physical.float.mallets.4": "Kalimba",
+} as const;

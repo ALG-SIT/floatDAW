@@ -704,3 +704,6 @@
 @media (prefers-reduced-motion: reduce) {
   .device-needle-hand { transition: none; }
 }
+
+.physical-group h3 { margin: 0 0 8px; font-size: 12px; color: var(--text-secondary, #62666b); }
+.physical-group .device-knob-group { flex-wrap: wrap; }

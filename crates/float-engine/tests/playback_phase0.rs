@@ -6511,3 +6511,164 @@ fn music_profile_vst3_instrument_and_effect_render() {
     reopened.shutdown().unwrap();
     service.shutdown().unwrap();
 }
+
+#[test]
+fn physical_registry_renders_midi_after_project_roundtrip_without_rt_allocations() {
+    for registration in float_dsp::physical::REGISTRY {
+        let parameter = registration
+            .parameters
+            .iter()
+            .find(|p| p.id == "model")
+            .unwrap();
+        let nondefault = if parameter.max != parameter.default {
+            parameter.max
+        } else {
+            parameter.min
+        };
+        assert_ne!(nondefault, parameter.default);
+        let make_project = |value, with_note| {
+            let notes = if with_note {
+                vec![midi_note(0, 480_000, 60, 120)]
+            } else {
+                Vec::new()
+            };
+            let track = Track::from_parts(
+                track_id(98_000),
+                TrackKind::Midi,
+                registration.name,
+                vec![midi_clip(98_001, 0, 1_920_000, notes)],
+                vec![builtin_effect(
+                    98_002,
+                    registration.id,
+                    &[(parameter.id, value)],
+                )],
+                Vec::new(),
+                TrackMixState::default(),
+            );
+            build_project(vec![track], &[])
+        };
+        let project = make_project(nondefault, true);
+        let directory = tempfile::tempdir().unwrap();
+        float_persist::save_project(
+            directory.path(),
+            &project,
+            float_core::ProjectRevision::new(1),
+            "test",
+        )
+        .unwrap();
+        let loaded = float_persist::load_project(directory.path());
+        let restored = loaded.loaded().unwrap().project();
+        assert_eq!(restored.tracks(), project.tracks());
+        let graph = GraphCompiler::new()
+            .compile(restored, &HashMap::new(), 256)
+            .unwrap();
+        let mut output = vec![0.0_f32; 8192];
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| graph.render_offline_block(0, &mut output));
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        assert!(peak_of(&output) > 1.0e-6, "{} is silent", registration.id);
+        let render_control = |project: &Project| {
+            let graph = GraphCompiler::new()
+                .compile(project, &HashMap::new(), 256)
+                .unwrap();
+            let mut samples = vec![0.0_f32; 8192];
+            graph.render_offline_block(0, &mut samples);
+            samples
+        };
+        let original = render_control(&project);
+        assert_eq!(output.len(), original.len());
+        assert_eq!(output, original, "saved parameters changed rendered audio");
+        let default = render_control(&make_project(parameter.default, true));
+        assert_eq!(default.len(), output.len());
+        assert!(
+            output
+                .iter()
+                .zip(&default)
+                .any(|(a, b)| (a - b).abs() > 1.0e-5),
+            "model parameter did not change audio for {}",
+            registration.id
+        );
+        let no_note = render_control(&make_project(nondefault, false));
+        assert_eq!(no_note.len(), output.len());
+        assert!(
+            no_note.iter().all(|sample| *sample == 0.0),
+            "instrument sounded without MIDI"
+        );
+
+        let processor = float_plugin::RtPluginProcessor::builtin(
+            registration.id,
+            SAMPLE_RATE,
+            &Default::default(),
+            0,
+        )
+        .unwrap();
+        let mut left = 0.0;
+        let mut right = 0.0;
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| {
+            assert!(processor.set_parameter_rt(parameter.id, parameter.min));
+            processor.note_on_scoped(60, 100, 0, true);
+            processor.process_frame(&mut left, &mut right);
+            processor.control_change_scoped(64, 127, 0, true);
+            processor.note_off_scoped(60, 0, true);
+            processor.pitch_bend(8192);
+            processor.set_pitch_bend_range(2);
+            processor.channel_pressure(64);
+            processor.reset_instrument();
+        });
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+    }
+}
+
+#[test]
+fn physical_registry_engine_demo_wav() {
+    let Ok(directory) = std::env::var("FLOAT_PHYSICAL_ENGINE_DEMO_OUT") else {
+        return;
+    };
+    std::fs::create_dir_all(&directory).unwrap();
+    for registration in float_dsp::physical::REGISTRY {
+        let models = registration.parameters.iter().find(|p| p.id == "model");
+        let count = models.map_or(1, |p| p.max as usize + 1);
+        for model in 0..count {
+            let parameters = models.map_or_else(Vec::new, |p| vec![(p.id, model as f64)]);
+            let track = Track::from_parts(
+                track_id(98_100),
+                TrackKind::Midi,
+                registration.name,
+                vec![midi_clip(
+                    98_101,
+                    0,
+                    1_920_000,
+                    vec![
+                        midi_note(0, 240_000, 60, 100),
+                        midi_note(300_000, 240_000, 64, 100),
+                        midi_note(600_000, 480_000, 67, 110),
+                    ],
+                )],
+                vec![builtin_effect(98_102, registration.id, &parameters)],
+                Vec::new(),
+                TrackMixState::default(),
+            );
+            let project = build_project(vec![track], &[]);
+            let graph = GraphCompiler::new()
+                .compile(&project, &HashMap::new(), 256)
+                .unwrap();
+            let mut samples = vec![0.0_f32; SAMPLE_RATE as usize * 4];
+            graph.render_offline_block(0, &mut samples);
+            let path =
+                std::path::Path::new(&directory).join(format!("{}-{model}.wav", registration.id));
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: SAMPLE_RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(path, spec).unwrap();
+            for sample in samples {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+    }
+}

@@ -705,6 +705,7 @@ export function PluginEditorPage({
       <div className={`plugin-editor-body ${device ? "has-device" : ""}`}>
         {device ? (
           <BuiltinDeviceHost
+            pluginId={state.plugin_id.id}
             instanceId={state.instance_id}
             sampleRate={state.sample_rate}
             device={device}
