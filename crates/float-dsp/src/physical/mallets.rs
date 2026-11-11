@@ -226,7 +226,10 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             // Torsional mode near 3f (measured -25 dB, 0.6 s at C4).
             l.push(3.0, -25.0, (1.5 * upper(3.0)).min(t1), 0, false);
             l.contact = 0.2e-3 * (C4 / f).sqrt();
-            l.level = 0.15;
+            // 0.15 before the chord budget; raised 1.30 times with the
+            // chord costs to recover level lost in the rewrite. A strummed
+            // C3 major chord reached 1.17 at 1.9 times and 0.976 at 1.4.
+            l.level = 0.1950;
             l.direct = 0.35;
             l.buildup = 0.012 * (C4 / f).sqrt();
         }
@@ -258,7 +261,9 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             l.push(29.5, -22.0, (0.4 * 1500.0 / (29.5 * f)).min(1.5), 5, false);
             l.contact_reference = 0.25e-3;
             l.contact = 0.25e-3 * (C4 / f).sqrt();
-            l.level = 0.118;
+            // 0.118 before the chord budget; raised 1.19 times with the
+            // chord costs to recover level lost in the rewrite.
+            l.level = 0.1404;
             l.direct = 0.35;
             l.buildup = 0.006 * (C4 / f).sqrt();
         }
@@ -293,7 +298,9 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             l.reference = C6;
             l.contact_reference = 0.07e-3;
             l.contact = 0.07e-3 * (C6 / f).powf(0.3);
-            l.level = 0.044;
+            // 0.044 before the chord budget; raised 1.39 times with the
+            // chord costs to recover level lost in the rewrite.
+            l.level = 0.0612;
         }
         3 => {
             // Chime tube. Modes four to six lie near 2 : 3 : 4 and are heard as
@@ -317,7 +324,9 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             l.contact_reference = 0.25e-3;
             l.contact = 0.25e-3;
             l.exponent = 0.5;
-            l.level = 0.009;
+            // 0.009 before the chord budget; raised 2.30 times with the
+            // chord costs to recover level lost in the rewrite.
+            l.level = 0.0207;
             l.doubled = true;
         }
         _ => {
@@ -344,7 +353,9 @@ fn layout(model: usize, pitch: f64, f: f64) -> Layout {
             l.contact_reference = 0.5e-3;
             l.contact = 0.5e-3 * (C4 / f).powf(0.3);
             l.exponent = 0.4;
-            l.level = 0.08;
+            // 0.08 before the chord budget; raised 1.68 times with the
+            // chord costs to recover level lost in the rewrite.
+            l.level = 0.1344;
         }
     }
     l
@@ -508,35 +519,39 @@ impl Bar {
 /// Source: tools/chord/calibrate.py on the raw chord peaks in
 /// reports/gates/boundsfix-chord-RED-models-at-27dc2a35.log (ten notes) and
 /// boundsfix-chord-raw-subsets-at-27dc2a35.log (one to eight notes), target 0.94.
+/// The costs follow the models' levels: each table is the calibrated one
+/// times the factor its model's `level` was raised by (1.3, 1.19, 1.39, 2.3,
+/// 1.68), chosen so that no single velocity-127 note costs more than 1 and,
+/// for the marimba, so that strummed chords stay inside full scale.
 const CHORD_COST: [ChordTable; 5] = [
     ChordTable {
         exponent: 2.0,
         cost: [
-            0.5223, 0.3728, 0.2982, 0.2873, 0.2713, 0.2573, 0.1886, 0.2203,
+            0.6790, 0.4846, 0.3877, 0.3735, 0.3527, 0.3345, 0.2451, 0.2864,
         ],
     },
     ChordTable {
         exponent: 1.8,
         cost: [
-            0.5436, 0.3893, 0.3608, 0.2435, 0.2509, 0.2040, 0.1689, 0.2287,
+            0.6469, 0.4633, 0.4294, 0.2898, 0.2986, 0.2428, 0.2010, 0.2722,
         ],
     },
     ChordTable {
         exponent: 2.0,
         cost: [
-            0.7178, 0.5379, 0.4719, 0.3072, 0.3237, 0.3830, 0.1385, 0.1385,
+            0.9977, 0.7477, 0.6559, 0.4270, 0.4499, 0.5324, 0.1925, 0.1925,
         ],
     },
     ChordTable {
         exponent: 1.4,
         cost: [
-            0.4518, 0.3928, 0.3224, 0.1933, 0.0853, 0.0346, 0.0105, 0.0105,
+            1.0391, 0.9034, 0.7415, 0.4446, 0.1962, 0.0796, 0.0242, 0.0242,
         ],
     },
     ChordTable {
         exponent: 2.0,
         cost: [
-            0.4282, 0.4326, 0.3182, 0.3098, 0.2279, 0.1904, 0.0966, 0.0966,
+            0.7194, 0.7268, 0.5346, 0.5205, 0.3829, 0.3199, 0.1623, 0.1623,
         ],
     },
 ];
