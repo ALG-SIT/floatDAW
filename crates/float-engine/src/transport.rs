@@ -286,14 +286,37 @@ mod capture_tests {
     }
 
     #[test]
+    fn same_position_seek_wins_over_in_flight_callback() {
+        let (transport, state) = transport_pair();
+        assert!(transport.seek(100));
+        let callback_position = state.position_snapshot();
+        assert!(transport.seek(100));
+        state.advance_if_unchanged(callback_position, 356);
+        assert_eq!(transport.position(), 100);
+    }
+
+    #[test]
+    fn aba_seek_wins_over_in_flight_callback() {
+        let (transport, state) = transport_pair();
+        assert!(transport.seek(100));
+        let callback_position = state.position_snapshot();
+        transport.stop();
+        assert!(transport.seek(200));
+        assert!(transport.seek(100));
+        assert!(transport.play());
+        state.advance_if_unchanged(callback_position, 356);
+        assert_eq!(transport.position(), 100);
+    }
+
+    #[test]
     fn seek_during_callback_wins_over_old_position_publication() {
         let (transport, state) = transport_pair();
         transport.seek(100);
-        let callback_position = state.position();
+        let callback_position = state.position_snapshot();
         transport.seek(200_000);
         state.advance_if_unchanged(callback_position, 356);
         assert_eq!(transport.position(), 200_000);
-        state.advance_if_unchanged(200_000, 200_256);
+        state.advance_if_unchanged(state.position_snapshot(), 200_256);
         assert_eq!(transport.position(), 200_256);
     }
 }
@@ -394,8 +417,31 @@ impl TransportControl {
         {
             return false;
         }
-        self.shared.position.store(sample, Ordering::Release);
-        self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel);
+        // Only non-RT seeks wait for the short publication claim. A callback
+        // either publishes before this seek or its old version can never publish.
+        let version = loop {
+            let version = self.shared.position_version.load(Ordering::SeqCst);
+            if version & 1 == 0
+                && self
+                    .shared
+                    .position_version
+                    .compare_exchange(
+                        version,
+                        version.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                break version;
+            }
+            std::hint::spin_loop();
+        };
+        self.shared.position.store(sample, Ordering::SeqCst);
+        self.shared.seek_epoch.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .position_version
+            .store(version.wrapping_add(2), Ordering::SeqCst);
         self.shared.activity.fetch_and(!SEEKING, Ordering::Release);
         true
     }
@@ -531,9 +577,17 @@ impl TransportControl {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PositionSnapshot {
+    version: u64,
+    pub(crate) position: u64,
+    pub(crate) seek_epoch: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct TransportState {
     activity: AtomicU8,
+    position_version: AtomicU64,
     position: AtomicU64,
     seek_epoch: AtomicU64,
     stop_epoch: AtomicU64,
@@ -551,6 +605,7 @@ impl TransportState {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             activity: AtomicU8::new(0),
+            position_version: AtomicU64::new(0),
             position: AtomicU64::new(0),
             seek_epoch: AtomicU64::new(0),
             stop_epoch: AtomicU64::new(0),
@@ -609,12 +664,38 @@ impl TransportState {
         f32::from_bits(self.metronome_volume.load(Ordering::Acquire))
     }
 
-    pub(crate) fn advance_if_unchanged(&self, previous: u64, position: u64) {
-        // A non-RT Seek/rollback arriving during this callback takes precedence
-        // over the callback's result calculated from an older timeline position.
-        let _ =
-            self.position
-                .compare_exchange(previous, position, Ordering::AcqRel, Ordering::Acquire);
+    /// Coherently reads position and seek identity in bounded time.
+    pub(crate) fn position_snapshot(&self) -> Option<PositionSnapshot> {
+        let version = self.position_version.load(Ordering::SeqCst);
+        if version & 1 != 0 {
+            return None;
+        }
+        let snapshot = PositionSnapshot {
+            version,
+            position: self.position.load(Ordering::SeqCst),
+            seek_epoch: self.seek_epoch.load(Ordering::SeqCst),
+        };
+        (self.position_version.load(Ordering::SeqCst) == version).then_some(snapshot)
+    }
+
+    pub(crate) fn advance_if_unchanged(&self, previous: Option<PositionSnapshot>, position: u64) {
+        let Some(previous) = previous else { return };
+        // A single CAS, not an epoch precheck followed by an unguarded store.
+        // Same-value and ABA seeks change the claim identity as well.
+        if self
+            .position_version
+            .compare_exchange(
+                previous.version,
+                previous.version.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.position.store(position, Ordering::SeqCst);
+            self.position_version
+                .store(previous.version.wrapping_add(2), Ordering::SeqCst);
+        }
     }
 
     /// One bounded read; a preempted non-RT writer never stalls the callback.
