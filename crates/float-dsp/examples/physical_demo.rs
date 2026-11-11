@@ -36,9 +36,17 @@ fn main() -> io::Result<()> {
         file.write_all(&16_u16.to_le_bytes())?;
         file.write_all(b"data")?;
         file.write_all(&bytes.to_le_bytes())?;
-        let notes = [
-            48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
-        ];
+        let notes = if id == "float.winds" {
+            // Concert-pitch breath phrase, inside all three models' ranges.
+            instrument.set_parameter("vibrato", 0.18);
+            [
+                72, 74, 76, 79, 81, 79, 76, 74, 71, 74, 77, 79, 83, 81, 77, 72,
+            ]
+        } else {
+            [
+                48, 55, 60, 64, 67, 64, 60, 55, 50, 57, 62, 65, 69, 65, 62, 57,
+            ]
+        };
         for i in 0..frames {
             if i % 24_000 == 0 && i / 24_000 < notes.len() {
                 instrument.note_on(notes[i / 24_000], 100);

@@ -15,7 +15,7 @@ Float DAWの実装を調べる開発者向けに、機能、コード、設計�
 
 | 機能 | 実装 | 設計・検証資料 |
 | --- | --- | --- |
-| 物理モデル音源 | `crates/float-dsp`、`crates/float-plugin`、`crates/float-core` | レジストリから音源とパラメータを公開し、MIDI再生とプラグイン状態の保存・復元に対応。ライブノート判定は試聴スコープの発音とリリースを含む |
+| 物理モデル音源 | `crates/float-dsp`、`crates/float-plugin`、`crates/float-core` | レジストリから音源とパラメータを公開し、MIDI再生とプラグイン状態の保存・復元に対応。Float Windsはフルート・クラリネット・アルトサックスの自励波導路、息圧・レガート・最大4声に対応。ライブノート判定は試聴スコープの発音とリリースを含む |
 | 内蔵DSPとサンプラー | `crates/float-dsp`、`crates/float-engine` | [サンプラーのゾーン](adr/0092-builtin-sampler-zone-mapping.md) |
 | CLAP、VST3、AUと子ホスト | plugin関連crateとdesktopのAdapter | [プラグインの状態と寿命](adr/0094-plugin-production-lifecycle.md)、[オフライン処理](adr/0103-native-offline-plugin-processing-modes.md) |
 | レンダー、解析、比較 | `crates/float-tools`、`crates/float-dsp` | [全曲スペクトル](adr/0100-whole-file-spectrum-analysis.md)、[検証手順](ai/agent_verification_guide.md) |
