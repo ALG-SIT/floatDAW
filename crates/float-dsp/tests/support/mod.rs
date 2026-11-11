@@ -1,6 +1,9 @@
 pub mod physical;
 
-use physical::{Case, EnvelopeCheck::Decay};
+use physical::{
+    Case,
+    EnvelopeCheck::{Decay, Sustain},
+};
 
 pub const CASES: &[Case] = &[
     Case {
@@ -124,6 +127,70 @@ pub const CASES: &[Case] = &[
         late: (3.5, 4.0),
         silence_seconds: 15.1,
         polyphony: 16,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 0,
+        notes: &[55, 67, 79, 91, 100],
+        envelope: &[
+            (55, Sustain { min: 0.8, max: 1.2 }),
+            (79, Sustain { min: 0.8, max: 1.2 }),
+            (100, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 1,
+        notes: &[48, 60, 72, 84, 88],
+        envelope: &[
+            (48, Sustain { min: 0.8, max: 1.2 }),
+            (72, Sustain { min: 0.8, max: 1.2 }),
+            (88, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 2,
+        notes: &[36, 48, 60, 72, 84],
+        envelope: &[
+            (36, Sustain { min: 0.8, max: 1.2 }),
+            (60, Sustain { min: 0.8, max: 1.2 }),
+            (84, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
+        budget: 0.30,
+        partial_target: None,
+    },
+    Case {
+        id: "float.strings",
+        model: 3,
+        notes: &[28, 40, 52, 64, 67],
+        envelope: &[
+            (28, Sustain { min: 0.8, max: 1.2 }),
+            (52, Sustain { min: 0.8, max: 1.2 }),
+            (67, Sustain { min: 0.8, max: 1.2 }),
+        ],
+        early: (0.5, 1.0),
+        late: (2.0, 2.5),
+        silence_seconds: 1.0,
+        polyphony: 8,
         budget: 0.30,
         partial_target: None,
     },
