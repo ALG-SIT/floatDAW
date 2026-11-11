@@ -102,6 +102,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
 
   let sseAbortController: AbortController | null = null;
   let sseConnected = false;
+  const sseReadyWaiters = new Set<() => void>();
 
   function dispatchToListeners(eventName: string, payload: unknown) {
     const listeners = eventListeners.get(eventName);
@@ -127,11 +128,20 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
     }
   }
 
-  function startSseStream() {
-    if (sseConnected || sseAbortController) return;
+  function startSseStream(): Promise<void> {
+    if (sseConnected) return Promise.resolve();
+    const ready = new Promise<void>(resolve => { sseReadyWaiters.add(resolve); });
+    if (sseAbortController) return ready;
 
-    sseAbortController = new AbortController();
-    const signal = sseAbortController.signal;
+    const controller = new AbortController();
+    sseAbortController = controller;
+    const signal = controller.signal;
+    signal.addEventListener("abort", () => {
+      if (sseAbortController === controller) {
+        sseAbortController = null;
+        sseConnected = false;
+      }
+    }, { once: true });
 
     const headers: Record<string, string> = {
       Accept: "text/event-stream",
@@ -149,24 +159,34 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           signal,
         });
 
+        if (signal.aborted) {
+          await response.body?.cancel();
+          return;
+        }
         if (!response.ok || !response.body) {
           throw new Error(`SSE connection failed with status ${response.status}`);
         }
 
-        sseConnected = true;
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
 
         while (!signal.aborted) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done || signal.aborted) break;
 
           buffer += decoder.decode(value, { stream: true });
           const messages = buffer.split(/\r?\n\r?\n/);
           buffer = messages.pop() ?? "";
 
           for (const message of messages) {
+            // http_events registers the subscriber before emitting this frame.
+            // Headers alone do not acknowledge that the stream is usable.
+            if (message.trim() === ": connected") {
+              sseConnected = true;
+              for (const resolve of sseReadyWaiters) resolve();
+              sseReadyWaiters.clear();
+            }
             if (!message.trim() || message.startsWith(":")) continue;
 
             const lines = message.split(/\r?\n/);
@@ -198,18 +218,24 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
             }
           }
         }
-      } catch (err) {
-        if (!signal.aborted) {
-          sseConnected = false;
-          // Retry connection after delay
-          setTimeout(connect, 1000);
-        }
+      } catch {
+        // Read failures and clean EOF both end an unexpected connection.
       } finally {
-        sseConnected = false;
+        if (sseAbortController === controller) {
+          sseConnected = false;
+          if (!signal.aborted) {
+            // Keep one controller/retry owner across attempts. A listen during
+            // backoff waits for the next connected frame instead of starting twice.
+            setTimeout(connect, 1000);
+          } else {
+            sseAbortController = null;
+          }
+        }
       }
     };
 
     void connect();
+    return ready;
   }
 
   async function invokeRpc(cmd: string, body: string, keepalive = false): Promise<unknown> {
@@ -285,7 +311,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         }
         map.set(listenerId, handlerId);
 
-        startSseStream();
+        await startSseStream();
         return listenerId;
       }
 

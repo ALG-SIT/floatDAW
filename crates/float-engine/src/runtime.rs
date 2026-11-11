@@ -700,6 +700,8 @@ impl PlaybackRuntime {
             transition: OutputTransition::default(),
             active_parameter_revision: 0,
             active_seek_epoch: 0,
+            last_loop_region: (false, 0, 0),
+            last_callback_position: 0,
             active_stop_epoch: 0,
             pending_timeline_stop_release: false,
             transport_epoch: 0,
@@ -773,6 +775,8 @@ impl PlaybackRuntime {
                 transition: OutputTransition::default(),
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
+                last_loop_region: (false, 0, 0),
+                last_callback_position: 0,
                 active_stop_epoch: 0,
                 pending_timeline_stop_release: false,
                 transport_epoch: 0,
@@ -1665,6 +1669,8 @@ pub struct RtProcessor {
     transition: OutputTransition,
     active_parameter_revision: u64,
     active_seek_epoch: u64,
+    last_loop_region: (bool, u64, u64),
+    last_callback_position: u64,
     active_stop_epoch: u64,
     // Observing a stop is not delivery: graph adoption or PDC can defer rendering.
     pending_timeline_stop_release: bool,
@@ -1763,9 +1769,12 @@ impl RtProcessor {
         }
         let playing = self.transport.playing();
         let recording = self.transport.recording();
-        let mut position = self.transport.position();
+        let position_snapshot = self.transport.position_snapshot();
+        // Keep the last coherent timeline while a non-RT seek is preempted.
+        // This callback cannot publish against that unavailable identity.
+        let mut position = position_snapshot.map_or(self.last_callback_position, |s| s.position);
         let initial_position = position;
-        let seek_epoch = self.transport.seek_epoch();
+        let seek_epoch = position_snapshot.map_or(self.active_seek_epoch, |s| s.seek_epoch);
         let stop_epoch = self.transport.stop_epoch();
         let stop_changed = stop_epoch != self.active_stop_epoch;
         if stop_changed {
@@ -1782,9 +1791,8 @@ impl RtProcessor {
             self.transition.initialized = false;
             self.active_seek_epoch = seek_epoch;
         }
-        let loop_enabled = self.transport.loop_enabled();
-        let loop_start = self.transport.loop_start();
-        let loop_end = self.transport.loop_end();
+        self.last_loop_region = self.transport.loop_region_or(self.last_loop_region);
+        let (loop_enabled, loop_start, loop_end) = self.last_loop_region;
 
         // Take adoption ownership before reading the published graph, so a Service
         // publication cannot replace it between this read and the adoption below.
@@ -2326,8 +2334,9 @@ impl RtProcessor {
             self.transition.initialized = true;
         }
 
+        self.last_callback_position = position;
         self.transport
-            .advance_if_unchanged(initial_position, position);
+            .advance_if_unchanged(position_snapshot, position);
         if let Some((transport, sample)) = self.post_render_seek_for_test.take() {
             assert!(transport.seek(sample));
         }
