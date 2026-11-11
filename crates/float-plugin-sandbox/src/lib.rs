@@ -10353,6 +10353,35 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     run_au_audio_child_with_options(path, component_id, SandboxPrepareOptions::default())
 }
 
+#[cfg(any(test, feature = "au-child"))]
+fn reset_au_timeline_epoch(
+    transport: &SandboxTransport,
+    events: &mut InputEventCollector,
+    sequence: u64,
+    epoch: u64,
+    reset: impl FnOnce() -> Result<(), String>,
+) -> Result<(), SandboxError> {
+    transport.abort_output_block_for_epoch_reset(sequence);
+    if !transport.begin_epoch_barrier() {
+        return Err(SandboxError::SharedMemory(
+            "audio publications did not quiesce for the epoch barrier".to_owned(),
+        ));
+    }
+    transport.retire_ready_inputs();
+    if let Err(error) = reset() {
+        transport.health().store(HEALTH_CRASHED, Ordering::Release);
+        return Err(SandboxError::SharedMemory(error));
+    }
+    // AudioUnitReset clears DSP history, but instruments need not release MIDI
+    // voices. The barrier retired the host's stop packet before MIDI delivery.
+    // Carry releases for actually delivered notes/sustain into the next block;
+    // the fixed-capacity collector retries any overflow without allocation.
+    events.owe_all_releases();
+    transport.complete_epoch_reset(epoch);
+    transport.end_epoch_barrier();
+    Ok(())
+}
+
 #[cfg(feature = "au-child")]
 fn run_au_processor_worker(
     transport: Pin<Box<SandboxTransport>>,
@@ -10533,20 +10562,13 @@ fn run_au_processor_worker(
             continue;
         };
         if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
-            transport.abort_output_block_for_epoch_reset(sequence);
-            if !transport.begin_epoch_barrier() {
-                return Err(SandboxError::SharedMemory(
-                    "audio publications did not quiesce for the epoch barrier".to_owned(),
-                ));
-            }
-            transport.retire_ready_inputs();
-            let reset_result = processor.reset().map_err(|error| error.to_string());
-            if let Err(error) = reset_result {
-                transport.health().store(HEALTH_CRASHED, Ordering::Release);
-                return Err(SandboxError::SharedMemory(error));
-            }
-            transport.complete_epoch_reset(transport_info.timeline_epoch);
-            transport.end_epoch_barrier();
+            reset_au_timeline_epoch(
+                &transport,
+                &mut events,
+                sequence,
+                transport_info.timeline_epoch,
+                || processor.reset().map_err(|error| error.to_string()),
+            )?;
             last_sequence = sequence;
             continue;
         }
@@ -16310,6 +16332,54 @@ mod editor_event_tests {
         assert!(!worker.producer_gap.load(Ordering::Acquire));
         assert!(!worker.producer_rebase_authorized.load(Ordering::Acquire));
         assert_eq!(publish(8, 576), 2);
+    }
+
+    #[test]
+    fn au_epoch_reset_preserves_releases_after_retiring_stop_packet() {
+        let owner = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(owner.path()).unwrap();
+        let mut events = InputEventCollector::new();
+        // These events have actually reached the instrument, unlike the stop
+        // packet below. A legal AudioUnitReset may keep their voices alive.
+        events.deliver(
+            SandboxMidiEvent {
+                sample_offset: 0,
+                data: [0x92, 60, 100],
+            },
+            0,
+        );
+        events.deliver(
+            SandboxMidiEvent {
+                sample_offset: 0,
+                data: [0xb2, 64, 127],
+            },
+            0,
+        );
+        assert!(!worker.observe_timeline_epoch(0));
+        make_input_ready(&owner, 1, 64);
+        owner.input_sequence().store(1, Ordering::Release);
+        assert!(worker.begin_output_block(1));
+        assert!(worker.observe_timeline_epoch(1));
+        reset_au_timeline_epoch(&worker, &mut events, 1, 1, || Ok(())).unwrap();
+        assert_eq!(owner.retired_input_sequence().load(Ordering::Acquire), 1);
+        make_input_ready(&owner, 2, 64);
+        let stats = events.collect_with_retired(&worker, 1, 2, false);
+        assert_eq!(stats.lost_blocks, 0);
+        assert_eq!(
+            events.midi_events(),
+            &[
+                SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xb2, 64, 0]
+                },
+                SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0x82, 60, 0]
+                },
+            ]
+        );
+        assert_eq!(events.held[2], 0);
+        assert_eq!(events.sustained, 0);
     }
 
     #[test]
