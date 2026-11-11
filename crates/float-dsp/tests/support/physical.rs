@@ -57,7 +57,17 @@ pub fn spectral_partial(samples: &[f32], rate: u32, target: f64) -> f64 {
         }
         re.hypot(im)
     };
-    let (mut lo, mut hi) = (target * 0.98, target * 1.02);
+    // A Hann spectrum has many sidelobes: ternary search over the entire
+    // +/-2% interval is not unimodal for high, inharmonic partials. Locate
+    // the main lobe on a half-bin grid before refining its position.
+    let step = f64::from(rate) / samples.len() as f64 * 0.5;
+    let first = target * 0.98;
+    let bins = ((target * 0.04) / step).ceil() as usize;
+    let best = (0..=bins)
+        .map(|i| first + i as f64 * step)
+        .max_by(|a, b| magnitude(*a).total_cmp(&magnitude(*b)))
+        .unwrap();
+    let (mut lo, mut hi) = (best - step, best + step);
     for _ in 0..24 {
         let a = lo + (hi - lo) / 3.0;
         let b = hi - (hi - lo) / 3.0;

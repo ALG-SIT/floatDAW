@@ -1682,5 +1682,5 @@ export const physicalEn = {
   "physical.float.mallets.1": "Vibraphone",
   "physical.float.mallets.2": "Glockenspiel",
   "physical.float.mallets.3": "Tubular bells",
-  "physical.float.mallets.4": "Kalimba",
+  "physical.float.mallets.4": "Kalimba (thumb piano)",
 } as const;

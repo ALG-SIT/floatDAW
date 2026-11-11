@@ -1675,5 +1675,5 @@ export const physicalJa = {
   "physical.float.mallets.1": "ビブラフォン",
   "physical.float.mallets.2": "グロッケンシュピール",
   "physical.float.mallets.3": "チューブラーベル",
-  "physical.float.mallets.4": "カリンバ",
+  "physical.float.mallets.4": "カリンバ（親指ピアノ）",
 } as const;

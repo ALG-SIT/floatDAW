@@ -59,6 +59,7 @@ instruments! {
     strings, Strings, "float.strings", "Float Bowed Strings", 8;
     winds, Winds, "float.winds", "Float Winds", 4;
     brass, Brass, "float.brass", "Float Brass", 4;
+    mallets, Mallets, "float.mallets", "Float Mallets", 24;
 }
 /// Returns the registration for an implemented instrument.
 pub fn registration(id: &str) -> Option<&'static PhysicalRegistration> {
