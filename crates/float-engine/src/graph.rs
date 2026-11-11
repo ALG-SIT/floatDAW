@@ -3153,6 +3153,7 @@ impl GraphCompiler {
                             id: clip.id,
                             timeline_start,
                             timeline_len,
+                            render_end: i64::MAX,
                             source_start,
                             source_len,
                             buffer: buffer.clone(),
@@ -7037,6 +7038,46 @@ impl CompiledGraph {
         }
         self.master_meter.capture(output);
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Bounds musical input on the private offline graph, without resetting DSP
+    /// or moving clip fades. Delayed routing and instrument releases still run.
+    pub(crate) fn set_offline_source_end(&mut self, end: i64) {
+        for track in &mut self.tracks {
+            for clip in &mut track.clips {
+                clip.render_end = end;
+            }
+            track.midi_notes.retain(|note| note.start_sample < end);
+            for note in &mut track.midi_notes {
+                note.end_sample = note.end_sample.min(end);
+            }
+            track.midi_note_off_indices = (0..track.midi_notes.len()).collect();
+            track
+                .midi_note_off_indices
+                .sort_by_key(|&index| (track.midi_notes[index].end_sample, index));
+            track.midi_events.retain(|event| event.sample < end);
+            // Release sustain as well as keys at the boundary. Otherwise a pedal
+            // held by the arrangement could sustain the instrument indefinitely.
+            if let Some(clip_id) = track
+                .midi_notes
+                .first()
+                .map(|note| note.clip_id)
+                .or_else(|| track.midi_events.first().map(|event| event.clip_id))
+            {
+                for channel in 0..16 {
+                    track.midi_events.push(CompiledMidiEvent {
+                        clip_id,
+                        sample: end,
+                        kind: MidiEventKind::ControlChange {
+                            controller: 64,
+                            value: 0,
+                        },
+                        channel,
+                        muted: AtomicBool::new(false),
+                    });
+                }
+            }
+        }
     }
 
     /// Resolves a compiled track output slot on the non-RT side.
@@ -13642,6 +13683,7 @@ struct CompiledClip {
     id: float_core::ClipId,
     timeline_start: i64,
     timeline_len: usize,
+    render_end: i64,
     source_start: usize,
     source_len: usize,
     buffer: MediaBuffer,
@@ -13919,7 +13961,7 @@ impl CompiledMidiNote {
 
 impl CompiledClip {
     fn render_sample(&self, timeline_sample: i64, offline: bool, left: &mut f32, right: &mut f32) {
-        if self.muted.load(Ordering::Acquire) {
+        if timeline_sample >= self.render_end || self.muted.load(Ordering::Acquire) {
             return;
         }
         let relative = timeline_sample.saturating_sub(self.timeline_start);
