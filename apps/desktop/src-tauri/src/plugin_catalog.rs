@@ -954,6 +954,17 @@ mod tests {
     #[test]
     #[ignore = "requires SDK-enabled scanner/host and FLOAT_SCAN_ACCEPTANCE_BUNDLE; run alone with isolated HOME/cache"]
     fn uninspected_external_project_preserves_missing_state_then_reopens_after_continuation() {
+        uninspected_external_project_state_roundtrip(false);
+    }
+
+    /// Run alone with the same real SDK fixture and private cache as the load-only case.
+    #[test]
+    #[ignore = "requires SDK-enabled scanner/host and FLOAT_SCAN_ACCEPTANCE_BUNDLE; run alone with isolated HOME/cache"]
+    fn uninspected_external_project_manual_save_preserves_state_then_reopens_after_continuation() {
+        uninspected_external_project_state_roundtrip(true);
+    }
+
+    fn uninspected_external_project_state_roundtrip(manual_save: bool) {
         let directory = tempfile::tempdir().unwrap();
         let cache = directory.path().join("vst3-cache");
         // The runner sets FLOAT_VST3_CACHE_DIR to a private empty directory.
@@ -1151,6 +1162,59 @@ mod tests {
             before,
             "missing load/autosave must not overwrite project, history, or state blobs"
         );
+        let before = if manual_save {
+            let original: serde_json::Value =
+                serde_json::from_slice(&before[Path::new("project.json")]).unwrap();
+            let original_effect = &original["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == track.as_uuid().to_string())
+                .unwrap()["chain"][0];
+            let state_hash = original_effect["state_ref"]["hash"]
+                .as_str()
+                .expect("real SDK state reference required");
+            let blob_path = PathBuf::from("blobs/plugin_state").join(state_hash);
+            let original_blob = &before[&blob_path];
+            assert!(!original_blob.is_empty(), "real SDK opaque state required");
+            assert_eq!(saved_track["plugin_health"][0]["status"], "available");
+            assert!(float_plugin::resolve_vst3_target(&descriptor.plugin_id.id).is_none());
+            assert!(manager.snapshot().status.worker_running);
+            // commands::save_project (GUI Save) calls this exact facade method after
+            // flushing editor gestures; this fixture has no open native editors.
+            assert_eq!(
+                missing.facade.save_project().unwrap(),
+                expected["revision"].as_u64().unwrap()
+            );
+            let saved = durable_files(&options.project_dir);
+            let persisted: serde_json::Value =
+                serde_json::from_slice(&saved[Path::new("project.json")]).unwrap();
+            let saved_effect = &persisted["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == track.as_uuid().to_string())
+                .unwrap()["chain"][0];
+            assert_eq!(
+                saved_effect["state_ref"], original_effect["state_ref"],
+                "manual Save must preserve the unavailable effect's state_ref"
+            );
+            assert_eq!(saved[&blob_path], *original_blob, "opaque SDK state bytes");
+            assert_eq!(persisted, original, "manual Save must preserve the song");
+            assert_eq!(
+                saved[Path::new("history.jsonl")],
+                before[Path::new("history.jsonl")]
+            );
+            let after_save = serde_json::to_value(missing.facade.query_state().unwrap()).unwrap();
+            assert_eq!(after_save["tracks"], missing_state["tracks"]);
+            assert!(float_plugin::resolve_vst3_target(&descriptor.plugin_id.id).is_none());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            // Save may update manifests/backups. Subsequent checks bind to the
+            // actual saved files, not to the pre-Save project's directory snapshot.
+            saved
+        } else {
+            before
+        };
         missing.facade.shutdown_sound_capture();
         missing.runtime.close_session().unwrap();
         drop(missing);
@@ -1170,10 +1234,37 @@ mod tests {
         );
         // Explicit user retry, through the same boot entry used by selected Hub/--project opens.
         let reopened = crate::boot::boot_runtime(&options, &prompter).unwrap();
-        let observed = serde_json::to_value(reopened.facade.query_state().unwrap()).unwrap();
+        let mut observed = serde_json::to_value(reopened.facade.query_state().unwrap()).unwrap();
         assert_eq!(observed["revision"], expected["revision"]);
-        assert_eq!(observed["tracks"], expected["tracks"]);
+        let mut expected_tracks = expected["tracks"].clone();
+        // NullBackend/native host scheduling can accumulate different underruns
+        // across sessions; this runtime counter is not saved plugin/song state.
+        // Keep health status/reason and every persistent field in the comparison.
+        for tracks in [&mut observed["tracks"], &mut expected_tracks] {
+            for track in tracks.as_array_mut().unwrap() {
+                for health in track["plugin_health"].as_array_mut().unwrap() {
+                    health.as_object_mut().unwrap().remove("underruns");
+                }
+            }
+        }
+        assert_eq!(observed["tracks"], expected_tracks);
         assert_eq!(durable_files(&options.project_dir), before);
+        if manual_save {
+            // Capture the now-available native processor again, proving the host
+            // restored the opaque state rather than merely retaining a model ref.
+            reopened.facade.save_project().unwrap();
+            let recaptured = durable_files(&options.project_dir);
+            assert_eq!(
+                recaptured[Path::new("project.json")],
+                before[Path::new("project.json")],
+                "available SDK processor must recapture the original state_ref"
+            );
+            for (path, bytes) in &before {
+                if path.starts_with("blobs/plugin_state") {
+                    assert_eq!(recaptured[path], *bytes, "restored SDK state bytes");
+                }
+            }
+        }
         assert_eq!(admission.count(), 0);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(manager.snapshot().status.scan_id, 1);
