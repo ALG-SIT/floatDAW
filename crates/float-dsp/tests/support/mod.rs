@@ -69,6 +69,14 @@ pub const CASES: &[Case] = &[
         budget: 0.50,
         partial_target: Some(upright_partial),
     },
+    // Pluck decay bounds follow the reference recordings measured with the
+    // same RMS windows (tools/pluck/meas.py): nylon E2 7.3 s, E3 5.3 s, E4 4.4 s;
+    // steel E2 10-11 s, E3 7.0 s, E4 6.4 s; electric bass 10-29 s over E1-C5;
+    // harp 32 s at E1, 13.8 s at C3, 9.8 s at B3, 5.1 s at C5, 4.4 s at B5.
+    // The first-generation bounds (2-4.5 s everywhere) described the old model.
+    // The top envelope notes are nylon E5 and harp C6: above them the measured
+    // fundamentals decay in about a second (nylon E5 1.9 s, harp B6 1.1 s), so
+    // nothing is left in the 3.5-4 s window the battery compares against.
     Case {
         id: "float.pluck",
         model: 0,
@@ -77,24 +85,12 @@ pub const CASES: &[Case] = &[
             (
                 40,
                 Decay {
-                    min: 2.00,
-                    max: 4.55,
+                    min: 5.0,
+                    max: 10.0,
                 },
             ),
-            (
-                60,
-                Decay {
-                    min: 1.84,
-                    max: 4.16,
-                },
-            ),
-            (
-                88,
-                Decay {
-                    min: 1.44,
-                    max: 4.16,
-                },
-            ),
+            (60, Decay { min: 2.5, max: 6.5 }),
+            (76, Decay { min: 0.8, max: 3.5 }),
         ],
         early: (0.5, 1.0),
         late: (3.5, 4.0),
@@ -111,24 +107,12 @@ pub const CASES: &[Case] = &[
             (
                 40,
                 Decay {
-                    min: 2.72,
-                    max: 5.72,
+                    min: 7.0,
+                    max: 14.0,
                 },
             ),
-            (
-                60,
-                Decay {
-                    min: 2.40,
-                    max: 5.20,
-                },
-            ),
-            (
-                88,
-                Decay {
-                    min: 2.1,
-                    max: 5.59,
-                },
-            ),
+            (60, Decay { min: 4.0, max: 9.0 }),
+            (88, Decay { min: 1.5, max: 5.0 }),
         ],
         early: (0.5, 1.0),
         late: (3.5, 4.0),
@@ -145,22 +129,22 @@ pub const CASES: &[Case] = &[
             (
                 28,
                 Decay {
-                    min: 2.00,
-                    max: 4.29,
+                    min: 12.0,
+                    max: 30.0,
                 },
             ),
             (
                 52,
                 Decay {
-                    min: 2.08,
-                    max: 4.55,
+                    min: 9.0,
+                    max: 20.0,
                 },
             ),
             (
                 76,
                 Decay {
-                    min: 1.84,
-                    max: 4.29,
+                    min: 3.0,
+                    max: 14.0,
                 },
             ),
         ],
@@ -176,15 +160,21 @@ pub const CASES: &[Case] = &[
         model: 3,
         notes: &[24, 36, 48, 60, 72, 84, 96],
         envelope: &[
-            (24, Decay { min: 5.0, max: 8.0 }),
+            (
+                24,
+                Decay {
+                    min: 20.0,
+                    max: 45.0,
+                },
+            ),
             (
                 60,
                 Decay {
-                    min: 4.40,
-                    max: 9.36,
+                    min: 5.5,
+                    max: 12.0,
                 },
             ),
-            (96, Decay { min: 2.3, max: 9.5 }),
+            (84, Decay { min: 1.2, max: 4.5 }),
         ],
         early: (0.5, 1.0),
         late: (3.5, 4.0),
