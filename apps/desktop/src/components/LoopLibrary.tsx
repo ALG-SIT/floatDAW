@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
-import { acousticSummary, acousticDetail, type AcousticCandidates, musicalParts, type MusicalMetadata } from "../sampleMetadata";
+import { type AcousticCandidates, loopFacts, type MusicalMetadata } from "../sampleMetadata";
+import { LoopWaveform } from "./LoopWaveform";
 import { EMPTY_LOOP_FILTERS, LoopFilterPanel, buildSampleFilters, type LoopFilterDraft } from "./LoopFilterPanel";
 import { useI18n } from "../i18n";
 import type { LoopEntry } from "../types";
@@ -31,7 +32,13 @@ export interface LoopLibraryIndexStatus {
   retry_pending: boolean;
   retry_after_seconds?: number | null;
   /** Counts against every loop in the registered folders. */
-  vectorization?: { total: number; processed: number; embedded: number; failed: number };
+  vectorization?: {
+    total: number; processed: number; embedded: number; failed: number;
+    /** Current refresh step; older backends omit it. */
+    phase?: "analyzing" | "embedding" | "tagging";
+    phase_total?: number;
+    phase_done?: number;
+  };
 }
 
 export interface SemanticLoopResult extends LoopEntry {
@@ -41,6 +48,8 @@ export interface SemanticLoopResult extends LoopEntry {
 }
 
 const PAGE_SIZE = 50;
+/** Filtered searches rank the whole index, so keep enough results to scroll through. */
+const FILTER_RESULT_LIMIT = 300;
 /** Re-run the current query this often while new loops are being vectorized. */
 const INDEXING_SEARCH_INTERVAL_MS = 10_000;
 const INDEXING_STATUS_INTERVAL_MS = 2_000;
@@ -69,22 +78,23 @@ export function LoopLibrary({
   const [filterResponse, setFilterResponse] = useState<{ key: string; results: SemanticLoopResult[] } | null>(null);
   const [filterError, setFilterError] = useState<string | null>(null);
   const [filterBusy, setFilterBusy] = useState(false);
-  const filteredResults = filterResponse?.key === filterRequestKey ? filterResponse.results : [];
+  const filterPending = hasFilters && filterResponse?.key !== filterRequestKey;
+  // While a new filtered search runs, keep showing the previous results (dimmed) instead of "no match".
+  const filteredResults = filterResponse?.results ?? [];
   // Own the structured IPC request here so old App callback clients remain unchanged.
   // Cancellation fences late results when query/filter changes or the component unmounts.
   useEffect(() => {
-    if (!hasFilters) { setFilterBusy(false); setFilterError(null); return; }
+    if (!hasFilters) { setFilterBusy(false); setFilterError(null); setFilterResponse(null); return; }
     let cancelled = false;
-    setFilterResponse(null);
     let timeout: number;
     const search = async () => {
       setFilterBusy(true);
       setFilterError(null);
       try {
-        const response = await invoke<{ results: SemanticLoopResult[] }>("search_loop_library", { query: query.trim(), limit: 100, filters });
+        const response = await invoke<{ results: SemanticLoopResult[] }>("search_loop_library", { query: query.trim(), limit: FILTER_RESULT_LIMIT, filters });
         if (!cancelled) setFilterResponse({ key: filterRequestKey, results: response.results });
       } catch {
-        if (!cancelled) { setFilterResponse(null); setFilterError(t("loopFilter.searchFailed")); }
+        if (!cancelled) { setFilterResponse({ key: filterRequestKey, results: [] }); setFilterError(t("loopFilter.searchFailed")); }
       } finally {
         if (!cancelled) {
           setFilterBusy(false);
@@ -165,13 +175,19 @@ export function LoopLibrary({
   }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults]);
   const hasSelectedSemanticResults = hasFilters || (normalizedQuery !== "" && semanticResults !== undefined);
   const selectedResults = hasFilters ? filteredResults : semanticResults;
-  const metadataById = new Map(selectedResults?.map(result => [result.id, result.analysis?.musical]));
+  const resultById = new Map(selectedResults?.map(result => [result.id, result]));
   const progress = indexStatus?.vectorization;
-  const progressPercent = progress && progress.total > 0
-    ? Math.min(100, Math.floor((progress.processed / progress.total) * 100))
-    : 0;
-  const showIndexProgress = progress !== undefined && progress.total > 0 && indexStatus?.indexing === true;
-  const showProgress = showIndexProgress || semanticSearchBusy || filterBusy;
+  const phaseTotal = progress?.phase_total ?? progress?.total ?? 0;
+  const phaseDone = Math.min(phaseTotal, progress?.phase_done ?? progress?.processed ?? 0);
+  const progressPercent = phaseTotal > 0 ? Math.min(100, Math.floor((phaseDone / phaseTotal) * 100)) : 0;
+  const showIndexProgress = progress !== undefined && phaseTotal > 0 && indexStatus?.indexing === true;
+  const indexProgressText = !progress ? "" : progress.phase === "analyzing"
+    ? t("browser.loopIndexAnalyzing", { done: phaseDone, total: phaseTotal, percent: progressPercent })
+    : progress.phase === "tagging"
+      ? t("browser.loopIndexTagging", { done: phaseDone, total: phaseTotal, percent: progressPercent })
+      : t("browser.vectorizationProgress", { processed: phaseDone, total: phaseTotal, percent: progressPercent });
+  const searching = semanticSearchBusy || filterBusy || filterPending;
+  const waitingForFirstResults = searching && (hasFilters ? filterResponse === null : filteredEntriesEmptyBeforeSearch(trimmedQuery, semanticResults));
 
   const shownCount = Math.min(visibleCount, filteredEntries.length);
   const hasMore = shownCount < filteredEntries.length;
@@ -220,14 +236,9 @@ export function LoopLibrary({
 
   return (
     <div className="loop-library-shell">
-      {showProgress && <div className="loop-library-progress" role="status" aria-live="polite">
-        <span>{showIndexProgress && progress
-          ? t("browser.vectorizationProgress", { processed: progress.processed, total: progress.total, percent: progressPercent })
-          : t("browser.searchingLoops")}</span>
-        {showIndexProgress && progress
-          ? <progress max={progress.total} value={progress.processed} aria-label={t("browser.vectorizationLabel")} />
-          : <progress aria-label={t("browser.searchingLoops")} />}
-        {showIndexProgress && progress && progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
+      {showIndexProgress && <div className="loop-library-progress" role="status" aria-live="polite">
+        <span>{indexProgressText}</span>
+        <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />
       </div>}
       <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError} />
       {filterError && <small className="loop-library-filter-error" role="alert">{filterError}</small>}
@@ -236,61 +247,76 @@ export function LoopLibrary({
         className="loop-library"
         role="region"
         aria-label={t("browser.loopLibrary")}
-        aria-busy={semanticSearchBusy || filterBusy || refreshIndexBusy}
+        aria-busy={searching || refreshIndexBusy}
         tabIndex={0}
       >
-        {!hasFilters && trimmedQuery && semanticSearchNotice && <small className="loop-library-search-notice" role="status">{semanticSearchNotice}</small>}
+        {(hasSelectedSemanticResults || trimmedQuery || entries.length > 0) && <div className="loop-library-summary" role="status" aria-live="polite">
+          {searching
+            ? <span className="loop-library-searching"><span className="loop-library-spinner" aria-hidden="true" />{t("browser.searchingLoops")}</span>
+            : <span>{t("browser.loopResultCount", { count: filteredEntries.length })}</span>}
+          {!hasFilters && trimmedQuery && semanticSearchNotice && <small className="loop-library-search-notice">{semanticSearchNotice}</small>}
+        </div>}
         {entries.length === 0 && !hasSelectedSemanticResults ? (
           <p className="loop-library-empty">
             {t("browser.manageFoldersInSettings")}
           </p>
         ) : filteredEntries.length === 0 ? (
-          <p className="loop-library-empty loop-library-no-match">
+          waitingForFirstResults ? null : <p className="loop-library-empty loop-library-no-match">
             {t("browser.noMatches")}
           </p>
         ) : (
-          <>
-            {filteredEntries.slice(0, shownCount).map((loop) => (
-              <article key={loop.id} className="loop-entry">
-                <button
-                  type="button"
-                  aria-label={t("browser.previewLoop", { name: loop.name })}
-                  onClick={() => onPreview(loop.path)}
-                >
-                  <Icon name={playingPreview === loop.path ? "stop" : "play"} />
-                </button>
-                <span title={loop.path}>
-                  <strong>{loop.name}</strong>
-                  <small>{(hasSelectedSemanticResults ? selectedResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
-                  {(() => {
-                    const metadata = metadataById.get(loop.id);
-                    if (!metadata) return null;
-                    return <small className="loop-entry-musical" title={t("loopMeta.estimatedTitle", { basis: `${metadata.sample_kind.basis} · ${metadata.key_basis}` })}>
-                      <span className="loop-entry-estimate-label">{t("loopMeta.estimatedLabel")}</span>
-                      {musicalParts(t, metadata).map((part, index) => <span key={index} className="loop-entry-estimate">{part}</span>)}
-                    </small>;
-                  })()}
-                  {hasSelectedSemanticResults && (() => { const tag = selectedResults?.find(result => result.id === loop.id)?.analysis?.acoustic_candidates; return <small className="loop-entry-acoustic" title={acousticDetail(t, tag)}><span className="loop-entry-estimate-label">{t("loopMeta.estimatedLabel")}</span> {acousticSummary(t, tag)}</small>; })()}
-                </span>
-                <button
-                  type="button"
-                  aria-label={t("browser.addLoop", { name: loop.name })}
-                  onClick={() => onImport(loop.path)}
-                >
-                  <Icon name="plus" />
-                </button>
-              </article>
-            ))}
+          <div className={`loop-library-results${searching ? " is-stale" : ""}`}>
+            {filteredEntries.slice(0, shownCount).map((loop) => {
+              const result = resultById.get(loop.id);
+              const facts = loopFacts(t, result?.analysis?.musical, result?.analysis?.acoustic_candidates);
+              const playing = playingPreview === loop.path;
+              return (
+                <article key={loop.id} className={`loop-entry${playing ? " is-playing" : ""}`}>
+                  <button
+                    type="button"
+                    className="loop-entry-play"
+                    aria-label={t("browser.previewLoop", { name: loop.name })}
+                    aria-pressed={playing}
+                    onClick={() => onPreview(loop.path)}
+                  >
+                    <Icon name={playing ? "stop" : "play"} />
+                  </button>
+                  <div className="loop-entry-body">
+                    <strong className="loop-entry-name" title={loop.path}>{loop.name}</strong>
+                    <LoopWaveform path={loop.path} playing={playing} label={t("browser.loopWaveform", { name: loop.name })} onActivate={() => onPreview(loop.path)} />
+                    {result?.analysis?.description && <small className="loop-entry-description">{result.analysis.description}</small>}
+                    {facts.length > 0
+                      ? <div className="loop-entry-facts">
+                        {facts.map(fact => <span key={fact.kind} className={`loop-entry-fact is-${fact.kind}${fact.stated ? " is-stated" : ""}`} title={fact.title}>{fact.text}</span>)}
+                      </div>
+                      : loop.tags.length > 0 && <small className="loop-entry-tags">{loop.tags.slice(0, 4).join(" · ")}</small>}
+                  </div>
+                  <button
+                    type="button"
+                    className="loop-entry-add"
+                    aria-label={t("browser.addLoop", { name: loop.name })}
+                    onClick={() => onImport(loop.path)}
+                  >
+                    <Icon name="plus" />
+                  </button>
+                </article>
+              );
+            })}
             <p className="loop-library-load-status" role="status" aria-live="polite">
               {hasMore
                 ? t("browser.loopShowingCount", { shown: shownCount, total: filteredEntries.length })
                 : t("browser.loopAllLoaded", { count: filteredEntries.length })}
             </p>
-          </>
+          </div>
         )}
       </div>
     </div>
   );
+}
+
+/** True when a text query has no ranked results yet, so an empty list means "still searching". */
+function filteredEntriesEmptyBeforeSearch(query: string, semanticResults: SemanticLoopResult[] | undefined) {
+  return query !== "" && semanticResults === undefined;
 }
 
 export default LoopLibrary;

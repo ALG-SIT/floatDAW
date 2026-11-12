@@ -1,8 +1,9 @@
 /* Partner uses the DAW surface tokens in both light and dark themes. */
 .partner-panel .partner-heading { padding: 12px 12px 8px; border-bottom: 0; }
 #context-panel-partner .partner-heading h2 { font-size: 18px; line-height: 1.4; font-weight: 650; }
-.partner-backend { display: flex; align-items: center; min-width: 0; max-width: 42%; }
-.partner-backend select { width: 100%; min-width: 0; height: 34px; border: 1px solid var(--line); border-radius: 8px; padding: 0 24px 0 8px; background-color: var(--surface-1); font: inherit; }
+/* Size to the chosen backend name ("Built-in Partner" was clipped at 42%) but never crowd out the title. */
+.partner-backend { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 62%; }
+.partner-backend select { width: auto; max-width: 100%; min-width: 0; height: 34px; border: 1px solid var(--line); border-radius: 8px; padding: 0 24px 0 8px; background-color: var(--surface-1); font: inherit; }
 .acp-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; color: var(--text-primary); font-size: 14px; line-height: 1.6; }
 .acp-panel[hidden], .partner-panel[hidden] { display: none; }
 .acp-panel button, .acp-panel select { min-height: 34px; font: inherit; }
@@ -92,6 +93,10 @@
 .partner-panel .partner-activity-chevron { display: inline-flex; align-items: center; justify-content: center; width: 14px; flex: 0 0 14px; transform: rotate(-90deg); transition: transform 120ms ease; }
 .partner-panel .partner-activity-thinking-toggle[aria-expanded="true"] .partner-activity-chevron { transform: rotate(0deg); }
 .partner-panel .partner-activity-list > .partner-activity-narration { padding: 2px 0 16px 24px; overflow-wrap: anywhere; }
+.partner-panel .partner-activity-list.is-prose-only > .partner-activity-narration,
+.partner-panel .partner-activity-list > .partner-activity-narration.is-answer { padding-left: 0; }
+.partner-panel .partner-activity-list.is-prose-only > li::before,
+.partner-panel .partner-activity-list > li:has(+ .is-answer)::before { content: none; }
 .partner-panel .partner-activity-list > li:last-child { padding-bottom: 0; }
 @media (prefers-reduced-motion: reduce) { .partner-panel .partner-activity-chevron { transition: none; } }
 .partner-panel .partner-activity-mark { width: 14px; height: 28px; color: var(--draft-accent); }

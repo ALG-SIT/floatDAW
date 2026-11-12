@@ -31,11 +31,12 @@ test("musical filters browse empty text and show uncertain candidates", async ({
   await openLoopBrowser(page);
   await page.locator(".loop-filter-toggle").click();
   await page.getByRole("group", { name: "Type" }).getByRole("button", { name: "Loop", exact: true }).click();
-  await expect(page.locator(".loop-entry-musical .loop-entry-estimate")).toHaveText(["Loop?", "120.0 / 60.0 BPM?", "Key unknown"]);
-  expect(await page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { sample_kind: "loop" } });
+  // Only known facts are listed; DSP estimates keep their "?" and an unknown key is omitted.
+  await expect(page.locator(".loop-entry-fact")).toHaveText(["120 BPM?", "Loop?"]);
+  expect(await page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop" } });
   await page.getByLabel("Key tonic", { exact: true }).selectOption("0");
-  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { sample_kind: "loop", key_tonic: 0 } });
-  await expect(page.locator(".loop-entry-musical")).toHaveCSS("white-space", "normal");
+  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop", key_tonic: 0 } });
+  await expect(page.locator(".loop-entry-facts")).toHaveCSS("flex-wrap", "wrap");
   await page.locator(".loop-filter-toggle").click();
   await expect(page.getByRole("button", { name: "Remove filter: Loop" })).toBeVisible();
   const screenshot = testInfo.outputPath("musical-filters.png");
@@ -69,16 +70,19 @@ test("acoustic candidate filters disclose source and never display probabilities
   await page.locator(".loop-filter-toggle").click();
   await page.getByLabel("Genre", { exact: true }).selectOption("jazz");
   await expect(page.locator(".loop-filter-hint")).toHaveAttribute("title", /audio-embedding/);
-  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { genre: "jazz" } });
-  await expect(page.locator(".loop-entry-acoustic")).toContainText("Estimated Genre: Jazz · Mood: Calm");
-  await expect(page.locator(".loop-entry-acoustic")).not.toContainText("%");
-  await expect(page.locator(".loop-entry-acoustic")).toHaveCSS("white-space", "normal");
-  await expect(page.locator(".loop-entry-acoustic")).toHaveAttribute("title", /similarity 0.618.*uncalibrated/);
+  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { genre: "jazz" } });
+  const sound = page.locator(".loop-entry-fact.is-sound");
+  await expect(sound).toHaveText("Jazz · Calm");
+  await expect(sound).not.toContainText("%");
+  await expect(sound).not.toHaveClass(/is-stated/);
+  await expect(sound).toHaveAttribute("title", /similarity 0.618.*uncalibrated/);
   const screenshot = testInfo.outputPath("acoustic-candidates.png");
   await page.screenshot({ path: screenshot });
   await testInfo.attach("acoustic-candidates", { path: screenshot, contentType: "image/png" });
   await page.getByLabel("Genre", { exact: true }).selectOption("unknown");
-  await expect(page.locator(".loop-entry-acoustic")).toContainText("Genre and mood unknown");
+  // Unknown candidates are omitted rather than repeated on every row.
+  await expect(page.locator(".loop-entry-fact.is-sound")).toHaveCount(0);
+  await expect(page.locator(".loop-entry")).toHaveCount(1);
 });
 
 async function installDeferredFolderAddFixture(page: Page) {
@@ -1128,7 +1132,8 @@ test("loop sound analysis progress unmounts and reclaims layout after vectorizat
   const bar = progress.getByRole("progressbar", { name: "Loop sound analysis progress" });
   await expect(bar).toHaveAttribute("value", "4");
   await expect(bar).toHaveAttribute("max", "10");
-  await expect(progress.getByText("1 files could not be analyzed and are found by name only.", { exact: true })).toBeVisible();
+  // Unreadable files stay searchable by name; they are not announced as a warning.
+  await expect(page.getByText("could not be analyzed", { exact: false })).toHaveCount(0);
   const listBefore = (await page.locator(".loop-library").boundingBox())!;
 
   await page.evaluate(() => (window as Window & { __finishLoopAnalysis: () => void }).__finishLoopAnalysis());

@@ -16,8 +16,9 @@ export interface MusicalMetadata {
   analyzer_version: number;
   source: "estimated";
   sample_kind: { value: SampleKind; basis: string; confidence: "tentative" | "unknown" };
-  tempo_candidates: { bpm: number; relation: string; periodicity: number; source: "estimated" }[];
-  key_candidates: { tonic: number; mode: string; correlation: number; source: "estimated" }[];
+  /** `filename` candidates were stated in the file or folder name; `estimated` ones come from DSP. */
+  tempo_candidates: { bpm: number; relation: string; periodicity: number; source: "estimated" | "filename" }[];
+  key_candidates: { tonic: number; mode: string; correlation: number; source: "estimated" | "filename" }[];
   key_basis: string;
   analyzed_seconds: number;
   truncated: boolean;
@@ -82,4 +83,44 @@ export function musicalParts(t: Translate, metadata: MusicalMetadata): string[] 
 
 export function musicalSummary(t: Translate, metadata: MusicalMetadata): string {
   return musicalParts(t, metadata).join(" · ");
+}
+
+/** One compact fact on a loop result row. `stated` facts came from the file name. */
+export interface LoopFact { kind: "bpm" | "key" | "type" | "sound"; text: string; stated: boolean; title?: string }
+
+const SHORT_KEY_NAMES = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+
+/**
+ * Facts worth scanning in a result list: only what is known, best candidate first.
+ * Unknown values are omitted instead of repeated as "unknown" on every row.
+ */
+export function loopFacts(t: Translate, metadata?: MusicalMetadata, acoustic?: AcousticCandidates | null): LoopFact[] {
+  const facts: LoopFact[] = [];
+  const tempo = metadata?.tempo_candidates[0];
+  if (tempo) {
+    const stated = tempo.source === "filename";
+    const bpm = Math.abs(tempo.bpm - Math.round(tempo.bpm)) < 0.05 ? String(Math.round(tempo.bpm)) : tempo.bpm.toFixed(1);
+    facts.push({ kind: "bpm", text: stated ? `${bpm} BPM` : t("loopMeta.bpm", { bpm }), stated, title: metadata!.tempo_candidates.map(c => `${c.bpm.toFixed(1)} BPM (${c.source})`).join(" · ") });
+  }
+  const key = metadata?.key_candidates[0];
+  if (key) {
+    const stated = key.source === "filename";
+    const tonic = SHORT_KEY_NAMES[key.tonic] ?? "?";
+    const text = key.mode === "major" ? t("loopMeta.keyMajor", { tonic }) : key.mode === "minor" ? t("loopMeta.keyMinor", { tonic }) : `${tonic} ${key.mode}`;
+    facts.push({ kind: "key", text: stated ? text : `${text}?`, stated, title: metadata!.key_basis });
+  }
+  const kind = metadata?.sample_kind;
+  if (kind && kind.value !== "unknown") {
+    const stated = kind.basis === "filename";
+    const text = kind.value === "loop" ? t("loopMeta.kindLoop") : t("loopMeta.kindOneshot");
+    facts.push({ kind: "type", text: stated ? text.replace(/[?？]$/, "") : text, stated, title: kind.basis });
+  }
+  if (acoustic?.status === "candidate" && acoustic.source === "audio_embedding") {
+    const best = [
+      ...acoustic.genre.slice(0, 1).map(c => candidateLabel(t, "genre", c.label)),
+      ...acoustic.mood.slice(0, 1).map(c => candidateLabel(t, "mood", c.label)),
+    ];
+    if (best.length) facts.push({ kind: "sound", text: best.join(" · "), stated: false, title: acousticDetail(t, acoustic) });
+  }
+  return facts;
 }

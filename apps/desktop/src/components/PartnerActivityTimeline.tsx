@@ -87,14 +87,18 @@ export default function PartnerActivityTimeline({ activity }: { activity: Partne
   const { entries } = activity;
   if (entries.length === 0) return null;
   const announcement = latestAnnouncement(entries);
+  // Plain prose has no step marks to line up with, so it starts at the message edge.
+  const proseOnly = entries.every(entry => entry.kind === "narration");
+  // The closing prose is the answer itself; it reads from the message edge, not inside the step rail.
+  const answerId = entries.at(-1)?.kind === "narration" ? entries.at(-1)!.id : null;
   return (
     <div className="partner-activity">
-      <ol className="partner-activity-list" aria-label={t("partner.activityTimeline")}>
+      <ol className={`partner-activity-list${proseOnly ? " is-prose-only" : ""}`} aria-label={t("partner.activityTimeline")}>
         {entries.map((entry) => {
           if (entry.kind === "thinking") return <ThinkingBlock key={entry.id} entry={entry} />;
           if (entry.kind === "narration") {
             return (
-              <li key={entry.id} className={`partner-activity-narration${entry.streaming ? " is-streaming" : ""}`}>
+              <li key={entry.id} className={`partner-activity-narration${entry.streaming ? " is-streaming" : ""}${entry.id === answerId ? " is-answer" : ""}`}>
                 <MarkdownMessage>{entry.text}</MarkdownMessage>
               </li>
             );

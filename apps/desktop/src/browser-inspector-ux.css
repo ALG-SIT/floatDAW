@@ -14,7 +14,9 @@
 .browser-pane .search-field:focus-within { border-color: var(--mint); box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint) 22%, transparent); }
 .browser-pane .search-field input { appearance: none; background: transparent; }
 .browser-pane .search-field input::-webkit-search-cancel-button { appearance: none; }
-.browser-pane .browser-search-clear { display: grid; place-items: center; min-width: 26px; min-height: 26px; padding: 2px; border: 0; background: transparent; }
+/* The clear button must fit the field's content box: a taller button grew the grid row and pushed the typed text down. */
+.browser-pane .search-field { align-content: center; }
+.browser-pane .browser-search-clear { display: grid; place-items: center; width: 22px; height: 22px; min-width: 22px; min-height: 0; margin: -2px -3px -2px 0; padding: 0; border: 0; border-radius: 4px; background: transparent; }
 .browser-pane .loop-library { max-height: none; overflow: visible; }
 .browser-folder-add { display: flex; align-items: center; gap: 6px; margin: 0 5px 8px; }
 .browser-pane .browser-tabs { display: flex; flex: 0 0 auto; gap: 4px; margin: 0 0 8px; }

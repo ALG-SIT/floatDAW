@@ -161,3 +161,10 @@
 .settings-library-folders .loop-library-folder-row { display: flex; align-items: center; gap: 8px; }
 .settings-library-folders .loop-library-folder-row > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .settings-library-folders .loop-library-folder-row > button { flex: 0 0 auto; }
+
+.settings-loop-analysis { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.settings-loop-analysis > small { color: var(--text-secondary); line-height: 1.45; }
+.settings-loop-analysis-status { font-size: 11px; font-variant-numeric: tabular-nums; }
+.settings-loop-analysis > progress { width: 100%; height: 4px; accent-color: var(--accent); }
+.settings-loop-analysis > button { justify-self: start; }
+.settings-loop-analysis-error { color: var(--danger); }

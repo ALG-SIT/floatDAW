@@ -1302,6 +1302,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     setLoopIndexStatus(status);
     return status;
   }, []);
+  const reanalyzeLoops = useCallback(async () => {
+    await invoke("reanalyze_loop_library");
+    await pollLoopIndexStatus();
+  }, [pollLoopIndexStatus]);
   const searchLoops = useCallback((query: string) => {
     const normalizedQuery = query.trim();
     if (!normalizedQuery) return;
@@ -4188,7 +4192,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <details className="musical-typing-view-menu"><summary>{t("musicalTyping.view")}</summary><button onClick={event => { setMusicalTypingOpen(open => !open); event.currentTarget.closest("details")?.removeAttribute("open"); }}>{t("musicalTyping.title")} · ⌘/Ctrl ⇧ K</button></details>
             <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
             <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
             <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>
@@ -4433,7 +4436,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   : loopIndexStatus?.retry_pending && loopIndexStatus.last_error
                     ? t("browser.semanticRetryingFallback")
                     : !loopSearch.semantic_available
-                    ? t(loopSearch.index?.indexing ? "browser.searchingLoops" : "browser.semanticUnavailable")
+                    ? loopSearch.index?.indexing ? undefined : t("browser.semanticUnavailable")
                     : undefined
                 : loopIndexRefreshFailed
                   ? t("browser.loopIndexRefreshFailed")
@@ -5461,6 +5464,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           onChangePartnerBackend={setPartnerBackend as (backend: PartnerBackend) => void}
           onAddLoopFolder={() => void addLoopFolder()}
           onRemoveLoopFolder={folder => void removeLoopFolder(folder)}
+          loopIndexStatus={loopIndexStatus}
+          onPollLoopIndex={pollLoopIndexStatus}
+          onReanalyzeLoops={reanalyzeLoops}
           outputDevices={outputDevices}
           inputDevices={inputDevices}
           actualSampleRate={backend?.actual_sample_rate ?? null}

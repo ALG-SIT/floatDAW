@@ -74,6 +74,7 @@ const READ_ONLY_AGENT_METHODS: &[&str] = &[
     "get_loop_library_index_status",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
+    "reanalyze_loop_library",
     "capture_status",
     "analyze_audio_file",
 ];
@@ -663,6 +664,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             ),
             loop_index_refresh_description(),
             description::<EmptyArgs>(
+                "reanalyze_loop_library",
+                "Queue full background re-analysis of the local loop library.",
+            ),
+            description::<EmptyArgs>(
                 "start_plugin_scan",
                 "Start the app-wide isolated plug-in discovery scan.",
             ),
@@ -932,6 +937,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             "refresh_loop_library_index" => {
                 let _: EmptyArgs = decode(params)?;
                 Ok(crate::loop_search::request_refresh(&self.config_dir, true))
+            }
+            "reanalyze_loop_library" => {
+                let _: EmptyArgs = decode(params)?;
+                Ok(crate::loop_search::request_reanalysis(&self.config_dir))
             }
             "analyze_audio_file" => {
                 let args: AnalyzeAudioFileArgs = decode(params)?;

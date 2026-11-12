@@ -90,6 +90,7 @@ fn allowed(name: &str) -> bool {
             | "get_loop_library_index_status"
             | "inspect_loop_library_item"
             | "refresh_loop_library_index"
+            | "reanalyze_loop_library"
             | "get_plugin_catalog"
             | "get_plugin_scan_status"
             | "open_plugin_editor"

@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Independent of index storage and embedding model versions.
-pub const ANALYZER_VERSION: u32 = 1;
+pub const ANALYZER_VERSION: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyMode {
@@ -67,6 +67,163 @@ impl MusicalMetadata {
             key_basis: basis.into(),
             analyzed_seconds: 0.0,
             truncated: false,
+        }
+    }
+}
+
+static LIBRARY_ROOTS: std::sync::RwLock<Vec<std::path::PathBuf>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Registers the user's loop folders. Their own names (and everything above
+/// them, e.g. "Other Loops") describe the collection, not each file, so path
+/// metadata is read only from components below a registered root.
+pub(crate) fn set_library_roots(roots: impl IntoIterator<Item = std::path::PathBuf>) {
+    let mut expanded = Vec::new();
+    for root in roots {
+        if let Ok(canonical) = root.canonicalize()
+            && canonical != root
+        {
+            expanded.push(canonical);
+        }
+        expanded.push(root);
+    }
+    if let Ok(mut current) = LIBRARY_ROOTS.write() {
+        *current = expanded;
+    }
+}
+
+fn path_below_library_root(path: &std::path::Path) -> std::path::PathBuf {
+    LIBRARY_ROOTS
+        .read()
+        .ok()
+        .and_then(|roots| {
+            roots
+                .iter()
+                .filter_map(|root| path.strip_prefix(root).ok())
+                .filter(|relative| relative.components().next().is_some())
+                .min_by_key(|relative| relative.components().count())
+                .map(std::path::Path::to_path_buf)
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Adds path-stated metadata ahead of DSP estimates. Scores for filename
+/// candidates are sentinels, not measurements or probabilities.
+pub(crate) fn apply_path_metadata(m: &mut MusicalMetadata, path: &std::path::Path) {
+    let path = &path_below_library_root(path);
+    use std::sync::OnceLock;
+    static TEMPO: OnceLock<regex::Regex> = OnceLock::new();
+    static KEY: OnceLock<regex::Regex> = OnceLock::new();
+    let tempo = TEMPO.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:^|[^a-z0-9])(?:(\d{2,3})[ _-]*bpm|bpm[ _-]*(\d{2,3}))(?:$|[^a-z0-9])",
+        )
+        .unwrap()
+    });
+    let key = KEY.get_or_init(|| regex::Regex::new(r"(?i)(?:^|[ _\-\.()])([a-g])([#b]?)(?:[ _\-\.()]*)(minor|major|min|maj|m)(?:$|[ _\-\.()])").unwrap());
+    let components = path
+        .components()
+        .rev()
+        .filter_map(|c| c.as_os_str().to_str())
+        .enumerate()
+        .map(|(i, s)| {
+            if i == 0 {
+                std::path::Path::new(s)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(s)
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>();
+    for component in &components {
+        if let Some(bpm) = tempo
+            .captures_iter(component)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+            .filter_map(|n| n.as_str().parse::<f64>().ok())
+            .find(|b| (40.0..=300.0).contains(b))
+        {
+            m.tempo_candidates.retain(|c| (c.bpm - bpm).abs() > 1.5);
+            m.tempo_candidates.insert(
+                0,
+                TempoCandidate {
+                    bpm,
+                    relation: "stated".into(),
+                    periodicity: 1.0,
+                    source: "filename".into(),
+                },
+            );
+            break;
+        }
+    }
+    for component in &components {
+        if let Some(c) = key.captures(component) {
+            let base: i32 = match c[1].to_ascii_lowercase().as_str() {
+                "c" => 0,
+                "d" => 2,
+                "e" => 4,
+                "f" => 5,
+                "g" => 7,
+                "a" => 9,
+                _ => 11,
+            };
+            let accidental = match c[2].to_ascii_lowercase().as_str() {
+                "#" => 1,
+                "b" => -1,
+                _ => 0,
+            };
+            let tonic = (base + accidental).rem_euclid(12) as u8;
+            let mode = if c[3].to_ascii_lowercase().starts_with("maj") {
+                KeyMode::Major
+            } else {
+                KeyMode::Minor
+            };
+            m.key_candidates
+                .retain(|k| k.tonic != tonic || k.mode != mode);
+            m.key_candidates.insert(
+                0,
+                KeyCandidate {
+                    tonic,
+                    mode,
+                    correlation: 1.0,
+                    source: "filename".into(),
+                },
+            );
+            m.key_basis = "filename".into();
+            break;
+        }
+    }
+    if m.sample_kind.value == SampleKind::Unknown {
+        for component in &components {
+            let tokens = component
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>();
+            let one = tokens.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "oneshot" | "oneshots" | "hit" | "hits" | "shot" | "shots"
+                )
+            }) || tokens
+                .windows(2)
+                .any(|w| w[0] == "one" && matches!(w[1].as_str(), "shot" | "shots"));
+            let is_loop = tokens
+                .iter()
+                .any(|s| matches!(s.as_str(), "loop" | "loops"));
+            if one || is_loop {
+                m.sample_kind = KindEstimate {
+                    value: if one {
+                        SampleKind::Oneshot
+                    } else {
+                        SampleKind::Loop
+                    },
+                    basis: "filename".into(),
+                    confidence: "tentative".into(),
+                };
+                break;
+            }
         }
     }
 }
@@ -385,6 +542,55 @@ mod tests {
         );
         assert!(f.unwrap().validate().is_ok());
     }
+    #[test]
+    fn stated_filename_metadata_is_searchable() {
+        let mut m = MusicalMetadata::unknown("test");
+        apply_path_metadata(
+            &mut m,
+            std::path::Path::new("/Piano Loops/01_ASTRO_808_Dm_138bpm.wav"),
+        );
+        assert_eq!(m.tempo_candidates[0].bpm, 138.0);
+        assert_eq!(m.key_candidates[0].tonic, 2);
+        assert_eq!(m.key_candidates[0].mode, KeyMode::Minor);
+        assert_eq!(m.sample_kind.value, SampleKind::Loop);
+    }
+    #[test]
+    fn path_metadata_variants_and_negative_names() {
+        for (name, bpm, tonic, mode) in [
+            (
+                "Cymatics - Pop Piano 1 - 100 BPM D# Maj.wav",
+                100.0,
+                3,
+                KeyMode::Major,
+            ),
+            ("bpm138_Ebm.wav", 138.0, 3, KeyMode::Minor),
+            ("138_BPM_F#min.wav", 138.0, 6, KeyMode::Minor),
+            ("138-bpm_Bb Major.wav", 138.0, 10, KeyMode::Major),
+        ] {
+            let mut m = MusicalMetadata::unknown("test");
+            apply_path_metadata(&mut m, std::path::Path::new(name));
+            assert_eq!(m.tempo_candidates[0].bpm, bpm, "{name}");
+            assert_eq!(
+                (m.key_candidates[0].tonic, m.key_candidates[0].mode),
+                (tonic, mode),
+                "{name}"
+            );
+        }
+        for name in [
+            "Kick 01.wav",
+            "Track 2024.wav",
+            "Bass E.wav",
+            "A Day.wav",
+            "Dm7.wav",
+        ] {
+            let mut m = MusicalMetadata::unknown("test");
+            apply_path_metadata(&mut m, std::path::Path::new(name));
+            assert!(
+                m.key_candidates.is_empty() && m.tempo_candidates.is_empty(),
+                "{name}: {m:?}"
+            );
+        }
+    }
     const RATE: u32 = 11025;
     fn clicks(bpm: f64, seconds: f64) -> Vec<f32> {
         let mut x = vec![0.0; (seconds * RATE as f64) as usize];
@@ -525,5 +731,19 @@ mod tests {
             m.key_candidates.is_empty(),
             "percussion must not claim a key: {m:?}"
         );
+    }
+
+    #[test]
+    fn registered_folder_names_do_not_label_every_file() {
+        let root = std::path::PathBuf::from("/zz-test-library/Other Loops 120 BPM");
+        set_library_roots([root.clone()]);
+        let mut plain = MusicalMetadata::unknown("none");
+        apply_path_metadata(&mut plain, &root.join("Pack/Kick 01.wav"));
+        let mut nested = MusicalMetadata::unknown("none");
+        apply_path_metadata(&mut nested, &root.join("Pack/Drum Loops/Kick 01.wav"));
+        set_library_roots(Vec::new());
+        assert_eq!(plain.sample_kind.value, SampleKind::Unknown);
+        assert!(plain.tempo_candidates.is_empty());
+        assert_eq!(nested.sample_kind.value, SampleKind::Loop);
     }
 }

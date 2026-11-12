@@ -189,6 +189,25 @@ describe("SettingsModal", () => {
     expect(html).toContain("Remove folder");
     expect(html).not.toContain("loop-library-folders");
 
+    const analysisHtml = renderServerString("ja", {
+      settings: { ...settings, library: { loop_folders: ["/Volumes/Samples/Loops"] } },
+      initialTab: "library",
+      loopIndexStatus: { indexing: true, total: 10, embedded: 4, last_error: null, retry_pending: false, vectorization: { total: 10, processed: 3, embedded: 4, failed: 0, phase: "analyzing", phase_total: 10, phase_done: 3 } },
+      onReanalyzeLoops: async () => undefined,
+    });
+    expect(analysisHtml).toContain("ループの解析");
+    expect(analysisHtml).toContain("ループを解析中: 3 / 10（30%）");
+    // A running analysis cannot be restarted until it finishes.
+    expect(analysisHtml).toMatch(/<button type="button" disabled="">解析中…<\/button>/);
+    const idleHtml = renderServerString("ja", {
+      settings: { ...settings, library: { loop_folders: ["/Volumes/Samples/Loops"] } },
+      initialTab: "library",
+      loopIndexStatus: { indexing: false, total: 10, embedded: 9, last_error: null, retry_pending: false },
+      onReanalyzeLoops: async () => undefined,
+    });
+    expect(idleHtml).toContain("10件中9件を解析済み");
+    expect(idleHtml).toMatch(/<button type="button">ループを再解析<\/button>/);
+
     const acpHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "claude" });
     expect(acpHtml).toContain("settings-acp-backend");
     expect(acpHtml).toContain('value="claude" selected');

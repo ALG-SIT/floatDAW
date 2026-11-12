@@ -41,6 +41,7 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "get_loop_library_index_status",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
+    "reanalyze_loop_library",
     "load_plugin_sound",
 ];
 
@@ -102,6 +103,7 @@ const DRAFT_SAFE_OPERATIONS: &[&str] = &[
     // Refreshes only the derived, app-owned loop index; it never edits project
     // state or the user's source audio files.
     "refresh_loop_library_index",
+    "reanalyze_loop_library",
     // Searches and inspects the configured library without changing the
     // current project or its source files.
     "search_loop_library",

@@ -39,6 +39,7 @@ pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
 mod loop_search;
+mod loop_waveform;
 #[cfg(target_os = "macos")]
 mod macos_terminate;
 mod native_plugin_editors;
@@ -1766,6 +1767,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::get_loop_library_index_status,
         commands::inspect_loop_library_item,
         commands::refresh_loop_library_index,
+        commands::reanalyze_loop_library,
+        commands::get_loop_waveform,
         commands::apply_batch,
         commands::duplicate_tracks,
         commands::preview_track_param,
@@ -1893,6 +1896,8 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::get_loop_library_index_status,
         commands::inspect_loop_library_item,
         commands::refresh_loop_library_index,
+        commands::reanalyze_loop_library,
+        commands::get_loop_waveform,
         commands::apply_batch,
         commands::duplicate_tracks,
         commands::preview_track_param,

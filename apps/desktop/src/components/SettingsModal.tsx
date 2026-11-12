@@ -19,6 +19,7 @@ import {
   writeSnapMode,
 } from "../editorPreferences";
 import "./settings-modal.css";
+import type { LoopLibraryIndexStatus } from "./LoopLibrary";
 
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
@@ -52,6 +53,10 @@ export interface SettingsModalProps {
   onPluginScanStarted?: () => void;
   onAddLoopFolder?: () => void;
   onRemoveLoopFolder?: (folder: string) => void;
+  /** Shared loop index status; the dialog refreshes it while the Loop library tab is open. */
+  loopIndexStatus?: LoopLibraryIndexStatus | null;
+  onPollLoopIndex?: () => Promise<LoopLibraryIndexStatus>;
+  onReanalyzeLoops?: () => Promise<void>;
   partnerBackend?: PartnerBackend;
   onChangePartnerBackend?: (backend: PartnerBackend) => void;
   acpSettingsController?: AcpSettingsController | null;
@@ -80,6 +85,9 @@ export default function SettingsModal({
   onPluginScanStarted,
   onAddLoopFolder,
   onRemoveLoopFolder,
+  loopIndexStatus,
+  onPollLoopIndex,
+  onReanalyzeLoops,
   partnerBackend,
   onChangePartnerBackend,
   acpSettingsController,
@@ -668,6 +676,13 @@ export default function SettingsModal({
               </div>
               <button type="button" disabled={busy} onClick={onAddLoopFolder}>{t("browser.addFolder")}</button>
             </div>
+            {onReanalyzeLoops && <LoopAnalysisSettings
+              status={loopIndexStatus ?? null}
+              hasFolders={settings.library.loop_folders.length > 0}
+              disabled={busy === true}
+              onPoll={onPollLoopIndex}
+              onReanalyze={onReanalyzeLoops}
+            />}
           </div>
         )}
 
@@ -962,6 +977,63 @@ export default function SettingsModal({
         </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Shows how far loop analysis has got and lets the user run it again from scratch. */
+function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyze }: {
+  status: LoopLibraryIndexStatus | null;
+  hasFolders: boolean;
+  disabled: boolean;
+  onPoll?: () => Promise<LoopLibraryIndexStatus>;
+  onReanalyze: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [requesting, setRequesting] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const indexing = status?.indexing === true;
+  // Poll only while there is something to watch; an idle, known status needs no extra IPC.
+  const needsPoll = status === null || indexing;
+  useEffect(() => {
+    if (!onPoll || !needsPoll) return;
+    let cancelled = false;
+    let timeout: number | undefined;
+    const poll = async () => {
+      let next: LoopLibraryIndexStatus | null = null;
+      try { next = await onPoll(); } catch { /* the status line keeps the last known value */ }
+      if (!cancelled) timeout = window.setTimeout(() => void poll(), next?.indexing ? 1500 : 10_000);
+    };
+    void poll();
+    return () => { cancelled = true; window.clearTimeout(timeout); };
+  }, [onPoll, needsPoll]);
+  const progress = status?.vectorization;
+  const phaseTotal = progress?.phase_total ?? progress?.total ?? 0;
+  const phaseDone = Math.min(phaseTotal, progress?.phase_done ?? progress?.processed ?? 0);
+  const percent = phaseTotal > 0 ? Math.floor((phaseDone / phaseTotal) * 100) : 0;
+  const summary = indexing && progress
+    ? progress.phase === "analyzing"
+      ? t("browser.loopIndexAnalyzing", { done: phaseDone, total: phaseTotal, percent })
+      : progress.phase === "tagging"
+        ? t("browser.loopIndexTagging", { done: phaseDone, total: phaseTotal, percent })
+        : t("browser.vectorizationProgress", { processed: phaseDone, total: phaseTotal, percent })
+    : status ? t("settings.loopAnalysisSummary", { total: status.total, embedded: status.embedded }) : "";
+  return (
+    <div className="export-field settings-loop-analysis">
+      <label>{t("settings.loopAnalysis")}</label>
+      <small>{t("settings.loopAnalysisHelp")}</small>
+      {summary && <span className="settings-loop-analysis-status" role="status" aria-live="polite">{summary}</span>}
+      {indexing && phaseTotal > 0 && <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />}
+      {failed && <small role="alert" className="settings-loop-analysis-error">{t("settings.loopReanalyzeFailed")}</small>}
+      <button
+        type="button"
+        disabled={disabled || requesting || indexing || !hasFolders}
+        onClick={async () => {
+          setRequesting(true);
+          setFailed(false);
+          try { await onReanalyze(); } catch { setFailed(true); } finally { setRequesting(false); }
+        }}
+      >{indexing ? t("settings.loopReanalyzeRunning") : t("settings.loopReanalyze")}</button>
     </div>
   );
 }

@@ -32,28 +32,6 @@
   outline-offset: -2px;
 }
 
-.loop-entry {
-  min-width: 0;
-}
-
-.loop-entry > button {
-  display: grid;
-  place-items: center;
-  justify-self: center;
-  align-self: center;
-  width: 25px;
-  min-width: 25px;
-  height: 25px;
-  min-height: 25px;
-  padding: 0;
-  line-height: 1;
-}
-
-.loop-entry > button > .ui-icon {
-  display: block;
-  flex: none;
-}
-
 .loop-library-load-status {
   min-height: 18px;
   margin: 2px 0 0;
@@ -137,8 +115,86 @@
 .loop-filter-hint > .ui-icon { flex: none; margin-top: 1px; }
 .loop-library-filter-error { display: block; margin: 0 5px 6px; padding: 5px 7px; border-radius: 5px; color: var(--error-fg); background: var(--error-bg); font-size: 10px; line-height: 1.35; }
 
-/* Estimated metadata reads as small, scannable tokens rather than a sentence. */
-.loop-entry .loop-entry-musical { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-top: 2px; white-space: normal; overflow: visible; text-overflow: clip; font-size: 10px; line-height: 1.3; }
-.loop-entry .loop-entry-estimate-label { display: inline; color: var(--text-secondary); font-size: 9px; font-weight: 650; }
-.loop-entry .loop-entry-estimate { display: inline-block; padding: 0 4px; border: 1px solid var(--line-soft); border-radius: 3px; color: var(--text-primary); background: var(--surface-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.loop-entry .loop-entry-acoustic { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.3; font-size: 10px; color: var(--text-secondary); }
+/* Result rows: name, a waveform to judge the material at a glance, then only the known facts. */
+.loop-library-results { display: grid; gap: 2px; transition: opacity var(--motion-press) var(--ease-ui-out); }
+.loop-library-results.is-stale { opacity: .55; }
+/* Play and add sit beside the waveform; name and facts align with it. */
+.loop-library .loop-entry {
+  display: grid; grid-template-columns: 26px minmax(0, 1fr) 26px; grid-auto-rows: auto; column-gap: 6px; row-gap: 3px; align-items: center;
+  min-width: 0; padding: 5px 4px 6px; border: 1px solid transparent; border-radius: 6px;
+}
+.loop-library .loop-entry:hover { background: var(--surface-2); }
+.loop-library .loop-entry.is-playing { border-color: var(--selected-border); background: var(--accent-soft); }
+.loop-entry > .loop-entry-body { display: contents; }
+.loop-entry > .loop-entry-body > * { grid-column: 2; min-width: 0; }
+.loop-entry > .loop-entry-body > .loop-entry-name { grid-row: 1; }
+.loop-entry > .loop-entry-body > .loop-waveform { grid-row: 2; }
+.loop-entry > .loop-entry-play, .loop-entry > .loop-entry-add {
+  grid-row: 2; display: grid; place-items: center; align-self: center; width: 26px; height: 26px; min-width: 26px; min-height: 26px;
+  padding: 0; border: 0; border-radius: 13px; color: var(--mint); background: transparent; line-height: 1;
+}
+.loop-entry > .loop-entry-play { grid-column: 1; }
+.loop-entry > .loop-entry-add { grid-column: 3; }
+.loop-entry > .loop-entry-play:hover, .loop-entry > .loop-entry-add:hover { background: var(--surface-1); }
+.loop-entry.is-playing > .loop-entry-play { color: var(--on-accent); background: var(--accent); }
+.loop-entry > button > .ui-icon { display: block; flex: none; }
+.loop-entry .loop-entry-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; line-height: 15px; }
+
+.loop-entry .loop-waveform {
+  position: relative; display: block; width: 100%; height: 26px; min-height: 26px; margin: 0; padding: 0; overflow: hidden;
+  border: 0; border-radius: 4px; color: var(--text-secondary); background: var(--surface-0); cursor: pointer;
+}
+.loop-waveform > svg { position: absolute; inset: 2px 0; width: 100%; height: calc(100% - 4px); }
+.loop-waveform-peak { fill: currentColor; opacity: .35; }
+.loop-waveform-rms { fill: currentColor; opacity: .85; }
+.loop-entry:hover .loop-waveform { color: var(--text-primary); }
+.loop-entry .loop-waveform.is-playing, .loop-entry:hover .loop-waveform.is-playing { color: var(--accent); }
+.loop-waveform.is-loading::before, .loop-waveform.is-unavailable::before {
+  content: ""; position: absolute; left: 4px; right: 4px; top: 50%; border-top: 1px dashed var(--line);
+}
+.loop-waveform.is-loading::before { animation: loop-waveform-wait 1.2s ease-in-out infinite alternate; }
+.loop-waveform:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.loop-waveform-playhead {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 2px; background: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--surface-0) 70%, transparent);
+  animation-name: loop-waveform-sweep; animation-timing-function: linear; animation-fill-mode: forwards;
+}
+@keyframes loop-waveform-sweep { from { left: 0; } to { left: calc(100% - 2px); } }
+@keyframes loop-waveform-wait { from { opacity: .3; } to { opacity: 1; } }
+
+.loop-entry .loop-entry-facts { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.loop-entry .loop-entry-fact {
+  display: inline-block; max-width: 100%; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px dashed var(--line); border-radius: 3px; color: var(--text-secondary);
+  font-size: 9.5px; line-height: 14px; font-variant-numeric: tabular-nums;
+}
+/* Values stated in the file name are facts; estimates keep a dashed border and a "?". */
+.loop-entry .loop-entry-fact.is-stated { border-style: solid; color: var(--text-primary); background: var(--surface-2); }
+.loop-entry .loop-entry-fact.is-sound { border-color: transparent; padding-left: 2px; }
+.loop-entry .loop-entry-description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 9.5px; line-height: 14px; }
+.loop-entry .loop-entry-tags { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 9.5px; line-height: 14px; }
+
+.loop-library-summary {
+  position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px;
+  min-height: 20px; padding: 2px 4px 4px; color: var(--text-secondary); background: var(--surface-1); font-size: 10px; line-height: 14px;
+}
+.loop-library-summary > .loop-library-search-notice { padding: 0; }
+.loop-library-searching { display: inline-flex; align-items: center; gap: 5px; color: var(--text-primary); }
+.loop-library-spinner {
+  flex: none; width: 10px; height: 10px; box-sizing: border-box; border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent);
+  animation: loop-library-spin .7s linear infinite;
+}
+@keyframes loop-library-spin { to { transform: rotate(360deg); } }
+
+/* The search box itself shows activity with a thin running line along its bottom edge. */
+.browser-pane:has(.loop-library[aria-busy="true"]) .browser-search-row .search-field {
+  background-image: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 40% 2px; background-repeat: no-repeat; background-position: -40% 100%;
+  animation: loop-search-running 1.1s ease-in-out infinite;
+}
+@keyframes loop-search-running { to { background-position: 140% 100%; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .loop-library-spinner, .loop-waveform.is-loading::before, .browser-pane:has(.loop-library[aria-busy="true"]) .browser-search-row .search-field { animation-duration: 3s; }
+}

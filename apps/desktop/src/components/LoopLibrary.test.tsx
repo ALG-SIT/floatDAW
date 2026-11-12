@@ -114,7 +114,7 @@ describe("LoopLibrary", () => {
       await act(async () => { setInput('input[aria-label="Minimum BPM"]', "90"); });
       await act(async () => { await vi.advanceTimersByTimeAsync(400); });
       expect(container.querySelector(".loop-filter-error")).toBeNull();
-      expect(invoke).toHaveBeenCalledWith("search_loop_library", { query: "", limit: 100, filters: { bpm_min: 90, bpm_max: 120 } });
+      expect(invoke).toHaveBeenCalledWith("search_loop_library", { query: "", limit: 300, filters: { bpm_min: 90, bpm_max: 120 } });
     } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
   });
 
@@ -152,12 +152,14 @@ describe("LoopLibrary", () => {
       await openFilters();
       await act(async () => { pressSegment("Type", "Loop"); });
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
-      expect(invoke).toHaveBeenCalledWith("search_loop_library", { query: "", limit: 100, filters: { sample_kind: "loop" } });
+      expect(invoke).toHaveBeenCalledWith("search_loop_library", { query: "", limit: 300, filters: { sample_kind: "loop" } });
       expect(legacySearch).not.toHaveBeenCalled();
       expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
-      const tokens = [...container.querySelectorAll(".loop-entry-estimate")].map(token => token.textContent);
-      expect(tokens).toEqual(["Loop?", "120.0 / 60.0 BPM?", "Key unknown", "Partly analyzed"]);
-      expect(container.querySelector(".loop-entry-musical")?.getAttribute("title")).toContain("regular_onsets");
+      // Only known facts are listed; estimates keep their "?" and unknown key is omitted.
+      const tokens = [...container.querySelectorAll(".loop-entry-fact")].map(token => token.textContent);
+      expect(tokens).toEqual(["120 BPM?", "Loop?"]);
+      expect(container.querySelector(".loop-entry-fact.is-type")?.getAttribute("title")).toContain("regular_onsets");
+      expect(container.querySelector(".loop-entry-fact.is-stated")).toBeNull();
     } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
   });
 
@@ -216,7 +218,7 @@ describe("LoopLibrary", () => {
     // Import the 51st item (Loop 51)
     const loop51Article = allEntries[50];
     expect(loop51Article.textContent).toContain("Loop 51");
-    const importBtn = loop51Article.querySelectorAll("button")[1]; // second button is add/import
+    const importBtn = loop51Article.querySelector(".loop-entry-add") as HTMLButtonElement;
     expect(importBtn).not.toBeNull();
 
     await act(async () => {
@@ -239,7 +241,7 @@ describe("LoopLibrary", () => {
     expect(container.querySelector(".loop-library-pages")).toBeNull();
 
     // Import the matched item
-    const importBtn = rendered[0].querySelectorAll("button")[1];
+    const importBtn = rendered[0].querySelector(".loop-entry-add") as HTMLButtonElement;
     await act(async () => {
       importBtn.click();
     });
@@ -499,10 +501,16 @@ describe("LoopLibrary", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(onPollIndex).toHaveBeenCalledTimes(1);
       expect(container.textContent).toContain("Analyzing loop sounds: 4 / 10 (40%)");
-      expect(container.textContent).toContain("1 files could not be analyzed");
+      // Files that cannot be analyzed are still searchable by name; no warning row is shown.
+      expect(container.textContent).not.toContain("could not be analyzed");
       expect((container.querySelector(".loop-library-progress progress") as HTMLProgressElement).value).toBe(4);
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(onPollIndex).toHaveBeenCalledTimes(2);
+
+      const analyzing = { ...status, vectorization: { ...status.vectorization, phase: "analyzing" as const, phase_total: 8, phase_done: 2 } };
+      await renderLibrary({ entries: makeEntries(2), onPollIndex, indexStatus: analyzing });
+      expect(container.textContent).toContain("Analyzing loops: 2 / 8 (25%)");
+      expect((container.querySelector(".loop-library-progress progress") as HTMLProgressElement).max).toBe(8);
 
       const done = { ...status, indexing: false, vectorization: { total: 10, processed: 10, embedded: 9, failed: 1 } };
       await renderLibrary({ entries: makeEntries(2), onPollIndex, indexStatus: done });
@@ -512,22 +520,66 @@ describe("LoopLibrary", () => {
     }
   });
 
-  it("does not reserve idle space and shows a compact indeterminate progress bar while searching", async () => {
+  it("does not reserve idle space and shows that a search is running", async () => {
     await renderLibrary({ entries: makeEntries(1) });
     expect(container.querySelector(".loop-library-progress")).toBeNull();
+    expect(container.querySelector(".loop-library-searching")).toBeNull();
 
     await renderLibrary({
       entries: makeEntries(1),
       query: "ambient",
       semanticSearchBusy: true,
     });
-    const progress = container.querySelector(".loop-library-progress progress");
-    expect(progress).not.toBeNull();
-    expect(progress?.hasAttribute("value")).toBe(false);
-    expect(container.textContent).toContain("Searching loops");
-    const shell = container.querySelector(".loop-library-shell");
-    expect(shell?.firstElementChild?.classList.contains("loop-library-progress")).toBe(true);
-    expect(shell?.lastElementChild?.classList.contains("loop-library")).toBe(true);
+    expect(container.querySelector(".loop-library-progress")).toBeNull();
+    expect(container.querySelector(".loop-library-searching")?.textContent).toContain("Searching loops");
+    expect(container.querySelector(".loop-library")?.getAttribute("aria-busy")).toBe("true");
+    // An empty name match while the sound search runs is not reported as "no results".
+    expect(container.querySelector(".loop-library-no-match")).toBeNull();
+  });
+
+  it("keeps previous filtered results visible while a new filtered search runs", async () => {
+    vi.useFakeTimers();
+    const first = { ...makeEntries(1)[0], score: 0, semantic: false, analysis: null };
+    let resolveSecond: (value: unknown) => void = () => undefined;
+    let searches = 0;
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command !== "search_loop_library") return undefined;
+      searches += 1;
+      return searches === 1 ? { results: [first] } : new Promise(resolve => { resolveSecond = resolve; });
+    });
+    try {
+      await renderLibrary({ entries: makeEntries(2) });
+      await openFilters();
+      await act(async () => { pressSegment("Type", "Loop"); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
+      await act(async () => { pressSegment("Key mode", "Minor"); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(container.querySelector(".loop-library-no-match")).toBeNull();
+      expect(container.querySelector(".loop-library-results.is-stale .loop-entry")).not.toBeNull();
+      expect(container.querySelector(".loop-library-searching")).not.toBeNull();
+      await act(async () => { resolveSecond({ results: [] }); });
+      expect(container.querySelector(".loop-library-no-match")).not.toBeNull();
+      expect(container.querySelector(".loop-library-searching")).toBeNull();
+    } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
+  });
+
+  it("marks values stated in the file name as facts, not estimates", async () => {
+    vi.useFakeTimers();
+    const result = { ...makeEntries(1)[0], score: 0, semantic: false, analysis: { musical: {
+      analyzer_version: 2, source: "estimated", sample_kind: { value: "loop", basis: "filename", confidence: "tentative" },
+      tempo_candidates: [{ bpm: 138, relation: "stated", periodicity: 1, source: "filename" }],
+      key_candidates: [{ tonic: 2, mode: "minor", correlation: 1, source: "filename" }], key_basis: "filename", analyzed_seconds: 8, truncated: false,
+    } } };
+    vi.mocked(invoke).mockResolvedValue({ results: [result] });
+    try {
+      await renderLibrary({ entries: makeEntries(2) });
+      await openFilters();
+      await act(async () => { pressSegment("Type", "Loop"); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      const stated = [...container.querySelectorAll(".loop-entry-fact.is-stated")].map(token => token.textContent);
+      expect(stated).toEqual(["138 BPM", "D minor", "Loop"]);
+    } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
   });
 
   it("does not expose a reload or refresh button", async () => {

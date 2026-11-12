@@ -21,6 +21,9 @@ it("keeps thinking, tool work and the final Markdown response in one ordered tim
     expect(items[1].classList.contains("partner-activity-step")).toBe(true);
     expect(items[2].querySelector("strong")?.textContent).toBe("Finished");
     expect(items[2].classList.contains("is-streaming")).toBe(false);
+    // The closing prose is the answer: it starts at the message edge instead of the step rail.
+    expect(items[2].classList.contains("is-answer")).toBe(true);
+    expect(container.querySelector(".partner-activity-list")?.classList.contains("is-prose-only")).toBe(false);
   } finally { await act(async () => root.unmount()); }
 });
 
@@ -30,5 +33,6 @@ it("uses the same Markdown timeline for a streaming ACP-style text-only response
   try {
     await act(async () => root.render(<I18nProvider><PartnerResponse text="**Reading** the project" streaming /></I18nProvider>));
     expect(container.querySelector(".partner-activity-narration.is-streaming strong")?.textContent).toBe("Reading");
+    expect(container.querySelector(".partner-activity-list")?.classList.contains("is-prose-only")).toBe(true);
   } finally { await act(async () => root.unmount()); }
 });

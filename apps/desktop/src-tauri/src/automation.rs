@@ -345,6 +345,8 @@ pub const METHODS: &[&str] = &[
     "get_loop_library_index_status",
     "inspect_loop_library_item",
     "refresh_loop_library_index",
+    "reanalyze_loop_library",
+    "get_loop_waveform",
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",
@@ -550,6 +552,8 @@ fn method_params() -> Value {
     object.insert("get_loop_library_index_status".to_owned(), json!([]));
     object.insert("inspect_loop_library_item".to_owned(), json!(["id"]));
     object.insert("refresh_loop_library_index".to_owned(), json!([]));
+    object.insert("reanalyze_loop_library".to_owned(), json!([]));
+    object.insert("get_loop_waveform".to_owned(), json!(["path", "bins?"]));
     object.insert("add_loop_folder".to_owned(), json!(["folder"]));
     object.insert("remove_loop_folder".to_owned(), json!(["folder"]));
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
@@ -1196,6 +1200,17 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let settings_path = ctx.settings_path();
             let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
             ok(crate::loop_search::request_refresh(config_dir, true))
+        }
+        "reanalyze_loop_library" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::loop_search::request_reanalysis(config_dir))
+        }
+        "get_loop_waveform" => {
+            let path: String = param(params, "path")?;
+            let bins: Option<u32> = param_opt(params, "bins")?;
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ok(crate::loop_waveform::waveform(&settings, std::path::Path::new(&path), bins).map_err(RpcError::new)?)
         }
         "add_loop_folder" => {
             // The GUI opens a folder picker; automation passes the folder explicitly.

@@ -37,18 +37,21 @@ for (const width of [320, 760]) {
     const toggle = page.locator(".partner-activity-thinking-toggle");
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(toggle.locator('svg[data-icon="chevronDown"]')).toHaveCount(1);
-    // Each segment, including thinking and prose, owns a line to the next segment.
+    // Each working segment owns a line to the next one; the closing answer leaves the rail and starts at the message edge.
     const lines = await list.locator(":scope > li").evaluateAll(nodes => nodes.map(node => {
       const line = getComputedStyle(node, "::before");
       return { content: line.content, border: parseFloat(line.borderLeftWidth), bottom: parseFloat(line.bottom),
         top: parseFloat(line.top), y: node.getBoundingClientRect().y, height: node.getBoundingClientRect().height, overflow: node.scrollWidth > node.clientWidth };
     }));
-    for (const line of lines.slice(0, -1)) {
+    for (const line of lines.slice(0, -2)) {
       expect(line.content).not.toBe("none");
       expect(line.border).toBe(1);
       expect(line.bottom).toBeLessThanOrEqual(0);
     }
-    for (let index = 0; index < lines.length - 1; index++) {
+    expect(lines.at(-2)!.content).toBe("none");
+    const edges = await list.evaluate(node => ({ list: node.getBoundingClientRect().x, answer: parseFloat(getComputedStyle(node.lastElementChild!).paddingLeft) }));
+    expect(edges.answer).toBe(0);
+    for (let index = 0; index < lines.length - 2; index++) {
       const line = lines[index];
       const next = lines[index + 1];
       expect(line.y + line.height - line.bottom).toBeCloseTo(next.y + next.top, 1);

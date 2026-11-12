@@ -2048,6 +2048,31 @@ pub async fn inspect_loop_library_item(
     .await
 }
 
+/// Queues full musical and acoustic re-analysis without replacing valid vectors.
+#[tauri::command]
+pub async fn reanalyze_loop_library(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("reanalyze_loop_library", move || {
+        Ok(crate::loop_search::request_reanalysis(&config_dir))
+    })
+    .await
+}
+
+/// Reads bounded waveform peaks from an approved loop folder.
+#[tauri::command]
+pub async fn get_loop_waveform(
+    app: tauri::AppHandle,
+    path: String,
+    bins: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("get_loop_waveform", move || {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+        crate::loop_waveform::waveform(&settings, std::path::Path::new(&path), bins)
+    })
+    .await
+}
+
 /// Refreshes changed loop files in the persistent local search index.
 #[tauri::command]
 pub async fn refresh_loop_library_index(
