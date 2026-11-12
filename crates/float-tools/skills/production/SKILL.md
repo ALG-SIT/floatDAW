@@ -34,8 +34,8 @@ description: 制作全体を計画し、作曲、編曲、音色選び、評価�
 
 ## 制作記録・証拠・再開
 
-- 長い依頼は`create_production_session`で記録し、返却IDを保管する。再開は`get_production_session`から依頼・plan・recordsと現project revisionを読む。
-- 工程の開始・終了ごとに`update_production_session`する。`expected_session_revision`は直前の読取・更新応答の値。planとrecord/evidenceに完了・未完了、根拠、次の操作、project revision、返却された正確なIDを残す。架空のIDは使わない。
+- 制作session操作が公開されている場合は`create_production_session`で記録し、再開は`get_production_session`からplan/recordsと現project revisionを読む。工程ごとに`update_production_session`し、`expected_session_revision`には直前の応答値を使う。
+- 非公開ならschema照会を繰り返さず報告に記録する。どちらも完了・未完了、根拠、次の操作、project revision、返却された正確なIDを残す。架空のIDは使わない。
 - 計画件数でなく実際に返されたツール結果を集計する。`end_turn`や`settled`を制作完了の証拠にしない。許可済みの残工程は再確認せず進め、停止・変更指示は優先する。
 - 測定は同じ応答の`revision`／`source_revision`、対象（全体／track／clip）、`range`、`fidelity`、`truncated`を一組で保存する。活動表示の`measurement_revision`と現在の`observed_revision`は別。存在しないfieldを作らない。
 - 部分解析から全曲や最終WAVの品質を断定しない。全曲判定と納品の詳細は評価・納品Skillへ。根拠が欠ける場合は未検証と報告する。
