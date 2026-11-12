@@ -1,3 +1,4 @@
+import { BUILTIN_INSTRUMENT_TITLES } from "../builtinInstruments";
 import { handleNativeTextEdit } from "../nativeTextEdit";
 import { listen } from "@tauri-apps/api/event";
 import { installTransportSpaceOwner } from "../transportShortcut";
@@ -50,8 +51,7 @@ export function isExactBuiltinSynth(backend: string, pluginId: string): boolean 
 }
 
 const BUILTIN_EFFECT_I18N_KEYS: Record<string, MessageKey> = {
-  "float.drums": "drums.title",
-  "float.sampler": "sampler.title",
+  ...BUILTIN_INSTRUMENT_TITLES,
   "float.eq": "effect.eq.name",
   "float.comp": "effect.comp.name",
   "float.delay": "effect.delay.name",

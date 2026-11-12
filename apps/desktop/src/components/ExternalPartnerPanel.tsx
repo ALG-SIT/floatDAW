@@ -1,3 +1,4 @@
+import { builtinInstrumentTitleKey } from "../builtinInstruments";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
@@ -48,7 +49,8 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
       }
     }
     const target = input.track ?? input.name;
-    const instrument = input.instrument === "builtin:float.drums" ? t("drums.title") : input.instrument === "builtin:float.synth" ? t("synth.title") : input.instrument === "builtin:float.sampler" ? t("sampler.title") : input.instrument;
+    const instrumentTitle = typeof input.instrument === "string" ? builtinInstrumentTitleKey(input.instrument) : undefined;
+    const instrument = instrumentTitle ? t(instrumentTitle) : input.instrument;
     const detail = [instrument, input.bars ? t("acp.activityBars", { bars: String(input.bars) }) : "", typeof input.gain_db === "number" ? `${input.gain_db} dB` : "", input.kind, input.skill_id, input.method,
       typeof outcome.frames === "number" && typeof outcome.sample_rate === "number" && outcome.sample_rate > 0 ? `${(outcome.frames / outcome.sample_rate).toFixed(2)} s` : "",
       typeof outcome.true_peak_dbtp === "number" ? `${outcome.true_peak_dbtp.toFixed(2)} dBTP` : "", typeof outcome.integrated_lufs === "number" ? `${outcome.integrated_lufs.toFixed(2)} LUFS` : "",

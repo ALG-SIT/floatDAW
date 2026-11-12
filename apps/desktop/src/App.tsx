@@ -1,3 +1,4 @@
+import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
@@ -801,19 +802,7 @@ export const BUILTIN_EFFECT_CATALOG = [
   { id: "float.preamp", key: "preamp" },
 ] as const;
 
-export const BUILTIN_INSTRUMENT_CATALOG = [
-  { id: "float.synth", key: "synth" },
-  { id: "float.drums", key: "drums" },
-  { id: "float.sampler", key: "sampler" },
-] as const;
-
-/** Title of one built-in instrument, keyed by its provider-defined id. */
-export const BUILTIN_INSTRUMENT_TITLES = {
-  "float.synth": "synth.title",
-  "float.drums": "drums.title",
-  "float.sampler": "sampler.title",
-} as const;
-
+export { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 function builtinEffectBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[] {
   return BUILTIN_EFFECT_CATALOG.map((item) => ({
     plugin: {
@@ -829,7 +818,7 @@ function builtinEffectBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[
   }));
 }
 
-function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[] {
+export function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[] {
   return BUILTIN_INSTRUMENT_CATALOG.map((item) => ({
     plugin: {
       id: `builtin:${item.id}`,
