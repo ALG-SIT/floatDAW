@@ -121,6 +121,10 @@ pub fn tuning(case: &Case) {
             if let Some(target_partial) = case.partial_target {
                 for partial in 1..=6 {
                     let target = target_partial(note, partial);
+                    if target <= 0.0 {
+                        // The model has fewer distinct long-lived partials.
+                        continue;
+                    }
                     let actual = spectral_partial(&a[(rate / 5) as usize..], rate, target);
                     let cents = 1200.0 * (actual / target).log2();
                     eprintln!(
@@ -324,6 +328,310 @@ pub fn levels(case: &Case) {
                 }
             }
         }
+    }
+}
+/// Ten-note voicings of the chord-peak sweep: (name, lowest note, intervals).
+/// Clusters put ten adjacent semitones in one register. The spread voicings
+/// are the reviewer's C major (36 43 48 52 55 60 64 67 72 76), stacked
+/// fifths and octaves, whose partials coincide, and doubled octaves.
+pub const CHORD_VOICINGS: [(&str, &[u8], [u8; 10]); 4] = [
+    (
+        "cluster",
+        &[24, 36, 48, 60, 72, 84, 96],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    ),
+    (
+        "major",
+        &[24, 36, 48],
+        [0, 7, 12, 16, 19, 24, 28, 31, 36, 40],
+    ),
+    (
+        "fifths",
+        &[24, 36, 48],
+        [0, 7, 12, 19, 24, 31, 36, 43, 48, 55],
+    ),
+    ("octaves", &[24, 36], [0, 12, 24, 36, 48, 7, 19, 31, 43, 55]),
+];
+/// One rendered chord of the sweep.
+#[derive(Debug, Clone)]
+pub struct ChordPeak {
+    pub voicing: &'static str,
+    pub base: u8,
+    pub rate: u32,
+    /// Frames between successive note-ons; zero is a simultaneous chord.
+    pub stagger: usize,
+    pub velocity: u8,
+    /// Notes of the voicing that were played, from its lowest.
+    pub count: usize,
+    pub peak: f32,
+}
+/// Peak of one ten-note velocity-127 chord with every loudness controller at
+/// its maximum, as in `levels`.
+pub fn chord_peak(
+    case: &Case,
+    rate: u32,
+    notes: &[u8],
+    stagger: usize,
+    seconds: f64,
+    velocity: u8,
+) -> f32 {
+    let mut p = instrument(case, rate);
+    for parameter in p.registration().parameters {
+        if parameter.id == "poly" {
+            p.set_parameter("poly", parameter.max);
+        }
+        if parameter.id == "mono_legato" {
+            p.set_parameter("mono_legato", 0.0);
+        }
+    }
+    p.control_change_scoped(1, 127, 0);
+    p.channel_pressure(127);
+    let mut peak = 0.0_f32;
+    let mut next = 0;
+    for frame in 0..(f64::from(rate) * seconds) as usize {
+        while next < notes.len() && frame >= next * stagger {
+            p.note_on(notes[next], velocity);
+            next += 1;
+        }
+        let (mut l, mut r) = (0.0, 0.0);
+        p.process_frame(&mut l, &mut r);
+        assert!(l.is_finite() && r.is_finite());
+        peak = peak.max(l.abs()).max(r.abs());
+    }
+    peak
+}
+/// Renders every voicing of the sweep for one model: all four sample rates
+/// for simultaneous chords, and at 48 kHz also a 7 ms strum, which moves every
+/// note's phase against the others, velocities 100 and 64, and the lowest
+/// four, six and eight notes of the voicing, simultaneous and strummed.
+pub fn chord_peaks(case: &Case) -> Vec<ChordPeak> {
+    let mut peaks = Vec::new();
+    for (voicing, bases, intervals) in CHORD_VOICINGS {
+        for &base in bases {
+            let notes = intervals.map(|i| base + i);
+            for (rate, stagger, seconds, velocity) in [
+                (48_000, 0, 2.0, 127),
+                (48_000, 336, 2.0, 127),
+                (44_100, 0, 1.0, 127),
+                (88_200, 0, 1.0, 127),
+                (96_000, 0, 1.0, 127),
+                (48_000, 0, 1.0, 100),
+                (48_000, 0, 1.0, 64),
+            ] {
+                peaks.push(ChordPeak {
+                    voicing,
+                    base,
+                    rate,
+                    stagger,
+                    velocity,
+                    count: notes.len(),
+                    peak: chord_peak(case, rate, &notes, stagger, seconds, velocity),
+                });
+            }
+            // Fewer notes: a budget that only holds for ten notes lets the
+            // first notes of a strum through at full level.
+            for count in [4, 6, 8] {
+                for stagger in [0, 336] {
+                    peaks.push(ChordPeak {
+                        voicing,
+                        base,
+                        rate: 48_000,
+                        stagger,
+                        velocity: 127,
+                        count,
+                        peak: chord_peak(case, 48_000, &notes[..count], stagger, 1.0, 127),
+                    });
+                }
+            }
+        }
+    }
+    peaks
+}
+/// Largest sample-to-sample change of either channel over `x[from..to]`,
+/// including the change from `x[from - 1]` into `x[from]`.
+fn largest_step(x: &[(f64, f64)], from: usize, to: usize) -> f64 {
+    (from..to)
+        .map(|i| (x[i].0 - x[i - 1].0).abs().max((x[i].1 - x[i - 1].1).abs()))
+        .fold(0.0, f64::max)
+}
+/// Measurement of one voice steal; see [`steal_measurement`].
+pub struct StealMeasurement {
+    /// Output of the stolen voice alone on the last frame before the steal.
+    pub stolen: (f64, f64),
+    /// Largest sample-to-sample change of the stolen voice alone in the 10 ms
+    /// (or one and a half periods, if longer) before the steal: what its own waveform does when nothing is wrong.
+    pub usual: f64,
+    /// The same from there to 50 ms after the steal: once the voice is gone,
+    /// its removal moves the output as fast as the voice itself would have.
+    pub usual_through: f64,
+    /// Change, on the first frame after the steal, of everything the steal
+    /// did to the voices that were already sounding.
+    pub boundary: f64,
+    /// Largest sample-to-sample change of the same signal over 50 ms.
+    pub after: f64,
+    /// Largest sample-to-sample change of the whole output across the steal
+    /// frame, with nothing subtracted.
+    pub raw_boundary: f64,
+    /// Largest sample-to-sample change of the whole output in the 10 ms before.
+    pub raw_usual: f64,
+    /// Largest sample-to-sample change of the whole output over the 50 ms
+    /// from the steal frame on.
+    pub raw_after: f64,
+    /// Energy of the whole output over the energy of the stolen voice alone,
+    /// 20-50 ms after the steal. With every other voice and the new note at
+    /// velocity 1 this is near zero only if the oldest voice really was taken.
+    pub remaining: f64,
+    /// Energy of (effect of the steal + stolen voice) over the energy of the
+    /// stolen voice, 20-50 ms after the steal. Near zero only when the oldest
+    /// voice really was taken and the model adds its voices linearly.
+    pub closure: f64,
+}
+/// Fills every voice, the oldest one at velocity 127 and the rest at `others`,
+/// then starts one more note at velocity `fresh_velocity` on the
+/// frame after the oldest voice's own output reaches its positive (`crest`)
+/// or negative extreme, where cutting it would step by its whole amplitude.
+///
+/// Four renders share every event up to the steal: `main` (all voices, then
+/// the new note), `solo` (only the oldest voice), `pair` (the oldest voice,
+/// then the new note in a free voice) and `twin` (all voices, no new note).
+/// `pair - solo` is the new note's own attack (scaled by `k`, its chord-budget
+/// gain in the full bank) and `twin` is what the old
+/// voices would have done, so `main - k (pair - solo) - twin` is zero up to the
+/// steal and afterwards holds only what the steal did to the old voices. In a
+/// model that adds its voices that is the stolen voice's removal and nothing
+/// else. That isolation needs voices that add linearly from per-note state;
+/// for the other models, pass velocity 1 for `others` and `fresh_velocity` so
+/// that the whole output is the stolen voice and little else, and judge the
+/// `raw_*` fields. `inject` is added to `main` from the steal onwards and
+/// exists to prove that the measurement sees a step.
+pub fn steal_measurement(
+    case: &Case,
+    rate: u32,
+    crest: bool,
+    (others, fresh_velocity): (u8, u8),
+    inject: f64,
+) -> StealMeasurement {
+    let oldest = case.notes[0];
+    let fresh = case.notes[case.notes.len() / 2];
+    let make = |full: bool| {
+        let mut p = instrument(case, rate);
+        for parameter in p.registration().parameters {
+            if parameter.id == "poly" {
+                p.set_parameter("poly", parameter.max);
+            }
+            if parameter.id == "mono_legato" {
+                p.set_parameter("mono_legato", 0.0);
+            }
+        }
+        p.note_on_scoped(oldest, 127, 0);
+        // The oldest note starts one frame before the others in every render,
+        // so that it has the chord budget to itself and the same gain in all
+        // four.
+        let (mut l, mut r) = (0.0, 0.0);
+        p.process_frame(&mut l, &mut r);
+        if !full && case.id == "float.winds" {
+            // Winds seed each note's breath noise from the count of note-ons.
+            // Notes that are released at once keep that count, and so the
+            // new note's noise, equal to the full render's; their 250 ms of
+            // release are over before the steal.
+            for i in 1..case.polyphony {
+                p.note_on_scoped(case.notes[i % case.notes.len()] + 1, 1, 0);
+                p.note_off_scoped(case.notes[i % case.notes.len()] + 1, 0);
+            }
+        }
+        if full {
+            for i in 1..case.polyphony {
+                let note = case.notes[i % case.notes.len()] + 1 + (i / case.notes.len()) as u8;
+                p.note_on_scoped(note, others, 0);
+            }
+        }
+        p
+    };
+    let run = |p: &mut PhysicalInstrument, frames: usize, out: &mut Vec<(f64, f64)>| {
+        for _ in 0..frames {
+            let (mut l, mut r) = (0.0, 0.0);
+            p.process_frame(&mut l, &mut r);
+            out.push((f64::from(l), f64::from(r)));
+        }
+    };
+    let window = (rate / 100) as usize;
+    let (lead, tail) = (25 * window, 5 * window);
+    let hz = 440.0 * 2.0_f64.powf((f64::from(oldest) - 69.0) / 12.0);
+    let period = (f64::from(rate) / hz).ceil() as usize + 1;
+    // "Usual" covers at least a period and a half of the stolen voice.
+    let usual = window.max(period * 3 / 2);
+    let mut solo = Vec::new();
+    run(&mut make(false), lead + period + tail, &mut solo);
+    let at = (lead..lead + period)
+        .max_by(|&a, &b| {
+            let (a, b) = (solo[a - 1].0, solo[b - 1].0);
+            if crest {
+                a.total_cmp(&b)
+            } else {
+                b.total_cmp(&a)
+            }
+        })
+        .unwrap();
+    let mut outputs = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, out) in outputs.iter_mut().enumerate() {
+        let mut p = make(i != 1);
+        run(&mut p, at, out);
+        if i != 2 {
+            p.note_on_scoped(fresh, fresh_velocity, 0);
+        }
+        run(&mut p, tail, out);
+    }
+    let [mut main, pair, twin] = outputs;
+    // The new note starts with the gain the chord budget leaves it, which is
+    // smaller in `main` (full bank) than in `pair`. Its share `k` of the
+    // `pair` attack is measured 20-50 ms after the steal, once the stolen
+    // voice has gone: there `main - twin + solo` is the new note alone.
+    let (mut cross, mut power) = (0.0, 0.0);
+    for i in at + 2 * window..at + tail {
+        for (m, t, s, q) in [
+            (main[i].0, twin[i].0, solo[i].0, pair[i].0),
+            (main[i].1, twin[i].1, solo[i].1, pair[i].1),
+        ] {
+            cross += (m - t + s) * (q - s);
+            power += (q - s) * (q - s);
+        }
+    }
+    let k = if power > 1.0e-12 {
+        (cross / power).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let effect_at = |main: &[(f64, f64)], i: usize| {
+        (
+            main[i].0 - k * (pair[i].0 - solo[i].0) - twin[i].0,
+            main[i].1 - k * (pair[i].1 - solo[i].1) - twin[i].1,
+        )
+    };
+    // The isolation proofs describe the model, so they are taken before the
+    // test step is injected.
+    let (mut error, mut reference, mut remaining) = (0.0, 0.0, 0.0);
+    for i in at + 2 * window..at + tail {
+        let effect = effect_at(&main, i);
+        remaining += main[i].0.powi(2) + main[i].1.powi(2);
+        error += (effect.0 + solo[i].0).powi(2) + (effect.1 + solo[i].1).powi(2);
+        reference += solo[i].0.powi(2) + solo[i].1.powi(2);
+    }
+    for frame in &mut main[at..] {
+        frame.0 += inject;
+        frame.1 += inject;
+    }
+    let effect: Vec<(f64, f64)> = (0..at + tail).map(|i| effect_at(&main, i)).collect();
+    StealMeasurement {
+        stolen: solo[at - 1],
+        usual: largest_step(&solo, at - usual, at),
+        usual_through: largest_step(&solo, at - usual, at + tail),
+        boundary: largest_step(&effect, at, at + 1),
+        after: largest_step(&effect, at, at + tail),
+        raw_boundary: largest_step(&main, at, at + 1),
+        raw_usual: largest_step(&main, at - usual, at),
+        raw_after: largest_step(&main, at, at + tail),
+        remaining: remaining / reference.max(1.0e-30),
+        closure: error / reference.max(1.0e-30),
     }
 }
 /// Times full polyphony while every note remains held and producing audio.
