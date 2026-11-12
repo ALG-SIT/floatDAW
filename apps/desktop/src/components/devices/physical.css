@@ -1,0 +1,47 @@
+/* Physical instruments: an acoustic workbench, within the shared device shell. */
+.device-physical { width: 100%; min-width: 0; color: var(--text-primary, #ddd); background: var(--surface-1, #202124); border-top: 2px solid var(--physical-accent); container-type: inline-size; }
+.physical-header { display: flex; flex-wrap: wrap; gap: 24px; justify-content: space-between; padding: 24px 28px 20px; border-bottom: 1px solid var(--line, #ffffff12); }
+.physical-identity { flex: 1 1 250px; min-width: 0; }
+.physical-series, .physical-caption { display: block; font-size: 10px; font-weight: 600; letter-spacing: .14em; color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); }
+.physical-identity h2 { font-size: 23px; font-weight: 500; letter-spacing: -.025em; margin: 8px 0; overflow-wrap: anywhere; }
+.physical-identity p { font-size: 12px; line-height: 1.7; margin: 0; color: var(--text-secondary, #a5a5aa); max-width: 440px; }
+.physical-model { flex: 1 1 310px; max-width: 560px; align-self: center; min-width: 0; }
+.physical-model .device-segmented { display: flex; flex-wrap: wrap; margin-top: 10px; }
+.physical-model .device-segmented button { flex: 1 1 auto; white-space: normal; line-height: 1.5; padding: 8px 12px; overflow-wrap: anywhere; }
+.physical-model .device-segmented button.active { color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); border-color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); background: color-mix(in srgb, var(--physical-accent) 12%, transparent); }
+.physical-bench { display: flex; align-items: center; gap: 32px; padding: 12px 28px 18px; background: var(--device-screen, #1d2024); border-bottom: 1px solid var(--line, #ffffff12); }
+.physical-display { flex: 1 1 330px; max-width: 550px; min-width: 0; margin: 0; }
+.physical-illustration { display: block; width: 100%; max-height: 180px; fill: none; stroke: var(--physical-accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.physical-illustration .physical-guide { stroke: #ffffff16; stroke-width: 1; }
+.physical-illustration .physical-body { fill: color-mix(in srgb, var(--physical-accent) 7%, transparent); }
+.physical-illustration .physical-solid { fill: var(--physical-accent); fill-opacity: .5; }
+.physical-illustration .physical-contact { fill: var(--physical-accent); fill-opacity: .18; stroke-dasharray: 3 3; }
+.physical-display figcaption { font-size: 10px; text-align: center; line-height: 1.5; color: #a9adb2; }
+.physical-readout { display: flex; flex: 1 1 150px; flex-direction: column; gap: 12px; font-size: 10px; line-height: 1.6; color: #a9adb2; }
+.physical-readout strong { color: var(--physical-accent); font-size: 17px; font-weight: 400; }
+.physical-controls { display: flex; padding: 20px 24px 24px; gap: 16px; }
+.physical-sections { display: grid; flex: 1; min-width: 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 16px; align-items: start; }
+.device-physical .physical-group { border: 1px solid var(--line, #ffffff12); border-radius: 5px; padding: 14px 12px 16px; min-width: 0; background: var(--surface-0, #ffffff02); }
+.physical-group h3 { display: flex; gap: 10px; font-size: 11px; font-weight: 500; margin: 0 0 16px; color: var(--text-primary, #ddd); }
+.physical-group h3 span { font-size: 10px; color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); font-variant-numeric: tabular-nums; }
+.physical-knobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 18px 6px; }
+.physical-control:has(.device-switch) { grid-column: 1 / -1; justify-content: flex-start; }
+.physical-control { display: flex; justify-content: center; min-width: 0; }
+.device-physical .device-knob { width: 100%; min-width: 0; max-width: 140px; }
+.device-physical .device-knob-label { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.5; min-height: 33px; display: flex; align-items: center; justify-content: center; text-align: center; overflow-wrap: anywhere; }
+.physical-meter { padding: 8px 4px; align-self: flex-start; position: sticky; top: 0; height: 240px; border-left: 1px solid var(--line, #ffffff12); }
+.physical-meter .device-meter { height: 100%; min-height: 140px; }
+@container (min-width: 1000px) {
+  .physical-winds .physical-sections, .physical-brass .physical-sections { grid-template-columns: 1.2fr .7fr 2fr 1fr; }
+  .physical-winds .physical-group:nth-child(3) .physical-knobs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .physical-brass .physical-group:nth-child(3) .physical-knobs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 560px) {
+  .physical-header { padding: 18px; gap: 16px; }
+  .physical-model { max-width: none; }
+  .physical-bench { padding: 8px 18px 16px; gap: 12px; }
+  .physical-readout { display: none; }
+  .physical-display { max-width: none; }
+  .physical-controls { padding: 16px 12px; gap: 8px; }
+  .physical-sections { gap: 10px; }
+}

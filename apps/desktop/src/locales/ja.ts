@@ -1,3 +1,7 @@
+import { en } from "./en";
+import type { MessageKey } from "./en";
+
+/** Physical instrument labels. */
 export const physicalJa = {
   "physical.parameter.model": "モデル",
   "physical.parameter.hammer_hardness": "ハンマーの硬さ",
@@ -96,8 +100,6 @@ export const physicalJa = {
   "physical.visualHint": "パラメータの模式図（音声波形ではありません）",
 } as const;
 
-import { en } from "./en";
-import type { MessageKey } from "./en";
 
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
@@ -1763,4 +1765,3 @@ export const ja: Record<MessageKey, string> = {
   "importTempo.adopt": "このテンポを使う",
   "importTempo.cancel": "読み込みをやめる",
 };
-
