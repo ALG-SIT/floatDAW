@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Müzik klavyesi",
+  "musicalTyping.close": "Müzik klavyesini kapat",
+  "musicalTyping.noInstrument": "Etkin çalgısı olan bir kanal seçin.",
+  "musicalTyping.error": "MIDI gönderilemedi. Tuşları bırakıp yeniden deneyin.",
+  "musicalTyping.octave": "Oktav",
+  "musicalTyping.velocity": "Tuş şiddeti",
+  "musicalTyping.sustain": "Uzatma",
+  "musicalTyping.help": "A–L ; ' nota · W E T Y U O P siyah tuşlar · Z/X oktav · C/V şiddet · uzatmak için Tab basılı tutun. Metin alanları ve kısayollar etkilenmez.",
+  "musicalTyping.recordHint": "Bu kanalı hazırlayın, sonra Kaydet (R) tuşuna basın.",
+  "musicalTyping.arm": "MIDI girişi olarak kullan",
+  "musicalTyping.recording": "Müzik klavyesi kaydediliyor",
+  "musicalTyping.view": "Görünüm",
+
   "plugins.passProgress": "Arka planda denetleniyor ({pass}. geçiş).",
   "plugins.remainingBundles": "{count} paket henüz denetlenmedi.",
   "plugins.discoveryWaiting": "AU/CLAP keşfi bekleniyor. Tamamlanınca yeniden tarayın veya uygulamayı başlatın.",

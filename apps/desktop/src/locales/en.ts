@@ -1,5 +1,18 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "musicalTyping.title": "Musical Typing",
+  "musicalTyping.close": "Close Musical Typing",
+  "musicalTyping.noInstrument": "Select a track with an enabled instrument to play.",
+  "musicalTyping.error": "MIDI delivery failed. Release the keys and try again.",
+  "musicalTyping.octave": "Octave",
+  "musicalTyping.velocity": "Velocity",
+  "musicalTyping.sustain": "Sustain",
+  "musicalTyping.help": "A–L ; ' play · W E T Y U O P sharps · Z/X octave · C/V velocity · hold Tab to sustain. Text fields and shortcuts pass through.",
+  "musicalTyping.recordHint": "Arm this track for Musical Typing, then press Record (R).",
+  "musicalTyping.arm": "Use as MIDI input",
+  "musicalTyping.recording": "Recording Musical Typing into this track",
+  "musicalTyping.view": "View",
+
   "export.preflightPath": "Choose an output file path (not only whitespace).",
   "export.preflightTail": "Enter a finite tail duration from 0 to 120 seconds.",
   "export.preflightLoop": "Set a non-empty loop range before exporting the loop.",

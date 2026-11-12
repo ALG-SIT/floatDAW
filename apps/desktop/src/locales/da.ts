@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Musikalsk tastatur",
+  "musicalTyping.close": "Luk musikalsk tastatur",
+  "musicalTyping.noInstrument": "Vælg et spor med et aktiveret instrument.",
+  "musicalTyping.error": "MIDI-fejl. Slip tasterne og prøv igen.",
+  "musicalTyping.octave": "Oktav",
+  "musicalTyping.velocity": "Anslagsstyrke",
+  "musicalTyping.sustain": "Hold toner",
+  "musicalTyping.help": "A–L ; ' toner · W E T Y U O P sorte tangenter · Z/X oktav · C/V anslag · hold Tab. Tekstfelter og genveje er stadig tilgængelige.",
+  "musicalTyping.recordHint": "Klargør dette spor, og tryk Optag (R).",
+  "musicalTyping.arm": "Brug som MIDI-indgang",
+  "musicalTyping.recording": "Optager musikalsk tastatur",
+  "musicalTyping.view": "Vis",
+
   "plugins.passProgress": "Kontrol i baggrunden (runde {pass}).",
   "plugins.remainingBundles": "{count} pakker mangler kontrol.",
   "plugins.discoveryWaiting": "Venter på AU/CLAP-registrering. Scan igen efter afslutning eller genstart appen.",

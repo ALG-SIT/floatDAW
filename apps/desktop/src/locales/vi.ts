@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Bàn phím nhạc",
+  "musicalTyping.close": "Đóng bàn phím nhạc",
+  "musicalTyping.noInstrument": "Chọn rãnh có nhạc cụ đang bật.",
+  "musicalTyping.error": "Gửi MIDI thất bại. Thả phím rồi thử lại.",
+  "musicalTyping.octave": "Quãng tám",
+  "musicalTyping.velocity": "Lực nhấn",
+  "musicalTyping.sustain": "Giữ âm",
+  "musicalTyping.help": "A–L ; ' chơi nốt · W E T Y U O P phím đen · Z/X quãng tám · C/V lực nhấn · giữ Tab để ngân. Ô văn bản và phím tắt vẫn hoạt động.",
+  "musicalTyping.recordHint": "Bật thu cho rãnh này, rồi nhấn Thu (R).",
+  "musicalTyping.arm": "Dùng làm đầu vào MIDI",
+  "musicalTyping.recording": "Đang thu bàn phím nhạc",
+  "musicalTyping.view": "Hiển thị",
+
   "plugins.passProgress": "Đang kiểm tra nền (lượt {pass}).",
   "plugins.remainingBundles": "Còn {count} gói chưa kiểm tra.",
   "plugins.discoveryWaiting": "Đang chờ phát hiện AU/CLAP. Quét lại sau khi hoàn tất hoặc khởi động lại ứng dụng.",

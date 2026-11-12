@@ -93,6 +93,19 @@ const press = async (target: EventTarget, init: KeyboardEventInit = {}) => {
   return event;
 };
 
+it("View and Cmd+Shift+K toggle Musical Typing without taking Cmd+K or Space", async () => {
+  await click(host.querySelector(".musical-typing-view-menu button")!);
+  expect(host.querySelector(".musical-typing")).not.toBeNull();
+  expect(localStorage.getItem("float.musicalTyping.open")).toBe("true");
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
+  expect(host.querySelector(".musical-typing")).toBeNull();
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
+  expect(host.querySelector(".musical-typing")).not.toBeNull();
+  await press(document.body); expect(transportCalls()).toHaveLength(1);
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true });
+  expect(host.querySelector('[data-testid="command-palette"]')).not.toBeNull();
+});
+
 it("Space toggles play then stop exactly once each", async () => {
   await press(document.body);
   expect(transportCalls()).toHaveLength(1);

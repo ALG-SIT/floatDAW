@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "音乐键盘",
+  "musicalTyping.close": "关闭音乐键盘",
+  "musicalTyping.noInstrument": "请选择带有已启用乐器的轨道。",
+  "musicalTyping.error": "MIDI发送失败。请松开按键后重试。",
+  "musicalTyping.octave": "八度",
+  "musicalTyping.velocity": "力度",
+  "musicalTyping.sustain": "延音",
+  "musicalTyping.help": "A–L ; ' 演奏 · W E T Y U O P 黑键 · Z/X 八度 · C/V 力度 · 按住Tab延音。文本输入和快捷键不受影响。",
+  "musicalTyping.recordHint": "预备此轨道，然后按录音（R）。",
+  "musicalTyping.arm": "用作MIDI输入",
+  "musicalTyping.recording": "正在录制音乐键盘",
+  "musicalTyping.view": "视图",
+
   "plugins.passProgress": "正在后台检查（第{pass}轮）。",
   "plugins.remainingBundles": "还有{count}个包未检查。",
   "plugins.discoveryWaiting": "正在等待AU/CLAP发现响应。完成后重新扫描或重启应用。",

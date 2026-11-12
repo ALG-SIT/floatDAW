@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Tastiera musicale",
+  "musicalTyping.close": "Chiudi tastiera musicale",
+  "musicalTyping.noInstrument": "Seleziona una traccia con uno strumento attivo.",
+  "musicalTyping.error": "Invio MIDI non riuscito. Rilascia i tasti e riprova.",
+  "musicalTyping.octave": "Ottava",
+  "musicalTyping.velocity": "Dinamica",
+  "musicalTyping.sustain": "Sostieni",
+  "musicalTyping.help": "A–L ; ' note · W E T Y U O P tasti neri · Z/X ottava · C/V dinamica · tieni Tab per sostenere. Testo e scorciatoie restano disponibili.",
+  "musicalTyping.recordHint": "Arma questa traccia, poi premi Registra (R).",
+  "musicalTyping.arm": "Usa come ingresso MIDI",
+  "musicalTyping.recording": "Registrazione della tastiera musicale",
+  "musicalTyping.view": "Vista",
+
   "plugins.passProgress": "Analisi in background (passaggio {pass}).",
   "plugins.remainingBundles": "{count} bundle ancora da esaminare.",
   "plugins.discoveryWaiting": "In attesa del rilevamento AU/CLAP. Ripeti la scansione al termine o riavvia l’app.",

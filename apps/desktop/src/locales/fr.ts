@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Clavier musical",
+  "musicalTyping.close": "Fermer le clavier musical",
+  "musicalTyping.noInstrument": "Sélectionnez une piste avec un instrument activé.",
+  "musicalTyping.error": "Échec MIDI. Relâchez les touches et réessayez.",
+  "musicalTyping.octave": "Octave",
+  "musicalTyping.velocity": "Vélocité",
+  "musicalTyping.sustain": "Maintien",
+  "musicalTyping.help": "A–L ; ' : notes · W E T Y U O P : touches noires · Z/X : octave · C/V : vélocité · Tab maintient les notes. Les champs de texte et raccourcis restent accessibles.",
+  "musicalTyping.recordHint": "Armez cette piste, puis lancez l’enregistrement (R).",
+  "musicalTyping.arm": "Utiliser comme entrée MIDI",
+  "musicalTyping.recording": "Enregistrement du clavier musical",
+  "musicalTyping.view": "Affichage",
+
   "plugins.passProgress": "Analyse en arrière-plan (passe {pass}).",
   "plugins.remainingBundles": "{count} bundles restent à examiner.",
   "plugins.discoveryWaiting": "En attente de la détection AU/CLAP. Relancez après sa fin ou redémarrez l’application.",

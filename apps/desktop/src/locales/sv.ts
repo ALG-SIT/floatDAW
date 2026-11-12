@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Musikaliskt tangentbord",
+  "musicalTyping.close": "Stäng musikaliskt tangentbord",
+  "musicalTyping.noInstrument": "Välj ett spår med ett aktiverat instrument.",
+  "musicalTyping.error": "MIDI-fel. Släpp tangenterna och försök igen.",
+  "musicalTyping.octave": "Oktav",
+  "musicalTyping.velocity": "Anslagsstyrka",
+  "musicalTyping.sustain": "Håll toner",
+  "musicalTyping.help": "A–L ; ' toner · W E T Y U O P svarta tangenter · Z/X oktav · C/V anslag · håll Tab. Textfält och kortkommandon fungerar som vanligt.",
+  "musicalTyping.recordHint": "Armera detta spår och tryck Spela in (R).",
+  "musicalTyping.arm": "Använd som MIDI-ingång",
+  "musicalTyping.recording": "Spelar in musikaliskt tangentbord",
+  "musicalTyping.view": "Visa",
+
   "plugins.passProgress": "Kontrollerar i bakgrunden (omgång {pass}).",
   "plugins.remainingBundles": "{count} paket återstår att kontrollera.",
   "plugins.discoveryWaiting": "Väntar på AU/CLAP-sökning. Sök igen när den är klar eller starta om appen.",

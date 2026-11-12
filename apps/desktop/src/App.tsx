@@ -28,6 +28,7 @@ import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
 import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
+import { MusicalTypingWindow } from "./components/MusicalTypingWindow";
 import { listen } from "@tauri-apps/api/event";
 import {
   useCallback,
@@ -1270,6 +1271,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }
   useEffect(() => () => auditionSchedulerRef.current?.dispose(), []);
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
+  const [musicalTypingOpen, setMusicalTypingOpen] = useState(() => {
+    try { return localStorage.getItem("float.musicalTyping.open") === "true"; } catch { return false; }
+  });
+  useEffect(() => { try { localStorage.setItem("float.musicalTyping.open", String(musicalTypingOpen)); } catch { /* storage unavailable */ } }, [musicalTypingOpen]);
   const nativeMenuActions = useRef<Record<string, () => void>>({});
   useEffect(() => {
     let cancelled = false;
@@ -2948,6 +2953,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       if (target?.closest('[role="dialog"][aria-modal="true"]')) return;
       const editing = Boolean(target?.closest("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
+      if (!editing && !event.isComposing && (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        if (!event.repeat) setMusicalTypingOpen(open => !open);
+        return;
+      }
       if (!event.isComposing && isPrimaryShortcut(event, "f")) {
         event.preventDefault();
         setBrowserTab("loops");
@@ -4082,6 +4092,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("edit", "cmd.addAudioTrack", "audio", () => void addAudioTrack()),
     paletteItem("edit", "cmd.addMidiTrackAction", "instrument", () => void addMidiTrack()),
     ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
+    paletteItem("view", "musicalTyping.title", "keyboard", () => setMusicalTypingOpen(open => !open), { shortcut: "⌘/Ctrl ⇧ K" }),
     paletteItem("view", "shortcuts.fit", "expand", () => timelineRef.current?.fit(), { shortcut: shortcutHint("fit") }),
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
@@ -4171,12 +4182,24 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
+        {musicalTypingOpen && <MusicalTypingWindow key={projectSessionKey}
+          trackId={selectedTrack?.track_id ?? null}
+          trackName={selectedTrack?.name ?? "—"}
+          instanceId={selectedTrack?.effects.find(effect => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
+          instrumentName={selectedTrack?.effects.filter(effect => effect.enabled && isInstrumentEffect(effect, pluginNames)).map(effect => getEffectDisplayName(effect, pluginNames, t)).join(", ") || "—"}
+          recordingSession={ui.project.recording.recording && ui.project.recording.input_source === "midi-inject" && ui.project.recording.armed_track === selectedTrack?.track_id ? ui.project.recording.recording_session_id ?? "active" : null}
+          onArm={!ui.project.recording.recording && selectedTrack?.kind === "midi" ? () => void run(async () => {
+            await invoke("arm_recording", { track: selectedTrack.track_id, inputSource: "midi-inject", countInBars: 0 });
+          }) : undefined}
+          onClose={() => setMusicalTypingOpen(false)}
+        />}
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
             <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
+            <details className="musical-typing-view-menu"><summary>{t("musicalTyping.view")}</summary><button onClick={event => { setMusicalTypingOpen(open => !open); event.currentTarget.closest("details")?.removeAttribute("open"); }}>{t("musicalTyping.title")} · ⌘/Ctrl ⇧ K</button></details>
             <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
             <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
             <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>

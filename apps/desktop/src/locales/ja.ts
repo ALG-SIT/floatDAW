@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "ミュージカルタイピング",
+  "musicalTyping.close": "ミュージカルタイピングを閉じる",
+  "musicalTyping.noInstrument": "有効な音源のあるトラックを選択してください。",
+  "musicalTyping.error": "MIDI送信に失敗しました。キーを離して再度お試しください。",
+  "musicalTyping.octave": "オクターブ",
+  "musicalTyping.velocity": "ベロシティ",
+  "musicalTyping.sustain": "サステイン",
+  "musicalTyping.help": "A〜L ; ' で演奏 · W E T Y U O P は黒鍵 · Z/X でオクターブ · C/V で強弱 · Tab長押しでサステイン。文字入力と修飾キー付きショートカットは優先されます。",
+  "musicalTyping.recordHint": "このトラックを入力先に設定し、録音（R）を開始してください。",
+  "musicalTyping.arm": "MIDI入力に設定",
+  "musicalTyping.recording": "このトラックに演奏を録音中",
+  "musicalTyping.view": "表示",
+
   "export.preflightPath": "出力先のファイルパスを入力してください（空白のみは無効です）。",
   "export.preflightTail": "余韻の長さは0〜120秒の有限の数値で入力してください。",
   "export.preflightLoop": "ループを書き出すには、長さのあるループ範囲を設定してください。",

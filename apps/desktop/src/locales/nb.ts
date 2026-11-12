@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Musikalsk tastatur",
+  "musicalTyping.close": "Lukk musikalsk tastatur",
+  "musicalTyping.noInstrument": "Velg et spor med et aktivert instrument.",
+  "musicalTyping.error": "MIDI-feil. Slipp tastene og prøv igjen.",
+  "musicalTyping.octave": "Oktav",
+  "musicalTyping.velocity": "Anslagsstyrke",
+  "musicalTyping.sustain": "Hold toner",
+  "musicalTyping.help": "A–L ; ' toner · W E T Y U O P svarte tangenter · Z/X oktav · C/V anslag · hold Tab. Tekstfelt og snarveier er fortsatt tilgjengelige.",
+  "musicalTyping.recordHint": "Klargjør dette sporet, og trykk Ta opp (R).",
+  "musicalTyping.arm": "Bruk som MIDI-inngang",
+  "musicalTyping.recording": "Tar opp musikalsk tastatur",
+  "musicalTyping.view": "Vis",
+
   "plugins.passProgress": "Kontrollerer i bakgrunnen (runde {pass}).",
   "plugins.remainingBundles": "{count} pakker gjenstår å kontrollere.",
   "plugins.discoveryWaiting": "Venter på AU/CLAP-søk. Søk på nytt etterpå eller start appen på nytt.",

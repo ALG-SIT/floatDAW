@@ -4,6 +4,19 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "musicalTyping.title": "Musiktastatur",
+  "musicalTyping.close": "Musiktastatur schließen",
+  "musicalTyping.noInstrument": "Eine Spur mit aktiviertem Instrument auswählen.",
+  "musicalTyping.error": "MIDI-Übertragung fehlgeschlagen. Tasten loslassen und erneut versuchen.",
+  "musicalTyping.octave": "Oktave",
+  "musicalTyping.velocity": "Anschlagstärke",
+  "musicalTyping.sustain": "Halten",
+  "musicalTyping.help": "A–L ; ' spielen · W E T Y U O P schwarze Tasten · Z/X Oktave · C/V Anschlag · Tab halten. Texteingaben und Tastenkürzel bleiben verfügbar.",
+  "musicalTyping.recordHint": "Diese Spur scharfschalten, dann Aufnahme (R) starten.",
+  "musicalTyping.arm": "Als MIDI-Eingang verwenden",
+  "musicalTyping.recording": "Musiktastatur wird aufgenommen",
+  "musicalTyping.view": "Ansicht",
+
   "plugins.passProgress": "Prüfung im Hintergrund (Durchlauf {pass}).",
   "plugins.remainingBundles": "{count} Bundles sind noch ungeprüft.",
   "plugins.discoveryWaiting": "Warten auf AU/CLAP-Erkennung. Danach erneut scannen oder die App neu starten.",
