@@ -194,6 +194,21 @@ mod tests {
     }
 
     #[test]
+    fn production_guidance_honors_operation_availability() {
+        let content = read_production_skill("production").unwrap().content;
+        assert!(content.contains("制作session操作が公開されている場合"));
+        assert!(content.contains("非公開ならschema照会を繰り返さず報告に記録"));
+    }
+
+    #[test]
+    fn delivery_guidance_honors_operation_availability() {
+        let content = read_production_skill("delivery").unwrap().content;
+        assert!(content.contains("get_export_artifact`が公開されている場合"));
+        assert!(content.contains("回収できない検証項目を報告"));
+        assert!(content.contains("最終WAVの測定を省略しない"));
+    }
+
+    #[test]
     fn production_guidance_persists_progress_and_binds_measurements_to_evidence() {
         let production = read_production_skill("production").expect("root").content;
         for required in [
