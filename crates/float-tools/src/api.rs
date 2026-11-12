@@ -1111,8 +1111,23 @@ impl ToolApi {
                         "A range target already carries its range; omit `range`.",
                     ));
                 }
-                // Resolve the target first so an unknown track or clip is reported as such.
-                resolve_analysis_range(snapshot.project(), target)?;
+                // Check identity independently of the target's full extent: a
+                // bounded excerpt of a long song must not inherit its render cap.
+                match target {
+                    AnalysisTarget::Track { track_id } => {
+                        snapshot
+                            .project()
+                            .track(track_id)
+                            .ok_or_else(|| not_found("track", json!(track_id)))?;
+                    }
+                    AnalysisTarget::Clip { clip_id } => {
+                        snapshot
+                            .project()
+                            .clip(clip_id)
+                            .ok_or_else(|| not_found("clip", json!(clip_id)))?;
+                    }
+                    AnalysisTarget::Range { .. } => unreachable!("range targets rejected above"),
+                }
                 let project_end = project_end_sample(snapshot.project());
                 if range.start_sample >= range.end_sample {
                     return Err(range_error(
@@ -1124,7 +1139,7 @@ impl ToolApi {
                         "`range` must lie inside the project, which ends at sample {project_end}."
                     )));
                 }
-                validate_range(range).map_err(|e| range_error(e.message().to_owned()))?;
+                validate_range(range)?;
                 range
             }
         };
@@ -4826,8 +4841,14 @@ fn validate_range(range: SampleRange) -> ToolResult<()> {
     if range.end_sample.saturating_sub(range.start_sample) > MAX_TOOL_RENDER_FRAMES {
         return Err(ToolError::new(
             ToolErrorCode::Validation,
-            "The sample range exceeds the bounded preview/analysis render limit.",
-        ));
+            "The requested audio range exceeds the render frame limit.",
+        )
+        .with_detail("field", json!("range"))
+        .with_detail("actual", json!(range.end_sample - range.start_sample))
+        .with_detail("maximum", json!(MAX_TOOL_RENDER_FRAMES))
+        .with_hint(format!(
+            "Choose an explicit range of at most {MAX_TOOL_RENDER_FRAMES} sample frames; split longer audio into smaller ranges."
+        )));
     }
     Ok(())
 }

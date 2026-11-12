@@ -109,8 +109,16 @@ fn parse_term(term: &str) -> Result<Ratio, String> {
                 d: 1,
             });
         }
-        let fraction_value = digits(fraction)?;
-        let scale = 10_i128.pow(u32::try_from(fraction.len()).unwrap_or(12));
+        // Generated note lists commonly contain the full decimal serialization
+        // of an f64. Keep this exact (not an f64 parse) until tick rounding, while
+        // retaining a finite precision bound and the 12-digit integer limits.
+        if fraction.len() > 18 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("\"{term}\" must have at most 18 decimal places"));
+        }
+        let fraction_value = fraction
+            .parse::<i128>()
+            .map_err(|_| format!("\"{term}\" is not a number"))?;
+        let scale = 10_i128.pow(fraction.len() as u32);
         return Ok(Ratio {
             n: whole_value * scale + fraction_value,
             d: scale,

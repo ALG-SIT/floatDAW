@@ -104,6 +104,109 @@ fn assert_full_result(result: &float_tools::AnalyzeAudioResult, revision: u64) {
 }
 
 #[test]
+fn render_range_limit_returns_actionable_bounds() {
+    use float_tools::{SampleRange, ToolErrorCode};
+
+    let api = api(project(vec![], vec![]), HashMap::new());
+    let error = api
+        .analyze_audio(
+            AnalysisTarget::Range {
+                range: SampleRange {
+                    start_sample: 0,
+                    end_sample: 12_000_001,
+                },
+            },
+            AnalysisKind::Full,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ToolErrorCode::Validation);
+    assert_eq!(error.details()["field"], "range");
+    assert_eq!(error.details()["actual"], 12_000_001_u64);
+    assert_eq!(error.details()["maximum"], 12_000_000_u64);
+    assert!(error.hint().unwrap().contains("12000000"));
+    // Slash-bearing preview/analysis was redacted as a local path in traces.
+    assert!(!error.message().contains('/'));
+}
+
+#[test]
+fn explicit_analysis_range_accepts_long_tracks_and_clips() {
+    use float_core::{BeatTick, MidiClipContent, TICKS_PER_QUARTER};
+    use float_tools::{SampleRange, ToolErrorCode};
+
+    let track_id = TrackId::from_uuid(uid(901));
+    let clip_id = float_core::ClipId::from_uuid(uid(902));
+    // 600 seconds at 48 kHz: the whole target exceeds the 12M-frame cap,
+    // but the requested excerpt is only 128 frames. No large PCM fixture.
+    let len = BeatTick::new(1200 * TICKS_PER_QUARTER).unwrap();
+    let long_clip = Clip::new(
+        clip_id,
+        ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        ClipExtent::Musical { len },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: len,
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let track = Track::with_clips(
+        track_id,
+        TrackKind::Midi,
+        "Long song",
+        vec![long_clip],
+        TrackMixState::default(),
+    );
+    let api = api(project(vec![track], vec![]), HashMap::new());
+    let before = api.current_project().unwrap();
+    let range = SampleRange {
+        start_sample: 1000,
+        end_sample: 1128,
+    };
+    for target in [
+        AnalysisTarget::Track { track_id },
+        AnalysisTarget::Clip { clip_id },
+    ] {
+        let result = api
+            .analyze_audio_in_range(target, AnalysisKind::Full, Some(range))
+            .unwrap();
+        assert_eq!(result.range, range);
+        assert_eq!(result.analysis.frames, 128);
+        assert_eq!(result.revision, before.1);
+        assert_eq!(
+            api.analyze_audio(target, AnalysisKind::Full)
+                .unwrap_err()
+                .code(),
+            ToolErrorCode::Validation
+        );
+    }
+    let bulk = api
+        .analyze_audio_bulk(
+            vec![AnalysisTarget::Track { track_id }],
+            AnalysisKind::Full,
+            Some(range),
+        )
+        .unwrap();
+    assert_eq!(bulk.results.len(), 1);
+    assert_eq!(bulk.results[0].analysis.frames, 128);
+    let unknown = api
+        .analyze_audio_in_range(
+            AnalysisTarget::Track {
+                track_id: TrackId::from_uuid(uid(999)),
+            },
+            AnalysisKind::Full,
+            Some(range),
+        )
+        .unwrap_err();
+    assert_eq!(unknown.code(), ToolErrorCode::NotFound);
+    assert_eq!(api.current_project().unwrap(), before);
+}
+
+#[test]
 fn readonly_bulk_audio_track_analysis_preserves_live_state() {
     assert_readonly_source_track_analysis(TrackKind::Audio);
 }

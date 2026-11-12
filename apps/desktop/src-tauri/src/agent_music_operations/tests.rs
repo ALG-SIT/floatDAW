@@ -120,6 +120,50 @@ fn notation_pitch_names_and_numbers() {
 }
 
 #[test]
+fn notation_accepts_generated_decimal_precision() {
+    let g = grid(four_four());
+    // Actual generated lengths from production traces; nearest-tick conversion
+    // must not require the caller to pre-round a floating-point serialization.
+    for (decimal, fraction) in [
+        ("1.2449999999999999", "249/200"),
+        ("2.0749999999999997", "83/40"),
+        ("0.7600000000000002", "19/25"),
+        ("0.3499999999999996", "7/20"),
+    ] {
+        let parsed = parse_notes(&format!("1:1 C4 {decimal} 79"), &g).unwrap();
+        let expected = parse_notes(&format!("1:1 C4 {fraction} 79"), &g).unwrap();
+        assert_eq!(parsed.notes, expected.notes, "{decimal}");
+        assert!(!parsed.rounding.is_empty());
+        let printed = format_notes(&g, &parsed.notes);
+        assert_eq!(parse_notes(&printed, &g).unwrap().notes, parsed.notes);
+    }
+    let position = parse_notes("1:1.2449999999999999 C4 1", &g).unwrap();
+    let expected = parse_notes("1:249/200 C4 1", &g).unwrap();
+    assert_eq!(position.notes, expected.notes);
+}
+
+#[test]
+fn notation_decimal_extension_preserves_strict_validation() {
+    let g = grid(four_four());
+    let accepted = parse_notes("1:1 C4 1.000000000000000001 96 ch=16", &g).unwrap();
+    assert_eq!(accepted.notes[0].len, Q);
+    assert_eq!(accepted.notes[0].channel, 15);
+    assert_eq!(accepted.rounding.len(), 1);
+    for bad in [
+        "1:1 C4 1.0000000000000000001",
+        "1:1 C4 1.00000000000000000x",
+        "1:1 C4 1000000000000.5",
+        "1:1 C4 1e-1",
+        "1:1 C4 NaN",
+        "1:1 C4 1 73.5",
+        "1:1 C4 0.000000000000000001",
+        "1:1 C4 -0.5",
+    ] {
+        assert!(parse_notes(bad, &g).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn notation_rounds_to_the_nearest_tick_and_says_so() {
     let g = grid(four_four());
     let parsed = parse_notes("1:1+1/7 C4 1/7\n1:2 D4 1\n", &g).unwrap();
