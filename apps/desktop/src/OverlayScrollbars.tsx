@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useI18n } from "./i18n";
 
 const HIDE_AFTER_MS = 850;
 const THUMB_MIN_PX = 20;
@@ -123,6 +124,7 @@ function scrollableTarget(target: EventTarget | null): HTMLElement | null {
 }
 
 export function OverlayScrollbars() {
+  const { t } = useI18n();
   const [surface, setSurface] = useState<Surface | null>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number | null>(null);
@@ -231,7 +233,7 @@ export function OverlayScrollbars() {
   return <div ref={overlayRef} className="overlay-scrollbars" aria-live="off">
     {vertical && <div {...common} className={`${common.className} vertical`} style={{ ...common.style, left: Math.max(0, surface.rect.right - TRACK_EDGE_PX), top: surface.rect.top, height: surface.clientHeight }}
       onPointerDown={(event) => begin("y", vertical, event)}>
-      <div role="scrollbar" aria-label="Vertical scroll" aria-orientation="vertical" aria-valuemin={0} aria-valuemax={Math.round(vertical.maxScroll)} aria-valuenow={Math.round(vertical.scrollOffset)} tabIndex={surface.active ? 0 : -1}
+      <div role="scrollbar" aria-label={t("a11y.verticalScroll")} aria-orientation="vertical" aria-valuemin={0} aria-valuemax={Math.round(vertical.maxScroll)} aria-valuenow={Math.round(vertical.scrollOffset)} tabIndex={surface.active ? 0 : -1}
         className="overlay-scrollbar-thumb" style={{ top: scrollbarThumbOffset(vertical), height: vertical.thumbLength }}
         onPointerDown={(event) => begin("y", vertical, event)}
         onPointerMove={(event) => { const state = drag.current; if (state?.axis === "y" && state.pointer === event.pointerId) moveTo("y", state.scrollOffset + (event.clientY - state.coordinate) * vertical.maxScroll / Math.max(1, vertical.trackLength - vertical.thumbLength)); }}
@@ -240,7 +242,7 @@ export function OverlayScrollbars() {
     </div>}
     {horizontal && <div {...common} className={`${common.className} horizontal`} style={{ ...common.style, ...timelineHorizontalTrackGeometry(surface.rect, surface.horizontalRect ?? surface.rect), width: surface.horizontalClientWidth ?? surface.clientWidth }}
       onPointerDown={(event) => begin("x", horizontal, event)}>
-      <div role="scrollbar" aria-label="Horizontal scroll" aria-orientation="horizontal" aria-valuemin={0} aria-valuemax={Math.round(horizontal.maxScroll)} aria-valuenow={Math.round(horizontal.scrollOffset)} tabIndex={surface.active ? 0 : -1}
+      <div role="scrollbar" aria-label={t("a11y.horizontalScroll")} aria-orientation="horizontal" aria-valuemin={0} aria-valuemax={Math.round(horizontal.maxScroll)} aria-valuenow={Math.round(horizontal.scrollOffset)} tabIndex={surface.active ? 0 : -1}
         className="overlay-scrollbar-thumb" style={{ left: scrollbarThumbOffset(horizontal), width: horizontal.thumbLength }}
         onPointerDown={(event) => begin("x", horizontal, event)}
         onPointerMove={(event) => { const state = drag.current; if (state?.axis === "x" && state.pointer === event.pointerId) moveTo("x", state.scrollOffset + (event.clientX - state.coordinate) * horizontal.maxScroll / Math.max(1, horizontal.trackLength - horizontal.thumbLength)); }}

@@ -1,7 +1,6 @@
 import type { CSSProperties } from "react";
 import { useI18n } from "../../i18n";
 import { physicalEn } from "../../locales/en";
-import { physicalJa } from "../../locales/ja";
 import type { PluginEditorParameter } from "../../types";
 import type { DeviceProps } from "./BuiltinDeviceHost";
 import type { DeviceController } from "./useDeviceController";
@@ -100,9 +99,8 @@ function InstrumentVisual({ family, ctl, model }: { family: Family; ctl: DeviceC
 
 /** Dedicated family layouts, with metadata-driven fallback for future parameters. */
 export function PhysicalDevice({ ctl, meters, parameters, pluginId }: DeviceProps) {
-  const { t, language } = useI18n();
-  const labels: Record<keyof typeof physicalEn, string> = language === "ja" ? physicalJa : physicalEn;
-  const pt = (key: keyof typeof physicalEn) => labels[key];
+  const { t } = useI18n();
+  const pt = (key: keyof typeof physicalEn) => t(key);
   const raw = pluginId.toLowerCase().replace(/^builtin:/, "").replace(/^float\./, "");
   const family: Family = raw in FAMILIES ? raw as Family : "piano";
   const config = FAMILIES[family];

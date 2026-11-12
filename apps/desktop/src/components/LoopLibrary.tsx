@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
-import { GENRE_CANDIDATES, MOOD_CANDIDATES, acousticSummary, acousticDetail, type AcousticCandidates, KEY_NAMES, musicalSummary, type MusicalMetadata, type SampleFilters, type SampleKind } from "../sampleMetadata";
+import { acousticSummary, acousticDetail, type AcousticCandidates, musicalParts, type MusicalMetadata } from "../sampleMetadata";
+import { EMPTY_LOOP_FILTERS, LoopFilterPanel, buildSampleFilters, type LoopFilterDraft } from "./LoopFilterPanel";
 import { useI18n } from "../i18n";
 import type { LoopEntry } from "../types";
 import "./loop-library-ux.css";
@@ -61,22 +62,8 @@ export function LoopLibrary({
   refreshIndexBusy = false,
 }: LoopLibraryProps) {
   const { t } = useI18n();
-  const [genre, setGenre] = useState("");
-  const [mood, setMood] = useState("");
-  const [sampleKind, setSampleKind] = useState<SampleKind | "">("");
-  const [bpmMin, setBpmMin] = useState("");
-  const [bpmMax, setBpmMax] = useState("");
-  const [keyTonic, setKeyTonic] = useState("");
-  const [keyMode, setKeyMode] = useState<"" | "major" | "minor">("");
-  const filters = useMemo<SampleFilters>(() => ({
-    ...(genre ? { genre } : {}),
-    ...(mood ? { mood } : {}),
-    ...(sampleKind ? { sample_kind: sampleKind } : {}),
-    ...(bpmMin ? { bpm_min: Number(bpmMin) } : {}),
-    ...(bpmMax ? { bpm_max: Number(bpmMax) } : {}),
-    ...(keyTonic ? { key_tonic: Number(keyTonic) } : {}),
-    ...(keyMode ? { key_mode: keyMode } : {}),
-  }), [sampleKind, bpmMin, bpmMax, keyTonic, keyMode, genre, mood]);
+  const [filterDraft, setFilterDraft] = useState<LoopFilterDraft>(EMPTY_LOOP_FILTERS);
+  const { filters, bpmError } = useMemo(() => buildSampleFilters(filterDraft), [filterDraft]);
   const hasFilters = Object.keys(filters).length > 0;
   const filterRequestKey = JSON.stringify([query.trim(), filters]);
   const [filterResponse, setFilterResponse] = useState<{ key: string; results: SemanticLoopResult[] } | null>(null);
@@ -97,7 +84,7 @@ export function LoopLibrary({
         const response = await invoke<{ results: SemanticLoopResult[] }>("search_loop_library", { query: query.trim(), limit: 100, filters });
         if (!cancelled) setFilterResponse({ key: filterRequestKey, results: response.results });
       } catch {
-        if (!cancelled) { setFilterResponse(null); setFilterError("Musical search unavailable. Check BPM range (40–300) and index status."); }
+        if (!cancelled) { setFilterResponse(null); setFilterError(t("loopFilter.searchFailed")); }
       } finally {
         if (!cancelled) {
           setFilterBusy(false);
@@ -242,21 +229,8 @@ export function LoopLibrary({
           : <progress aria-label={t("browser.searchingLoops")} />}
         {showIndexProgress && progress && progress.failed > 0 && <small>{t("browser.vectorizationFailed", { count: progress.failed })}</small>}
       </div>}
-      <details className="loop-library-musical-filters">
-        <summary>Musical filters · estimates</summary>
-        <div className="loop-library-filter-fields">
-          <label>Kind<select aria-label="Sample kind" value={sampleKind} onChange={e => { const value = e.target.value; if (value === "" || value === "loop" || value === "oneshot" || value === "unknown") setSampleKind(value); }}><option value="">Any</option><option value="loop">Loop?</option><option value="oneshot">One-shot?</option><option value="unknown">Unknown</option></select></label>
-          <label>BPM ≥<input aria-label="Minimum BPM" type="number" min="40" max="300" value={bpmMin} onChange={e => setBpmMin(e.target.value)} /></label>
-          <label>BPM ≤<input aria-label="Maximum BPM" type="number" min="40" max="300" value={bpmMax} onChange={e => setBpmMax(e.target.value)} /></label>
-          <label>Key<select aria-label="Key tonic" value={keyTonic} onChange={e => setKeyTonic(e.target.value)}><option value="">Any</option>{KEY_NAMES.map((name, i) => <option key={i} value={i}>{name}</option>)}</select></label>
-          <label>Mode<select aria-label="Key mode" value={keyMode} onChange={e => { const value = e.target.value; if (value === "" || value === "major" || value === "minor") setKeyMode(value); }}><option value="">Any</option><option value="major">Major</option><option value="minor">Minor</option></select></label>
-          <label>Genre candidates<select aria-label="Genre candidates (audio embedding)" value={genre} onChange={e => setGenre(e.target.value)}><option value="">Any</option><option value="unknown">Unknown</option>{GENRE_CANDIDATES.map(label => <option key={label} value={label}>{label}?</option>)}</select></label>
-          <label>Mood candidates<select aria-label="Mood candidates (audio embedding)" value={mood} onChange={e => setMood(e.target.value)}><option value="">Any</option><option value="unknown">Unknown</option>{MOOD_CANDIDATES.map(label => <option key={label} value={label}>{label}?</option>)}</select></label>
-          <button type="button" onClick={() => { setGenre(""); setMood(""); setSampleKind(""); setBpmMin(""); setBpmMax(""); setKeyTonic(""); setKeyMode(""); }}>Reset</button>
-        </div>
-        <small>Genre/mood filters match uncalibrated audio_embedding candidates, not filename/path tags or proven facts. Unknown means unavailable or insufficient evidence, not absence. Matches any estimated candidate, including half/double tempo. Unknown values do not match BPM/key filters. Up to 100 results.</small>
-      </details>
-      {filterError && <small role="alert">{filterError}</small>}
+      <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError} />
+      {filterError && <small className="loop-library-filter-error" role="alert">{filterError}</small>}
       <div
         ref={scrollContainerRef}
         className="loop-library"
@@ -288,8 +262,15 @@ export function LoopLibrary({
                 <span title={loop.path}>
                   <strong>{loop.name}</strong>
                   <small>{(hasSelectedSemanticResults ? selectedResults?.find((result) => result.id === loop.id)?.analysis?.description : undefined) || loop.tags.join(" · ") || t("browser.audioLoop")}</small>
-                  {(() => { const metadata = metadataById.get(loop.id); return metadata ? <small className="loop-entry-musical" title={`${metadata.sample_kind.basis} · ${metadata.key_basis}`}>{musicalSummary(metadata)}</small> : null; })()}
-                  {hasSelectedSemanticResults && (() => { const tag = selectedResults?.find(result => result.id === loop.id)?.analysis?.acoustic_candidates; return <small className="loop-entry-acoustic" title={acousticDetail(tag)}>{acousticSummary(tag)}</small>; })()}
+                  {(() => {
+                    const metadata = metadataById.get(loop.id);
+                    if (!metadata) return null;
+                    return <small className="loop-entry-musical" title={t("loopMeta.estimatedTitle", { basis: `${metadata.sample_kind.basis} · ${metadata.key_basis}` })}>
+                      <span className="loop-entry-estimate-label">{t("loopMeta.estimatedLabel")}</span>
+                      {musicalParts(t, metadata).map((part, index) => <span key={index} className="loop-entry-estimate">{part}</span>)}
+                    </small>;
+                  })()}
+                  {hasSelectedSemanticResults && (() => { const tag = selectedResults?.find(result => result.id === loop.id)?.analysis?.acoustic_candidates; return <small className="loop-entry-acoustic" title={acousticDetail(t, tag)}><span className="loop-entry-estimate-label">{t("loopMeta.estimatedLabel")}</span> {acousticSummary(t, tag)}</small>; })()}
                 </span>
                 <button
                   type="button"

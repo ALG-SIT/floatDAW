@@ -84,7 +84,7 @@ export default function SettingsModal({
   onChangePartnerBackend,
   acpSettingsController,
 }: SettingsModalProps) {
-  const { language, t } = useI18n();
+  const { t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
   const [preferredPartnerBackend, setPreferredPartnerBackend] = useState(readPartnerBackendPreference);
   const [editorPreferences, setEditorPreferences] = useState(readEditorPreferences);
@@ -498,8 +498,8 @@ export default function SettingsModal({
                   } });
                 }}
               >
-                <option value="stereo" disabled={outputChannels === 1}>Stereo</option>
-                <option value="mono">Mono</option>
+                <option value="stereo" disabled={outputChannels === 1}>{t("settings.outputModeStereo")}</option>
+                <option value="mono">{t("settings.outputModeMono")}</option>
               </select>
             </div>
             <div className="export-field">
@@ -937,7 +937,7 @@ export default function SettingsModal({
                         />
                         <span>
                           <strong>{t("aiSettings.cloudConsentTitle")}</strong>
-                          <small>{language === "ja" ? "入力文と、プロジェクトや選択状態が存在するかどうかだけをJevへHTTPSで送信します。音声・ファイル・プロジェクト内容は送りません。" : "Send the prompt and presence of project/selection state to Jev over HTTPS. Audio, files, and project contents are not sent."}</small>
+                          <small>{t("aiSettings.jevCloudConsentBody")}</small>
                         </span>
                       </label>
                     </>

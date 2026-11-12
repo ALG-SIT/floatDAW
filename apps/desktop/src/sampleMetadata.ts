@@ -1,3 +1,5 @@
+import type { MessageKey } from "./locales/en";
+
 /** DSP estimates are candidates, never calibrated probabilities or filename facts. */
 export type SampleKind = "loop" | "oneshot" | "unknown";
 export interface SampleFilters {
@@ -29,17 +31,55 @@ export interface AcousticCandidates {
   mood: { label: string; similarity: number }[];
   uncertainty_reason: string;
 }
-export function acousticSummary(tag?: AcousticCandidates): string {
-  if (!tag || tag.status !== "candidate" || tag.source !== "audio_embedding") return "Audio candidates: unknown";
-  return `Audio candidates: genre ${tag.genre.map(c => c.label).join(" / ") || "unknown"} · mood ${tag.mood.map(c => c.label).join(" / ") || "unknown"}`;
+
+/** Same range the backend validates for BPM filters (`SampleFilters` in sample_musical.rs). */
+export const BPM_FILTER_MIN = 40;
+export const BPM_FILTER_MAX = 300;
+
+type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string;
+
+/** Localized name of an audio-embedding candidate label; unlisted labels stay readable. */
+export function candidateLabel(t: Translate, kind: "genre" | "mood", label: string): string {
+  const known: readonly string[] = kind === "genre" ? GENRE_CANDIDATES : MOOD_CANDIDATES;
+  return known.includes(label) ? t(`loopFilter.${kind}.${label}` as MessageKey) : label.replace(/_/g, " ");
 }
-export function acousticDetail(tag?: AcousticCandidates): string {
-  return [...(tag?.genre ?? []), ...(tag?.mood ?? [])].map(c => `${c.label}: similarity ${c.similarity.toFixed(3)}`).concat(tag?.uncertainty_reason ?? "not indexed", "Uncalibrated cosine rankings, not probabilities or genre/mood facts. Source: audio_embedding; filename/path tags are separate.").join(" · ");
+
+export function acousticSummary(t: Translate, tag?: AcousticCandidates): string {
+  if (!tag || tag.status !== "candidate" || tag.source !== "audio_embedding") return t("loopMeta.acousticUnknown");
+  const unknown = t("loopFilter.unknown");
+  const genre = tag.genre.map(c => candidateLabel(t, "genre", c.label)).join(" / ") || unknown;
+  const mood = tag.mood.map(c => candidateLabel(t, "mood", c.label)).join(" / ") || unknown;
+  return t("loopMeta.acoustic", { genre, mood });
 }
+
+export function acousticDetail(t: Translate, tag?: AcousticCandidates): string {
+  const ranked = [
+    ...(tag?.genre ?? []).map(c => ({ label: candidateLabel(t, "genre", c.label), similarity: c.similarity })),
+    ...(tag?.mood ?? []).map(c => ({ label: candidateLabel(t, "mood", c.label), similarity: c.similarity })),
+  ].map(c => t("loopMeta.similarity", { label: c.label, value: c.similarity.toFixed(3) }));
+  return [...ranked, tag?.uncertainty_reason ?? "not_indexed", t("loopMeta.acousticDetail")].join(" · ");
+}
+
 export const KEY_NAMES = ["C", "C♯/D♭", "D", "D♯/E♭", "E", "F", "F♯/G♭", "G", "G♯/A♭", "A", "A♯/B♭", "B"];
-export function musicalSummary(metadata: MusicalMetadata): string {
-  const kind = metadata.sample_kind.value === "unknown" ? "kind unknown" : `${metadata.sample_kind.value}?`;
-  const tempo = metadata.tempo_candidates.length ? `${metadata.tempo_candidates.map(c => c.bpm.toFixed(1)).join(" / ")} BPM?` : "BPM unknown";
-  const key = metadata.key_candidates.length ? `${metadata.key_candidates.map(c => `${KEY_NAMES[c.tonic]} ${c.mode}`).join(" / ")}?` : "key unknown";
-  return `Estimated: ${kind} · ${tempo} · ${key}${metadata.truncated ? " · partial audio" : ""}`;
+
+/** Short, localized parts of an estimate. Each part keeps its uncertainty marker. */
+export function musicalParts(t: Translate, metadata: MusicalMetadata): string[] {
+  const kind = metadata.sample_kind.value === "loop" ? t("loopMeta.kindLoop")
+    : metadata.sample_kind.value === "oneshot" ? t("loopMeta.kindOneshot")
+      : t("loopMeta.kindUnknown");
+  const tempo = metadata.tempo_candidates.length
+    ? t("loopMeta.bpm", { bpm: metadata.tempo_candidates.map(c => c.bpm.toFixed(1)).join(" / ") })
+    : t("loopMeta.bpmUnknown");
+  const keys = metadata.key_candidates.map(c => {
+    const tonic = KEY_NAMES[c.tonic] ?? "?";
+    if (c.mode === "major") return t("loopMeta.keyMajor", { tonic });
+    if (c.mode === "minor") return t("loopMeta.keyMinor", { tonic });
+    return `${tonic} ${c.mode}`;
+  });
+  const key = keys.length ? `${keys.join(" / ")}?` : t("loopMeta.keyUnknown");
+  return [kind, tempo, key, ...(metadata.truncated ? [t("loopMeta.partial")] : [])];
+}
+
+export function musicalSummary(t: Translate, metadata: MusicalMetadata): string {
+  return musicalParts(t, metadata).join(" · ");
 }

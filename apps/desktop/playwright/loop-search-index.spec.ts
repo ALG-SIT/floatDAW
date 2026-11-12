@@ -29,13 +29,15 @@ test("musical filters browse empty text and show uncertain candidates", async ({
     };
   });
   await openLoopBrowser(page);
-  await page.getByText("Musical filters · estimates", { exact: true }).click();
-  await page.getByLabel("Sample kind", { exact: true }).selectOption("loop");
-  await expect(page.locator(".loop-entry-musical")).toContainText("Estimated: loop? · 120.0 / 60.0 BPM? · key unknown");
+  await page.locator(".loop-filter-toggle").click();
+  await page.getByRole("group", { name: "Type" }).getByRole("button", { name: "Loop", exact: true }).click();
+  await expect(page.locator(".loop-entry-musical .loop-entry-estimate")).toHaveText(["Loop?", "120.0 / 60.0 BPM?", "Key unknown"]);
   expect(await page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { sample_kind: "loop" } });
   await page.getByLabel("Key tonic", { exact: true }).selectOption("0");
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { sample_kind: "loop", key_tonic: 0 } });
   await expect(page.locator(".loop-entry-musical")).toHaveCSS("white-space", "normal");
+  await page.locator(".loop-filter-toggle").click();
+  await expect(page.getByRole("button", { name: "Remove filter: Loop" })).toBeVisible();
   const screenshot = testInfo.outputPath("musical-filters.png");
   await page.screenshot({ path: screenshot });
   await testInfo.attach("musical-filters", { path: screenshot, contentType: "image/png" });
@@ -64,18 +66,19 @@ test("acoustic candidate filters disclose source and never display probabilities
     };
   });
   await openLoopBrowser(page);
-  await page.getByText("Musical filters · estimates", { exact: true }).click();
-  await page.getByLabel("Genre candidates (audio embedding)", { exact: true }).selectOption("jazz");
+  await page.locator(".loop-filter-toggle").click();
+  await page.getByLabel("Genre", { exact: true }).selectOption("jazz");
+  await expect(page.locator(".loop-filter-hint")).toHaveAttribute("title", /audio-embedding/);
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 100, filters: { genre: "jazz" } });
-  await expect(page.locator(".loop-entry-acoustic")).toContainText("Audio candidates: genre jazz · mood calm");
+  await expect(page.locator(".loop-entry-acoustic")).toContainText("Estimated Genre: Jazz · Mood: Calm");
   await expect(page.locator(".loop-entry-acoustic")).not.toContainText("%");
   await expect(page.locator(".loop-entry-acoustic")).toHaveCSS("white-space", "normal");
   await expect(page.locator(".loop-entry-acoustic")).toHaveAttribute("title", /similarity 0.618.*uncalibrated/);
   const screenshot = testInfo.outputPath("acoustic-candidates.png");
   await page.screenshot({ path: screenshot });
   await testInfo.attach("acoustic-candidates", { path: screenshot, contentType: "image/png" });
-  await page.getByLabel("Genre candidates (audio embedding)", { exact: true }).selectOption("unknown");
-  await expect(page.locator(".loop-entry-acoustic")).toContainText("Audio candidates: unknown");
+  await page.getByLabel("Genre", { exact: true }).selectOption("unknown");
+  await expect(page.locator(".loop-entry-acoustic")).toContainText("Genre and mood unknown");
 });
 
 async function installDeferredFolderAddFixture(page: Page) {
