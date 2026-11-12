@@ -700,6 +700,8 @@ impl PlaybackRuntime {
             transition: OutputTransition::default(),
             active_parameter_revision: 0,
             active_seek_epoch: 0,
+            last_loop_region: (false, 0, 0),
+            last_callback_position: 0,
             active_stop_epoch: 0,
             pending_timeline_stop_release: false,
             transport_epoch: 0,
@@ -773,6 +775,8 @@ impl PlaybackRuntime {
                 transition: OutputTransition::default(),
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
+                last_loop_region: (false, 0, 0),
+                last_callback_position: 0,
                 active_stop_epoch: 0,
                 pending_timeline_stop_release: false,
                 transport_epoch: 0,
@@ -945,14 +949,24 @@ impl PlaybackRuntime {
             .with_foreign_from(published)
     }
 
-    /// Freezes callbacks and validates shared helper ownership before a device
-    /// block-size change is committed. Failed admission reopens the old graph;
+    /// Freezes callbacks and validates shared helper ownership before a graph
+    /// replacement is committed. Failed admission reopens the old graph;
     /// successful admission stays frozen until the reserved publication is made.
-    pub(crate) fn prepare_block_size_activation(
+    pub(crate) fn prepare_graph_activation(
         &self,
         candidate: &CompiledGraph,
         existing_guard: Option<&PluginControlCaptureGuard>,
     ) -> Result<Option<PluginControlCaptureGuard>, ActivationDeferredReason> {
+        // No callback has been constructed, so no old audio publisher can race
+        // adoption. Closing helpers here would also reject post-commit controls
+        // until a callback that does not exist reopens them.
+        // An asynchronous stopped capture already owns callback exclusion. Keep
+        // its existing edit/touched-instance protocol rather than nesting a freeze.
+        if self.event_receiver.is_some()
+            || (existing_guard.is_none() && self.transport.plugin_state_capture_active())
+        {
+            return Ok(None);
+        }
         let published = self.graph.current.get();
         let source = self
             .rt_metrics
@@ -987,12 +1001,16 @@ impl PlaybackRuntime {
         }
         source.begin_sandbox_activation_quiesce(candidate);
         loop {
-            if source.sandbox_activation_recreate_required(candidate) || Instant::now() >= deadline
-            {
+            let recreate_required = source.sandbox_activation_recreate_required(candidate);
+            if recreate_required || Instant::now() >= deadline {
                 // No candidate was published. Restore submission to the actual
                 // old graph rather than leaving its helper behind a closed gate.
                 source.resume_sandbox_activation_quiesce(candidate);
-                return Err(ActivationDeferredReason::Busy);
+                return Err(if recreate_required {
+                    ActivationDeferredReason::RecreateRequired
+                } else {
+                    ActivationDeferredReason::Busy
+                });
             }
             if source.sandbox_activation_quiescent(candidate) {
                 return Ok(guard);
@@ -1655,6 +1673,8 @@ pub struct RtProcessor {
     transition: OutputTransition,
     active_parameter_revision: u64,
     active_seek_epoch: u64,
+    last_loop_region: (bool, u64, u64),
+    last_callback_position: u64,
     active_stop_epoch: u64,
     // Observing a stop is not delivery: graph adoption or PDC can defer rendering.
     pending_timeline_stop_release: bool,
@@ -1753,9 +1773,12 @@ impl RtProcessor {
         }
         let playing = self.transport.playing();
         let recording = self.transport.recording();
-        let mut position = self.transport.position();
+        let position_snapshot = self.transport.position_snapshot();
+        // Keep the last coherent timeline while a non-RT seek is preempted.
+        // This callback cannot publish against that unavailable identity.
+        let mut position = position_snapshot.map_or(self.last_callback_position, |s| s.position);
         let initial_position = position;
-        let seek_epoch = self.transport.seek_epoch();
+        let seek_epoch = position_snapshot.map_or(self.active_seek_epoch, |s| s.seek_epoch);
         let stop_epoch = self.transport.stop_epoch();
         let stop_changed = stop_epoch != self.active_stop_epoch;
         if stop_changed {
@@ -1772,9 +1795,8 @@ impl RtProcessor {
             self.transition.initialized = false;
             self.active_seek_epoch = seek_epoch;
         }
-        let loop_enabled = self.transport.loop_enabled();
-        let loop_start = self.transport.loop_start();
-        let loop_end = self.transport.loop_end();
+        self.last_loop_region = self.transport.loop_region_or(self.last_loop_region);
+        let (loop_enabled, loop_start, loop_end) = self.last_loop_region;
 
         // Take adoption ownership before reading the published graph, so a Service
         // publication cannot replace it between this read and the adoption below.
@@ -2316,8 +2338,9 @@ impl RtProcessor {
             self.transition.initialized = true;
         }
 
+        self.last_callback_position = position;
         self.transport
-            .advance_if_unchanged(initial_position, position);
+            .advance_if_unchanged(position_snapshot, position);
         if let Some((transport, sample)) = self.post_render_seek_for_test.take() {
             assert!(transport.seek(sample));
         }
@@ -2627,6 +2650,87 @@ mod plugin_parameter_cache_tests {
     }
 
     #[test]
+    fn activation_admission_busy_error_does_not_prescribe_recovery() {
+        assert_eq!(
+            crate::EngineServiceError::GraphActivationNotAdmissible.to_string(),
+            "audio graph activation is busy; retry the edit"
+        );
+    }
+
+    #[test]
+    fn activation_admission_distinguishes_input_gap_recovery_from_busy() {
+        use float_plugin_sandbox::SandboxBusBuffer;
+
+        let (project, media) = project(0.0, 0.0, 0.5, false);
+        let compiler = GraphCompiler::default();
+        let graph = compiler.compile(&project, &media, 1).unwrap();
+        let chain = Arc::clone(&graph.sandbox_capture_targets(&project)[0].chain);
+        chain.process_block_rt(64);
+        let wait = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !chain.input_submission_completed_for_test() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(chain.input_submission_completed_for_test());
+        };
+        wait();
+        // A rejected packet advances the producer interval but is not published.
+        // The next real child receipt therefore reports the same sticky InputGap
+        // observed during native startup, rather than merely unfinished work.
+        let mut context = chain.prepare_block_context(64, 0, 0, 0).unwrap();
+        context.session_id ^= 1;
+        let input = SandboxBusBuffer::new(0, 2, chain.block_frames());
+        let output = SandboxBusBuffer::new(0, 2, chain.block_frames());
+        assert!(
+            !chain
+                .process_bus_buffers_rt_block_with_context(64, &[input], &[output], context)
+                .ready
+        );
+        chain.process_block_rt(64);
+        wait();
+        assert!(chain.has_input_gap());
+
+        let mut runtime = PlaybackRuntime::new(graph, 256);
+        let rt = runtime.take_rt_processor().unwrap();
+        let publication = runtime.begin_publication(&project).unwrap();
+        let candidate = compiler
+            .compile_reusing(
+                &project,
+                &media,
+                2,
+                &runtime.publication_pool(&publication, &project),
+            )
+            .unwrap();
+        let reason = runtime
+            .prepare_graph_activation(&candidate, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            reason,
+            ActivationDeferredReason::RecreateRequired,
+            "a completed InputGap requires recovery, not another timed retry"
+        );
+        let error = crate::EngineServiceError::from(reason);
+        assert!(matches!(
+            error,
+            crate::EngineServiceError::GraphActivationRecoveryRequired
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("stop playback and save the project")
+        );
+        assert!(
+            chain.prepare_block_context(64, 0, 0, 0).is_some(),
+            "failed admission must reopen the original publisher"
+        );
+        assert_eq!(runtime.graph.current.get().generation(), 1);
+        drop(publication);
+        drop(rt);
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
     fn block_size_admission_reuses_an_existing_capture_guard() {
         let (project, media) = project(0.0, 0.0, 0.5, false);
         let compiler = GraphCompiler::default().with_max_block_frames(128);
@@ -2652,7 +2756,7 @@ mod plugin_parameter_cache_tests {
         let guard = PluginControlCaptureGuard::begin(&runtime.rt_metrics).unwrap();
         assert!(
             runtime
-                .prepare_block_size_activation(&candidate, Some(&guard))
+                .prepare_graph_activation(&candidate, Some(&guard))
                 .unwrap()
                 .is_none()
         );

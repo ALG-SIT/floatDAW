@@ -548,7 +548,7 @@ fn m1_self_clap_history_case(gain_edit: bool, last_operation: usize) {
         for (i, pair) in expected.chunks_exact_mut(2).enumerate() {
             for ch in 0..2 {
                 let next = pair[ch] * next_gain;
-                pair[ch] = if i < 720 {
+                pair[ch] = if gain_edit && i < 720 {
                     prior[ch] + (next - prior[ch]) * (i as f32 / 720.0)
                 } else {
                     next
@@ -625,10 +625,11 @@ fn m1_self_clap_callback_unadopted_rename_then_undo_preserves_history() {
     service
         .apply_batch(
             Batch::new(
-                "rename before adoption",
-                vec![Command::RenameTrack(float_core::RenameTrack {
-                    track: TrackId::from_uuid(uuid::Uuid::from_u128(0xc101)),
-                    name: "Renamed audio".into(),
+                "structural publication before adoption",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(uuid::Uuid::from_u128(0xc199)),
+                    kind: float_core::TrackKind::Audio,
+                    name: "Silent audio".into(),
                 })],
             ),
             service_user_context(1, policy.clone()).with_confirmation(true),
@@ -724,13 +725,8 @@ fn m1_self_clap_public_refusal(kind: M1Refusal) {
             .inline_clap_identity_for_test(instance)
     );
     assert!(service.transport().is_playing());
-    let prior = [reference[2398], reference[2399]];
-    let mut transition = reference[2400..(1200 + 1232) * 2].to_vec();
-    for (i, pair) in transition.chunks_exact_mut(2).enumerate().take(720) {
-        for ch in 0..2 {
-            pair[ch] = prior[ch] + (pair[ch] - prior[ch]) * (i as f32 / 720.0);
-        }
-    }
+    // Rename/Undo is graph-free: compare the uninterrupted warmed signal.
+    let transition = reference[2400..(1200 + 1232) * 2].to_vec();
     m1_self_clap_callback_check(
         &m1_self_clap_callback_process(&mut rt, 1232),
         &transition,
@@ -1248,7 +1244,7 @@ fn m1_self_clap_pdc_callback_history_case(edit: M1PdcEdit, last_operation: usize
         for (i, pair) in expected.chunks_exact_mut(2).enumerate() {
             for ch in 0..2 {
                 let next = signal(frame + i, ch);
-                pair[ch] = if i < 720 {
+                pair[ch] = if edit != M1PdcEdit::Metadata && i < 720 {
                     prior[ch] + (next - prior[ch]) * (i as f32 / 720.0)
                 } else {
                     next
@@ -1511,7 +1507,6 @@ fn m1_self_clap_public_save_as_preserves_rebuild() {
 fn m1_self_clap_public_save_retained_callback_program() {
     let (project, media) = m1_self_clap_callback_fixture();
     let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xc104));
-    let audio = TrackId::from_uuid(uuid::Uuid::from_u128(0xc101));
     let effect = &project.tracks()[0].chain()[0];
     assert!(effect.state_ref().is_none());
     assert_eq!(effect.params().len(), M1_SELF_CLAP_SEED.len());
@@ -1545,10 +1540,11 @@ fn m1_self_clap_public_save_retained_callback_program() {
     service
         .apply_batch(
             Batch::new(
-                "publish metadata before save",
-                vec![Command::RenameTrack(float_core::RenameTrack {
-                    track: audio,
-                    name: "Renamed audio".into(),
+                "publish structural edit before save",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(uuid::Uuid::from_u128(0xc199)),
+                    kind: float_core::TrackKind::Audio,
+                    name: "Silent audio".into(),
                 })],
             ),
             service_user_context(1, policy.clone()).with_confirmation(true),

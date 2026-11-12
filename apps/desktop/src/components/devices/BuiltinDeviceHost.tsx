@@ -7,6 +7,7 @@ import { DELAY_PARAMS, DelayDevice, REVERB_PARAMS, ReverbDevice } from "./SpaceD
 import { DRUM_PARAMS, DrumDevice } from "./DrumDevice";
 import { SAMPLER_PARAMS, SamplerDevice } from "./SamplerDevice";
 import { PREAMP_PARAMS, PreampDevice } from "./PreampDevice";
+import { PhysicalDevice } from "./PhysicalDevice";
 import { SynthEditorDevice } from "./SynthEditorDevice";
 import { useDeviceController, type ParamValues, type DeviceController } from "./useDeviceController";
 import { useEditorMeters, type DeviceMeters } from "./useEditorMeters";
@@ -18,6 +19,8 @@ import "./devices.css";
  */
 export interface DeviceProps {
   ctl: DeviceController;
+  pluginId: string;
+  parameters: readonly PluginEditorParameter[];
   meters: DeviceMeters;
   sampleRate: number;
   /** Instance this device edits, for commands addressed to it directly. */
@@ -37,6 +40,13 @@ interface DeviceEntry {
 }
 
 const DEVICES: Record<string, DeviceEntry> = {
+  "float.piano": { required: ["model"], component: PhysicalDevice },
+  "float.epiano": { required: ["model"], component: PhysicalDevice },
+  "float.pluck": { required: ["model"], component: PhysicalDevice },
+  "float.strings": { required: ["model"], component: PhysicalDevice },
+  "float.winds": { required: ["model"], component: PhysicalDevice },
+  "float.brass": { required: ["model"], component: PhysicalDevice },
+  "float.mallets": { required: ["model"], component: PhysicalDevice },
   "float.preamp": { required: PREAMP_PARAMS, component: PreampDevice },
   "float.eq": { required: EQ_PARAMS, component: EqDevice },
   "float.comp": { required: COMPRESSOR_PARAMS, component: CompressorDevice },
@@ -67,6 +77,7 @@ export function resolveBuiltinDevice(backend: string, pluginId: string, paramete
 
 export interface BuiltinDeviceHostProps {
   instanceId: string;
+  pluginId: string;
   sampleRate: number;
   device: DeviceComponent;
   enabled: boolean;
@@ -86,12 +97,12 @@ export interface BuiltinDeviceHostProps {
   canLoadFiles?: boolean;
 }
 
-export function BuiltinDeviceHost({ instanceId, sampleRate, device: Device, enabled, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
+export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, device: Device, enabled, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
   const ctl = useDeviceController({ parameters, onCommit, onPreview });
   const meters = useEditorMeters(instanceId, meterIntervalMs > 0, meterIntervalMs);
   return (
     <div className={`device-host ${enabled ? "" : "bypassed"}`} data-testid="builtin-device">
-      <Device ctl={ctl} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} />
+      <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} />
     </div>
   );
 }

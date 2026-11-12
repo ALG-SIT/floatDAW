@@ -111,14 +111,177 @@ fn prepare_with_hound(path: &Path) -> Result<PreparedAudio, PreprocessError> {
     Ok(PreparedAudio { segments })
 }
 
-/// Longest file the fallback decoder reads whole (20 minutes of 8-channel 96 kHz audio).
+/// Preserve the previous total decoded-sample limit, without retaining that PCM.
 const MAX_FALLBACK_SAMPLES: usize = 20 * 60 * 96_000 * 8;
 
-/// Decodes the whole file with symphonia, then embeds the same windows as the hound path.
+type CopyFrames<'a> = dyn Fn(std::ops::Range<usize>, &mut [f32]) + 'a;
+
+// Borrows decoder-owned audio. Copy only intersecting frames, with no packet-sized scratch.
+struct DecodedPacket<'a> {
+    channels: u16,
+    rate: u32,
+    samples: usize,
+    copy: &'a CopyFrames<'a>,
+}
+
+type PacketResult<'a> = Result<DecodedPacket<'a>, symphonia::core::errors::Error>;
+type PacketVisitor<'a> = dyn FnMut(PacketResult<'_>) -> Result<(), PreprocessError> + 'a;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedSummary {
+    channels: u16,
+    rate: u32,
+    samples: usize,
+}
+
+fn inconsistent_decode() -> PreprocessError {
+    PreprocessError::Unreadable("audio changed between decoding passes".to_owned())
+}
+
+/// Count successful PCM first, then reopen and retain only the existing selected windows.
 fn prepare_with_symphonia(path: &Path) -> Result<PreparedAudio, PreprocessError> {
-    use symphonia::core::audio::sample::Sample;
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    prepare_stamped_fallback(path, |visitor| scan_symphonia(path, visitor))
+}
+
+fn prepare_stamped_fallback(
+    path: &Path,
+    mut scan: impl FnMut(&mut PacketVisitor<'_>) -> Result<(), PreprocessError>,
+) -> Result<PreparedAudio, PreprocessError> {
+    let stamp = || {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| PreprocessError::Unreadable(io_reason(&error)))?;
+        Ok::<_, PreprocessError>((
+            metadata.len(),
+            metadata
+                .modified()
+                .map_err(|error| PreprocessError::Unreadable(io_reason(&error)))?,
+        ))
+    };
+    let initial = stamp()?;
+    prepare_fallback_passes(|visitor| {
+        if stamp()? != initial {
+            return Err(inconsistent_decode());
+        }
+        scan(visitor)?;
+        if stamp()? != initial {
+            return Err(inconsistent_decode());
+        }
+        Ok(())
+    })
+}
+
+fn decode_pass(
+    scan: &mut impl FnMut(&mut PacketVisitor<'_>) -> Result<(), PreprocessError>,
+    mut consume: impl FnMut(usize, &DecodedPacket<'_>) -> Result<(), PreprocessError>,
+) -> Result<DecodedSummary, PreprocessError> {
     use symphonia::core::errors::Error as SymphoniaError;
+    let mut summary: Option<DecodedSummary> = None;
+    scan(&mut |result| {
+        let packet = match result {
+            Ok(packet) => packet,
+            Err(SymphoniaError::DecodeError(_)) => return Ok(()),
+            Err(_) => {
+                return Err(PreprocessError::Unreadable(
+                    "audio file cannot be decoded".to_owned(),
+                ));
+            }
+        };
+        if packet.channels == 0 || packet.channels > MAX_CHANNELS {
+            return Err(PreprocessError::Unsupported(
+                "channel count must be 1 to 8".to_owned(),
+            ));
+        }
+        if packet.rate == 0 {
+            return Err(PreprocessError::Unsupported(
+                "sample rate must be positive".to_owned(),
+            ));
+        }
+        let known = summary.get_or_insert(DecodedSummary {
+            channels: packet.channels,
+            rate: packet.rate,
+            samples: 0,
+        });
+        if (known.channels, known.rate) != (packet.channels, packet.rate) {
+            return Err(PreprocessError::Unsupported(
+                "audio layout changes within the file".to_owned(),
+            ));
+        }
+        let end = known
+            .samples
+            .checked_add(packet.samples)
+            .filter(|total| *total <= MAX_FALLBACK_SAMPLES)
+            .ok_or_else(|| PreprocessError::Unsupported("audio file is too long".to_owned()))?;
+        consume(known.samples, &packet)?;
+        known.samples = end;
+        Ok(())
+    })?;
+    summary
+        .filter(|summary| summary.samples / usize::from(summary.channels) != 0)
+        .ok_or(PreprocessError::Empty)
+}
+
+fn prepare_fallback_passes(
+    mut scan: impl FnMut(&mut PacketVisitor<'_>) -> Result<(), PreprocessError>,
+) -> Result<PreparedAudio, PreprocessError> {
+    let first = decode_pass(&mut scan, |_, _| Ok(()))?;
+    let channels = usize::from(first.channels);
+    let windows = audio_windows(
+        (first.samples / channels) as u64,
+        first.rate,
+        first.channels,
+    );
+    // Fixed exact-length storage: no geometric Vec growth or full-packet conversion copy.
+    let mut buffers: Vec<Vec<f32>> = windows
+        .iter()
+        .map(|(_, length)| vec![0.0; *length as usize * channels])
+        .collect();
+    #[cfg(test)]
+    let source_length = buffers.iter().map(Vec::len).sum();
+    #[cfg(test)]
+    let source_capacity = buffers.iter().map(Vec::capacity).sum();
+    let second = decode_pass(&mut scan, |offset, packet| {
+        if (packet.channels, packet.rate) != (first.channels, first.rate) {
+            return Err(inconsistent_decode());
+        }
+        #[cfg(test)]
+        observe_source(source_length, source_capacity, packet.samples);
+        let packet_start = offset / channels;
+        let packet_end = (offset + packet.samples) / channels;
+        for ((start, length), buffer) in windows.iter().zip(&mut buffers) {
+            let start = *start as usize;
+            let end = start + *length as usize;
+            let from = start.max(packet_start);
+            let to = end.min(packet_end);
+            if from < to {
+                (packet.copy)(
+                    from - packet_start..to - packet_start,
+                    &mut buffer[(from - start) * channels..(to - start) * channels],
+                );
+            }
+        }
+        Ok(())
+    })?;
+    if second != first {
+        return Err(inconsistent_decode());
+    }
+    let mut segments = Vec::new();
+    for window in buffers {
+        if window.iter().any(|sample| !sample.is_finite()) {
+            return Err(PreprocessError::NonFinite);
+        }
+        if !is_silent(&window) {
+            segments.push(prepare_samples(&window, first.channels, first.rate)?);
+        }
+        // Each source window is dropped after conversion, rather than kept with segments.
+    }
+    if segments.is_empty() {
+        return Err(PreprocessError::Silent);
+    }
+    Ok(PreparedAudio { segments })
+}
+
+fn scan_symphonia(path: &Path, visitor: &mut PacketVisitor<'_>) -> Result<(), PreprocessError> {
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
@@ -151,63 +314,45 @@ fn prepare_with_symphonia(path: &Path) -> Result<PreparedAudio, PreprocessError>
         .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
         .map_err(unreadable)?;
     let track_id = track.id;
-    let mut samples = Vec::new();
-    let mut layout: Option<(u16, u32)> = None;
     while let Some(packet) = format.next_packet().map_err(unreadable)? {
         if packet.track_id != track_id {
             continue;
         }
         match decoder.decode(&packet) {
             Ok(audio) => {
+                #[cfg(test)]
+                fallback_tests::observe_decoder(
+                    packet.data.len(),
+                    audio.capacity() * audio.num_planes(),
+                );
                 let spec = audio.spec();
                 let channels = u16::try_from(spec.channels().count()).map_err(|_| {
                     PreprocessError::Unsupported("channel count must be 1 to 8".to_owned())
                 })?;
-                if layout.is_some_and(|known| known != (channels, spec.rate())) {
-                    return Err(PreprocessError::Unsupported(
-                        "audio layout changes within the file".to_owned(),
-                    ));
-                }
-                layout = Some((channels, spec.rate()));
-                let old_len = samples.len();
-                if old_len + audio.samples_interleaved() > MAX_FALLBACK_SAMPLES {
-                    return Err(PreprocessError::Unsupported(
-                        "audio file is too long".to_owned(),
-                    ));
-                }
-                samples.resize(old_len + audio.samples_interleaved(), f32::MID);
-                audio.copy_to_slice_interleaved(&mut samples[old_len..]);
+                let copy = |range: std::ops::Range<usize>, target: &mut [f32]| {
+                    use symphonia::core::audio::{Audio, GenericAudioBufferRef};
+                    // 0.6.0 exposes slice on typed buffers, not the generic reference.
+                    macro_rules! copy_range {
+                        ($($variant:ident),*) => {
+                            match &audio {
+                                $(GenericAudioBufferRef::$variant(buffer) =>
+                                    buffer.slice(range).copy_to_slice_interleaved(target),)*
+                            }
+                        };
+                    }
+                    copy_range!(U8, U16, U24, U32, S8, S16, S24, S32, F32, F64);
+                };
+                visitor(Ok(DecodedPacket {
+                    channels,
+                    rate: spec.rate(),
+                    samples: audio.samples_interleaved(),
+                    copy: &copy,
+                }))?;
             }
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(error) => return Err(unreadable(error)),
+            Err(error) => visitor(Err(error))?,
         }
     }
-    let (channels, sample_rate) = layout.ok_or(PreprocessError::Empty)?;
-    if channels == 0 || channels > MAX_CHANNELS {
-        return Err(PreprocessError::Unsupported(
-            "channel count must be 1 to 8".to_owned(),
-        ));
-    }
-    let channel_count = usize::from(channels);
-    let frames = (samples.len() / channel_count) as u64;
-    if frames == 0 {
-        return Err(PreprocessError::Empty);
-    }
-    let mut segments = Vec::new();
-    for (start, length) in audio_windows(frames, sample_rate, channels) {
-        let window = &samples[start as usize * channel_count..][..length as usize * channel_count];
-        if window.iter().any(|sample| !sample.is_finite()) {
-            return Err(PreprocessError::NonFinite);
-        }
-        if is_silent(window) {
-            continue;
-        }
-        segments.push(prepare_samples(window, channels, sample_rate)?);
-    }
-    if segments.is_empty() {
-        return Err(PreprocessError::Silent);
-    }
-    Ok(PreparedAudio { segments })
+    Ok(())
 }
 
 /// Converts one interleaved buffer to normalized 16 kHz mono.
@@ -474,6 +619,12 @@ fn resample(mono: &[f32], from: u32) -> Result<Vec<f32>, PreprocessError> {
     output.truncate(out_len);
     Ok(output)
 }
+
+#[cfg(test)]
+#[path = "preprocess_fallback_tests.rs"]
+mod fallback_tests;
+#[cfg(test)]
+use fallback_tests::observe_source;
 
 #[cfg(test)]
 mod tests {

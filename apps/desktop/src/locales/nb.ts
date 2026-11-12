@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Kontrollerer i bakgrunnen (runde {pass}).",
+  "plugins.remainingBundles": "{count} pakker gjenstår å kontrollere.",
+  "plugins.discoveryWaiting": "Venter på AU/CLAP-søk. Søk på nytt etterpå eller start appen på nytt.",
+  "plugins.stopNoProgress": "Kontrollen stoppet uten fremgang. Søk på nytt i innstillingene.",
+  "plugins.stopDiscoveryTimeout": "Tidsgrensen for søk ble nådd. Søk på nytt i innstillingene.",
+  "plugins.stopLockTimeout": "Låsen er utilgjengelig. Søk på nytt i innstillingene.",
+  "plugins.stopWorkerFailed": "Kontrollen mislyktes. Søk på nytt i innstillingene.",
+  "plugins.reopenAfterScan": "Åpne prosjektet igjen etter søket hvis en ukontrollert plug-in hindret åpning.",
   "export.preflightPath": "Velg en filbane for utdatafilen (ikke bare blanktegn).",
   "export.preflightTail": "Angi en endelig varighet for effekthalen mellom 0 og 120 sekunder.",
   "export.preflightLoop": "Angi et ikke-tomt loopområde før du eksporterer loopen.",

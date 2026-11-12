@@ -586,9 +586,19 @@ fn scan_plugins(
             }
         }
         let status = call("get_plugin_scan_status", json!({}))?;
+        if status.get("worker_running").and_then(Value::as_bool) == Some(false)
+            && let Some(reason) = status.get("stop_reason").and_then(Value::as_str)
+        {
+            let snapshot = call("get_plugin_catalog", json!({}))?;
+            return Err(format!(
+                "plugin discovery stopped: {reason}; partial catalog: {snapshot}"
+            ));
+        }
         match status.get("phase").and_then(Value::as_str) {
             Some("scanning") => start = false,
-            Some("timed_out") => start = true,
+            Some("timed_out") => {
+                start = status.get("worker_running").and_then(Value::as_bool) != Some(true);
+            }
             Some("ready" | "failed") => {
                 let mut snapshot = call("get_plugin_catalog", json!({}))?;
                 snapshot["scan_attempts"] = json!(attempts);
@@ -894,6 +904,120 @@ mod resolve_runtime_tests {
         assert!(expected.is_empty());
         assert_eq!(result["scan_attempts"], 2);
         assert_eq!(result["plugins"][0]["id"], "vst3:late-class");
+    }
+
+    #[test]
+    fn discovery_respects_running_worker_and_no_progress_stop() {
+        let mut expected = std::collections::VecDeque::from([
+            ("start_plugin_scan", Ok(json!(1))),
+            (
+                "get_plugin_scan_status",
+                Ok(json!({"phase":"timed_out", "worker_running":true, "stop_reason":null})),
+            ),
+            (
+                "get_plugin_scan_status",
+                Ok(
+                    json!({"phase":"timed_out", "worker_running":false, "stop_reason":"no_progress"}),
+                ),
+            ),
+            ("get_plugin_catalog", Ok(json!({"plugins":[]}))),
+        ]);
+        let error = scan_plugins(
+            |method, _| {
+                let (expected_method, result) = expected.pop_front().unwrap();
+                assert_eq!(method, expected_method);
+                result
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(error.contains("no_progress"));
+        assert!(expected.is_empty());
+    }
+
+    #[test]
+    fn discovery_returns_ready_and_inspected_failures_without_restart() {
+        for phase in ["ready", "failed"] {
+            let mut methods = Vec::new();
+            let result = scan_plugins(|method, _| {
+                methods.push(method.to_owned());
+                Ok(match method {
+                    "start_plugin_scan" => json!(1),
+                    "get_plugin_scan_status" => json!({"phase":phase, "worker_running":false, "stop_reason":null}),
+                    "get_plugin_catalog" => json!({"plugins":[{"id":"vst3:inspected", "available":phase == "ready"}]}),
+                    _ => panic!("unexpected call"),
+                })
+            }, Duration::from_secs(1), Duration::ZERO).unwrap();
+            assert_eq!(
+                methods,
+                [
+                    "start_plugin_scan",
+                    "get_plugin_scan_status",
+                    "get_plugin_catalog"
+                ]
+            );
+            assert_eq!(result["scan_attempts"], 1);
+        }
+    }
+
+    #[test]
+    fn discovery_terminal_stop_returns_reason_and_partial_catalog() {
+        for (phase, reason) in [
+            ("timed_out", "no_progress"),
+            ("timed_out", "discovery_timeout"),
+            ("timed_out", "lock_timeout"),
+            ("failed", "worker_failed"),
+        ] {
+            let mut methods = Vec::new();
+            let error = scan_plugins(
+                |method, _| {
+                    methods.push(method.to_owned());
+                    Ok(match method {
+                        "start_plugin_scan" => json!(1),
+                        "get_plugin_scan_status" => {
+                            json!({"phase":phase,"worker_running":false,"stop_reason":reason})
+                        }
+                        "get_plugin_catalog" => json!({"plugins":[{"id":"vst3:partial"}]}),
+                        _ => panic!("unexpected call"),
+                    })
+                },
+                Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+            assert_eq!(
+                methods,
+                [
+                    "start_plugin_scan",
+                    "get_plugin_scan_status",
+                    "get_plugin_catalog"
+                ]
+            );
+            assert!(error.contains(reason) && error.contains("vst3:partial"));
+        }
+    }
+
+    #[test]
+    fn discovery_budget_expiry_does_not_restart_or_cancel_a_running_worker() {
+        let mut calls = 0;
+        let error = scan_plugins(
+            |method, _| {
+                calls += 1;
+                match method {
+                    "start_plugin_scan" => Ok(json!(1)),
+                    "get_plugin_scan_status" => {
+                        Ok(json!({"phase":"timed_out","worker_running":true}))
+                    }
+                    _ => panic!("budget expiry must not request or cancel another scan"),
+                }
+            },
+            Duration::from_millis(10),
+            Duration::from_millis(15),
+        )
+        .unwrap_err();
+        assert!(error.contains("budget"));
+        assert_eq!(calls, 2);
     }
 
     #[test]

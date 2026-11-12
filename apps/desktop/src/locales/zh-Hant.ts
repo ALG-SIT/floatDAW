@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "正在背景檢查（第{pass}輪）。",
+  "plugins.remainingBundles": "還有{count}個套件未檢查。",
+  "plugins.discoveryWaiting": "正在等待AU/CLAP探索回應。完成後重新掃描或重啟應用程式。",
+  "plugins.stopNoProgress": "掃描因沒有進展而停止。請在設定中重新掃描。",
+  "plugins.stopDiscoveryTimeout": "探索逾時。請在設定中重新掃描。",
+  "plugins.stopLockTimeout": "無法取得鎖定。請在設定中重新掃描。",
+  "plugins.stopWorkerFailed": "掃描程序失敗。請在設定中重新掃描。",
+  "plugins.reopenAfterScan": "如果專案因外掛尚未檢查而無法開啟，請在掃描後重新開啟。",
   "export.preflightPath": "請選擇輸出檔案路徑（不能僅包含空白字元）。",
   "export.preflightTail": "請輸入 0 到 120 秒之間的有限效果尾音長度。",
   "export.preflightLoop": "匯出循環前，請設定非空的循環範圍。",

@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "正在后台检查（第{pass}轮）。",
+  "plugins.remainingBundles": "还有{count}个包未检查。",
+  "plugins.discoveryWaiting": "正在等待AU/CLAP发现响应。完成后重新扫描或重启应用。",
+  "plugins.stopNoProgress": "扫描因没有进展而停止。请在设置中重新扫描。",
+  "plugins.stopDiscoveryTimeout": "发现插件超时。请在设置中重新扫描。",
+  "plugins.stopLockTimeout": "无法获取锁。请在设置中重新扫描。",
+  "plugins.stopWorkerFailed": "扫描进程失败。请在设置中重新扫描。",
+  "plugins.reopenAfterScan": "如果项目因插件未检查而无法打开，请在扫描后重新打开。",
   "export.preflightPath": "请选择输出文件路径（不能仅包含空白字符）。",
   "export.preflightTail": "请输入 0 到 120 秒之间的有限效果尾音时长。",
   "export.preflightLoop": "导出循环前，请设置非空的循环范围。",

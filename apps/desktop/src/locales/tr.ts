@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Arka planda denetleniyor ({pass}. geçiş).",
+  "plugins.remainingBundles": "{count} paket henüz denetlenmedi.",
+  "plugins.discoveryWaiting": "AU/CLAP keşfi bekleniyor. Tamamlanınca yeniden tarayın veya uygulamayı başlatın.",
+  "plugins.stopNoProgress": "İlerleme olmadığı için tarama durdu. Ayarlardan yeniden tarayın.",
+  "plugins.stopDiscoveryTimeout": "Keşif zaman aşımına uğradı. Ayarlardan yeniden tarayın.",
+  "plugins.stopLockTimeout": "Kilit alınamadı. Ayarlardan yeniden tarayın.",
+  "plugins.stopWorkerFailed": "Tarama başarısız oldu. Ayarlardan yeniden tarayın.",
+  "plugins.reopenAfterScan": "Denetlenmemiş eklenti nedeniyle açılamayan projeyi tarama sonrası yeniden açın.",
   "export.preflightPath": "Bir çıktı dosyası yolu seçin (yalnızca boşluklardan oluşmamalıdır).",
   "export.preflightTail": "Efekt kuyruğu için 0 ile 120 saniye arasında sonlu bir süre girin.",
   "export.preflightLoop": "Döngüyü dışa aktarmadan önce boş olmayan bir döngü aralığı belirleyin.",

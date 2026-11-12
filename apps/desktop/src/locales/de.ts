@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Prüfung im Hintergrund (Durchlauf {pass}).",
+  "plugins.remainingBundles": "{count} Bundles sind noch ungeprüft.",
+  "plugins.discoveryWaiting": "Warten auf AU/CLAP-Erkennung. Danach erneut scannen oder die App neu starten.",
+  "plugins.stopNoProgress": "Prüfung ohne Fortschritt angehalten. In den Einstellungen erneut scannen.",
+  "plugins.stopDiscoveryTimeout": "Zeitlimit der Erkennung erreicht. In den Einstellungen erneut scannen.",
+  "plugins.stopLockTimeout": "Sperre nicht verfügbar. In den Einstellungen erneut scannen.",
+  "plugins.stopWorkerFailed": "Prüfung fehlgeschlagen. In den Einstellungen erneut scannen.",
+  "plugins.reopenAfterScan": "Ein wegen ungeprüfter Plug-ins nicht geöffnetes Projekt nach der Prüfung erneut öffnen.",
   "export.preflightPath": "Wähle einen Ausgabedateipfad (nicht nur Leerzeichen).",
   "export.preflightTail": "Gib eine endliche Dauer für den Effekt-Ausklang zwischen 0 und 120 Sekunden ein.",
   "export.preflightLoop": "Lege einen nicht leeren Loop-Bereich fest, bevor du den Loop exportierst.",

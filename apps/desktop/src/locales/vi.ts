@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Đang kiểm tra nền (lượt {pass}).",
+  "plugins.remainingBundles": "Còn {count} gói chưa kiểm tra.",
+  "plugins.discoveryWaiting": "Đang chờ phát hiện AU/CLAP. Quét lại sau khi hoàn tất hoặc khởi động lại ứng dụng.",
+  "plugins.stopNoProgress": "Đã dừng vì không có tiến triển. Quét lại trong cài đặt.",
+  "plugins.stopDiscoveryTimeout": "Hết thời gian phát hiện. Quét lại trong cài đặt.",
+  "plugins.stopLockTimeout": "Không lấy được khóa. Quét lại trong cài đặt.",
+  "plugins.stopWorkerFailed": "Kiểm tra thất bại. Quét lại trong cài đặt.",
+  "plugins.reopenAfterScan": "Nếu dự án không mở được do plug-in chưa kiểm tra, hãy mở lại sau khi quét.",
   "export.preflightPath": "Chọn đường dẫn tệp đầu ra (không được chỉ chứa khoảng trắng).",
   "export.preflightTail": "Nhập thời lượng hữu hạn cho đuôi hiệu ứng từ 0 đến 120 giây.",
   "export.preflightLoop": "Đặt phạm vi vòng lặp có độ dài lớn hơn 0 trước khi xuất vòng lặp.",

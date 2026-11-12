@@ -4,6 +4,7 @@
 
 | 内容 | ファイル |
 | --- | --- |
+| [Float Physical 全7音源の統合検証](2026-11-11-physical-integration.md) | `2026-11-11-physical-integration.md` |
 | [開発起動からホームへの復帰（2026-10-21）](2026-10-21-startup-hub-dev-handoff.md) | `2026-10-21-startup-hub-dev-handoff.md` |
 | [Float Core 時間・クリップモデル実装レポート](0001_float_core_time_clip_model.md) | `0001_float_core_time_clip_model.md` |
 | [basedrop 採用ゲート PoC レポート](0002_basedrop_adoption_gate.md) | `0002_basedrop_adoption_gate.md` |

@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::fence;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use float_dsp::physical::{self, PhysicalInstrument};
 use float_dsp::{
     BiquadCoefficients, CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor,
     DELAY_PARAMETERS, DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS,
@@ -464,6 +465,82 @@ const fn scoped_midi_voice(channel: u8, live: bool) -> u8 {
     (channel & 0x0f) | if live { 0x10 } else { 0 }
 }
 
+/// Exclusive physical DSP state used by the serialized audio graph callbacks.
+/// Parameter writes use a separate atomic mailbox and never acquire DSP state.
+pub struct RtPhysical {
+    state: crossbeam_utils::atomic::AtomicCell<Option<Box<PhysicalInstrument>>>,
+    parameters: &'static [ParameterMetadata],
+    pending: Box<[AtomicU64]>,
+    dirty: AtomicU64,
+    live_notes: AtomicBool,
+}
+
+struct PhysicalGuard<'a> {
+    owner: &'a RtPhysical,
+    state: Option<Box<PhysicalInstrument>>,
+}
+impl Drop for PhysicalGuard<'_> {
+    fn drop(&mut self) {
+        assert!(self.owner.state.swap(self.state.take()).is_none());
+    }
+}
+impl RtPhysical {
+    fn new(instrument: PhysicalInstrument) -> Self {
+        assert!(crossbeam_utils::atomic::AtomicCell::<
+            Option<Box<PhysicalInstrument>>,
+        >::is_lock_free());
+        let parameters = instrument.registration().parameters;
+        assert!(parameters.len() <= 64);
+        Self {
+            state: crossbeam_utils::atomic::AtomicCell::new(Some(Box::new(instrument))),
+            parameters,
+            pending: parameters
+                .iter()
+                .map(|p| AtomicU64::new(p.default.to_bits()))
+                .collect(),
+            dirty: AtomicU64::new(0),
+            live_notes: AtomicBool::new(false),
+        }
+    }
+    fn with_state<R>(&self, f: impl FnOnce(&mut PhysicalInstrument) -> R) -> R {
+        // Graph processing, MIDI and resets are serialized by the audio callback.
+        // Contention is a violated host contract, never an accepted dropped event.
+        let mut guard = PhysicalGuard {
+            owner: self,
+            state: Some(
+                self.state
+                    .swap(None)
+                    .expect("physical DSP callbacks must be serialized"),
+            ),
+        };
+        let state = guard.state.as_deref_mut().expect("physical DSP state");
+        let dirty = self.dirty.swap(0, Ordering::AcqRel);
+        for (index, parameter) in self.parameters.iter().enumerate() {
+            if dirty & (1_u64 << index) != 0 {
+                state.set_parameter(
+                    parameter.id,
+                    f64::from_bits(self.pending[index].load(Ordering::Acquire)),
+                );
+            }
+        }
+        let result = f(state);
+        self.live_notes
+            .store(state.has_live_notes(), Ordering::Release);
+        result
+    }
+    fn set_parameter(&self, id: &str, value: f64) -> bool {
+        let Some(index) = self.parameters.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        if !value.is_finite() {
+            return false;
+        }
+        self.pending[index].store(value.to_bits(), Ordering::Release);
+        self.dirty.fetch_or(1_u64 << index, Ordering::Release);
+        true
+    }
+}
+
 /// Lock-free processor handle stored directly in the compiled audio graph.
 ///
 /// Parameters and signal history use atomics because the graph is published as
@@ -479,6 +556,8 @@ pub enum RtPluginProcessor {
     DrumSynth(Box<DrumSynth>),
     /// Float eight-zone polyphonic sampler.
     Sampler(Box<Sampler>),
+    /// Registered physical-model instrument.
+    Physical(Box<RtPhysical>),
     /// Float stereo feedback delay.
     StereoDelay(Box<StereoDelay>),
     /// Float Freeverb-style reverberator.
@@ -540,7 +619,10 @@ impl RtPluginProcessor {
             "float.gate" => Self::NoiseGate(Box::new(NoiseGate::new(sample_rate))),
             "float.preamp" => Self::Preamp(Box::new(Preamp::new(sample_rate))),
             "test.latency" => Self::Delay(RtDelay::new(latency_samples)),
-            _ => return Err(PluginError::NotFound(id.to_owned())),
+            _ => match PhysicalInstrument::new(id, sample_rate) {
+                Some(instrument) => Self::Physical(Box::new(RtPhysical::new(instrument))),
+                None => return Err(PluginError::NotFound(id.to_owned())),
+            },
         };
         for (parameter, value) in parameters {
             processor.set_parameter(parameter, *value)?;
@@ -636,6 +718,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.set_parameter(id, value),
             Self::DrumSynth(processor) => processor.set_parameter(id, value),
             Self::Sampler(processor) => processor.set_parameter(id, value),
+            Self::Physical(processor) => processor.set_parameter(id, value),
             Self::StereoDelay(processor) => processor.set_parameter(id, value),
             Self::Reverb(processor) => processor.set_parameter(id, value),
             Self::Limiter(processor) => processor.set_parameter(id, value),
@@ -657,6 +740,7 @@ impl RtPluginProcessor {
             Self::Synth(_) => SYNTH_PARAMETERS,
             Self::DrumSynth(_) => DRUM_PARAMETERS,
             Self::Sampler(_) => SAMPLER_PARAMETERS,
+            Self::Physical(processor) => processor.parameters,
             Self::StereoDelay(_) => DELAY_PARAMETERS,
             Self::Reverb(_) => REVERB_PARAMETERS,
             Self::Limiter(_) => LIMITER_PARAMETERS,
@@ -695,6 +779,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.process_frame(left, right),
             Self::DrumSynth(processor) => processor.process_frame(left, right),
             Self::Sampler(processor) => processor.process_frame(left, right),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.process_frame(left, right))
+            }
             Self::StereoDelay(processor) => processor.process_frame(left, right),
             Self::Reverb(processor) => processor.process_frame(left, right),
             Self::Limiter(processor) => processor.process_frame(left, right),
@@ -708,7 +795,10 @@ impl RtPluginProcessor {
 
     /// Returns whether this processor accepts MIDI note events and generates audio.
     pub fn is_instrument(&self) -> bool {
-        matches!(self, Self::Synth(_) | Self::DrumSynth(_) | Self::Sampler(_))
+        matches!(
+            self,
+            Self::Synth(_) | Self::DrumSynth(_) | Self::Sampler(_) | Self::Physical(_)
+        )
     }
 
     /// Starts one MIDI note when this processor is an instrument.
@@ -717,6 +807,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_on(note, velocity),
             Self::DrumSynth(processor) => processor.note_on(note, velocity),
             Self::Sampler(processor) => processor.note_on(note, velocity),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.note_on(note, velocity))
+            }
             _ => {}
         }
     }
@@ -727,6 +820,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_off(note),
             Self::DrumSynth(processor) => processor.note_off(note),
             Self::Sampler(processor) => processor.note_off(note),
+            Self::Physical(processor) => processor.with_state(|state| state.note_off(note)),
             _ => {}
         }
     }
@@ -743,6 +837,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_on_scoped(note, velocity, scope),
             Self::DrumSynth(processor) => processor.note_on(note, velocity),
             Self::Sampler(processor) => processor.note_on_scoped(note, velocity, scope),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.note_on_scoped(note, velocity, scope))
+            }
             _ => {}
         }
     }
@@ -754,6 +851,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.note_off_scoped(note, scope),
             Self::DrumSynth(processor) => processor.note_off(note),
             Self::Sampler(processor) => processor.note_off_scoped(note, scope),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.note_off_scoped(note, scope))
+            }
             _ => {}
         }
     }
@@ -763,6 +863,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.has_live_notes(),
             Self::Sampler(processor) => processor.has_live_notes(),
+            Self::Physical(processor) => processor.live_notes.load(Ordering::Acquire),
             _ => false,
         }
     }
@@ -773,6 +874,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.pitch_bend(value),
             Self::DrumSynth(processor) => processor.pitch_bend(value),
             Self::Sampler(processor) => processor.pitch_bend(value),
+            Self::Physical(processor) => processor.with_state(|state| state.pitch_bend(value)),
             _ => {}
         }
     }
@@ -782,6 +884,9 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.set_pitch_bend_range(value),
             Self::Sampler(processor) => processor.set_pitch_bend_range(value),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.set_pitch_bend_range(value))
+            }
             _ => {}
         }
     }
@@ -792,6 +897,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.control_change(controller, value),
             Self::DrumSynth(processor) => processor.control_change(controller, value),
             Self::Sampler(processor) => processor.control_change(controller, value),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.control_change(controller, value))
+            }
             _ => {}
         }
     }
@@ -803,6 +911,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.control_change_scoped(controller, value, scope),
             Self::DrumSynth(processor) => processor.control_change(controller, value),
             Self::Sampler(processor) => processor.control_change_scoped(controller, value, scope),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.control_change_scoped(controller, value, scope))
+            }
             _ => {}
         }
     }
@@ -813,6 +924,9 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.channel_pressure(value),
             Self::DrumSynth(processor) => processor.channel_pressure(value),
             Self::Sampler(processor) => processor.channel_pressure(value),
+            Self::Physical(processor) => {
+                processor.with_state(|state| state.channel_pressure(value))
+            }
             _ => {}
         }
     }
@@ -823,6 +937,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.reset(),
             Self::DrumSynth(processor) => processor.reset(),
             Self::Sampler(processor) => processor.reset(),
+            Self::Physical(processor) => processor.with_state(|state| state.reset()),
             _ => {}
         }
     }
@@ -835,6 +950,7 @@ impl RtPluginProcessor {
             Self::Synth(processor) => processor.reset(),
             Self::DrumSynth(processor) => processor.reset(),
             Self::Sampler(processor) => processor.reset(),
+            Self::Physical(processor) => processor.with_state(|state| state.reset()),
             Self::StereoDelay(processor) => processor.reset(),
             Self::Reverb(processor) => processor.reset(),
             Self::Limiter(processor) => processor.reset(),
@@ -1371,6 +1487,20 @@ impl PluginBackend for BuiltInBackend {
             },
             bundle_path: None,
         })
+        .chain(
+            physical::REGISTRY
+                .iter()
+                .map(|registration| PluginDescriptor {
+                    plugin_id: PluginId {
+                        backend: BackendKind::BuiltIn,
+                        id: registration.id.to_owned(),
+                    },
+                    name: registration.name.to_owned(),
+                    stereo_audio_effect: true,
+                    capability: PluginCapability::Instrument,
+                    bundle_path: None,
+                }),
+        )
         .collect()
     }
 
@@ -1395,7 +1525,17 @@ impl PluginBackend for BuiltInBackend {
             "float.chorus" => Ok(Box::new(DspInstance::chorus(sample_rate))),
             "float.gate" => Ok(Box::new(DspInstance::gate(sample_rate))),
             "float.preamp" => Ok(Box::new(DspInstance::preamp(sample_rate))),
-            _ => Err(PluginError::NotFound(id.id.clone())),
+            _ => physical::registration(&id.id)
+                .map(|registration| {
+                    Box::new(DspInstance {
+                        kind: registration.id,
+                        core: DspCore::Physical(Box::new(
+                            PhysicalInstrument::new(registration.id, sample_rate)
+                                .expect("registered physical instrument"),
+                        )),
+                    }) as Box<dyn PluginInstance>
+                })
+                .ok_or_else(|| PluginError::NotFound(id.id.clone())),
         }
     }
 }
@@ -1406,6 +1546,7 @@ enum DspCore {
     Synth(Box<PolySynth>),
     DrumSynth(Box<DrumSynth>),
     Sampler(Box<Sampler>),
+    Physical(Box<PhysicalInstrument>),
     Delay(Box<StereoDelay>),
     Reverb(Box<Reverb>),
     Limiter(Box<Limiter>),
@@ -1507,6 +1648,7 @@ impl DspInstance {
             DspCore::Synth(value) => value.as_ref(),
             DspCore::DrumSynth(value) => value.as_ref(),
             DspCore::Sampler(value) => value.as_ref(),
+            DspCore::Physical(value) => value.as_ref(),
             DspCore::Delay(value) => value.as_ref(),
             DspCore::Reverb(value) => value.as_ref(),
             DspCore::Limiter(value) => value.as_ref(),
@@ -1524,6 +1666,7 @@ impl DspInstance {
             DspCore::Synth(value) => value.as_mut(),
             DspCore::DrumSynth(value) => value.as_mut(),
             DspCore::Sampler(value) => value.as_mut(),
+            DspCore::Physical(value) => value.as_mut(),
             DspCore::Delay(value) => value.as_mut(),
             DspCore::Reverb(value) => value.as_mut(),
             DspCore::Limiter(value) => value.as_mut(),
@@ -1549,6 +1692,7 @@ impl PluginInstance for DspInstance {
             DspCore::Synth(_) => SYNTH_PARAMETERS,
             DspCore::DrumSynth(_) => DRUM_PARAMETERS,
             DspCore::Sampler(_) => SAMPLER_PARAMETERS,
+            DspCore::Physical(ref value) => value.registration().parameters,
             DspCore::Delay(_) => DELAY_PARAMETERS,
             DspCore::Reverb(_) => REVERB_PARAMETERS,
             DspCore::Limiter(_) => LIMITER_PARAMETERS,
@@ -3267,6 +3411,52 @@ mod tests {
     }
 
     #[test]
+    fn physical_parameter_mailbox_survives_busy_dsp_state() {
+        for registration in physical::REGISTRY {
+            let physical =
+                RtPhysical::new(PhysicalInstrument::new(registration.id, 48_000).unwrap());
+            let parameter = &registration.parameters[0];
+            physical.with_state(|_| {
+                assert!(physical.set_parameter(parameter.id, parameter.min));
+                assert!(physical.set_parameter(parameter.id, parameter.max));
+            });
+            physical.with_state(|state| {
+                assert_eq!(state.parameter(parameter.id), Some(parameter.max));
+            });
+            assert!(!physical.set_parameter(parameter.id, f64::NAN));
+            assert!(!physical.set_parameter("unknown", 0.0));
+        }
+    }
+
+    #[test]
+    fn physical_registry_catalog_and_state_roundtrip() {
+        let backend = BuiltInBackend;
+        let catalog = backend.scan(&[]);
+        for registration in physical::REGISTRY {
+            let descriptor = catalog
+                .iter()
+                .find(|item| item.plugin_id.id == registration.id)
+                .unwrap();
+            assert_eq!(descriptor.capability, PluginCapability::Instrument);
+            assert_eq!(descriptor.name, registration.name);
+            let mut instance = backend.instantiate(&descriptor.plugin_id, 48_000).unwrap();
+            assert_eq!(instance.parameters(), registration.parameters);
+            for parameter in registration.parameters {
+                instance.set_parameter(parameter.id, parameter.min).unwrap();
+            }
+            let state = instance.save_state().unwrap();
+            let mut restored = backend.instantiate(&descriptor.plugin_id, 48_000).unwrap();
+            restored.load_state(&state).unwrap();
+            for parameter in registration.parameters {
+                assert_eq!(
+                    instance.parameter(parameter.id),
+                    restored.parameter(parameter.id)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn builtin_sampler_is_an_instrument_that_plays_the_media_it_is_given() {
         let backend = BuiltInBackend;
         let descriptor = backend
@@ -3604,6 +3794,8 @@ pub struct Vst3CatalogReport {
     pub timed_out: bool,
     /// Candidates left uninspected when the total discovery budget expired.
     pub uninspected: usize,
+    /// Whether bundle enumeration completed, making the remaining count meaningful.
+    pub discovery_complete: bool,
 }
 
 impl Vst3Backend {
@@ -3641,135 +3833,233 @@ impl Vst3Backend {
                 return report;
             }
         }
-        paths.sort();
-        paths.dedup();
-        let cache_directory = cache_dir();
-        let mut cache = load_cache(&cache_directory);
-        let mut blacklist = load_blacklist(&cache_directory);
-        let mut blacklist_dirty = false;
         let scanner = discover_scanner_binary();
-        let candidate_count = paths.len();
-        for (index, path) in paths.into_iter().enumerate() {
-            if std::time::Instant::now() >= deadline {
+        scan_catalog_candidates(
+            paths,
+            &cache_dir(),
+            deadline,
+            std::time::Instant::now,
+            |paths, timeout| scan_vst3_isolated_with_timeout(&scanner, paths, timeout),
+        )
+    }
+}
+
+// Shared production scanner boundary; injected time and scanner keep deadline tests deterministic.
+fn scan_catalog_candidates(
+    mut paths: Vec<PathBuf>,
+    cache_directory: &Path,
+    deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut scan: impl FnMut(
+        &[PathBuf],
+        std::time::Duration,
+    ) -> Result<Vec<PluginDescriptor>, Vst3ScanError>,
+) -> Vst3CatalogReport {
+    let mut report = Vst3CatalogReport {
+        discovery_complete: true,
+        ..Default::default()
+    };
+    paths.sort();
+    paths.dedup();
+    let mut cache = load_cache(cache_directory);
+    let mut blacklist = load_blacklist(cache_directory);
+    let mut blacklist_dirty = false;
+    let candidate_count = paths.len();
+    for (index, path) in paths.into_iter().enumerate() {
+        if now() >= deadline {
+            report.timed_out = true;
+            report.uninspected = candidate_count - index;
+            report.failures.push(PluginScanFailure {
+                bundle: path,
+                reason: "scan deadline exceeded".into(),
+            });
+            break;
+        }
+        // A rescan continues past unchanged, successfully inspected bundles.
+        // Old/failed cache entries never count as availability evidence.
+        let fingerprint = match file_mtime_and_hash_until(&path, Some(deadline)) {
+            Ok(Some(fingerprint)) => fingerprint,
+            Ok(None) | Err(FingerprintError::Io) => {
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: "plugin bundle could not be fingerprinted".into(),
+                });
+                continue;
+            }
+            Err(FingerprintError::Deadline) => {
                 report.timed_out = true;
                 report.uninspected = candidate_count - index;
                 report.failures.push(PluginScanFailure {
                     bundle: path,
-                    reason: "scan deadline exceeded".into(),
+                    reason: "scan deadline exceeded while fingerprinting".into(),
                 });
                 break;
             }
-            // A rescan continues past unchanged, successfully inspected bundles.
-            // Old/failed cache entries never count as availability evidence.
-            let fingerprint = match file_mtime_and_hash_until(&path, Some(deadline)) {
-                Ok(Some(fingerprint)) => fingerprint,
-                Ok(None) | Err(FingerprintError::Io) => {
-                    report.failures.push(PluginScanFailure {
-                        bundle: path,
-                        reason: "plugin bundle could not be fingerprinted".into(),
-                    });
-                    continue;
+        };
+        let path_key = path.to_string_lossy().into_owned();
+        if let Some(entry) = cache.entries.get_mut(&path_key)
+            && entry.matches_and_migrate(&fingerprint)
+        {
+            report.plugins.extend(entry.descriptors.iter().cloned());
+            continue;
+        }
+        if blacklist.contains(&path_key, &fingerprint) {
+            report.failures.push(PluginScanFailure {
+                bundle: path,
+                reason: "bundle skipped after a previous scanner crash".into(),
+            });
+            continue;
+        }
+        blacklist_dirty |= blacklist.entries.remove(&path_key).is_some();
+        let remaining = deadline.saturating_duration_since(now());
+        // Never shorten the per-bundle validation contract to the tail of a
+        // pass. Carry the candidate forward instead of recording a false failure.
+        if remaining < std::time::Duration::from_secs(5) {
+            report.timed_out = true;
+            report.uninspected = candidate_count - index;
+            break;
+        }
+        match scan(
+            std::slice::from_ref(&path),
+            remaining.min(std::time::Duration::from_secs(5)),
+        ) {
+            Ok(mut descriptors) => {
+                for descriptor in &mut descriptors {
+                    descriptor.bundle_path = Some(path.clone());
                 }
-                Err(FingerprintError::Deadline) => {
-                    report.timed_out = true;
-                    report.uninspected = candidate_count - index;
-                    report.failures.push(PluginScanFailure {
-                        bundle: path,
-                        reason: "scan deadline exceeded while fingerprinting".into(),
-                    });
-                    break;
-                }
-            };
-            let path_key = path.to_string_lossy().into_owned();
-            if let Some(entry) = cache.entries.get_mut(&path_key)
-                && entry.matches_and_migrate(&fingerprint)
-            {
-                report.plugins.extend(entry.descriptors.iter().cloned());
-                continue;
+                cache.entries.insert(
+                    path_key,
+                    ScanCacheEntry {
+                        mtime: fingerprint.mtime,
+                        hash: fingerprint.hash,
+                        verified: true,
+                        descriptors: descriptors.clone(),
+                    },
+                );
+                report.plugins.extend(descriptors);
             }
-            if blacklist.contains(&path_key, &fingerprint) {
-                report.failures.push(PluginScanFailure {
-                    bundle: path,
-                    reason: "bundle skipped after a previous scanner crash".into(),
-                });
-                continue;
-            }
-            blacklist_dirty |= blacklist.entries.remove(&path_key).is_some();
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                report.timed_out = true;
-                report.uninspected = candidate_count - index;
-                report.failures.push(PluginScanFailure {
-                    bundle: path,
-                    reason: "scan deadline exceeded".into(),
-                });
-                break;
-            }
-            match scan_vst3_isolated_with_timeout(
-                &scanner,
-                std::slice::from_ref(&path),
-                remaining.min(std::time::Duration::from_secs(5)),
-            ) {
-                Ok(mut descriptors) => {
-                    for descriptor in &mut descriptors {
-                        descriptor.bundle_path = Some(path.clone());
-                    }
+            Err(error) => {
+                if matches!(error, Vst3ScanError::Crashed) {
+                    blacklist_dirty = true;
+                    blacklist
+                        .entries
+                        .insert(path_key.clone(), fingerprint.clone());
                     cache.entries.insert(
                         path_key,
                         ScanCacheEntry {
                             mtime: fingerprint.mtime,
                             hash: fingerprint.hash,
-                            verified: true,
-                            descriptors: descriptors.clone(),
+                            verified: false,
+                            descriptors: Vec::new(),
                         },
                     );
-                    report.plugins.extend(descriptors);
                 }
-                Err(error) => {
-                    if matches!(error, Vst3ScanError::Crashed) {
-                        blacklist_dirty = true;
-                        blacklist
-                            .entries
-                            .insert(path_key.clone(), fingerprint.clone());
-                        cache.entries.insert(
-                            path_key,
-                            ScanCacheEntry {
-                                mtime: fingerprint.mtime,
-                                hash: fingerprint.hash,
-                                verified: false,
-                                descriptors: Vec::new(),
-                            },
-                        );
-                    }
-                    report.failures.push(PluginScanFailure {
-                        bundle: path,
-                        reason: match error {
-                            Vst3ScanError::TimedOut => "plugin scanner timed out",
-                            Vst3ScanError::Rejected => {
-                                "bundle is incompatible or this build has no VST3 SDK"
-                            }
-                            Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
-                            Vst3ScanError::OutputTooLarge => {
-                                "plugin scanner response was too large"
-                            }
-                            _ => "plugin scanner could not inspect this bundle",
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: match error {
+                        Vst3ScanError::TimedOut => "plugin scanner timed out",
+                        Vst3ScanError::Rejected => {
+                            "bundle is incompatible or this build has no VST3 SDK"
                         }
-                        .to_owned(),
-                    });
-                }
+                        Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
+                        Vst3ScanError::OutputTooLarge => "plugin scanner response was too large",
+                        _ => "plugin scanner could not inspect this bundle",
+                    }
+                    .to_owned(),
+                });
             }
         }
-        save_cache(&cache_directory, &cache);
-        if blacklist_dirty {
-            save_blacklist(&cache_directory, &blacklist);
-        }
-        report
     }
+    save_cache(cache_directory, &cache);
+    if blacklist_dirty {
+        save_blacklist(cache_directory, &blacklist);
+    }
+    report
 }
 
 #[cfg(test)]
 mod catalog_cache_trust_tests {
     use super::*;
+
+    #[test]
+    fn last_uncached_bundle_defers_short_remainder_then_succeeds_without_failure_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Healthy.vst3");
+        std::fs::write(&bundle, b"healthy module").unwrap();
+        let now = std::time::Instant::now();
+        let mut calls = Vec::new();
+        let first = scan_catalog_candidates(
+            vec![bundle.clone()],
+            directory.path(),
+            now + std::time::Duration::from_secs(1),
+            || now,
+            |_, timeout| {
+                calls.push(timeout);
+                Err(Vst3ScanError::TimedOut)
+            },
+        );
+        assert_eq!(
+            (calls.len(), first.uninspected, first.failures.len()),
+            (0, 1, 0),
+            "a healthy last candidate must not become a short-budget timeout failure"
+        );
+        assert!(first.timed_out && first.discovery_complete);
+        let descriptor = PluginDescriptor::effect(
+            PluginId {
+                backend: BackendKind::Vst3,
+                id: "healthy-class".into(),
+            },
+            "Healthy",
+        );
+        let second = scan_catalog_candidates(
+            vec![bundle.clone()],
+            directory.path(),
+            now + std::time::Duration::from_secs(27),
+            || now,
+            |_, timeout| {
+                assert_eq!(timeout, std::time::Duration::from_secs(5));
+                calls.push(timeout);
+                Ok(vec![descriptor.clone()])
+            },
+        );
+        assert_eq!(second.plugins.len(), 1);
+        assert!(second.failures.is_empty() && !second.timed_out);
+        assert_eq!(second.uninspected, 0);
+        // A later pass reuses verified successes without starting the scanner again,
+        // even when fewer than five seconds remain.
+        let cached = scan_catalog_candidates(
+            vec![bundle],
+            directory.path(),
+            now + std::time::Duration::from_secs(1),
+            || now,
+            |_, _| panic!("verified bundle was rescanned"),
+        );
+        assert_eq!(cached.plugins.len(), 1);
+        assert!(cached.failures.is_empty());
+        assert_eq!(calls, vec![std::time::Duration::from_secs(5)]);
+    }
+
+    #[test]
+    fn full_five_second_scanner_timeout_is_a_real_failure_not_remaining_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Hung.vst3");
+        std::fs::write(&bundle, b"hung module").unwrap();
+        let now = std::time::Instant::now();
+        let report = scan_catalog_candidates(
+            vec![bundle],
+            directory.path(),
+            now + std::time::Duration::from_secs(27),
+            || now,
+            |_, timeout| {
+                assert_eq!(timeout, std::time::Duration::from_secs(5));
+                Err(Vst3ScanError::TimedOut)
+            },
+        );
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].reason, "plugin scanner timed out");
+        assert_eq!(report.uninspected, 0);
+        assert!(!report.timed_out);
+    }
 
     #[test]
     fn product_name_lookup_requires_verified_current_metadata_and_supports_bundle_alias() {

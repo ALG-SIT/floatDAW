@@ -4,6 +4,14 @@ import type { MessageKey } from "./en";
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
   ...en,
+  "plugins.passProgress": "Kontrol i baggrunden (runde {pass}).",
+  "plugins.remainingBundles": "{count} pakker mangler kontrol.",
+  "plugins.discoveryWaiting": "Venter på AU/CLAP-registrering. Scan igen efter afslutning eller genstart appen.",
+  "plugins.stopNoProgress": "Kontrol stoppet uden fremskridt. Scan igen i indstillinger.",
+  "plugins.stopDiscoveryTimeout": "Tidsgrænse for registrering nået. Scan igen i indstillinger.",
+  "plugins.stopLockTimeout": "Lås utilgængelig. Scan igen i indstillinger.",
+  "plugins.stopWorkerFailed": "Kontrol mislykkedes. Scan igen i indstillinger.",
+  "plugins.reopenAfterScan": "Åbn projektet igen efter scanning, hvis et ukontrolleret plug-in forhindrede åbning.",
   "export.preflightPath": "Vælg en sti til outputfilen (ikke kun blanktegn).",
   "export.preflightTail": "Angiv en endelig varighed for effekthalen mellem 0 og 120 sekunder.",
   "export.preflightLoop": "Angiv et ikke-tomt loopområde, før du eksporterer loopet.",

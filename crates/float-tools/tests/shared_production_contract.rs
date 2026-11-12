@@ -61,6 +61,48 @@ fn track(id: TrackId) -> Batch {
 }
 
 #[test]
+fn physical_registry_is_exposed_through_production_parameter_metadata() {
+    let (_service, external, _) = api();
+    for registration in float_dsp::physical::REGISTRY {
+        let track_id = TrackId::from_uuid(Uuid::new_v4());
+        let instance = float_core::InstanceId::from_uuid(Uuid::new_v4());
+        external
+            .execute_commands(Batch::new(
+                "Prepare physical instrument contract",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track_id,
+                        kind: TrackKind::Midi,
+                        name: registration.name.into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track: track_id,
+                        instance,
+                        plugin_id: format!("builtin:{}", registration.id),
+                        at: 0,
+                    }),
+                ],
+            ))
+            .unwrap();
+        let metadata = external
+            .agent_call(
+                "get_parameter_metadata",
+                json!({"instance_id": instance.as_uuid()}),
+            )
+            .unwrap();
+        let metadata = metadata.as_array().unwrap();
+        assert_eq!(metadata.len(), registration.parameters.len());
+        for parameter in registration.parameters {
+            let id = format!("{}:{}", instance.as_uuid(), parameter.id);
+            let actual = metadata.iter().find(|value| value["id"] == id).unwrap();
+            assert_eq!(actual["minimum"], parameter.min);
+            assert_eq!(actual["maximum"], parameter.max);
+            assert_eq!(actual["default_value"], parameter.default);
+        }
+    }
+}
+
+#[test]
 fn common_execution_is_revision_fenced_and_retains_undo() {
     let (service, external, internal) = api();
     let id = TrackId::from_uuid(Uuid::new_v4());

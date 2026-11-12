@@ -438,6 +438,33 @@ enum PluginPreloadKind {
 struct PluginPreloadTask {
     instance: InstanceId,
     kind: PluginPreloadKind,
+    identity: ForeignStartIdentity,
+}
+
+/// Everything a sandbox start depends on besides machine load.
+///
+/// A start that the child refused stays refused while this is unchanged, so it
+/// is not attempted again until the bundle is replaced, the preparation
+/// settings change, or the user asks for a retry.
+#[derive(Clone, Debug, PartialEq)]
+struct ForeignStartIdentity {
+    plugin_id: float_core::PluginId,
+    bundle: Option<(PathBuf, Option<std::time::SystemTime>)>,
+    class_id: Option<String>,
+    sample_rate: u32,
+    vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode,
+    offline_rendering: bool,
+}
+
+struct ForeignStartFailure {
+    identity: ForeignStartIdentity,
+    message: String,
+}
+
+/// Sandbox starts the child itself refused, by effect instance.
+#[derive(Default)]
+struct ForeignStartFailures {
+    entries: HashMap<InstanceId, ForeignStartFailure>,
 }
 
 fn preload_foreign_processors(
@@ -447,6 +474,7 @@ fn preload_foreign_processors(
     block_frames: usize,
 ) -> HashMap<InstanceId, Result<Arc<SandboxGainChain>, String>> {
     let mut tasks = VecDeque::new();
+    let mut known_failures = HashMap::new();
     for track in project.tracks() {
         for effect in track.chain() {
             if compiler
@@ -489,14 +517,41 @@ fn preload_foreign_processors(
                 }
                 _ => continue,
             };
+            let identity = ForeignStartIdentity {
+                plugin_id: effect.plugin_id().clone(),
+                bundle: match &kind {
+                    PluginPreloadKind::Vst3 { bundle, .. } => Some((
+                        bundle.clone(),
+                        std::fs::metadata(bundle)
+                            .and_then(|metadata| metadata.modified())
+                            .ok(),
+                    )),
+                    PluginPreloadKind::Au(_) => None,
+                },
+                class_id: match &kind {
+                    PluginPreloadKind::Vst3 { class_id, .. } => class_id.clone(),
+                    PluginPreloadKind::Au(_) => None,
+                },
+                sample_rate: project.meta().sample_rate(),
+                vst3_process_mode: compiler.vst3_process_mode,
+                offline_rendering: compiler.offline_rendering,
+            };
+            // An edit elsewhere in the project recompiles the whole graph. A
+            // plug-in whose child refused to start would otherwise be spawned
+            // again on every such edit, delaying each one by the failed starts.
+            if let Some(message) = compiler.known_foreign_start_failure(effect.id(), &identity) {
+                known_failures.insert(effect.id(), Err(message));
+                continue;
+            }
             tasks.push_back(PluginPreloadTask {
                 instance: effect.id(),
                 kind,
+                identity,
             });
         }
     }
     if tasks.is_empty() {
-        return HashMap::new();
+        return known_failures;
     }
 
     let workers = tasks.len().min(MAX_CONCURRENT_PLUGIN_STARTS);
@@ -537,7 +592,17 @@ fn preload_foreign_processors(
                         }
                     }
                     .map(Arc::new)
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| {
+                        let message = error.to_string();
+                        if error.is_child_startup_exit() {
+                            compiler.remember_foreign_start_failure(
+                                task.instance,
+                                task.identity,
+                                message.clone(),
+                            );
+                        }
+                        message
+                    });
                     results
                         .lock()
                         .expect("plugin preload results lock")
@@ -546,9 +611,11 @@ fn preload_foreign_processors(
             });
         }
     });
-    results
+    let mut results = results
         .into_inner()
-        .expect("plugin preload results lock poisoned")
+        .expect("plugin preload results lock poisoned");
+    results.extend(known_failures);
+    results
 }
 
 /// Service-owned project media buffers available to `GraphCompiler`.
@@ -1230,6 +1297,8 @@ pub struct PluginHealthSnapshot {
 #[derive(Clone, Default)]
 pub struct GraphCompiler {
     precompile_cache: Arc<Mutex<PrecompileCache>>,
+    /// Shared by clones, so a proposal compile and the commit compile agree.
+    foreign_start_failures: Arc<Mutex<ForeignStartFailures>>,
     project_dir: Option<PathBuf>,
     captured_state_locations: HashMap<(InstanceId, String), PathBuf>,
     captured_effect_bindings: Vec<CapturedEffectBinding>,
@@ -1493,6 +1562,7 @@ impl GraphCompiler {
     pub fn new() -> Self {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
+            foreign_start_failures: Arc::default(),
             project_dir: None,
             captured_state_locations: HashMap::new(),
             captured_effect_bindings: Vec::new(),
@@ -1509,6 +1579,7 @@ impl GraphCompiler {
     pub fn with_project_dir(project_dir: impl Into<PathBuf>) -> Self {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
+            foreign_start_failures: Arc::default(),
             project_dir: Some(project_dir.into()),
             captured_state_locations: HashMap::new(),
             captured_effect_bindings: Vec::new(),
@@ -1518,6 +1589,46 @@ impl GraphCompiler {
             vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
             offline_rendering: false,
             profile: CompileProfile::LegacyCompatible,
+        }
+    }
+
+    fn known_foreign_start_failure(
+        &self,
+        instance: InstanceId,
+        identity: &ForeignStartIdentity,
+    ) -> Option<String> {
+        let failures = self.foreign_start_failures.lock().ok()?;
+        let failure = failures.entries.get(&instance)?;
+        (failure.identity == *identity).then(|| failure.message.clone())
+    }
+
+    fn remember_foreign_start_failure(
+        &self,
+        instance: InstanceId,
+        identity: ForeignStartIdentity,
+        message: String,
+    ) {
+        if let Ok(mut failures) = self.foreign_start_failures.lock() {
+            failures
+                .entries
+                .insert(instance, ForeignStartFailure { identity, message });
+        }
+    }
+
+    /// Lets the next compile start these plug-ins again after a refused start.
+    ///
+    /// `None` forgets every refused start. A compile otherwise leaves a plug-in
+    /// whose sandbox child refused to start bypassed without spawning it again.
+    pub fn retry_foreign_starts(&self, instances: Option<&[InstanceId]>) {
+        if let Ok(mut failures) = self.foreign_start_failures.lock() {
+            match instances {
+                Some(instances) => {
+                    for instance in instances {
+                        failures.entries.remove(instance);
+                    }
+                }
+                None => failures.entries.clear(),
+            }
         }
     }
 
@@ -3153,6 +3264,7 @@ impl GraphCompiler {
                             id: clip.id,
                             timeline_start,
                             timeline_len,
+                            render_end: i64::MAX,
                             source_start,
                             source_len,
                             buffer: buffer.clone(),
@@ -7037,6 +7149,46 @@ impl CompiledGraph {
         }
         self.master_meter.capture(output);
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Bounds musical input on the private offline graph, without resetting DSP
+    /// or moving clip fades. Delayed routing and instrument releases still run.
+    pub(crate) fn set_offline_source_end(&mut self, end: i64) {
+        for track in &mut self.tracks {
+            for clip in &mut track.clips {
+                clip.render_end = end;
+            }
+            track.midi_notes.retain(|note| note.start_sample < end);
+            for note in &mut track.midi_notes {
+                note.end_sample = note.end_sample.min(end);
+            }
+            track.midi_note_off_indices = (0..track.midi_notes.len()).collect();
+            track
+                .midi_note_off_indices
+                .sort_by_key(|&index| (track.midi_notes[index].end_sample, index));
+            track.midi_events.retain(|event| event.sample < end);
+            // Release sustain as well as keys at the boundary. Otherwise a pedal
+            // held by the arrangement could sustain the instrument indefinitely.
+            if let Some(clip_id) = track
+                .midi_notes
+                .first()
+                .map(|note| note.clip_id)
+                .or_else(|| track.midi_events.first().map(|event| event.clip_id))
+            {
+                for channel in 0..16 {
+                    track.midi_events.push(CompiledMidiEvent {
+                        clip_id,
+                        sample: end,
+                        kind: MidiEventKind::ControlChange {
+                            controller: 64,
+                            value: 0,
+                        },
+                        channel,
+                        muted: AtomicBool::new(false),
+                    });
+                }
+            }
+        }
     }
 
     /// Resolves a compiled track output slot on the non-RT side.
@@ -13642,6 +13794,7 @@ struct CompiledClip {
     id: float_core::ClipId,
     timeline_start: i64,
     timeline_len: usize,
+    render_end: i64,
     source_start: usize,
     source_len: usize,
     buffer: MediaBuffer,
@@ -13919,7 +14072,7 @@ impl CompiledMidiNote {
 
 impl CompiledClip {
     fn render_sample(&self, timeline_sample: i64, offline: bool, left: &mut f32, right: &mut f32) {
-        if self.muted.load(Ordering::Acquire) {
+        if timeline_sample >= self.render_end || self.muted.load(Ordering::Acquire) {
             return;
         }
         let relative = timeline_sample.saturating_sub(self.timeline_start);

@@ -268,14 +268,55 @@ mod capture_tests {
     }
 
     #[test]
+    fn loop_snapshot_keeps_last_complete_region_during_publication() {
+        let (transport, state) = transport_pair();
+        transport.set_loop(true, 100, 200);
+        let previous = state.loop_region_or((false, 0, 0));
+        state.publish_loop(false, 1000, 2000, || {
+            assert_eq!(state.loop_region_or(previous), previous);
+        });
+        assert_eq!(state.loop_region_or(previous), (false, 1000, 2000));
+        state.publish_loop(true, 3000, 4000, || {
+            assert_eq!(
+                state.loop_region_or((false, 1000, 2000)),
+                (false, 1000, 2000)
+            );
+        });
+        assert_eq!(state.loop_region_or(previous), (true, 3000, 4000));
+    }
+
+    #[test]
+    fn same_position_seek_wins_over_in_flight_callback() {
+        let (transport, state) = transport_pair();
+        assert!(transport.seek(100));
+        let callback_position = state.position_snapshot();
+        assert!(transport.seek(100));
+        state.advance_if_unchanged(callback_position, 356);
+        assert_eq!(transport.position(), 100);
+    }
+
+    #[test]
+    fn aba_seek_wins_over_in_flight_callback() {
+        let (transport, state) = transport_pair();
+        assert!(transport.seek(100));
+        let callback_position = state.position_snapshot();
+        transport.stop();
+        assert!(transport.seek(200));
+        assert!(transport.seek(100));
+        assert!(transport.play());
+        state.advance_if_unchanged(callback_position, 356);
+        assert_eq!(transport.position(), 100);
+    }
+
+    #[test]
     fn seek_during_callback_wins_over_old_position_publication() {
         let (transport, state) = transport_pair();
         transport.seek(100);
-        let callback_position = state.position();
+        let callback_position = state.position_snapshot();
         transport.seek(200_000);
         state.advance_if_unchanged(callback_position, 356);
         assert_eq!(transport.position(), 200_000);
-        state.advance_if_unchanged(200_000, 200_256);
+        state.advance_if_unchanged(state.position_snapshot(), 200_256);
         assert_eq!(transport.position(), 200_256);
     }
 }
@@ -376,8 +417,31 @@ impl TransportControl {
         {
             return false;
         }
-        self.shared.position.store(sample, Ordering::Release);
-        self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel);
+        // Only non-RT seeks wait for the short publication claim. A callback
+        // either publishes before this seek or its old version can never publish.
+        let version = loop {
+            let version = self.shared.position_version.load(Ordering::SeqCst);
+            if version & 1 == 0
+                && self
+                    .shared
+                    .position_version
+                    .compare_exchange(
+                        version,
+                        version.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                break version;
+            }
+            std::hint::spin_loop();
+        };
+        self.shared.position.store(sample, Ordering::SeqCst);
+        self.shared.seek_epoch.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .position_version
+            .store(version.wrapping_add(2), Ordering::SeqCst);
         self.shared.activity.fetch_and(!SEEKING, Ordering::Release);
         true
     }
@@ -513,13 +577,22 @@ impl TransportControl {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PositionSnapshot {
+    version: u64,
+    pub(crate) position: u64,
+    pub(crate) seek_epoch: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct TransportState {
     activity: AtomicU8,
+    position_version: AtomicU64,
     position: AtomicU64,
     seek_epoch: AtomicU64,
     stop_epoch: AtomicU64,
     live_input_revision: AtomicU64,
+    loop_version: AtomicU64,
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -532,10 +605,12 @@ impl TransportState {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             activity: AtomicU8::new(0),
+            position_version: AtomicU64::new(0),
             position: AtomicU64::new(0),
             seek_epoch: AtomicU64::new(0),
             stop_epoch: AtomicU64::new(0),
             live_input_revision: AtomicU64::new(0),
+            loop_version: AtomicU64::new(0),
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
@@ -589,18 +664,90 @@ impl TransportState {
         f32::from_bits(self.metronome_volume.load(Ordering::Acquire))
     }
 
-    pub(crate) fn advance_if_unchanged(&self, previous: u64, position: u64) {
-        // A non-RT Seek/rollback arriving during this callback takes precedence
-        // over the callback's result calculated from an older timeline position.
-        let _ =
-            self.position
-                .compare_exchange(previous, position, Ordering::AcqRel, Ordering::Acquire);
+    /// Coherently reads position and seek identity in bounded time.
+    pub(crate) fn position_snapshot(&self) -> Option<PositionSnapshot> {
+        let version = self.position_version.load(Ordering::SeqCst);
+        if version & 1 != 0 {
+            return None;
+        }
+        let snapshot = PositionSnapshot {
+            version,
+            position: self.position.load(Ordering::SeqCst),
+            seek_epoch: self.seek_epoch.load(Ordering::SeqCst),
+        };
+        (self.position_version.load(Ordering::SeqCst) == version).then_some(snapshot)
+    }
+
+    pub(crate) fn advance_if_unchanged(&self, previous: Option<PositionSnapshot>, position: u64) {
+        let Some(previous) = previous else { return };
+        // A single CAS, not an epoch precheck followed by an unguarded store.
+        // Same-value and ABA seeks change the claim identity as well.
+        if self
+            .position_version
+            .compare_exchange(
+                previous.version,
+                previous.version.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.position.store(position, Ordering::SeqCst);
+            self.position_version
+                .store(previous.version.wrapping_add(2), Ordering::SeqCst);
+        }
+    }
+
+    /// One bounded read; a preempted non-RT writer never stalls the callback.
+    pub(crate) fn loop_region_or(&self, previous: (bool, u64, u64)) -> (bool, u64, u64) {
+        // SeqCst gives the version and atomic payload one total order, including
+        // the reader's closing check (Acquire alone would not order earlier reads).
+        let version = self.loop_version.load(Ordering::SeqCst);
+        if version & 1 != 0 {
+            return previous;
+        }
+        let region = (
+            self.loop_enabled.load(Ordering::SeqCst),
+            self.loop_start.load(Ordering::SeqCst),
+            self.loop_end.load(Ordering::SeqCst),
+        );
+        if self.loop_version.load(Ordering::SeqCst) == version {
+            region
+        } else {
+            previous
+        }
     }
 
     pub(crate) fn set_loop(&self, enabled: bool, start: u64, end: u64) {
-        self.loop_enabled.store(enabled, Ordering::Release);
-        self.loop_start.store(start, Ordering::Release);
-        self.loop_end.store(end, Ordering::Release);
+        self.publish_loop(enabled, start, end, || {});
+    }
+
+    fn publish_loop(&self, enabled: bool, start: u64, end: u64, after_start: impl FnOnce()) {
+        // All callers are non-RT, including project-loop synchronization. Serialize
+        // those writers here rather than relying only on TransportControl's flag.
+        let version = loop {
+            let version = self.loop_version.load(Ordering::SeqCst);
+            if version & 1 == 0
+                && self
+                    .loop_version
+                    .compare_exchange(
+                        version,
+                        version.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                break version;
+            }
+            std::hint::spin_loop();
+        };
+        self.loop_enabled.store(enabled, Ordering::SeqCst);
+        self.loop_start.store(start, Ordering::SeqCst);
+        after_start();
+        self.loop_end.store(end, Ordering::SeqCst);
+        self.loop_version
+            .store(version.wrapping_add(2), Ordering::SeqCst);
     }
 }
 

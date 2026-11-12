@@ -1913,6 +1913,7 @@ name = "float-plugin"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "crossbeam-utils",
  "float-au",
  "float-dsp",
  "float-plugin-sandbox",

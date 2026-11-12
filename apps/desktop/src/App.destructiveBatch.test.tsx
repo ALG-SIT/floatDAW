@@ -15,6 +15,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 // Drawing is outside this DOM/IPC integration test; the actual Timeline gesture
 // suite and Chromium regression cover their respective rendering surfaces.
 vi.mock("./Timeline", () => ({ default: (props: ComponentProps<typeof Timeline>) => <>
+  <button data-testid="view-edit" onClick={() => props.onApplyBatch({ label: "Expand group", commands: [{ kind: "set_track_group_collapsed", payload: { bus: "Return", collapsed: false } }] })}>Expand group</button>
   <button data-testid="clip-delete" onClick={() => props.onApplyBatch({ label: "Delete selected clips", commands: [{ kind: "delete_clip", payload: { clip: "clip-a" } }] })}>Delete clip</button>
   <button data-testid="tempo-toggle" onClick={props.onToggleTempoLane}>Tempo</button>
   {props.renderTempoLane?.({ currentBpm: props.tempoBpm, startTick: 0, endTick: 4_000_000, width: 620, tickToX: tick => tick / 10000, xToTick: x => x * 10000 })}
@@ -59,8 +60,17 @@ beforeEach(async () => {
   project.revision = 42;
   project.tracks.find(t => t.track_id === "A")!.automation = [{ id: "lane", target: { kind: "track_fader", track: "A" }, timebase: "musical", state: { state: "active" }, points: [{ at: { type: "musical", start: 0 }, value: -3, curve: { curve: "linear" } }] }];
   const backend = async (command: string, args: Record<string, unknown> = {}): Promise<unknown> => {
+    if (command === "transport_register") return "test-transport-ticket";
+    if (command === "transport_toggle") {
+      project.transport.playing = !project.transport.playing;
+      return { ...project.transport };
+    }
+    if (command === "save_project") {
+      if (rejectNext) throw new Error("Save refused");
+      return null;
+    }
     if (command === "query_state") return structuredClone(project);
-    if (command === "get_plugin_catalog") return { plugins: [] };
+    if (command === "get_plugin_catalog") return { plugins: [], status: { phase: "ready", worker_running: false, scan_id: 1, discovered: 0, stage: null, error: null, pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1 } };
     if (command === "get_app_settings") return { general: { language: "en", terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] } };
     if (command === "get_loop_library_index_status") return { indexing: false, total: 0, embedded: 0, last_error: null, retry_pending: false };
     if (["list_drafts", "get_parameter_metadata", "recording_inputs", "get_plugin_bus_layouts", "list_loop_library", "output_devices"].includes(command)) return [];
@@ -131,6 +141,32 @@ const clearAutomation = async () => {
   await click(button(header("A"), "Clear Automation"));
   await click(header("A").querySelector(".automation-clear-confirm")!);
 };
+
+it("a rejected group edit releases busy and Save gates; stale play projection cannot suppress the next toggle", async () => {
+  rejectNext = true;
+  await click(host.querySelector('[data-testid="view-edit"]')!);
+  expect(edits.at(-1)?.args.batch).toEqual({ label: "Expand group", commands: [{ kind: "set_track_group_collapsed", payload: { bus: "Return", collapsed: false } }] });
+  expect(host.textContent).toContain("Atomic edit refused");
+  const press = async (key: string, extra = {}) => {
+    await act(async () => {
+      host.dispatchEvent(new KeyboardEvent("keydown", { key, code: key === " " ? "Space" : "KeyS", bubbles: true, ...extra }));
+      host.dispatchEvent(new KeyboardEvent("keyup", { key, code: key === " " ? "Space" : "KeyS", bubbles: true, ...extra }));
+    });
+  };
+  // The UI initially projects stopped; the backend, not that projection, toggles.
+  project.transport.playing = true;
+  await press(" ");
+  expect(project.transport.playing).toBe(false);
+  await press(" ");
+  expect(project.transport.playing).toBe(true);
+  expect(requests.filter(r => r.command === "transport_toggle")).toHaveLength(2);
+  await press("s", { metaKey: true });
+  expect(host.textContent).toContain("Save refused");
+  rejectNext = false;
+  await press("s", { metaKey: true });
+  expect(requests.filter(r => r.command === "save_project")).toHaveLength(2);
+  noErrors();
+});
 
 it("TempoLane deletion sends the displayed revision through the actual App batch wrapper", async () => {
   await click(host.querySelector('[data-testid="tempo-toggle"]')!);

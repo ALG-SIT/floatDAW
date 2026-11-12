@@ -417,11 +417,20 @@ fn create_midi_part_rejects_notes_outside_bars_and_unknown_sounds() {
     let preset = compile_err(
         &empty(),
         "create_midi_part",
-        json!({"name": "A", "instrument": "Piano", "bars": "1", "notes": ""}),
+        json!({"name": "A", "instrument": "Nylon Guitar", "bars": "1", "notes": ""}),
     );
     assert!(preset.details().get("hint").is_some() || preset.hint().is_some());
     assert!(preset.hint().unwrap().contains("load_factory_instrument"));
     assert!(preset.hint().unwrap().contains("get_agent_tool_schema"));
+
+    // A bare instrument name resolves to the physical instrument, not to the
+    // same-named Float Sampler starter.
+    let (_, piano) = apply(
+        &empty(),
+        "create_midi_part",
+        json!({"name": "A", "instrument": "Piano", "bars": "1", "notes": ""}),
+    );
+    assert!(piano.summary.contains("Float Piano"), "{}", piano.summary);
 
     for bad in [
         json!({"name": "", "instrument": "Float Synth", "bars": "1", "notes": ""}),
@@ -979,7 +988,21 @@ fn list_sounds_filters_and_pages() {
         .iter()
         .map(|s| s["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["Float Synth", "Float Drums", "Float Sampler"]);
+    assert_eq!(
+        names,
+        vec![
+            "Float Synth",
+            "Float Drums",
+            "Float Sampler",
+            "Float Piano",
+            "Float Electric Piano",
+            "Float Pluck",
+            "Float Bowed Strings",
+            "Float Winds",
+            "Float Brass",
+            "Float Mallets",
+        ]
+    );
     assert_eq!(all["sounds"][0]["source"], json!("built-in"));
     assert_eq!(all["sounds"][0]["id"], json!("builtin:float.synth"));
     let effects = read(

@@ -1561,6 +1561,10 @@ mod plugin_catalog_page_tests {
                 discovered: 320,
                 stage: None,
                 worker_running: false,
+                pass_index: 1,
+                remaining_bundles: None,
+                stop_reason: None,
+                catalog_revision: 0,
                 error: None,
             },
         }

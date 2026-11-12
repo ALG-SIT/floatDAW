@@ -40,7 +40,7 @@ beforeEach(async () => {
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async (command, args = {}) => {
     if (command === "query_state") return structuredClone(project);
-    if (command === "get_plugin_catalog") return { plugins: [] };
+    if (command === "get_plugin_catalog") return { plugins: [], status: { phase: "ready", worker_running: false, scan_id: 1, discovered: 0, stage: null, error: null, pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1 } };
     if (command === "get_app_settings") return { general: { language: "en", terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] } };
     if (command === "get_loop_library_index_status") return { indexing: false, total: 0, embedded: 0, last_error: null, retry_pending: false };
     if (command === "list_drafts" || command === "get_parameter_metadata" || command === "recording_inputs" || command === "get_plugin_bus_layouts" || command === "list_loop_library" || command === "output_devices") return [];
@@ -148,12 +148,35 @@ it("uses the same bulk insertion policy from the inspector and global catalog", 
   expect((edits[0].args.batch as Batch).commands.filter(c => c.kind === "insert_effect").map(c => c.payload.track)).toEqual(["B", "C"]);
 
   const original = vi.mocked(invoke).getMockImplementation()!;
-  vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_plugin_catalog" ? { plugins: [{ id: "builtin:float.eq", backend: "builtin", name: "Test global effect", role: "midi_effect", available: true, enabled: true, bundle_path: null }] } : original(command, args));
+  vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_plugin_catalog" ? { plugins: [{ id: "builtin:float.eq", backend: "builtin", name: "Test global effect", role: "midi_effect", available: true, enabled: true, bundle_path: null }], status: { phase: "ready", worker_running: false, scan_id: 1, discovered: 1, stage: null, error: null, pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1 } } : original(command, args));
   await select("B"); await select("Return", { ctrlKey: true });
   await act(async () => host.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: ",", ctrlKey: true })));
   await click(Array.from(document.querySelectorAll<HTMLElement>('.settings-modal-shell [role="tab"]')).find(el => el.textContent?.includes("Plugins"))!);
   await click(document.querySelector(".btn-insert-plugin")!);
   expect((edits[1]?.args.batch as Batch | undefined)?.commands.filter(c => c.kind === "insert_effect").map(c => c.payload.track)).toEqual(["B"]);
+});
+
+it("refreshes the open effect picker for a same-count catalog revision without editing the project", async () => {
+  const original = vi.mocked(invoke).getMockImplementation()!;
+  let name = "Old scanned effect";
+  let id = "vst3:old";
+  let revision = 2;
+  vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_plugin_catalog" ? {
+    plugins: [{ id, backend: "vst3", name, role: "effect", available: true, enabled: true, bundle_path: null }],
+    status: { phase: "timed_out", worker_running: true, scan_id: 1, discovered: 1, stage: "validating", error: null, pass_index: 2, remaining_bundles: 2, stop_reason: null, catalog_revision: revision },
+  } : original(command, args));
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart pluginCatalogVersion="revision-2" /></I18nProvider>));
+  await select("B");
+  await click(host.querySelector(".ci-panel .plugin-insert-add")!);
+  const picker = document.querySelector('[role="dialog"][aria-label="Effect browser"]')!;
+  expect(picker.textContent).toContain("Old scanned effect");
+  name = "New scanned effect"; id = "vst3:new"; revision = 3;
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart pluginCatalogVersion="revision-3" /></I18nProvider>));
+  expect(document.querySelector('[role="dialog"][aria-label="Effect browser"]')).toBe(picker);
+  expect(picker.textContent).toContain("New scanned effect");
+  expect(picker.textContent).not.toContain("Old scanned effect");
+  expect(project.revision).toBe(0);
+  expect(edits).toHaveLength(0);
 });
 
 it("prunes deleted tracks and clears selection when project identity changes even with reused track IDs", async () => {

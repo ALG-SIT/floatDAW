@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 
 mod drum_synth;
 pub mod mix_features;
+pub mod physical;
 pub mod preamp;
 mod sampler;
 

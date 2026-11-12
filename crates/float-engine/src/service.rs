@@ -156,6 +156,24 @@ fn default_export_tail_seconds() -> f32 {
     2.0
 }
 
+fn commands_are_metadata_only(commands: &[Command]) -> bool {
+    !commands.is_empty()
+        && commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::RenameTrack(_)
+                    | Command::SetCreativeIntent(_)
+                    | Command::SetCreativeIntentVector(_)
+                    | Command::SetTrackGroupCollapsed(_)
+                    | Command::SetClipColor(_)
+                    | Command::AddMarker(_)
+                    | Command::MoveMarker(_)
+                    | Command::RenameMarker(_)
+                    | Command::DeleteMarker(_)
+            )
+        })
+}
+
 fn commands_are_mix_only(commands: &[Command]) -> bool {
     !commands.is_empty()
         && commands.iter().all(|command| {
@@ -1085,11 +1103,7 @@ fn render_export_graph(
     progress_callback: &dyn Fn(ExportProgress),
     cancelled: &AtomicBool,
 ) -> Result<ExportRenderWarnings, EngineServiceError> {
-    let render_plan = request.plan().map_err(EngineServiceError::RenderContract)?;
-    let start_sample = u64::try_from(render_plan.process_start)
-        .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-    let end_sample = u64::try_from(render_plan.process_end)
-        .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    request.plan().map_err(EngineServiceError::RenderContract)?;
     progress_callback(ExportProgress {
         progress: progress_base,
         current_track: current_track.map(str::to_owned),
@@ -1111,6 +1125,7 @@ fn render_export_graph(
             master_sum_target,
         },
         |graph| {
+            graph.set_offline_source_end(request.end);
             let blocked = unavailable_export_plugins(graph, project, master_sum_target);
             let master_sum_target = master_sum_target
                 .map(|track_id| {
@@ -1124,6 +1139,25 @@ fn render_export_graph(
             }
             let mut render_warnings = classify_export_warnings(graph.warnings());
             let audit_before = graph.render_audit();
+            // PDC aligns parallel paths but does not remove endpoint delay. The
+            // private graph is prepared now, so use its actual final output lag.
+            let mut request = request;
+            request.latency_frames = match audit_before.endpoint_lag_frames {
+                Some(frames) => frames,
+                None if project.tracks().is_empty() => 0,
+                None => {
+                    return Err(EngineServiceError::RenderContract(
+                        crate::recording::RenderError::Degraded(
+                            "export endpoint latency is unavailable",
+                        ),
+                    ));
+                }
+            };
+            let render_plan = request.plan().map_err(EngineServiceError::RenderContract)?;
+            let start_sample = u64::try_from(render_plan.process_start)
+                .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+            let end_sample = u64::try_from(render_plan.process_end)
+                .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
             let process_frames = end_sample.saturating_sub(start_sample);
             let total_frames = render_plan.output_frames;
             if process_frames < render_plan.trim_start_frames
@@ -1549,6 +1583,11 @@ pub enum EngineServiceError {
         /// Export job identifier used by the retained output-near recovery directory.
         recovery_id: String,
     },
+    /// Current native state could not be captured; exporting stale state is forbidden.
+    #[error(
+        "export plug-in state capture failed for {0:?}; stop playback and retry after recovery"
+    )]
+    ExportPluginStateCaptureFailed(Vec<InstanceId>),
     /// The caller cancelled the active export between render blocks.
     #[error("audio export cancelled")]
     ExportCancelled,
@@ -1561,6 +1600,14 @@ pub enum EngineServiceError {
     /// The dedicated offline render worker has stopped unexpectedly.
     #[error("offline render worker is unavailable")]
     OfflineRenderWorkerUnavailable,
+    /// A retained helper is still busy; the edit was not committed.
+    #[error("audio graph activation is busy; retry the edit")]
+    GraphActivationNotAdmissible,
+    /// A completed helper receipt cannot authorize handoff; waiting alone cannot repair it.
+    #[error(
+        "audio graph activation requires plug-in recovery; stop playback and save the project before retrying the edit; reopen the project if recovery remains incomplete"
+    )]
+    GraphActivationRecoveryRequired,
     /// The bounded stopped-only plug-in capture is occupied by another snapshot.
     #[error("plug-in state capture is busy; retry after the current save finishes")]
     PluginCaptureBusy,
@@ -1611,6 +1658,18 @@ pub enum EngineServiceError {
             .join(", ")
     )]
     ExportPluginsUnavailable(Vec<UnavailableExportPlugin>),
+}
+
+impl From<crate::ActivationDeferredReason> for EngineServiceError {
+    fn from(reason: crate::ActivationDeferredReason) -> Self {
+        match reason {
+            crate::ActivationDeferredReason::RecreateRequired => {
+                Self::GraphActivationRecoveryRequired
+            }
+            crate::ActivationDeferredReason::Busy
+            | crate::ActivationDeferredReason::HelperTimeout => Self::GraphActivationNotAdmissible,
+        }
+    }
 }
 
 /// A plug-in that blocked an export because it could not start.
@@ -2200,7 +2259,7 @@ fn with_offline_graph<T>(
     project: &Project,
     media: &PlaybackMedia,
     generation: u64,
-    render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
+    render: impl FnOnce(&mut CompiledGraph) -> Result<T, EngineServiceError>,
 ) -> Result<T, EngineServiceError> {
     with_offline_graph_cancellable(
         cache,
@@ -2228,7 +2287,7 @@ fn with_offline_graph_cancellable<T>(
     media: &PlaybackMedia,
     generation: u64,
     context: OfflineGraphRenderContext<'_>,
-    render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
+    render: impl FnOnce(&mut CompiledGraph) -> Result<T, EngineServiceError>,
 ) -> Result<T, EngineServiceError> {
     let OfflineGraphRenderContext {
         cancelled,
@@ -2332,7 +2391,7 @@ fn with_offline_graph_cancellable<T>(
         target_index,
     )?;
     entry.graph.add_offline_loading_warnings(&instances);
-    render(&entry.graph)
+    render(&mut entry.graph)
 }
 
 fn stem_render_project(project: &Project, track: &float_core::Track) -> (Project, Option<TrackId>) {
@@ -3570,14 +3629,7 @@ impl EngineService {
                 .iter()
                 .all(|command| matches!(command, Command::SetLoopRegion(_)));
         let mix_only = commands_are_mix_only(&batch.commands);
-        let metadata_only = batch.commands.iter().all(|command| {
-            matches!(
-                command,
-                Command::RenameTrack(_)
-                    | Command::SetCreativeIntent(_)
-                    | Command::SetCreativeIntentVector(_)
-            )
-        });
+        let metadata_only = commands_are_metadata_only(&batch.commands);
         let capture_edits = batch
             .commands
             .iter()
@@ -3634,6 +3686,15 @@ impl EngineService {
         else {
             unreachable!("propose context must return a draft");
         };
+        if metadata_only {
+            // View/project annotations are ordinary persisted, undoable commands,
+            // but never a request to recover, capture or publish the audio graph.
+            let result = staged_bus.commit_draft(draft, context)?;
+            self.bus = staged_bus;
+            self.log_committed_entry(result.revision());
+            self.notify_revision();
+            return Ok(result);
+        }
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), draft.project())?;
         if loop_only {
@@ -3747,6 +3808,20 @@ impl EngineService {
             staged_bus.validate_draft_instruments(&draft)?;
         }
         let result = staged_bus.commit_draft(draft, context)?;
+        // Do not commit a generation that the callback can only defer forever.
+        // Validate retained helper receipts while the old graph is still authoritative;
+        // failed admission reopens it, without changing project/history/transport.
+        let _activation_guard = graph
+            .as_ref()
+            .map(|graph| {
+                self.runtime
+                    .prepare_graph_activation(
+                        graph,
+                        capture.as_ref().map(|capture| &capture.control_guard),
+                    )
+                    .map_err(EngineServiceError::from)
+            })
+            .transpose()?;
         self.bus = staged_bus;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
@@ -3776,9 +3851,6 @@ impl EngineService {
             let updated = self.runtime.set_effect_enabled(&edit.enabled)
                 && self.runtime.update_mix_parameters(self.bus.project());
             debug_assert!(updated);
-        } else if metadata_only {
-            // Names/creative intent do not change DSP controls. Replaying every
-            // effect parameter here would invalidate untouched capture origins.
         } else if mix_only {
             // Shape was preflighted before CommandBus commit. This path only writes
             // track/clip mix atomics and never replays plug-in parameter queues.
@@ -4186,6 +4258,10 @@ impl EngineService {
             }
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
+        // An explicit retry starts refused sandbox children again; ordinary
+        // edits do not (see `GraphCompiler::retry_foreign_starts`).
+        self.compiler
+            .retry_foreign_starts(instance.as_ref().map(std::slice::from_ref));
         let retry_instances = if let Some(instance) = instance {
             vec![instance]
         } else {
@@ -4444,6 +4520,52 @@ impl EngineService {
     }
 
     fn export_audio_with_strict_policy(
+        &mut self,
+        config: ExportConfig,
+        strict_override: Option<Option<String>>,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+    ) -> Result<(), EngineServiceError> {
+        self.runtime.transport().stop();
+        if self.has_external_export_state() {
+            let control_guard = self
+                .runtime
+                .begin_plugin_control_capture()
+                .ok_or(EngineServiceError::PluginCaptureBusy)?;
+            let captured = self
+                .runtime
+                .capture_external_plugin_states_guarded(self.bus.project(), Some(&control_guard));
+            self.adopt_export_capture(&captured)?;
+        }
+        self.export_audio_from_captured_snapshot(config, strict_override, progress_callback)
+    }
+
+    fn has_external_export_state(&self) -> bool {
+        !self.runtime.live_external_instances().is_empty()
+    }
+
+    fn adopt_export_capture(
+        &mut self,
+        captured: &crate::graph::ExternalPluginStateCapture,
+    ) -> Result<(), EngineServiceError> {
+        if !captured.failed_instances.is_empty() {
+            return Err(EngineServiceError::ExportPluginStateCaptureFailed(
+                captured.failed_instances.clone(),
+            ));
+        }
+        let project_dir = self
+            .compiler
+            .project_dir()
+            .ok_or(EngineServiceError::PluginStateCaptureRequired)?
+            .to_path_buf();
+        let failed =
+            self.persist_captured_live_plugin_states_with_context(&project_dir, captured, None)?;
+        if !failed.is_empty() {
+            return Err(EngineServiceError::ExportPluginStateCaptureFailed(failed));
+        }
+        Ok(())
+    }
+
+    fn export_audio_from_captured_snapshot(
         &mut self,
         mut config: ExportConfig,
         strict_override: Option<Option<String>>,
@@ -5160,7 +5282,7 @@ impl EngineService {
         )?;
         let _callback_guard = self
             .runtime
-            .prepare_block_size_activation(
+            .prepare_graph_activation(
                 &graph,
                 capture.as_ref().map(|capture| &capture.control_guard),
             )
@@ -5195,6 +5317,11 @@ impl EngineService {
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.undo(policy, confirmed)?;
+        if commands_are_metadata_only(&epoch_commands) {
+            self.bus = candidate;
+            self.notify_revision();
+            return Ok(result);
+        }
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         if loop_only {
@@ -5241,6 +5368,17 @@ impl EngineService {
             )?;
             Some((publication, graph))
         };
+        let _activation_guard = graph
+            .as_ref()
+            .map(|(_, graph)| {
+                self.runtime
+                    .prepare_graph_activation(
+                        graph,
+                        capture.as_ref().map(|capture| &capture.control_guard),
+                    )
+                    .map_err(EngineServiceError::from)
+            })
+            .transpose()?;
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
@@ -5296,6 +5434,11 @@ impl EngineService {
         let mut base = self.bus.clone();
         let mut candidate = base.clone();
         let mut result = candidate.redo(policy, confirmed)?;
+        if commands_are_metadata_only(&epoch_commands) {
+            self.bus = candidate;
+            self.notify_revision();
+            return Ok(result);
+        }
         self.compiler
             .validate_self_clap_rebuild(self.bus.project(), candidate.project())?;
         if loop_only {
@@ -5342,6 +5485,17 @@ impl EngineService {
             )?;
             Some((publication, graph))
         };
+        let _activation_guard = graph
+            .as_ref()
+            .map(|(_, graph)| {
+                self.runtime
+                    .prepare_graph_activation(
+                        graph,
+                        capture.as_ref().map(|capture| &capture.control_guard),
+                    )
+                    .map_err(EngineServiceError::from)
+            })
+            .transpose()?;
         self.bus = candidate;
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
@@ -6143,6 +6297,10 @@ fn kind_to_snake_case(kind: float_core::CommandKind) -> String {
 pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
 }
+
+#[cfg(test)]
+#[path = "service/export_boundary_tests.rs"]
+mod export_boundary_tests;
 
 #[cfg(test)]
 mod export_artifact_provenance_tests {
@@ -12099,6 +12257,12 @@ impl Drop for EngineServiceThread {
 const MAX_PENDING_SAVE_RESPONDERS: usize = 8;
 
 enum PendingSaveIntent {
+    Export {
+        config: ExportConfig,
+        strict_override: Option<Option<String>>,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
+    },
     Save {
         project_dir: PathBuf,
         app_version: String,
@@ -12117,6 +12281,10 @@ enum PendingSaveIntent {
 }
 
 enum PreparedSaveReply {
+    Export(
+        mpsc::SyncSender<Result<(), EngineServiceError>>,
+        Result<(), EngineServiceError>,
+    ),
     Save(
         mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
         Result<EngineSaveResult, EngineServiceError>,
@@ -12146,6 +12314,9 @@ impl<T> TestReplyQueue<'_, T> {
 impl PreparedSaveReply {
     fn send(self, #[cfg(test)] all_queued: &mut bool) {
         match self {
+            Self::Export(response, result) => {
+                let _ = response.send(result);
+            }
             Self::Save(response, result) => {
                 #[cfg(test)]
                 let response = TestReplyQueue {
@@ -12169,6 +12340,9 @@ impl PreparedSaveReply {
 impl PendingSaveIntent {
     fn fail(self, error: EngineServiceError) {
         match self {
+            Self::Export { response, .. } => {
+                let _ = response.send(Err(error));
+            }
             Self::Save { response, .. } => {
                 let _ = response.send(Err(error));
             }
@@ -12180,6 +12354,18 @@ impl PendingSaveIntent {
 
     fn inline(self, service: &mut EngineService) {
         match self {
+            Self::Export {
+                config,
+                strict_override,
+                progress_callback,
+                response,
+            } => {
+                let _ = response.send(service.export_audio_with_strict_policy(
+                    config,
+                    strict_override,
+                    progress_callback,
+                ));
+            }
             Self::Save {
                 project_dir,
                 app_version,
@@ -12221,11 +12407,27 @@ impl PendingSaveIntent {
         #[cfg(test)]
         if let Some(hook) = &service.capture_test_current {
             hook.checkpoint(match &self {
+                Self::Export { .. } => "export",
                 Self::Save { .. } => "save",
                 Self::Autosave { .. } => "autosave",
             });
         }
         match self {
+            Self::Export {
+                config,
+                strict_override,
+                progress_callback,
+                response,
+            } => {
+                let result = service.adopt_export_capture(captured).and_then(|()| {
+                    service.export_audio_from_captured_snapshot(
+                        config,
+                        strict_override,
+                        progress_callback,
+                    )
+                });
+                PreparedSaveReply::Export(response, result)
+            }
             Self::Save {
                 project_dir,
                 app_version,
@@ -13108,12 +13310,22 @@ fn service_thread_loop(
                 progress_callback,
                 response,
             } => {
-                let result = if project_edits_frozen {
-                    Err(EngineServiceError::ProjectEditGateBusy)
+                if project_edits_frozen {
+                    let _ = response.send(Err(EngineServiceError::ProjectEditGateBusy));
                 } else {
-                    service.export_audio(config, progress_callback)
-                };
-                let _ = response.send(result);
+                    service.transport().stop();
+                    dispatch_plugin_capture(
+                        &mut service,
+                        &mut capture_worker,
+                        &mut pending_capture,
+                        PendingSaveIntent::Export {
+                            config,
+                            strict_override: None,
+                            progress_callback,
+                            response,
+                        },
+                    );
+                }
             }
             ServiceRequest::ExportAudioStrict {
                 config,
@@ -13121,16 +13333,22 @@ fn service_thread_loop(
                 progress_callback,
                 response,
             } => {
-                let result = if project_edits_frozen {
-                    Err(EngineServiceError::ProjectEditGateBusy)
+                if project_edits_frozen {
+                    let _ = response.send(Err(EngineServiceError::ProjectEditGateBusy));
                 } else {
-                    service.export_audio_strict(
-                        config,
-                        readiness_override_evidence,
-                        progress_callback,
-                    )
-                };
-                let _ = response.send(result);
+                    service.transport().stop();
+                    dispatch_plugin_capture(
+                        &mut service,
+                        &mut capture_worker,
+                        &mut pending_capture,
+                        PendingSaveIntent::Export {
+                            config,
+                            strict_override: Some(readiness_override_evidence),
+                            progress_callback,
+                            response,
+                        },
+                    );
+                }
             }
             ServiceRequest::CancelExport { response } => {
                 let _ = response.send(service.cancel_export());

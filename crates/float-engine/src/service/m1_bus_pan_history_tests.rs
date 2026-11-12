@@ -503,14 +503,9 @@ fn bus_pan_metadata_rename_undo_redo_preserves_history_and_waveform() {
             graph.latency_plan_bytes_for_test(),
             initial.latency_plan_bytes_for_test()
         );
-        let prior = output_pdc_reference(&a, &u, frame - 1, &[]);
-        let mut expected = output_pdc_samples(&a, &u, frame, 720, &[]);
-        for (i, pair) in expected.chunks_exact_mut(2).enumerate() {
-            let mix = i as f32 / 720.0;
-            for ch in 0..2 {
-                pair[ch] = prior[ch] + (pair[ch] - prior[ch]) * mix;
-            }
-        }
+        // Metadata and its history moves neither publish nor start a declick.
+        assert!(std::ptr::eq(&*graph, &*initial));
+        let expected = output_pdc_samples(&a, &u, frame, 720, &[]);
         check(&process(&mut rt, 720), &expected, 720);
         check(
             &process(&mut rt, 512),
