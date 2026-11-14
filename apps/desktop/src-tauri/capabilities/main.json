@@ -73,6 +73,8 @@
     "allow-get-loop-library-index-status",
     "allow-reanalyze-loop-library",
     "allow-get-loop-waveform",
+    "allow-get-embedding-model-status",
+    "allow-download-embedding-model",
     "allow-add-loop-folder",
     "allow-remove-loop-folder",
     "dialog:allow-save",

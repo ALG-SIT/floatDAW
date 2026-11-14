@@ -347,6 +347,8 @@ pub const METHODS: &[&str] = &[
     "refresh_loop_library_index",
     "reanalyze_loop_library",
     "get_loop_waveform",
+    "get_embedding_model_status",
+    "download_embedding_model",
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",
@@ -554,6 +556,8 @@ fn method_params() -> Value {
     object.insert("refresh_loop_library_index".to_owned(), json!([]));
     object.insert("reanalyze_loop_library".to_owned(), json!([]));
     object.insert("get_loop_waveform".to_owned(), json!(["path", "bins?"]));
+    object.insert("get_embedding_model_status".to_owned(), json!([]));
+    object.insert("download_embedding_model".to_owned(), json!([]));
     object.insert("add_loop_folder".to_owned(), json!(["folder"]));
     object.insert("remove_loop_folder".to_owned(), json!(["folder"]));
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
@@ -1205,6 +1209,16 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let settings_path = ctx.settings_path();
             let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
             ok(crate::loop_search::request_reanalysis(config_dir))
+        }
+        "get_embedding_model_status" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::model_download::status(config_dir))
+        }
+        "download_embedding_model" => {
+            let settings_path = ctx.settings_path();
+            let config_dir = settings_path.parent().ok_or_else(|| RpcError::new("settings path unavailable"))?;
+            ok(crate::model_download::start(config_dir).map_err(RpcError::new)?)
         }
         "get_loop_waveform" => {
             let path: String = param(params, "path")?;

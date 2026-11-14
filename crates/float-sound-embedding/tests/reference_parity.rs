@@ -70,8 +70,11 @@ fn vectors_match_the_reference_on_every_device() {
         let started = Instant::now();
         let (vectors, device) = embedder.embed_audio(&slices).unwrap();
         let per_file = started.elapsed() / windows.len() as u32;
-        // DirectML runs the fp16 export; every other path computes in f32.
-        let floor = if device == ComputeDevice::DirectMl {
+        // DirectML runs the fp16 export, and so does the CPU when only fp16 graphs are present
+        // (what the app downloads on Windows); every other path computes in f32.
+        let fp16_only = model_dir.join("onnx/model_fp16.onnx").is_file()
+            && !model_dir.join("onnx/model.onnx").is_file();
+        let floor = if device == ComputeDevice::DirectMl || fp16_only {
             FP16_FLOOR
         } else {
             F32_FLOOR

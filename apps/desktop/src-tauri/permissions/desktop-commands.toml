@@ -616,6 +616,16 @@ description = "Allow reading waveform peaks of a loop inside a registered loop f
 commands.allow = ["get_loop_waveform"]
 
 [[permission]]
+identifier = "allow-get-embedding-model-status"
+description = "Allow reading whether the sound-search model is installed and how far its download has got."
+commands.allow = ["get_embedding_model_status"]
+
+[[permission]]
+identifier = "allow-download-embedding-model"
+description = "Allow downloading the pinned sound-search model into the local Hugging Face cache from Settings."
+commands.allow = ["download_embedding_model"]
+
+[[permission]]
 identifier = "allow-acp-request"
 description = "Allows the trusted Partner UI to connect, authenticate and control external ACP agents."
 commands.allow = ["acp_request"]

@@ -108,6 +108,8 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "get_loop_library_index_status",
     "reanalyze_loop_library",
     "get_loop_waveform",
+    "get_embedding_model_status",
+    "download_embedding_model",
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",

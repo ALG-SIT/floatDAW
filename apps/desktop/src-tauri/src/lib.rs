@@ -42,6 +42,7 @@ mod loop_search;
 mod loop_waveform;
 #[cfg(target_os = "macos")]
 mod macos_terminate;
+mod model_download;
 mod native_plugin_editors;
 mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
@@ -1769,6 +1770,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::refresh_loop_library_index,
         commands::reanalyze_loop_library,
         commands::get_loop_waveform,
+        commands::get_embedding_model_status,
+        commands::download_embedding_model,
         commands::apply_batch,
         commands::duplicate_tracks,
         commands::preview_track_param,
@@ -1898,6 +1901,8 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::refresh_loop_library_index,
         commands::reanalyze_loop_library,
         commands::get_loop_waveform,
+        commands::get_embedding_model_status,
+        commands::download_embedding_model,
         commands::apply_batch,
         commands::duplicate_tracks,
         commands::preview_track_param,

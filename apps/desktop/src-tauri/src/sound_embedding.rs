@@ -471,16 +471,62 @@ fn cached_model_dir(model_id: &str, revision: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let hub = std::env::var_os("HF_HUB_CACHE")
+    let directory = snapshot_dir(&hub_dir()?, model_id, revision);
+    directory.is_dir().then_some(directory)
+}
+
+/// The local Hugging Face hub cache, where the model is looked up and downloaded to.
+fn hub_dir() -> Option<PathBuf> {
+    std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
         // Apps started from the Windows shell get no HOME, only USERPROFILE; home_dir covers both.
-        .or_else(|| std::env::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub")))?;
-    let directory = hub
-        .join(format!("models--{}", model_id.replace('/', "--")))
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub")))
+}
+
+fn snapshot_dir(hub: &Path, model_id: &str, revision: &str) -> PathBuf {
+    hub.join(format!("models--{}", model_id.replace('/', "--")))
         .join("snapshots")
-        .join(revision);
-    directory.is_dir().then_some(directory)
+        .join(revision)
+}
+
+/// Whether the model the runtime would load is present, and where a download goes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ModelLocation {
+    Installed,
+    /// The default model is missing; the app can download it into this snapshot directory.
+    Missing {
+        snapshot: PathBuf,
+    },
+    /// A configured model directory or model override that the app does not manage.
+    Unmanaged,
+}
+
+pub(crate) fn model_location(config_dir: &Path) -> Result<ModelLocation, SoundEmbeddingError> {
+    let runtime = resolve_runtime(config_dir)?;
+    if let Some(model_dir) = runtime.model_dir {
+        return Ok(if model_dir.is_dir() {
+            ModelLocation::Installed
+        } else {
+            ModelLocation::Unmanaged
+        });
+    }
+    if cached_model_dir(&runtime.model_id, &runtime.revision).is_some() {
+        return Ok(ModelLocation::Installed);
+    }
+    if runtime.model_id != DEFAULT_MODEL_ID || runtime.revision != DEFAULT_REVISION {
+        return Ok(ModelLocation::Unmanaged);
+    }
+    Ok(
+        hub_dir().map_or(ModelLocation::Unmanaged, |hub| ModelLocation::Missing {
+            snapshot: snapshot_dir(&hub, DEFAULT_MODEL_ID, DEFAULT_REVISION),
+        }),
+    )
+}
+
+/// Hugging Face repository and revision of the model the app downloads.
+pub(crate) const fn default_model() -> (&'static str, &'static str) {
+    (DEFAULT_MODEL_ID, DEFAULT_REVISION)
 }
 
 fn loaded_embedder<'a>(

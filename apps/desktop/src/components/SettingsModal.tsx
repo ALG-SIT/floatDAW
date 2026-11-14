@@ -1031,6 +1031,7 @@ function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyz
     <div className="export-field settings-loop-analysis">
       <label>{t("settings.loopAnalysis")}</label>
       <small>{t("settings.loopAnalysisHelp")}</small>
+      <EmbeddingModelDownload />
       {summary && <span className="settings-loop-analysis-status" role="status" aria-live="polite">{summary}</span>}
       {indexing && phaseTotal > 0 && <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />}
       {failed && <small role="alert" className="settings-loop-analysis-error">{t(failed === "rescan" ? "settings.loopRescanFailed" : "settings.loopReanalyzeFailed")}</small>}
@@ -1046,6 +1047,60 @@ function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyz
           onClick={() => void run("reanalyze", onReanalyze)}
         >{indexing ? t("settings.loopReanalyzeRunning") : t("settings.loopReanalyze")}</button>
       </div>
+    </div>
+  );
+}
+
+interface EmbeddingModelStatus {
+  installed: boolean;
+  downloadable: boolean;
+  downloading: boolean;
+  downloaded_bytes: number;
+  total_bytes: number;
+  error: string | null;
+}
+
+/** A fresh install has no sound-search model; offers to download it and shows the progress. */
+export function EmbeddingModelDownload() {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<EmbeddingModelStatus | null>(null);
+  const [startFailed, setStartFailed] = useState(false);
+  const downloading = status?.downloading === true;
+  useEffect(() => {
+    let cancelled = false;
+    let timeout: number | undefined;
+    const poll = async () => {
+      let next: EmbeddingModelStatus | null = null;
+      try { next = await invoke<EmbeddingModelStatus>("get_embedding_model_status"); } catch { /* hidden until the backend answers */ }
+      if (cancelled) return;
+      if (next) setStatus(next);
+      if (next?.downloading) timeout = window.setTimeout(() => void poll(), 1000);
+    };
+    void poll();
+    return () => { cancelled = true; window.clearTimeout(timeout); };
+  }, [downloading]);
+  if (!status || status.installed || (!status.downloadable && !downloading)) return null;
+  const gigabytes = (bytes: number) => (bytes / 1e9).toFixed(2);
+  const start = async () => {
+    setStartFailed(false);
+    try { setStatus(await invoke<EmbeddingModelStatus>("download_embedding_model")); } catch { setStartFailed(true); }
+  };
+  return (
+    <div className="settings-model-download">
+      {downloading
+        ? <>
+          <span className="settings-loop-analysis-status" role="status" aria-live="polite">
+            {t("settings.soundModelDownloading", { done: gigabytes(status.downloaded_bytes), total: gigabytes(status.total_bytes) })}
+          </span>
+          <progress max={status.total_bytes} value={status.downloaded_bytes} aria-label={t("settings.soundModelDownloadLabel")} />
+        </>
+        : <>
+          <small>{t("settings.soundModelMissing", { size: gigabytes(status.total_bytes) })}</small>
+          {(status.error || startFailed) && <small role="alert" className="settings-loop-analysis-error">{t("settings.soundModelDownloadFailed")}</small>}
+          <button type="button" onClick={() => void start()}>
+            {t(status.error || startFailed ? "settings.soundModelRetry" : "settings.soundModelDownload")}
+          </button>
+        </>}
     </div>
   );
 }

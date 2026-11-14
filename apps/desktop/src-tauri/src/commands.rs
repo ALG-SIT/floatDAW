@@ -2073,6 +2073,28 @@ pub async fn get_loop_waveform(
     .await
 }
 
+/// Whether the sound-search model is installed, and how far its download has got.
+#[tauri::command]
+pub async fn get_embedding_model_status(
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("get_embedding_model_status", move || {
+        Ok(crate::model_download::status(&config_dir))
+    })
+    .await
+}
+
+/// Starts downloading the sound-search model into the local Hugging Face cache.
+#[tauri::command]
+pub async fn download_embedding_model(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    run_service_call("download_embedding_model", move || {
+        crate::model_download::start(&config_dir)
+    })
+    .await
+}
+
 /// Refreshes changed loop files in the persistent local search index.
 #[tauri::command]
 pub async fn refresh_loop_library_index(
