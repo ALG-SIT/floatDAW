@@ -17,6 +17,7 @@ import type {
   TemplateItem,
 } from "../types";
 import { invoke } from "@tauri-apps/api/core";
+import type { LoopLibraryIndexStatus } from "./LoopLibrary";
 import { CloseButton } from "./CloseButton";
 
 export type StartupHubTab = "home" | "recent" | "templates" | "samples";
@@ -184,6 +185,22 @@ export function StartupHub({
       setSettingsBusy(false);
     }
   };
+
+  // Loop analysis runs on the library, not a project, so Settings offers it before one is open.
+  const [loopIndexStatus, setLoopIndexStatus] = useState<LoopLibraryIndexStatus | null>(null);
+  const pollLoopIndexStatus = useCallback(async () => {
+    const status = await invoke<LoopLibraryIndexStatus>("get_loop_library_index_status");
+    setLoopIndexStatus(status);
+    return status;
+  }, []);
+  const reanalyzeLoops = useCallback(async () => {
+    await invoke("reanalyze_loop_library");
+    await pollLoopIndexStatus();
+  }, [pollLoopIndexStatus]);
+  const rescanLoops = useCallback(async () => {
+    await invoke("refresh_loop_library_index");
+    await pollLoopIndexStatus();
+  }, [pollLoopIndexStatus]);
 
   const closeSettings = useCallback(() => {
     settingsRequestRef.current += 1;
@@ -843,6 +860,10 @@ export function StartupHub({
           settings={appSettings}
           onAddLoopFolder={() => void changeLoopFolder()}
           onRemoveLoopFolder={folder => void changeLoopFolder(folder)}
+          loopIndexStatus={loopIndexStatus}
+          onPollLoopIndex={pollLoopIndexStatus}
+          onReanalyzeLoops={reanalyzeLoops}
+          onRescanLoops={rescanLoops}
           outputDevices={outputDevices}
           inputDevices={inputDevices}
           busy={settingsBusy}

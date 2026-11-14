@@ -470,6 +470,37 @@ describe("StartupHub", () => {
     expect(container.querySelector("#settings-dialog-title")).not.toBeNull();
   });
 
+  it("re-analyzes and rescans the loop library from Settings before a project is open", async () => {
+    const calls: string[] = [];
+    mockInvoke.mockImplementation(async (cmd) => {
+      calls.push(cmd);
+      if (cmd === "get_app_settings") {
+        return {
+          general: { language: "en", terminology_mode: "friendly" },
+          audio: { output_device: null, sample_rate: 48000, buffer_size: 256, default_input_device: null, metronome_volume: 0.8 },
+          library: { loop_folders: ["/audio/loops"] },
+          ai: null,
+        };
+      }
+      if (cmd === "get_loop_library_index_status") return { indexing: false, total: 12, embedded: 11, last_error: null, retry_pending: false };
+      if (cmd === "reanalyze_loop_library" || cmd === "refresh_loop_library_index") return {};
+      return [];
+    });
+    await renderHub();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".startup-hub-settings-btn")?.click(); });
+    const loopTab = Array.from(container.querySelectorAll<HTMLButtonElement>(".settings-tabs button"))
+      .find(b => b.textContent?.includes("Loop library"));
+    await act(async () => { loopTab?.click(); });
+    expect(container.textContent).toContain("11");
+    const button = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+      .find(b => b.textContent === label);
+    expect(button("Check for new loops")).toBeDefined();
+    await act(async () => { button("Check for new loops")?.click(); });
+    await act(async () => { button("Re-analyze loops")?.click(); });
+    expect(calls).toContain("refresh_loop_library_index");
+    expect(calls).toContain("reanalyze_loop_library");
+  });
+
   it("distinguishes saved pending audio notice from applied when projectless", async () => {
     let savedPayload: unknown = null;
     mockInvoke.mockImplementation(async (cmd, args) => {
