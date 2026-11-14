@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use float_sound_embedding::{DevicePreference, EMBEDDING_DIMENSIONS, Embedder};
+use float_sound_embedding::{ComputeDevice, DevicePreference, EMBEDDING_DIMENSIONS, Embedder};
 
 const QUERIES: [&str; 4] = [
     "punchy drum loop",
@@ -29,6 +29,23 @@ fn read_f32(path: PathBuf) -> Vec<f32> {
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Agreement with the reference vectors: f32 paths match to rounding, fp16 to its precision.
+const F32_FLOOR: f32 = 0.9999;
+const FP16_FLOOR: f32 = 0.999;
+
+fn min_cosine(vectors: &[Vec<f32>], reference: &[f32]) -> f32 {
+    vectors
+        .iter()
+        .enumerate()
+        .map(|(index, vector)| {
+            cosine(
+                vector,
+                &reference[index * EMBEDDING_DIMENSIONS..][..EMBEDDING_DIMENSIONS],
+            )
+        })
+        .fold(f32::INFINITY, f32::min)
 }
 
 #[test]
@@ -53,42 +70,35 @@ fn vectors_match_the_reference_on_every_device() {
         let started = Instant::now();
         let (vectors, device) = embedder.embed_audio(&slices).unwrap();
         let per_file = started.elapsed() / windows.len() as u32;
-        for (index, vector) in vectors.iter().enumerate() {
-            let expected = &audio_reference[index * EMBEDDING_DIMENSIONS..][..EMBEDDING_DIMENSIONS];
-            assert!(
-                cosine(vector, expected) > 0.9999,
-                "audio {index} on {device:?}"
-            );
-        }
-        for (index, query) in QUERIES.iter().enumerate() {
-            let (vector, _) = embedder.embed_query(query).unwrap();
-            let expected = &text_reference[index * EMBEDDING_DIMENSIONS..][..EMBEDDING_DIMENSIONS];
-            assert!(
-                cosine(&vector, expected) > 0.9999,
-                "query {query} on {device:?}"
-            );
-        }
+        // DirectML runs the fp16 export; every other path computes in f32.
+        let floor = if device == ComputeDevice::DirectMl {
+            FP16_FLOOR
+        } else {
+            F32_FLOOR
+        };
+        let audio = min_cosine(&vectors, &audio_reference);
+        let queries = QUERIES
+            .iter()
+            .map(|query| embedder.embed_query(query).unwrap().0)
+            .collect::<Vec<_>>();
+        let text = min_cosine(&queries, &text_reference);
         eprintln!(
-            "{}: load {loaded:?}, audio {per_file:?} per file",
+            "{}: load {loaded:?}, audio {per_file:?} per file, min cos audio {audio:.6} text {text:.6}",
             device.name()
         );
         if let Some(error) = embedder.gpu_error() {
             eprintln!("GPU unavailable: {error}");
         }
+        assert!(audio > floor, "audio on {device:?}: {audio}");
+        assert!(text > floor, "queries on {device:?}: {text}");
         if preference == DevicePreference::Auto {
             embedder.ensure_gpu_streams(2).unwrap();
             let started = Instant::now();
             let (vectors, _) = embedder.embed_audio(&slices).unwrap();
             let per_file = started.elapsed() / windows.len() as u32;
-            for (index, vector) in vectors.iter().enumerate() {
-                let expected =
-                    &audio_reference[index * EMBEDDING_DIMENSIONS..][..EMBEDDING_DIMENSIONS];
-                assert!(
-                    cosine(vector, expected) > 0.9999,
-                    "audio {index} on two streams"
-                );
-            }
-            eprintln!("two GPU streams: audio {per_file:?} per file");
+            let audio = min_cosine(&vectors, &audio_reference);
+            eprintln!("two GPU streams: audio {per_file:?} per file, min cos {audio:.6}");
+            assert!(audio > floor, "audio on two streams: {audio}");
         }
     }
 }

@@ -21,9 +21,11 @@ use crate::engine::{ComputeDevice, DevicePreference, EngineError};
 use crate::gemma::audio_features::{AudioFeatureExtractor, MAX_SAMPLES};
 use crate::gemma::config::Config;
 
-/// Files the ONNX layout needs, relative to the model directory.
-pub(crate) const ONNX_TEXT_MODEL: &str = "onnx/model.onnx";
-const ONNX_AUDIO_MODEL: &str = "onnx/audio_encoder.onnx";
+/// Graphs of the ONNX layout, relative to the model directory: `(audio encoder, text model)`.
+/// The fp16 export halves the weights (and the GPU memory) and runs on DirectML; the CPU
+/// prefers fp32, which it computes natively. Either works on both when the other is missing.
+const FP16_GRAPHS: (&str, &str) = ("onnx/audio_encoder_fp16.onnx", "onnx/model_fp16.onnx");
+const FP32_GRAPHS: (&str, &str) = ("onnx/audio_encoder.onnx", "onnx/model.onnx");
 /// Width of the audio soft tokens passed between the two graphs.
 const AUDIO_TOKEN_WIDTH: usize = 512;
 /// Windows per forward pass of both graphs.
@@ -33,7 +35,18 @@ const MAX_QUERY_TOKENS: usize = 512;
 
 /// True when `model_dir` holds the ONNX export rather than the safetensors checkpoint.
 pub(crate) fn is_onnx_layout(model_dir: &Path) -> bool {
-    model_dir.join(ONNX_TEXT_MODEL).is_file()
+    graphs(model_dir, ComputeDevice::Cpu).is_some()
+}
+
+/// The graphs `device` runs from `model_dir`, when both files of one precision exist.
+fn graphs(model_dir: &Path, device: ComputeDevice) -> Option<(&'static str, &'static str)> {
+    let order = match device {
+        ComputeDevice::DirectMl => [FP16_GRAPHS, FP32_GRAPHS],
+        _ => [FP32_GRAPHS, FP16_GRAPHS],
+    };
+    order
+        .into_iter()
+        .find(|(audio, text)| model_dir.join(audio).is_file() && model_dir.join(text).is_file())
 }
 
 #[derive(Deserialize)]
@@ -177,10 +190,12 @@ fn sessions(model_dir: &Path, device: ComputeDevice) -> Result<Sessions, EngineE
                 .map_err(load),
         }
     };
+    let (audio, text) = graphs(model_dir, device)
+        .ok_or_else(|| EngineError::MissingModel(FP32_GRAPHS.1.to_owned()))?;
     Ok(Sessions {
         device,
-        audio: open(ONNX_AUDIO_MODEL)?,
-        text: open(ONNX_TEXT_MODEL)?,
+        audio: open(audio)?,
+        text: open(text)?,
     })
 }
 
@@ -198,12 +213,10 @@ impl OnnxEmbedder {
         model_dir: &Path,
         preference: DevicePreference,
     ) -> Result<Self, EngineError> {
-        for file in [
-            ONNX_TEXT_MODEL,
-            ONNX_AUDIO_MODEL,
-            "config.json",
-            "tokenizer.json",
-        ] {
+        if graphs(model_dir, ComputeDevice::Cpu).is_none() {
+            return Err(EngineError::MissingModel(FP32_GRAPHS.1.to_owned()));
+        }
+        for file in ["config.json", "tokenizer.json"] {
             if !model_dir.join(file).is_file() {
                 return Err(EngineError::MissingModel(file.to_owned()));
             }
