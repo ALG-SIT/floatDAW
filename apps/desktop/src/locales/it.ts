@@ -1652,6 +1652,8 @@ export const it: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Rianalizza i loop",
   "settings.loopReanalyzeRunning": "Analisi in corso…",
   "settings.loopReanalyzeFailed": "Impossibile avviare la rianalisi.",
+  "settings.loopRescan": "Cerca nuovi loop",
+  "settings.loopRescanFailed": "Impossibile controllare le cartelle dei loop.",
   "browser.semanticUnavailable": "Ricerca semantica non disponibile offline; mostrate le corrispondenze per nome file e tag.",
   "partner.magicSound": "Partner modifica suono",
   "partner.productionTab": "Produzione",

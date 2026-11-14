@@ -606,6 +606,16 @@ description = "Allow reading loop-library indexing progress in the main editor."
 commands.allow = ["get_loop_library_index_status"]
 
 [[permission]]
+identifier = "allow-reanalyze-loop-library"
+description = "Allow re-running loop analysis for the registered loop folders from Settings."
+commands.allow = ["reanalyze_loop_library"]
+
+[[permission]]
+identifier = "allow-get-loop-waveform"
+description = "Allow reading waveform peaks of a loop inside a registered loop folder."
+commands.allow = ["get_loop_waveform"]
+
+[[permission]]
 identifier = "allow-acp-request"
 description = "Allows the trusted Partner UI to connect, authenticate and control external ACP agents."
 commands.allow = ["acp_request"]

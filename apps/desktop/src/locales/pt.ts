@@ -1652,6 +1652,8 @@ export const pt: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Reanalisar loops",
   "settings.loopReanalyzeRunning": "Analisando…",
   "settings.loopReanalyzeFailed": "Não foi possível iniciar a reanálise.",
+  "settings.loopRescan": "Procurar novos loops",
+  "settings.loopRescanFailed": "Não foi possível verificar as pastas de loops.",
   "browser.semanticUnavailable": "A busca semântica está indisponível offline; exibindo resultados por nome de arquivo e etiquetas.",
   "partner.magicSound": "Som de edição do Partner",
   "partner.productionTab": "Produção",

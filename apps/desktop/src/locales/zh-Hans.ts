@@ -844,6 +844,8 @@ export const zhHans: Record<MessageKey, string> = {
   "settings.loopReanalyze": "重新分析循环乐段",
   "settings.loopReanalyzeRunning": "正在分析…",
   "settings.loopReanalyzeFailed": "无法开始重新分析。",
+  "settings.loopRescan": "检查新的循环",
+  "settings.loopRescanFailed": "无法检查循环文件夹。",
   "browser.semanticUnavailable": "离线时无法进行声音语义搜索，当前按文件名和标签显示结果。",
   "aiDock.label": "询问 Float AI",
   "aiDock.placeholder": "例如：让人声稍微靠前一点",

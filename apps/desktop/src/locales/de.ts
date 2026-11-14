@@ -1683,6 +1683,8 @@ export const de: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Loops neu analysieren",
   "settings.loopReanalyzeRunning": "Wird analysiert…",
   "settings.loopReanalyzeFailed": "Die Neuanalyse konnte nicht gestartet werden.",
+  "settings.loopRescan": "Nach neuen Loops suchen",
+  "settings.loopRescanFailed": "Die Loop-Ordner konnten nicht geprüft werden.",
   "browser.semanticUnavailable": "Semantische Suche ist offline nicht verfügbar; Dateinamen- und Schlagworttreffer werden angezeigt.",
   "partner.magicSound": "Partner: Sound bearbeiten",
   "partner.productionTab": "Produktion",

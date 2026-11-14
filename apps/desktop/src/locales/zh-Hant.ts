@@ -844,6 +844,8 @@ export const zhHant: Record<MessageKey, string> = {
   "settings.loopReanalyze": "重新分析循環樂段",
   "settings.loopReanalyzeRunning": "正在分析…",
   "settings.loopReanalyzeFailed": "無法開始重新分析。",
+  "settings.loopRescan": "檢查新的循環",
+  "settings.loopRescanFailed": "無法檢查循環資料夾。",
   "browser.semanticUnavailable": "離線時無法進行聲音語意搜尋，目前依檔名和標籤顯示結果。",
   "aiDock.label": "詢問 Float AI",
   "aiDock.placeholder": "例如：讓人聲稍微往前一點",

@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
+import { createPortal } from "react-dom";
+import { emitLoopDrag } from "../loopDrag";
 import { type AcousticCandidates, loopFacts, type MusicalMetadata } from "../sampleMetadata";
 import { LoopWaveform } from "./LoopWaveform";
 import { EMPTY_LOOP_FILTERS, LoopFilterPanel, buildSampleFilters, type LoopFilterDraft } from "./LoopFilterPanel";
@@ -234,6 +236,8 @@ export function LoopLibrary({
     };
   }, [loadMore, refreshIndexBusy]);
 
+  const drag = useLoopDragSource();
+
   return (
     <div className="loop-library-shell">
       {showIndexProgress && <div className="loop-library-progress" role="status" aria-live="polite">
@@ -271,7 +275,11 @@ export function LoopLibrary({
               const facts = loopFacts(t, result?.analysis?.musical, result?.analysis?.acoustic_candidates);
               const playing = playingPreview === loop.path;
               return (
-                <article key={loop.id} className={`loop-entry${playing ? " is-playing" : ""}`}>
+                <article
+                  key={loop.id}
+                  className={`loop-entry${playing ? " is-playing" : ""}${drag.draggingPath === loop.path ? " is-dragging" : ""}`}
+                  {...drag.handlers(loop)}
+                >
                   <button
                     type="button"
                     className="loop-entry-play"
@@ -310,8 +318,90 @@ export function LoopLibrary({
           </div>
         )}
       </div>
+      {drag.ghost && createPortal(
+        <div className="loop-drag-ghost" style={{ left: drag.ghost.x + 14, top: drag.ghost.y + 10 }} aria-hidden="true">
+          <Icon name="plus" />{drag.ghost.name}
+        </div>,
+        document.body,
+      )}
     </div>
   );
+}
+
+const DRAG_THRESHOLD_PX = 5;
+
+/**
+ * Drags a loop row onto the timeline with pointer events (see loopDrag.ts). A press that
+ * moves less than the threshold stays an ordinary click, so preview and add buttons keep working.
+ */
+function useLoopDragSource() {
+  const stateRef = useRef<{ path: string; name: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLElement } | null>(null);
+  const suppressClickRef = useRef(false);
+  const [ghost, setGhost] = useState<{ path: string; name: string; x: number; y: number } | null>(null);
+
+  const finish = useCallback((event: "drop" | "leave", x = 0, y = 0) => {
+    const state = stateRef.current;
+    stateRef.current = null;
+    if (!state?.active) return;
+    if (state.element.hasPointerCapture?.(state.pointerId)) state.element.releasePointerCapture(state.pointerId);
+    setGhost(null);
+    // The click that follows the release must not start a preview.
+    suppressClickRef.current = true;
+    window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+    emitLoopDrag(event === "drop" ? { type: "drop", paths: [state.path], x, y } : { type: "leave" });
+  }, []);
+
+  useEffect(() => {
+    if (!ghost) return;
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); finish("leave"); } };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [ghost !== null, finish]);
+
+  // Unmounting mid-drag must not leave the timeline highlighted.
+  useEffect(() => () => { if (stateRef.current?.active) emitLoopDrag({ type: "leave" }); }, []);
+
+  const handlers = (loop: LoopEntry) => ({
+    onPointerDown(event: ReactPointerEvent<HTMLElement>) {
+      if (event.button !== 0 || !event.isPrimary) return;
+      if ((event.target as HTMLElement).closest(".loop-entry-play, .loop-entry-add")) return;
+      stateRef.current = { path: loop.path, name: loop.name, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, element: event.currentTarget };
+    },
+    onPointerMove(event: ReactPointerEvent<HTMLElement>) {
+      const state = stateRef.current;
+      if (!state || state.pointerId !== event.pointerId) return;
+      if (!state.active) {
+        if (Math.hypot(event.clientX - state.x, event.clientY - state.y) < DRAG_THRESHOLD_PX) return;
+        state.active = true;
+        state.element.setPointerCapture?.(event.pointerId);
+        emitLoopDrag({ type: "enter", paths: [state.path], x: event.clientX, y: event.clientY });
+      } else {
+        emitLoopDrag({ type: "over", x: event.clientX, y: event.clientY });
+      }
+      event.preventDefault();
+      setGhost({ path: state.path, name: state.name, x: event.clientX, y: event.clientY });
+    },
+    onPointerUp(event: ReactPointerEvent<HTMLElement>) {
+      if (stateRef.current?.pointerId !== event.pointerId) return;
+      if (stateRef.current.active) finish("drop", event.clientX, event.clientY);
+      else stateRef.current = null;
+    },
+    onPointerCancel(event: ReactPointerEvent<HTMLElement>) {
+      if (stateRef.current?.pointerId === event.pointerId) finish("leave");
+    },
+    // Capture is also lost when the row re-renders away mid-drag; treat that as a cancel.
+    onLostPointerCapture(event: ReactPointerEvent<HTMLElement>) {
+      if (stateRef.current?.active && stateRef.current.pointerId === event.pointerId) finish("leave");
+    },
+    onClickCapture(event: ReactMouseEvent<HTMLElement>) {
+      if (!suppressClickRef.current) return;
+      suppressClickRef.current = false;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+  });
+
+  return { ghost, draggingPath: ghost?.path ?? null, handlers };
 }
 
 /** True when a text query has no ranked results yet, so an empty list means "still searching". */

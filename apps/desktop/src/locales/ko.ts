@@ -1641,6 +1641,8 @@ export const ko: Record<MessageKey, string> = {
   "settings.loopReanalyze": "루프 다시 분석",
   "settings.loopReanalyzeRunning": "분석 중…",
   "settings.loopReanalyzeFailed": "다시 분석을 시작하지 못했습니다.",
+  "settings.loopRescan": "새 루프 확인",
+  "settings.loopRescanFailed": "루프 폴더를 확인하지 못했습니다.",
   "browser.semanticUnavailable": "오프라인에서는 소리 내용 검색을 사용할 수 없어 파일 이름과 태그로 검색합니다.",
   "partner.magicSound": "Partner로 소리 편집",
   "partner.productionTab": "프로덕션",

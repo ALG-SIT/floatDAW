@@ -1037,6 +1037,8 @@ export const ja: Record<MessageKey, string> = {
   "settings.loopReanalyze": "ループを再解析",
   "settings.loopReanalyzeRunning": "解析中…",
   "settings.loopReanalyzeFailed": "再解析を開始できませんでした。",
+  "settings.loopRescan": "新しいループを確認",
+  "settings.loopRescanFailed": "ループフォルダを確認できませんでした。",
   "browser.semanticUnavailable": "オフラインでは音の内容による検索を使えません。ファイル名とタグで検索します。",
   "browser.loopIndexCapacityExceeded": "ループ索引の容量上限です。設定の「ループライブラリ」で登録を一部解除してから「ループを更新」を実行してください。音声ファイルは削除されません。",
   "aiDock.label": "Float AIに頼む",

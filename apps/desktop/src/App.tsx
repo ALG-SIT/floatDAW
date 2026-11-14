@@ -1306,6 +1306,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     await invoke("reanalyze_loop_library");
     await pollLoopIndexStatus();
   }, [pollLoopIndexStatus]);
+  const rescanLoops = useCallback(async () => {
+    await invoke("refresh_loop_library_index");
+    await pollLoopIndexStatus();
+  }, [pollLoopIndexStatus]);
   const searchLoops = useCallback((query: string) => {
     const normalizedQuery = query.trim();
     if (!normalizedQuery) return;
@@ -5467,6 +5471,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           loopIndexStatus={loopIndexStatus}
           onPollLoopIndex={pollLoopIndexStatus}
           onReanalyzeLoops={reanalyzeLoops}
+          onRescanLoops={rescanLoops}
           outputDevices={outputDevices}
           inputDevices={inputDevices}
           actualSampleRate={backend?.actual_sample_rate ?? null}

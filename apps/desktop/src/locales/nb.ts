@@ -850,6 +850,8 @@ export const nb: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Analyser looper på nytt",
   "settings.loopReanalyzeRunning": "Analyserer…",
   "settings.loopReanalyzeFailed": "Kunne ikke starte ny analyse.",
+  "settings.loopRescan": "Se etter nye looper",
+  "settings.loopRescanFailed": "Kunne ikke sjekke loop-mappene.",
   "browser.semanticUnavailable": "Semantisk søk er utilgjengelig uten nett. Viser filnavn og tagger.",
   "aiDock.label": "Spør Float AI",
   "aiDock.placeholder": "f.eks. Løft vokalen litt frem",

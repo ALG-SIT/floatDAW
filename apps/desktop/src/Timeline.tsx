@@ -5,7 +5,8 @@ import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
-import { draggedKinds, subscribeFileDrag } from "./fileDrop";
+import { draggedKinds, subscribeFileDrag, type FileDragEvent } from "./fileDrop";
+import { subscribeLoopDrag } from "./loopDrag";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
@@ -322,7 +323,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
-    void subscribeFileDrag((event) => {
+    // OS files dropped anywhere on the window import at the playhead; a loop dragged out of
+    // the browser only lands when released over the timeline, so releasing it elsewhere cancels.
+    const handleDrag = (event: FileDragEvent, source: "os" | "loop") => {
       if (event.type === "leave") {
         fileDragRef.current = null;
         setDropTarget(null);
@@ -333,19 +336,22 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (event.type === "drop") {
         fileDragRef.current = null;
         setDropTarget(null);
-        if (event.paths.length > 0) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
+        if (event.paths.length > 0 && (source === "os" || drop.inside)) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
         return;
       }
       setDropTarget(drop.inside
         ? { top: drop.layout?.top ?? RULER_HEIGHT_PX, height: drop.layout?.height ?? Math.max(0, (containerRef.current?.clientHeight ?? 0) - RULER_HEIGHT_PX), trackId: drop.trackId, count: fileDragRef.current?.count ?? 1 }
         : null);
-    }).then((fn) => {
+    };
+    const unsubscribeLoop = subscribeLoopDrag(event => handleDrag(event, "loop"));
+    void subscribeFileDrag(event => handleDrag(event, "os")).then((fn) => {
       if (disposed) fn();
       else unsubscribe = fn;
     });
     return () => {
       disposed = true;
       unsubscribe?.();
+      unsubscribeLoop();
     };
   }, []);
 

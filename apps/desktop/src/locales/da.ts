@@ -1692,6 +1692,8 @@ export const da: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Analysér loops igen",
   "settings.loopReanalyzeRunning": "Analyserer…",
   "settings.loopReanalyzeFailed": "Genanalysen kunne ikke startes.",
+  "settings.loopRescan": "Søg efter nye loops",
+  "settings.loopRescanFailed": "Loop-mapperne kunne ikke kontrolleres.",
   "browser.semanticUnavailable": "Semantisk søgning er ikke tilgængelig offline; viser filnavn- og tagmatch.",
   "partner.magicSound": "Partner redigerer lyd",
   "partner.productionTab": "Produktion",

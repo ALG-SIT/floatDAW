@@ -1692,6 +1692,8 @@ export const nl: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Loops opnieuw analyseren",
   "settings.loopReanalyzeRunning": "Bezig met analyseren…",
   "settings.loopReanalyzeFailed": "De heranalyse kon niet worden gestart.",
+  "settings.loopRescan": "Zoeken naar nieuwe loops",
+  "settings.loopRescanFailed": "De loopmappen konden niet worden gecontroleerd.",
   "browser.semanticUnavailable": "Semantisch zoeken is offline niet beschikbaar; overeenkomsten op bestandsnaam en tags worden getoond.",
   "partner.magicSound": "Partner geluid laten bewerken",
   "partner.productionTab": "Productie",

@@ -7,6 +7,8 @@ import { LoopLibrary, type LoopLibraryProps } from "./LoopLibrary";
 import { I18nProvider } from "../i18n";
 import type { LoopEntry } from "../types";
 import { invoke } from "@tauri-apps/api/core";
+import { subscribeLoopDrag } from "../loopDrag";
+import type { FileDragEvent } from "../fileDrop";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
@@ -78,6 +80,69 @@ describe("LoopLibrary", () => {
     setter.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }
+
+  function pointer(target: Element, type: string, x: number, y: number) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+    Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true } });
+    target.dispatchEvent(event);
+  }
+
+  it("drags a loop row to the timeline as a loop drag and swallows the release click", async () => {
+    const props = await renderLibrary({ entries: makeEntries(2) });
+    const events: FileDragEvent[] = [];
+    const unsubscribe = subscribeLoopDrag(event => events.push(event));
+    const row = container.querySelectorAll(".loop-entry")[1] as HTMLElement;
+    const waveform = row.querySelector(".loop-waveform") as HTMLElement;
+    await act(async () => {
+      pointer(waveform, "pointerdown", 10, 10);
+      pointer(waveform, "pointermove", 12, 11); // below the threshold: still a click
+    });
+    expect(events).toEqual([]);
+    await act(async () => {
+      pointer(waveform, "pointermove", 60, 40);
+      pointer(waveform, "pointermove", 400, 120);
+    });
+    expect(document.querySelector(".loop-drag-ghost")?.textContent).toBe("Loop 2");
+    expect(row.classList.contains("is-dragging")).toBe(true);
+    await act(async () => {
+      pointer(waveform, "pointerup", 400, 120);
+      waveform.click();
+    });
+    expect(events).toEqual([
+      { type: "enter", paths: ["/audio/loops/loop-2.wav"], x: 60, y: 40 },
+      { type: "over", x: 400, y: 120 },
+      { type: "drop", paths: ["/audio/loops/loop-2.wav"], x: 400, y: 120 },
+    ]);
+    expect(props.onPreview).not.toHaveBeenCalled();
+    expect(document.querySelector(".loop-drag-ghost")).toBeNull();
+    // A plain click afterwards previews again.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); waveform.click(); });
+    expect(props.onPreview).toHaveBeenCalledWith("/audio/loops/loop-2.wav");
+    unsubscribe();
+  });
+
+  it("cancels a loop drag with Escape and ignores presses on the row buttons", async () => {
+    await renderLibrary({ entries: makeEntries(1) });
+    const events: FileDragEvent[] = [];
+    const unsubscribe = subscribeLoopDrag(event => events.push(event));
+    const row = container.querySelector(".loop-entry") as HTMLElement;
+    await act(async () => {
+      const add = row.querySelector(".loop-entry-add") as HTMLElement;
+      pointer(add, "pointerdown", 0, 0);
+      pointer(add, "pointermove", 100, 100);
+      pointer(add, "pointerup", 100, 100);
+    });
+    expect(events).toEqual([]);
+    const name = row.querySelector(".loop-entry-name") as HTMLElement;
+    await act(async () => {
+      pointer(name, "pointerdown", 0, 0);
+      pointer(name, "pointermove", 50, 0);
+    });
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(events.map(event => event.type)).toEqual(["enter", "leave"]);
+    expect(document.querySelector(".loop-drag-ghost")).toBeNull();
+    unsubscribe();
+  });
 
   it("provides localized structured musical filters without changing the App callback", async () => {
     await renderLibrary({ entries: makeEntries(2) });

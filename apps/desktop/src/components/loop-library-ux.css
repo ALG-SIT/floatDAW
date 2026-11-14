@@ -198,3 +198,15 @@
 @media (prefers-reduced-motion: reduce) {
   .loop-library-spinner, .loop-waveform.is-loading::before, .browser-pane:has(.loop-library[aria-busy="true"]) .browser-search-row .search-field { animation-duration: 3s; }
 }
+
+/* Loop rows drag onto the timeline; buttons inside keep their own pointer cursor. */
+.loop-entry > .loop-entry-body { cursor: grab; user-select: none; -webkit-user-select: none; }
+.loop-entry.is-dragging { opacity: .55; }
+.loop-entry.is-dragging, .loop-entry.is-dragging * { cursor: grabbing; }
+.loop-drag-ghost {
+  position: fixed; z-index: 10000; pointer-events: none; display: inline-flex; align-items: center; gap: 4px;
+  max-width: 260px; padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid var(--line); border-radius: 6px; color: var(--text-primary); background: var(--surface-1);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .18); font-size: 11px;
+}
+.loop-drag-ghost svg { width: 12px; height: 12px; color: var(--accent); flex: none; }

@@ -1693,6 +1693,8 @@ export const tr: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Döngüleri yeniden analiz et",
   "settings.loopReanalyzeRunning": "Analiz ediliyor…",
   "settings.loopReanalyzeFailed": "Yeniden analiz başlatılamadı.",
+  "settings.loopRescan": "Yeni loopları denetle",
+  "settings.loopRescanFailed": "Loop klasörleri denetlenemedi.",
   "browser.semanticUnavailable": "Anlamsal arama çevrimdışıyken kullanılamıyor; dosya adı ve etiket eşleşmeleri gösteriliyor.",
   "partner.magicSound": "Partner düzenleme sesi",
   "partner.productionTab": "Prodüksiyon",

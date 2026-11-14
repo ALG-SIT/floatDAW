@@ -845,6 +845,8 @@ export const sv: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Analysera loopar igen",
   "settings.loopReanalyzeRunning": "Analyserar…",
   "settings.loopReanalyzeFailed": "Det gick inte att starta omanalysen.",
+  "settings.loopRescan": "Sök efter nya loopar",
+  "settings.loopRescanFailed": "Det gick inte att kontrollera loopmapparna.",
   "browser.semanticUnavailable": "Semantisk sökning är inte tillgänglig offline. Visar filnamn och taggar.",
   "aiDock.label": "Fråga Float AI",
   "aiDock.placeholder": "t.ex. Lyft fram sången lite",

@@ -1651,6 +1651,8 @@ export const vi: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Phân tích lại vòng lặp",
   "settings.loopReanalyzeRunning": "Đang phân tích…",
   "settings.loopReanalyzeFailed": "Không thể bắt đầu phân tích lại.",
+  "settings.loopRescan": "Kiểm tra loop mới",
+  "settings.loopRescanFailed": "Không thể kiểm tra các thư mục loop.",
   "browser.semanticUnavailable": "Tìm kiếm ngữ nghĩa không khả dụng khi ngoại tuyến; đang hiển thị kết quả theo tên tệp và thẻ.",
   "partner.magicSound": "Cộng sự chỉnh âm thanh",
   "partner.productionTab": "Sản xuất",

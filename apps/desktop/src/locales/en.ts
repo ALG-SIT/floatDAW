@@ -1283,6 +1283,8 @@ export const en = {
   "settings.loopReanalyze": "Re-analyze loops",
   "settings.loopReanalyzeRunning": "Analyzing…",
   "settings.loopReanalyzeFailed": "Could not start the re-analysis.",
+  "settings.loopRescan": "Check for new loops",
+  "settings.loopRescanFailed": "Could not check the loop folders.",
   "browser.semanticUnavailable": "Semantic search is unavailable offline; showing filename and tag matches.",
   "browser.semanticRetryingFallback": "Sound search is temporarily unavailable; showing filename and tag matches while the index retries.",
   "browser.loopIndexRefreshFailed": "Loop index refresh failed. Retrying in the background; showing results already retrieved.",

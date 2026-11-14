@@ -57,6 +57,7 @@ export interface SettingsModalProps {
   loopIndexStatus?: LoopLibraryIndexStatus | null;
   onPollLoopIndex?: () => Promise<LoopLibraryIndexStatus>;
   onReanalyzeLoops?: () => Promise<void>;
+  onRescanLoops?: () => Promise<void>;
   partnerBackend?: PartnerBackend;
   onChangePartnerBackend?: (backend: PartnerBackend) => void;
   acpSettingsController?: AcpSettingsController | null;
@@ -88,6 +89,7 @@ export default function SettingsModal({
   loopIndexStatus,
   onPollLoopIndex,
   onReanalyzeLoops,
+  onRescanLoops,
   partnerBackend,
   onChangePartnerBackend,
   acpSettingsController,
@@ -682,6 +684,7 @@ export default function SettingsModal({
               disabled={busy === true}
               onPoll={onPollLoopIndex}
               onReanalyze={onReanalyzeLoops}
+              onRescan={onRescanLoops}
             />}
           </div>
         )}
@@ -982,16 +985,22 @@ export default function SettingsModal({
 }
 
 /** Shows how far loop analysis has got and lets the user run it again from scratch. */
-function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyze }: {
+function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyze, onRescan }: {
   status: LoopLibraryIndexStatus | null;
   hasFolders: boolean;
   disabled: boolean;
   onPoll?: () => Promise<LoopLibraryIndexStatus>;
   onReanalyze: () => Promise<void>;
+  onRescan?: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [requesting, setRequesting] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<"reanalyze" | "rescan" | null>(null);
+  const run = async (action: "reanalyze" | "rescan", request: () => Promise<void>) => {
+    setRequesting(true);
+    setFailed(null);
+    try { await request(); } catch { setFailed(action); } finally { setRequesting(false); }
+  };
   const indexing = status?.indexing === true;
   // Poll only while there is something to watch; an idle, known status needs no extra IPC.
   const needsPoll = status === null || indexing;
@@ -1024,16 +1033,19 @@ function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyz
       <small>{t("settings.loopAnalysisHelp")}</small>
       {summary && <span className="settings-loop-analysis-status" role="status" aria-live="polite">{summary}</span>}
       {indexing && phaseTotal > 0 && <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />}
-      {failed && <small role="alert" className="settings-loop-analysis-error">{t("settings.loopReanalyzeFailed")}</small>}
-      <button
-        type="button"
-        disabled={disabled || requesting || indexing || !hasFolders}
-        onClick={async () => {
-          setRequesting(true);
-          setFailed(false);
-          try { await onReanalyze(); } catch { setFailed(true); } finally { setRequesting(false); }
-        }}
-      >{indexing ? t("settings.loopReanalyzeRunning") : t("settings.loopReanalyze")}</button>
+      {failed && <small role="alert" className="settings-loop-analysis-error">{t(failed === "rescan" ? "settings.loopRescanFailed" : "settings.loopReanalyzeFailed")}</small>}
+      <div className="settings-loop-analysis-actions">
+        {onRescan && <button
+          type="button"
+          disabled={disabled || requesting || indexing || !hasFolders}
+          onClick={() => void run("rescan", onRescan)}
+        >{t("settings.loopRescan")}</button>}
+        <button
+          type="button"
+          disabled={disabled || requesting || indexing || !hasFolders}
+          onClick={() => void run("reanalyze", onReanalyze)}
+        >{indexing ? t("settings.loopReanalyzeRunning") : t("settings.loopReanalyze")}</button>
+      </div>
     </div>
   );
 }

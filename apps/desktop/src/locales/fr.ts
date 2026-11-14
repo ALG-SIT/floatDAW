@@ -1652,6 +1652,8 @@ export const fr: Record<MessageKey, string> = {
   "settings.loopReanalyze": "Réanalyser les boucles",
   "settings.loopReanalyzeRunning": "Analyse…",
   "settings.loopReanalyzeFailed": "Impossible de lancer la réanalyse.",
+  "settings.loopRescan": "Rechercher de nouvelles boucles",
+  "settings.loopRescanFailed": "Impossible de vérifier les dossiers de boucles.",
   "browser.semanticUnavailable": "Recherche sémantique indisponible hors ligne ; résultats par nom de fichier et étiquette affichés.",
   "partner.magicSound": "Son de modification du Partner",
   "partner.productionTab": "Production",
