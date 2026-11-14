@@ -72,6 +72,9 @@ fn vectors_match_the_reference_on_every_device() {
             "{}: load {loaded:?}, audio {per_file:?} per file",
             device.name()
         );
+        if let Some(error) = embedder.gpu_error() {
+            eprintln!("GPU unavailable: {error}");
+        }
         if preference == DevicePreference::Auto {
             embedder.ensure_gpu_streams(2).unwrap();
             let started = Instant::now();

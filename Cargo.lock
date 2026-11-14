@@ -1966,6 +1966,7 @@ dependencies = [
  "candle-nn",
  "hound",
  "image",
+ "ort",
  "rubato",
  "rustfft",
  "serde",

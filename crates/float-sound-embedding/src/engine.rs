@@ -21,6 +21,8 @@ const CPU_AUDIO_BATCH: usize = 4;
 pub enum ComputeDevice {
     /// Apple GPU through Metal.
     Metal,
+    /// Windows GPU through DirectML (ONNX Runtime).
+    DirectMl,
     /// CPU fallback.
     Cpu,
 }
@@ -30,6 +32,7 @@ impl ComputeDevice {
     pub fn name(self) -> &'static str {
         match self {
             Self::Metal => "metal",
+            Self::DirectMl => "directml",
             Self::Cpu => "cpu",
         }
     }
@@ -72,21 +75,111 @@ struct Loaded {
 
 /// EmbeddingGemma 2 loaded once and reused for every request.
 ///
-/// The GPU model is loaded first; a CPU copy is loaded only after the GPU fails, and
-/// requests then recompute on the CPU.
+/// The model directory decides the backend: the safetensors checkpoint runs on candle
+/// (Metal or CPU), the ONNX export on ONNX Runtime (DirectML or CPU).
 pub struct Embedder {
-    model_dir: PathBuf,
     preference: DevicePreference,
+    backend: Backend,
+}
+
+enum Backend {
+    Candle(Box<CandleEmbedder>),
+    #[cfg(any(windows, feature = "onnx"))]
+    Onnx(Box<crate::onnx::OnnxEmbedder>),
+}
+
+impl Embedder {
+    /// Loads the audio and text towers from a local model directory laid out like the
+    /// Hugging Face repository: the safetensors checkpoint (`config.json`,
+    /// `model.safetensors`, `tokenizer.json`, ...) or its ONNX export (`onnx/model.onnx`).
+    pub fn load(model_dir: &Path, preference: DevicePreference) -> Result<Self, EngineError> {
+        #[cfg(any(windows, feature = "onnx"))]
+        if crate::onnx::is_onnx_layout(model_dir) {
+            return Ok(Self {
+                preference,
+                backend: Backend::Onnx(Box::new(crate::onnx::OnnxEmbedder::load(
+                    model_dir, preference,
+                )?)),
+            });
+        }
+        Ok(Self {
+            preference,
+            backend: Backend::Candle(Box::new(CandleEmbedder::load(model_dir, preference)?)),
+        })
+    }
+
+    /// Runs audio on `streams` GPU copies of the model at once (candle on Metal only).
+    pub fn ensure_gpu_streams(&mut self, streams: usize) -> Result<(), EngineError> {
+        match &mut self.backend {
+            Backend::Candle(embedder) => embedder.ensure_gpu_streams(streams),
+            #[cfg(any(windows, feature = "onnx"))]
+            Backend::Onnx(_) => Ok(()),
+        }
+    }
+
+    /// Device that serves requests until a GPU failure switches to the CPU.
+    pub fn device(&self) -> ComputeDevice {
+        match &self.backend {
+            Backend::Candle(embedder) => embedder.device(),
+            #[cfg(any(windows, feature = "onnx"))]
+            Backend::Onnx(embedder) => embedder.device(),
+        }
+    }
+
+    /// Why the GPU was given up for the CPU, when it was (ONNX backend only for now).
+    pub fn gpu_error(&self) -> Option<&str> {
+        match &self.backend {
+            Backend::Candle(_) => None,
+            #[cfg(any(windows, feature = "onnx"))]
+            Backend::Onnx(embedder) => embedder.gpu_error(),
+        }
+    }
+
+    /// Embeds 16 kHz mono windows; returns one L2-normalized vector per window.
+    pub fn embed_audio(
+        &mut self,
+        windows: &[&[f32]],
+    ) -> Result<(Vec<Vec<f32>>, ComputeDevice), EngineError> {
+        if windows.is_empty() {
+            return Err(EngineError::InvalidInput("no audio to embed"));
+        }
+        match &mut self.backend {
+            Backend::Candle(embedder) => embedder.embed_audio(windows),
+            #[cfg(any(windows, feature = "onnx"))]
+            Backend::Onnx(embedder) => embedder.embed_audio(windows),
+        }
+    }
+
+    /// Embeds search text with the retrieval-query prompt.
+    pub fn embed_query(&mut self, text: &str) -> Result<(Vec<f32>, ComputeDevice), EngineError> {
+        if text.trim().is_empty() {
+            return Err(EngineError::InvalidInput("query text is empty"));
+        }
+        match &mut self.backend {
+            Backend::Candle(embedder) => embedder.embed_query(text.trim()),
+            #[cfg(any(windows, feature = "onnx"))]
+            Backend::Onnx(embedder) => embedder.embed_query(text.trim(), QUERY_PROMPT),
+        }
+    }
+
+    /// Preference the engine was loaded with.
+    pub fn preference(&self) -> DevicePreference {
+        self.preference
+    }
+}
+
+/// The candle backend. The GPU model is loaded first; a CPU copy is loaded only after the
+/// GPU fails, and requests then recompute on the CPU.
+struct CandleEmbedder {
+    model_dir: PathBuf,
     primary: Loaded,
     /// Additional GPU copies, each on its own Metal command queue.
     extra_gpu: Vec<Loaded>,
     fallback: Option<Loaded>,
 }
 
-impl Embedder {
-    /// Loads the text and audio towers from a local model directory laid out like the
-    /// Hugging Face repository (`config.json`, `model.safetensors`, `tokenizer.json`, ...).
-    pub fn load(model_dir: &Path, preference: DevicePreference) -> Result<Self, EngineError> {
+impl CandleEmbedder {
+    fn load(model_dir: &Path, preference: DevicePreference) -> Result<Self, EngineError> {
         for file in ["config.json", "model.safetensors", "tokenizer.json"] {
             if !model_dir.join(file).is_file() {
                 return Err(EngineError::MissingModel(file.to_owned()));
@@ -102,7 +195,6 @@ impl Embedder {
         };
         Ok(Self {
             model_dir: model_dir.to_path_buf(),
-            preference,
             primary,
             extra_gpu: Vec::new(),
             fallback: None,
@@ -115,7 +207,7 @@ impl Embedder {
     /// a model do not overlap. Separate copies do: on an M4 Max two copies embedded 24 loops
     /// at 62 ms per file instead of 78 ms, and a third added nothing. Each copy holds about
     /// 2.3 GB, so only bulk indexing asks for more than one.
-    pub fn ensure_gpu_streams(&mut self, streams: usize) -> Result<(), EngineError> {
+    fn ensure_gpu_streams(&mut self, streams: usize) -> Result<(), EngineError> {
         if self.primary.device != ComputeDevice::Metal || self.fallback.is_some() {
             return Ok(());
         }
@@ -129,21 +221,16 @@ impl Embedder {
         Ok(())
     }
 
-    /// Device that serves requests until a GPU failure switches to the CPU.
-    pub fn device(&self) -> ComputeDevice {
+    fn device(&self) -> ComputeDevice {
         self.fallback
             .as_ref()
             .map_or(self.primary.device, |loaded| loaded.device)
     }
 
-    /// Embeds 16 kHz mono windows; returns one L2-normalized vector per window.
-    pub fn embed_audio(
+    fn embed_audio(
         &mut self,
         windows: &[&[f32]],
     ) -> Result<(Vec<Vec<f32>>, ComputeDevice), EngineError> {
-        if windows.is_empty() {
-            return Err(EngineError::InvalidInput("no audio to embed"));
-        }
         let inputs = windows
             .iter()
             .map(|window| Input::audio(window.to_vec()))
@@ -210,13 +297,9 @@ impl Embedder {
         Ok(vectors)
     }
 
-    /// Embeds search text with the retrieval-query prompt.
-    pub fn embed_query(&mut self, text: &str) -> Result<(Vec<f32>, ComputeDevice), EngineError> {
-        if text.trim().is_empty() {
-            return Err(EngineError::InvalidInput("query text is empty"));
-        }
+    fn embed_query(&mut self, text: &str) -> Result<(Vec<f32>, ComputeDevice), EngineError> {
         let (mut vectors, device) =
-            self.run(|loaded| rows(loaded.model.encode_text(&[text.trim()], QUERY_PROMPT)))?;
+            self.run(|loaded| rows(loaded.model.encode_text(&[text], QUERY_PROMPT)))?;
         Ok((vectors.remove(0), device))
     }
 
@@ -239,11 +322,6 @@ impl Embedder {
                 Ok((vectors, ComputeDevice::Cpu))
             }
         }
-    }
-
-    /// Preference the engine was loaded with.
-    pub fn preference(&self) -> DevicePreference {
-        self.preference
     }
 }
 
@@ -288,8 +366,8 @@ fn load_on(model_dir: &Path, kind: ComputeDevice, device: Device) -> Result<Load
         device,
         dtype: DType::F32,
         batch_size: match kind {
-            ComputeDevice::Metal => GPU_AUDIO_BATCH,
             ComputeDevice::Cpu => CPU_AUDIO_BATCH,
+            _ => GPU_AUDIO_BATCH,
         },
         modalities: Modalities {
             vision: false,
@@ -312,7 +390,7 @@ fn rows(tensor: Result<candle::Tensor, crate::gemma::Error>) -> Result<Vec<Vec<f
     rows.into_iter().map(normalized).collect()
 }
 
-fn normalized(vector: Vec<f32>) -> Result<Vec<f32>, EngineError> {
+pub(crate) fn normalized(vector: Vec<f32>) -> Result<Vec<f32>, EngineError> {
     if vector.len() != EMBEDDING_DIMENSIONS || vector.iter().any(|value| !value.is_finite()) {
         return Err(EngineError::InvalidOutput);
     }

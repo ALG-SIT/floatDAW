@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LAME_SOURCE, MP3_ENCODER_NAME, prepareMp3Encoder } from "./prepare-mp3-encoder.mjs";
@@ -76,6 +76,47 @@ export function signMacHostBundle({
   execute("codesign", ["--verify", "--deep", "--strict", bundleTargetDir], { stdio: "inherit" });
 }
 
+/// Shipped next to the Windows exe; ort-sys puts it in the cargo target dir when it builds.
+export const DIRECTML_DLL = "DirectML.dll";
+
+/// The C++ runtime the statically linked ONNX Runtime imports (tauri-build links only
+/// vcruntime statically, and msvcp140 itself needs vcruntime140). Deployed app-locally from
+/// the Visual Studio redist folder, so machines without the VC++ Redistributable still start.
+export const MSVC_RUNTIME_DLLS = ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
+/// Every DLL shipped next to the Windows exe.
+export const WINDOWS_APP_DLLS = [DIRECTML_DLL, ...MSVC_RUNTIME_DLLS];
+
+/// `Microsoft.VC14x.CRT` of the newest x64 redist in a Visual Studio installation.
+export function findMsvcRedistDir({
+  env = process.env,
+  execute = execFileSync,
+  exists = existsSync,
+  list = readdirSync,
+} = {}) {
+  const fromEnv = env.VCToolsRedistDir;
+  const roots = fromEnv ? [fromEnv] : [];
+  if (!fromEnv) {
+    const vswhere = join(env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Microsoft Visual Studio", "Installer", "vswhere.exe");
+    if (exists(vswhere)) {
+      const installation = String(execute(vswhere, ["-latest", "-products", "*", "-property", "installationPath"], { encoding: "utf8" })).trim();
+      const msvc = join(installation, "VC", "Redist", "MSVC");
+      if (installation && exists(msvc)) {
+        const versions = list(msvc).filter((name) => /^\d+\.\d+\.\d+$/.test(name));
+        versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        roots.push(...versions.reverse().map((version) => join(msvc, version)));
+      }
+    }
+  }
+  for (const root of roots) {
+    const x64 = join(root, "x64");
+    if (!exists(x64)) continue;
+    const crt = list(x64).filter((name) => /^Microsoft\.VC\d+\.CRT$/.test(name)).sort().pop();
+    if (crt && MSVC_RUNTIME_DLLS.every((dll) => exists(join(x64, crt, dll)))) return join(x64, crt);
+  }
+  throw new Error("Visual C++ redist DLLs not found; run from a Developer PowerShell or install the VS C++ build tools");
+}
+
 export function generateSidecarBundleConfig(platform = process.platform) {
   const bundle = {
     externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
@@ -87,6 +128,10 @@ export function generateSidecarBundleConfig(platform = process.platform) {
       "../../../crates/float-alac/LICENSE-APACHE": "third-party/alac/LICENSE-APACHE",
     },
   };
+  if (platform === "win32") {
+    // DirectML (sound search on the GPU) and the C++ runtime load from the exe's folder.
+    for (const dll of WINDOWS_APP_DLLS) bundle.resources[`binaries/${dll}`] = dll;
+  }
   if (platform === "darwin") {
     // Nested code belongs in Helpers, not in the data-resource directory.
     bundle.macOS = {
@@ -200,6 +245,13 @@ export async function prepareSidecars({
   for (const name of ["float-plugin-host", "float-vst3-scanner"]) {
     copyFileSync(join(source, `${name}${extension}`), join(destination, `${name}-${triple}${extension}`));
     stagedFiles.push(`${name}-${triple}${extension}`);
+  }
+  if (platform === "win32") {
+    // A real copy: the target-dir entry is a symlink into ort's download cache.
+    copyFileSync(join(source, DIRECTML_DLL), join(destination, DIRECTML_DLL));
+    const redist = findMsvcRedistDir();
+    for (const dll of MSVC_RUNTIME_DLLS) copyFileSync(join(redist, dll), join(destination, dll));
+    stagedFiles.push(...WINDOWS_APP_DLLS);
   }
   const mp3Encoder = prepareMp3Encoder({
     desktopDir: desktop,

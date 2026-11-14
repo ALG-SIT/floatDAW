@@ -22,10 +22,18 @@ serde_json.workspace = true
 symphonia.workspace = true
 thiserror.workspace = true
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# The ONNX backend. Always on for Windows (DirectML); elsewhere only for parity testing.
+ort = { version = "2.0.0-rc.12", optional = true }
+
+[features]
+onnx = ["dep:ort"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle = { package = "candle-core", version = "0.11", features = ["metal"] }
 candle-nn = { version = "0.11", features = ["metal"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "2.0.0-rc.12", features = ["directml"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -10,6 +10,9 @@ import {
   generateMacInfoPlist,
   generateSidecarBundleConfig,
   writeSidecarBundleConfig,
+  findMsvcRedistDir,
+  MSVC_RUNTIME_DLLS,
+  WINDOWS_APP_DLLS,
   queryScannerCapabilities,
   assertVst3BridgeForDistribution,
 } from "./prepare-sidecars.mjs";
@@ -148,6 +151,38 @@ test("generateSidecarBundleConfig generates sidecars and Helpers mapping for dar
   });
 });
 
+test("generateSidecarBundleConfig ships DirectML and the C++ runtime next to the Windows exe only", () => {
+  const win = generateSidecarBundleConfig("win32").bundle.resources;
+  for (const dll of ["DirectML.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"]) {
+    assert.equal(win[`binaries/${dll}`], dll);
+    assert.equal(generateSidecarBundleConfig("darwin").bundle.resources[`binaries/${dll}`], undefined);
+  }
+});
+
+test("findMsvcRedistDir picks the newest redist that has every runtime DLL", () => {
+  const msvc = join("VS", "VC", "Redist", "MSVC");
+  const files = new Set([
+    join("PF", "Microsoft Visual Studio", "Installer", "vswhere.exe"),
+    msvc,
+    ...["14.38.1", "14.44.35112"].flatMap((v) => [join(msvc, v, "x64"), ...MSVC_RUNTIME_DLLS.map((d) => join(msvc, v, "x64", "Microsoft.VC143.CRT", d))]),
+    join(msvc, "14.50.1", "x64"), // newest, but without the CRT folder
+  ]);
+  const dirs = {
+    [msvc]: ["14.38.1", "14.44.35112", "14.50.1", "v143"],
+    [join(msvc, "14.38.1", "x64")]: ["Microsoft.VC143.CRT"],
+    [join(msvc, "14.44.35112", "x64")]: ["Microsoft.VC143.CRT", "Microsoft.VC143.OpenMP"],
+    [join(msvc, "14.50.1", "x64")]: [],
+  };
+  const found = findMsvcRedistDir({
+    env: { "ProgramFiles(x86)": "PF" },
+    execute: () => "VS\r\n",
+    exists: (path) => files.has(path),
+    list: (path) => dirs[path] ?? [],
+  });
+  assert.equal(found, join(msvc, "14.44.35112", "x64", "Microsoft.VC143.CRT"));
+  assert.throws(() => findMsvcRedistDir({ env: {}, exists: () => false, list: () => [] }), /redist DLLs not found/);
+});
+
 test("bundled third-party license sources exist", () => {
   const srcTauri = new URL("../src-tauri/", import.meta.url);
   for (const source of Object.keys(generateSidecarBundleConfig("darwin").bundle.resources)) {
@@ -167,6 +202,7 @@ test("generateSidecarBundleConfig excludes macOS code for non-darwin platforms",
           "binaries/lame-source/": "third-party/lame/",
         "../../../crates/float-alac/LICENSE-MIT": "third-party/alac/LICENSE-MIT",
         "../../../crates/float-alac/LICENSE-APACHE": "third-party/alac/LICENSE-APACHE",
+          ...(plat === "win32" ? Object.fromEntries(WINDOWS_APP_DLLS.map((dll) => [`binaries/${dll}`, dll])) : {}),
         },
       },
     }, `platform ${plat} must exclude macOS bundles`);
