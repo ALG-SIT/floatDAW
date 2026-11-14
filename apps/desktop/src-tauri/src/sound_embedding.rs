@@ -465,9 +465,8 @@ fn cached_model_dir(model_id: &str, revision: &str) -> Option<PathBuf> {
     let hub = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/huggingface/hub"))
-        })?;
+        // Apps started from the Windows shell get no HOME, only USERPROFILE; home_dir covers both.
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub")))?;
     let directory = hub
         .join(format!("models--{}", model_id.replace('/', "--")))
         .join("snapshots")
