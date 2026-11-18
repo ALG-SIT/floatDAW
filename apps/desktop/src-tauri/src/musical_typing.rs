@@ -117,8 +117,8 @@ pub(crate) fn open(app: &tauri::AppHandle, title: &str) -> Result<(), String> {
             tauri::WebviewUrl::App("index.html?musical-typing=1".into()),
         )
         .title(title)
-        .inner_size(640.0, 340.0)
-        .min_inner_size(480.0, 300.0)
+        .inner_size(640.0, 400.0)
+        .min_inner_size(480.0, 380.0)
         // Opening must not take the keyboard away from the DAW window.
         .focused(false)
         .theme(crate::appearance::native_theme(theme))
