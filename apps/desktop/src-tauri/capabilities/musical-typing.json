@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "musical-typing",
+  "description": "Musical Typing window: draws the keyboard and relays input to the main window only.",
+  "windows": [
+    "musical-typing"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-musical-typing-input",
+    "allow-get-app-settings"
+  ]
+}

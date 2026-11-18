@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { StartupShell } from "./components/StartupShell";
 import { PluginEditorPage } from "./components/PluginEditorPage";
+import { MusicalTypingPage } from "./components/MusicalTypingWindow";
 import { I18nProvider } from "./i18n";
 import { installRemoteBackend } from "./remoteBackend";
 import { installUiHealth } from "./uiHealth";
@@ -40,6 +41,7 @@ installAutomationHooks();
 
 const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
 const pluginEditorInstance = params?.get("plugin-editor") || params?.get("plugin_editor");
+const musicalTypingWindow = params?.has("musical-typing") ?? false;
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
@@ -47,6 +49,8 @@ createRoot(document.getElementById("root")!).render(
       <OverlayScrollbars />
       {pluginEditorInstance ? (
         <PluginEditorPage instanceId={pluginEditorInstance} />
+      ) : musicalTypingWindow ? (
+        <MusicalTypingPage />
       ) : (
         <StartupShell />
       )}

@@ -46,6 +46,10 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "convert_project_to_single_file",
     "open_plugin_editor",
     "close_plugin_editor",
+    "open_musical_typing",
+    "close_musical_typing",
+    "musical_typing_input",
+    "musical_typing_state",
     "transport_register",
     "transport_release",
     "transport_toggle",
@@ -250,6 +254,29 @@ fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
         "allow-transport-register",
         "allow-transport-release",
         "allow-transport-toggle",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(granted, expected);
+}
+
+#[test]
+fn musical_typing_window_only_relays_its_input() {
+    let capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/musical-typing.json")).unwrap();
+    assert_eq!(capability["windows"], serde_json::json!(["musical-typing"]));
+    let granted: BTreeSet<&str> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    let expected: BTreeSet<&str> = [
+        "core:event:allow-listen",
+        "core:event:allow-unlisten",
+        // Fixed-purpose: relays one typed input to `main`; no generic event-emit permission.
+        "allow-musical-typing-input",
+        "allow-get-app-settings",
     ]
     .into_iter()
     .collect();

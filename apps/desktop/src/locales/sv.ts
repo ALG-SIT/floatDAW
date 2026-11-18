@@ -19,7 +19,6 @@ export const sv: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Malletinstrument",
   "instrument.mallets.description": "Stavar, klockor och kalimba med resonatorer och motor.",
   "musicalTyping.title": "Musikaliskt tangentbord",
-  "musicalTyping.close": "Stäng musikaliskt tangentbord",
   "musicalTyping.noInstrument": "Välj ett spår med ett aktiverat instrument.",
   "musicalTyping.error": "MIDI-fel. Släpp tangenterna och försök igen.",
   "musicalTyping.octave": "Oktav",
@@ -29,7 +28,6 @@ export const sv: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Armera detta spår och tryck Spela in (R).",
   "musicalTyping.arm": "Använd som MIDI-ingång",
   "musicalTyping.recording": "Spelar in musikaliskt tangentbord",
-  "musicalTyping.view": "Visa",
 
   "plugins.passProgress": "Kontrollerar i bakgrunden (omgång {pass}).",
   "plugins.remainingBundles": "{count} paket återstår att kontrollera.",

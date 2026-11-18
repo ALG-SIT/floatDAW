@@ -93,18 +93,44 @@ const press = async (target: EventTarget, init: KeyboardEventInit = {}) => {
   return event;
 };
 
-it("Cmd+Shift+K toggles Musical Typing without taking Cmd+K or Space", async () => {
-  expect(host.querySelector(".musical-typing-view-menu")).toBeNull();
+const windowCalls = () => calls.filter(c => c.command === "open_musical_typing" || c.command === "close_musical_typing").map(c => c.command);
+const emit = async (name: string, payload: unknown) => {
+  await act(async () => { for (const handler of listeners.get(name) ?? []) handler({ payload }); await new Promise(resolve => setTimeout(resolve, 5)); });
+};
+
+it("Cmd+Shift+K toggles the Musical Typing window without taking Cmd+K or Space", async () => {
+  expect(host.querySelector(".musical-typing")).toBeNull();
+  expect(host.querySelector(".topbar-actions")?.textContent ?? "").not.toContain("View");
   await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
-  expect(host.querySelector(".musical-typing")).not.toBeNull();
+  expect(windowCalls()).toEqual(["open_musical_typing"]);
+  // The keyboard is a separate OS window, never an overlay inside the DAW window.
+  expect(host.querySelector(".musical-typing")).toBeNull();
   expect(localStorage.getItem("float.musicalTyping.open")).toBe("true");
   await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
-  expect(host.querySelector(".musical-typing")).toBeNull();
+  expect(windowCalls()).toEqual(["open_musical_typing", "close_musical_typing"]);
   await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
-  expect(host.querySelector(".musical-typing")).not.toBeNull();
+  expect(windowCalls()).toEqual(["open_musical_typing", "close_musical_typing", "open_musical_typing"]);
   await press(document.body); expect(transportCalls()).toHaveLength(1);
   await press(document.body, { key: "k", code: "KeyK", metaKey: true });
   expect(host.querySelector('[data-testid="command-palette"]')).not.toBeNull();
+});
+
+it("closing the Musical Typing window from the OS title bar closes it in the DAW", async () => {
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
+  expect(localStorage.getItem("float.musicalTyping.open")).toBe("true");
+  await emit("float://musical-typing/closed", null);
+  expect(localStorage.getItem("float.musicalTyping.open")).toBe("false");
+  expect(listeners.get("float://musical-typing/input") ?? []).toHaveLength(0);
+});
+
+it("keys typed in the Musical Typing window drive DAW shortcuts", async () => {
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true, shiftKey: true });
+  const key = { kind: "key", key: " ", code: "Space", repeat: false, meta: false, ctrl: false, alt: false, shift: false };
+  await emit("float://musical-typing/input", { ...key, down: true });
+  await emit("float://musical-typing/input", { ...key, down: false });
+  expect(transportCalls()).toHaveLength(1);
+  await emit("float://musical-typing/input", { kind: "key", down: true, key: "k", code: "KeyK", repeat: false, meta: true, ctrl: false, alt: false, shift: true });
+  expect(localStorage.getItem("float.musicalTyping.open")).toBe("false");
 });
 
 it("Space toggles play then stop exactly once each", async () => {

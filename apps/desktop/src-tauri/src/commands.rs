@@ -4119,6 +4119,53 @@ pub async fn open_plugin_editor(
     .map_err(|_| "plugin editor task failed".to_owned())?
 }
 
+/// Shows the Musical Typing window above the DAW window.
+#[tauri::command]
+pub async fn open_musical_typing(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    title: String,
+) -> Result<(), String> {
+    crate::musical_typing::authorize(window.label())?;
+    tauri::async_runtime::spawn_blocking(move || crate::musical_typing::open(&app, &title))
+        .await
+        .map_err(|_| "Musical Typing task failed".to_owned())?
+}
+
+/// Hides the Musical Typing window.
+#[tauri::command]
+pub async fn close_musical_typing(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    crate::musical_typing::authorize(window.label())?;
+    tauri::async_runtime::spawn_blocking(move || crate::musical_typing::close(&app))
+        .await
+        .map_err(|_| "Musical Typing task failed".to_owned())?
+}
+
+/// Relays one input from the Musical Typing window to the main window.
+#[tauri::command]
+pub fn musical_typing_input(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    input: crate::musical_typing::TypingInput,
+) -> Result<(), String> {
+    crate::musical_typing::authorize_input(window.label())?;
+    crate::musical_typing::relay_input(&app, &input)
+}
+
+/// Sends what the Musical Typing window should draw.
+#[tauri::command]
+pub fn musical_typing_state(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: serde_json::Value,
+) -> Result<(), String> {
+    crate::musical_typing::authorize(window.label())?;
+    crate::musical_typing::publish_state(&app, &state)
+}
+
 /// Closes the editor without removing or bypassing the processor.
 #[tauri::command]
 pub async fn close_plugin_editor(

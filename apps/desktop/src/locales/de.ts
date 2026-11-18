@@ -19,7 +19,6 @@ export const de: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Stabspiele",
   "instrument.mallets.description": "Klangstäbe, Glocken und Kalimba mit Resonatoren und Motor.",
   "musicalTyping.title": "Musiktastatur",
-  "musicalTyping.close": "Musiktastatur schließen",
   "musicalTyping.noInstrument": "Eine Spur mit aktiviertem Instrument auswählen.",
   "musicalTyping.error": "MIDI-Übertragung fehlgeschlagen. Tasten loslassen und erneut versuchen.",
   "musicalTyping.octave": "Oktave",
@@ -29,7 +28,6 @@ export const de: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Diese Spur scharfschalten, dann Aufnahme (R) starten.",
   "musicalTyping.arm": "Als MIDI-Eingang verwenden",
   "musicalTyping.recording": "Musiktastatur wird aufgenommen",
-  "musicalTyping.view": "Ansicht",
 
   "plugins.passProgress": "Prüfung im Hintergrund (Durchlauf {pass}).",
   "plugins.remainingBundles": "{count} Bundles sind noch ungeprüft.",

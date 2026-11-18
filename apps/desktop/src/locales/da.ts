@@ -19,7 +19,6 @@ export const da: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Stavspil",
   "instrument.mallets.description": "Stave, klokker og kalimba med resonatorer og motor.",
   "musicalTyping.title": "Musikalsk tastatur",
-  "musicalTyping.close": "Luk musikalsk tastatur",
   "musicalTyping.noInstrument": "Vælg et spor med et aktiveret instrument.",
   "musicalTyping.error": "MIDI-fejl. Slip tasterne og prøv igen.",
   "musicalTyping.octave": "Oktav",
@@ -29,7 +28,6 @@ export const da: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Klargør dette spor, og tryk Optag (R).",
   "musicalTyping.arm": "Brug som MIDI-indgang",
   "musicalTyping.recording": "Optager musikalsk tastatur",
-  "musicalTyping.view": "Vis",
 
   "plugins.passProgress": "Kontrol i baggrunden (runde {pass}).",
   "plugins.remainingBundles": "{count} pakker mangler kontrol.",

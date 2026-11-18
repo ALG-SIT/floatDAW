@@ -19,7 +19,6 @@ export const fr: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Claviers à mailloches",
   "instrument.mallets.description": "Lames, cloches et kalimba avec résonateurs et moteur.",
   "musicalTyping.title": "Clavier musical",
-  "musicalTyping.close": "Fermer le clavier musical",
   "musicalTyping.noInstrument": "Sélectionnez une piste avec un instrument activé.",
   "musicalTyping.error": "Échec MIDI. Relâchez les touches et réessayez.",
   "musicalTyping.octave": "Octave",
@@ -29,7 +28,6 @@ export const fr: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Armez cette piste, puis lancez l’enregistrement (R).",
   "musicalTyping.arm": "Utiliser comme entrée MIDI",
   "musicalTyping.recording": "Enregistrement du clavier musical",
-  "musicalTyping.view": "Affichage",
 
   "plugins.passProgress": "Analyse en arrière-plan (passe {pass}).",
   "plugins.remainingBundles": "{count} bundles restent à examiner.",

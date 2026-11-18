@@ -19,7 +19,6 @@ export const zhHant: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float 槌擊樂器",
   "instrument.mallets.description": "帶共鳴管和馬達的音板、鐘與卡林巴。",
   "musicalTyping.title": "音樂鍵盤",
-  "musicalTyping.close": "關閉音樂鍵盤",
   "musicalTyping.noInstrument": "請選擇具有已啟用樂器的軌道。",
   "musicalTyping.error": "MIDI傳送失敗。請放開按鍵後重試。",
   "musicalTyping.octave": "八度",
@@ -29,7 +28,6 @@ export const zhHant: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "預備此軌道，然後按錄音（R）。",
   "musicalTyping.arm": "用作MIDI輸入",
   "musicalTyping.recording": "正在錄製音樂鍵盤",
-  "musicalTyping.view": "檢視",
 
   "plugins.passProgress": "正在背景檢查（第{pass}輪）。",
   "plugins.remainingBundles": "還有{count}個套件未檢查。",

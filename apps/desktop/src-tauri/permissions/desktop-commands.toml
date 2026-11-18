@@ -634,3 +634,23 @@ commands.allow = ["acp_request"]
 identifier = "allow-duplicate-tracks"
 description = "Allow revision-fenced atomic track duplication through CommandBus"
 commands.allow = ["duplicate_tracks"]
+
+[[permission]]
+identifier = "allow-open-musical-typing"
+description = "Allow the main window to show the Musical Typing window."
+commands.allow = ["open_musical_typing"]
+
+[[permission]]
+identifier = "allow-close-musical-typing"
+description = "Allow the main window to hide the Musical Typing window."
+commands.allow = ["close_musical_typing"]
+
+[[permission]]
+identifier = "allow-musical-typing-input"
+description = "Allow the Musical Typing window to relay one typed input to the main window."
+commands.allow = ["musical_typing_input"]
+
+[[permission]]
+identifier = "allow-musical-typing-state"
+description = "Allow the main window to send what the Musical Typing window draws."
+commands.allow = ["musical_typing_state"]

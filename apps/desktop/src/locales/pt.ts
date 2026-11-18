@@ -19,7 +19,6 @@ export const pt: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Percussão melódica",
   "instrument.mallets.description": "Barras, sinos e kalimba com ressonadores e motor.",
   "musicalTyping.title": "Teclado musical",
-  "musicalTyping.close": "Fechar teclado musical",
   "musicalTyping.noInstrument": "Selecione uma faixa com instrumento ativado.",
   "musicalTyping.error": "Falha MIDI. Solte as teclas e tente novamente.",
   "musicalTyping.octave": "Oitava",
@@ -29,7 +28,6 @@ export const pt: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Arme esta faixa e pressione Gravar (R).",
   "musicalTyping.arm": "Usar como entrada MIDI",
   "musicalTyping.recording": "Gravando teclado musical",
-  "musicalTyping.view": "Visualizar",
 
   "plugins.passProgress": "Verificação em segundo plano (passagem {pass}).",
   "plugins.remainingBundles": "Restam {count} bundles por verificar.",

@@ -19,7 +19,6 @@ export const tr: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Tokmaklı çalgılar",
   "instrument.mallets.description": "Rezonatörlü ve motorlu çubuklar, çanlar ve kalimba.",
   "musicalTyping.title": "Müzik klavyesi",
-  "musicalTyping.close": "Müzik klavyesini kapat",
   "musicalTyping.noInstrument": "Etkin çalgısı olan bir kanal seçin.",
   "musicalTyping.error": "MIDI gönderilemedi. Tuşları bırakıp yeniden deneyin.",
   "musicalTyping.octave": "Oktav",
@@ -29,7 +28,6 @@ export const tr: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Bu kanalı hazırlayın, sonra Kaydet (R) tuşuna basın.",
   "musicalTyping.arm": "MIDI girişi olarak kullan",
   "musicalTyping.recording": "Müzik klavyesi kaydediliyor",
-  "musicalTyping.view": "Görünüm",
 
   "plugins.passProgress": "Arka planda denetleniyor ({pass}. geçiş).",
   "plugins.remainingBundles": "{count} paket henüz denetlenmedi.",

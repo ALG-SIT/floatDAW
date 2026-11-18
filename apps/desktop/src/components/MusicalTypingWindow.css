@@ -1,13 +1,14 @@
-.musical-typing { position:fixed; z-index:80; left: max(12px, calc(50% - 310px)); bottom:52px; width:620px; max-width:calc(100vw - 24px); padding:16px; border:1px solid #555b67; border-radius:12px; background:#242832; color:#eef0f5; box-shadow:0 18px 70px #0009; font-size:12px; }
-.musical-typing header { display:flex; align-items:center; gap:12px; cursor:move; touch-action:none; }
-.musical-typing header strong { flex:1; font-size:15px; }
-.musical-typing header span,.musical-typing p { color:#b6bdcb; }
+html.musical-typing-page, html.musical-typing-page body { margin:0; height:100%; background:#242832; overflow:hidden; user-select:none; -webkit-user-select:none; }
+.musical-typing { box-sizing:border-box; display:flex; flex-direction:column; height:100vh; padding:12px 16px 14px; background:#242832; color:#eef0f5; font-size:12px; }
+.musical-typing p { color:#b6bdcb; margin:8px 0; }
 .musical-typing button { cursor:pointer; }
-.musical-typing-target { padding:12px 0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.musical-typing-target { display:flex; gap:12px; justify-content:space-between; padding-bottom:12px; }
+.musical-typing-target span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.musical-typing-target kbd { color:#b6bdcb; font-weight:400; white-space:nowrap; }
 .musical-typing-controls { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
 .musical-typing-controls button,.musical-typing footer button { padding:5px 8px; }
 .musical-typing-controls b { display:inline-block; min-width:20px; text-align:center; }
-.musical-typing-keys { display:flex; height:136px; position:relative; isolation:isolate; }
+.musical-typing-keys { display:flex; flex:1; min-height:110px; position:relative; isolation:isolate; }
 .musical-typing-keys button { border-radius:0 0 5px 5px; border:1px solid #777; padding:6px 0; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; gap:8px; touch-action:none; }
 .musical-typing-keys .white { flex:1; background:#e7e9ed; color:#303640; height:100%; }
 .musical-typing-keys .black { width:5.8%; flex-shrink:0; margin-left:-2.9%; margin-right:-2.9%; height:63%; background:#12151c; color:#ddd; z-index:1; border-color:#080a10; }

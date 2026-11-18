@@ -19,7 +19,6 @@ export const nl: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Malletinstrumenten",
   "instrument.mallets.description": "Staven, klokken en kalimba met resonatoren en motor.",
   "musicalTyping.title": "Muziektoetsenbord",
-  "musicalTyping.close": "Muziektoetsenbord sluiten",
   "musicalTyping.noInstrument": "Selecteer een spoor met een ingeschakeld instrument.",
   "musicalTyping.error": "MIDI verzenden mislukt. Laat de toetsen los en probeer opnieuw.",
   "musicalTyping.octave": "Octaaf",
@@ -29,7 +28,6 @@ export const nl: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Activeer dit spoor en druk op Opnemen (R).",
   "musicalTyping.arm": "Gebruiken als MIDI-invoer",
   "musicalTyping.recording": "Muziektoetsenbord wordt opgenomen",
-  "musicalTyping.view": "Beeld",
 
   "plugins.passProgress": "Controle op de achtergrond (ronde {pass}).",
   "plugins.remainingBundles": "Nog {count} bundels niet gecontroleerd.",

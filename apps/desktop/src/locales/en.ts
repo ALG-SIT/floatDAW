@@ -115,7 +115,6 @@ export const en = {
   "physical.float.mallets.name": physicalEn["physical.float.mallets.name"],
   "instrument.mallets.description": physicalEn["instrument.mallets.description"],
   "musicalTyping.title": "Musical Typing",
-  "musicalTyping.close": "Close Musical Typing",
   "musicalTyping.noInstrument": "Select a track with an enabled instrument to play.",
   "musicalTyping.error": "MIDI delivery failed. Release the keys and try again.",
   "musicalTyping.octave": "Octave",
@@ -125,7 +124,6 @@ export const en = {
   "musicalTyping.recordHint": "Arm this track for Musical Typing, then press Record (R).",
   "musicalTyping.arm": "Use as MIDI input",
   "musicalTyping.recording": "Recording Musical Typing into this track",
-  "musicalTyping.view": "View",
 
   "export.preflightPath": "Choose an output file path (not only whitespace).",
   "export.preflightTail": "Enter a finite tail duration from 0 to 120 seconds.",

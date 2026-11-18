@@ -43,6 +43,7 @@ mod loop_waveform;
 #[cfg(target_os = "macos")]
 mod macos_terminate;
 mod model_download;
+mod musical_typing;
 mod native_plugin_editors;
 mod partner;
 /// Projectless plug-in catalog and discovery lifecycle.
@@ -1747,6 +1748,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::convert_project_to_single_file,
         commands::open_plugin_editor,
         commands::close_plugin_editor,
+        commands::open_musical_typing,
+        commands::close_musical_typing,
+        commands::musical_typing_input,
+        commands::musical_typing_state,
         commands::transport_register,
         commands::transport_release,
         commands::transport_toggle,
@@ -1878,6 +1883,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::convert_project_to_single_file,
         commands::open_plugin_editor,
         commands::close_plugin_editor,
+        commands::open_musical_typing,
+        commands::close_musical_typing,
+        commands::musical_typing_input,
+        commands::musical_typing_state,
         commands::transport_register,
         commands::transport_release,
         commands::transport_toggle,

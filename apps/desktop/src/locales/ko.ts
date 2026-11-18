@@ -19,7 +19,6 @@ export const ko: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float 말렛",
   "instrument.mallets.description": "공명관과 모터를 갖춘 음판, 벨, 칼림바.",
   "musicalTyping.title": "뮤지컬 타이핑",
-  "musicalTyping.close": "뮤지컬 타이핑 닫기",
   "musicalTyping.noInstrument": "활성 악기가 있는 트랙을 선택하세요.",
   "musicalTyping.error": "MIDI 전송 실패. 키를 놓고 다시 시도하세요.",
   "musicalTyping.octave": "옥타브",
@@ -29,7 +28,6 @@ export const ko: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "이 트랙을 준비한 다음 녹음(R)을 누르세요.",
   "musicalTyping.arm": "MIDI 입력으로 사용",
   "musicalTyping.recording": "뮤지컬 타이핑 녹음 중",
-  "musicalTyping.view": "보기",
 
   "plugins.passProgress": "백그라운드에서 검사 중 (제{pass}회).",
   "plugins.remainingBundles": "검사하지 않은 번들 {count}개.",

@@ -19,7 +19,6 @@ export const vi: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Nhạc cụ gõ có cao độ",
   "instrument.mallets.description": "Thanh âm, chuông và kalimba với bộ cộng hưởng và mô-tơ.",
   "musicalTyping.title": "Bàn phím nhạc",
-  "musicalTyping.close": "Đóng bàn phím nhạc",
   "musicalTyping.noInstrument": "Chọn rãnh có nhạc cụ đang bật.",
   "musicalTyping.error": "Gửi MIDI thất bại. Thả phím rồi thử lại.",
   "musicalTyping.octave": "Quãng tám",
@@ -29,7 +28,6 @@ export const vi: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Bật thu cho rãnh này, rồi nhấn Thu (R).",
   "musicalTyping.arm": "Dùng làm đầu vào MIDI",
   "musicalTyping.recording": "Đang thu bàn phím nhạc",
-  "musicalTyping.view": "Hiển thị",
 
   "plugins.passProgress": "Đang kiểm tra nền (lượt {pass}).",
   "plugins.remainingBundles": "Còn {count} gói chưa kiểm tra.",

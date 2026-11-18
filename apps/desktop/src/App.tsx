@@ -29,7 +29,7 @@ import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
 import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
-import { MusicalTypingWindow } from "./components/MusicalTypingWindow";
+import { MusicalTypingHost } from "./components/MusicalTypingWindow";
 import { listen } from "@tauri-apps/api/event";
 import {
   useCallback,
@@ -4179,7 +4179,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextDockVisible ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
-        {musicalTypingOpen && <MusicalTypingWindow key={projectSessionKey}
+        {musicalTypingOpen && <MusicalTypingHost key={projectSessionKey}
           trackId={selectedTrack?.track_id ?? null}
           trackName={selectedTrack?.name ?? "—"}
           instanceId={selectedTrack?.effects.find(effect => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}

@@ -19,7 +19,6 @@ export const es: Record<MessageKey, string> = {
   "physical.float.mallets.name": "Float Láminas",
   "instrument.mallets.description": "Láminas, campanas y kalimba con resonadores y motor.",
   "musicalTyping.title": "Teclado musical",
-  "musicalTyping.close": "Cerrar teclado musical",
   "musicalTyping.noInstrument": "Selecciona una pista con un instrumento activado.",
   "musicalTyping.error": "Error MIDI. Suelta las teclas e inténtalo de nuevo.",
   "musicalTyping.octave": "Octava",
@@ -29,7 +28,6 @@ export const es: Record<MessageKey, string> = {
   "musicalTyping.recordHint": "Arma esta pista y pulsa Grabar (R).",
   "musicalTyping.arm": "Usar como entrada MIDI",
   "musicalTyping.recording": "Grabando teclado musical",
-  "musicalTyping.view": "Vista",
 
   "plugins.passProgress": "Analizando en segundo plano (pasada {pass}).",
   "plugins.remainingBundles": "Quedan {count} paquetes sin examinar.",
