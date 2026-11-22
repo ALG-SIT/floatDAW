@@ -274,6 +274,10 @@ pub const METHODS: &[&str] = &[
     "set_plugin_preferences",
     "choose_startup_project",
     "return_to_startup_hub",
+    "open_musical_typing",
+    "close_musical_typing",
+    "musical_typing_input",
+    "musical_typing_state",
     "get_recent_projects",
     "remove_recent_project",
     "apply_batch",
@@ -538,6 +542,10 @@ fn method_params() -> Value {
         json!(["path", "track_id?", "start_sample"]),
     );
     object.insert("return_to_startup_hub".to_owned(), json!([]));
+    object.insert("open_musical_typing".to_owned(), json!(["title"]));
+    object.insert("close_musical_typing".to_owned(), json!([]));
+    object.insert("musical_typing_input".to_owned(), json!(["input"]));
+    object.insert("musical_typing_state".to_owned(), json!(["state"]));
     object.insert("transport_register".to_owned(), json!(["source"]));
     object.insert("transport_release".to_owned(), json!(["source", "ticket"]));
     object.insert(
@@ -635,6 +643,14 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         )),
         "return_to_startup_hub" => Err(RpcError::new(
             "returning to the project hub is unavailable in non-interactive mode",
+        )),
+        // Musical Typing is a keyboard window owned by the desktop shell and authorized by
+        // its window label. Automation plays notes through `inject_midi` instead.
+        "open_musical_typing"
+        | "close_musical_typing"
+        | "musical_typing_input"
+        | "musical_typing_state" => Err(RpcError::new(
+            "the Musical Typing window is unavailable in non-interactive mode; use inject_midi",
         )),
         "open_plugin_editor" => {
             let app = ctx
