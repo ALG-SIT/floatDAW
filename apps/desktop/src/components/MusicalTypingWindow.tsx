@@ -117,13 +117,25 @@ export function MusicalTypingHost(props: MusicalTypingWindowProps) {
     activeNotes: [...owner.activeNotes],
   };
   const serialized = JSON.stringify(state);
-  useEffect(() => { void invoke("musical_typing_state", { state: JSON.parse(serialized) }).catch(() => undefined); }, [serialized, ready]);
+  useEffect(() => { publishState(JSON.parse(serialized)); }, [serialized, ready]);
   return null;
 }
 
-function relay(input: MusicalTypingInput) {
-  void invoke("musical_typing_input", { input }).catch(() => undefined);
+/**
+ * Async Tauri commands run as separate tasks, so two calls sent back to back can arrive
+ * out of order (a release before its press would leave the note held). Each channel
+ * sends its next call only after the previous one settles; a failure does not stall it.
+ */
+export function sequential<T>(send: (value: T) => Promise<unknown>): (value: T) => Promise<void> {
+  let tail: Promise<void> = Promise.resolve();
+  return value => {
+    tail = tail.then(() => send(value)).then(() => undefined, () => undefined);
+    return tail;
+  };
 }
+
+const relay = sequential((input: MusicalTypingInput) => invoke("musical_typing_input", { input }));
+const publishState = sequential((state: unknown) => invoke("musical_typing_state", { state }));
 
 /** The keyboard window: draws the state and relays every input to the main window. */
 export function MusicalTypingPage() {
