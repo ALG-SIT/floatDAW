@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { MusicalTypingHost, MusicalTypingPage, type MusicalTypingWindowProps } from "./MusicalTypingWindow";
+import { MusicalTypingHost, MusicalTypingPage, sequential, type MusicalTypingWindowProps } from "./MusicalTypingWindow";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => undefined) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -112,4 +112,20 @@ it("keyboard window draws the state and relays screen keys and typed keys", asyn
   vi.mocked(invoke).mockClear();
   await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", isComposing: true })); });
   expect(invoke).not.toHaveBeenCalled();
+});
+
+it("sends each channel in order, waiting for the previous call even when it fails", async () => {
+  const order: string[] = [];
+  let releaseFirst!: () => void;
+  const send = sequential(async (value: string) => {
+    if (value === "press") await new Promise<void>((_, reject) => { releaseFirst = () => reject(new Error("lost")); });
+    order.push(value);
+  });
+  void send("press");
+  const last = send("release");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(order).toEqual([]);
+  releaseFirst();
+  await last;
+  expect(order).toEqual(["release"]);
 });
