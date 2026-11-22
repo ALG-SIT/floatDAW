@@ -4147,7 +4147,7 @@ pub async fn close_musical_typing(
 
 /// Relays one input from the Musical Typing window to the main window.
 #[tauri::command]
-pub fn musical_typing_input(
+pub async fn musical_typing_input(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     input: crate::musical_typing::TypingInput,
@@ -4158,7 +4158,7 @@ pub fn musical_typing_input(
 
 /// Sends what the Musical Typing window should draw.
 #[tauri::command]
-pub fn musical_typing_state(
+pub async fn musical_typing_state(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: serde_json::Value,

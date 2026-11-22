@@ -35,7 +35,7 @@
 .startup-hub-logo-mark {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   flex-shrink: 0;
 }
 
@@ -53,11 +53,11 @@
 }
 
 .startup-hub-brand-badge {
-  font-size: 10px;
+  font-size: var(--font-2xs);
   font-weight: 600;
   letter-spacing: 0.06em;
   padding: 2px 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background-color: var(--surface-3);
   color: var(--text-secondary);
 }
@@ -75,11 +75,11 @@
   gap: 10px;
   width: 100%;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--font-body);
   font-weight: 500;
   cursor: pointer;
   text-align: left;
@@ -116,10 +116,10 @@
 
 .startup-hub-nav-badge {
   margin-left: auto;
-  font-size: 11px;
+  font-size: var(--font-xs);
   font-weight: 600;
   padding: 1px 7px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background-color: var(--line-soft);
   color: var(--text-secondary);
 }
@@ -138,13 +138,13 @@
 
 .startup-hub-keyhint {
   margin-left: auto;
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary);
   font-family: inherit;
 }
 
 .startup-hub-version-info {
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary);
   padding: 0 12px;
 }
@@ -193,7 +193,7 @@
 
 .startup-hub-lead {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--font-body);
   color: var(--text-secondary);
 }
 
@@ -211,12 +211,12 @@
   gap: 9px;
   min-height: 40px;
   padding: 0 15px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
   background-color: var(--surface-1);
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--font-md);
   font-weight: 550;
   text-align: center;
   cursor: pointer;
@@ -273,7 +273,7 @@
 }
 
 .startup-hub-recent-date {
-  font-size: 12px;
+  font-size: var(--font-sm);
   color: var(--text-secondary);
   white-space: nowrap;
   margin-left: auto;
@@ -287,7 +287,7 @@
   width: 100%;
   border: 1px solid var(--line);
   border-spacing: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--surface-1);
   overflow: hidden;
   table-layout: fixed;
@@ -298,7 +298,7 @@
   border-bottom: 1px solid var(--line-soft);
   background: var(--surface-2);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--font-xs);
   font-weight: 500;
   text-align: left;
 }
@@ -348,7 +348,7 @@
 .startup-hub-home-date-cell {
   padding-inline: 12px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--font-sm);
   white-space: nowrap;
 }
 
@@ -383,7 +383,7 @@
 
 .startup-hub-section-header h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--font-xl);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -392,11 +392,11 @@
   background: transparent;
   border: 0;
   padding: 4px 8px;
-  font-size: 13px;
+  font-size: var(--font-md);
   font-weight: 500;
   color: var(--accent);
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 
 .startup-hub-text-btn:hover {
@@ -416,7 +416,7 @@
   flex-direction: column;
   gap: 0;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background-color: var(--surface-1);
   overflow: hidden;
 }
@@ -454,7 +454,7 @@
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 .startup-hub-recent-open-btn:disabled {
@@ -474,7 +474,7 @@
 }
 
 .startup-hub-recent-name {
-  font-size: 14px;
+  font-size: var(--font-body);
   font-weight: 450;
   white-space: nowrap;
   overflow: hidden;
@@ -482,7 +482,7 @@
 }
 
 .startup-hub-recent-path {
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -490,7 +490,7 @@
 }
 
 .startup-hub-recent-date {
-  font-size: 12px;
+  font-size: var(--font-sm);
   color: var(--text-secondary);
   white-space: nowrap;
   margin-left: auto;
@@ -500,7 +500,7 @@
 .startup-hub-row-action {
   width: 28px;
   height: 28px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 0;
   background: transparent;
   color: var(--text-secondary);
@@ -522,10 +522,10 @@
 
 /* Tags / Badges */
 .startup-hub-tag {
-  font-size: 11px;
+  font-size: var(--font-xs);
   font-weight: 500;
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background-color: var(--surface-3);
   color: var(--text-secondary);
   white-space: nowrap;
@@ -542,7 +542,7 @@
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
   background-color: var(--surface-1);
   margin-top: 8px;
@@ -554,7 +554,7 @@
   border: 0;
   background: transparent;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--font-md);
   outline: none;
 }
 
@@ -571,7 +571,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 
 .startup-hub-search-clear:hover {
@@ -586,7 +586,7 @@
   justify-content: center;
   text-align: center;
   padding: 48px 24px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   border: 1px dashed var(--line);
   background-color: var(--surface-1);
   color: var(--text-secondary);
@@ -600,7 +600,7 @@
 .startup-hub-empty-state h2,
 .startup-hub-empty-state h3 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--font-xl);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -608,7 +608,7 @@
 .startup-hub-empty-state p {
   margin: 0;
   max-width: 460px;
-  font-size: 13px;
+  font-size: var(--font-md);
   line-height: 1.5;
 }
 
@@ -626,11 +626,11 @@
   justify-content: center;
   gap: 8px;
   padding: 8px 16px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
   background-color: var(--surface-1);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--font-md);
   font-weight: 500;
   cursor: pointer;
   transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), background-color 160ms ease-out, border-color 160ms ease-out;
@@ -677,7 +677,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 18px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--line);
   background-color: var(--surface-1);
   box-sizing: border-box;
@@ -691,18 +691,18 @@
 }
 
 .startup-hub-item-header strong {
-  font-size: 15px;
+  font-size: var(--font-lg);
   font-weight: 600;
 }
 
 .startup-hub-item-author {
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary);
 }
 
 .startup-hub-item-card p {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--font-sm);
   line-height: 1.4;
   color: var(--text-secondary);
   flex: 1;
@@ -711,7 +711,7 @@
 .startup-hub-item-meta {
   display: flex;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary);
 }
 
@@ -721,7 +721,7 @@
   align-items: center;
   gap: 12px;
   padding: 12px 16px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background-color: var(--danger-soft);
   color: var(--danger);
   border: 1px solid var(--danger);
@@ -732,7 +732,7 @@
   flex-direction: column;
   gap: 2px;
   flex: 1;
-  font-size: 13px;
+  font-size: var(--font-md);
 }
 
 .startup-hub-error-message strong {
@@ -753,7 +753,7 @@
   align-items: center;
   text-align: center;
   padding: 40px 32px;
-  border-radius: 16px;
+  border-radius: var(--radius-xl);
   border: 1px solid var(--line);
   background-color: var(--surface-1);
   box-shadow: 0 8px 24px var(--shadow-color);
@@ -775,7 +775,7 @@
   align-items: center;
   gap: 10px;
   margin-bottom: 8px;
-  font-size: 20px;
+  font-size: var(--font-xl);
   font-weight: 650;
   letter-spacing: -0.03em;
 }
@@ -786,7 +786,7 @@
 }
 
 .startup-project-loading-card h2 {
-  font-size: 19px;
+  font-size: var(--font-xl);
   font-weight: 500;
 }
 
@@ -826,13 +826,13 @@
 .startup-loading-card h2,
 .startup-error-card h2 {
   margin: 0;
-  font-size: 20px;
+  font-size: var(--font-xl);
   font-weight: 600;
 }
 
 .startup-loading-hint {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-md);
   color: var(--text-secondary);
 }
 
@@ -846,7 +846,7 @@
 
 .startup-error-detail {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-md);
   line-height: 1.4;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
@@ -949,5 +949,5 @@
 .startup-project-loading-card .startup-loading-brand { margin-bottom: 40px; font-size: 26px; }
 .startup-project-loading-card .startup-loading-brand .app-icon { width: 40px; height: 40px; }
 .startup-project-loading-card h2.startup-loading-project-name { font-size: clamp(32px, 3vw, 38px); }
-.startup-project-loading-card .startup-loading-hint { font-size: 15px; }
+.startup-project-loading-card .startup-loading-hint { font-size: var(--font-lg); }
 .startup-project-loading-card .progress-bar { margin-top: 18px; height: 8px; }

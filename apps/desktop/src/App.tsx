@@ -4950,9 +4950,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
           {partnerBackend === "builtin" && (
             <div className="acp-session-bar">
-              <span className="acp-session-status" data-connected={Boolean(appSettings?.ai?.provider)} role="status">
-                {appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}
-              </span>
+              {appSettings?.ai?.provider && <span className="acp-session-status" data-connected="true" role="status">
+                {appSettings.ai.provider} ({appSettings.ai.model || t("ai.noModel")})
+              </span>}
               <div className="acp-session-controls">
                 <button
                   type="button"
@@ -4981,7 +4981,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <ExternalPartnerPanel agent={"opencode" as AcpAgent} active={partnerBackend === "opencode"} onBusy={setExternalBusy} onSettingsControllerChange={updateOpenCodeSettings} />
           {partnerBackend === "builtin" && <>
           <div className="partner-content-scroll">
-            {!appSettings?.ai?.provider && <div className="acp-onboarding ai-not-configured">
+            {!appSettings?.ai?.provider && <div className="acp-onboarding ai-not-configured" role="status">
               <Icon name="audio" size={28} />
               <p>{t("partner.notConfigured")}</p>
             </div>}
