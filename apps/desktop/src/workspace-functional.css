@@ -1,12 +1,15 @@
-.add-track-backdrop { position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; background: rgb(0 0 0 / .5); padding: 20px; }
-.add-track-dialog { width: min(460px, 100%); min-width: 0; padding: 20px; box-sizing: border-box; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--line); border-radius: 12px; }
-.add-track-dialog .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.add-track-dialog h2 { margin: 0; font-size: 18px; }
-.add-track-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 20px; }
-.add-track-choices button { display: grid; justify-items: start; grid-template-rows: 24px auto 1fr; gap: 10px; padding: 16px; min-width: 0; white-space: normal; text-align: left; }
-.add-track-choices button:last-child { grid-column: 1 / -1; }
-.add-track-choices span { font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
-.add-track-error { min-height: 2.8em; margin: 12px 0 0; font-size: 12px; }
+.add-track-backdrop { position: fixed; inset: 0; z-index: var(--z-modal-nested); display: grid; place-items: center; background: var(--scrim); padding: var(--space-8); }
+.add-track-dialog { width: min(460px, 100%); min-width: 0; padding: var(--space-6); max-height: 100%; overflow: auto; box-sizing: border-box; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--line); border-radius: var(--radius-lg); }
+.add-track-dialog .modal-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-6); }
+.add-track-dialog h2 { margin: 0; font-size: var(--font-xl); }
+.add-track-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); margin-top: var(--space-5); }
+.add-track-choices button { display: grid; justify-items: start; grid-template-rows: auto auto 1fr; gap: var(--space-3); padding: var(--space-5); min-width: 0; white-space: normal; text-align: left; }
+.add-track-choices button:last-child { grid-column: 1 / -1; grid-template: auto auto / auto minmax(0, 1fr); }
+.add-track-choices button:last-child svg { grid-row: 1 / 3; align-self: center; margin-inline-end: var(--space-2); }
+.add-track-choices button:last-child span { grid-column: 2; }
+.add-track-choices span { font-size: var(--font-sm); line-height: 1.5; color: var(--text-secondary); }
+.add-track-error { margin: var(--space-5) 0 0; font-size: var(--font-sm); }
+.add-track-error:empty { margin: 0; }
 .browser-pane #browser-panel-inspector { min-width: 0; }
 .add-track-row > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 

@@ -2,9 +2,9 @@
 .device-physical { width: 100%; min-width: 0; color: var(--text-primary, #ddd); background: var(--surface-1, #202124); border-top: 2px solid var(--physical-accent); container-type: inline-size; }
 .physical-header { display: flex; flex-wrap: wrap; gap: 24px; justify-content: space-between; padding: 24px 28px 20px; border-bottom: 1px solid var(--line, #ffffff12); }
 .physical-identity { flex: 1 1 250px; min-width: 0; }
-.physical-series, .physical-caption { display: block; font-size: 10px; font-weight: 600; letter-spacing: .14em; color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); }
+.physical-series, .physical-caption { display: block; font-size: var(--font-2xs); font-weight: 600; letter-spacing: .14em; color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); }
 .physical-identity h2 { font-size: 23px; font-weight: 500; letter-spacing: -.025em; margin: 8px 0; overflow-wrap: anywhere; }
-.physical-identity p { font-size: 12px; line-height: 1.7; margin: 0; color: var(--text-secondary, #a5a5aa); max-width: 440px; }
+.physical-identity p { font-size: var(--font-sm); line-height: 1.7; margin: 0; color: var(--text-secondary, #a5a5aa); max-width: 440px; }
 .physical-model { flex: 1 1 310px; max-width: 560px; align-self: center; min-width: 0; }
 .physical-model .device-segmented { display: flex; flex-wrap: wrap; margin-top: 10px; }
 .physical-model .device-segmented button { flex: 1 1 auto; white-space: normal; line-height: 1.5; padding: 8px 12px; overflow-wrap: anywhere; }
@@ -16,14 +16,14 @@
 .physical-illustration .physical-body { fill: color-mix(in srgb, var(--physical-accent) 7%, transparent); }
 .physical-illustration .physical-solid { fill: var(--physical-accent); fill-opacity: .5; }
 .physical-illustration .physical-contact { fill: var(--physical-accent); fill-opacity: .18; stroke-dasharray: 3 3; }
-.physical-display figcaption { font-size: 10px; text-align: center; line-height: 1.5; color: #a9adb2; }
-.physical-readout { display: flex; flex: 1 1 150px; flex-direction: column; gap: 12px; font-size: 10px; line-height: 1.6; color: #a9adb2; }
-.physical-readout strong { color: var(--physical-accent); font-size: 17px; font-weight: 400; }
+.physical-display figcaption { font-size: var(--font-2xs); text-align: center; line-height: 1.5; color: #a9adb2; }
+.physical-readout { display: flex; flex: 1 1 150px; flex-direction: column; gap: 12px; font-size: var(--font-2xs); line-height: 1.6; color: #a9adb2; }
+.physical-readout strong { color: var(--physical-accent); font-size: var(--font-xl); font-weight: 400; }
 .physical-controls { display: flex; padding: 20px 24px 24px; gap: 16px; }
 .physical-sections { display: grid; flex: 1; min-width: 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 16px; align-items: start; }
-.device-physical .physical-group { border: 1px solid var(--line, #ffffff12); border-radius: 5px; padding: 14px 12px 16px; min-width: 0; background: var(--surface-0, #ffffff02); }
-.physical-group h3 { display: flex; gap: 10px; font-size: 11px; font-weight: 500; margin: 0 0 16px; color: var(--text-primary, #ddd); }
-.physical-group h3 span { font-size: 10px; color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); font-variant-numeric: tabular-nums; }
+.device-physical .physical-group { border: 1px solid var(--line, #ffffff12); border-radius: var(--radius-sm); padding: 14px 12px 16px; min-width: 0; background: var(--surface-0, #ffffff02); }
+.physical-group h3 { display: flex; gap: 10px; font-size: var(--font-xs); font-weight: 500; margin: 0 0 16px; color: var(--text-primary, #ddd); }
+.physical-group h3 span { font-size: var(--font-2xs); color: color-mix(in srgb, var(--physical-accent) 50%, var(--text-primary, #ddd)); font-variant-numeric: tabular-nums; }
 .physical-knobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 18px 6px; }
 .physical-control:has(.device-switch) { grid-column: 1 / -1; justify-content: flex-start; }
 .physical-control { display: flex; justify-content: center; min-width: 0; }

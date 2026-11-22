@@ -78,17 +78,17 @@ const LIGHT_PALETTE: TimelinePalette = {
 };
 
 const DARK_PALETTE: TimelinePalette = {
-  laneBg: [0.133, 0.125, 0.118, 1],
-  laneSep: [0.114, 0.106, 0.098, 1],
+  laneBg: [0.086, 0.086, 0.094, 1],
+  laneSep: [0.133, 0.133, 0.149, 1],
   clipMuted: [0.29, 0.28, 0.26, 1],
   waveform: [0.95, 0.93, 0.9, 0.7],
   loopBoundary: [0.92, 0.89, 0.84, 0.22],
-  rulerBg: [0.133, 0.125, 0.118, 1],
+  rulerBg: [0.086, 0.086, 0.094, 1],
   midiNote: [0.95, 0.96, 0.93, 0.82],
   clipTint: [0.5, 0.06],
   selectedTint: 0.78,
-  rulerFill: "#22201e",
-  rulerText: "#a9a39b",
+  rulerFill: "#161618",
+  rulerText: "#9c9ca4",
   tempoMarker: "#d4906f",
 };
 
@@ -142,13 +142,15 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     const x = sampleToX(change.start_sample, vp);
     ctx.fillStyle = palette.tempoMarker;
     ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
-    ctx.font = `${8 * vp.dpr}px monospace`;
+    ctx.font = `${10 * vp.dpr}px monospace`;
     // Tempo labels sit on their own line below the bar numbers so they never collide.
     // Skip a label that would be drawn on top of the previous one (changes packed closer than the text is wide).
     const tempoLabel = `${change.bpm.toFixed(1)} BPM`;
-    if (x + 3 * vp.dpr >= lastTempoLabelEnd) {
-      ctx.fillText(tempoLabel, x + 3 * vp.dpr, 13 * vp.dpr);
-      lastTempoLabelEnd = x + 3 * vp.dpr + ctx.measureText(tempoLabel).width + 4 * vp.dpr;
+    const labelLeft = x + 4 * vp.dpr;
+    const labelRight = labelLeft + ctx.measureText(tempoLabel).width;
+    if (labelLeft >= lastTempoLabelEnd && labelRight <= vp.widthPx) {
+      ctx.fillText(tempoLabel, labelLeft, 13 * vp.dpr);
+      lastTempoLabelEnd = labelRight + 4 * vp.dpr;
     }
     ctx.font = `${10 * vp.dpr}px monospace`;
     ctx.fillStyle = palette.rulerText;

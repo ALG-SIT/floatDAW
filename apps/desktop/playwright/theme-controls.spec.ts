@@ -78,8 +78,21 @@ for (const tab of ['General', 'Audio', 'AI Partner']) {
     const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
     await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
     await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
-    await dialog.getByRole('tab', { name: tab, exact: true }).click();
-    await expect(dialog.getByRole('tab', { name: tab, exact: true })).toHaveCSS('color', 'rgb(255, 255, 255)');
+    const activeTab = dialog.getByRole('tab', { name: tab, exact: true });
+    await activeTab.click();
+    await expect(activeTab).toHaveAttribute('aria-selected', 'true');
+    const contrast = () => activeTab.evaluate(element => {
+      const { color, backgroundColor } = getComputedStyle(element);
+      const luminance = (rgb: string) => rgb.match(/\d+/g)!.slice(0, 3).reduce((sum, channel, i) => {
+        const srgb = Number(channel) / 255;
+        return sum + (srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4) * [0.2126, 0.7152, 0.0722][i];
+      }, 0);
+      const [lighter, darker] = [luminance(color), luminance(backgroundColor)].sort((a, b) => b - a);
+      return (lighter + 0.05) / (darker + 0.05);
+    });
+    await expect.poll(contrast).toBeGreaterThanOrEqual(4.5);
+    await page.mouse.move(0, 0);
+    await expect.poll(contrast).toBeGreaterThanOrEqual(4.5);
     const inputs = dialog.locator('select');
     for (const input of await inputs.all()) {
       await expect(input).toHaveCSS('background-color', 'rgb(244, 242, 238)');

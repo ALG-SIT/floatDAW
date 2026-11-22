@@ -32,19 +32,19 @@
 }
 
 .plugin-editor-backend-badge {
-  font-size: 11px;
+  font-size: var(--font-xs);
   text-transform: uppercase;
   font-weight: 700;
   letter-spacing: 0.5px;
   padding: 3px 7px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--surface-3, #3a3e47);
   color: var(--text-secondary, #9da3af);
 }
 
 .plugin-editor-title {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--font-lg);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -52,10 +52,10 @@
 }
 
 .plugin-editor-status-badge {
-  font-size: 11px;
+  font-size: var(--font-xs);
   font-weight: 600;
   padding: 2px 8px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
 }
 
 .plugin-editor-status-badge.enabled {
@@ -76,11 +76,11 @@
 }
 
 .plugin-editor-revision-tag {
-  font-size: 11px;
+  font-size: var(--font-xs);
   font-family: monospace;
   color: var(--text-secondary, #9da3af);
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--surface-2, #292c34);
 }
 
@@ -93,7 +93,7 @@
   background: var(--danger-soft, #3e1b1b);
   border-bottom: 1px solid var(--danger, #ef4444);
   color: var(--danger, #ffb4b4);
-  font-size: 13px;
+  font-size: var(--font-md);
   flex-shrink: 0;
 }
 
@@ -110,7 +110,7 @@
   background: var(--surface-2, #292c34);
   border-bottom: 1px solid var(--line, #33363f);
   color: var(--text-secondary, #9da3af);
-  font-size: 12px;
+  font-size: var(--font-sm);
   flex-shrink: 0;
 }
 
@@ -137,13 +137,13 @@
   padding: 12px 8px;
   background: var(--surface-1, #212328);
   border: 1px solid var(--line, #33363f);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   box-shadow: 0 2px 4px var(--shadow-color, rgba(0, 0, 0, 0.2));
   gap: 6px;
 }
 
 .plugin-editor-param-unit {
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary, #9da3af);
   font-family: monospace;
 }
@@ -152,7 +152,7 @@
   text-align: center;
   color: var(--text-secondary, #9da3af);
   margin: auto;
-  font-size: 14px;
+  font-size: var(--font-body);
 }
 
 /* Loading & Closed / Not Found States */
@@ -192,7 +192,7 @@
   width: 100%;
   background: var(--surface-1, #212328);
   border: 1px solid var(--line, #33363f);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 32px;
   text-align: center;
   box-shadow: 0 4px 12px var(--shadow-color, rgba(0, 0, 0, 0.3));
@@ -210,13 +210,13 @@
 
 .plugin-editor-closed-card h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--font-xl);
   font-weight: 600;
 }
 
 .plugin-editor-closed-card p {
   margin: 0 0 12px 0;
-  font-size: 13px;
+  font-size: var(--font-md);
   color: var(--text-secondary, #9da3af);
   line-height: 1.5;
 }
@@ -225,9 +225,9 @@
   background: var(--accent, #3b82f6);
   color: var(--on-accent, #ffffff);
   border: none;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 8px 18px;
-  font-size: 13px;
+  font-size: var(--font-md);
   font-weight: 600;
   cursor: pointer;
   transition: opacity 0.15s;
@@ -243,7 +243,7 @@
 }
 
 .plugin-editor-param-label {
-  font-size: 12px;
+  font-size: var(--font-sm);
   font-weight: 500;
   color: var(--text-secondary, #9da3af);
   margin-bottom: 6px;
@@ -255,7 +255,7 @@
     padding: 8px 12px;
   }
   .plugin-editor-title {
-    font-size: 14px;
+    font-size: var(--font-body);
   }
   .plugin-editor-body {
     padding: 12px;
@@ -303,7 +303,7 @@
   max-width: 320px;
   background: var(--surface-1, #212328);
   border: 1px solid var(--line, #33363f);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 0 8px;
 }
 
@@ -312,7 +312,7 @@
   background: transparent;
   border: none;
   color: var(--text-primary, #e0e0e0);
-  font-size: 12px;
+  font-size: var(--font-sm);
   padding: 6px 8px;
   outline: none;
 }
@@ -323,11 +323,11 @@
   color: var(--text-secondary, #9da3af);
   cursor: pointer;
   padding: 2px 4px;
-  font-size: 11px;
+  font-size: var(--font-xs);
 }
 
 .plugin-editor-search-count {
-  font-size: 11px;
+  font-size: var(--font-xs);
   color: var(--text-secondary, #9da3af);
   font-family: monospace;
 }
@@ -342,7 +342,7 @@
 .generic-parameter-pagination > button {
   flex: 0 0 auto;
   padding: 3px 5px;
-  font-size: 10px;
+  font-size: var(--font-2xs);
   line-height: 1.25;
   white-space: nowrap;
 }
@@ -359,10 +359,10 @@
   border: none;
   color: var(--on-accent, #ffffff);
   padding: 8px 16px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-weight: 500;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--font-md);
   transition: opacity 0.15s ease;
 }
 

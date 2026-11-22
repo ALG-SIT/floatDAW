@@ -24,7 +24,7 @@ test('follows the OS dark appearance by default', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'dark' });
   await open(page);
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  expect(await bodyBackground(page)).toBe('rgb(28, 27, 25)');
+  expect(await bodyBackground(page)).toBe('rgb(11, 11, 12)');
 
   await page.emulateMedia({ colorScheme: 'light' });
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
@@ -43,5 +43,5 @@ test('an explicit appearance overrides the OS and survives reload', async ({ pag
   await page.reload();
   await expect(page.locator('.track-header-title')).toContainText('Keys');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  expect(await bodyBackground(page)).toBe('rgb(28, 27, 25)');
+  expect(await bodyBackground(page)).toBe('rgb(11, 11, 12)');
 });

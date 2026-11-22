@@ -8,11 +8,11 @@
 .song-map-shell > .ai-pane { grid-row: 2; }
 .song-map-shell > .status-bar { grid-row: 3; }
 /* The arrangement and dock share the window; opening a tab never maximizes it. */
-.song-map-shell .workspace-toolbar { min-height: 52px; padding: 6px 0; gap: 6px 12px; }
-.song-map-shell .topbar-actions { width: auto; flex: 0 0 auto; gap: 4px; }
+.song-map-shell .workspace-toolbar { min-height: 48px; padding: var(--space-3) 0; gap: var(--space-3) var(--space-5); }
+.song-map-shell .topbar-actions { width: auto; flex: 0 0 auto; gap: var(--space-2); }
 .song-map-shell .topbar-actions > button,
-.song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; width: 30px; height: 30px; padding: 5px; }
-.song-map-shell .project-state { min-width: 0; font-size: 10px; }
+.song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-h-lg); width: var(--control-h-lg); height: var(--control-h-lg); padding: var(--space-2); border-radius: var(--radius-md); }
+.song-map-shell .project-state { min-width: 0; font-size: var(--font-2xs); }
 .song-map-shell .bottom-dock { padding: 0 10px 8px; overflow: hidden; }
 .song-map-shell .bottom-dock.detail-empty { min-height: 40px; }
 .dock-header { display: flex; align-items: center; gap: 8px; flex: 0 0 30px; min-height: 30px; }
@@ -28,29 +28,27 @@
 .dock-content .mixer-strips .channel-strip { height: 100%; min-height: 214px; }
 .dock-content .mixer-strips .channel-buttons > button { min-height: 22px; height: 22px; padding: 1px 8px; }
 .dock-content .mixer-strips .fader-scale i { font-size: 9px; }
-.dock-content .mixer-strips .fader-value { font-size: 10px; }
+.dock-content .mixer-strips .fader-value { font-size: var(--font-2xs); }
 .transport .transport-loop.active { color: var(--mint); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--mint); }
 .transport-options summary { min-height: 32px; min-width: 32px; padding: 6px; box-sizing: border-box; align-items: center; justify-content: center; }
 @media (max-width: 900px) {
   .song-map-shell .workspace-toolbar { gap: 4px 8px; }
   .song-map-shell .topbar-actions { margin-left: auto; }
-  .song-map-shell .topbar-actions > button { min-width: 28px; width: 28px; }
 }
 
 /* ---- Track header legibility and hit targets (lane stays 80px tall, 180px wide) ---- */
 .track-header-controls { grid-template-columns: 72px repeat(4, 20px); grid-template-rows: 26px 18px; column-gap: 2px; row-gap: 2px; }
-/* Address the shared control, not DOM depth: M/S are nested in display:contents.
-   Keep the 18px grid cells and leave knob readouts and input selectors alone. */
-.track-header .track-channel-controls-header .track-channel-button { box-sizing: border-box; width: 18px; min-width: 0; height: 24px; min-height: 24px; padding: 0; font-size: 11px; font-weight: 600; line-height: 1; }
+/* M/S は display:contents の内側にあるため、共通クラスで寸法を揃える。 */
+.track-header .track-channel-controls-header .track-channel-button { box-sizing: border-box; width: 22px; min-width: 0; height: var(--control-h-sm); min-height: var(--control-h-sm); padding: 0; font-size: var(--font-xs); font-weight: 600; line-height: 1; }
 .track-header-controls .track-channel-button.active { background: var(--accent); color: var(--surface-1); border-color: var(--accent); }
 .track-header .record-arm { color: var(--danger); }
 .track-header .record-arm.active { background: var(--record-active-bg); color: var(--on-strong); border-color: var(--record-active-bg); box-shadow: 0 0 0 2px var(--danger-soft); }
-.track-header .knob-control.small .knob-value { font-size: 9px; min-height: 14px; line-height: 14px; padding: 0 1px; color: var(--text-primary); }
-/* Single rule for the per-track input picker: fits the 4-button span, ellipsis on long device names. */
-.track-header-controls .track-input-select { grid-column: 2 / -1; grid-row: 2; box-sizing: border-box; width: 100%; min-width: 0; height: 18px; padding: 0 2px; border: 0; background: transparent; color: var(--text-secondary); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.track-header-title strong { font-size: 13px; }
-.track-header-title small { font-size: 9px; }
-.track-context-menu button { font-size: 12px; min-height: 28px; }
+.track-header .knob-control.small .knob-value { font-size: var(--font-2xs); min-height: 14px; line-height: 14px; padding: 0 1px; color: var(--text-primary); }
+/* 入力先はボタン4個分を使い、長いデバイス名だけを省略する。 */
+.track-header .track-channel-controls-header .track-input-select { grid-column: 3 / -1; grid-row: 2; box-sizing: border-box; width: 100%; min-width: 0; height: 18px; padding: 0 2px; border: 0; background: transparent; color: var(--text-secondary); font-size: var(--font-2xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track-header-title strong { font-size: var(--font-md); }
+.track-header-title small { font-size: var(--font-2xs); }
+.track-context-menu button { font-size: var(--font-sm); min-height: var(--control-h-md); }
 .track-context-menu .track-menu-divider { margin: 4px 2px; border: 0; border-top: 1px solid var(--line); }
 .track-context-menu .track-delete-item:hover:not(:disabled) { background: var(--danger-soft); }
 
@@ -61,35 +59,35 @@
 
 /* ---- Mixer strip: dial + M/S in a left column, fader with its scale on the right ---- */
 .mixer-strips .channel-strip { flex-basis: 150px; grid-template-columns: 58px minmax(0, 1fr); grid-template-rows: 18px 64px minmax(60px, 1fr) auto; column-gap: 6px; padding-inline: 6px; }
-.mixer-strips .channel-strip > strong { font-size: 13px; line-height: 18px; min-height: 18px; }
+.mixer-strips .channel-strip > strong { font-size: var(--font-md); line-height: 18px; min-height: 18px; }
 .mixer-strips .channel-strip > .knob-control { grid-column: 1; grid-row: 3; align-self: start; min-width: 0; width: 100%; }
 .mixer-strips .channel-strip > .knob-control .knob-body { width: 36px; height: 36px; }
-.mixer-strips .channel-strip > .knob-control .knob-value { font-size: 11px; }
+.mixer-strips .channel-strip > .knob-control .knob-value { font-size: var(--font-xs); }
 .mixer-strips .channel-strip > .channel-fader { grid-column: 2; grid-row: 3; justify-self: end; gap: 6px; }
 .mixer-strips .channel-strip > .channel-buttons { grid-column: 1; grid-row: 3; align-self: end; display: flex; gap: 4px; justify-content: flex-start; }
-.dock-content .mixer-strips .channel-buttons > button { min-width: 26px; width: 26px; height: 26px; min-height: 26px; padding: 0; font-size: 12px; font-weight: 600; }
+.dock-content .mixer-strips .channel-buttons > button { min-width: 26px; width: 26px; height: 26px; min-height: 26px; padding: 0; font-size: var(--font-sm); font-weight: 600; }
 .mixer-strips .channel-buttons > button.active { background: var(--accent); color: var(--surface-1); border-color: var(--accent); }
 .mixer-strips .fader-control { grid-template-columns: 26px 30px; }
 .mixer-strips .fader-scale i { right: 4px; line-height: 1; }
-.dock-content .mixer-strips .fader-scale i { font-size: 10px; }
-.dock-content .mixer-strips .fader-value { min-height: 18px; height: 18px; line-height: 18px; padding: 0; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.dock-content .mixer-strips .fader-scale i { font-size: var(--font-2xs); }
+.dock-content .mixer-strips .fader-value { min-height: 18px; height: 18px; line-height: 18px; padding: 0; font-size: var(--font-sm); font-variant-numeric: tabular-nums; color: var(--text-primary); }
 .mixer-strips .peak-meter.vertical { width: 12px; }
-.mixer-strips .mixer-routing { grid-row: 4; font-size: 12px; }
-.mixer-strips .channel-strip .channel-strip-inserts { height: 64px; min-height: 64px; font-size: 10px; }
+.mixer-strips .mixer-routing { grid-row: 4; font-size: var(--font-sm); }
+.mixer-strips .channel-strip .channel-strip-inserts { height: 64px; min-height: 64px; font-size: var(--font-2xs); }
 .mixer-strips .channel-strip-inserts * { font-size: inherit; }
 .mixer-strips .channel-strip.master-strip { min-width: 420px; }
 
-.browser-target-hint { margin: 4px 0; font-size: 11px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.browser-target-hint { margin: 4px 0; font-size: var(--font-xs); line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
 .song-map-shell .track-headers .add-track-row { display: flex; flex-wrap: wrap; height: auto; min-height: 64px; }
 .song-map-shell .track-headers .add-track-row button { flex: 1 1 64px; min-width: 0; min-height: 30px; height: auto; padding: 5px; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .transport-metronome.active { color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .dock-content > .device-dock-container { flex: 0 0 auto; border-top: 1px solid var(--line); }
 .dock-content > .mixer-strips { flex: 1 0 240px; }
-.history-entry-details { color: var(--text-secondary); font-size: 11px; }
+.history-entry-details { color: var(--text-secondary); font-size: var(--font-xs); }
 .history-entry-details summary { cursor: pointer; }
 .history-entry-details p { margin-block: 6px; }
 .startup-brand { font-size: 32px; font-weight: 600; letter-spacing: -.04em; margin: 4px 0 12px; }
 .startup-loading-card .progress-bar { display: block; width: 100%; margin: 16px 0; }
 
-.instrument-destination { display: grid; gap: 5px; font-size: 11px; margin-block: 8px; }
+.instrument-destination { display: grid; gap: 5px; font-size: var(--font-xs); margin-block: 8px; }
 .instrument-destination select { width: 100%; min-width: 0; }

@@ -29,12 +29,12 @@
 }
 .device-add-controls { display: flex; flex-direction: column; gap: 6px; flex: 0 0 104px; min-width: 104px; align-self: flex-start; }
 .device-add-controls > .effect-add { min-width: 0; }
-.device-add-controls > .effect-add > button { width: 100%; min-height: 30px; padding: 4px 6px; font-size: 10px; }
+.device-add-controls > .effect-add > button { width: 100%; min-height: 30px; padding: 4px 6px; font-size: var(--font-2xs); }
 .real-device-chain > .effect-add > button {
   width: 100%;
   min-height: 34px;
   padding: 5px 8px;
-  font-size: 10px;
+  font-size: var(--font-2xs);
   line-height: 1.2;
 }
 .real-device-chain > .dock-empty {
@@ -59,7 +59,7 @@
 .rack-device > .gain-reduction-meter { grid-column: 1 / -1; }
 .rack-device > strong { line-height: 1.25; overflow-wrap: anywhere; }
 .rack-device .device-actions { gap: 4px; margin: 3px 0; flex-wrap: wrap; }
-.rack-device .device-actions button { min-height: 24px; padding: 3px 6px; font-size: 9px; }
+.rack-device .device-actions button { min-height: 24px; padding: 3px 6px; font-size: var(--font-2xs); }
 .rack-device > button { min-height: 26px; margin: 2px 0; }
 .rack-device .plugin-health { margin: 2px 0; }
 .rack-device .effect-param-grid {
@@ -67,7 +67,7 @@
   gap: 5px 8px;
   margin-top: 4px;
 }
-.rack-device .effect-param-grid > label { gap: 2px; font-size: 9px; }
+.rack-device .effect-param-grid > label { gap: 2px; font-size: var(--font-2xs); }
 .rack-device .effect-param-grid input[type="range"] { height: 10px; }
 .rack-device .plugin-editor-search-row { margin: 4px 0; }
 .rack-device .synth-editor { gap: 4px; margin-top: 2px; padding: 0; }
@@ -75,11 +75,11 @@
 .real-device-chain .rack-device:has(.synth-editor) { flex-basis: 640px; min-width: 640px; max-width: 640px; }
 .rack-device .synth-controls { grid-template-columns: repeat(9, minmax(0, 1fr)); }
 .rack-device .parameter-knob { gap: 2px; }
-.rack-device .parameter-knob > span { font-size: 10px; line-height: 1.2; }
+.rack-device .parameter-knob > span { font-size: var(--font-2xs); line-height: 1.2; }
 .rack-device .parameter-knob .knob-body { width: 28px; height: 28px; }
 .rack-device .parameter-knob .knob-control { gap: 0; }
 .rack-device .parameter-knob .knob-value { min-height: 16px; line-height: 16px; }
-.rack-device .knob-value { font-size: 10px; }
+.rack-device .knob-value { font-size: var(--font-2xs); }
 .rack-device .synth-section > span, .rack-device .synth-presets > span { min-width: 0; text-transform: none; }
 .rack-device .synth-waveforms button,
 .rack-device .synth-presets button { min-height: 24px; padding: 3px 6px; }
@@ -101,7 +101,7 @@
 .mixer-strips .fader-control { height: 100%; min-height: 0; grid-template-rows: minmax(0, 1fr) 18px; }
 .mixer-strips .peak-meter.vertical { height: 100%; }
 .mixer-strips .channel-buttons { grid-column: 1 / -1; grid-row: 4; justify-content: center; }
-.mixer-routing { grid-column: 1 / -1; grid-row: 5; width: 100%; font-size: 10px; max-height: 80px; overflow: auto; }
+.mixer-routing { grid-column: 1 / -1; grid-row: 5; width: 100%; font-size: var(--font-2xs); max-height: 80px; overflow: auto; }
 .mixer-routing summary { cursor: pointer; padding: 3px; }
 .mixer-routing:not([open]) > :not(summary) { display: none; }
 .mixer-routing .mixer-sends { margin-top: 2px; padding-top: 2px; }
@@ -125,14 +125,14 @@
 .device-card.dragging { opacity: 0.4; }
 .device-card.drop-target { outline: 2px dashed var(--accent, var(--info)); outline-offset: 2px; }
 .device-card-badges { display: flex; gap: 4px; flex-wrap: wrap; }
-.device-card .device-badge { position: static; font-size: 10px; line-height: 16px; padding: 0 6px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
-.device-card .device-card-actions > button { font-size: 12px; min-height: 28px; padding: 2px 6px; }
-.device-card-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-card .device-badge { position: static; font-size: var(--font-2xs); line-height: 16px; padding: 0 6px; border-radius: var(--radius-md); background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
+.device-card .device-card-actions > button { font-size: var(--font-sm); min-height: 28px; padding: 2px 6px; }
+.device-card-name { font-size: var(--font-body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-card-actions { display: flex; gap: 4px; }
 .rack-device .device-card-actions > button { width: auto; flex: 1; }
 .device-card-actions.secondary > button { flex: 1 1 0; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .device-move-left svg { transform: rotate(180deg); }
-.device-chain-empty { align-self: center; color: var(--text-secondary); font-size: 11px; padding: 0 8px; }
+.device-chain-empty { align-self: center; color: var(--text-secondary); font-size: var(--font-xs); padding: 0 8px; }
 
 .device-chain-wrap { container-type: size; display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; height: 100%; box-sizing: border-box; }
 .device-chain-wrap > .real-device-chain { flex: 1 1 auto; height: auto; min-height: 0; align-items: stretch; padding: 10px; gap: 6px; overflow-y: hidden; }
@@ -141,18 +141,18 @@
 .real-device-chain .rack-device.device-card { flex: 0 0 200px; width: 200px; max-height: none; overflow: hidden; }
 .device-card-status { display: flex; flex-direction: column; gap: 4px; min-height: 0; }
 .device-card-status:empty { display: none; }
-.device-card .device-card-body { flex: 1 1 auto; min-height: 44px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 8px; width: 100%; border: 1px dashed var(--line); border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); cursor: pointer; }
+.device-card .device-card-body { flex: 1 1 auto; min-height: 44px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 8px; width: 100%; border: 1px dashed var(--line); border-radius: var(--radius-md); background: var(--surface-2); color: var(--text-secondary); cursor: pointer; }
 .device-card .device-card-body:hover:not(:disabled) { color: var(--text-primary); border-color: var(--accent, var(--info)); }
-.device-card-open { font-size: 12px; font-weight: 650; color: var(--text-primary); }
-.device-card-hint { font-size: 10px; text-align: center; line-height: 1.3; opacity: .8; }
+.device-card-open { font-size: var(--font-sm); font-weight: 650; color: var(--text-primary); }
+.device-card-hint { font-size: var(--font-2xs); text-align: center; line-height: 1.3; opacity: .8; }
 .device-card-actions:not(.secondary) > button { flex: 1; }
-.device-chain-wrap .device-add-controls { flex: 0 0 150px; min-width: 150px; align-self: stretch; justify-content: center; align-items: stretch; gap: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: 8px; box-sizing: border-box; }
-.device-chain-wrap .device-add-controls > .effect-add > button { min-height: 40px; font-size: 12px; }
+.device-chain-wrap .device-add-controls { flex: 0 0 150px; min-width: 150px; align-self: stretch; justify-content: center; align-items: stretch; gap: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: var(--radius-md); box-sizing: border-box; }
+.device-chain-wrap .device-add-controls > .effect-add > button { min-height: 40px; font-size: var(--font-sm); }
 .device-chain-wrap .device-chain-empty { align-self: center; }
 @container (max-height: 270px) {
   .device-card-hint, .device-card-glyph { display: none; } /* keep .device-card-status: it holds the Retry action for unhealthy plug-ins */
   .real-device-chain .rack-device.device-card { gap: 4px; padding: 8px; }
-  .device-card-name { font-size: 13px; }
+  .device-card-name { font-size: var(--font-md); }
   .device-card .device-card-body { min-height: 28px; }
 }
 @container (max-height: 140px) { .device-card .device-card-body { display: none; } }
