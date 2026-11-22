@@ -501,6 +501,9 @@ pub struct DesktopStateView {
     pub sends: Vec<float_core::SendRoute>,
     /// Project-level markers.
     pub markers: Vec<float_core::Marker>,
+    /// Key signatures and chord track.
+    #[serde(default)]
+    pub harmony: float_core::Harmony,
     /// Newest-first applied User/AI history for this session (undoable).
     pub history: Vec<HistoryEntryView>,
     /// Newest-first audit entries recorded before this session (not undoable).
@@ -1393,6 +1396,7 @@ impl DesktopFacade {
             track_groups: snapshot.project().track_groups().to_vec(),
             sends: snapshot.project().mixer().sends().to_vec(),
             markers: snapshot.project().markers().to_vec(),
+            harmony: snapshot.project().harmony().clone(),
             history,
             prior_history: Arc::clone(&self.prior_history),
             prior_history_truncated: self.prior_history_truncated,

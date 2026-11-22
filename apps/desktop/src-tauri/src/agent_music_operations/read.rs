@@ -131,6 +131,41 @@ fn project_summary(project: &Project, sounds: &SoundCatalog) -> Value {
             json!({"marker_id": marker.id, "name": marker.name, "bar": grid.locate(tick).bar, "start_tick": tick, "position": marker.position})
         })
         .collect();
+    let harmony = project.harmony();
+    let key_signatures: Vec<Value> = harmony
+        .key_signatures
+        .iter()
+        .map(|key| {
+            let tick = key.position.get();
+            json!({
+                "key_id": key.id,
+                "name": key_signature_label(key),
+                "bar": grid.locate(tick).bar,
+                "start_tick": tick,
+                "tonic": key.tonic,
+                "mode": key.mode,
+            })
+        })
+        .collect();
+    // Cap the chord list so a long song does not flood the model context.
+    const MAX_SUMMARY_CHORDS: usize = 128;
+    let chords: Vec<Value> = harmony
+        .chords
+        .iter()
+        .take(MAX_SUMMARY_CHORDS)
+        .map(|chord| {
+            let tick = chord.start.get();
+            let flats = harmony.key_at(tick).is_some_and(|key| key.prefers_flats());
+            json!({
+                "chord_id": chord.id,
+                "name": chord.symbol.name(flats),
+                "bar": grid.locate(tick).bar,
+                "start_tick": tick,
+                "length_ticks": chord.length.get(),
+                "symbol": chord.symbol,
+            })
+        })
+        .collect();
     let mut track_values = Vec::new();
     let mut lines = Vec::new();
     for track in project.tracks() {
@@ -246,15 +281,68 @@ fn project_summary(project: &Project, sounds: &SoundCatalog) -> Value {
         },
         lines.join("\n"),
     );
+    let text = if harmony.is_empty() {
+        text
+    } else {
+        let keys = key_signatures
+            .iter()
+            .map(|k| format!("{} (bar {})", k["name"].as_str().unwrap_or(""), k["bar"]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let progression = chords
+            .iter()
+            .map(|c| format!("{}@{}", c["name"].as_str().unwrap_or(""), c["bar"]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "{text}\nHarmony: key {}; chord track ({} chord(s)): {}",
+            if keys.is_empty() {
+                "unset".to_owned()
+            } else {
+                keys
+            },
+            harmony.chords.len(),
+            if progression.is_empty() {
+                "empty".to_owned()
+            } else {
+                progression
+            },
+        )
+    };
     json!({
         "text": text,
         "tempo": tempo_changes,
         "meter": meter_changes,
         "length_bars": length_bars,
         "markers": markers,
+        "key_signatures": key_signatures,
+        "chords": chords,
+        "chord_count": harmony.chords.len(),
         "track_count": project.tracks().len(),
         "tracks": track_values,
     })
+}
+
+/// Human-readable key name such as `A minor` or `D dorian`.
+fn key_signature_label(key: &float_core::KeySignature) -> String {
+    let tonic = float_core::pitch_class_name(key.tonic, key.prefers_flats());
+    let mode = match key.mode {
+        float_core::ScaleMode::Major => "major",
+        float_core::ScaleMode::NaturalMinor => "minor",
+        float_core::ScaleMode::HarmonicMinor => "harmonic minor",
+        float_core::ScaleMode::MelodicMinor => "melodic minor",
+        float_core::ScaleMode::Dorian => "dorian",
+        float_core::ScaleMode::Phrygian => "phrygian",
+        float_core::ScaleMode::Lydian => "lydian",
+        float_core::ScaleMode::Mixolydian => "mixolydian",
+        float_core::ScaleMode::Locrian => "locrian",
+        float_core::ScaleMode::MajorPentatonic => "major pentatonic",
+        float_core::ScaleMode::MinorPentatonic => "minor pentatonic",
+        float_core::ScaleMode::Blues => "blues",
+        float_core::ScaleMode::WholeTone => "whole tone",
+        float_core::ScaleMode::Chromatic => "chromatic",
+    };
+    format!("{tonic} {mode}")
 }
 
 fn inspect_track(project: &Project, sounds: &SoundCatalog, args: TrackArgs) -> ToolResult<Value> {
