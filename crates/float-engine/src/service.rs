@@ -170,6 +170,13 @@ fn commands_are_metadata_only(commands: &[Command]) -> bool {
                     | Command::MoveMarker(_)
                     | Command::RenameMarker(_)
                     | Command::DeleteMarker(_)
+                    // Harmony is reference metadata; it never changes rendered audio.
+                    // ConformNotes edits notes and therefore is not listed here.
+                    | Command::UpsertChord(_)
+                    | Command::DeleteChord(_)
+                    | Command::ReplaceChords(_)
+                    | Command::UpsertKeySignature(_)
+                    | Command::DeleteKeySignature(_)
             )
         })
 }

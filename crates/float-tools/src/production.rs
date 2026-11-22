@@ -958,6 +958,8 @@ fn diff_target_key(target: DiffTarget) -> Option<String> {
         DiffTarget::Marker(id) => ("marker", id.as_uuid()),
         DiffTarget::TempoChange(id) => ("tempo_change", id.as_uuid()),
         DiffTarget::MeterChange(id) => ("meter_change", id.as_uuid()),
+        DiffTarget::Chord(id) => ("chord", id.as_uuid()),
+        DiffTarget::KeySignature(id) => ("key_signature", id.as_uuid()),
         DiffTarget::Project | DiffTarget::AutomationPoint { .. } => return None,
     };
     Some(format!("{kind}:{id}"))

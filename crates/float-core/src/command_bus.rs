@@ -1185,6 +1185,17 @@ fn inverse_history_kinds(commands: &[Command], diff: &StructuredDiff) -> Vec<Com
         matches!(change.before, Some(crate::DiffValue::SendRoute(_)))
             || matches!(change.after, Some(crate::DiffValue::SendRoute(_)))
     });
+    // Harmony upserts are matched to their own diff entry by target ID, in order.
+    let mut harmony_used = vec![false; diff.changes().len()];
+    let mut harmony_created = |target: crate::DiffTarget| -> bool {
+        for (index, change) in diff.changes().iter().enumerate() {
+            if !harmony_used[index] && change.target == target {
+                harmony_used[index] = true;
+                return change.before.is_none();
+            }
+        }
+        false
+    };
 
     commands
         .iter()
@@ -1200,6 +1211,22 @@ fn inverse_history_kinds(commands: &[Command], diff: &StructuredDiff) -> Vec<Com
                         CommandKind::RemoveSend
                     }
                     _ => CommandKind::UpsertSend,
+                };
+            }
+            // An upsert that created its entity reverses to a deletion; an update
+            // reverses to another upsert of the previous value.
+            if let Command::UpsertChord(upsert) = command {
+                return if harmony_created(crate::DiffTarget::Chord(upsert.chord.id)) {
+                    CommandKind::DeleteChord
+                } else {
+                    CommandKind::UpsertChord
+                };
+            }
+            if let Command::UpsertKeySignature(upsert) = command {
+                return if harmony_created(crate::DiffTarget::KeySignature(upsert.key.id)) {
+                    CommandKind::DeleteKeySignature
+                } else {
+                    CommandKind::UpsertKeySignature
                 };
             }
             inverse_history_kind(command.kind())
@@ -1235,6 +1262,8 @@ fn inverse_history_kind(kind: CommandKind) -> CommandKind {
         CommandKind::RemoveEffect => CommandKind::InsertEffect,
         CommandKind::AddMarker => CommandKind::DeleteMarker,
         CommandKind::DeleteMarker => CommandKind::AddMarker,
+        CommandKind::DeleteChord => CommandKind::UpsertChord,
+        CommandKind::DeleteKeySignature => CommandKind::UpsertKeySignature,
         other => other,
     }
 }

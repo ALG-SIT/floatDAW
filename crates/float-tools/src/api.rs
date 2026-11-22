@@ -5592,7 +5592,9 @@ fn summarize_plan_scope(diff: &StructuredDiff) -> String {
             | float_core::DiffTarget::AutomationPoint { .. }
             | float_core::DiffTarget::Marker(_)
             | float_core::DiffTarget::TempoChange(_)
-            | float_core::DiffTarget::MeterChange(_) => project = true,
+            | float_core::DiffTarget::MeterChange(_)
+            | float_core::DiffTarget::Chord(_)
+            | float_core::DiffTarget::KeySignature(_) => project = true,
         }
     }
     let mut parts = Vec::new();

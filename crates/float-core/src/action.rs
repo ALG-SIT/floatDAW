@@ -262,6 +262,12 @@ fn command_label(kind: CommandKind) -> &'static str {
         MoveMarker => "Move marker",
         RenameMarker => "Rename marker",
         DeleteMarker => "Delete marker",
+        UpsertChord => "Edit chord",
+        DeleteChord => "Delete chord",
+        ReplaceChords => "Replace chords",
+        UpsertKeySignature => "Edit key signature",
+        DeleteKeySignature => "Delete key signature",
+        ConformNotes => "Conform notes to harmony",
         QuantizeNotes => "Quantize notes",
         TransposeNotes => "Transpose notes",
         HumanizeNotes => "Humanize notes",
@@ -292,7 +298,12 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | AddMarker
         | MoveMarker
         | RenameMarker
-        | DeleteMarker => ActionScope::Project,
+        | DeleteMarker
+        | UpsertChord
+        | DeleteChord
+        | ReplaceChords
+        | UpsertKeySignature
+        | DeleteKeySignature => ActionScope::Project,
         CreateTrackGroup | UngroupTracks | SetTrackGroupCollapsed | DuplicateTracks => {
             ActionScope::Selection
         }
@@ -304,7 +315,7 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | DeleteNotes | MoveNotes | ResizeNotes | SetNoteVelocity | AddMidiEvents
         | DeleteMidiEvents | MoveMidiEvents | SetMidiEventValue | DuplicateClip | SetClipMuted
         | SetClipColor | QuantizeNotes | TransposeNotes | HumanizeNotes | LegatoNotes
-        | SetClipReversed => ActionScope::Clip,
+        | SetClipReversed | ConformNotes => ActionScope::Clip,
         InsertEffect
         | RemoveEffect
         | SetEffectParam
