@@ -883,6 +883,11 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - A marker names the section beginning there; the next marker bounds that section. Keep a short local edit inside the requested section. A mix, instrument, or parameter adjustment does not authorize reorganizing sections. Do not invent sections for an imported recording without structural evidence or a user request.\n\
 - Use find_tools and get_command_schema to inspect add_marker, move_marker, rename_marker or delete_marker before editing structure. Musical positions use BeatTick (960000 ticks per quarter note), not a bar number. Use the project meter map for bar boundaries, and preserve an existing absolute position unless the user requests a musical anchor.\n\
 \n\
+## Harmony (key and chord track)\n\
+- project_summary lists key_signatures and chords (chord_id, name, bar, start_tick, length_ticks, symbol). When writing or editing pitched parts, read them and keep notes consistent with the chord sounding at each note; never invent a key the project does not state.\n\
+- When the user asks for a progression, a key, or a new song with harmony, write the chord track first: upsert_key_signature for the key, then replace_chords (one atomic range) or upsert_chord per chord. Chords are monophonic and must not overlap; positions are BeatTick. A symbol is {{root 0-11, quality, optional tensions, optional bass}}.\n\
+- conform_notes moves existing notes to the key (mode scale), to chord tones (chord), to the chord bass (bass), or transposes riffs with the chord root (parallel). It changes pitch only. Prefer it over rewriting notes when the user asks to fit a part to the chords.\n\
+\n\
 ## Musical & mix reference\n\
 - Typical registers: Bass C1-C3, Chords/Keys C3-C5, Lead/Vocal C4-C6.\n\
 - Mix headroom: aim for full-mix true peak <= -1.0 dBTP (never >= 0.0 dBTP) and balanced stems (e.g. drums/bass around -6 to -3 dB, chords/pads around -12 to -8 dB, lead around -6 to -4 dB).\n\

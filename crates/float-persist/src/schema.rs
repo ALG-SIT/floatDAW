@@ -1,16 +1,19 @@
 //! v3 §8.1 stable project JSON envelope and validated reconstruction.
 
 use float_core::{
-    AutomationLane, Clip, CreativeIntent, Db, EffectInstance, LoopRegion, Marker, MediaAsset,
-    MeterMap, MixerState, Pan, Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision,
-    SendRoute, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState, TrackOutputGroup,
+    AutomationLane, Clip, CreativeIntent, Db, EffectInstance, Harmony, LoopRegion, Marker,
+    MediaAsset, MeterMap, MixerState, Pan, Project, ProjectError, ProjectId, ProjectMeta,
+    ProjectRevision, SendRoute, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    TrackOutputGroup,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
+/// Schema before project harmony (key signatures and chord track).
+const PRE_HARMONY_SCHEMA_VERSION: u32 = 12;
 const PRE_PITCH_BEND_RANGE_SCHEMA_VERSION: u32 = 10;
 const PRE_TRACK_GROUP_SCHEMA_VERSION: u32 = 11;
 /// Schema before per-event MIDI channels and Program Change.
@@ -38,6 +41,7 @@ fn supported_schema(version: u32) -> bool {
             | PRE_PROGRAM_CHANGE_SCHEMA_VERSION
             | PRE_PITCH_BEND_RANGE_SCHEMA_VERSION
             | PRE_TRACK_GROUP_SCHEMA_VERSION
+            | PRE_HARMONY_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }
@@ -85,6 +89,9 @@ pub struct ProjectEnvelope {
     markers: Vec<Marker>,
     #[serde(default)]
     creative_intents: Vec<CreativeIntent>,
+    /// Key signatures and chord track; absent before schema 13.
+    #[serde(default, skip_serializing_if = "Harmony::is_empty")]
+    harmony: Harmony,
     #[serde(default)]
     loop_enabled: bool,
     #[serde(default)]
@@ -142,6 +149,7 @@ impl ProjectEnvelope {
             pool: project.pool().to_vec(),
             markers: project.markers().to_vec(),
             creative_intents: project.creative_intents().to_vec(),
+            harmony: project.harmony().clone(),
             loop_enabled: project.loop_region().enabled(),
             loop_start: project.loop_region().start(),
             loop_end: project.loop_region().end(),
@@ -198,7 +206,8 @@ impl ProjectEnvelope {
             self.creative_intents,
             LoopRegion::new(self.loop_enabled, self.loop_start, self.loop_end)?,
         )?
-        .with_track_groups(self.track_groups)?;
+        .with_track_groups(self.track_groups)?
+        .with_harmony(self.harmony)?;
 
         Ok(LoadedProject {
             project,

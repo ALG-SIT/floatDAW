@@ -4034,6 +4034,7 @@ mod tests {
             }],
             sends: vec![],
             markers: vec![],
+            harmony: float_core::Harmony::default(),
             history: vec![],
             prior_history: Arc::new(vec![]),
             prior_history_truncated: false,

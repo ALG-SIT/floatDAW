@@ -47,6 +47,7 @@ import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
 import { panToPercent } from "./panUnits";
 import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
+import { CHORD_LANE_HEIGHT } from "./components/ChordLane";
 
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
@@ -108,6 +109,9 @@ interface Props {
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   onToggleTempoLane?: () => void;
   renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
+  /** Chord track toggle; the lane is rendered between the ruler (and tempo lane) and the tracks. */
+  onToggleChordLane?: () => void;
+  renderChordLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
   onCreateMidiClip?: (trackId: string, sample: number) => void;
 }
 
@@ -197,8 +201,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   } = props;
 
   const tempoLaneOpen = Boolean(props.renderTempoLane);
+  const chordLaneOpen = Boolean(props.renderChordLane);
   const trackLayouts = useMemo(() => {
-    let currentTop = RULER_HEIGHT_PX + (tempoLaneOpen ? 110 : 0);
+    let currentTop = RULER_HEIGHT_PX + (tempoLaneOpen ? 110 : 0) + (chordLaneOpen ? CHORD_LANE_HEIGHT : 0);
     return tracks.map((track) => {
       const isExpanded = expandedTrackIds.has(track.track_id);
       const top = currentTop;
@@ -223,7 +228,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         lanes,
       };
     });
-  }, [tracks, expandedTrackIds, tempoLaneOpen, props.automationLaneHeights]);
+  }, [tracks, expandedTrackIds, tempoLaneOpen, chordLaneOpen, props.automationLaneHeights]);
 
   const loopDragStartRef = useRef<number | null>(null);
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
@@ -463,7 +468,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const observer = new ResizeObserver(measure);
     observer.observe(viewport);
     return () => observer.disconnect();
-  }, [tempoLaneOpen]);
+  }, [tempoLaneOpen, chordLaneOpen]);
 
   useEffect(() => {
     const liveClipIds = new Set(tracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
@@ -1186,6 +1191,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       <button onClick={fit}>{t("timeline.fit")}</button>
       <button className={followPlayhead ? "active" : ""} onClick={() => { const value = !followPlayhead; setFollowPlayhead(value); writeFollowPlayhead(value); }}>{t("timeline.follow")}</button>
       {props.onToggleTempoLane && <button type="button" aria-expanded={tempoLaneOpen} onClick={props.onToggleTempoLane} className={tempoLaneOpen ? "active" : ""}>{t("tempomap.title")}</button>}
+      {props.onToggleChordLane && <button type="button" aria-expanded={chordLaneOpen} onClick={props.onToggleChordLane} className={chordLaneOpen ? "active" : ""}>{t("chords.toggle")}</button>}
       <label className="timeline-snap">{t("timeline.snap")}<select aria-label={t("timeline.snap")} value={snapMode} onChange={event => onSnapModeChange(event.target.value as SnapMode)}>
         <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option>
         {(["1/2", "1/4", "1/8", "1/16", "1/32", "1/2t", "1/4t", "1/8t", "1/16t"] as const).map(mode => <option key={mode} value={mode}>{mode}</option>)}
@@ -1310,6 +1316,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         onDragOver={event => { event.preventDefault(); event.stopPropagation(); }}
         onDrop={event => { event.preventDefault(); event.stopPropagation(); }}>
         {props.renderTempoLane(timelineTempoViewport(view, visibleWidth, timebase))}
+      </div>}
+
+      {props.renderChordLane && <div className="timeline-chord-lane"
+        style={{ top: `calc(var(--timeline-toolbar-height) + ${RULER_HEIGHT_PX + (tempoLaneOpen ? 110 : 0)}px)`, height: CHORD_LANE_HEIGHT }}
+        onPointerDown={event => event.stopPropagation()} onPointerMove={event => event.stopPropagation()} onPointerUp={event => event.stopPropagation()}
+        onContextMenu={event => event.stopPropagation()}
+        onDragOver={event => { event.preventDefault(); event.stopPropagation(); }}
+        onDrop={event => { event.preventDefault(); event.stopPropagation(); }}>
+        {props.renderChordLane(timelineTempoViewport(view, visibleWidth, timebase))}
       </div>}
 
       <div className="timeline-region-layer" aria-hidden="true">

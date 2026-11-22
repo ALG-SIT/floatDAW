@@ -420,6 +420,77 @@ export interface MarkerDetail {
   position: ClipPlacement;
 }
 
+export type ScaleMode =
+  | "major"
+  | "natural_minor"
+  | "harmonic_minor"
+  | "melodic_minor"
+  | "dorian"
+  | "phrygian"
+  | "lydian"
+  | "mixolydian"
+  | "locrian"
+  | "major_pentatonic"
+  | "minor_pentatonic"
+  | "blues"
+  | "whole_tone"
+  | "chromatic";
+
+export type ChordQuality =
+  | "major"
+  | "minor"
+  | "diminished"
+  | "augmented"
+  | "sus2"
+  | "sus4"
+  | "power"
+  | "major6"
+  | "minor6"
+  | "dominant7"
+  | "major7"
+  | "minor7"
+  | "minor_major7"
+  | "half_diminished7"
+  | "diminished7"
+  | "augmented7"
+  | "dominant7_sus4";
+
+export type Tension = "flat9" | "nine" | "sharp9" | "eleven" | "sharp11" | "flat13" | "thirteen";
+
+export interface ChordSymbol {
+  /** Root pitch class, 0 = C … 11 = B. */
+  root: number;
+  quality: ChordQuality;
+  tensions?: Tension[];
+  /** Slash bass pitch class when it differs from the root. */
+  bass?: number | null;
+}
+
+export interface ChordEvent {
+  id: string;
+  /** Musical start tick on the project timeline. */
+  start: number;
+  /** Musical length in ticks (> 0). */
+  length: number;
+  symbol: ChordSymbol;
+}
+
+export interface KeySignature {
+  id: string;
+  /** Musical start tick; applies until the next key signature. */
+  position: number;
+  /** Tonic pitch class, 0 = C … 11 = B. */
+  tonic: number;
+  mode: ScaleMode;
+}
+
+export interface Harmony {
+  key_signatures: KeySignature[];
+  chords: ChordEvent[];
+}
+
+export type HarmonyFollowMode = "scale" | "chord" | "bass" | "parallel";
+
 export interface TempoChange {
   id: string;
   start_beat: number;
@@ -452,6 +523,8 @@ export interface DesktopState {
   track_groups?: TrackGroup[];
   sends: SendRoute[];
   markers: MarkerDetail[];
+  /** Key signatures and chord track. Older backends omit it. */
+  harmony?: Harmony;
   history: HistoryEntry[];
   /** Audit entries from `history.jsonl` recorded before this session; not undoable. */
   prior_history: PriorHistoryEntry[];
@@ -839,6 +912,35 @@ export type Command =
   | {
       kind: "set_clip_reversed";
       payload: { clip_id: string; reversed: boolean };
+    }
+  | {
+      kind: "upsert_chord";
+      payload: { chord: ChordEvent };
+    }
+  | {
+      kind: "delete_chord";
+      payload: { chord_id: string };
+    }
+  | {
+      kind: "replace_chords";
+      payload: { start: number; end: number; chords: ChordEvent[] };
+    }
+  | {
+      kind: "upsert_key_signature";
+      payload: { key: KeySignature };
+    }
+  | {
+      kind: "delete_key_signature";
+      payload: { key_id: string };
+    }
+  | {
+      kind: "conform_notes";
+      payload: {
+        clip_id: string;
+        note_ids: MidiNote[];
+        mode: HarmonyFollowMode;
+        reference_root?: number | null;
+      };
     }
   | {
       kind: "set_loop_region";

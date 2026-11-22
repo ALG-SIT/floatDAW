@@ -9,9 +9,10 @@ use uuid::Uuid;
 
 use crate::{
     AutomationLane, AutomationLaneId, AutomationLaneState, AutomationPoint, AutomationTarget,
-    AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
-    ClipPlacement, CreativeIntent, CreativeIntentId, CurveShape, Db, DurationValue, EffectInstance,
-    Fade, InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
+    AutomationTimebase, BeatTick, ChordEvent, ChordId, Clip, ClipContent, ClipExtent, ClipFades,
+    ClipId, ClipModelError, ClipPlacement, CreativeIntent, CreativeIntentId, CurveShape, Db,
+    DurationValue, EffectInstance, Fade, HarmonyFollowMode, InstanceId, IntentScope,
+    IntentStatement, KeySignature, KeySignatureId, Marker, MarkerId, MediaAsset, MediaId,
     MeterChangeId, MeterMap, MidiClipContent, MidiEvent, Note, Pan, PluginBackendKind,
     PluginBusPort, PluginId, PreferenceEvent, Project, ProjectError, SendRoute, StateBlobRef,
     StretchMode, TempoChangeId, TempoMap, TimeBase, TimeModelError, TimeSignature, Track, TrackId,
@@ -248,6 +249,15 @@ pub enum CommandError {
     /// A referenced marker did not exist.
     #[error("marker {0:?} was not found")]
     MarkerNotFound(MarkerId),
+    /// A chord ID was not found on the chord track.
+    #[error("chord not found: {0:?}")]
+    ChordNotFound(ChordId),
+    /// A key signature ID was not found.
+    #[error("key signature not found: {0:?}")]
+    KeySignatureNotFound(KeySignatureId),
+    /// A replacement chord lay outside its ReplaceChords range.
+    #[error("chord {0:?} lies outside the replaced range")]
+    ChordOutsideRange(ChordId),
     /// A marker identifier was already present.
     #[error("marker {0:?} already exists")]
     DuplicateMarker(MarkerId),
@@ -595,6 +605,18 @@ pub enum CommandKind {
     LegatoNotes,
     /// Set a clip reversed.
     SetClipReversed,
+    /// Add or replace one chord event on the chord track.
+    UpsertChord,
+    /// Delete one chord event.
+    DeleteChord,
+    /// Replace every chord overlapping a musical range with a new progression.
+    ReplaceChords,
+    /// Add or replace one key signature.
+    UpsertKeySignature,
+    /// Delete one key signature.
+    DeleteKeySignature,
+    /// Conform MIDI notes to the project key or chord track.
+    ConformNotes,
 }
 
 /// v3 §3.3: complete command-kind catalog for capability enumeration.
@@ -671,6 +693,12 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::HumanizeNotes,
     CommandKind::LegatoNotes,
     CommandKind::SetClipReversed,
+    CommandKind::UpsertChord,
+    CommandKind::DeleteChord,
+    CommandKind::ReplaceChords,
+    CommandKind::UpsertKeySignature,
+    CommandKind::DeleteKeySignature,
+    CommandKind::ConformNotes,
 ];
 
 /// v3 §3.3: whether a command may be exposed or applied.
@@ -742,7 +770,10 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
         | CommandKind::RemoveEffect
         | CommandKind::ClearAutomation
         | CommandKind::DeleteAutomationPoint
-        | CommandKind::RemoveSend => PermissionClass::Destructive,
+        | CommandKind::RemoveSend
+        | CommandKind::DeleteChord
+        | CommandKind::ReplaceChords
+        | CommandKind::DeleteKeySignature => PermissionClass::Destructive,
         _ => PermissionClass::Safe,
     };
     CommandCapability {
@@ -1572,6 +1603,70 @@ pub struct SetClipReversed {
     pub reversed: bool,
 }
 
+/// Add a chord event, or replace the event with the same ID (move, resize or re-spell).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpsertChord {
+    /// Complete chord event. Must not overlap another chord on the chord track.
+    pub chord: ChordEvent,
+}
+
+/// Delete one chord event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteChord {
+    /// ID of the chord to delete.
+    pub chord_id: ChordId,
+}
+
+/// Replace a musical range of the chord track with a new progression.
+///
+/// Every existing chord that overlaps `[start, end)` is removed, then `chords` are
+/// inserted. Each new chord must lie within the range. Existing chords that only partly
+/// overlap the range are removed whole, so callers that want to keep their outer parts
+/// should re-insert them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplaceChords {
+    /// Inclusive musical range start.
+    #[schemars(with = "i64", range(min = 0))]
+    pub start: BeatTick,
+    /// Exclusive musical range end.
+    #[schemars(with = "i64", range(min = 1))]
+    pub end: BeatTick,
+    /// New chord events, each inside the range and non-overlapping.
+    pub chords: Vec<ChordEvent>,
+}
+
+/// Add a key signature, or replace the one with the same ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpsertKeySignature {
+    /// Complete key signature. Its position must be unique.
+    pub key: KeySignature,
+}
+
+/// Delete one key signature.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteKeySignature {
+    /// ID of the key signature to delete.
+    pub key_id: KeySignatureId,
+}
+
+/// Conform MIDI notes to the project harmony (key signatures and chord track).
+///
+/// Each note is evaluated at its absolute timeline position. Notes with no applicable
+/// harmony are left unchanged. Timing, length and velocity never change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConformNotes {
+    /// Clip ID containing the notes.
+    pub clip_id: ClipId,
+    /// Notes to conform, by exact value.
+    pub note_ids: Vec<Note>,
+    /// Conforming rule.
+    pub mode: HarmonyFollowMode,
+    /// Root the material was written over, used by `parallel`. Defaults to the key tonic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 11))]
+    pub reference_root: Option<u8>,
+}
+
 /// v3 §3.2: the shared human/AI editing language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -1720,6 +1815,18 @@ pub enum Command {
     LegatoNotes(LegatoNotes),
     /// Set a clip reversed.
     SetClipReversed(SetClipReversed),
+    /// Add or replace one chord event.
+    UpsertChord(UpsertChord),
+    /// Delete one chord event.
+    DeleteChord(DeleteChord),
+    /// Replace a range of the chord track.
+    ReplaceChords(ReplaceChords),
+    /// Add or replace one key signature.
+    UpsertKeySignature(UpsertKeySignature),
+    /// Delete one key signature.
+    DeleteKeySignature(DeleteKeySignature),
+    /// Conform MIDI notes to the project harmony.
+    ConformNotes(ConformNotes),
 }
 
 #[allow(dead_code)]
@@ -1800,6 +1907,12 @@ enum PublishedCommandSchema {
     HumanizeNotes(HumanizeNotes),
     LegatoNotes(LegatoNotes),
     SetClipReversed(SetClipReversed),
+    UpsertChord(UpsertChord),
+    DeleteChord(DeleteChord),
+    ReplaceChords(ReplaceChords),
+    UpsertKeySignature(UpsertKeySignature),
+    DeleteKeySignature(DeleteKeySignature),
+    ConformNotes(ConformNotes),
 }
 
 impl JsonSchema for Command {
@@ -1867,6 +1980,10 @@ pub enum DiffTarget {
     TempoChange(TempoChangeId),
     /// One positioned meter change.
     MeterChange(MeterChangeId),
+    /// One chord event on the chord track.
+    Chord(ChordId),
+    /// One key signature.
+    KeySignature(KeySignatureId),
 }
 
 /// v3 §3.2: structured edit operation.
@@ -1946,6 +2063,10 @@ pub enum DiffValue {
     CreativeIntent(CreativeIntent),
     /// One marker.
     Marker(Marker),
+    /// One chord event.
+    Chord(ChordEvent),
+    /// One key signature.
+    KeySignature(KeySignature),
 }
 
 /// v3 §3.2 / v3.3 §2: one structured target operation and before/after pair.
@@ -2211,6 +2332,12 @@ impl_command!(TransposeNotes, TransposeNotes, TransposeNotes);
 impl_command!(HumanizeNotes, HumanizeNotes, HumanizeNotes);
 impl_command!(LegatoNotes, LegatoNotes, LegatoNotes);
 impl_command!(SetClipReversed, SetClipReversed, SetClipReversed);
+impl_command!(UpsertChord, UpsertChord, UpsertChord);
+impl_command!(DeleteChord, DeleteChord, DeleteChord);
+impl_command!(ReplaceChords, ReplaceChords, ReplaceChords);
+impl_command!(UpsertKeySignature, UpsertKeySignature, UpsertKeySignature);
+impl_command!(DeleteKeySignature, DeleteKeySignature, DeleteKeySignature);
+impl_command!(ConformNotes, ConformNotes, ConformNotes);
 
 pub(crate) fn ensure_available(command: &Command, proposing: bool) -> Result<(), CommandError> {
     let capability = command_capability(command.kind());
@@ -3007,6 +3134,64 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .ok_or(CommandError::ClipNotFound(command.clip_id))?;
             clip.reversed = command.reversed;
         }
+        Command::UpsertChord(command) => {
+            let harmony = project.harmony_mut();
+            harmony.chords.retain(|chord| chord.id != command.chord.id);
+            harmony.chords.push(command.chord.clone());
+            harmony.sort();
+        }
+        Command::DeleteChord(command) => {
+            let harmony = project.harmony_mut();
+            let before = harmony.chords.len();
+            harmony.chords.retain(|chord| chord.id != command.chord_id);
+            if harmony.chords.len() == before {
+                return Err(CommandError::ChordNotFound(command.chord_id));
+            }
+        }
+        Command::ReplaceChords(command) => {
+            let (start, end) = (command.start.get(), command.end.get());
+            let harmony = project.harmony_mut();
+            harmony
+                .chords
+                .retain(|chord| !(chord.start.get() < end && start < chord.end()));
+            harmony.chords.extend(command.chords.iter().cloned());
+            harmony.sort();
+        }
+        Command::UpsertKeySignature(command) => {
+            let harmony = project.harmony_mut();
+            harmony
+                .key_signatures
+                .retain(|key| key.id != command.key.id);
+            harmony.key_signatures.push(command.key);
+            harmony.sort();
+        }
+        Command::DeleteKeySignature(command) => {
+            let harmony = project.harmony_mut();
+            let before = harmony.key_signatures.len();
+            harmony
+                .key_signatures
+                .retain(|key| key.id != command.key_id);
+            if harmony.key_signatures.len() == before {
+                return Err(CommandError::KeySignatureNotFound(command.key_id));
+            }
+        }
+        Command::ConformNotes(command) => {
+            let (clip_start, local_start) = midi_clip_origin(project, command.clip_id)?;
+            let harmony = project.harmony().clone();
+            replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
+                let tick = clip_start
+                    .saturating_add(note.start.get())
+                    .saturating_sub(local_start);
+                note.key = crate::conform_key(
+                    &harmony,
+                    note.key,
+                    tick,
+                    command.mode,
+                    command.reference_root,
+                );
+                Some(note)
+            })?;
+        }
     }
     project.validate()?;
     Ok(())
@@ -3274,6 +3459,44 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             validate_notes(&command.note_ids)?;
         }
         Command::SetClipReversed(_) => {}
+        Command::UpsertChord(command) => {
+            command.chord.validate().map_err(ProjectError::from)?;
+        }
+        Command::DeleteChord(_) | Command::DeleteKeySignature(_) => {}
+        Command::ReplaceChords(command) => {
+            if command.start >= command.end {
+                return Err(ProjectError::from(crate::HarmonyError::InvalidRange).into());
+            }
+            for chord in &command.chords {
+                chord.validate().map_err(ProjectError::from)?;
+                if chord.start < command.start || chord.end() > command.end.get() {
+                    return Err(CommandError::ChordOutsideRange(chord.id));
+                }
+            }
+            crate::Harmony {
+                key_signatures: Vec::new(),
+                chords: command.chords.clone(),
+            }
+            .validate()
+            .map_err(ProjectError::from)?;
+        }
+        Command::UpsertKeySignature(command) => {
+            crate::Harmony {
+                key_signatures: vec![command.key],
+                chords: Vec::new(),
+            }
+            .validate()
+            .map_err(ProjectError::from)?;
+        }
+        Command::ConformNotes(command) => {
+            validate_notes(&command.note_ids)?;
+            if command.reference_root.is_some_and(|root| root > 11) {
+                return Err(ProjectError::from(crate::HarmonyError::InvalidPitchClass(
+                    command.reference_root.unwrap_or_default(),
+                ))
+                .into());
+            }
+        }
     }
     Ok(())
 }
@@ -3850,8 +4073,64 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 });
             }
         }
+        Command::UpsertChord(_) | Command::ReplaceChords(_) | Command::UpsertKeySignature(_) => {}
+        Command::DeleteChord(command) => {
+            if !project
+                .harmony()
+                .chords
+                .iter()
+                .any(|chord| chord.id == command.chord_id)
+            {
+                return Err(CommandError::ChordNotFound(command.chord_id));
+            }
+        }
+        Command::DeleteKeySignature(command) => {
+            if !project
+                .harmony()
+                .key_signatures
+                .iter()
+                .any(|key| key.id == command.key_id)
+            {
+                return Err(CommandError::KeySignatureNotFound(command.key_id));
+            }
+        }
+        Command::ConformNotes(command) => {
+            midi_clip_origin(project, command.clip_id)?;
+            ensure_notes_exist(project, command.clip_id, &command.note_ids)?;
+        }
     }
     Ok(())
+}
+
+fn chord_value(project: &Project, id: ChordId) -> Option<DiffValue> {
+    project
+        .harmony()
+        .chords
+        .iter()
+        .find(|chord| chord.id == id)
+        .cloned()
+        .map(DiffValue::Chord)
+}
+
+fn key_signature_value(project: &Project, id: KeySignatureId) -> Option<DiffValue> {
+    project
+        .harmony()
+        .key_signatures
+        .iter()
+        .find(|key| key.id == id)
+        .copied()
+        .map(DiffValue::KeySignature)
+}
+
+/// Returns a MIDI clip's musical timeline start and its content's local start offset.
+fn midi_clip_origin(project: &Project, id: ClipId) -> Result<(i64, i64), CommandError> {
+    let midi = midi_content(project, id)?;
+    let (_, clip) = require_clip(project, id)?;
+    match clip.placement {
+        ClipPlacement::Musical { start } => Ok((start.get(), midi.local_start.get())),
+        // MIDI clips are always musical; this is enforced by project validation.
+        ClipPlacement::Absolute { .. } => Err(CommandError::ClipNotFound(id)),
+    }
 }
 
 fn ensure_track_plugin_port(
@@ -4035,6 +4314,12 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::HumanizeNotes(_) => CommandKind::HumanizeNotes,
         Command::LegatoNotes(_) => CommandKind::LegatoNotes,
         Command::SetClipReversed(_) => CommandKind::SetClipReversed,
+        Command::UpsertChord(_) => CommandKind::UpsertChord,
+        Command::DeleteChord(_) => CommandKind::DeleteChord,
+        Command::ReplaceChords(_) => CommandKind::ReplaceChords,
+        Command::UpsertKeySignature(_) => CommandKind::UpsertKeySignature,
+        Command::DeleteKeySignature(_) => CommandKind::DeleteKeySignature,
+        Command::ConformNotes(_) => CommandKind::ConformNotes,
     }
 }
 
@@ -4093,6 +4378,42 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             impact: DiffImpact {
                 affected_entities: changes.len(),
                 destructive_effects: usize::from(matches!(command, Command::UngroupTracks(_))),
+            },
+            changes,
+        };
+    }
+
+    if let Command::ReplaceChords(_) = command {
+        let before_chords = &project.harmony().chords;
+        let after_chords = &after.harmony().chords;
+        let mut changes: Vec<DiffChange> = before_chords
+            .iter()
+            .filter(|chord| !after_chords.contains(chord))
+            .map(|chord| DiffChange {
+                target: DiffTarget::Chord(chord.id),
+                operation: DiffOperation::Delete,
+                before: Some(DiffValue::Chord(chord.clone())),
+                after: None,
+                quantize_error_samples: None,
+            })
+            .collect();
+        let destructive_effects = changes.len();
+        changes.extend(
+            after_chords
+                .iter()
+                .filter(|chord| !before_chords.contains(chord))
+                .map(|chord| DiffChange {
+                    target: DiffTarget::Chord(chord.id),
+                    operation: DiffOperation::Add,
+                    before: None,
+                    after: Some(DiffValue::Chord(chord.clone())),
+                    quantize_error_samples: None,
+                }),
+        );
+        return StructuredDiff {
+            impact: DiffImpact {
+                affected_entities: changes.len(),
+                destructive_effects,
             },
             changes,
         };
@@ -4698,6 +5019,57 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             after: None,
             quantize_error_samples: None,
         },
+        Command::UpsertChord(command) => {
+            let before = chord_value(project, command.chord.id);
+            DiffChange {
+                target: DiffTarget::Chord(command.chord.id),
+                operation: if before.is_some() {
+                    DiffOperation::Set
+                } else {
+                    DiffOperation::Add
+                },
+                before,
+                after: chord_value(&after, command.chord.id),
+                quantize_error_samples: None,
+            }
+        }
+        Command::DeleteChord(command) => DiffChange {
+            target: DiffTarget::Chord(command.chord_id),
+            operation: DiffOperation::Delete,
+            before: chord_value(project, command.chord_id),
+            after: None,
+            quantize_error_samples: None,
+        },
+        // Handled by the multi-change branch above; kept total for exhaustiveness.
+        Command::ReplaceChords(_) => DiffChange {
+            target: DiffTarget::Project,
+            operation: DiffOperation::Set,
+            before: None,
+            after: None,
+            quantize_error_samples: None,
+        },
+        Command::UpsertKeySignature(command) => {
+            let before = key_signature_value(project, command.key.id);
+            DiffChange {
+                target: DiffTarget::KeySignature(command.key.id),
+                operation: if before.is_some() {
+                    DiffOperation::Set
+                } else {
+                    DiffOperation::Add
+                },
+                before,
+                after: key_signature_value(&after, command.key.id),
+                quantize_error_samples: None,
+            }
+        }
+        Command::DeleteKeySignature(command) => DiffChange {
+            target: DiffTarget::KeySignature(command.key_id),
+            operation: DiffOperation::Delete,
+            before: key_signature_value(project, command.key_id),
+            after: None,
+            quantize_error_samples: None,
+        },
+        Command::ConformNotes(command) => midi_note_change(project, &after, command.clip_id),
         Command::QuantizeNotes(command) => DiffChange {
             target: DiffTarget::Clip(command.clip_id),
             operation: DiffOperation::Set,
@@ -4777,7 +5149,9 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         | Command::RemoveEffect(_)
         | Command::DeleteClip(_)
         | Command::DeleteAutomationPoint(_)
-        | Command::DeleteMarker(_) => 1,
+        | Command::DeleteMarker(_)
+        | Command::DeleteChord(_)
+        | Command::DeleteKeySignature(_) => 1,
         Command::TrimClip(command) => usize::from(duration_is_zero(command.new_length)),
         _ => 0,
     };

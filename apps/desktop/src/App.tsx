@@ -4,6 +4,9 @@ import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLa
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
+import { ChordLane } from "./components/ChordLane";
+import { voicingPitchClasses, chordBassPitchClass, emptyHarmony } from "./harmony";
+import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
@@ -239,6 +242,7 @@ import {
 } from "./importJob";
 import type {
   Batch,
+  ChordSymbol,
   ClipDetail,
   DesktopEvent,
   DesktopState,
@@ -270,7 +274,7 @@ import type {
   SendRoute,
   TransportView,
 } from "./types";
-import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, type Viewport } from "./renderer";
+import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, barPositionToTick, nearestBarTick, tickToBarPosition, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
@@ -1582,6 +1586,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [contextTab, setContextTab] = useState<"partner" | "history" | "analysis">("partner");
   const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
   const [tempoMapOpen, setTempoMapOpen] = useState(false);
+  // The chord lane opens by itself the first time a project with harmony is shown.
+  const [chordLaneOpen, setChordLaneOpen] = useState(false);
+  const chordLaneAutoOpenedRef = useRef(false);
+  const chordAuditionRef = useRef<AuditionScheduler | null>(null);
+  if (!chordAuditionRef.current) {
+    chordAuditionRef.current = new AuditionScheduler((instanceId, note, velocity) => {
+      void invoke("trigger_instrument_note", { instanceId, note, velocity }).catch(() => undefined);
+    }, 700);
+  }
+  useEffect(() => () => chordAuditionRef.current?.dispose(), []);
   const [browserOpen, setBrowserOpen] = useState(true);
   const [contextOpen, setContextOpen] = useState(false);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
@@ -2383,6 +2397,68 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       openBottomTab("piano");
     }
   }, [run]);
+
+  const harmony = ui.project?.harmony ?? emptyHarmony();
+  useEffect(() => {
+    if (chordLaneAutoOpenedRef.current || !ui.project) return;
+    chordLaneAutoOpenedRef.current = true;
+    if ((ui.project.harmony?.chords.length ?? 0) > 0 || (ui.project.harmony?.key_signatures.length ?? 0) > 0) setChordLaneOpen(true);
+  }, [ui.project]);
+  const selectedMidiClips = useMemo(
+    () => tracks.flatMap(track => track.clips).filter(clip => selectedClipIds.has(clip.clip_id) && clip.content.type === "midi"),
+    [tracks, selectedClipIds],
+  );
+  const auditionChord = useCallback((symbol: ChordSymbol) => {
+    const withInstrument = (track: TrackDetail | undefined) => track?.effects.find(effect => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;
+    const instanceId = withInstrument(tracks.find(track => track.track_id === selectedTrackId)) ?? tracks.map(withInstrument).find(Boolean);
+    if (!instanceId) return;
+    const bass = 36 + chordBassPitchClass(symbol);
+    const voices = voicingPitchClasses(symbol, 4).map(pitchClass => 60 + pitchClass);
+    for (const note of [bass, ...voices]) chordAuditionRef.current?.audition(instanceId, note, 84);
+  }, [tracks, selectedTrackId, pluginNames]);
+  const applyChordToolBatch = useCallback(async (batch: Batch | null, emptyMessage: MessageKey) => {
+    if (!batch) {
+      dispatch({ type: "error", error: t(emptyMessage) });
+      return;
+    }
+    await applyBatch(batch, "ui", undefined, ui.project?.revision);
+  }, [applyBatch, t, ui.project?.revision]);
+  const renderChordLane = (viewport: { width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => {
+    const meter = ui.project?.meter_segments ?? [];
+    const barStartAt = (tick: number) => barPositionToTick(Math.floor(tickToBarPosition(tick, meter)), meter);
+    const barLengthAt = (tick: number) => {
+      const start = barStartAt(tick);
+      return Math.max(1, barPositionToTick(Math.floor(tickToBarPosition(tick, meter)) + 1, meter) - start);
+    };
+    const snapTick = (tick: number) => {
+      const quarter = 960_000;
+      const grid: Partial<Record<SnapMode, number>> = { beat: quarter, "1/4": quarter, "1/2": 2 * quarter, "1/8": quarter / 2, "1/16": quarter / 4, "1/32": quarter / 8, "1/2t": (8 * quarter) / 6, "1/4t": (2 * quarter) / 3, "1/8t": quarter / 3, "1/16t": quarter / 6, auto: quarter };
+      if (snapMode === "bar") return nearestBarTick(tick, meter);
+      if (snapMode === "off") return Math.max(0, Math.round(tick));
+      const step = grid[snapMode] ?? quarter;
+      return Math.max(0, Math.round(tick / step) * step);
+    };
+    const selectedMidiTrack = tracks.find(track => track.track_id === selectedTrackId && track.kind === "midi") ?? null;
+    return <ChordLane {...viewport} harmony={harmony} busy={ui.busy} t={t}
+      snapTick={snapTick} barStartAt={barStartAt} barLengthAt={barLengthAt}
+      onAudition={auditionChord}
+      onUpsertChord={(chord, label) => applyBatch({ label, commands: [{ kind: "upsert_chord", payload: { chord } }] }, "ui", undefined, ui.project?.revision)}
+      onDeleteChord={id => applyBatch({ label: t("chords.cmdDelete"), commands: [{ kind: "delete_chord", payload: { chord_id: id } }] }, "ui", undefined, ui.project?.revision)}
+      onUpsertKey={(key, label) => applyBatch({ label, commands: [{ kind: "upsert_key_signature", payload: { key } }] }, "ui", undefined, ui.project?.revision)}
+      onDeleteKey={id => applyBatch({ label: t("chords.cmdDeleteKey"), commands: [{ kind: "delete_key_signature", payload: { key_id: id } }] }, "ui", undefined, ui.project?.revision)}
+      tools={[
+        { id: "detect", label: t("chords.detect"), disabled: selectedMidiClips.length === 0, run: () => void applyChordToolBatch(makeDetectChordsBatch(selectedMidiClips, harmony, t), selectedMidiClips.length ? "chords.detectNone" : "chords.noSelection") },
+        { id: "detect-key", label: t("chords.detectKey"), disabled: selectedMidiClips.length === 0, run: () => void applyChordToolBatch(makeDetectKeyBatch(selectedMidiClips, harmony, t), "chords.noSelection") },
+        { id: "to-midi", label: t("chords.toMidi"), disabled: harmony.chords.length === 0, run: () => void applyChordToolBatch(makeChordsToMidiBatch(harmony, selectedMidiTrack, t("chords.trackName"), t), "chords.noChords") },
+        ...(["scale", "chord", "bass", "parallel"] as const).map(mode => ({
+          id: `conform-${mode}`,
+          label: `${t("chords.conform")}: ${t(({ scale: "chords.conformScale", chord: "chords.conformChord", bass: "chords.conformBass", parallel: "chords.conformParallel" } as const)[mode])}`,
+          disabled: selectedMidiClips.length === 0 || (mode === "scale" ? harmony.key_signatures.length === 0 : harmony.chords.length === 0),
+          run: () => void applyChordToolBatch(makeConformBatch(selectedMidiClips, mode, t), "chords.noSelection"),
+        })),
+      ]}
+    />;
+  };
 
   const controlTransport = useCallback(async (action: "play" | "stop" | "seek") => {
     if ((action !== "stop" && isCaptureActive) || (action === "seek" && ui.project?.recording.recording)) {
@@ -4482,9 +4558,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   onAskAI={() => revealContextPanel("partner")}
                 />
               )}
-            <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}`} style={{ position: "relative" }}>
+            <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}${chordLaneOpen ? " has-chord-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
-                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{t("arrangement.tracksHeader")}</div>
+                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{chordLaneOpen && <span className="track-chord-label">{t("chords.trackName")}</span>}{t("arrangement.tracksHeader")}</div>
                 {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={tracks.findIndex(item => item.track_id === track.track_id) === tracks.length - 1}
                   groupMember={trackGroups.some(group => group.members.includes(track.track_id))}
@@ -4582,6 +4658,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
                   commands: [{ kind: "delete_tempo_change", payload: { id } }] }).then(() => {})} /> : undefined}
+              onToggleChordLane={() => setChordLaneOpen(open => !open)}
+              renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
               markers={ui.project.markers || []}
@@ -4817,6 +4895,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               snapMode={snapMode}
               onSnapModeChange={setSnapMode}
               auditionInstanceId={pianoClip.track.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id ?? null}
+              harmony={harmony}
               onAudition={(note, velocity = 96, clipId) => {
                 const owner = tracks.find(track => track.clips.some(clip => clip.clip_id === clipId)) ?? pianoClip.track;
                 const instanceId = owner.effects.find((effect) => effect.enabled && isInstrumentEffect(effect, pluginNames))?.id;

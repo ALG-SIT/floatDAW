@@ -1,10 +1,11 @@
+import { chordBassPitchClass, chordName, chordPitchClasses, keyAt, keyContains, keyPrefersFlats } from "./harmony";
 import { pianoRegionAtPoint, pianoRegionBounds, type PianoRegion } from "./pianoRegions";
 import { Icon } from "./components/Icon";
 import { velocityColor } from "./velocityColor";
 import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback, useSyncExternalStore, memo } from "react";
 import type { KeyboardEvent, MouseEvent, RefObject, SetStateAction } from "react";
 import type { CSSProperties } from "react";
-import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
+import type { Batch, ClipDetail, Harmony, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
 import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
@@ -298,6 +299,8 @@ export interface PianoRollProps {
   onSnapModeChange: (mode: SnapMode) => void;
   onAudition?: (note: number, velocity?: number, clipId?: string) => void;
   auditionInstanceId?: string | null;
+  /** Project key signatures and chord track, shown as scale and chord-tone guides. */
+  harmony?: Harmony;
 }
 
 interface PlayheadStore { sample: number; subscribers: Set<() => void> }
@@ -351,6 +354,7 @@ const PianoRollBody = memo(function PianoRollBody({
   onSnapModeChange,
   onAudition = () => undefined,
   playheadStore,
+  harmony,
 }: Omit<PianoRollProps, "playheadSample" | "onApplyBatch" | "onAudition" | "onSnapModeChange"> & {
   onApplyBatch: PianoRollProps["onApplyBatch"];
   onAudition: NonNullable<PianoRollProps["onAudition"]>;
@@ -391,6 +395,15 @@ const PianoRollBody = memo(function PianoRollBody({
   }, [clip.placement, sampleRate, tempoBpm, tempoChanges]);
   const activeOffset = multiRegion ? clipProjectStartTick : 0;
   const timelineOrigin = multiRegion ? 0 : clipProjectStartTick;
+  // Harmony guides: the key at the clip start shades out-of-scale rows; each chord tints
+  // its chord-tone rows over its own time span.
+  const scaleKey = useMemo(() => keyAt(harmony, clipProjectStartTick), [harmony, clipProjectStartTick]);
+  const guideChords = useMemo(() => {
+    const chords = harmony?.chords ?? [];
+    if (multiRegion) return chords;
+    const end = clipProjectStartTick + clipLen;
+    return chords.filter(chord => chord.start < end && chord.start + chord.length > clipProjectStartTick);
+  }, [harmony, multiRegion, clipProjectStartTick, clipLen]);
   const snapLocalTick = useCallback((tick: number, useSnap: boolean) => {
     if (!useSnap || snapMode === "off") return Math.max(0, Math.round(tick));
     if (snapMode === "bar") {
@@ -2062,7 +2075,7 @@ const PianoRollBody = memo(function PianoRollBody({
             {visibleKeys.map((key) => (
               <div
                 key={key}
-                className={`grid-lane ${isBlackKey(key) ? "black-lane" : "white-lane"}${hoverKey === key ? " hot" : ""}`}
+                className={`grid-lane ${isBlackKey(key) ? "black-lane" : "white-lane"}${hoverKey === key ? " hot" : ""}${scaleKey && !keyContains(scaleKey, key) ? " out-of-scale" : ""}${scaleKey && key % 12 === scaleKey.tonic ? " tonic" : ""}`}
                 style={{
                   height: `${zoomY}px`,
                   top: `${keyToY(key, zoomY)}px`,
@@ -2070,6 +2083,22 @@ const PianoRollBody = memo(function PianoRollBody({
                   width: "100%",
                 }}
               />
+            ))}
+            {guideChords.map((chord) => {
+              const left = tickToX(chord.start - timelineOrigin, zoomX);
+              const width = Math.max(1, tickToX(chord.length, zoomX));
+              const tones = chordPitchClasses(chord.symbol);
+              const bass = chordBassPitchClass(chord.symbol);
+              return visibleKeys.filter((key) => tones.includes(key % 12) || key % 12 === bass).map((key) => (
+                <div key={`${chord.id}-${key}`} className={`chord-tone-guide${key % 12 === bass ? " bass" : ""}`}
+                  style={{ position: "absolute", left, width, top: keyToY(key, zoomY), height: zoomY }} />
+              ));
+            })}
+            {guideChords.map((chord) => (
+              <div key={`label-${chord.id}`} className="chord-guide-label"
+                style={{ position: "absolute", left: tickToX(chord.start - timelineOrigin, zoomX), top: visibleArea.top + 2, maxWidth: Math.max(16, tickToX(chord.length, zoomX) - 4) }}>
+                {chordName(chord.symbol, keyPrefersFlats(keyAt(harmony, chord.start)))}
+              </div>
             ))}
           </div>
 

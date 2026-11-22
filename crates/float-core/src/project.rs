@@ -22,6 +22,9 @@ pub enum ProjectError {
     /// Track group structure or references are invalid.
     #[error("invalid track group")]
     InvalidTrackGroup,
+    /// Key signatures or chord events are invalid.
+    #[error(transparent)]
+    Harmony(#[from] crate::HarmonyError),
     /// The project sample rate was zero.
     #[error("project sample rate must be greater than zero")]
     ZeroSampleRate,
@@ -1908,6 +1911,7 @@ pub struct Project {
     creative_intents: Arc<Vec<CreativeIntent>>,
     loop_region: LoopRegion,
     track_groups: Arc<Vec<TrackOutputGroup>>,
+    harmony: Arc<crate::Harmony>,
 }
 
 fn rate_scoped_proxy_ref(asset: &MediaAsset, sample_rate: u32) -> String {
@@ -2056,6 +2060,7 @@ impl Project {
             creative_intents: Arc::new(creative_intents),
             loop_region,
             track_groups: Arc::new(Vec::new()),
+            harmony: Arc::new(crate::Harmony::default()),
         };
         project.validate()?;
         Ok(project)
@@ -2069,6 +2074,23 @@ impl Project {
         self.track_groups = Arc::new(groups);
         self.validate()?;
         Ok(self)
+    }
+
+    /// Restores persisted key signatures and chord events and validates them.
+    pub fn with_harmony(mut self, mut harmony: crate::Harmony) -> Result<Self, ProjectError> {
+        harmony.sort();
+        self.harmony = Arc::new(harmony);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Returns the project harmony (key signatures and chord track).
+    pub fn harmony(&self) -> &crate::Harmony {
+        &self.harmony
+    }
+
+    pub(crate) fn harmony_mut(&mut self) -> &mut crate::Harmony {
+        Arc::make_mut(&mut self.harmony)
     }
 
     /// Returns the persisted output groups.
@@ -2325,7 +2347,9 @@ impl Project {
             creative_intents,
             loop_region,
         )?
-        .with_track_groups(self.track_groups.to_vec())
+        .with_track_groups(self.track_groups.to_vec())?
+        // Harmony is musical-only, so a sample-rate change leaves it untouched.
+        .with_harmony((*self.harmony).clone())
     }
 
     /// Re-validates all Phase 0 project invariants.
@@ -2456,6 +2480,7 @@ impl Project {
                 return Err(ProjectError::DuplicateMarkerId(marker.id));
             }
         }
+        self.harmony.validate()?;
         Ok(())
     }
 

@@ -966,8 +966,11 @@ fn schema_eleven_project_loads_current_and_saves_as_twelve() {
     assert_eq!(fs::read(dir.join("project.json.bak")).unwrap(), bytes);
     let saved: Value = serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
     let saved_manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    assert_eq!(saved["schema_version"], 12);
-    assert_eq!(saved_manifest["schema_version"], 12);
+    assert_eq!(saved["schema_version"], float_persist::SCHEMA_VERSION);
+    assert_eq!(
+        saved_manifest["schema_version"],
+        float_persist::SCHEMA_VERSION
+    );
     let reloaded = load_project(&dir);
     assert_eq!(reloaded.decision(), &LoadDecision::UseCurrent);
     assert_eq!(reloaded.loaded().unwrap().project(), &project);

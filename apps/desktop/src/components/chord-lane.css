@@ -1,0 +1,194 @@
+/* Chord track and key strip under the arrangement ruler. Sizes follow the shared
+   dimension tokens when present (theme.css) and fall back to the same values. */
+.chord-lane {
+  position: relative;
+  display: grid;
+  grid-template-rows: 16px 1fr;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--line-soft);
+  outline: none;
+  user-select: none;
+  overflow: hidden;
+}
+.chord-lane:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+
+.chord-lane .key-row { position: relative; border-bottom: 1px solid var(--line-soft); }
+.chord-lane .chord-row { position: relative; }
+
+.key-flag {
+  position: absolute;
+  top: 1px;
+  height: 14px;
+  min-height: 0;
+  max-width: 220px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  border: 0;
+  border-left: 2px solid var(--accent);
+  border-radius: 0 var(--radius-xs, 4px) var(--radius-xs, 4px) 0;
+  background: var(--accent-soft);
+  color: var(--selected-fg);
+  font-size: var(--font-2xs, 10px);
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.key-flag:hover:not(:disabled) { filter: brightness(0.97); }
+.key-flag-empty { border-left-color: var(--line-strong); background: transparent; color: var(--text-secondary); font-weight: 500; }
+
+.chord-block {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid var(--selected-border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-size: var(--font-sm, 12px);
+  font-weight: 600;
+  cursor: grab;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.chord-block::after {
+  /* Resize handle: the last 6px of the block. */
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+.chord-block.borrowed { border-style: dashed; }
+.chord-block.selected { background: var(--accent-soft); border-color: var(--accent); color: var(--selected-fg); }
+.chord-block.invalid { border-color: var(--danger); background: var(--danger-soft); }
+.chord-block:active { cursor: grabbing; }
+.chord-block-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.chord-lane-hint {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-secondary);
+  font-size: var(--font-xs, 11px);
+  pointer-events: none;
+}
+
+.chord-lane-menu { position: fixed; z-index: var(--z-popover); }
+.chord-lane-menu button.danger { color: var(--danger); }
+.chord-lane-menu-separator { margin: 4px 2px; border: 0; border-top: 1px solid var(--line-soft); }
+
+/* Popover: 14px outer radius, 8px controls inside a 10px inset (concentric: 14 - 6 ≈ 8). */
+.chord-picker {
+  position: fixed;
+  z-index: var(--z-popover);
+  width: 320px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xl, 14px);
+  box-shadow: 0 12px 32px var(--shadow-color);
+  font-size: var(--font-sm, 12px);
+}
+.chord-picker-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.chord-picker-name { font-size: var(--font-xl, 18px); font-weight: 700; }
+.chord-picker-key { color: var(--text-secondary); font-size: var(--font-xs, 11px); }
+.chord-picker-section { display: grid; gap: 6px; }
+.chord-picker-section h4 { margin: 0; color: var(--text-secondary); font-size: var(--font-2xs, 10px); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.chord-picker-inline { grid-template-columns: 1fr auto; align-items: start; gap: 12px; }
+.chord-picker-grid { display: grid; gap: 4px; }
+.chord-picker-grid.roots { grid-template-columns: repeat(6, 1fr); }
+.chord-picker-grid.qualities { grid-template-columns: repeat(4, 1fr); }
+.chord-picker-grid.tensions { grid-template-columns: repeat(4, 1fr); }
+.chord-picker-grid.diatonic { grid-template-columns: repeat(7, 1fr); }
+.chord-picker-grid button {
+  height: var(--control-h-sm, 24px);
+  min-height: 0;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font-size: var(--font-xs, 11px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.chord-picker-grid.diatonic button { height: 34px; display: grid; align-content: center; gap: 1px; line-height: 1.1; }
+.chord-picker-grid.diatonic small { color: var(--text-secondary); font-size: var(--font-2xs, 10px); }
+.chord-picker-grid.roots button:not(.in-key) { color: var(--text-secondary); }
+.chord-picker-grid button:hover { background: var(--surface-2); }
+.chord-picker-grid button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.chord-picker-grid button[aria-pressed="true"] small { color: inherit; opacity: .8; }
+.chord-picker-bass select, .key-picker-mode {
+  height: var(--control-h-sm, 24px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font-size: var(--font-xs, 11px);
+}
+.key-picker { width: 280px; }
+.key-picker-mode { width: 100%; }
+.chord-picker-footer { display: flex; justify-content: flex-end; gap: 6px; }
+.chord-picker-footer button {
+  height: var(--control-h-md, 28px);
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font-size: var(--font-sm, 12px);
+  cursor: pointer;
+}
+.chord-picker-footer button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+
+/* Arrangement integration: the lane is sticky under the ruler (and the tempo lane). */
+.timeline-chord-lane { position: sticky; z-index: 5; background: var(--surface-1); }
+.arrangement-grid.has-chord-lane { --timeline-chord-height: 44px; }
+/* Only the height grows: the "Tracks" caption stays in the ruler row, the chord label below it. */
+.timeline-viewport .arrangement-grid.has-chord-lane .track-header-ruler {
+  height: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height, 0px) + var(--timeline-chord-height) + 48px);
+}
+.track-chord-label {
+  position: absolute;
+  top: calc(var(--timeline-toolbar-height) + 48px + var(--timeline-tempo-height, 0px) + 21px);
+  left: 12px;
+  font-size: var(--font-sm, 12px);
+  font-weight: 600;
+  letter-spacing: normal;
+}
+
+/* Piano roll harmony guides. Out-of-scale rows are shaded, the tonic row carries a hairline,
+   chord tones are tinted for each chord's span, the bass tone a little more. */
+.piano-roll-container .grid-lane.out-of-scale { background-image: linear-gradient(var(--scale-shade, rgb(0 0 0 / 5%)), var(--scale-shade, rgb(0 0 0 / 5%))); }
+:root[data-theme="dark"] .piano-roll-container .grid-lane.out-of-scale { --scale-shade: rgb(0 0 0 / 22%); }
+.piano-roll-container .grid-lane.tonic { box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+.chord-tone-guide { background: color-mix(in srgb, var(--accent) 13%, transparent); pointer-events: none; }
+.chord-tone-guide.bass { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.chord-guide-label {
+  z-index: 1;
+  padding: 0 4px;
+  border-radius: var(--radius-xs, 4px);
+  background: color-mix(in srgb, var(--surface-1) 85%, transparent);
+  color: var(--selected-fg);
+  font-size: var(--font-2xs, 10px);
+  font-weight: 700;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}

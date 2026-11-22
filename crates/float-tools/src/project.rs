@@ -305,7 +305,8 @@ fn initialize_music_master(project: &Project) -> Result<Project, ProjectOpenErro
         project.creative_intents().to_vec(),
         project.loop_region(),
     )?
-    .with_track_groups(project.track_groups().to_vec())?)
+    .with_track_groups(project.track_groups().to_vec())?
+    .with_harmony(project.harmony().clone())?)
 }
 
 fn new_project(music_making: bool) -> Result<Project, ProjectOpenError> {
