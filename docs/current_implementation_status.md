@@ -10,6 +10,7 @@ Float DAWの実装を調べる開発者向けに、機能、コード、設計�
 | 単一ファイルの保存と旧形式の読み込み | `crates/float-persist`、desktopのboot・保存処理 | [コンテナ形式](adr/0107-single-file-project-container.md)、[全OSの新規作成](adr/0108-single-file-project-on-every-os.md) |
 | 制作session、制作ブランチ、変更の選択と採用 | `crates/float-tools/src/agent_api.rs`、制作操作の実装 | [共通制作SkillsとAPI](adr/0109-shared-production-skills-api.md) |
 | 録音、ループ再生、MIDI編集、オートメーション | `crates/float-core`、`crates/float-engine`、desktop UI | [録音](adr/0054-midi-input.md)、[時間変換](adr/0041-core-time-projection-contract.md) |
+| コードトラック、キー、ノートの和声追従 | `crates/float-core/src/harmony.rs`、`crates/float-persist`、desktop UI（`ChordLane`、ピアノロール） | [コードトラックとキー](adr/0125-chord-track-and-key-signatures.md) |
 
 ## 音源と音声評価
 
