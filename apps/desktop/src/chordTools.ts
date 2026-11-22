@@ -2,8 +2,8 @@
  * Batch builders for chord-track tools. Every tool produces an ordinary Command batch, so
  * the result goes through CommandBus validation, history and Undo like any other edit.
  */
-import { detectChordProgression, detectKey, sortedChords, voiceChords, type TimelineNote } from "./harmony";
-import type { Batch, ClipDetail, Harmony, HarmonyFollowMode, KeySignature, TrackDetail } from "./types";
+import { detectChordProgression, detectKey, keyAt, sortedChords, voiceChords, type TimelineNote } from "./harmony";
+import type { Batch, ChordEvent, ClipDetail, Harmony, HarmonyFollowMode, KeySignature, TrackDetail } from "./types";
 
 import type { MessageKey } from "./locales/en";
 
@@ -34,24 +34,74 @@ export function clipsSpan(clips: ClipDetail[]): { start: number; end: number } |
   return Number.isFinite(start) && end > start ? { start, end } : null;
 }
 
-/** Replaces the chord track over the selected clips' span with detected chords. */
-export function makeDetectChordsBatch(clips: ClipDetail[], t: Translate, makeId?: () => string): Batch | null {
-  const span = clipsSpan(clips);
-  if (!span) return null;
-  const notes = clips.flatMap(timelineNotesOf);
-  const chords = detectChordProgression(notes, span.start, span.end, undefined, makeId);
-  if (chords.length === 0) return null;
-  return { label: t("chords.cmdDetect"), commands: [{ kind: "replace_chords", payload: { start: span.start, end: span.end, chords } }] };
+/** Contiguous musical spans covered by the clips: overlapping or touching clips merge. */
+export function clipsSpans(clips: ClipDetail[]): { start: number; end: number }[] {
+  const spans = clips
+    .filter(clip => clip.content.type === "midi" && clip.placement.type === "musical" && clip.extent.type === "musical")
+    .map(clip => ({ start: clip.placement.start, end: clip.placement.start + (clip.extent.type === "musical" ? clip.extent.len : 0) }))
+    .filter(span => span.end > span.start)
+    .sort((a, b) => a.start - b.start);
+  const merged: { start: number; end: number }[] = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+    else merged.push({ ...span });
+  }
+  return merged;
 }
 
-/** Sets (or replaces) the key in force at the start of the selection. */
+/**
+ * Replaces the chord track with detected chords, one contiguous selected span at a time.
+ * Chords between separate clips stay, and an existing chord that crosses a span edge
+ * keeps the part outside the span. Spans with no detectable chord are left untouched.
+ */
+export function makeDetectChordsBatch(clips: ClipDetail[], harmony: Harmony | undefined, t: Translate, makeId: () => string = () => crypto.randomUUID()): Batch | null {
+  const notes = clips.flatMap(timelineNotesOf);
+  const commands: Batch["commands"] = [];
+  let working: ChordEvent[] = sortedChords(harmony).map(chord => ({ ...chord }));
+  for (const span of clipsSpans(clips)) {
+    const detected = detectChordProgression(notes, span.start, span.end, undefined, makeId);
+    if (detected.length === 0) continue;
+    const next: ChordEvent[] = [];
+    for (const chord of working) {
+      const end = chord.start + chord.length;
+      if (end <= span.start || chord.start >= span.end) { next.push(chord); continue; }
+      // Shorten the original first so the tail copy never overlaps it.
+      if (chord.start < span.start) {
+        const head = { ...chord, length: span.start - chord.start };
+        commands.push({ kind: "upsert_chord", payload: { chord: head } });
+        next.push(head);
+      }
+      if (end > span.end) {
+        const tail = chord.start < span.start
+          ? { ...chord, id: makeId(), start: span.end, length: end - span.end }
+          : { ...chord, start: span.end, length: end - span.end };
+        commands.push({ kind: "upsert_chord", payload: { chord: tail } });
+        next.push(tail);
+      }
+    }
+    commands.push({ kind: "replace_chords", payload: { start: span.start, end: span.end, chords: detected } });
+    working = [...next, ...detected];
+  }
+  return commands.length ? { label: t("chords.cmdDetect"), commands } : null;
+}
+
+/**
+ * Sets the key in force at the start of the selection. A key that starts exactly there is
+ * updated; otherwise a key change is added at the selection start, so keys elsewhere in
+ * the song (including the first one) stay as they are.
+ */
 export function makeDetectKeyBatch(clips: ClipDetail[], harmony: Harmony | undefined, t: Translate, makeId: () => string = () => crypto.randomUUID()): Batch | null {
+  const span = clipsSpan(clips);
   const detected = detectKey(clips.flatMap(timelineNotesOf));
-  if (!detected) return null;
-  const keys = [...(harmony?.key_signatures ?? [])].sort((a, b) => a.position - b.position);
-  // A song's first key starts at 0; reuse the existing first key rather than stacking keys.
-  const existing = keys[0];
-  const key: KeySignature = existing ? { ...existing, ...detected } : { id: makeId(), position: 0, ...detected };
+  if (!span || !detected) return null;
+  const current = keyAt(harmony, span.start);
+  const key: KeySignature = !current
+    // No key before the selection: the detected key becomes the song's first key.
+    ? { id: makeId(), position: (harmony?.key_signatures.length ?? 0) === 0 ? 0 : span.start, ...detected }
+    : current.position === span.start
+      ? { ...current, ...detected }
+      : { id: makeId(), position: span.start, ...detected };
   return { label: t("chords.cmdDetectKey"), commands: [{ kind: "upsert_key_signature", payload: { key } }] };
 }
 

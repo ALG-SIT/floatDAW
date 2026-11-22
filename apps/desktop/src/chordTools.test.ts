@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { TICKS_PER_QUARTER, chordName } from "./harmony";
+import { TICKS_PER_QUARTER, chordName, voiceChords, voicingPitchClasses } from "./harmony";
 import { CHORD_TRACK_INSTRUMENT, clipsSpan, makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch, timelineNotesOf } from "./chordTools";
 import type { ClipDetail, Harmony, MidiNote } from "./types";
 
@@ -30,7 +30,7 @@ describe("chord tools", () => {
 
   it("detects a progression over the selection as one replace_chords command", () => {
     const clip = midiClip("c", 0, 2, [...chord([48, 52, 55], 0), ...chord([45, 48, 52], 1)]);
-    const batch = makeDetectChordsBatch([clip], t as never, id)!;
+    const batch = makeDetectChordsBatch([clip], undefined, t as never, id)!;
     expect(batch.commands).toHaveLength(1);
     const command = batch.commands[0];
     expect(command.kind).toBe("replace_chords");
@@ -38,7 +38,51 @@ describe("chord tools", () => {
     expect(command.payload.start).toBe(0);
     expect(command.payload.end).toBe(2 * BAR);
     expect(command.payload.chords.map(c => chordName(c.symbol))).toEqual(["C", "Am"]);
-    expect(makeDetectChordsBatch([], t as never)).toBeNull();
+    expect(makeDetectChordsBatch([], undefined, t as never)).toBeNull();
+  });
+
+  it("keeps chords between separate selected clips and the outside part of crossing chords", () => {
+    const first = midiClip("a", 0, 1, chord([48, 52, 55], 0));
+    const ninth = midiClip("b", 8, 1, chord([43, 47, 50], 0));
+    const harmony: Harmony = {
+      key_signatures: [],
+      chords: [
+        { id: "keep", start: 3 * BAR, length: BAR, symbol: { root: 5, quality: "major" } },
+        { id: "cross", start: 7 * BAR, length: 3 * BAR, symbol: { root: 9, quality: "minor" } },
+      ],
+    };
+    const batch = makeDetectChordsBatch([first, ninth], harmony, t as never, id)!;
+    const replaces = batch.commands.filter(c => c.kind === "replace_chords");
+    expect(replaces.map(c => c.kind === "replace_chords" && [c.payload.start, c.payload.end])).toEqual([[0, BAR], [8 * BAR, 9 * BAR]]);
+    const upserts = batch.commands.flatMap(c => (c.kind === "upsert_chord" ? [c.payload.chord] : []));
+    // The crossing Am keeps bar 8 (head, same id) and bar 10 (tail, new id).
+    expect(upserts.map(c => [c.id === "cross" ? "cross" : "new", c.start / BAR, c.length / BAR])).toEqual([["cross", 7, 1], ["new", 9, 1]]);
+    expect(batch.commands.findIndex(c => c.kind === "replace_chords" && c.payload.start === 8 * BAR))
+      .toBeGreaterThan(batch.commands.findIndex(c => c.kind === "upsert_chord"));
+    expect(batch.commands.some(c => c.kind === "delete_chord" || (c.kind === "upsert_chord" && c.payload.chord.id === "keep"))).toBe(false);
+  });
+
+  it("adds a key change at the selection instead of rewriting the opening key", () => {
+    const harmony: Harmony = {
+      key_signatures: [{ id: "intro", position: 0, tonic: 0, mode: "major" }, { id: "a", position: 8 * BAR, tonic: 9, mode: "major" }],
+      chords: [],
+    };
+    const dMajor = midiClip("d", 12, 2, [...chord([50, 54, 57], 0), ...chord([55, 59, 62], 1), ...chord([57, 61, 64], 1), { start: 0, len: BAR, key: 61, velocity: 90 }]);
+    const command = makeDetectKeyBatch([dMajor], harmony, t as never, id)!.commands[0];
+    if (command.kind !== "upsert_key_signature") throw new Error("expected key");
+    expect(command.payload.key.id).not.toBe("intro");
+    expect(command.payload.key.position).toBe(12 * BAR);
+    expect(command.payload.key.tonic).toBe(2);
+    const atChange = midiClip("e", 8, 1, [...chord([57, 61, 64], 0), { start: 0, len: BAR, key: 50, velocity: 90 }, { start: 0, len: BAR, key: 56, velocity: 90 }]);
+    const update = makeDetectKeyBatch([atChange], harmony, t as never, id)!.commands[0];
+    if (update.kind === "upsert_key_signature") expect(update.payload.key.id).toBe("a");
+  });
+
+  it("keeps tensions in voicings by dropping the fifth first", () => {
+    const c79 = { root: 0, quality: "dominant7" as const, tensions: ["nine" as const] };
+    expect(voicingPitchClasses(c79, 4).sort((a, b) => a - b)).toEqual([0, 2, 4, 10]);
+    const notes = voiceChords([{ id: "x", start: 0, length: BAR, symbol: c79 }], { bass: false });
+    expect(notes.map(note => note.key % 12)).toContain(2);
   });
 
   it("updates the first key instead of stacking a second key at bar 1", () => {

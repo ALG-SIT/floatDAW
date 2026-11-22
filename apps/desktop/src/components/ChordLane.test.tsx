@@ -118,6 +118,16 @@ describe("ChordLane", () => {
     expect(handlers.onUpsertChord.mock.calls[0][0]).toMatchObject({ start: BAR, length: BAR, symbol: { root: 0, quality: "major" } });
   });
 
+  it("starts a mid-bar chord on the grid and stops it at the bar end", async () => {
+    const handlers = await renderLane({ snapTick: tick => Math.round(tick / TICKS_PER_QUARTER) * TICKS_PER_QUARTER });
+    const row = container.querySelector(".chord-row")!;
+    // Bar 4 (300..400 px) has no chord after it: the third beat at 350 px must stop at the bar end.
+    await act(async () => { row.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, clientX: 350, clientY: 30 })); });
+    const apply = [...document.querySelectorAll<HTMLButtonElement>(".chord-picker-footer button")].find(button => button.classList.contains("primary"))!;
+    await act(async () => { apply.click(); });
+    expect(handlers.onUpsertChord.mock.calls[0][0]).toMatchObject({ start: 3 * BAR + 2 * TICKS_PER_QUARTER, length: 2 * TICKS_PER_QUARTER });
+  });
+
   it("deletes the selected chord with the Delete key", async () => {
     const handlers = await renderLane();
     await act(async () => {

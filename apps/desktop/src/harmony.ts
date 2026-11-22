@@ -196,6 +196,21 @@ export function chordPitchClasses(symbol: ChordSymbol): number[] {
   return classes;
 }
 
+/**
+ * Pitch classes for an upper-structure voicing of at most `max` voices. Tensions are kept:
+ * when a chord has more tones than voices, the perfect fifth goes first, then the root
+ * (the bass already plays it), as in common keyboard voicings.
+ */
+export function voicingPitchClasses(symbol: ChordSymbol, max = 5): number[] {
+  let classes = chordPitchClasses(symbol);
+  const fifth = mod12(symbol.root + 7);
+  if (classes.length > max && classes.includes(fifth) && QUALITY_INTERVALS[symbol.quality].includes(7)) {
+    classes = classes.filter(pitchClass => pitchClass !== fifth);
+  }
+  if (classes.length > max) classes = classes.filter(pitchClass => pitchClass !== symbol.root);
+  return classes.slice(0, max);
+}
+
 export function chordBassPitchClass(symbol: ChordSymbol): number {
   return symbol.bass ?? symbol.root;
 }
@@ -274,7 +289,7 @@ export function voiceChords(chords: ChordEvent[], options: VoicingOptions = {}):
   const notes: MidiNote[] = [];
   let previous: number[] | null = null;
   for (const chord of [...chords].sort((a, b) => a.start - b.start)) {
-    const classes = chordPitchClasses(chord.symbol).slice(0, 4);
+    const classes = voicingPitchClasses(chord.symbol, 4);
     const candidates = closeVoicings(classes, low, high);
     if (!candidates.length) continue;
     const center = (low + high) / 2;

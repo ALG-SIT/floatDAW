@@ -5,7 +5,7 @@ import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPlugi
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
 import { ChordLane } from "./components/ChordLane";
-import { chordPitchClasses, chordBassPitchClass, emptyHarmony } from "./harmony";
+import { voicingPitchClasses, chordBassPitchClass, emptyHarmony } from "./harmony";
 import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
 import { TransportTempoInput } from "./components/TransportTempoInput";
@@ -2413,7 +2413,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const instanceId = withInstrument(tracks.find(track => track.track_id === selectedTrackId)) ?? tracks.map(withInstrument).find(Boolean);
     if (!instanceId) return;
     const bass = 36 + chordBassPitchClass(symbol);
-    const voices = chordPitchClasses(symbol).slice(0, 4).map(pitchClass => 60 + pitchClass);
+    const voices = voicingPitchClasses(symbol, 4).map(pitchClass => 60 + pitchClass);
     for (const note of [bass, ...voices]) chordAuditionRef.current?.audition(instanceId, note, 84);
   }, [tracks, selectedTrackId, pluginNames]);
   const applyChordToolBatch = useCallback(async (batch: Batch | null, emptyMessage: MessageKey) => {
@@ -2447,7 +2447,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       onUpsertKey={(key, label) => applyBatch({ label, commands: [{ kind: "upsert_key_signature", payload: { key } }] }, "ui", undefined, ui.project?.revision)}
       onDeleteKey={id => applyBatch({ label: t("chords.cmdDeleteKey"), commands: [{ kind: "delete_key_signature", payload: { key_id: id } }] }, "ui", undefined, ui.project?.revision)}
       tools={[
-        { id: "detect", label: t("chords.detect"), disabled: selectedMidiClips.length === 0, run: () => void applyChordToolBatch(makeDetectChordsBatch(selectedMidiClips, t), selectedMidiClips.length ? "chords.detectNone" : "chords.noSelection") },
+        { id: "detect", label: t("chords.detect"), disabled: selectedMidiClips.length === 0, run: () => void applyChordToolBatch(makeDetectChordsBatch(selectedMidiClips, harmony, t), selectedMidiClips.length ? "chords.detectNone" : "chords.noSelection") },
         { id: "detect-key", label: t("chords.detectKey"), disabled: selectedMidiClips.length === 0, run: () => void applyChordToolBatch(makeDetectKeyBatch(selectedMidiClips, harmony, t), "chords.noSelection") },
         { id: "to-midi", label: t("chords.toMidi"), disabled: harmony.chords.length === 0, run: () => void applyChordToolBatch(makeChordsToMidiBatch(harmony, selectedMidiTrack, t("chords.trackName"), t), "chords.noChords") },
         ...(["scale", "chord", "bass", "parallel"] as const).map(mode => ({

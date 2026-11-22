@@ -103,8 +103,10 @@ export function ChordLane(props: ChordLaneProps) {
   };
 
   const openNewChord = (clientX: number, clientY: number, tick: number) => {
-    const start = Math.max(0, barStartAt(tick) <= tick && tick - barStartAt(tick) < TICKS_PER_QUARTER ? barStartAt(tick) : snapTick(tick));
-    const length = freeChordLength(harmony, start, barLengthAt(start));
+    // Start on the active grid; the new chord runs to the end of its bar (or the next chord).
+    const start = Math.max(0, snapTick(tick));
+    const barEnd = barStartAt(start) + barLengthAt(start);
+    const length = freeChordLength(harmony, start, barEnd - start);
     if (length <= 0) return;
     setPicker({ kind: "chord", x: clientX, y: clientY, isNew: true, chord: { id: crypto.randomUUID(), start, length, symbol: defaultSymbolAt(start) } });
   };

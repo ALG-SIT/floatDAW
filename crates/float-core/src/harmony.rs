@@ -810,6 +810,40 @@ mod tests {
     }
 
     #[test]
+    fn parallel_follow_is_relative_to_the_key_tonic() {
+        // In D major a phrase is written against the tonic D: over the I chord (D) it
+        // stays, over the IV chord (G) it moves up a fourth. Without a key, C is the base.
+        let in_d = Harmony {
+            key_signatures: vec![key(1, 0, 2, ScaleMode::Major)],
+            chords: vec![
+                chord(1, 0, 1000, 2, ChordQuality::Major),
+                chord(2, 1000, 1000, 7, ChordQuality::Major),
+            ],
+        };
+        assert_eq!(
+            conform_key(&in_d, 62, 0, HarmonyFollowMode::Parallel, None),
+            62
+        );
+        assert_eq!(
+            conform_key(&in_d, 62, 1000, HarmonyFollowMode::Parallel, None),
+            67
+        );
+        // An explicit reference root overrides the key.
+        assert_eq!(
+            conform_key(&in_d, 60, 0, HarmonyFollowMode::Parallel, Some(0)),
+            62
+        );
+        let no_key = Harmony {
+            key_signatures: vec![],
+            chords: vec![chord(1, 0, 1000, 2, ChordQuality::Major)],
+        };
+        assert_eq!(
+            conform_key(&no_key, 60, 0, HarmonyFollowMode::Parallel, None),
+            62
+        );
+    }
+
+    #[test]
     fn conform_modes_move_notes_to_expected_keys() {
         let harmony = Harmony {
             key_signatures: vec![key(1, 0, 0, ScaleMode::Major)],
