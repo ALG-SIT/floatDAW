@@ -1,9 +1,9 @@
 /* Partner activity timeline: an append-only record of what the Partner said and did. */
 .partner-activity { min-width: 0; margin: 0 0 8px; }
 .partner-activity-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.partner-activity-list > li { min-width: 0; font-size: 12px; line-height: 1.5; color: var(--text-primary); }
+.partner-activity-list > li { min-width: 0; font-size: var(--font-sm); line-height: 1.5; color: var(--text-primary); }
 
-.partner-activity-step { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px; align-items: center; color: var(--text-secondary); font-size: 11px; }
+.partner-activity-step { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px; align-items: center; color: var(--text-secondary); font-size: var(--font-xs); }
 .partner-activity-step.is-running { color: var(--text-primary); }
 .partner-activity-step.is-ok .partner-activity-mark { color: var(--success); }
 .partner-activity-step.is-failed { color: var(--warning); }
@@ -16,11 +16,11 @@
 .partner-activity-narration.is-streaming p:last-of-type::after { content: ""; display: inline-block; width: 2px; height: 1em; margin-left: 2px; vertical-align: text-bottom; background: var(--draft-accent); animation: partner-activity-caret 1s steps(2, start) infinite; }
 
 .partner-activity-thinking { border-left: 2px solid var(--line-soft); padding-left: 8px; }
-.partner-activity-thinking-toggle { display: inline-flex; align-items: center; gap: 4px; border: 0; padding: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.partner-activity-thinking-toggle { display: inline-flex; align-items: center; gap: 4px; border: 0; padding: 0; background: none; color: var(--text-secondary); font: inherit; font-size: var(--font-xs); cursor: pointer; }
 .partner-activity-thinking-toggle:focus-visible { outline: 2px solid var(--draft-accent); outline-offset: 2px; }
 .partner-activity-thinking.is-live .partner-activity-thinking-toggle { color: var(--text-primary); }
 .partner-activity-chevron { width: 10px; text-align: center; }
-.partner-activity-thinking-body { max-height: 140px; margin-top: 4px; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-secondary); font-size: 11px; line-height: 1.5; overscroll-behavior: contain; }
+.partner-activity-thinking-body { max-height: 140px; margin-top: 4px; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-secondary); font-size: var(--font-xs); line-height: 1.5; overscroll-behavior: contain; }
 
 @keyframes partner-activity-spin { to { transform: rotate(360deg); } }
 @keyframes partner-activity-caret { to { visibility: hidden; } }
@@ -83,7 +83,7 @@
 }
 .song-map-shell .partner-panel .ai-chat-composer.acp-composer {
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--surface-1);
   padding: 10px;
   margin: 0 10px 10px;
@@ -114,7 +114,7 @@
 }
 .song-map-shell .partner-panel .partner-work-candidate {
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   padding: 10px 12px;
   background: var(--surface-2);
 }
@@ -126,7 +126,7 @@
 .song-map-shell .add-track-row button {
   min-height: 24px;
   padding: 2px 4px;
-  font-size: 10px;
+  font-size: var(--font-2xs);
   white-space: nowrap;
 }
 
@@ -153,13 +153,13 @@
   margin: 4px 0 8px;
   padding: 8px 10px;
   border: 1px solid var(--line-soft);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--surface-2);
 }
 .chat-messages-list .partner-activity {
   margin: 4px 0 8px;
   padding: 6px 8px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--surface-2) 60%, transparent);
 }
 .chat-messages-list .partner-activity-narration {
@@ -170,7 +170,7 @@
 
 /* Markdown tables and rich blocks */
 .markdown-message {
-  font-size: 13px;
+  font-size: var(--font-md);
   line-height: 1.55;
 }
 .markdown-message p {
@@ -190,7 +190,7 @@
   margin: 8px 0 10px;
   font-size: 11.5px;
   border: 1px solid var(--line-soft);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
 }
 .markdown-message .markdown-table th,
@@ -203,14 +203,14 @@
   background: var(--surface-2);
   color: var(--text-secondary);
   font-weight: 600;
-  font-size: 11px;
+  font-size: var(--font-xs);
 }
 .markdown-message .markdown-table tr:last-child td {
   border-bottom: 0;
 }
 .markdown-message code {
   border: 1px solid var(--line-soft);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 1px 5px;
   background: var(--surface-2);
   font-size: 0.88em;
@@ -224,7 +224,7 @@
   border-radius: 0 4px 4px 0;
   background: color-mix(in srgb, var(--surface-2) 55%, transparent);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--font-xs);
 }
 
 /* Empty state suggestion cards */
@@ -245,17 +245,17 @@
   justify-content: space-between;
   gap: 8px;
   border: 1px solid var(--line-soft);
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   padding: 9px 11px;
   background: var(--surface-2);
-  font-size: 12px;
+  font-size: var(--font-sm);
   line-height: 1.35;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 .partner-panel .partner-suggestion::after {
   content: "↗";
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--font-xs);
   flex: 0 0 auto;
 }
 .partner-panel .partner-suggestion:hover,
@@ -267,7 +267,7 @@
 /* Transport tempo input affordance & Piano Roll action bar */
 .song-map-shell .tempo-control input {
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   padding: 1px 4px;
   transition: border-color 120ms ease, background-color 120ms ease;
 }
@@ -278,7 +278,7 @@
 }
 .song-map-shell .proposal-card {
   border: 1px solid var(--selected-border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   padding: 10px;
   background: var(--surface-2);
 }

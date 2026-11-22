@@ -6,13 +6,13 @@
 .import-tempo-note {
   margin: 0 0 12px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--font-md);
   line-height: 1.5;
 }
 
 .import-tempo-note {
   margin-top: 12px;
-  font-size: 12px;
+  font-size: var(--font-sm);
 }
 
 .import-tempo-options {
@@ -29,7 +29,7 @@
   gap: 10px;
   padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--surface-0);
   cursor: pointer;
 }
@@ -57,7 +57,7 @@
 .import-tempo-option-detail {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--font-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

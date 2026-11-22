@@ -7,32 +7,32 @@
   position: relative;
   box-sizing: border-box;
   border: 1px solid var(--line-soft);
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
   background: var(--surface-1);
   color: var(--text-primary);
   font: 12px system-ui, sans-serif;
 }
 .tempo-lane-axis { position: relative; box-sizing: border-box; border-right: 1px solid var(--line); background: var(--surface-1); z-index: 1; }
-.tempo-lane-title { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--line-soft); color: var(--text-primary); font-size: 12px; font-weight: 600; }
+.tempo-lane-title { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--line-soft); color: var(--text-primary); font-size: var(--font-sm); font-weight: 600; }
 .tempo-lane-dot { display: inline-block; flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; background: var(--tempo-lane-accent); }
 .tempo-lane-ruler-axis { grid-column: 1; grid-row: 2; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line-soft); background: var(--surface-1); }
-.tempo-lane-ruler { grid-column: 2; grid-row: 2; position: relative; overflow: hidden; border-bottom: 1px solid var(--line-soft); color: var(--text-secondary); font-size: 10px; font-variant-numeric: tabular-nums; }
+.tempo-lane-ruler { grid-column: 2; grid-row: 2; position: relative; overflow: hidden; border-bottom: 1px solid var(--line-soft); color: var(--text-secondary); font-size: var(--font-2xs); font-variant-numeric: tabular-nums; }
 .tempo-lane-ruler span { position: absolute; top: 2px; transform: translateX(-50%); white-space: nowrap; }
 .tempo-lane-ruler span:first-child { transform: none; }
 .tempo-lane-axis { grid-column: 1; grid-row: 3; position: relative; box-sizing: border-box; border-right: 1px solid var(--line); background: var(--surface-1); z-index: 1; }
-.tempo-lane-axis-value { position: absolute; right: 7px; transform: translateY(-50%); color: var(--text-secondary); font-size: 10px; font-variant-numeric: tabular-nums; }
+.tempo-lane-axis-value { position: absolute; right: 7px; transform: translateY(-50%); color: var(--text-secondary); font-size: var(--font-2xs); font-variant-numeric: tabular-nums; }
 .tempo-lane-plot { grid-column: 2; grid-row: 3; position: relative; min-width: 0; touch-action: pan-y; }
 .tempo-lane-canvas { display: block; width: 100%; height: 100%; pointer-events: none; }
 .tempo-lane-node,
 .piano-roll-container .tempo-lane-node { display: block; box-sizing: border-box; position: absolute; min-width: 0; min-height: 0; width: 11px; height: 11px; margin: -5px 0 0 -5px; padding: 0; border: 2px solid var(--tempo-lane-accent); border-radius: 50%; background: var(--surface-1); z-index: 2; cursor: grab; }
 .tempo-lane-node:hover, .tempo-lane-node:focus-visible { width: 15px; height: 15px; margin: -7px 0 0 -7px; outline: 2px solid color-mix(in srgb, var(--tempo-lane-accent) 30%, transparent); outline-offset: 1px; }
 .tempo-lane-node.origin { cursor: pointer; }
-.tempo-lane-chip { position: absolute; z-index: 2; padding: 2px 5px; border: 1px solid color-mix(in srgb, var(--tempo-lane-accent) 45%, var(--line)); border-radius: 4px; background: var(--surface-1); color: var(--text-primary); font-size: 11px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; pointer-events: none; white-space: nowrap; }
+.tempo-lane-chip { position: absolute; z-index: 2; padding: 2px 5px; border: 1px solid color-mix(in srgb, var(--tempo-lane-accent) 45%, var(--line)); border-radius: var(--radius-xs); background: var(--surface-1); color: var(--text-primary); font-size: var(--font-xs); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; pointer-events: none; white-space: nowrap; }
 .tempo-lane-controls { position: absolute; right: 6px; bottom: 5px; z-index: 3; }
-.tempo-lane-controls > button { font-size: 10px; }
-.tempo-lane-controls form { display: flex; align-items: end; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-1); box-shadow: 0 3px 12px var(--shadow-color); }
-.tempo-lane-controls label { display: grid; gap: 2px; color: var(--text-secondary); font-size: 9px; }
+.tempo-lane-controls > button { font-size: var(--font-2xs); }
+.tempo-lane-controls form { display: flex; align-items: end; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-1); box-shadow: 0 3px 12px var(--shadow-color); }
+.tempo-lane-controls label { display: grid; gap: 2px; color: var(--text-secondary); font-size: var(--font-2xs); }
 .tempo-lane-controls input { width: 72px; min-height: 24px; box-sizing: border-box; }
-.tempo-lane-controls form button { font-size: 10px; }
-.tempo-lane-controls [role="alert"] { max-width: 180px; color: var(--danger, #b42318); font-size: 10px; }
+.tempo-lane-controls form button { font-size: var(--font-2xs); }
+.tempo-lane-controls [role="alert"] { max-width: 180px; color: var(--danger, #b42318); font-size: var(--font-2xs); }

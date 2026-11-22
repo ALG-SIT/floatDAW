@@ -5,7 +5,7 @@
   gap: 2px;
   padding: 10px;
   border: 1px solid var(--line-soft);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--surface-1);
 }
 
