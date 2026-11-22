@@ -232,6 +232,29 @@ fn returning_to_startup_hub_is_registered_but_rejected_in_automation() {
 }
 
 #[test]
+fn musical_typing_is_registered_but_rejected_in_automation() {
+    use float_desktop::automation::{METHODS, dispatch};
+    use serde_json::json;
+
+    for method in [
+        "open_musical_typing",
+        "close_musical_typing",
+        "musical_typing_input",
+        "musical_typing_state",
+    ] {
+        assert!(METHODS.contains(&method), "{method} missing from METHODS");
+        headless_rpc(|_, ctx| {
+            let error = dispatch(ctx, method, &json!({})).unwrap_err();
+            assert!(
+                error.message.contains("inject_midi"),
+                "{method}: {}",
+                error.message
+            );
+        });
+    }
+}
+
+#[test]
 fn shutdown_reports_clean_and_discarded_state_without_paths_or_final_save() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
