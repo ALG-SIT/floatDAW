@@ -26,6 +26,8 @@ pub enum AiProviderKind {
     LmStudio,
     /// Gemini cloud provider.
     Gemini,
+    /// ChatGPT subscription-backed Responses provider.
+    ChatgptPlan,
 }
 
 /// Model identification details.
@@ -575,6 +577,37 @@ impl AiProvider for RealAiProvider {
                         })
                         .collect())
                 }
+                AiProviderKind::ChatgptPlan => {
+                    let (base, token) =
+                        chatgpt_connection(endpoint, secret, allow_loopback_http_for_https).await?;
+                    let response = client
+                        .get(format!("{base}/v1/models"))
+                        .bearer_auth(token.as_str())
+                        .send()
+                        .await
+                        .map_err(|e| describe_transport_error(&e, Some(&token)))?;
+                    if !response.status().is_success() {
+                        return Err(chatgpt_http_error(response, &token).await);
+                    }
+                    let value: serde_json::Value =
+                        read_response_json(response, Some(&token)).await?;
+                    let models = value
+                        .get("models")
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(|| "ChatGPT plan returned an invalid model list".to_owned())?;
+                    Ok(models
+                        .iter()
+                        .filter(|m| {
+                            m.get("visibility").and_then(serde_json::Value::as_str) == Some("list")
+                        })
+                        .filter_map(|m| {
+                            Some(AiModelInfo {
+                                id: m.get("slug")?.as_str()?.to_owned(),
+                                name: m.get("display_name")?.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect())
+                }
                 AiProviderKind::Gemini => {
                     let base_url = gemini_base_url(endpoint, allow_loopback_http_for_https)?;
                     let url = format!("{base_url}/v1beta/models?pageSize=1000");
@@ -645,6 +678,20 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::ChatgptPlan => {
+                    chatgpt_chat(
+                        &client,
+                        endpoint,
+                        model,
+                        secret,
+                        messages,
+                        system_instruction,
+                        schema,
+                        on_text_delta,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::LmStudio => {
                     chat_lm_studio_responses(
                         &client,
@@ -1234,6 +1281,17 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::ChatgptPlan => {
+                    chatgpt_tools(
+                        &client,
+                        endpoint,
+                        model,
+                        secret,
+                        request,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::Gemini => {
                     chat_tools_gemini(
                         &client,
@@ -2762,5 +2820,471 @@ mod tests {
                 "$defs": {"Tag": {"anyOf": [{"enum": ["audio"]}, {"enum": ["midi"]}]}}
             })
         );
+    }
+}
+
+// The test override never sends the real credential to a supplied endpoint.
+async fn chatgpt_connection(
+    endpoint: &str,
+    injected: Option<&RedactedSecret>,
+    allow_loopback: bool,
+) -> Result<(String, RedactedSecret), String> {
+    if cfg!(test) && allow_loopback && !endpoint.trim().is_empty() {
+        validate_endpoint(endpoint, true, true, true)?;
+        let token = injected.ok_or_else(|| "A mock credential is required".to_owned())?;
+        return Ok((
+            endpoint.trim_end_matches('/').to_owned(),
+            RedactedSecret(token.as_str().to_owned()),
+        ));
+    }
+    Ok((
+        "https://api.openai.com".to_owned(),
+        crate::chatgpt_auth::access_token().await?,
+    ))
+}
+
+async fn chatgpt_http_error(response: reqwest::Response, token: &RedactedSecret) -> String {
+    let status = response.status();
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|id| {
+            id.starts_with("req_")
+                && id.len() <= 96
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .unwrap_or("")
+        .to_owned();
+    let body = read_response_body(response, Some(token))
+        .await
+        .unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    use crate::chatgpt_plan::PlanErrorCode;
+    let code = PlanErrorCode::from_code(
+        value
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+    );
+    let message = match (
+        code,
+        status.as_u16(),
+        value
+            .get("detail")
+            .is_some_and(serde_json::Value::is_string),
+    ) {
+        (PlanErrorCode::Other, 401, true) => "Check your ChatGPT account and plan permission",
+        (PlanErrorCode::Other, 403, true) => "ChatGPT plan admission was restricted",
+        (PlanErrorCode::Other, 503, true) => "ChatGPT plan is temporarily unavailable",
+        (code, _, _) => code.message(),
+    };
+    let request_note = if request_id.is_empty() {
+        String::new()
+    } else {
+        format!(" (request {request_id})")
+    };
+    sanitize_error(
+        &format!("ChatGPT plan HTTP {status}: {message}{request_note}"),
+        Some(token),
+    )
+}
+
+async fn chatgpt_send(
+    client: &reqwest::Client,
+    base: &str,
+    token: &RedactedSecret,
+    body: &serde_json::Value,
+    callback: Option<&crate::ai_tools::ToolStreamCallback>,
+) -> Result<serde_json::Value, String> {
+    let response = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth(token.as_str())
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| describe_transport_error(&e, Some(token)))?;
+    if !response.status().is_success() {
+        return Err(chatgpt_http_error(response, token).await);
+    }
+    let mut terminal = crate::chatgpt_plan::StreamTerminal::default();
+    read_stream_frames(response, Some(token), "ChatGPT plan", true, |data| {
+        let event: serde_json::Value = serde_json::from_str(data)
+            .map_err(|_| "Invalid ChatGPT plan stream event".to_owned())?;
+        terminal
+            .observe(&event)
+            .map_err(|e| sanitize_error(&e, Some(token)))?;
+        if event.get("type").and_then(serde_json::Value::as_str)
+            == Some("response.output_text.delta")
+            && let Some(delta) = event.get("delta").and_then(serde_json::Value::as_str)
+            && let Some(callback) = callback
+        {
+            emit_stream(
+                callback,
+                crate::ai_tools::ToolStreamDelta::Text(delta.to_owned()),
+            );
+        }
+        Ok(())
+    })
+    .await?;
+    terminal.finish()
+}
+
+fn chatgpt_output(
+    value: &serde_json::Value,
+    allowed: &[String],
+) -> Result<(String, Vec<crate::ai_tools::ToolCall>), String> {
+    use crate::ai_tools::{ToolCall, parse_arguments};
+    let output = value
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "ChatGPT plan returned invalid output".to_owned())?;
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for item in output {
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("message") => {
+                for part in item
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(s) = part.get("text").and_then(serde_json::Value::as_str) {
+                        text.push_str(s);
+                    }
+                }
+            }
+            Some("function_call") => {
+                let name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let namespace = item.get("namespace").and_then(serde_json::Value::as_str);
+                let name = name.strip_prefix("float.").unwrap_or(name);
+                if namespace.is_some_and(|ns| ns != "float") || !allowed.iter().any(|n| n == name) {
+                    return Err("ChatGPT plan returned an unknown tool".to_owned());
+                }
+                let id = item
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "ChatGPT plan returned a tool call without an ID".to_owned())?;
+                if !ids.insert(id.to_owned()) {
+                    return Err("ChatGPT plan returned duplicate tool call IDs".to_owned());
+                }
+                let arguments =
+                    parse_arguments(item.get("arguments").unwrap_or(&serde_json::Value::Null))?;
+                calls.push(ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments,
+                    provider_echo: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok((text, calls))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chatgpt_chat(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    messages: &[AiChatRole],
+    system: Option<&str>,
+    schema: Option<serde_json::Value>,
+    callback: Option<TextDeltaCallback>,
+    allow_loopback: bool,
+) -> Result<AiResponse, String> {
+    let (base, token) = chatgpt_connection(endpoint, secret, allow_loopback).await?;
+    let input = messages.iter().map(|m| json!({"role": if m.role == "model" || m.role == "assistant" {"assistant"} else {"user"}, "content":m.content})).collect();
+    let tools = schema.map(|parameters| vec![json!({"name":"propose_commands","description":"Propose editing commands", "parameters":parameters})]).unwrap_or_default();
+    let allowed = tools
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let body = crate::chatgpt_plan::responses_request(model, system.unwrap_or(""), input, tools);
+    let stream_callback = callback.map(|cb| {
+        Arc::new(move |delta| {
+            if let crate::ai_tools::ToolStreamDelta::Text(text) = delta {
+                cb(text)
+            }
+        }) as crate::ai_tools::ToolStreamCallback
+    });
+    let value = chatgpt_send(client, &base, &token, &body, stream_callback.as_ref()).await?;
+    let (text, calls) = chatgpt_output(&value, &allowed)?;
+    if calls.len() > 1 {
+        return Err("ChatGPT plan returned multiple proposals".to_owned());
+    }
+    Ok(AiResponse {
+        text,
+        proposed_batch: calls.into_iter().next().map(|call| call.arguments),
+        telemetry: None,
+    })
+}
+
+async fn chatgpt_tools(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    request: crate::ai_tools::ToolChatRequest<'_>,
+    allow_loopback: bool,
+) -> Result<crate::ai_tools::ToolChatResponse, String> {
+    use crate::ai_tools::{HarnessMessage, ToolChatResponse, normalized_tool};
+    let (base, token) = chatgpt_connection(endpoint, secret, allow_loopback).await?;
+    let mut input = Vec::new();
+    for message in request.messages {
+        match message {
+            HarnessMessage::User { content } => {
+                input.push(json!({"role":"user","content":content}))
+            }
+            HarnessMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                if !text.is_empty() {
+                    input.push(json!({"role":"assistant","content":text}));
+                }
+                for call in tool_calls {
+                    input.push(json!({"type":"function_call","namespace":"float","name":call.name,"call_id":call.id,"arguments":call.arguments.to_string()}));
+                }
+            }
+            HarnessMessage::ToolResult {
+                call_id, content, ..
+            } => input
+                .push(json!({"type":"function_call_output","call_id":call_id,"output":content})),
+        }
+    }
+    let tools = request
+        .tools
+        .iter()
+        .map(|t| json!({"name":t.name,"description":t.description,"parameters":normalized_tool(t)}))
+        .collect();
+    let body = crate::chatgpt_plan::responses_request(model, request.system, input, tools);
+    let value = chatgpt_send(client, &base, &token, &body, request.on_stream.as_ref()).await?;
+    let allowed = request
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect::<Vec<_>>();
+    // The harness interprets an empty tool list according to its current stage:
+    // it can request another tool or accept a final response after the work.
+    let (text, tool_calls) = chatgpt_output(&value, &allowed)?;
+    Ok(ToolChatResponse {
+        text,
+        tool_calls,
+        provider_echo: None,
+        telemetry: None,
+        recovered_from_text: false,
+        incomplete_reason: None,
+    })
+}
+
+#[cfg(test)]
+mod chatgpt_plan_adapter_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn server(
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&bytes[..pos]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= pos + 4 + length {
+                        break;
+                    }
+                }
+            }
+            socket.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        (format!("http://{address}"), thread)
+    }
+
+    #[tokio::test]
+    async fn models_and_responses_use_loopback_and_stateless_body() {
+        let token = RedactedSecret("fake-secret".to_owned());
+        let (url, handle) = server(
+            "200 OK",
+            "application/json",
+            r#"{"models":[{"slug":"a","display_name":"A","visibility":"list"},{"slug":"hidden","display_name":"Hidden","visibility":"hide"}]}"#,
+        );
+        let models = RealAiProvider
+            .list_models(
+                &AiProviderKind::ChatgptPlan,
+                &url,
+                Some(&token),
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "a");
+        assert!(handle.join().unwrap().starts_with("GET /v1/models "));
+        let (url, handle) = server(
+            "200 OK",
+            "text/event-stream",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"hello\"}]}]}}\n\n",
+        );
+        let response = RealAiProvider
+            .chat(
+                &AiProviderKind::ChatgptPlan,
+                &url,
+                "a",
+                Some(&token),
+                &[AiChatRole {
+                    role: "user".into(),
+                    content: "hi".into(),
+                }],
+                Some("rules"),
+                None,
+                None,
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.text, "hello");
+        let request = handle.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["instructions"], "rules");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        for key in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "previous_response_id",
+        ] {
+            assert!(body.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_turn_preserves_text_only_completion_for_the_harness() {
+        let token = RedactedSecret("fixture-credential".to_owned());
+        let (url, handle) = server(
+            "200 OK",
+            "text/event-stream",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"Finished\"}]}]}}\n\n",
+        );
+        let result = chatgpt_tools(
+            &build_client(Duration::from_secs(5)).unwrap(),
+            &url,
+            "fixture-model",
+            Some(&token),
+            crate::ai_tools::ToolChatRequest {
+                system: "rules",
+                messages: &[],
+                tools: &[],
+                require_tool: true,
+                on_stream: None,
+                reasoning: false,
+            },
+            true,
+        )
+        .await;
+        handle.join().unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.text, "Finished");
+        assert!(result.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn tool_calls_are_validated_as_a_whole() {
+        let output = json!({"output":[{"type":"function_call","name":"ok","call_id":"1","arguments":"{}"},{"type":"function_call","name":"bad","call_id":"2","arguments":"{}"}]});
+        assert!(chatgpt_output(&output, &["ok".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn admission_detail_is_redacted_and_disconnect_is_error() {
+        let token = RedactedSecret("fake-secret".to_owned());
+        let (url, handle) = server(
+            "401 Unauthorized",
+            "application/json",
+            r#"{"detail":"fake-secret denied"}"#,
+        );
+        let error = RealAiProvider
+            .list_models(
+                &AiProviderKind::ChatgptPlan,
+                &url,
+                Some(&token),
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("401"));
+        assert!(!error.contains("fake-secret"));
+        handle.join().unwrap();
+        let (url, handle) = server(
+            "200 OK",
+            "text/event-stream",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        );
+        let result = RealAiProvider
+            .chat(
+                &AiProviderKind::ChatgptPlan,
+                &url,
+                "a",
+                Some(&token),
+                &[],
+                None,
+                None,
+                None,
+                Duration::from_secs(5),
+                true,
+            )
+            .await;
+        assert!(result.unwrap_err().contains("before completion"));
+        handle.join().unwrap();
     }
 }

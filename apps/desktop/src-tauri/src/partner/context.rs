@@ -54,6 +54,7 @@ pub(crate) async fn resolve_budget(
 ) -> ContextBudget {
     use crate::ai_provider::AiProviderKind;
     let context_tokens = match provider {
+        AiProviderKind::ChatgptPlan => 32_768,
         AiProviderKind::Gemini => gemini_context_length(endpoint, model, secret)
             .await
             .unwrap_or(32_768),
