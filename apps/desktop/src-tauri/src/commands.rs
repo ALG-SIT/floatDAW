@@ -1245,7 +1245,7 @@ async fn refine_ai_draft_request(
         crate::ai_provider::AiProviderKind::Gemini
             | crate::ai_provider::AiProviderKind::ChatgptPlan
     ) {
-        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
+        crate::settings::verify_cloud_consent_from_path(&settings_path, &provider)?;
     }
     let secret = secrets
         .read_secret(&provider)?
@@ -3596,7 +3596,7 @@ async fn chat_ai_request(
         crate::ai_provider::AiProviderKind::Gemini
             | crate::ai_provider::AiProviderKind::ChatgptPlan
     ) {
-        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
+        crate::settings::verify_cloud_consent_from_path(&settings_path, &provider)?;
     }
 
     if model.trim().is_empty() {
@@ -3733,7 +3733,7 @@ pub async fn test_ai_provider(
     ) {
         let config_dir = crate::config_dir_for_app(&app)?;
         let settings_path = config_dir.join("settings.json");
-        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
+        crate::settings::verify_cloud_consent_from_path(&settings_path, &provider)?;
     }
 
     let raw_secret = secrets.read_secret(&provider)?;

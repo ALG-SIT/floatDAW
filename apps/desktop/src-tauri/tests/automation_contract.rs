@@ -84,6 +84,30 @@ fn headless_rpc_with_config(
     runtime.shutdown().unwrap();
 }
 
+#[test]
+fn automated_chat_requires_consent_for_the_requested_cloud_provider() {
+    use float_desktop::automation::dispatch;
+    use float_desktop::settings::{AppSettings, save_settings};
+    use serde_json::json;
+
+    headless_rpc_with_config(|_, ctx, config_dir| {
+        let path = config_dir.join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.ai.provider = Some(serde_json::from_value(json!("gemini")).unwrap());
+        settings.ai.cloud_consent = true;
+        save_settings(&path, &settings).unwrap();
+        // An empty model keeps both paths local. Check which gate rejects it.
+        let params = json!({"provider":"chatgpt_plan", "model":""});
+        let error = dispatch(ctx, "chat_ai", &params).unwrap_err();
+        assert!(error.message.contains("Cloud AI consent not granted"));
+
+        settings.ai.provider = Some(serde_json::from_value(json!("chatgpt_plan")).unwrap());
+        save_settings(&path, &settings).unwrap();
+        let error = dispatch(ctx, "chat_ai", &params).unwrap_err();
+        assert_eq!(error.message, "Model ID must be provided");
+    });
+}
+
 fn headless_single_file_rpc(
     test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
 ) {

@@ -1374,7 +1374,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let model: Option<String> = param_opt(params, "model")?;
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
             if matches!(provider, crate::ai_provider::AiProviderKind::Gemini | crate::ai_provider::AiProviderKind::ChatgptPlan) {
-                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path())?;
+                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path(), &provider)?;
             }
             let redacted = ctx
                 .secrets
@@ -1421,7 +1421,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "chat_ai" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             if matches!(provider, crate::ai_provider::AiProviderKind::Gemini | crate::ai_provider::AiProviderKind::ChatgptPlan) {
-                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path())?;
+                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path(), &provider)?;
             }
             let model: String = param(params, "model")?;
             if model.trim().is_empty() {
@@ -1566,7 +1566,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             }
             let settings_path = ctx.settings_path();
             if matches!(provider, crate::ai_provider::AiProviderKind::Gemini | crate::ai_provider::AiProviderKind::ChatgptPlan) {
-                crate::settings::verify_cloud_consent_from_path(&settings_path)?;
+                crate::settings::verify_cloud_consent_from_path(&settings_path, &provider)?;
             }
             let secret = ctx
                 .secrets

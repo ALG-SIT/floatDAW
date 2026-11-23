@@ -49,3 +49,21 @@ it("does not repeat the welcome and opens usage with the fixed command", async (
   expect(button).toBeTruthy(); await act(async () => button!.click());
   expect(invoke).toHaveBeenCalledWith("open_chatgpt_usage");
 });
+
+it("cancels an in-flight sign-in when settings unmount", async () => {
+  const signedOut = { signedIn: false, email: null, planAllowed: false, welcomeShown: false };
+  let finishSignIn!: (status: typeof signedOut) => void;
+  const signIn = new Promise<typeof signedOut>(resolve => { finishSignIn = resolve; });
+  invoke.mockImplementation(async (cmd: string) => cmd === "chatgpt_plan_status" ? signedOut : cmd === "chatgpt_plan_sign_in" ? signIn : undefined);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  cleanup = () => act(() => root.unmount());
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><ChatgptPlanSettings /></I18nProvider>));
+  await act(async () => container.querySelector("button")!.click());
+  expect(invoke).toHaveBeenCalledWith("chatgpt_plan_sign_in", { reconsent: false });
+  expect(invoke).not.toHaveBeenCalledWith("chatgpt_plan_cancel_sign_in");
+  await act(async () => root.render(null));
+  expect(invoke).toHaveBeenCalledWith("chatgpt_plan_cancel_sign_in");
+  await act(async () => finishSignIn(signedOut));
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "chatgpt_plan_cancel_sign_in")).toHaveLength(1);
+});

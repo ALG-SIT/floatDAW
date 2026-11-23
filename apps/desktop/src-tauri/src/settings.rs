@@ -379,10 +379,13 @@ pub fn load_settings(path: &Path) -> Result<AppSettings, String> {
     serde_json::from_str(&content).map_err(|e| e.to_string())
 }
 
-/// Helper to verify cloud consent from a persisted settings file.
-pub fn verify_cloud_consent_from_path(settings_path: &Path) -> Result<(), String> {
+/// Verifies that persisted cloud consent names the requested provider.
+pub fn verify_cloud_consent_from_path(
+    settings_path: &Path,
+    provider: &crate::ai_provider::AiProviderKind,
+) -> Result<(), String> {
     let settings = load_settings(settings_path)?;
-    if !settings.ai.cloud_consent {
+    if !settings.ai.cloud_consent || settings.ai.provider.as_ref() != Some(provider) {
         return Err("Cloud AI consent not granted in AppSettings".to_string());
     }
     Ok(())
@@ -676,19 +679,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
 
+        use crate::ai_provider::AiProviderKind::Gemini;
+
         // 1. Missing file: default has consent false, must fail
-        assert!(verify_cloud_consent_from_path(&path).is_err());
+        assert!(verify_cloud_consent_from_path(&path, &Gemini).is_err());
 
         // 2. Saved with consent false: must fail
         let mut settings = AppSettings::default();
+        settings.ai.provider = Some(Gemini);
         settings.ai.cloud_consent = false;
         save_settings(&path, &settings).unwrap();
-        assert!(verify_cloud_consent_from_path(&path).is_err());
+        assert!(verify_cloud_consent_from_path(&path, &Gemini).is_err());
 
         // 3. Saved with consent true: must succeed
         settings.ai.cloud_consent = true;
         save_settings(&path, &settings).unwrap();
-        assert!(verify_cloud_consent_from_path(&path).is_ok());
+        assert!(verify_cloud_consent_from_path(&path, &Gemini).is_ok());
+    }
+
+    #[test]
+    fn gemini_consent_does_not_authorize_chatgpt_plan() {
+        use crate::ai_provider::AiProviderKind::{ChatgptPlan, Gemini};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.ai.provider = Some(Gemini);
+        settings.ai.cloud_consent = true;
+        save_settings(&path, &settings).unwrap();
+        let check = |requested| verify_cloud_consent_from_path(&path, &requested);
+        assert!(check(Gemini).is_ok());
+        assert!(check(ChatgptPlan).is_err());
+        settings.ai.provider = Some(ChatgptPlan);
+        save_settings(&path, &settings).unwrap();
+        assert!(check(ChatgptPlan).is_ok());
+        assert!(check(Gemini).is_err());
     }
 
     #[test]

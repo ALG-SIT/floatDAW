@@ -159,6 +159,14 @@ fn signed_jwt_validates_signature_and_claims() {
 }
 
 async fn mock_server(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
+    mock_server_before_response(status, body, || {}).await
+}
+
+async fn mock_server_before_response(
+    status: &str,
+    body: &str,
+    before_response: impl FnOnce() + Send + 'static,
+) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let response = format!(
@@ -190,6 +198,7 @@ async fn mock_server(status: &str, body: &str) -> (String, tokio::task::JoinHand
                 }
             }
         }
+        before_response();
         stream.write_all(response.as_bytes()).await.unwrap();
         String::from_utf8(data).unwrap()
     });
@@ -199,7 +208,7 @@ async fn mock_server(status: &str, body: &str) -> (String, tokio::task::JoinHand
 #[tokio::test]
 async fn refresh_rotation_is_serialized() {
     let store = crate::secrets::SessionSecretStore::new();
-    let lock = tokio::sync::Mutex::new(());
+    let config = tempfile::tempdir().unwrap();
     save_credentials(&store, &credentials()).unwrap();
     let (url, server) = mock_server(
         "200 OK",
@@ -207,8 +216,8 @@ async fn refresh_rotation_is_serialized() {
     )
     .await;
     let (a, b) = tokio::join!(
-        access_token_with(&store, &url, &lock),
-        access_token_with(&store, &url, &lock)
+        access_token_with(&store, &url, config.path()),
+        access_token_with(&store, &url, config.path())
     );
     assert_eq!(a.unwrap().0, "new");
     assert_eq!(b.unwrap().0, "new");
@@ -236,12 +245,12 @@ async fn refresh_terminal_errors_clear_session_and_server_errors_preserve_it() {
         "refresh_token_reused",
     ] {
         let store = crate::secrets::SessionSecretStore::new();
-        let lock = tokio::sync::Mutex::new(());
+        let config = tempfile::tempdir().unwrap();
         save_credentials(&store, &credentials()).unwrap();
         let (url, server) =
             mock_server("400 Bad Request", &format!(r#"{{"error":"{code}"}}"#)).await;
         assert!(
-            access_token_with(&store, &url, &lock)
+            access_token_with(&store, &url, config.path())
                 .await
                 .unwrap_err()
                 .contains("sign in again")
@@ -250,10 +259,14 @@ async fn refresh_terminal_errors_clear_session_and_server_errors_preserve_it() {
         assert!(load_credentials(&store).unwrap().is_none());
     }
     let store = crate::secrets::SessionSecretStore::new();
-    let lock = tokio::sync::Mutex::new(());
+    let config = tempfile::tempdir().unwrap();
     save_credentials(&store, &credentials()).unwrap();
     let (url, server) = mock_server("503 Service Unavailable", "{}").await;
-    assert!(access_token_with(&store, &url, &lock).await.is_err());
+    assert!(
+        access_token_with(&store, &url, config.path())
+            .await
+            .is_err()
+    );
     server.await.unwrap();
     assert_eq!(
         load_credentials(&store)
@@ -268,7 +281,7 @@ async fn refresh_terminal_errors_clear_session_and_server_errors_preserve_it() {
 #[tokio::test]
 async fn identity_without_offline_grant_remains_signed_in_but_cannot_infer() {
     let store = crate::secrets::SessionSecretStore::new();
-    let lock = tokio::sync::Mutex::new(());
+    let config = tempfile::tempdir().unwrap();
     let mut c = credentials();
     c.refresh_token = None;
     c.scopes = vec!["openid".into(), "chatgpt.tokens.use.direct".into()];
@@ -278,7 +291,7 @@ async fn identity_without_offline_grant_remains_signed_in_but_cannot_infer() {
     assert!(status.signed_in);
     assert!(!status.plan_allowed);
     assert!(
-        access_token_with(&store, "http://127.0.0.1:1", &lock)
+        access_token_with(&store, "http://127.0.0.1:1", config.path())
             .await
             .is_err()
     );
@@ -300,5 +313,162 @@ async fn callback_accepts_split_request_line() {
     assert_eq!(
         server.await.unwrap().unwrap(),
         ("c".into(), "issued".into())
+    );
+}
+
+#[tokio::test]
+async fn refresh_across_independent_callers_reuses_the_rotated_session() {
+    let store = crate::secrets::SessionSecretStore::new();
+    let config = tempfile::tempdir().unwrap();
+    save_credentials(&store, &credentials()).unwrap();
+    let (url, server) = mock_server(
+        "200 OK",
+        r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#,
+    )
+    .await;
+    let (a, b) = tokio::join!(
+        access_token_with(&store, &url, config.path()),
+        access_token_with(&store, &url, config.path())
+    );
+    assert_eq!(a.unwrap().0, "new");
+    assert_eq!(b.unwrap().0, "new");
+    assert!(server.await.unwrap().contains("refresh_token=refresh"));
+}
+
+#[derive(Default)]
+struct LimitedStore {
+    inner: crate::secrets::SessionSecretStore,
+    remaining_writes: std::sync::Mutex<Option<usize>>,
+}
+
+impl SecretStore for LimitedStore {
+    fn save_secret(&self, key: &str, value: &str) -> Result<(), String> {
+        if value.encode_utf16().count() * 2 >= 2560 {
+            return Err("password exceeds fixture limit".into());
+        }
+        if let Some(remaining) = self.remaining_writes.lock().unwrap().as_mut() {
+            *remaining = remaining.checked_sub(1).ok_or("injected storage failure")?;
+        }
+        self.inner.save_secret(key, value)
+    }
+    fn read_secret(&self, key: &str) -> Result<Option<String>, String> {
+        self.inner.read_secret(key)
+    }
+    fn delete_secret(&self, key: &str) -> Result<(), String> {
+        self.inner.delete_secret(key)
+    }
+}
+
+#[test]
+fn large_credential_rotation_publishes_only_complete_generations() {
+    let store = LimitedStore::default();
+    let mut c = credentials();
+    c.id_token = "i".repeat(2400);
+    c.access_token = "a".repeat(2800);
+    c.refresh_token = Some("r".repeat(800));
+    c.email = Some("テスト@example.test".into());
+    save_credentials(&store, &c).unwrap();
+    let original = serde_json::to_value(&c).unwrap();
+    let read = || serde_json::to_value(load_credentials(&store).unwrap().unwrap()).unwrap();
+    assert!(read() == original);
+    c.refresh_token = Some("n".repeat(2000));
+    *store.remaining_writes.lock().unwrap() = Some(1);
+    assert!(save_credentials(&store, &c).is_err());
+    assert!(read() == original);
+    *store.remaining_writes.lock().unwrap() = None;
+    save_credentials(&store, &c).unwrap();
+    assert!(read() == serde_json::to_value(&c).unwrap());
+}
+
+#[tokio::test]
+async fn callback_ignores_a_connection_closed_before_the_request_line() {
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first = TcpStream::connect(addr).await.unwrap();
+    drop(first);
+    let mut browser = TcpStream::connect(addr).await.unwrap();
+    browser.write_all(b"GET /auth/callback?state=s&code=c&client_id=issued HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), listen_callback(listener, "s", None))
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap(), ("c".into(), "issued".into()));
+}
+
+#[tokio::test]
+async fn invalid_grant_does_not_delete_a_replaced_refresh_token() {
+    let store = std::sync::Arc::new(crate::secrets::SessionSecretStore::new());
+    let config = tempfile::tempdir().unwrap();
+    save_credentials(store.as_ref(), &credentials()).unwrap();
+    let replacement_store = store.clone();
+    let (url, server) = mock_server_before_response(
+        "400 Bad Request",
+        r#"{"error":"invalid_grant"}"#,
+        move || {
+            // Model an older process that still writes the legacy format
+            // without acquiring the session lock.
+            let mut next = credentials();
+            next.refresh_token = Some("rotated".into());
+            next.access_token = "new".into();
+            next.expiry = now() + 3600;
+            replacement_store
+                .save_secret(KEY, &serde_json::to_string(&next).unwrap())
+                .unwrap();
+        },
+    )
+    .await;
+    assert_eq!(
+        access_token_with(store.as_ref(), &url, config.path())
+            .await
+            .unwrap()
+            .0,
+        "new"
+    );
+    assert!(server.await.unwrap().contains("refresh_token=refresh"));
+    assert_eq!(
+        load_credentials(store.as_ref())
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("rotated")
+    );
+}
+
+#[tokio::test]
+async fn session_lock_excludes_a_separate_process() {
+    const CHILD_DIR: &str = "FLOAT_TEST_CHATGPT_SESSION_LOCK_CHILD";
+    if let Some(config) = std::env::var_os(CHILD_DIR) {
+        let config = PathBuf::from(config);
+        let result = tokio::time::timeout(Duration::from_millis(150), lock_session(&config)).await;
+        assert!(
+            result.is_err(),
+            "child acquired the lease while the parent held it"
+        );
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let held = lock_session(config.path()).await.unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "chatgpt_auth::tests::session_lock_excludes_a_separate_process",
+            ])
+            .env(CHILD_DIR, config.path())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.success());
+    drop(held);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), lock_session(config.path()))
+            .await
+            .unwrap()
+            .is_ok()
     );
 }

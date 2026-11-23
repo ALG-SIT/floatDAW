@@ -1,5 +1,7 @@
 //! ChatGPT plan OAuth session and protected credential storage.
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +21,6 @@ const RESOURCE: &str = "https://api.openai.com/v1";
 const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const KEY: &str = "chatgpt_plan_session";
-static SESSION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static ATTEMPT: OnceLock<Mutex<Option<CancellationToken>>> = OnceLock::new();
 
 /// Public, token-free account status.
@@ -93,14 +94,157 @@ fn now() -> u64 {
 fn store() -> KeychainSecretStore {
     KeychainSecretStore::new("floatAIDAW")
 }
-fn load_credentials(s: &dyn SecretStore) -> Result<Option<Credentials>, String> {
-    s.read_secret(KEY)?
-        .map(|v| serde_json::from_str(&v).map_err(|_| "Invalid stored ChatGPT credentials".into()))
-        .transpose()
+// keyring's Windows set_password limit is 2560 UTF-16 bytes. Base64
+// makes each 1200-character chunk exactly 2400 UTF-16 bytes or smaller.
+const CHUNK_SIZE: usize = 1200;
+const MAX_CHUNKS: usize = 1024;
+const MANIFEST_PREFIX: &str = "v1:";
+
+#[derive(Deserialize, Serialize)]
+struct CredentialGeneration {
+    generation: uuid::Uuid,
+    chunks: usize,
 }
+
+impl CredentialGeneration {
+    fn parse(value: &str) -> Result<Option<Self>, String> {
+        let Some(manifest) = value.strip_prefix(MANIFEST_PREFIX) else {
+            return Ok(None); // Legacy single-entry JSON.
+        };
+        let generation: Self =
+            serde_json::from_str(manifest).map_err(|_| "Invalid ChatGPT credential manifest")?;
+        if !(1..=MAX_CHUNKS).contains(&generation.chunks) {
+            return Err("Invalid ChatGPT credential manifest".into());
+        }
+        Ok(Some(generation))
+    }
+
+    fn key(&self, index: usize) -> String {
+        format!("{KEY}:{}:{index}", self.generation)
+    }
+
+    fn delete_chunks(&self, s: &dyn SecretStore, count: usize) -> Result<(), String> {
+        let mut result = Ok(());
+        for index in 0..count {
+            if s.delete_secret(&self.key(index)).is_err() {
+                result = Err("Could not delete ChatGPT credentials".into());
+            }
+        }
+        result
+    }
+}
+
+fn read_credential_entry(s: &dyn SecretStore, key: &str) -> Result<Option<String>, String> {
+    s.read_secret(key)
+        .map_err(|_| "Could not read ChatGPT credentials".into())
+}
+
+fn load_credentials(s: &dyn SecretStore) -> Result<Option<Credentials>, String> {
+    let Some(value) = read_credential_entry(s, KEY)? else {
+        return Ok(None);
+    };
+    let invalid = |_| "Invalid stored ChatGPT credentials".to_owned();
+    if let Some(manifest) = CredentialGeneration::parse(&value)? {
+        let mut encoded = String::with_capacity(manifest.chunks * CHUNK_SIZE);
+        for index in 0..manifest.chunks {
+            let chunk = read_credential_entry(s, &manifest.key(index))?
+                .filter(|chunk| !chunk.is_empty() && chunk.len() <= CHUNK_SIZE)
+                .ok_or("Incomplete stored ChatGPT credentials")?;
+            encoded.push_str(&chunk);
+        }
+        let decoded = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| "Invalid stored ChatGPT credentials")?;
+        serde_json::from_slice(&decoded).map(Some).map_err(invalid)
+    } else {
+        serde_json::from_str(&value).map(Some).map_err(invalid)
+    }
+}
+
+// All production reads and writes are under the same session lock. Publish
+// the manifest last, so even a partially written generation is never read.
 fn save_credentials(s: &dyn SecretStore, c: &Credentials) -> Result<(), String> {
-    let value = serde_json::to_string(c).map_err(|_| "Could not encode ChatGPT credentials")?;
-    s.save_secret(KEY, &value)
+    let previous = match read_credential_entry(s, KEY)? {
+        Some(value) => CredentialGeneration::parse(&value)?,
+        None => None,
+    };
+    let json = serde_json::to_vec(c).map_err(|_| "Could not encode ChatGPT credentials")?;
+    let encoded = URL_SAFE_NO_PAD.encode(json);
+    let next = CredentialGeneration {
+        generation: uuid::Uuid::new_v4(),
+        chunks: encoded.len().div_ceil(CHUNK_SIZE),
+    };
+    if next.chunks > MAX_CHUNKS {
+        return Err("ChatGPT credentials exceed storage limit".into());
+    }
+    let manifest = format!(
+        "{MANIFEST_PREFIX}{}",
+        serde_json::to_string(&next).map_err(|_| "Could not encode ChatGPT credential manifest")?
+    );
+    let mut written = 0;
+    let publish = (|| {
+        for chunk in encoded.as_bytes().chunks(CHUNK_SIZE) {
+            // The base64 encoder emits only ASCII.
+            let chunk =
+                std::str::from_utf8(chunk).map_err(|_| "Could not encode ChatGPT credentials")?;
+            s.save_secret(&next.key(written), chunk)
+                .map_err(|_| "Could not save ChatGPT credentials")?;
+            written += 1;
+        }
+        s.save_secret(KEY, &manifest)
+            .map_err(|_| "Could not publish ChatGPT credentials")
+    })();
+    if let Err(e) = publish {
+        let _ = next.delete_chunks(s, written);
+        return Err(e.into());
+    }
+    if let Some(previous) = previous {
+        // The new generation is already committed. Cleanup cannot roll it back.
+        let _ = previous.delete_chunks(s, previous.chunks);
+    }
+    Ok(())
+}
+
+fn delete_credentials(s: &dyn SecretStore) -> Result<(), String> {
+    let Some(value) = read_credential_entry(s, KEY)? else {
+        return Ok(());
+    };
+    if let Some(manifest) = CredentialGeneration::parse(&value)? {
+        manifest.delete_chunks(s, manifest.chunks)?;
+    }
+    s.delete_secret(KEY)
+        .map_err(|_| "Could not delete ChatGPT credentials".into())
+}
+
+fn session_config_dir() -> PathBuf {
+    // FLOAT_CONFIG_DIR isolates settings/registration but does not change the
+    // per-user Keychain entry. Every caller of that entry needs the same lock.
+    crate::headless::default_config_dir()
+}
+
+async fn lock_session(config_dir: &Path) -> Result<File, String> {
+    std::fs::create_dir_all(config_dir)
+        .map_err(|_| "Could not create ChatGPT session directory")?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(config_dir.join(".chatgpt-plan-session.lock"))
+        .map_err(|_| "Could not open ChatGPT session lock")?;
+    // Never unlink the lock file: existing file handles must keep contending
+    // for the same inode. Drop releases the lease even on cancellation.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(TryLockError::WouldBlock) => return Err("ChatGPT session is busy".into()),
+            Err(TryLockError::Error(_)) => return Err("Could not lock ChatGPT session".into()),
+        }
+    }
 }
 fn registration_path() -> std::path::PathBuf {
     crate::headless::config_dir().join("chatgpt-plan-registration.json")
@@ -144,7 +288,7 @@ fn plan_allowed(c: &Credentials) -> bool {
 }
 /// Return the current token-free status.
 pub async fn status() -> Result<ChatgptPlanStatus, String> {
-    let _guard = SESSION_LOCK.lock().await;
+    let _guard = lock_session(&session_config_dir()).await?;
     Ok(status_for(
         &load_registration()?,
         load_credentials(&store())?.as_ref(),
@@ -320,7 +464,7 @@ async fn listen_callback(
             .await
             .map_err(|_| "OAuth listener failed")?;
         let mut buf = Vec::with_capacity(1024);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let read = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if buf.windows(2).any(|w| w == b"\r\n") {
                     return Ok(());
@@ -339,8 +483,10 @@ async fn listen_callback(
                 buf.extend_from_slice(&chunk[..n]);
             }
         })
-        .await
-        .map_err(|_| "OAuth callback timed out")??;
+        .await;
+        if !matches!(read, Ok(Ok(()))) {
+            continue; // A dropped or stalled connection is not an OAuth result.
+        }
         let request = std::str::from_utf8(&buf).unwrap_or("");
         let target = request
             .lines()
@@ -405,9 +551,11 @@ async fn sign_in_inner(
     reconsent: bool,
     cancel: CancellationToken,
 ) -> Result<ChatgptPlanStatus, String> {
-    let _guard = tokio::select! {
+    let config_dir = session_config_dir();
+    let guard = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return Err("ChatGPT sign-in cancelled".into()),
-        guard = SESSION_LOCK.lock() => guard,
+        guard = lock_session(&config_dir) => guard?,
     };
     let mut r = load_registration()?;
     if r.host_id.is_empty() {
@@ -415,7 +563,7 @@ async fn sign_in_inner(
         save_registration(&r)?;
     }
     let old = load_credentials(&store())?;
-    drop(_guard);
+    drop(guard);
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:1455").await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -506,7 +654,7 @@ async fn sign_in_inner(
         Ok::<_, String>(c)
     };
     let c = tokio::select! { _ = cancel.cancelled() => return Err("ChatGPT sign-in cancelled".into()), result = exchange => result? };
-    let _guard = SESSION_LOCK.lock().await;
+    let _guard = lock_session(&config_dir).await?;
     if cancel.is_cancelled() {
         return Err("ChatGPT sign-in cancelled".into());
     }
@@ -529,7 +677,7 @@ pub fn cancel_sign_in() -> bool {
 }
 /// Record that the welcome dialog was acknowledged.
 pub async fn acknowledge_welcome() -> Result<(), String> {
-    let _guard = SESSION_LOCK.lock().await;
+    let _guard = lock_session(&session_config_dir()).await?;
     let mut r = load_registration()?;
     r.welcome_shown = true;
     save_registration(&r)
@@ -537,10 +685,12 @@ pub async fn acknowledge_welcome() -> Result<(), String> {
 /// Revoke the renewable session and erase local credentials.
 pub async fn sign_out() -> Result<SignOutResult, String> {
     cancel_sign_in();
-    let _guard = SESSION_LOCK.lock().await;
+    let _guard = lock_session(&session_config_dir()).await?;
     let s = store();
-    let c = load_credentials(&s)?;
-    let mut confirmed = c.is_none();
+    let loaded = load_credentials(&s);
+    let mut confirmed = matches!(&loaded, Ok(None));
+    // A partial local record can still be erased; it cannot be revoked.
+    let c = loaded.ok().flatten();
     if let Some(c) = c
         && let Some(refresh_token) = c.refresh_token.as_deref().filter(|token| !token.is_empty())
         && let Ok(client) = reqwest::Client::builder()
@@ -571,7 +721,7 @@ pub async fn sign_out() -> Result<SignOutResult, String> {
             }
         }
     }
-    s.delete_secret(KEY)?;
+    delete_credentials(&s)?;
     Ok(SignOutResult {
         remote_revocation_confirmed: confirmed,
     })
@@ -585,7 +735,7 @@ pub async fn access_token() -> Result<RedactedSecret, String> {
         access_token_with(
             &store(),
             &format!("{ISSUER}/api/accounts/oauth/token"),
-            &SESSION_LOCK,
+            &session_config_dir(),
         )
         .await
     })
@@ -596,9 +746,9 @@ pub async fn access_token() -> Result<RedactedSecret, String> {
 async fn access_token_with(
     s: &dyn SecretStore,
     endpoint: &str,
-    lock: &tokio::sync::Mutex<()>,
+    config_dir: &Path,
 ) -> Result<RedactedSecret, String> {
-    let _guard = lock.lock().await;
+    let _guard = lock_session(config_dir).await?;
     let mut c = load_credentials(s)?.ok_or("Sign in to ChatGPT first")?;
     if !plan_allowed(&c) {
         return Err("ChatGPT plan permission is required".into());
@@ -643,7 +793,17 @@ async fn access_token_with(
                             | "refresh_token_reused"
                     )
                 ) {
-                    s.delete_secret(KEY)?;
+                    // Recheck before deleting in case an older process that
+                    // does not take the file lock has since replaced the grant.
+                    if let Some(latest) = load_credentials(s)? {
+                        if latest.refresh_token != c.refresh_token {
+                            if plan_allowed(&latest) && latest.expiry > now() {
+                                return Ok(RedactedSecret(latest.access_token));
+                            }
+                            return Err("ChatGPT session changed; retry the request".into());
+                        }
+                        delete_credentials(s)?;
+                    }
                     return Err("ChatGPT session expired; sign in again".into());
                 }
             }
