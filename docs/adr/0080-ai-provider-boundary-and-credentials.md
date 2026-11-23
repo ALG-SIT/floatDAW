@@ -19,6 +19,8 @@ model providerを追加しても別の編集経路を作らず、credentialを�
 7. **会話履歴とプロジェクト 状態を分ける。** 会話履歴はapplication 状態として扱い、プロジェクト 状態には保存しない。requestはキャンセル可能でタイムアウト上限を持つ。provider不在、credential無効、レート limit、不正JSON、スキーマ違反ではAI requestだけを無効にし、通常のプロジェクト編集、audio、MCPを止めない。OpenAI互換providerは利用者向けのtext deltaを会話へstreamする。tool call名と引数はresponse全体を検証するまで非公開とする。
 8. **MCP接続情報の表示と権限を分ける。** External MCPは既存トランスポートと起動単位付与権限を使う。desktopはエンドポイント表示、トークン発行/revoke、client設定のコピーを提供できるが、別applicationの設定を書き換えない。配布desktop executableは`--mcp-stdio --project PATH`を開発用`float-daw` binaryと同じstdio launcherへ渡し、Claude Desktopへコピーする設定が実際に同梱されるexecutableを指すようにする。
 
+内蔵PartnerのChatGPTプラン対応とOAuth資格情報は[ADR-0126](0126-chatgpt-plan-provider.md)に従う。
+
 ## 現行の権限契約（ADR-0109による更新）
 
 Task 0080当時の「外部MCPは`ProposeOnly`」「採用はtrusted UIだけ」という規則は、[ADR-0109](0109-shared-production-skills-api.md)で更新された。現在はトランスポートではなく、認証済みの主体に付与された権限で認可する。外部の主体にも`ExecuteSafe`を付与でき、許可された編集はCommandBus経由でプロジェクト本体へ反映できる。`ReadOnly`と`ProposeOnly`では編集をコミットできない。
