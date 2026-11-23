@@ -103,7 +103,24 @@ export const physicalJa = {
 
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "ChatGPTで続ける",
+  "chatgptPlan.title": "ChatGPTプランを使う",
+  "chatgptPlan.description": "対象のリクエストはOpenAIに送信され、ChatGPTプランまたはクレジットが使われます。",
+  "chatgptPlan.signOut": "サインアウト",
+  "chatgptPlan.manage": "使用量を管理",
+  "chatgptPlan.reauthorize": "ChatGPTプランの使用を許可",
+  "chatgptPlan.notAllowed": "ChatGPTプランの使用が許可されていません。",
+  "chatgptPlan.welcome": "ChatGPTプランを使用しています",
+  "chatgptPlan.welcomeBody": "対象のリクエストにはChatGPTプランが使われます。使用量はChatGPTの設定で管理できます。",
+  "chatgptPlan.gotIt": "了解",
+  "chatgptPlan.cancel": "サインインをキャンセル",
+  "chatgptPlan.revocationFailed": "リモートでのサインアウトを確認できませんでした。",
+  "chatgptPlan.using": "ChatGPTプランを使用中",
+  "chatgptPlan.limit": "使用量の上限に達しました。ChatGPTの設定で上限を確認してください。",
+  "chatgptPlan.consent": "音声とファイルを除く構造化されたプロジェクト情報をHTTPSでOpenAIに送信し、ChatGPTプランを使用します。",
+  "chatgptPlan.error": "処理できませんでした。もう一度お試しください。",
   ...physicalJa,
   "physical.float.piano.name": physicalJa["physical.float.piano.name"],
   "instrument.piano.description": physicalJa["instrument.piano.description"],

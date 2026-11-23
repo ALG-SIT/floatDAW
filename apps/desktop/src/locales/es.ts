@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Spanish UI dictionary. Keys must exactly match the English dictionary. */
 export const es: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Continuar con ChatGPT",
+  "chatgptPlan.title": "Usar tu plan de ChatGPT",
+  "chatgptPlan.description": "Las solicitudes aptas se envían a OpenAI y usan tu plan o créditos de ChatGPT.",
+  "chatgptPlan.signOut": "Cerrar sesión",
+  "chatgptPlan.manage": "Administrar uso",
+  "chatgptPlan.reauthorize": "Permitir el plan de ChatGPT",
+  "chatgptPlan.notAllowed": "El uso del plan de ChatGPT no está autorizado.",
+  "chatgptPlan.welcome": "Estás usando tu plan de ChatGPT",
+  "chatgptPlan.welcomeBody": "Las solicitudes aptas usan tu plan de ChatGPT. Administra el uso en la configuración de ChatGPT.",
+  "chatgptPlan.gotIt": "Entendido",
+  "chatgptPlan.cancel": "Cancelar inicio de sesión",
+  "chatgptPlan.revocationFailed": "No se pudo confirmar el cierre de sesión remoto.",
+  "chatgptPlan.using": "Usando el plan de ChatGPT",
+  "chatgptPlan.limit": "Límite de uso alcanzado. Revisa el límite en la configuración de ChatGPT.",
+  "chatgptPlan.consent": "Enviar el contexto estructurado del proyecto, sin audio ni archivos, a OpenAI por HTTPS usando tu plan de ChatGPT.",
+  "chatgptPlan.error": "No se pudo completar la solicitud. Inténtalo de nuevo.",
   "physical.float.piano.name": "Float Piano",
   "instrument.piano.description": "Cuerdas percutidas, resonancia simpática y tabla armónica.",
   "physical.float.epiano.name": "Float Piano eléctrico",

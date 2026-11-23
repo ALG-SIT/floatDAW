@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
+import { ChatgptPlanSettings } from "./ChatgptPlanSettings";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry, PluginCatalogSnapshot } from "../types";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
@@ -29,7 +30,7 @@ type CredentialSource = "missing" | "session" | "keychain" | "development_env";
 
 export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp";
 
-type AiProviderId = "ollama" | "lm_studio" | "gemini";
+type AiProviderId = "ollama" | "lm_studio" | "gemini" | "chatgpt_plan";
 
 export interface SettingsModalProps {
   settings: AppSettings;
@@ -147,7 +148,7 @@ export default function SettingsModal({
   };
 
   const checkSecret = async (provider: string | null) => {
-    if (!provider) {
+    if (!provider || provider === "chatgpt_plan") {
       setSecretSource("missing");
       return;
     }
@@ -766,17 +767,19 @@ export default function SettingsModal({
                 id="settings-ai-provider"
                 value={ai.provider ?? ""}
                 onChange={(e) => {
-                  const val = e.target.value === "" ? null : (e.target.value as any);
+                  const val = (["ollama", "lm_studio", "gemini", "chatgpt_plan"] as const)
+                    .find((provider) => provider === e.target.value) ?? null;
                   const memory = providerMemoryRef.current;
                   // Remember the endpoint/model of the provider being left so switching back restores them.
                   if (ai.provider) {
                     memory[ai.provider] = { endpoint: ai.endpoint ?? "", model: ai.model ?? "" };
                   }
-                  const remembered = val ? memory[val as AiProviderId] : undefined;
+                  const remembered = val ? memory[val] : undefined;
                   onChangeAi({
                     ...ai,
                     provider: val,
-                    endpoint: remembered
+                    cloud_consent: val === ai.provider ? ai.cloud_consent : false,
+                    endpoint: val === "chatgpt_plan" ? null : remembered
                       ? remembered.endpoint
                       : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : null)),
                     model: remembered ? remembered.model : "",
@@ -787,6 +790,7 @@ export default function SettingsModal({
                 <option value="ollama">Ollama</option>
                 <option value="lm_studio">LM Studio</option>
                 <option value="gemini">Gemini</option>
+                <option value="chatgpt_plan">ChatGPT plan</option>
               </select>
             </div>
 
@@ -805,8 +809,10 @@ export default function SettingsModal({
                   </div>
                 )}
 
+                {ai.provider === "chatgpt_plan" && <ChatgptPlanSettings />}
+
                 {/* A local Ollama server has no API authentication, so it needs no credential. */}
-                {ai.provider !== "ollama" && (
+                {ai.provider !== "ollama" && ai.provider !== "chatgpt_plan" && (
                 <div className="export-field">
                   <label htmlFor="settings-ai-secret">
                     {ai.provider === "gemini" ? t("aiSettings.apiKey") : t("aiSettings.bearerToken")}
@@ -868,7 +874,7 @@ export default function SettingsModal({
                   <small>{t("aiSettings.modelCapabilityCaveat")}</small>
                 </div>
 
-                {ai.provider === "gemini" && (
+                {(ai.provider === "gemini" || ai.provider === "chatgpt_plan") && (
                   <div className="export-field">
                     <label style={{ display: "flex", alignItems: "start", gap: "6px", fontWeight: "normal" }}>
                       <input
@@ -877,7 +883,7 @@ export default function SettingsModal({
                         onChange={(e) => onChangeAi({ ...ai, cloud_consent: e.target.checked })}
                       />
                       <span>
-                        <strong>{t("aiSettings.cloudConsentTitle")}</strong> {t("aiSettings.cloudConsentBody")}
+                        <strong>{t("aiSettings.cloudConsentTitle")}</strong> {ai.provider === "chatgpt_plan" ? t("chatgptPlan.consent") : t("aiSettings.cloudConsentBody")}
                       </span>
                     </label>
                   </div>

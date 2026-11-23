@@ -11,6 +11,7 @@ import { AppIcon } from "./components/AppIcon";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
 import { PartnerComposer } from "./components/PartnerComposer";
+import { manageChatgptUsage, type ChatgptPlanStatus } from "./components/ChatgptPlanSettings";
 import { PartnerMessageFrame } from "./components/PartnerMessageFrame";
 import { readPartnerBackendPreference, writePartnerBackendPreference, subscribePartnerBackendPreference, type PartnerBackend, type AcpAgent, type AcpSettingsController } from "./acp";
 import { handleNativeTextEdit } from "./nativeTextEdit";
@@ -1488,6 +1489,20 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [planSelections, setPlanSelections] = useState<Record<string, number[]>>({});
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
+  const [chatgptPlanAllowed, setChatgptPlanAllowed] = useState(false);
+  const chatgptPlanSelected = appSettings?.ai?.provider === "chatgpt_plan";
+  useEffect(() => {
+    let current = true;
+    if (!chatgptPlanSelected) {
+      setChatgptPlanAllowed(false);
+    } else if (!showSettings) {
+      void invoke<ChatgptPlanStatus>("chatgpt_plan_status").then(
+        (status) => { if (current) setChatgptPlanAllowed(status.signedIn && status.planAllowed); },
+        () => { if (current) setChatgptPlanAllowed(false); },
+      );
+    }
+    return () => { current = false; };
+  }, [chatgptPlanSelected, showSettings, aiError]);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
   const setSettingsOpen = setShowSettings;
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
@@ -3829,7 +3844,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setAiError(t("ai.errorModelRequired"));
       return;
     }
-    if (ai.provider === "gemini" && !ai.cloud_consent) {
+    if ((ai.provider === "gemini" || ai.provider === "chatgpt_plan") && !ai.cloud_consent) {
       setPendingRefineForConsent({ draft, routing, feedback: instruction });
       setShowCloudConsentWarning(true);
       return;
@@ -3938,8 +3953,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       return;
     }
 
-    // Check cloud consent for Gemini
-    if (provider === "gemini" && !consent) {
+    // Check consent before sending conversation or project context to a cloud provider.
+    if ((provider === "gemini" || provider === "chatgpt_plan") && !consent) {
       setPendingPromptForConsent(prompt);
       setShowCloudConsentWarning(true);
       return;
@@ -5118,7 +5133,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
               {aiError && (
                 <div className="ai-error-container" role="alert">
-                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}</span>
+                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError.includes("subscription_sharing_usage_limit_exceeded") ? t("chatgptPlan.limit") : aiError}</span>
+                  {aiError.includes("subscription_sharing_usage_limit_exceeded") && <button type="button" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button>}
                   <button className="secondary icon-button ai-retry-button" aria-label={t("partner.btnRetry")} title={t("partner.btnRetry")} onClick={() => void submitAiPrompt(lastPrompt, true)}><Icon name="refresh" /></button>
                 </div>
               )}
@@ -5144,6 +5160,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onSubmit={() => void submitAiPrompt()}
               >
                 <div className="acp-composer-toolbar">
+                  {chatgptPlanSelected && chatgptPlanAllowed && <><span>{t("chatgptPlan.using")}</span><button type="button" className="secondary" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button></>}
                   {appSettings?.ai?.provider ? (
                     <span className="acp-model-unavailable">{`${appSettings.ai.provider} · ${appSettings.ai.model || t("ai.noModel")}`}</span>
                   ) : (
@@ -5631,7 +5648,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               <CloseButton label={t("common.close")} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }} />
             </div>
             <p className="cloud-consent-body">
-              {t("ai.consentBody")}
+              {appSettings?.ai?.provider === "chatgpt_plan" ? t("chatgptPlan.consent") : t("ai.consentBody")}
             </p>
             <div className="export-actions cloud-consent-actions">
               <button className="btn-cancel" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>{t("ai.consentCancel")}</button>

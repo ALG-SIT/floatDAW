@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Fortsæt med ChatGPT",
+  "chatgptPlan.title": "Brug dit ChatGPT-abonnement",
+  "chatgptPlan.description": "Kvalificerede anmodninger sendes til OpenAI og bruger dit ChatGPT-abonnement eller dine kreditter.",
+  "chatgptPlan.signOut": "Log ud",
+  "chatgptPlan.manage": "Administrer forbrug",
+  "chatgptPlan.reauthorize": "Tillad brug af ChatGPT-abonnement",
+  "chatgptPlan.notAllowed": "Brug af ChatGPT-abonnement er ikke tilladt.",
+  "chatgptPlan.welcome": "Du bruger dit ChatGPT-abonnement",
+  "chatgptPlan.welcomeBody": "Kvalificerede anmodninger bruger dit ChatGPT-abonnement. Administrer forbruget i ChatGPT-indstillingerne.",
+  "chatgptPlan.gotIt": "Forstået",
+  "chatgptPlan.cancel": "Annuller login",
+  "chatgptPlan.revocationFailed": "Fjernudlogning kunne ikke bekræftes.",
+  "chatgptPlan.using": "Bruger ChatGPT-abonnement",
+  "chatgptPlan.limit": "Forbrugsgrænsen er nået. Se grænsen i ChatGPT-indstillingerne.",
+  "chatgptPlan.consent": "Send struktureret projektkontekst uden lyd og filer til OpenAI via HTTPS med dit ChatGPT-abonnement.",
+  "chatgptPlan.error": "Anmodningen mislykkedes. Prøv igen.",
   "physical.float.piano.name": "Float Klaver",
   "instrument.piano.description": "Hammeranslåede strenge, medklang og klangbund.",
   "physical.float.epiano.name": "Float Elklaver",

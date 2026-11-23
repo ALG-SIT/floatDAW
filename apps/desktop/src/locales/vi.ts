@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Tiếp tục với ChatGPT",
+  "chatgptPlan.title": "Dùng gói ChatGPT của bạn",
+  "chatgptPlan.description": "Các yêu cầu đủ điều kiện được gửi tới OpenAI và dùng gói hoặc tín dụng ChatGPT của bạn.",
+  "chatgptPlan.signOut": "Đăng xuất",
+  "chatgptPlan.manage": "Quản lý mức sử dụng",
+  "chatgptPlan.reauthorize": "Cho phép dùng gói ChatGPT",
+  "chatgptPlan.notAllowed": "Chưa cho phép dùng gói ChatGPT.",
+  "chatgptPlan.welcome": "Bạn đang dùng gói ChatGPT",
+  "chatgptPlan.welcomeBody": "Các yêu cầu đủ điều kiện dùng gói ChatGPT của bạn. Quản lý mức sử dụng trong cài đặt ChatGPT.",
+  "chatgptPlan.gotIt": "Đã hiểu",
+  "chatgptPlan.cancel": "Hủy đăng nhập",
+  "chatgptPlan.revocationFailed": "Không thể xác nhận đăng xuất từ xa.",
+  "chatgptPlan.using": "Đang dùng gói ChatGPT",
+  "chatgptPlan.limit": "Đã đạt giới hạn sử dụng. Xem giới hạn trong cài đặt ChatGPT.",
+  "chatgptPlan.consent": "Gửi ngữ cảnh dự án có cấu trúc, không gồm âm thanh và tệp, tới OpenAI qua HTTPS bằng gói ChatGPT.",
+  "chatgptPlan.error": "Không thể hoàn tất yêu cầu. Hãy thử lại.",
   "physical.float.piano.name": "Float Dương cầm",
   "instrument.piano.description": "Dây đàn được búa kích thích, cộng hưởng đồng cảm và bảng cộng hưởng.",
   "physical.float.epiano.name": "Float Piano điện",

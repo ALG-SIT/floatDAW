@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "ChatGPT로 계속",
+  "chatgptPlan.title": "ChatGPT 요금제 사용",
+  "chatgptPlan.description": "적격 요청은 OpenAI로 전송되며 ChatGPT 요금제 또는 크레딧을 사용합니다.",
+  "chatgptPlan.signOut": "로그아웃",
+  "chatgptPlan.manage": "사용량 관리",
+  "chatgptPlan.reauthorize": "ChatGPT 요금제 사용 허용",
+  "chatgptPlan.notAllowed": "ChatGPT 요금제 사용이 허용되지 않았습니다.",
+  "chatgptPlan.welcome": "ChatGPT 요금제를 사용 중입니다",
+  "chatgptPlan.welcomeBody": "적격 요청에 ChatGPT 요금제가 사용됩니다. ChatGPT 설정에서 사용량을 관리하세요.",
+  "chatgptPlan.gotIt": "확인",
+  "chatgptPlan.cancel": "로그인 취소",
+  "chatgptPlan.revocationFailed": "원격 로그아웃을 확인할 수 없습니다.",
+  "chatgptPlan.using": "ChatGPT 요금제 사용 중",
+  "chatgptPlan.limit": "사용 한도에 도달했습니다. ChatGPT 설정에서 한도를 확인하세요.",
+  "chatgptPlan.consent": "오디오와 파일을 제외한 구조화된 프로젝트 정보를 HTTPS로 OpenAI에 보내고 ChatGPT 요금제를 사용합니다.",
+  "chatgptPlan.error": "요청을 완료하지 못했습니다. 다시 시도하세요.",
   "physical.float.piano.name": "Float 피아노",
   "instrument.piano.description": "해머로 구동하는 현과 공명현, 향판.",
   "physical.float.epiano.name": "Float 일렉트릭 피아노",

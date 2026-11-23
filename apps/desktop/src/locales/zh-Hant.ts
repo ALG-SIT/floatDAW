@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Traditional Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHant: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "使用 ChatGPT 繼續",
+  "chatgptPlan.title": "使用你的 ChatGPT 方案",
+  "chatgptPlan.description": "符合條件的請求會傳送至 OpenAI，並使用你的 ChatGPT 方案或額度。",
+  "chatgptPlan.signOut": "登出",
+  "chatgptPlan.manage": "管理用量",
+  "chatgptPlan.reauthorize": "允許使用 ChatGPT 方案",
+  "chatgptPlan.notAllowed": "尚未授權使用 ChatGPT 方案。",
+  "chatgptPlan.welcome": "你正在使用 ChatGPT 方案",
+  "chatgptPlan.welcomeBody": "符合條件的請求使用你的 ChatGPT 方案。可在 ChatGPT 設定中管理用量。",
+  "chatgptPlan.gotIt": "知道了",
+  "chatgptPlan.cancel": "取消登入",
+  "chatgptPlan.revocationFailed": "無法確認遠端登出。",
+  "chatgptPlan.using": "正在使用 ChatGPT 方案",
+  "chatgptPlan.limit": "已達用量上限。請在 ChatGPT 設定中查看限額。",
+  "chatgptPlan.consent": "透過 HTTPS 將不含音訊和檔案的結構化專案資訊傳送給 OpenAI，並使用你的 ChatGPT 方案。",
+  "chatgptPlan.error": "無法完成請求，請再試一次。",
   "physical.float.piano.name": "Float 鋼琴",
   "instrument.piano.description": "錘擊琴弦、交感共鳴與音板。",
   "physical.float.epiano.name": "Float 電鋼琴",

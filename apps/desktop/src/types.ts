@@ -371,7 +371,7 @@ export interface AppSettings {
   library: { loop_folders: string[] };
   plugins?: PluginSettings;
   ai?: {
-    provider: "ollama" | "lm_studio" | "gemini" | null;
+    provider: "ollama" | "lm_studio" | "gemini" | "chatgpt_plan" | null;
     endpoint: string | null;
     model: string | null;
     timeout_seconds: number | null;

@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Fortsett med ChatGPT",
+  "chatgptPlan.title": "Bruk ChatGPT-abonnementet ditt",
+  "chatgptPlan.description": "Kvalifiserte forespørsler sendes til OpenAI og bruker ChatGPT-abonnementet eller kredittene dine.",
+  "chatgptPlan.signOut": "Logg ut",
+  "chatgptPlan.manage": "Administrer bruk",
+  "chatgptPlan.reauthorize": "Tillat bruk av ChatGPT-abonnement",
+  "chatgptPlan.notAllowed": "Bruk av ChatGPT-abonnementet er ikke tillatt.",
+  "chatgptPlan.welcome": "Du bruker ChatGPT-abonnementet ditt",
+  "chatgptPlan.welcomeBody": "Kvalifiserte forespørsler bruker ChatGPT-abonnementet ditt. Administrer bruken i ChatGPT-innstillingene.",
+  "chatgptPlan.gotIt": "Forstått",
+  "chatgptPlan.cancel": "Avbryt innlogging",
+  "chatgptPlan.revocationFailed": "Fjernutlogging kunne ikke bekreftes.",
+  "chatgptPlan.using": "Bruker ChatGPT-abonnement",
+  "chatgptPlan.limit": "Bruksgrensen er nådd. Se grensen i ChatGPT-innstillingene.",
+  "chatgptPlan.consent": "Send strukturert prosjektkontekst uten lyd og filer til OpenAI via HTTPS med ChatGPT-abonnementet ditt.",
+  "chatgptPlan.error": "Forespørselen mislyktes. Prøv igjen.",
   "physical.float.piano.name": "Float Piano",
   "instrument.piano.description": "Hammerdrevne strenger, medklang og klangbunn.",
   "physical.float.epiano.name": "Float Elektrisk piano",

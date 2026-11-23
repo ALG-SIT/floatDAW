@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Mit ChatGPT fortfahren",
+  "chatgptPlan.title": "ChatGPT-Tarif verwenden",
+  "chatgptPlan.description": "Geeignete Anfragen werden an OpenAI gesendet und nutzen Ihren ChatGPT-Tarif oder Ihr Guthaben.",
+  "chatgptPlan.signOut": "Abmelden",
+  "chatgptPlan.manage": "Nutzung verwalten",
+  "chatgptPlan.reauthorize": "ChatGPT-Tarif erlauben",
+  "chatgptPlan.notAllowed": "Die Nutzung des ChatGPT-Tarifs ist nicht erlaubt.",
+  "chatgptPlan.welcome": "Sie verwenden Ihren ChatGPT-Tarif",
+  "chatgptPlan.welcomeBody": "Geeignete Anfragen nutzen Ihren ChatGPT-Tarif. Verwalten Sie die Nutzung in den ChatGPT-Einstellungen.",
+  "chatgptPlan.gotIt": "Verstanden",
+  "chatgptPlan.cancel": "Anmeldung abbrechen",
+  "chatgptPlan.revocationFailed": "Die Abmeldung auf dem Server konnte nicht bestätigt werden.",
+  "chatgptPlan.using": "ChatGPT-Tarif wird verwendet",
+  "chatgptPlan.limit": "Nutzungslimit erreicht. Prüfen Sie das Limit in den ChatGPT-Einstellungen.",
+  "chatgptPlan.consent": "Strukturierten Projektkontext ohne Audio und Dateien über HTTPS an OpenAI senden und den ChatGPT-Tarif nutzen.",
+  "chatgptPlan.error": "Die Anfrage ist fehlgeschlagen. Versuchen Sie es erneut.",
   "physical.float.piano.name": "Float Klavier",
   "instrument.piano.description": "Hammergetriebene Saiten, Mitschwingen und Resonanzboden.",
   "physical.float.epiano.name": "Float E-Piano",

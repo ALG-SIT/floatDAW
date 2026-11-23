@@ -99,6 +99,23 @@ export const physicalEn = {
 
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "chatgptPlan.continue": "Continue with ChatGPT",
+  "chatgptPlan.title": "Use your ChatGPT plan",
+  "chatgptPlan.description": "Eligible requests are sent to OpenAI and use your ChatGPT plan or credits.",
+  "chatgptPlan.signOut": "Sign out",
+  "chatgptPlan.manage": "Manage usage",
+  "chatgptPlan.reauthorize": "Allow ChatGPT plan use",
+  "chatgptPlan.notAllowed": "ChatGPT plan use is not authorized.",
+  "chatgptPlan.welcome": "You're using your ChatGPT plan",
+  "chatgptPlan.welcomeBody": "Eligible requests use your ChatGPT plan. Manage usage in ChatGPT settings.",
+  "chatgptPlan.gotIt": "Got it",
+  "chatgptPlan.cancel": "Cancel sign-in",
+  "chatgptPlan.revocationFailed": "Remote sign-out could not be confirmed.",
+  "chatgptPlan.using": "Using ChatGPT plan",
+  "chatgptPlan.limit": "Usage limit reached. Review your limit in ChatGPT settings.",
+  "chatgptPlan.consent": "Send structured project context, excluding audio and files, to OpenAI over HTTPS using your ChatGPT plan.",
+  "chatgptPlan.error": "Could not complete the request. Try again.",
+
   ...physicalEn,
   "physical.float.piano.name": physicalEn["physical.float.piano.name"],
   "instrument.piano.description": physicalEn["instrument.piano.description"],

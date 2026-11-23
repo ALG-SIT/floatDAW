@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Doorgaan met ChatGPT",
+  "chatgptPlan.title": "Je ChatGPT-abonnement gebruiken",
+  "chatgptPlan.description": "Geschikte verzoeken worden naar OpenAI gestuurd en gebruiken je ChatGPT-abonnement of tegoed.",
+  "chatgptPlan.signOut": "Afmelden",
+  "chatgptPlan.manage": "Gebruik beheren",
+  "chatgptPlan.reauthorize": "ChatGPT-abonnement toestaan",
+  "chatgptPlan.notAllowed": "Gebruik van het ChatGPT-abonnement is niet toegestaan.",
+  "chatgptPlan.welcome": "Je gebruikt je ChatGPT-abonnement",
+  "chatgptPlan.welcomeBody": "Geschikte verzoeken gebruiken je ChatGPT-abonnement. Beheer het gebruik in de ChatGPT-instellingen.",
+  "chatgptPlan.gotIt": "Begrepen",
+  "chatgptPlan.cancel": "Aanmelden annuleren",
+  "chatgptPlan.revocationFailed": "Afmelden op afstand kon niet worden bevestigd.",
+  "chatgptPlan.using": "ChatGPT-abonnement in gebruik",
+  "chatgptPlan.limit": "Gebruikslimiet bereikt. Bekijk je limiet in de ChatGPT-instellingen.",
+  "chatgptPlan.consent": "Gestructureerde projectcontext zonder audio en bestanden via HTTPS naar OpenAI sturen met je ChatGPT-abonnement.",
+  "chatgptPlan.error": "Het verzoek is mislukt. Probeer het opnieuw.",
   "physical.float.piano.name": "Float Piano",
   "instrument.piano.description": "Hamersnaren, sympathische resonantie en zangbodem.",
   "physical.float.epiano.name": "Float Elektrische piano",

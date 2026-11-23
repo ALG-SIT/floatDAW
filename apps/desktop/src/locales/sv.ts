@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Fortsätt med ChatGPT",
+  "chatgptPlan.title": "Använd din ChatGPT-plan",
+  "chatgptPlan.description": "Berättigade förfrågningar skickas till OpenAI och använder din ChatGPT-plan eller dina krediter.",
+  "chatgptPlan.signOut": "Logga ut",
+  "chatgptPlan.manage": "Hantera användning",
+  "chatgptPlan.reauthorize": "Tillåt användning av ChatGPT-plan",
+  "chatgptPlan.notAllowed": "Användning av ChatGPT-planen är inte tillåten.",
+  "chatgptPlan.welcome": "Du använder din ChatGPT-plan",
+  "chatgptPlan.welcomeBody": "Berättigade förfrågningar använder din ChatGPT-plan. Hantera användningen i ChatGPT-inställningarna.",
+  "chatgptPlan.gotIt": "Jag förstår",
+  "chatgptPlan.cancel": "Avbryt inloggning",
+  "chatgptPlan.revocationFailed": "Fjärrutloggningen kunde inte bekräftas.",
+  "chatgptPlan.using": "Använder ChatGPT-plan",
+  "chatgptPlan.limit": "Användningsgränsen har nåtts. Kontrollera gränsen i ChatGPT-inställningarna.",
+  "chatgptPlan.consent": "Skicka strukturerad projektkontext utan ljud och filer till OpenAI via HTTPS med din ChatGPT-plan.",
+  "chatgptPlan.error": "Begäran misslyckades. Försök igen.",
   "physical.float.piano.name": "Float Piano",
   "instrument.piano.description": "Hammaranslagna strängar, medklang och resonansbotten.",
   "physical.float.epiano.name": "Float Elpiano",

@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** French UI dictionary. Keys must exactly match the English dictionary. */
 export const fr: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "Continuer avec ChatGPT",
+  "chatgptPlan.title": "Utiliser votre forfait ChatGPT",
+  "chatgptPlan.description": "Les requêtes éligibles sont envoyées à OpenAI et utilisent votre forfait ou vos crédits ChatGPT.",
+  "chatgptPlan.signOut": "Se déconnecter",
+  "chatgptPlan.manage": "Gérer l’utilisation",
+  "chatgptPlan.reauthorize": "Autoriser le forfait ChatGPT",
+  "chatgptPlan.notAllowed": "L’utilisation du forfait ChatGPT n’est pas autorisée.",
+  "chatgptPlan.welcome": "Vous utilisez votre forfait ChatGPT",
+  "chatgptPlan.welcomeBody": "Les requêtes éligibles utilisent votre forfait ChatGPT. Gérez votre utilisation dans les paramètres ChatGPT.",
+  "chatgptPlan.gotIt": "Compris",
+  "chatgptPlan.cancel": "Annuler la connexion",
+  "chatgptPlan.revocationFailed": "La déconnexion à distance n’a pas pu être confirmée.",
+  "chatgptPlan.using": "Forfait ChatGPT utilisé",
+  "chatgptPlan.limit": "Limite atteinte. Consultez votre limite dans les paramètres ChatGPT.",
+  "chatgptPlan.consent": "Envoyer le contexte structuré du projet, sans audio ni fichiers, à OpenAI via HTTPS avec votre forfait ChatGPT.",
+  "chatgptPlan.error": "La demande a échoué. Réessayez.",
   "physical.float.piano.name": "Float Piano",
   "instrument.piano.description": "Cordes frappées, résonance sympathique et table d’harmonie.",
   "physical.float.epiano.name": "Float Piano électrique",

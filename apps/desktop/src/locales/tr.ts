@@ -3,7 +3,24 @@ import type { MessageKey } from "./en";
 
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
+
   ...en,
+  "chatgptPlan.continue": "ChatGPT ile devam et",
+  "chatgptPlan.title": "ChatGPT planını kullan",
+  "chatgptPlan.description": "Uygun istekler OpenAI’a gönderilir ve ChatGPT planını veya kredilerini kullanır.",
+  "chatgptPlan.signOut": "Çıkış yap",
+  "chatgptPlan.manage": "Kullanımı yönet",
+  "chatgptPlan.reauthorize": "ChatGPT planı kullanımına izin ver",
+  "chatgptPlan.notAllowed": "ChatGPT planı kullanımına izin verilmedi.",
+  "chatgptPlan.welcome": "ChatGPT planını kullanıyorsun",
+  "chatgptPlan.welcomeBody": "Uygun istekler ChatGPT planını kullanır. Kullanımı ChatGPT ayarlarından yönetebilirsin.",
+  "chatgptPlan.gotIt": "Anladım",
+  "chatgptPlan.cancel": "Girişi iptal et",
+  "chatgptPlan.revocationFailed": "Uzaktan çıkış doğrulanamadı.",
+  "chatgptPlan.using": "ChatGPT planı kullanılıyor",
+  "chatgptPlan.limit": "Kullanım sınırına ulaşıldı. Sınırı ChatGPT ayarlarında incele.",
+  "chatgptPlan.consent": "Ses ve dosyalar hariç yapılandırılmış proje bağlamını HTTPS üzerinden OpenAI’a gönder ve ChatGPT planını kullan.",
+  "chatgptPlan.error": "İstek tamamlanamadı. Yeniden dene.",
   "physical.float.piano.name": "Float Piyano",
   "instrument.piano.description": "Çekiçle uyarılan teller, sempatik rezonans ve ses tahtası.",
   "physical.float.epiano.name": "Float Elektrikli piyano",

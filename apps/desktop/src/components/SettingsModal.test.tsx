@@ -533,6 +533,17 @@ describe("SettingsModal", () => {
     expect(onChangeAi).toHaveBeenCalledWith(expect.objectContaining({ partner_reasoning: true }));
   });
 
+  it("shows ChatGPT plan without an endpoint or API secret and keeps cloud consent", () => {
+    const html = renderServerString("en", {
+      initialTab: "ai",
+      settings: { ...settings, ai: { ...settings.ai!, provider: "chatgpt_plan" } },
+    });
+    expect(html).toContain("ChatGPT plan");
+    expect(html).toContain("OpenAI over HTTPS");
+    expect(html).not.toContain("settings-ai-endpoint");
+    expect(html).not.toContain("settings-ai-secret");
+  });
+
   it("shows an endpoint but no credential for a local Ollama server", () => {
     const html = renderServerString("en", {
       initialTab: "ai",
