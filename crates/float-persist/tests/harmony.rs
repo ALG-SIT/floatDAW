@@ -1,6 +1,9 @@
 //! Persistence contract for project harmony (schema 13).
 use float_core::*;
-use float_persist::{SCHEMA_VERSION, deserialize_project_json, serialize_project_json};
+use float_persist::{
+    LoadDecision, SCHEMA_VERSION, deserialize_project_json, load_project, save_project,
+    serialize_project_json,
+};
 use uuid::Uuid;
 
 fn project() -> Project {
@@ -96,4 +99,37 @@ fn invalid_persisted_harmony_is_rejected() {
     // Make the second chord start inside the first one.
     json["harmony"]["chords"][1]["start"] = 1.into();
     assert!(deserialize_project_json(&serde_json::to_vec(&json).unwrap()).is_err());
+}
+
+/// A project directory saved by the previous release (schema 12 in both
+/// `project.json` and the committed manifest) must open, not enter recovery.
+#[test]
+fn schema_12_project_directories_load_as_current() {
+    let dir = tempfile::tempdir().unwrap();
+    save_project(dir.path(), &project(), ProjectRevision::new(4), "0.3.0").unwrap();
+
+    let project_path = dir.path().join("project.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&project_path).unwrap()).unwrap();
+    json["schema_version"] = 12.into();
+    let bytes = serde_json::to_vec_pretty(&json).unwrap();
+    std::fs::write(&project_path, &bytes).unwrap();
+
+    let manifest_path = dir.path().join("manifests").join("current.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["schema_version"] = 12.into();
+    manifest["project_json_hash"] = blake3::hash(&bytes).to_hex().to_string().into();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let outcome = load_project(dir.path());
+    assert_eq!(outcome.decision(), &LoadDecision::UseCurrent);
+    let loaded = outcome.loaded().expect("schema 12 project loads");
+    assert_eq!(loaded.revision(), ProjectRevision::new(4));
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    assert!(loaded.project().harmony().is_empty());
 }
