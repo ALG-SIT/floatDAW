@@ -65,7 +65,7 @@ function LocalRow({ service, initial, onSave }: { service: AiService; initial: b
       event.preventDefault(); if (busy || !endpoint.trim()) return;
       setBusy(true); setError(false);
       try {
-        await listModels({ ...service, endpoint: endpoint.trim() });
+        await listModels({ ...service, endpoint: endpoint.trim() }, { retryCredential: true });
         if (await onSave(endpoint.trim())) setOpen(false); else setError(true);
       } catch { setError(true); } finally { setBusy(false); }
     }}>
@@ -102,7 +102,7 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
   const test = async () => {
     reset(); setBusy(true);
     try {
-      const models = await listModels({ id: provider, name, endpoint: endpoint.trim(), method: anthropic ? "aiP.anthCompat" : "aiP.openCompat" }, secret.trim() || undefined);
+      const models = await listModels({ id: provider, name, endpoint: endpoint.trim(), method: anthropic ? "aiP.anthCompat" : "aiP.openCompat" }, { testSecret: secret.trim() || undefined, retryCredential: true });
       setTested(models.length);
     } catch { setError(true); } finally { setBusy(false); }
   };

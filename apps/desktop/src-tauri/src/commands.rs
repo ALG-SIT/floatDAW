@@ -2404,6 +2404,7 @@ pub async fn list_ai_models(
     endpoint: Option<String>,
     timeout_seconds: Option<u32>,
     test_secret: Option<String>,
+    retry_credential: Option<bool>,
 ) -> Result<Vec<crate::ai_provider::AiModelInfo>, String> {
     let raw_secret = match test_secret {
         Some(secret)
@@ -2418,6 +2419,7 @@ pub async fn list_ai_models(
         Some(_) => {
             return Err("Temporary credentials are only allowed for compatible connections".into());
         }
+        None if retry_credential.unwrap_or(false) => secrets.retry_provider_secret(&provider)?,
         None => secrets.read_secret(&provider)?,
     };
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
@@ -3749,7 +3751,7 @@ pub async fn test_ai_provider(
     model: Option<String>,
     timeout_seconds: Option<u32>,
 ) -> Result<String, String> {
-    let raw_secret = secrets.read_secret(&provider)?;
+    let raw_secret = secrets.retry_provider_secret(&provider)?;
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
     let to = Duration::from_secs(timeout_seconds.unwrap_or(10) as u64);

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::secrets::{KeychainSecretStore, RedactedSecret, SecretStore};
+use crate::secrets::{RedactedSecret, SecretStore, keychain_store as store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
     rand::{SecureRandom, SystemRandom},
@@ -50,7 +50,7 @@ struct Registration {
     sub: Option<String>,
     welcome_shown: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Credentials {
     email: Option<String>,
     sub: String,
@@ -90,9 +90,6 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-fn store() -> KeychainSecretStore {
-    KeychainSecretStore::new("floatAIDAW")
 }
 // keyring's Windows set_password limit is 2560 UTF-16 bytes. Base64
 // makes each 1200-character chunk exactly 2400 UTF-16 bytes or smaller.
@@ -140,7 +137,21 @@ fn read_credential_entry(s: &dyn SecretStore, key: &str) -> Result<Option<String
 }
 
 fn load_credentials(s: &dyn SecretStore) -> Result<Option<Credentials>, String> {
-    let Some(value) = read_credential_entry(s, KEY)? else {
+    decode_credentials(s, read_credential_entry(s, KEY)?)
+}
+
+fn load_credentials_fresh(s: &dyn SecretStore) -> Result<Option<Credentials>, String> {
+    let value = s
+        .read_secret_fresh(KEY)
+        .map_err(|_| "Could not read ChatGPT credentials")?;
+    decode_credentials(s, value)
+}
+
+fn decode_credentials(
+    s: &dyn SecretStore,
+    value: Option<String>,
+) -> Result<Option<Credentials>, String> {
+    let Some(value) = value else {
         return Ok(None);
     };
     let invalid = |_| "Invalid stored ChatGPT credentials".to_owned();
@@ -169,6 +180,16 @@ fn save_credentials(s: &dyn SecretStore, c: &Credentials) -> Result<(), String> 
         None => None,
     };
     let json = serde_json::to_vec(c).map_err(|_| "Could not encode ChatGPT credentials")?;
+    if s.supports_large_values() {
+        let value =
+            std::str::from_utf8(&json).map_err(|_| "Could not encode ChatGPT credentials")?;
+        s.save_secret(KEY, value)
+            .map_err(|_| "Could not save ChatGPT credentials")?;
+        if let Some(previous) = previous {
+            let _ = previous.delete_chunks(s, previous.chunks);
+        }
+        return Ok(());
+    }
     let encoded = URL_SAFE_NO_PAD.encode(json);
     let next = CredentialGeneration {
         generation: uuid::Uuid::new_v4(),
@@ -329,7 +350,7 @@ pub async fn status() -> Result<ChatgptPlanStatus, String> {
     let _guard = lock_session(&session_config_dir()).await?;
     Ok(status_for(
         &load_registration()?,
-        load_credentials(&store())?.as_ref(),
+        load_credentials(store())?.as_ref(),
     ))
 }
 fn random_urlsafe() -> Result<String, String> {
@@ -600,7 +621,12 @@ async fn sign_in_inner(
         r.host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         save_registration(&r)?;
     }
-    let old = load_credentials(&store())?;
+    let s = store();
+    let old = decode_credentials(
+        s,
+        s.retry_read_secret(KEY)
+            .map_err(|_| "Could not read ChatGPT credentials")?,
+    )?;
     let started_epoch = sign_out_epoch(&config_dir)?;
     drop(guard);
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:1455").await {
@@ -702,7 +728,7 @@ async fn sign_in_inner(
     r.client_id = Some(client_id);
     r.sub = Some(c.sub.clone());
     save_registration(&r)?;
-    save_credentials(&store(), &c)?;
+    save_credentials(store(), &c)?;
     Ok(status_for(&r, Some(&c)))
 }
 /// Cancel an active sign-in. Returns whether an attempt was active.
@@ -731,7 +757,10 @@ pub async fn sign_out() -> Result<SignOutResult, String> {
     // cannot save credentials after they are erased here.
     bump_sign_out_epoch(&config_dir)?;
     let s = store();
-    let loaded = load_credentials(&s);
+    let loaded = s
+        .retry_read_secret(KEY)
+        .map_err(|_| "Could not read ChatGPT credentials".to_owned())
+        .and_then(|value| decode_credentials(s, value));
     let mut confirmed = matches!(&loaded, Ok(None));
     // A partial local record can still be erased; it cannot be revoked.
     let c = loaded.ok().flatten();
@@ -765,7 +794,7 @@ pub async fn sign_out() -> Result<SignOutResult, String> {
             }
         }
     }
-    delete_credentials(&s)?;
+    delete_credentials(s)?;
     Ok(SignOutResult {
         remote_revocation_confirmed: confirmed,
     })
@@ -777,7 +806,7 @@ pub async fn access_token() -> Result<RedactedSecret, String> {
     // independently of the request (including automation's short-lived runtimes).
     tauri::async_runtime::spawn(async {
         access_token_with(
-            &store(),
+            store(),
             &format!("{ISSUER}/api/accounts/oauth/token"),
             &session_config_dir(),
         )
@@ -798,6 +827,15 @@ async fn access_token_with(
         return Err("ChatGPT plan permission is required".into());
     }
     if c.expiry <= now().saturating_add(60) {
+        // Recheck under the session lock, including changes by older builds
+        // that do not publish a cache revision.
+        c = load_credentials_fresh(s)?.ok_or("Sign in to ChatGPT first")?;
+        if !plan_allowed(&c) {
+            return Err("ChatGPT plan permission is required".into());
+        }
+        if c.expiry > now().saturating_add(60) {
+            return Ok(RedactedSecret(c.access_token));
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
@@ -839,8 +877,8 @@ async fn access_token_with(
                 ) {
                     // Recheck before deleting in case an older process that
                     // does not take the file lock has since replaced the grant.
-                    if let Some(latest) = load_credentials(s)? {
-                        if latest.refresh_token != c.refresh_token {
+                    if let Some(latest) = load_credentials_fresh(s)? {
+                        if latest != c {
                             if plan_allowed(&latest) && latest.expiry > now() {
                                 return Ok(RedactedSecret(latest.access_token));
                             }
