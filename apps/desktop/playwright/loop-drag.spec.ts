@@ -20,7 +20,7 @@ async function openLoops(page: Page, tracks: TrackDetail[] = [], bpm?: number) {
     window.__importRequests = [];
     internals.invoke = async (command, args = {}) => {
       if (command === "list_loop_library") return [loop];
-      if (command === "search_loop_library" && bpm) return { results: [{ ...loop, analysis: { musical: { tempo_candidates: [{ bpm, source: "filename", relation: "primary", periodicity: 1 }], key_candidates: [] } } }] };
+      if (command === "search_loop_library" && bpm) return { results: [{ ...loop, analysis: { musical: { analyzer_version: 1, source: "estimated", sample_kind: { value: "loop", basis: "fixture", confidence: "tentative" }, tempo_candidates: [{ bpm, source: "filename", relation: "primary", periodicity: 1 }], key_candidates: [], key_basis: "fixture", analyzed_seconds: 2, truncated: false } } }] };
       if (command === "get_loop_library_index_status") return { indexing: false, total: 1, embedded: 1, last_error: null, retry_pending: false };
       if (command === "get_loop_waveform") return { peaks: Array.from({ length: 96 }, (_, i) => (i % 8) / 8), rms: Array.from({ length: 96 }, (_, i) => (i % 8) / 16), duration_seconds: 2 };
       if (command === "inspect_import_files") {
