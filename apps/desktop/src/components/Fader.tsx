@@ -17,9 +17,12 @@ const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 
 /**
  * Mixer channel fader.
- * - Pointer drag, wheel, keyboard, double-click reset, and typed entry all
- *   preview through onChange and commit an explicit value through onCommit.
- *   One finished gesture is one commit; gestures without movement commit nothing.
+ * - Pointer drag, wheel, keyboard, Option/Alt-click reset, and typed entry
+ *   (double-click or the readout) all preview through onChange and commit an
+ *   explicit value through onCommit. One finished gesture is one commit;
+ *   gestures without movement commit nothing. A plain click on the travel
+ *   previews the jump at once and commits it after the double-click interval,
+ *   so a double-click that opens the typed entry leaves no history entry.
  * - Wheel ticks preview immediately but commit once, trailing after the last
  *   tick, so one scroll gesture stays one CommandBus transaction (one Undo
  *   step) instead of spraying one transaction per wheel notch.
@@ -31,6 +34,9 @@ const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
  *   can never confirm an abandoned preview. Only an uninterrupted wheel
  *   gesture still pending at unmount is flushed.
  */
+/** Longest gap treated as a double-click (macOS allows up to ~0.5 s; most users are faster). */
+const DOUBLE_CLICK_MS = 400;
+
 export default function Fader({ value, onChange, onCommit, onCancel, readoutPosition = "below" }: Props) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
@@ -52,6 +58,12 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
   const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Set while a typed entry is abandoned with Escape.
   const editEscapedRef = useRef(false);
+  // A click on the travel (no drag) jumps the preview at once but waits one
+  // double-click interval before committing, so a double-click that opens the
+  // typed entry can discard the jump instead of leaving it in the history.
+  const pendingJumpRef = useRef<{ timer: ReturnType<typeof setTimeout>; value: number; clientY: number } | null>(null);
+  const movedRef = useRef(false);
+  const jumpRef = useRef(false);
 
   const send = (next: number) => {
     lastSentRef.current = next;
@@ -69,6 +81,28 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     }
     wheelPendingRef.current = null;
   };
+  const flushJump = () => {
+    const pending = pendingJumpRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingJumpRef.current = null;
+    latest.current.onCommit(pending.value);
+  };
+  /** Forget a pending jump whose value a newer commit supersedes. */
+  const dropJump = () => {
+    const pending = pendingJumpRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingJumpRef.current = null;
+  };
+  const discardJump = () => {
+    const pending = pendingJumpRef.current;
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    pendingJumpRef.current = null;
+    latest.current.onCancel?.();
+    return true;
+  };
   const flushWheel = () => {
     wheelTimerRef.current = null;
     const pending = wheelPendingRef.current;
@@ -82,6 +116,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     const onWheelNative = (event: WheelEvent) => {
       if (event.deltaY === 0) return;
       event.preventDefault();
+      flushJump();
       const delta = (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 0.1 : 0.5);
       // Accumulate from the uncommitted wheel preview, not the last render:
       // ticks in the same frame would otherwise all send the same value.
@@ -95,6 +130,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     el.addEventListener("wheel", onWheelNative, { passive: false });
     return () => {
       el.removeEventListener("wheel", onWheelNative);
+      flushJump();
       // Only an uninterrupted wheel gesture can still be pending here: every
       // other gesture path and every cancel drops the timer first.
       if (wheelTimerRef.current !== null) {
@@ -109,10 +145,12 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
 
   // M04: Shift fine-drag scales the delta from the gesture start (like Knob
   // and the SVG drag gestures). A fine press anchors without jumping.
-  const gesture = useRef<{ startRaw: number; startValue: number } | null>(null);
-  const beginFineGesture = (element: HTMLElement, clientY: number) => {
+  // Grabbing the thumb itself moves relatively (scale 1) so it never jumps.
+  const gesture = useRef<{ startRaw: number; startValue: number; scale: number } | null>(null);
+  const beginFineGesture = (element: HTMLElement, clientY: number, scale = .15) => {
     const rect = element.getBoundingClientRect();
     gesture.current = {
+      scale,
       startRaw: unitToDb(1 - (clientY - rect.top) / rect.height),
       // Absorb an uncommitted wheel preview so starting a drag right after a
       // wheel gesture does not discard it.
@@ -123,10 +161,13 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
   const setFromPointer = (element: HTMLElement, clientY: number, fine: boolean) => {
     const rect = element.getBoundingClientRect();
     const raw = unitToDb(1 - (clientY - rect.top) / rect.height);
-    if (fine) {
+    if (fine || gesture.current?.scale === 1) {
+      const scale = fine ? .15 : 1;
+      // Rebase when Shift toggles mid-drag so the thumb does not jump.
+      if (gesture.current && gesture.current.scale !== scale) gesture.current = { scale, startRaw: raw, startValue: lastSentRef.current };
       if (!gesture.current) beginFineGesture(element, clientY);
       const g = gesture.current!;
-      send(snapDb(g.startValue + (raw - g.startRaw) * .15, .15));
+      send(snapDb(g.startValue + (raw - g.startRaw) * g.scale, g.scale === 1 ? .7 : .15));
     } else {
       gesture.current = null;
       send(snapDb(raw, .7));
@@ -143,6 +184,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     PageDown: -5,
   };
   const handleTravelKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    flushJump();
     if (event.key === "Escape") {
       if (keyDirtyRef.current) {
         event.preventDefault();
@@ -213,7 +255,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
           onCancel?.();
           setEditing(false);
         }
-      }} /> : <button type="button" className="fader-value" title={`${t("track.gain")}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>;
+      }} /> : <button type="button" className="fader-value" title={`${t("track.gain")}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); flushJump(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>;
 
   return <div className={`fader-control${readoutPosition === "above" ? " fader-readout-first" : ""}`}>
     {readoutPosition === "above" && <div className="fader-readout-above">{readout}</div>}
@@ -223,25 +265,43 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
-      onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); }}
+      onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); discardJump(); editEscapedRef.current = false; setEditing(true); }}
       onPointerDown={(event) => {
-        // Alt-click resets to unity, matching double-click.
-        if (event.altKey) { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); return; }
+        // Option/Alt-click resets to unity; double-click types a value, like every knob.
+        if (event.altKey) { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); dropJump(); send(0); onCommit(0); return; }
         event.currentTarget.setPointerCapture(event.pointerId);
         gestureDirtyRef.current = false;
+        movedRef.current = false;
+        jumpRef.current = false;
+        const thumb = event.currentTarget.querySelector("span")?.getBoundingClientRect();
+        // The second press of a double-click lands where the first one jumped the
+        // thumb; treat it as a thumb grab even before the thumb has re-rendered.
+        const sameSpot = !!pendingJumpRef.current && Math.abs(event.clientY - pendingJumpRef.current.clientY) <= 4;
+        const onThumb = sameSpot || (!!thumb && thumb.height > 0 && event.clientY >= thumb.top - 2 && event.clientY <= thumb.bottom + 2);
         if (event.shiftKey) beginFineGesture(event.currentTarget, event.clientY);
+        else if (onThumb) { dropWheel(); beginFineGesture(event.currentTarget, event.clientY, 1); }
         else {
+          flushJump();
           dropWheel();
+          jumpRef.current = true;
           setFromPointer(event.currentTarget, event.clientY, event.shiftKey);
         }
       }}
-      onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) setFromPointer(event.currentTarget, event.clientY, event.shiftKey); }}
+      onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) { movedRef.current = true; setFromPointer(event.currentTarget, event.clientY, event.shiftKey); } }}
       onPointerUp={(event) => {
         event.currentTarget.releasePointerCapture(event.pointerId);
         gesture.current = null;
         if (gestureDirtyRef.current) {
           gestureDirtyRef.current = false;
-          onCommit(lastSentRef.current);
+          if (jumpRef.current && !movedRef.current) {
+            // A plain click on the travel: keep the jump audible, commit it once
+            // no double-click follows.
+            const value = lastSentRef.current;
+            pendingJumpRef.current = { value, clientY: event.clientY, timer: setTimeout(flushJump, DOUBLE_CLICK_MS) };
+          } else {
+            dropJump();
+            onCommit(lastSentRef.current);
+          }
         }
       }}
       onPointerCancel={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); onCancel?.(); }}

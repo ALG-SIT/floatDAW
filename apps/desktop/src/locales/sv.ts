@@ -144,7 +144,7 @@ export const sv: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Sparar plug-in-tillstånd…",
   "transport.disabledWhileSaving": "Plug-in-tillstånd sparas; transport inte tillgänglig",
   "track.disarmAriaLabel": "Avaktivera inspelning för {name}",
-  "knob.help": "Dra uppåt eller nedåt · Skift: finjustering · Dubbelklick: återställ · Klicka på värdet för att skriva",
+  "knob.help": "Dra för att justera · Skift: finjustering · Dubbelklicka: skriv ett värde · Alternativ/Alt-klick: återställ",
   "song.previewLoading": "Läser in vågform …",
   "song.previewUnavailable": "Vågformen är inte tillgänglig",
   "song.overview": "Låtöversikt",

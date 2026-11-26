@@ -134,7 +134,7 @@ export const da: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Gemmer plug-in-tilstand…",
   "transport.disabledWhileSaving": "Plug-in-tilstand gemmes; transport utilgængelig",
   "track.disarmAriaLabel": "Deaktivér optagelse for {name}",
-  "knob.help": "Træk op eller ned · Skift: finjustering · Dobbeltklik: nulstil · Klik på værdien for at skrive",
+  "knob.help": "Træk for at justere · Skift: finjustering · Dobbeltklik: indtast en værdi · Option/Alt-klik: nulstil",
   "song.previewLoading": "Indlæser bølgeform…",
   "song.previewUnavailable": "Bølgeform ikke tilgængelig",
   "song.overview": "Sangoversigt",

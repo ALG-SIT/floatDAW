@@ -135,7 +135,7 @@ export const de: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Plug-in-Zustand wird gesichert…",
   "transport.disabledWhileSaving": "Plug-in-Zustand wird gesichert; Transport nicht verfügbar",
   "track.disarmAriaLabel": "Aufnahmebereitschaft für {name} deaktivieren",
-  "knob.help": "Auf/ab ziehen · Umschalt: fein · Doppelklick: zurücksetzen · Wert anklicken: eingeben",
+  "knob.help": "Ziehen zum Einstellen · Umschalt: Feineinstellung · Doppelklick: Wert eingeben · Wahl-/Alt-Klick: zurücksetzen",
   "song.previewLoading": "Wellenform wird geladen…",
   "song.previewUnavailable": "Wellenform nicht verfügbar",
   "song.overview": "Songübersicht",

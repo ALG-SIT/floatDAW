@@ -142,7 +142,7 @@ export const zhHant: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "正在儲存外掛狀態…",
   "transport.disabledWhileSaving": "正在儲存外掛狀態；走帶暫不可用",
   "track.disarmAriaLabel": "取消 {name} 的錄音準備",
-  "knob.help": "上下拖移 · Shift：微調 · 按兩下：重置 · 點一下數值可輸入",
+  "knob.help": "拖曳以調整 · Shift：微調 · 按兩下：輸入數值 · Option/Alt 點按：重設",
   "song.previewLoading": "正在載入波形⋯",
   "song.previewUnavailable": "無法使用波形",
   "song.overview": "歌曲概覽",

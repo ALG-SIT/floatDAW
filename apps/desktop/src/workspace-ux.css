@@ -36,16 +36,52 @@
   .song-map-shell .topbar-actions { margin-left: auto; }
 }
 
-/* ---- Track header legibility and hit targets (lane stays 80px tall, 180px wide) ---- */
-.track-header-controls { grid-template-columns: 72px repeat(4, 20px); grid-template-rows: 26px 18px; column-gap: 2px; row-gap: 2px; }
-/* M/S は display:contents の内側にあるため、共通クラスで寸法を揃える。 */
-.track-header .track-channel-controls-header .track-channel-button { box-sizing: border-box; width: 22px; min-width: 0; height: var(--control-h-sm); min-height: var(--control-h-sm); padding: 0; font-size: var(--font-xs); font-weight: 600; line-height: 1; }
-.track-header-controls .track-channel-button.active { background: var(--accent); color: var(--surface-1); border-color: var(--accent); }
-.track-header .record-arm { color: var(--danger); }
-.track-header .record-arm.active { background: var(--record-active-bg); color: var(--on-strong); border-color: var(--record-active-bg); box-shadow: 0 0 0 2px var(--danger-soft); }
-.track-header .knob-control.small .knob-value { font-size: var(--font-2xs); min-height: 14px; line-height: 14px; padding: 0 1px; color: var(--text-primary); }
-/* 入力先はボタン4個分を使い、長いデバイス名だけを省略する。 */
-.track-header .track-channel-controls-header .track-input-select { grid-column: 3 / -1; grid-row: 2; box-sizing: border-box; width: 100%; min-width: 0; height: 18px; padding: 0 2px; border: 0; background: transparent; color: var(--text-secondary); font-size: var(--font-2xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---- Track header controls (lane stays 80px tall, ~180px wide) ----
+   Row 1: volume fader with the track meter behind a translucent thumb.
+   Row 2: M|S and A|arm as rounded pairs. The pan dial spans both rows on the right.
+   Values are not shown at rest; double-click a control to type a value in place. */
+.track-header .track-channel-controls-header { display: grid; grid-template-columns: 1fr 1fr 5px 1fr 1fr 8px 40px; grid-template-rows: 20px 22px; column-gap: 0; row-gap: 4px; flex: 0 0 46px; min-height: 46px; width: 100%; min-width: 0; align-items: center; }
+.track-header .track-channel-controls-header .channel-buttons { display: contents; }
+.track-header .track-channel-controls-header > .knob-control { position: relative; min-width: 0; gap: 0; }
+.track-header .track-channel-controls-header > .knob-control.fader { grid-column: 1 / 6; grid-row: 1; display: block; }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) { grid-column: 7; grid-row: 1 / 3; align-self: center; }
+/* The legacy `.knob-control.small .knob { 25px }` rule shrank the hit area below the drawn control. */
+.knob-control.small input.knob { width: 100%; height: 100%; }
+/* Fader */
+.knob-control.fader .knob-body { position: relative; width: 100%; height: 20px; border-radius: 10px; background: var(--fader-track-bg); box-shadow: inset 0 1px 2px var(--shadow-color), inset 0 0 0 1px var(--fader-track-edge); overflow: hidden; }
+.knob-control.fader .knob-face { inset: 0; border: 0; border-radius: inherit; background: none; box-shadow: none; }
+.knob-control.fader .knob-face::after { display: none; }
+.knob-control.fader input.knob { border-radius: inherit; cursor: ew-resize; z-index: 3; }
+.knob-control.fader .knob-thumb { position: absolute; top: 2px; left: calc(2px + var(--knob-unit, 0) * (100% - 20px)); width: 16px; height: 16px; box-sizing: border-box; border-radius: 50%; border: 1.5px solid var(--fader-thumb-ring); background: radial-gradient(circle at 50% 30%, var(--fader-thumb-hi), var(--fader-thumb-lo)); box-shadow: 0 1px 2px var(--shadow-color), inset 0 0 0 .5px rgb(255 255 255 / 35%); pointer-events: none; z-index: 2; }
+.knob-control.fader .peak-meter.decorative { position: absolute; inset: 5px 9px; display: flex; flex: none; flex-direction: column; gap: 2px; width: auto; height: auto; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; pointer-events: none; }
+/* The bars are <i> like the dial needle; undo the needle geometry. */
+.knob-control.fader .knob-face .peak-meter.decorative i { position: static; left: auto; bottom: auto; flex: 0 0 3px; height: 3px; min-height: 0; transform: none; border-radius: 2px; background: var(--fader-meter); }
+.knob-control.fader .peak-meter.decorative .peak-meter-hold { position: absolute; top: -1px; bottom: -1px; width: 2px; background: var(--fader-meter-hold); transform: translateX(-1px); }
+.knob-control.fader .peak-meter.decorative.clipped::after { content: ''; position: absolute; top: -1px; right: -1px; bottom: -1px; width: 3px; border-radius: 1px; background: var(--danger); }
+.knob-control:focus-within .knob-body:has(input.knob:focus-visible) { outline: 2px solid var(--info); outline-offset: 1px; }
+/* Ring dial (pan) */
+.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-body { width: 40px; height: 40px; border-radius: 50%; background: conic-gradient(from -135deg, var(--dial-ring) 0 var(--knob-arc-from), var(--accent) var(--knob-arc-from) var(--knob-arc-to), var(--dial-ring) var(--knob-arc-to) 270deg, transparent 270deg); }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face { inset: 4px; border: 1px solid var(--dial-cap-edge); background: radial-gradient(circle at 50% 30%, var(--dial-cap-hi), var(--dial-cap-lo) 75%); box-shadow: 0 1px 2px var(--shadow-color); }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face::after { display: none; }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face i { left: calc(50% - 1px); width: 2px; height: 40%; }
+/* In-place numeric entry (double-click / Enter) */
+.track-header .track-channel-controls-header > .knob-control > input.knob-value-input { position: absolute; z-index: 5; box-sizing: border-box; margin: 0; border: 2px solid var(--info); border-radius: 6px; outline: none; background: var(--surface-0); color: var(--text-primary); font-size: var(--font-xs); font-weight: 600; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 3px var(--info-soft); }
+.track-header .track-channel-controls-header > .knob-control.fader > input.knob-value-input { inset: 0; width: 100%; height: 20px; min-height: 20px; padding: 0 8px; text-align: left; }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) > input.knob-value-input { left: 0; top: 9px; width: 40px; height: 22px; min-height: 22px; padding: 0 2px; text-align: center; }
+/* Button pairs */
+.track-header .track-channel-controls-header .track-channel-button { grid-row: 2; box-sizing: border-box; width: auto; min-width: 0; height: 22px; min-height: 22px; margin: 0; padding: 0; border: 0; border-radius: 0; background: var(--track-button-bg); color: var(--text-primary); box-shadow: none; font-size: var(--font-xs); font-weight: 600; line-height: 1; }
+.track-header .track-channel-controls-header .track-channel-button:hover:not(:disabled):not(.active) { background: var(--surface-3); }
+.track-header .track-channel-controls-header .channel-buttons > button:first-child { grid-column: 1; border-radius: 6px 0 0 6px; box-shadow: inset -1px 0 0 var(--track-button-divider); }
+.track-header .track-channel-controls-header .channel-buttons > button:last-child { grid-column: 2; border-radius: 0 6px 6px 0; }
+.track-header .track-channel-controls-header > [data-testid="automation-toggle"] { grid-column: 4; border-radius: 6px 0 0 6px; box-shadow: inset -1px 0 0 var(--track-button-divider); }
+.track-header .track-channel-controls-header > [data-testid="automation-toggle"]:not(:has(+ .record-arm)) { grid-column: 4 / 6; border-radius: 6px; box-shadow: none; }
+.track-header .track-channel-controls-header > .record-arm { grid-column: 5; border-radius: 0 6px 6px 0; color: var(--danger); }
+.track-header .track-channel-controls-header .channel-buttons > button:first-child.active { background: var(--track-mute-bg); color: var(--on-strong); }
+.track-header .track-channel-controls-header .channel-buttons > button:last-child.active { background: var(--track-solo-bg); color: var(--track-solo-fg); }
+.track-header .track-channel-controls-header > [data-testid="automation-toggle"].active { background: var(--accent); color: var(--on-accent); }
+.track-header .track-channel-controls-header > .record-arm.active { background: var(--record-active-bg); color: var(--on-strong); }
+/* Input source: only the armed track shows it, as a chip in the title row. */
+.track-header .track-header-title .track-input-chip { flex: 0 1 auto; min-width: 0; max-width: 84px; height: 16px; box-sizing: border-box; margin: 0; padding: 0 13px 0 6px; border: 1px solid var(--track-input-chip-edge); border-radius: 5px; appearance: none; -webkit-appearance: none; background: var(--track-input-chip-bg) linear-gradient(45deg, transparent 50%, var(--text-secondary) 50%) no-repeat calc(100% - 8px) 6px / 3px 3px; color: var(--text-primary); font-size: var(--font-2xs); font-weight: 600; line-height: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .track-header-title strong { font-size: var(--font-md); }
 .track-header-title small { font-size: var(--font-2xs); }
 .track-context-menu button { font-size: var(--font-sm); min-height: var(--control-h-md); }

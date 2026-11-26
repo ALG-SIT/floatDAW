@@ -209,7 +209,7 @@ export const en = {
   "common.close": "Close",
   "ui.comingSoon": "Coming soon",
 
-  "knob.help": "Drag up or down · Shift: fine adjustment · Double-click: reset · Click value to type",
+  "knob.help": "Drag to adjust · Shift: fine adjustment · Double-click: type a value · Option/Alt-click: reset",
   "song.previewLoading": "Loading waveform…",
   "song.previewUnavailable": "Waveform unavailable",
   "song.overview": "Song overview",

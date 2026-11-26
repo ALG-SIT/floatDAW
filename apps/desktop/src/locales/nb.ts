@@ -148,7 +148,7 @@ export const nb: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Lagrer plug-in-tilstand…",
   "transport.disabledWhileSaving": "Plug-in-tilstand lagres; transport utilgjengelig",
   "track.disarmAriaLabel": "Deaktiver opptak for {name}",
-  "knob.help": "Dra opp eller ned · Shift: finjustering · Dobbeltklikk: tilbakestill · Klikk på verdien for å skrive",
+  "knob.help": "Dra for å justere · Shift: finjustering · Dobbeltklikk: skriv inn en verdi · Tilvalg/Alt-klikk: tilbakestill",
   "song.previewLoading": "Laster inn bølgeform …",
   "song.previewUnavailable": "Bølgeform er ikke tilgjengelig",
   "song.overview": "Låtoversikt",

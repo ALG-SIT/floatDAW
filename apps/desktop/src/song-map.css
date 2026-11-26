@@ -118,7 +118,7 @@ input[type=range] { accent-color: var(--accent); }
 .track-header-controls { gap: 6px; }
 .track-header .mini-button { min-height: 23px; }
 .track-header .record-arm.active { background: var(--record-active-bg); color: var(--on-strong); }
-.track-header input, .track-menu, .track-color-palette { background: var(--surface-1) !important; color: var(--text-primary) !important; border-color: var(--line) !important; }
+.track-header input:not(.knob), .track-menu, .track-color-palette { background: var(--surface-1) !important; color: var(--text-primary) !important; border-color: var(--line) !important; }
 .track-header .knob-label { color: var(--text-secondary); }
 .timeline-toolbar { height: 30px; background: var(--surface-1); border-bottom: 1px solid var(--line-soft); align-items: center; }
 .timeline-toolbar button { min-height: 24px; padding: 2px 7px; font-size: var(--font-xs); }

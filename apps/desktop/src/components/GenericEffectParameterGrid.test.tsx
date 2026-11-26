@@ -90,6 +90,6 @@ it("resets a parameter to its declared default using the parameter's unit step",
     />,
   ));
   const slider = host.querySelector<HTMLInputElement>('input[type="range"]')!;
-  await act(async () => slider.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+  await act(async () => slider.dispatchEvent(new PointerEvent("pointerdown", { button: 0, altKey: true, bubbles: true })));
   expect(onCommit).toHaveBeenCalledWith("vst3:0", 0.35);
 });

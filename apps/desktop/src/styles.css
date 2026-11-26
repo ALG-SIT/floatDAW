@@ -233,12 +233,6 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .track-headers .track-header-title small { flex:none; }
 .track-header[data-group-member] .track-header-title { padding-left:10px; }
 .track-headers .track-header-title .track-group-toggle { flex:0 0 16px; width:16px; height:18px; min-height:18px; padding:0; border:0; border-radius:var(--radius-xs); background:transparent; font-size:var(--font-xs); line-height:18px; }
-.track-header .track-channel-controls-header { display:grid; grid-template-columns:minmax(0, 44fr) minmax(0, 30fr) repeat(4, 22px); grid-template-rows:26px 18px; column-gap:var(--space-1); flex:0 0 44px; min-height:44px; width:100%; min-width:0; }
-.track-header .track-channel-controls-header > .knob-control { grid-row:1 / 3; min-width:0; }
-.track-header .track-channel-controls-header .knob-control.small .knob-body { width:var(--control-h-sm); height:var(--control-h-sm); }
-.track-channel-controls-header .knob-value { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
-.track-channel-controls-header .channel-buttons { display:contents; }
-.track-header > .peak-meter.horizontal { flex:0 0 3px; height:3px; min-height:3px; }
 /* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */
 .add-track-row { display:flex; gap:4px; height:50px; padding:8px 5px; }.add-track-row button { flex:1; padding:4px; font-size:var(--font-2xs); }
 .add-track-row .primary-action { border-color:var(--success); color:var(--text-primary); background:var(--success-soft); }

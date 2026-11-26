@@ -26,14 +26,16 @@ test("creates an audio track through the visible UI and supports undo/redo", asy
   await expect(trackStatus).toHaveAttribute("data-revision", "1");
   await expect(page.locator(".track-header-title").getByText("Audio 1", { exact: true })).toBeVisible();
 
-  const [headerBounds, inputBounds] = await Promise.all([
+  // The input source belongs to the armed track only; an unarmed header shows the arm button instead.
+  await expect(page.getByLabel("Input for Audio 1")).toHaveCount(0);
+  const [headerBounds, armBounds] = await Promise.all([
     page.locator(".track-header").boundingBox(),
-    page.getByLabel("Input for Audio 1").boundingBox(),
+    page.getByRole("button", { name: "Arm Audio 1", exact: true }).boundingBox(),
   ]);
   expect(headerBounds).not.toBeNull();
-  expect(inputBounds).not.toBeNull();
-  expect(inputBounds!.x).toBeGreaterThanOrEqual(headerBounds!.x);
-  expect(inputBounds!.x + inputBounds!.width).toBeLessThanOrEqual(headerBounds!.x + headerBounds!.width);
+  expect(armBounds).not.toBeNull();
+  expect(armBounds!.x).toBeGreaterThanOrEqual(headerBounds!.x);
+  expect(armBounds!.x + armBounds!.width).toBeLessThanOrEqual(headerBounds!.x + headerBounds!.width);
 
   // At the compact viewport used by the browser test, the Context Dock and
   // library share a side-panel slot. A contextual action must reveal its

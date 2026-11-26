@@ -142,7 +142,7 @@ export const vi: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Đang lưu trạng thái plug-in…",
   "transport.disabledWhileSaving": "Đang lưu trạng thái plug-in; bộ điều khiển phát tạm thời không khả dụng",
   "track.disarmAriaLabel": "Tắt sẵn sàng thu âm cho {name}",
-  "knob.help": "Kéo lên hoặc xuống · Shift: chỉnh tinh · Nhấp đúp: đặt lại · Nhấp vào giá trị để nhập",
+  "knob.help": "Kéo để điều chỉnh · Shift: tinh chỉnh · Nhấp đúp: nhập giá trị · Option/Alt-nhấp: đặt lại",
   "song.previewLoading": "Đang tải dạng sóng…",
   "song.previewUnavailable": "Không có dạng sóng",
   "song.overview": "Tổng quan bài hát",

@@ -27,14 +27,14 @@ describe("pan typed entry is an integer -100..100 while the backend stays -1..1"
   it("shows the integer percent that the label implies, not a -1..1 decimal", async () => {
     await mount(0.5);
     expect(node.querySelector(".knob-value")!.textContent).toBe("R50");
-    expect((await open()).value).toBe("50");
+    expect((await open()).value).toBe("R50");
   });
-  it("shows negative and centre values as signed integers", async () => {
+  it("starts the entry in the same L/C/R notation as the readout", async () => {
     await mount(-0.37);
-    expect((await open()).value).toBe("-37");
+    expect((await open()).value).toBe("L37");
     await enter(node.querySelector<HTMLInputElement>(".knob-value-input")!, "Escape");
     await mount(0);
-    expect((await open()).value).toBe("0");
+    expect((await open()).value).toBe("C");
   });
   it.each([["50", 0.5], ["-100", -1], ["100", 1], ["150", 1], ["-250", -1], ["33.6", 0.34], ["-33.4", -0.33], ["+20", 0.2], ["0", 0]])("commits %s as backend %s exactly once", async (typed, expected) => {
     await mount(0.1);

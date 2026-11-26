@@ -45,10 +45,13 @@ for (const width of [1440, 1000]) {
       // M/S deliberately live below a display:contents wrapper; A/record do not.
       await expect(header.locator(".channel-buttons > button")).toHaveCount(2);
       const rows = await metrics(header.locator(":scope > button, :scope > .channel-buttons > button"));
-      const reference = rows.find(row => row.text === "A")!;
+      const reference = rows.find(row => row.text === "M")!;
+      // Without an arm button (bus/master) the A button takes the whole second pair slot.
+      const soloA = rows.length === 3;
       for (const row of rows) {
         expect.soft({ family: row.family, size: row.size, weight: row.weight, lineHeight: row.lineHeight }, row.label ?? "button").toEqual({ family: reference.family, size: reference.size, weight: reference.weight, lineHeight: reference.lineHeight });
-        expect.soft({ width: row.rect.width, height: row.rect.height }, row.label ?? "button").toEqual({ width: reference.rect.width, height: reference.rect.height });
+        const width = soloA && row.text === "A" ? reference.rect.width * 2 : reference.rect.width;
+        expect.soft({ width: row.rect.width, height: row.rect.height }, row.label ?? "button").toEqual({ width, height: reference.rect.height });
         expect.soft(row.glyph.x).toBeGreaterThanOrEqual(row.rect.x);
         expect.soft(row.glyph.y).toBeGreaterThanOrEqual(row.rect.y);
         expect.soft(row.glyph.x + row.glyph.width).toBeLessThanOrEqual(row.rect.x + row.rect.width);
@@ -62,13 +65,16 @@ for (const width of [1440, 1000]) {
         await expect(button).toHaveAttribute("aria-pressed", /true|false/);
         await button.hover();
         await button.focus();
+        const label = await button.getAttribute("aria-label");
+        const before = rows.find(row => row.label === label);
         const focused = (await metrics(button))[0];
-        expect(focused.rect.width).toBe(reference.rect.width);
+        expect(focused.rect.width).toBe(before ? before.rect.width : reference.rect.width);
         expect(focused.rect.height).toBe(reference.rect.height);
       }
     }
     await expect(headers.locator(".record-arm svg")).toHaveCount(2);
-    await expect(headers.locator("select.track-input-select")).toHaveCount(2);
+    // The input source is shown only for the armed track; nothing is armed here.
+    await expect(headers.locator("select.track-input-select")).toHaveCount(0);
     await expect(headers.locator(".knob-control")).toHaveCount(8);
   });
 }

@@ -50,13 +50,27 @@ it('clamps direct numeric entry and does not double commit on blur', async () =>
   await act(async () => { number.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   expect(committed).toHaveBeenCalledExactlyOnceWith(6); expect(input().value).toBe('6');
 });
-it('rejects empty numeric entry and lets double-click reset to the default', async () => {
+it('rejects empty numeric entry and lets Option/Alt-click reset to the default', async () => {
   await act(async () => { node.querySelector<HTMLButtonElement>('.knob-value')!.click(); });
   const number = node.querySelector<HTMLInputElement>('.knob-value-input')!; number.value = '';
   await act(async () => { number.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   expect(committed).not.toHaveBeenCalled(); expect(input().value).toBe('-12');
-  await act(async () => { input().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  await act(async () => { input().dispatchEvent(new PointerEvent('pointerdown', { button: 0, altKey: true, bubbles: true })); });
   expect(committed).toHaveBeenCalledExactlyOnceWith(0); expect(input().value).toBe('0');
+});
+it('opens the numeric entry on double-click without changing the value', async () => {
+  await act(async () => { input().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  const entry = node.querySelector<HTMLInputElement>('.knob-value-input')!;
+  expect(entry).not.toBeNull(); expect(entry.value).toBe('-12');
+  expect(committed).not.toHaveBeenCalled(); expect(input().value).toBe('-12');
+  entry.value = '-3';
+  await act(async () => { entry.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+  expect(committed).toHaveBeenCalledExactlyOnceWith(-3);
+});
+it('opens the numeric entry with Enter from the focused control', async () => {
+  await act(async () => { input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+  expect(node.querySelector('.knob-value-input')).not.toBeNull();
+  expect(committed).not.toHaveBeenCalled();
 });
 
 it('selects the current value for replacement and rejects non-decimal text', async () => {
@@ -81,3 +95,25 @@ it('places unity gain right of centre with a dB taper and marks it with a tick',
   expect(angle).toBeGreaterThan(30); expect(angle).toBeLessThan(90);
   expect(node.querySelector('.knob-tick')).not.toBeNull();
 });
+
+it('hides the readout but still edits in place, and drags a fader horizontally', async () => {
+  await act(async () => root.unmount());
+  root = createRoot(node);
+  const change = vi.fn(), commit = vi.fn();
+  await act(async () => root.render(<Knob variant="fader" hideValue value={0} min={-60} max={0} step={.5} defaultValue={0} label="Vol"
+    overlay={<span className="probe-overlay" />} onChange={change} onCommit={commit} />));
+  expect(node.querySelector('.knob-value')).toBeNull();
+  expect(node.querySelector('.knob-control.fader .knob-face .probe-overlay')).not.toBeNull();
+  expect(node.querySelector('.knob-thumb')).not.toBeNull();
+  await act(async () => { input().dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 100, clientY: 50, bubbles: true })); });
+  // Vertical travel does nothing on a fader; leftward travel lowers it.
+  await act(async () => { input().dispatchEvent(new PointerEvent('pointermove', { clientX: 100, clientY: 10, bubbles: true })); });
+  expect(change).not.toHaveBeenCalled();
+  await act(async () => { input().dispatchEvent(new PointerEvent('pointermove', { clientX: 90, clientY: 10, bubbles: true })); });
+  expect(change).toHaveBeenLastCalledWith(-15);
+  await act(async () => { input().dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); });
+  expect(commit).toHaveBeenCalledExactlyOnceWith(-15);
+  await act(async () => { input().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  expect(node.querySelector('.knob-value-input')).not.toBeNull();
+});
+

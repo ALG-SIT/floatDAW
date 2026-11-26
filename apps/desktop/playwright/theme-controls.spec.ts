@@ -213,13 +213,13 @@ test('knob numeric entry and keyboard commit exact values; wheel and Escape do n
   await expect(gain).toHaveValue('0');
   await gain.press('ArrowDown');
   await expect.poll(() => page.locator('body').getAttribute('data-last-batch')).toContain('"value":-0.5');
-  const readout = gain.locator('..').locator('..').locator('.knob-value');
-  await readout.click();
+  // Values are typed in place: double-click the control (no always-on readout in the header).
+  await gain.dblclick();
   const number = page.locator('.knob-value-input');
   await number.fill('-12'); await number.press('Enter');
   await expect.poll(() => page.locator('body').getAttribute('data-last-batch')).toContain('"value":-12');
   const committed = await page.locator('body').getAttribute('data-last-batch');
-  await readout.click(); await number.fill('-36'); await number.press('Escape');
+  await gain.dblclick(); await number.fill('-36'); await number.press('Escape');
   expect(await page.locator('body').getAttribute('data-last-batch')).toBe(committed);
 });
 
@@ -248,8 +248,7 @@ test('completed and rejected gain gestures release their preview so Undo stays a
     };
   });
   const gain = page.getByRole('slider', { name: 'Keys, Gain', exact: true });
-  const readout = gain.locator('..').locator('..').locator('.knob-value');
-  const setValue = async (value: string) => { await readout.click(); await page.locator('.knob-value-input').fill(value); await page.locator('.knob-value-input').press('Enter'); };
+  const setValue = async (value: string) => { await gain.dblclick(); await page.locator('.knob-value-input').fill(value); await page.locator('.knob-value-input').press('Enter'); };
   await setValue('-6');
   await expect(page.getByTestId('statusbar-tracks')).toHaveAttribute('data-revision', '1');
   await expect(gain).toHaveValue('-6');

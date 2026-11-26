@@ -79,3 +79,4 @@
 | [ADR-0118: Partnerの長時間処理と観測根拠を分離する](0118-partner-observation-provenance-and-long-running-tools.md) | `0118-partner-observation-provenance-and-long-running-tools.md` |
 | [ADR-0119: 切断後の解析結果と書き出しartifactの由来を回収する](0119-durable-analysis-jobs-and-export-artifacts.md) | `0119-durable-analysis-jobs-and-export-artifacts.md` |
 | [ADR-0125: コードトラックとキー](0125-chord-track-and-key-signatures.md) | `0125-chord-track-and-key-signatures.md` |
+| [ADR-0126: トラックヘッダーの横フェーダーとダブルクリックによる数値入力](0126-track-header-fader-and-double-click-entry.md) | `0126-track-header-fader-and-double-click-entry.md` |

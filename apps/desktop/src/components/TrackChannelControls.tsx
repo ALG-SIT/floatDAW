@@ -27,6 +27,9 @@ export interface TrackChannelControlsProps {
   onToggleSolo: () => void;
 }
 
+/** Level meter drawn on the same dB law as the header fader, so the bars line up with the thumb. */
+const meterOnFader = (amplitude: number) => dbToUnit(20 * Math.log10(Math.max(amplitude, 1e-9)));
+
 /** Shared single-track controls for the arrangement headers, Mixer and Inspector. */
 export function TrackChannelControls({
   track,
@@ -53,11 +56,13 @@ export function TrackChannelControls({
 
   return (
     <div className={`track-channel-controls track-channel-controls-${variant}${header ? " track-header-controls" : ""}${busy ? " busy" : ""}`}>
-      {header && <Knob size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={FADER_MIN_DB} max={6} step={0.5} defaultValue={0}
-        taper={{ toUnit: dbToUnit, fromUnit: unitToDb }} tickValue={0}
+      {header && <Knob variant="fader" hideValue size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={FADER_MIN_DB} max={6} step={0.5} defaultValue={0}
+        taper={{ toUnit: dbToUnit, fromUnit: unitToDb }}
+        overlay={meter && <PeakMeter trackId={track.track_id} orientation="horizontal" decorative scale={meterOnFader} />}
         format={value => `${formatDb(value)} dB`} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} />}
       <Knob
         size={header ? "small" : undefined}
+        hideValue={header}
         value={pan}
         min={-1}
         max={1}
