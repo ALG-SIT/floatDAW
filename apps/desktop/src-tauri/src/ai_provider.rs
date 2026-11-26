@@ -3202,6 +3202,64 @@ mod chatgpt_plan_adapter_tests {
     }
 
     #[tokio::test]
+    async fn api_anthropic_stream_preserves_initial_tool_input_without_deltas() {
+        for (input, deltas, expected) in [
+            (json!({}), vec![], json!({})),
+            (
+                json!({"initial": true}),
+                vec!["{\"bat", "ches\":2}"],
+                json!({"batches":2}),
+            ),
+        ] {
+            let mut events = vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"project_summary","input":input}}),
+            ];
+            events.extend(deltas.into_iter().map(|delta| json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":delta}})));
+            events.extend([
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                json!({"type":"message_stop"}),
+            ]);
+            let frames: String = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            let (url, handle) = server("200 OK", "text/event-stream", &frames);
+            let kind = AiProviderKind::AnthropicCompatible(CompatibleConnection {
+                id: uuid::Uuid::new_v4(),
+                endpoint: url,
+            });
+            let tools = [crate::ai_tools::ToolSpec {
+                name: "project_summary".into(),
+                description: "Summarize".into(),
+                parameters: json!({"type":"object"}),
+            }];
+            let result = RealAiProvider
+                .chat_tools(
+                    &kind,
+                    "",
+                    "fixture-model",
+                    None,
+                    crate::ai_tools::ToolChatRequest {
+                        system: "",
+                        messages: &[],
+                        tools: &tools,
+                        require_tool: true,
+                        reasoning: false,
+                        on_stream: Some(Arc::new(|_| {})),
+                    },
+                    Duration::from_secs(3),
+                    false,
+                )
+                .await;
+            handle.join().unwrap();
+            let result = result.unwrap();
+            assert_eq!(result.tool_calls.len(), 1);
+            assert_eq!(result.tool_calls[0].arguments, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn api_model_catalogs_use_protocol_specific_authentication() {
         for (kind, response, auth) in [
             (

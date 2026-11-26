@@ -225,6 +225,8 @@ fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -
 struct Output {
     text: String,
     calls: BTreeMap<u64, (String, String, String)>,
+    initial_inputs: BTreeMap<u64, Value>,
+    input_deltas: HashSet<u64>,
     stop: Option<String>,
     ended: bool,
 }
@@ -257,6 +259,7 @@ impl Output {
                     let block = &value["content_block"];
                     if block["type"] == "tool_use" {
                         let index = value["index"].as_u64().ok_or_else(invalid)?;
+                        self.initial_inputs.insert(index, block["input"].clone());
                         if self
                             .calls
                             .insert(
@@ -277,16 +280,15 @@ impl Output {
                 }
                 Some("content_block_delta") => match value["delta"]["type"].as_str() {
                     Some("text_delta") => self.text(value["delta"]["text"].as_str(), request),
-                    Some("input_json_delta") => self
-                        .calls
-                        .get_mut(&value["index"].as_u64().ok_or_else(invalid)?)
-                        .ok_or_else(invalid)?
-                        .2
-                        .push_str(
+                    Some("input_json_delta") => {
+                        let index = value["index"].as_u64().ok_or_else(invalid)?;
+                        self.calls.get_mut(&index).ok_or_else(invalid)?.2.push_str(
                             value["delta"]["partial_json"]
                                 .as_str()
                                 .ok_or_else(invalid)?,
-                        ),
+                        );
+                        self.input_deltas.insert(index);
+                    }
                     _ => {}
                 },
                 Some("message_delta") => {
@@ -402,15 +404,24 @@ impl Output {
                 return Err(invalid());
             }
             self.calls
-                .into_values()
-                .map(|(id, name, args)| {
+                .into_iter()
+                .map(|(index, (id, name, args))| {
                     if id.is_empty()
                         || !ids.insert(id.clone())
                         || !tools.iter().any(|t| t.name == name)
                     {
                         return Err(invalid());
                     }
-                    let arguments = parse_arguments(&Value::String(args)).map_err(|_| invalid())?;
+                    let input = match self.initial_inputs.get(&index) {
+                        Some(input) if !self.input_deltas.contains(&index) => {
+                            if !input.is_object() {
+                                return Err(invalid());
+                            }
+                            input.clone()
+                        }
+                        _ => Value::String(args),
+                    };
+                    let arguments = parse_arguments(&input).map_err(|_| invalid())?;
                     Ok(ToolCall {
                         id,
                         name,
