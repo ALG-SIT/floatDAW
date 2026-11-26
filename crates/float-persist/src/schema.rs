@@ -28,7 +28,8 @@ const MIDI_EXPRESSION_SCHEMA_VERSION: u32 = 6;
 /// at this version load unchanged: every instance simply has no slots.
 const PRE_PLUGIN_MEDIA_SCHEMA_VERSION: u32 = 8;
 
-fn supported_schema(version: u32) -> bool {
+/// Single source of truth for loadable schema versions (envelope and manifest).
+pub(crate) fn supported_schema(version: u32) -> bool {
     matches!(
         version,
         LEGACY_SCHEMA_VERSION

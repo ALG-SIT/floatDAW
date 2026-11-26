@@ -496,10 +496,7 @@ pub fn load_project(project_dir: impl AsRef<Path>) -> LoadOutcome {
         Ok(manifest) => manifest,
         Err(reason) => return load_backup(project_dir, reason),
     };
-    if !matches!(
-        manifest.schema_version,
-        1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | SCHEMA_VERSION
-    ) {
+    if !schema::supported_schema(manifest.schema_version) {
         return schema_recovery(manifest.schema_version);
     }
 
@@ -795,10 +792,8 @@ fn preserve_previous_generation(project_dir: &Path) -> Result<(), SaveError> {
     else {
         return Ok(());
     };
-    if !matches!(
-        manifest.schema_version,
-        1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | SCHEMA_VERSION
-    ) || blake3::hash(&bytes).to_hex().as_str() != manifest.project_json_hash
+    if !schema::supported_schema(manifest.schema_version)
+        || blake3::hash(&bytes).to_hex().as_str() != manifest.project_json_hash
     {
         return Ok(());
     }
