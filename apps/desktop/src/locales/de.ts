@@ -709,6 +709,7 @@ export const de: Record<MessageKey, string> = {
   "inspC.io": "Ein/Aus",
   "inspC.inputWhenArmed": "Eingang nur bei Aufnahmebereitschaft",
   "inspC.velocityRange": "Anschlagstärkebereich",
+  "inspC.clipBars": "{count} Takte",
   "inspC.all": "Alle",
   "inspC.current": "Aktuell",
   "inspC.undoTo": "Bis hierher zurück",

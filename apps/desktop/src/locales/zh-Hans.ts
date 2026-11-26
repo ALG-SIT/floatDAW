@@ -683,6 +683,7 @@ export const zhHans: Record<MessageKey, string> = {
   "inspC.io": "输入输出",
   "inspC.inputWhenArmed": "仅在录音待命时可选择输入",
   "inspC.velocityRange": "力度范围",
+  "inspC.clipBars": "{count} 小节",
   "inspC.all": "全部",
   "inspC.current": "当前位置",
   "inspC.undoTo": "撤销至此",

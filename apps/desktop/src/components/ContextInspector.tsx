@@ -1,7 +1,8 @@
 import { Icon } from "./Icon";
 import { useEffect, useState, useRef, useId, type ReactNode } from "react";
 import { useI18n } from "../i18n";
-import type { Batch, TrackDetail, ClipDetail, EffectInstance, InputDeviceInfo } from "../types";
+import type { Batch, TrackDetail, ClipDetail, EffectInstance, InputDeviceInfo, MeterSegment } from "../types";
+import { formatMusicalTick, meterPosition, tickToBarPosition, TICKS_PER_QUARTER } from "../renderer";
 import DeviceChain from "./DeviceChain";
 import { TrackChannelControls } from "./TrackChannelControls";
 import "../browser-inspector-ux.css";
@@ -45,6 +46,7 @@ interface TrackPanelProps {
   recording?: InspectorRecording;
   outputLabel?: string;
   sampleRate: number;
+  meterSegments?: MeterSegment[];
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   pluginActions?: InspectorPluginActions;
@@ -93,7 +95,18 @@ type InspectorTab = typeof tabs[number][0];
 const tabPreference = "float-inspector-tab";
 const kindLabel = { audio: "track.kindAudio", midi: "track.kindMidi", bus: "track.kindBus", master: "track.kindMaster" } as const;
 
-function ClipSummary({ clip, sampleRate }: { clip: ClipDetail; sampleRate: number }) {
+/** Formats a musical start as `bar.beat.pulse` using the project's meter map. */
+function formatClipStart(tick: number, meterSegments?: MeterSegment[]): string {
+  const { bar, beat } = meterPosition(tick, meterSegments);
+  return `${bar}.${beat}.${formatMusicalTick(tick % TICKS_PER_QUARTER)}`;
+}
+
+/** Bar count of a musical span, rounded to two decimals so partial bars stay visible. */
+function clipBars(start: number, len: number, meterSegments?: MeterSegment[]): number {
+  return Math.round((tickToBarPosition(start + len, meterSegments) - tickToBarPosition(start, meterSegments)) * 100) / 100;
+}
+
+function ClipSummary({ clip, sampleRate, meterSegments }: { clip: ClipDetail; sampleRate: number; meterSegments?: MeterSegment[] }) {
   const { t } = useI18n();
   const notes = clip.content.type === "midi" ? clip.content.value.notes : null;
   const range = notes?.reduce(([low, high], note) => [Math.min(low, note.velocity), Math.max(high, note.velocity)], [Infinity, -Infinity]);
@@ -101,9 +114,9 @@ function ClipSummary({ clip, sampleRate }: { clip: ClipDetail; sampleRate: numbe
     <strong>{t("clip.title")}</strong>
     <dl className="ci-props">
       <dt>{t("contextInspector.clip.startLabel")}</dt>
-      <dd>{clip.placement.type === "musical" ? t("contextInspector.clip.ticks", { ticks: clip.placement.start }) : formatSampleTime(clip.placement.start, sampleRate)}</dd>
+      <dd>{clip.placement.type === "musical" ? formatClipStart(clip.placement.start, meterSegments) : formatSampleTime(clip.placement.start, sampleRate)}</dd>
       <dt>{t("contextInspector.clip.durationLabel")}</dt>
-      <dd>{clip.extent.type === "musical" ? t("contextInspector.clip.ticks", { ticks: clip.extent.len }) : formatSampleTime(clip.extent.len, sampleRate)}</dd>
+      <dd>{clip.extent.type === "musical" && clip.placement.type === "musical" ? t("inspC.clipBars", { count: clipBars(clip.placement.start, clip.extent.len, meterSegments) }) : clip.extent.type === "musical" ? t("contextInspector.clip.ticks", { ticks: clip.extent.len }) : formatSampleTime(clip.extent.len, sampleRate)}</dd>
       {notes && <><dt>{t("clip.noteCount")}</dt><dd>{notes.length}</dd></>}
       {notes && notes.length > 0 && range && <><dt>{t("inspC.velocityRange")}</dt><dd>{range[0]}–{range[1]}</dd></>}
     </dl>
@@ -114,6 +127,7 @@ function TrackPanel({
   track, clip, trackColor, recording,
   outputLabel,
   sampleRate,
+  meterSegments,
   busy,
   onApplyBatch,
   pluginActions,
@@ -238,7 +252,7 @@ function TrackPanel({
   const metadata = [t(kindLabel[track.kind]), instrument && pluginActions?.getDisplayName(instrument)].filter(Boolean).join(" · ") + ` → ${output}`;
   return (
     <section className="ci-panel ci-track-panel" data-testid="ci-track-panel">
-      {clip && <ClipSummary clip={clip} sampleRate={sampleRate} />}
+      {clip && <ClipSummary clip={clip} sampleRate={sampleRate} meterSegments={meterSegments} />}
       <header className="ci-track-header">
         <span className="ci-track-color" style={{ backgroundColor: trackColor }} aria-hidden="true" />
         <div className="ci-track-identity">
@@ -422,6 +436,8 @@ export interface ContextInspectorProps {
   recording?: InspectorRecording;
   outputLabel?: string;
   sampleRate: number;
+  /** Project meter map, so clip positions read in bars and beats. */
+  meterSegments?: MeterSegment[];
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   /** Navigate to the partner (AI) context tab */
@@ -451,6 +467,7 @@ export function ContextInspector({
   selection, trackColor, recording,
   outputLabel,
   sampleRate,
+  meterSegments,
   busy,
   onApplyBatch,
   pluginActions,
@@ -468,6 +485,7 @@ export function ContextInspector({
         recording={recording}
         outputLabel={outputLabel}
         sampleRate={sampleRate}
+        meterSegments={meterSegments}
         busy={busy}
         onApplyBatch={onApplyBatch}
         pluginActions={pluginActions}

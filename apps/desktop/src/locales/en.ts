@@ -847,6 +847,7 @@ export const en = {
   "inspC.io": "I/O",
   "inspC.inputWhenArmed": "Input available when armed",
   "inspC.velocityRange": "Velocity range",
+  "inspC.clipBars": "{count} bars",
   "inspC.all": "All",
   "inspC.current": "Current",
   "inspC.undoTo": "Undo to here",

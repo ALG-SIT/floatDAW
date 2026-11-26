@@ -848,6 +848,7 @@ export const ja: Record<MessageKey, string> = {
   "inspC.io": "入出力",
   "inspC.inputWhenArmed": "録音待機中のみ",
   "inspC.velocityRange": "ベロシティ範囲",
+  "inspC.clipBars": "{count}小節",
   "inspC.all": "すべて",
   "inspC.current": "現在",
   "inspC.undoTo": "ここまで戻す",

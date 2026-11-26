@@ -4450,6 +4450,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 : { kind: "none" }
             ) satisfies InspectorSelection}
             sampleRate={ui.project.sample_rate}
+            meterSegments={ui.project.meter_segments}
             outputLabel={selectedTrack ? outputLabel(selectedTrack) : undefined}
             trackColor={selectedTrack ? resolveTrackColor(selectedTrack.track_id, trackColors) : undefined}
             recording={selectedTrack && (selectedTrack.kind === "audio" || selectedTrack.kind === "midi") ? {

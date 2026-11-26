@@ -683,6 +683,7 @@ export const fr: Record<MessageKey, string> = {
   "inspC.io": "E/S",
   "inspC.inputWhenArmed": "Entrée disponible si la piste est armée",
   "inspC.velocityRange": "Plage de vélocité",
+  "inspC.clipBars": "{count} mesures",
   "inspC.all": "Tout",
   "inspC.current": "Actuel",
   "inspC.undoTo": "Revenir ici",
