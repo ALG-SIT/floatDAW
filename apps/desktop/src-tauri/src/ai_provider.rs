@@ -184,6 +184,20 @@ pub trait AiProvider: Send + Sync {
         allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<AiResponse, String>>;
 
+    /// Resolves the maximum number of tool images per model request.
+    /// Backends without a documented transport default to text-only.
+    fn tool_image_limit<'a>(
+        &'a self,
+        _kind: &'a AiProviderKind,
+        _endpoint: &'a str,
+        _model: &'a str,
+        _secret: Option<&'a RedactedSecret>,
+        _timeout: Duration,
+        _test_override: bool,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async { 0 })
+    }
+
     /// Sends a chat request with multiple native function tools.
     /// The loopback override is for injected mock callers; production always passes false.
     #[allow(clippy::too_many_arguments)]
@@ -1336,6 +1350,60 @@ impl AiProvider for RealAiProvider {
         })
     }
 
+    fn tool_image_limit<'a>(
+        &'a self,
+        kind: &'a AiProviderKind,
+        endpoint: &'a str,
+        model: &'a str,
+        secret: Option<&'a RedactedSecret>,
+        timeout: Duration,
+        test_override: bool,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async move {
+            let deadline = timeout.min(Duration::from_secs(3));
+            if deadline.is_zero() {
+                return 0;
+            }
+            let Ok(client) = build_client(deadline) else {
+                return 0;
+            };
+            tokio::time::timeout(deadline, async {
+                match kind {
+                    AiProviderKind::Anthropic => {
+                        if api::anthropic_model_vision(
+                            &client,
+                            endpoint,
+                            model,
+                            secret,
+                            test_override,
+                        )
+                        .await
+                        {
+                            3
+                        } else {
+                            0
+                        }
+                    }
+                    AiProviderKind::Ollama => {
+                        usize::from(ollama_model_vision(&client, endpoint, model, secret).await)
+                    }
+                    _ if vision::is_openrouter(kind) => usize::from(
+                        api::models(&client, deadline, kind, endpoint, secret, test_override)
+                            .await
+                            .is_ok_and(|catalog| {
+                                catalog
+                                    .iter()
+                                    .any(|entry| entry.id == model && entry.supports_vision)
+                            }),
+                    ),
+                    _ => vision::documented_image_limit(kind, model),
+                }
+            })
+            .await
+            .unwrap_or(0)
+        })
+    }
+
     fn chat_tools<'a>(
         &'a self,
         kind: &'a AiProviderKind,
@@ -1349,38 +1417,24 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             let mut request = request;
-            let text_only;
+            let bounded;
             if vision::has_image(request.messages) {
-                let allowed = if matches!(kind, AiProviderKind::Ollama) {
-                    ollama_model_vision(&client, endpoint, model, secret).await
-                } else if vision::is_openrouter(kind) {
-                    let deadline = timeout.min(Duration::from_secs(3));
-                    tokio::time::timeout(
-                        deadline,
-                        api::models(
-                            &client,
-                            deadline,
+                let limit = match request.image_limit {
+                    Some(limit) => limit,
+                    None => {
+                        self.tool_image_limit(
                             kind,
                             endpoint,
+                            model,
                             secret,
+                            timeout,
                             allow_loopback_http_for_https,
-                        ),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some_and(|catalog| {
-                        catalog
-                            .iter()
-                            .any(|entry| entry.id == model && entry.supports_vision)
-                    })
-                } else {
-                    vision::documented_model(kind, model)
+                        )
+                        .await
+                    }
                 };
-                if !allowed {
-                    text_only = vision::without_images(request.messages);
-                    request.messages = &text_only;
-                }
+                bounded = vision::bounded_images(request.messages, limit);
+                request.messages = &bounded;
             }
             let includes_image = vision::has_image(request.messages);
             let response = match kind {
@@ -1432,9 +1486,7 @@ impl AiProvider for RealAiProvider {
             if includes_image {
                 // An upstream error body may echo the rejected image. Neither the
                 // run trace nor the UI should receive that provider-supplied body.
-                response.map_err(|_| {
-                    "The provider rejected or could not process the image request.".to_owned()
-                })
+                response.map_err(|error| vision::safe_error(&error))
             } else {
                 response
             }
@@ -1477,7 +1529,6 @@ async fn chat_tools_gemini(
     // Gemini may reuse a real ID in a later turn, while the harness must keep
     // local IDs unique to pair each ToolResult with its own call.
     let mut gemini_ids = std::collections::HashMap::new();
-    let mut pending_images = Vec::new();
     for (index, message) in request.messages.iter().enumerate() {
         match message {
             HarnessMessage::User { content } => {
@@ -1546,6 +1597,14 @@ async fn chat_tools_gemini(
                 if let Some(gemini_id) = gemini_ids.get(call_id) {
                     response["functionResponse"]["id"] = json!(gemini_id);
                 }
+                if let Some(image) = image {
+                    let display_name = format!("float-daw-render-{index}.png");
+                    let mut part = vision::Wire::Gemini.block(image);
+                    part["inlineData"]["displayName"] = json!(display_name);
+                    response["functionResponse"]["response"]["image"] =
+                        json!({"$ref":display_name});
+                    response["functionResponse"]["parts"] = json!([part]);
+                }
                 if let Some(last) = contents.last_mut().filter(|last| last["role"] == "user") {
                     last["parts"]
                         .as_array_mut()
@@ -1553,15 +1612,6 @@ async fn chat_tools_gemini(
                         .push(response);
                 } else {
                     contents.push(json!({"role":"user","parts":[response]}));
-                }
-                if let Some(image) = image {
-                    pending_images.push(vision::Wire::Gemini.block(image));
-                }
-                if !pending_images.is_empty() && vision::ends_tool_group(request.messages, index) {
-                    contents.last_mut().expect("function response")["parts"]
-                        .as_array_mut()
-                        .expect("user parts are arrays")
-                        .append(&mut pending_images);
                 }
             }
         }
@@ -3355,7 +3405,100 @@ mod chatgpt_plan_adapter_tests {
     }
 
     #[tokio::test]
-    async fn vision_requests_use_provider_blocks_after_tool_results() {
+    async fn vision_gemini_parallel_results_keep_their_own_image_parts() {
+        vision_provider_case("gemini").await;
+    }
+    #[tokio::test]
+    async fn vision_gemini_25_receives_numeric_summaries_only() {
+        vision_provider_case("gemini25").await;
+    }
+    #[tokio::test]
+    async fn vision_chatgpt_plan_recognizes_sol() {
+        vision_provider_case("chatgpt_plan").await;
+    }
+    #[tokio::test]
+    async fn vision_ollama_sends_only_the_first_of_multiple_images() {
+        vision_provider_case("ollama").await;
+    }
+    #[tokio::test]
+    async fn vision_anthropic_catalog_flag_is_authoritative() {
+        let (endpoint, server) = server(
+            "200 OK",
+            "application/json",
+            r#"{"data":[
+            {"id":"claude-opus-4-8","capabilities":{"image_input":{"supported":true}}},
+            {"id":"claude-opus-4-6","capabilities":{"image_input":{"supported":false}}}
+        ]}"#,
+        );
+        let credential = RedactedSecret("fixture-credential".into());
+        let models = RealAiProvider
+            .list_models(
+                &AiProviderKind::Anthropic,
+                &endpoint,
+                Some(&credential),
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(server.join().unwrap().starts_with("GET /v1/models "));
+        assert_eq!(
+            models.iter().map(|m| m.supports_vision).collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+    #[tokio::test]
+    async fn vision_chatgpt_errors_keep_usage_class_but_not_echoed_bytes() {
+        let (endpoint, server) = server(
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"iVBORw== private echo"}}"#,
+        );
+        let messages = [crate::ai_tools::HarnessMessage::ToolResult {
+            call_id: "one".into(),
+            name: "render_visual".into(),
+            content: "summary".into(),
+            is_error: false,
+            image: Some(float_tools::VisualImage {
+                mime_type: "image/png".into(),
+                bytes: vec![137, 80, 78, 71],
+            }),
+        }];
+        let token = RedactedSecret("fixture-credential".into());
+        let result = RealAiProvider
+            .chat_tools(
+                &AiProviderKind::ChatgptPlan,
+                &endpoint,
+                "gpt-5",
+                Some(&token),
+                crate::ai_tools::ToolChatRequest {
+                    image_limit: None,
+                    system: "",
+                    messages: &messages,
+                    tools: &[],
+                    require_tool: false,
+                    on_stream: None,
+                    reasoning: false,
+                },
+                Duration::from_secs(5),
+                true,
+            )
+            .await;
+        assert!(server.join().unwrap().contains("iVBORw=="));
+        let error = result.expect_err("request must fail");
+        assert!(
+            error.contains("429") && error.contains("subscription_sharing_usage_limit_exceeded"),
+            "{error}"
+        );
+        assert!(!error.contains("iVBORw==") && !error.contains("private echo"));
+    }
+    #[tokio::test]
+    async fn vision_openai_and_anthropic_provider_blocks() {
+        vision_provider_case("openai").await;
+        vision_provider_case("anthropic").await;
+    }
+
+    async fn vision_provider_case(case: &str) {
         use crate::ai_tools::{HarnessMessage, ToolCall, ToolChatRequest};
         let calls = ["a", "b"].map(|id| ToolCall {
             id: id.into(),
@@ -3384,19 +3527,24 @@ mod chatgpt_plan_adapter_tests {
                 name: "render_visual".into(),
                 content: "second result".into(),
                 is_error: false,
-                image: None,
+                image: Some(float_tools::VisualImage {
+                    mime_type: "image/png".into(),
+                    bytes: vec![1, 2, 3],
+                }),
             },
         ];
         let token = RedactedSecret("fixture-credential".into());
         let comparison = [
             (
+                "chatgpt_plan",
                 AiProviderKind::ChatgptPlan,
-                "gpt-5",
+                "gpt-6.2-sol",
                 "text/event-stream",
                 "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}]}}\n\n",
                 "/input/4/content/1/image_url",
             ),
             (
+                "openai",
                 AiProviderKind::OpenAi,
                 "gpt-4o",
                 "application/json",
@@ -3404,20 +3552,31 @@ mod chatgpt_plan_adapter_tests {
                 "/messages/4/content/1/image_url/url",
             ),
             (
+                "anthropic",
                 AiProviderKind::Anthropic,
-                "claude-sonnet-4-6",
+                "claude-opus-4-8",
                 "application/json",
                 r#"{"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}"#,
                 "/messages/1/content/0/content/1/source/data",
             ),
             (
+                "gemini",
                 AiProviderKind::Gemini,
                 "gemini-3-flash-preview",
                 "application/json",
                 r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}"#,
-                "/contents/1/parts/2/inlineData/data",
+                "/contents/1/parts/0/functionResponse/parts/0/inlineData/data",
             ),
             (
+                "gemini25",
+                AiProviderKind::Gemini,
+                "gemini-2.5-flash",
+                "application/json",
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}"#,
+                "/contents/1/parts/0/functionResponse/parts/0/inlineData/data",
+            ),
+            (
+                "ollama",
                 AiProviderKind::Ollama,
                 "vision-mock",
                 "application/json",
@@ -3425,13 +3584,22 @@ mod chatgpt_plan_adapter_tests {
                 "/messages/4/images/0",
             ),
         ];
-        for (kind, model, mime, response, pointer) in comparison {
+        for (_, kind, model, mime, response, pointer) in
+            comparison.into_iter().filter(|row| row.0 == case)
+        {
             let mut responses = Vec::new();
             if matches!(kind, AiProviderKind::Ollama) {
                 responses.push((
                     "200 OK",
                     "application/json",
                     r#"{"capabilities":["vision","tools"]}"#,
+                ));
+            }
+            if matches!(kind, AiProviderKind::Anthropic) {
+                responses.push((
+                    "200 OK",
+                    "application/json",
+                    r#"{"id":"claude-opus-4-8","capabilities":{"image_input":{"supported":true}}}"#,
                 ));
             }
             responses.push(("200 OK", mime, response));
@@ -3443,6 +3611,7 @@ mod chatgpt_plan_adapter_tests {
                     model,
                     Some(&token),
                     ToolChatRequest {
+                        image_limit: None,
                         system: "rules",
                         messages: &messages,
                         tools: &[],
@@ -3457,6 +3626,10 @@ mod chatgpt_plan_adapter_tests {
                 .unwrap();
             assert_eq!(result.text, "OK", "{kind:?}");
             let requests = server.join().unwrap();
+            if matches!(kind, AiProviderKind::Anthropic) {
+                assert!(requests[0].starts_with("GET /v1/models/claude-opus-4-8 "));
+                assert!(!requests[0].contains("iVBORw=="));
+            }
             if matches!(kind, AiProviderKind::Ollama) {
                 assert!(requests[0].starts_with("POST /api/show "));
                 assert!(!requests[0].contains("iVBORw=="));
@@ -3464,6 +3637,15 @@ mod chatgpt_plan_adapter_tests {
             let body: serde_json::Value =
                 serde_json::from_str(requests.last().unwrap().split_once("\r\n\r\n").unwrap().1)
                     .unwrap();
+            if case == "gemini25" {
+                assert_eq!(body["contents"][1]["parts"].as_array().unwrap().len(), 2);
+                assert!(!body.to_string().contains("inlineData"));
+                assert!(
+                    body.to_string().contains("first result")
+                        && body.to_string().contains("second result")
+                );
+                continue;
+            }
             assert!(
                 body.pointer(pointer)
                     .and_then(serde_json::Value::as_str)
@@ -3471,6 +3653,30 @@ mod chatgpt_plan_adapter_tests {
                 "{kind:?} {body}"
             );
             assert!(body.to_string().contains("second result"));
+            if case == "gemini" {
+                assert_eq!(body["contents"][1]["parts"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    body.pointer("/contents/1/parts/1/functionResponse/parts/0/inlineData/data")
+                        .unwrap(),
+                    "AQID"
+                );
+                for function in body["contents"][1]["parts"].as_array().unwrap() {
+                    let response = &function["functionResponse"];
+                    assert_eq!(
+                        response["response"]["image"]["$ref"],
+                        response["parts"][0]["inlineData"]["displayName"]
+                    );
+                }
+            }
+            if case == "ollama" {
+                assert_eq!(body["messages"][4]["images"].as_array().unwrap().len(), 1);
+                assert!(
+                    body["messages"][3]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("not attached")
+                );
+            }
         }
     }
 
@@ -3500,6 +3706,7 @@ mod chatgpt_plan_adapter_tests {
                 "unknown-vision-model",
                 Some(&token),
                 ToolChatRequest {
+                    image_limit: None,
                     system: "",
                     messages: &messages,
                     tools: &[],
@@ -3517,7 +3724,7 @@ mod chatgpt_plan_adapter_tests {
             serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(
             value["messages"],
-            json!([{"role":"tool","tool_call_id":"a","content":"numeric summary"}])
+            json!([{"role":"tool","tool_call_id":"a","content":format!("numeric summary\n{}",vision::OMITTED)}])
         );
         assert!(!raw.contains("iVBORw=="));
     }
@@ -3562,6 +3769,7 @@ mod chatgpt_plan_adapter_tests {
                     "fixture-model",
                     None,
                     crate::ai_tools::ToolChatRequest {
+                        image_limit: None,
                         system: "",
                         messages: &[],
                         tools: &tools,
@@ -3819,6 +4027,7 @@ mod chatgpt_plan_adapter_tests {
             "fixture-model",
             Some(&token),
             crate::ai_tools::ToolChatRequest {
+                image_limit: None,
                 system: "rules",
                 messages: &[],
                 tools: &[],

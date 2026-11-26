@@ -153,6 +153,43 @@ async fn send(
     Ok(response)
 }
 
+fn anthropic_image_input(capabilities: &Value) -> bool {
+    capabilities
+        .pointer("/image_input/supported")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub(super) async fn anthropic_model_vision(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    test_override: bool,
+) -> bool {
+    let result = async {
+        let (base, anthropic, official) =
+            connection(&AiProviderKind::Anthropic, endpoint, test_override)?;
+        let mut url = reqwest::Url::parse(&join_openai_path(base, "models")?)
+            .map_err(|_| "Invalid model metadata URL".to_owned())?;
+        url.path_segments_mut()
+            .map_err(|_| "Invalid model metadata path".to_owned())?
+            .push(model);
+        let value: Value = read_response_json(
+            send(
+                authorize(client.get(url), secret, anthropic, official)?,
+                secret,
+            )
+            .await?,
+            secret,
+        )
+        .await?;
+        Ok::<_, String>(value.get("capabilities").is_some_and(anthropic_image_input))
+    }
+    .await;
+    result.unwrap_or(false)
+}
+
 pub(super) async fn models(
     client: &reqwest::Client,
     timeout: Duration,
@@ -173,6 +210,7 @@ pub(super) async fn models(
         id: String,
         display_name: Option<String>,
         architecture: Option<Value>,
+        capabilities: Option<Value>,
     }
     let (base, anthropic, official) = connection(kind, endpoint, test_override)?;
     let pinned = pinned_client(base, official, timeout).await?;
@@ -205,7 +243,9 @@ pub(super) async fn models(
                         && seen.insert(m.id.clone())
                 })
                 .map(|m| AiModelInfo {
-                    supports_vision: vision::documented_model(kind, &m.id)
+                    supports_vision: (matches!(kind, AiProviderKind::Anthropic)
+                        && m.capabilities.as_ref().is_some_and(anthropic_image_input))
+                        || vision::documented_model(kind, &m.id)
                         || (vision::is_openrouter(kind)
                             && m.architecture.is_some_and(|metadata| {
                                 metadata["input_modalities"]
@@ -662,6 +702,7 @@ pub(super) async fn chat(
         model,
         secret,
         ToolChatRequest {
+            image_limit: None,
             system: system.unwrap_or_default(),
             messages: &messages,
             tools: &specs,

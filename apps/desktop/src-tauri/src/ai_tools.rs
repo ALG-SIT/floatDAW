@@ -65,6 +65,9 @@ pub struct ToolChatRequest<'a> {
     pub system: &'a str,
     /// Conversation history.
     pub messages: &'a [HarnessMessage],
+    /// Image cap resolved for this provider/model before counting context.
+    /// `None` lets the adapter resolve the cap for direct calls with images.
+    pub image_limit: Option<usize>,
     /// Available tools.
     pub tools: &'a [ToolSpec],
     /// Require at least one function call.

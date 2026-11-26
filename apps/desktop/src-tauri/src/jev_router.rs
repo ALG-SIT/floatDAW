@@ -939,6 +939,7 @@ async fn route_with_provider(
                 config.model,
                 config.secret,
                 ToolChatRequest {
+                    image_limit: None,
                     system: &system,
                     messages: &messages,
                     tools: &tools,

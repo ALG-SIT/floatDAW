@@ -1403,6 +1403,7 @@ async fn live_gemini_generates_valid_float_batch_and_streams_text() {
 
 fn tool_request<'a>(messages: &'a [HarnessMessage], tools: &'a [ToolSpec]) -> ToolChatRequest<'a> {
     ToolChatRequest {
+        image_limit: None,
         system: "system",
         messages,
         tools,
@@ -2371,6 +2372,7 @@ async fn gemini_tool_free_summary_preserves_completion_status() {
                 "gemini-test",
                 None,
                 ToolChatRequest {
+                    image_limit: None,
                     require_tool: false,
                     ..tool_request(&messages, &[])
                 },
@@ -2425,6 +2427,7 @@ fn streaming_request<'a>(
     reasoning: bool,
 ) -> ToolChatRequest<'a> {
     ToolChatRequest {
+        image_limit: None,
         on_stream: Some(callback),
         reasoning,
         ..tool_request(messages, tools)

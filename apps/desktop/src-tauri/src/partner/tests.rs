@@ -513,6 +513,7 @@ struct ScriptedProvider {
     reasoning_requests: Mutex<Vec<bool>>,
     summary_requests: Mutex<Vec<String>>,
     summary_error: bool,
+    image_limit: usize,
     summary_incomplete_reason: Option<String>,
     side_effect: Mutex<Option<SideEffect>>,
 }
@@ -526,6 +527,7 @@ impl ScriptedProvider {
             reasoning_requests: Mutex::new(Vec::new()),
             summary_requests: Mutex::new(Vec::new()),
             summary_error: false,
+            image_limit: 0,
             summary_incomplete_reason: None,
             side_effect: Mutex::new(None),
         }
@@ -538,6 +540,18 @@ impl ScriptedProvider {
 }
 
 impl AiProvider for ScriptedProvider {
+    fn tool_image_limit<'a>(
+        &'a self,
+        _kind: &'a AiProviderKind,
+        _endpoint: &'a str,
+        _model: &'a str,
+        _secret: Option<&'a RedactedSecret>,
+        _timeout: Duration,
+        _test_override: bool,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async { self.image_limit })
+    }
+
     fn list_models<'a>(
         &'a self,
         _kind: &'a AiProviderKind,
@@ -761,12 +775,13 @@ fn vision_partner_attaches_image_once_and_traces_only_numeric_summary() {
             json!({"name":"Notes","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 96"}),
         )
         .unwrap();
-    let provider = ScriptedProvider::new(vec![
+    let mut provider = ScriptedProvider::new(vec![
         call("find_tools", json!({"query":"render_visual"})),
         call("render_visual", json!({"kind":"stems"})),
         call("project_summary", json!({})),
         finish("Done"),
     ]);
+    provider.image_limit = 3;
     run_scripted(
         &booted.facade,
         &provider,
@@ -799,6 +814,55 @@ fn vision_partner_attaches_image_once_and_traces_only_numeric_summary() {
     assert!(trace.contains("rms_linear"));
     assert!(!trace.contains("iVBORw0KGgo"));
     assert!(!trace.contains("137,80,78,71"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn vision_partner_text_only_result_stays_below_context_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(dir.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Notes","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 96"}),
+        )
+        .unwrap();
+    let mut render = call("render_visual", json!({"kind":"stems"})).unwrap();
+    render.telemetry = Some(crate::ai_provider::AiGenerationTelemetry {
+        input_tokens: Some(20_600),
+        output_tokens: None,
+        reasoning_tokens: None,
+        duration_ms: None,
+        reasoning_mode: None,
+        max_output_tokens: None,
+        cap_applied: false,
+    });
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"render_visual"})),
+        Ok(render),
+        finish("Done"),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Show the arrangement",
+        Some(dir.path()),
+        CancellationToken::new(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests.len() >= 3,
+        "numeric-only result must fit in the next model request"
+    );
+    assert!(
+        requests[2]
+            .1
+            .iter()
+            .any(|m| matches!(m, HarnessMessage::ToolResult {
+        name, content, image: None, ..
+    } if name == "render_visual" && content.contains("rms_linear")))
+    );
     booted.runtime.close_session().unwrap();
 }
 

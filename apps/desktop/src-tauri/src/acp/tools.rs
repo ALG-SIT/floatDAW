@@ -278,13 +278,21 @@ where
 fn annotate_revision(result: &mut Value, revision: u64) {
     if let Some(fields) = result.as_object_mut() {
         fields.insert("observed_revision".into(), json!(revision));
-        if fields
-            .get("revision")
-            .and_then(Value::as_u64)
-            .is_some_and(|committed| committed != revision)
+        let committed = fields.get("revision").and_then(Value::as_u64);
+        let measured = fields
+            .get("summary")
+            .and_then(|summary| summary.get("revision"))
+            .and_then(Value::as_u64);
+        if committed
+            .or(measured)
+            .is_some_and(|source| source != revision)
         {
             fields.insert("state_changed_since_commit".into(), json!(true));
-            fields.insert("revision_hint".into(), json!("The commit revision is retained for provenance. The current state has advanced; read get_project_overview or inspect_track before the next edit."));
+            fields.insert("revision_hint".into(), json!(if committed.is_some() {
+                "The commit revision is retained for provenance. The current state has advanced; read get_project_overview or inspect_track before the next edit."
+            } else {
+                "The measurement revision is retained for provenance. The current state has advanced; re-render before assessing the current project."
+            }));
         }
     }
 }
@@ -1094,6 +1102,21 @@ mod tests {
             )
         );
     }
+    #[test]
+    fn vision_acp_reports_advanced_state_without_rewriting_measurement_revision() {
+        let mut result = json!({"summary":{"revision":2}});
+        annotate_revision(&mut result, 3);
+        assert_eq!(result["summary"]["revision"], 2);
+        assert_eq!(result["observed_revision"], 3);
+        assert_eq!(result["state_changed_since_commit"], true);
+        assert!(
+            result["revision_hint"]
+                .as_str()
+                .unwrap()
+                .contains("measurement")
+        );
+    }
+
     #[test]
     fn post_commit_revision_observation_preserves_commit_provenance() {
         let mut result = json!({"revision":2,"history_entry_id":7});

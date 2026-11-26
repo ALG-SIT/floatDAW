@@ -223,6 +223,7 @@ struct Run<'a> {
     messages: Vec<HarnessMessage>,
     observations: ObservationStore,
     visual_budget: context::VisualBudget,
+    visual_image_limit: Option<usize>,
     budget: ContextBudget,
     last_input_tokens: Option<usize>,
     /// Measured and estimated input tokens for the last request.
@@ -406,6 +407,7 @@ pub(crate) async fn run(
         messages: Vec::new(),
         observations: ObservationStore::default(),
         visual_budget: context::VisualBudget::default(),
+        visual_image_limit: None,
         budget,
         last_input_tokens: None,
         measured_input: None,
@@ -1221,6 +1223,7 @@ Context used: about {used}%.",
             rest = remaining;
             let messages = [context::summary_prompt(&summary, chunk)];
             let request = ToolChatRequest {
+                image_limit: None,
                 system: context::SUMMARY_SYSTEM,
                 messages: &messages,
                 tools: &[],
@@ -1431,6 +1434,7 @@ Context used: about {used}%.",
                 &self.active
             };
             let request = ToolChatRequest {
+                image_limit: self.visual_image_limit,
                 system: &self.system,
                 messages: &request_messages,
                 tools,
@@ -2186,9 +2190,30 @@ Context used: about {used}%.",
         {
             let image = value
                 .as_object_mut()
-                .and_then(|value| value.remove("image"))
-                .and_then(|image| serde_json::from_value::<float_tools::VisualImage>(image).ok());
-            let accepted = image.filter(|image| self.visual_budget.admit(image));
+                .and_then(|value| value.remove("image"));
+            let limit = match self.visual_image_limit {
+                Some(limit) => limit,
+                None => {
+                    let limit = tokio::select! {
+                        _ = self.cancellation.cancelled() => 0,
+                        limit = self.provider_boundary.tool_image_limit(&self.provider, &self.endpoint,
+                            &self.model, self.secret.as_ref(), model_request_budget(self.deadline), false) => limit,
+                    }.min(3);
+                    self.visual_image_limit = Some(limit);
+                    limit
+                }
+            };
+            let pending = self
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, HarnessMessage::ToolResult { image: Some(_), .. })
+                })
+                .count();
+            let accepted = image
+                .filter(|_| pending < limit)
+                .and_then(|image| serde_json::from_value::<float_tools::VisualImage>(image).ok())
+                .filter(|image| self.visual_budget.admit(image));
             if accepted.is_none() {
                 value["image_status"] = json!("not attached; use the numeric summary");
             }
