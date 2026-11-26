@@ -116,3 +116,43 @@ describe("PeakMeter clip indication", () => {
     view.unmount();
   });
 });
+
+describe("PeakMeter decorative per-channel hold", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { vi.runOnlyPendingTimers(); vi.useRealTimers(); document.body.innerHTML = ""; });
+
+  it("holds the left and right peaks separately on the fader meter", () => {
+    const host = document.createElement("div"); document.body.append(host);
+    const root = createRoot(host);
+    const scale = (v: number) => v; // linear so positions read back directly
+    const render = (level: [number, number]) => act(() => root.render(<PeakMeter level={level} orientation="horizontal" decorative scale={scale} />));
+    render([0.8, 0.3]);
+    render([0.1, 0.1]);
+    const left = host.querySelector<HTMLElement>(".peak-meter-hold.left")!;
+    const right = host.querySelector<HTMLElement>(".peak-meter-hold.right")!;
+    expect(parseFloat(left.style.left)).toBeGreaterThan(70);
+    expect(parseFloat(right.style.left)).toBeGreaterThan(25);
+    expect(parseFloat(right.style.left)).toBeLessThan(35);
+    // Neither marker is a button or focus stop.
+    expect(host.querySelector("button")).toBeNull();
+    act(() => root.unmount());
+  });
+});
+
+describe("PeakMeter idle rendering", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { vi.runOnlyPendingTimers(); vi.useRealTimers(); document.body.innerHTML = ""; });
+
+  it("does not re-render a silent meter on every decay tick", () => {
+    const host = document.createElement("div"); document.body.append(host);
+    const root = createRoot(host);
+    let renders = 0;
+    function Probe() { renders++; return <PeakMeter level={[0, 0]} orientation="horizontal" decorative />; }
+    act(() => root.render(<React.Profiler id="m" onRender={() => { renders++; }}><Probe /></React.Profiler>));
+    const before = renders;
+    for (let tick = 0; tick < 10; tick++) act(() => void vi.advanceTimersByTime(100));
+    // React may render once more before it bails out of an unchanged state; ten ticks must not mean ten renders.
+    expect(renders - before).toBeLessThanOrEqual(1);
+    act(() => root.unmount());
+  });
+});

@@ -76,5 +76,44 @@ for (const width of [1440, 1000]) {
     // The input source is shown only for the armed track; nothing is armed here.
     await expect(headers.locator("select.track-input-select")).toHaveCount(0);
     await expect(headers.locator(".knob-control")).toHaveCount(8);
+    // The in-place pan entry stays inside the header and clear of the button pairs.
+    const first = headers.first();
+    await first.locator(".knob-control:not(.fader) input.knob").dblclick();
+    const entry = await first.evaluate(el => {
+      const e = el.querySelector(".knob-value-input")!.getBoundingClientRect(), h = el.closest(".track-header")!.getBoundingClientRect();
+      const right = Math.max(...[...el.querySelectorAll(".track-channel-button")].map(b => b.getBoundingClientRect().right));
+      return { left: e.left, right: e.right, headerLeft: h.left, headerRight: h.right, buttonsRight: right };
+    });
+    expect(entry.left).toBeGreaterThanOrEqual(entry.buttonsRight - 0.5);
+    expect(entry.right).toBeLessThanOrEqual(entry.headerRight);
+    await page.keyboard.press("Escape");
+    await page.evaluate(async () => { const m = await import("/src/meteringStore.ts"); m.updateMetering({ tracks: { audio: [0.5, 0.4], midi: [0.3, 0.3], bus: [0.2, 0.2], master: [0.1, 0.1] } }); });
+    await expect(headers.locator(".peak-meter.decorative")).toHaveCount(4);
+    // The pan dial is 28px, its hit area matches the drawn dial, and it sits centred
+    // across the two control rows; the fader ends where the button pairs end.
+    for (const header of await headers.all()) {
+      const g = await header.evaluate(el => {
+        const r = (s: string) => el.querySelector(s)!.getBoundingClientRect();
+        const dial = r(".knob-control:not(.fader) .knob-body"), hit = r(".knob-control:not(.fader) input.knob");
+        const fader = r(".knob-control.fader .knob-body"), controls = el.getBoundingClientRect();
+        const buttons = [...el.querySelectorAll(".track-channel-button")].map(b => b.getBoundingClientRect());
+        const bars = [...el.querySelectorAll(".knob-control.fader .peak-meter.decorative i")].map(b => b.getBoundingClientRect());
+        const meter = { top: Math.min(...bars.map(b => b.top)), bottom: Math.max(...bars.map(b => b.bottom)) };
+        const holdRows = [...el.querySelectorAll(".knob-control.fader .peak-meter-hold")].map(h => { const b = h.getBoundingClientRect(); return [b.top, b.bottom]; });
+        const barRows = bars.map(b => [b.top, b.bottom]);
+        const thumb = r(".knob-control.fader .knob-thumb");
+        return { holdRows, barRows, meterGap: [meter.top - fader.top, fader.bottom - meter.bottom], thumbGap: [thumb.top - fader.top, fader.bottom - thumb.bottom], dial: [dial.width, dial.height], hit: [hit.width, hit.height], dialMid: dial.top + dial.height / 2, rowsMid: controls.top + controls.height / 2,
+          faderRight: fader.right, buttonsRight: Math.max(...buttons.map(b => b.right)) };
+      });
+      // Meter bars and thumb are vertically centred in the fader track.
+      expect(Math.abs(g.meterGap[0] - g.meterGap[1])).toBeLessThanOrEqual(0.5);
+      // One yellow held-peak marker per channel, each on its own bar.
+      expect(g.holdRows).toEqual(g.barRows);
+      expect(Math.abs(g.thumbGap[0] - g.thumbGap[1])).toBeLessThanOrEqual(0.5);
+      expect(g.dial).toEqual([28, 28]);
+      expect(g.hit).toEqual([28, 28]);
+      expect(Math.abs(g.dialMid - g.rowsMid)).toBeLessThanOrEqual(1);
+      expect(Math.abs(g.faderRight - g.buttonsRight)).toBeLessThanOrEqual(0.5);
+    }
   });
 }

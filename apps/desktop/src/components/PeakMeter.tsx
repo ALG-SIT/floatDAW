@@ -31,19 +31,23 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
   const level = trackId ? storeLevel : propLevel;
   const { t } = useI18n();
   const [clip, setClip] = useState(false);
-  const [hold, setHold] = useState(0);
+  // Held peak per channel (L, R). The shared marker of the older meters uses the louder one.
+  const [holds, setHolds] = useState<[number, number]>([0, 0]);
+  const hold = Math.max(holds[0], holds[1]);
   const clipTimer = useRef<number | undefined>(undefined);
   const latestLevel = useRef(level);
   const lastLevel = useRef<[number, number] | null>(null);
   const levelIsFalling = useRef<[boolean, boolean]>([false, false]);
+  const lastHolds = useRef<[number, number] | null>(null);
+  const holdIsFalling = useRef<[boolean, boolean]>([false, false]);
   const lastHold = useRef<number | null>(null);
-  const holdIsFalling = useRef(false);
+  const sharedHoldIsFalling = useRef(false);
   latestLevel.current = level;
 
   useEffect(() => {
     if (!level) return;
     const peak = Math.max(...level);
-    setHold((current) => Math.max(peak, current * PEAK_HOLD_DECAY));
+    setHolds(([l, r]) => [Math.max(level[0], l * PEAK_HOLD_DECAY), Math.max(level[1], r * PEAK_HOLD_DECAY)]);
     if (peak <= 1) return;
     setClip(true);
     window.clearTimeout(clipTimer.current);
@@ -56,10 +60,12 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
   // incoming samples so a held peak cannot freeze after transport stops.
   useEffect(() => {
     const timer = window.setInterval(() => {
-      const peak = Math.max(...(latestLevel.current ?? [0, 0]));
-      setHold(current => {
-        const next = Math.max(peak, current * 0.75);
-        return next < 0.001 ? 0 : next;
+      const [peakL, peakR] = latestLevel.current ?? [0, 0];
+      const decay = (peak: number, current: number) => { const next = Math.max(peak, current * 0.75); return next < 0.001 ? 0 : next; };
+      // Return the same tuple when nothing moved so a silent meter does not re-render every tick.
+      setHolds(previous => {
+        const next: [number, number] = [decay(peakL, previous[0]), decay(peakR, previous[1])];
+        return next[0] === previous[0] && next[1] === previous[1] ? previous : next;
       });
     }, 100);
     return () => window.clearInterval(timer);
@@ -75,11 +81,15 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
         : [false, false];
       lastLevel.current = [level[0], level[1]];
     }
+    if (!lastHolds.current || lastHolds.current[0] !== holds[0] || lastHolds.current[1] !== holds[1]) {
+      holdIsFalling.current = lastHolds.current ? [holds[0] < lastHolds.current[0], holds[1] < lastHolds.current[1]] : [false, false];
+      lastHolds.current = [holds[0], holds[1]];
+    }
     if (lastHold.current !== hold) {
-      holdIsFalling.current = lastHold.current !== null && hold < lastHold.current;
+      sharedHoldIsFalling.current = lastHold.current !== null && hold < lastHold.current;
       lastHold.current = hold;
     }
-  }, [level, hold]);
+  }, [level, holds, hold]);
 
   if (!level) return null;
 
@@ -93,14 +103,19 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
     const falling = levelChanged ? level[index] < lastLevel.current![index] : levelIsFalling.current[index];
     return falling ? `${axis} 80ms linear` : "none";
   };
-  const holdTransition = (holdChanged ? hold < lastHold.current! : holdIsFalling.current)
+  const holdTransition = (holdChanged ? hold < lastHold.current! : sharedHoldIsFalling.current)
     ? `${holdAxis} 100ms linear`
     : "none";
-  const reset = () => { setClip(false); setHold(0); window.clearTimeout(clipTimer.current); };
+  const channelHoldTransition = (index: 0 | 1) => {
+    const changed = lastHolds.current !== null && holds[index] !== lastHolds.current[index];
+    return (changed ? holds[index] < lastHolds.current![index] : holdIsFalling.current[index]) ? `${holdAxis} 100ms linear` : "none";
+  };
+  const reset = () => { setClip(false); setHolds([0, 0]); window.clearTimeout(clipTimer.current); };
 
+  // The decorative (fader) meter draws one held-peak marker on each channel bar.
   const bars = <>
     <i style={{ [axis]: pct(level[0]), transition: levelTransition(0) }} /><i style={{ [axis]: pct(level[1]), transition: levelTransition(1) }} />
-    {(!decorative || hold > 0.001) && <b className="peak-meter-hold" style={{ [holdAxis]: pct(hold), transition: holdTransition }} />}
+    {([0, 1] as const).map(index => holds[index] > 0.001 && <b key={index} className={`peak-meter-hold ${index === 0 ? "left" : "right"}`} style={{ [holdAxis]: pct(holds[index]), transition: channelHoldTransition(index) }} />)}
   </>;
   if (decorative) return <span className={`peak-meter ${orientation} decorative${clip ? " clipped" : ""}`} aria-hidden="true">{bars}</span>;
 
