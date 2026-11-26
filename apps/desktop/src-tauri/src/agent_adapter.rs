@@ -635,6 +635,11 @@ impl DesktopAgentAdapter {
 }
 
 impl SharedAgentAdapter for DesktopAgentAdapter {
+    fn plugin_display_name(&self, id: &float_core::PluginId) -> Option<String> {
+        let id = crate::agent_music_operations::qualified_id(id);
+        self.catalog.plugin_display_name(&id)
+    }
+
     fn descriptions(&self) -> Vec<AgentToolDescription> {
         let mut descriptions = vec![
             description::<PluginCatalogArgs>(
@@ -819,7 +824,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             // A failed settings read only hides third-party plug-ins from the catalog.
             let _ = self.plugin_settings();
             let sounds =
-                crate::agent_music_operations::SoundCatalog::new(&self.catalog.snapshot().plugins);
+                crate::agent_music_operations::SoundCatalog::from_snapshot(self.catalog.snapshot());
             return crate::agent_music_operations::call(
                 &self.facade,
                 &sounds,

@@ -547,7 +547,7 @@ fn save_track_preset(
     if matches!(root_track.kind(), TrackKind::Master) {
         return Err(invalid(
             "track_id",
-            "The master track cannot be saved as a track preset.",
+            "The master track cannot be saved as a track preset. Use save_plugin_preset on each supported AU or VST3 plug-in instead.",
         ));
     }
     if std::fs::read_dir(preset_root(config_dir))
@@ -1829,6 +1829,44 @@ mod tests {
         assert!(artifact_total(&root).is_err());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(external);
+    }
+
+    #[test]
+    fn external_sounds_master_preset_error_suggests_individual_plugin_presets() {
+        let root = tempfile::tempdir().unwrap();
+        let boot = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: root.path().join("song"),
+                force_new: true,
+                app_version: "master-preset-test".into(),
+                config_dir: root.path().join("config"),
+                work_root: root.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let (project, revision) = boot.facade.project_snapshot().unwrap();
+        let master = project
+            .tracks()
+            .iter()
+            .find(|track| track.kind() == TrackKind::Master)
+            .unwrap()
+            .id();
+        let error = boot
+            .facade
+            .agent_call(
+                "save_track_preset".into(),
+                json!({"track_id":master, "name":"Master", "expected_revision": revision.get()}),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("save_plugin_preset"),
+            "{error:?}"
+        );
+        assert_eq!(boot.facade.revision().unwrap(), revision.get());
+        boot.runtime.close_session().unwrap();
     }
 
     #[test]

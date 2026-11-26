@@ -789,6 +789,7 @@ mod tests {
         let store = AnalysisJobStore::attach(Some(project.path().to_path_buf()), project_id, 1);
         let id = Uuid::new_v4();
         let result = ProjectAnalysisResult {
+            retry_hint: None,
             revision: 17,
             range: crate::SampleRange {
                 start_sample: 128,
@@ -845,6 +846,7 @@ mod tests {
                 end_sample: capped_end + 512,
             }),
             result: Some(ProjectAnalysisResult {
+                retry_hint: None,
                 revision: 17,
                 range: crate::SampleRange {
                     start_sample,

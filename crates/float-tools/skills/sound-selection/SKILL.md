@@ -17,6 +17,16 @@ description: トラックの役割と制作条件に合う音源、パッチ、�
 
 `get_factory_instrument_catalog`と`get_plugin_catalog`で音を取得する。`load_factory_instrument`、`load_factory_drum_kit`、`load_instrument_sample`、`clear_instrument_sample`の前にschemaを取得する。保存するロードには現在のproject revisionを渡す。
 
+## 外部音源との比較
+
+楽器パートの作成や音源選びでは、名前の指定がなくても `list_sounds` の `kind: "instrument", source: "plugin"` と `source: "builtin"` で、その役割に合う候補を比較する。続きは `next_offset`、外部候補が少ないときは `plugin_scan` を確認する。捕獲済みの音色は `search_plugin_sounds` を使う。`get_plugin_sound` で解析値と試聴条件を読み、選んだ音色だけを同じプラグインのインスタンスへ `load_plugin_sound` で読み込む。類似度は検索の順位であり、音質の採点ではない。
+
+ロード後はプラグインのhealthと実際の発音を確かめる。`retry_hint` が返る場合は少し待って測り直し、無音が続く場合は再生や読み込み状態を確認する。外部に適した候補がない、読み込めない、または発音を確認できない場合は、指定のないパートを内蔵音源で進め、その理由を伝える。名指しされた外部プラグインは無断で差し替えない。保存済みの試聴音は、現在の環境でサンプルやライセンスを復元できた証拠にはならない。候補を試すためだけのトラックは作らない。
+
+捕獲に失敗した音色の状態データだけを探す場合は `include_unready: true` を使う。プラグイン画面で音色を選んだ直後は、再生を止めて保存または画面を閉じ、`get_plugin_sound_capture_status` が `pending: 0, active: false` になるまで捕獲を待つ。ベンダーのプリセットファイルには `list_plugin_presets` と `load_plugin_preset` を使う。この読み込み経路はVST3を対象にする。マスターでは `save_track_preset` の代わりに、対応する各プラグインで `save_plugin_preset` を使う。
+
+パラメーターを編集するときは `get_parameter_metadata` の値域を使う。`set_plugin_parameter` に正確な `parameter_id`、または `instance_id` と完全一致の `name` を渡す。同名候補が返った場合は正確なIDを選び、現在のrevisionで編集する。
+
 `trigger_instrument_note`と`preview_plugin_editor_parameter`は一時的な試聴である。試聴の音符をreleaseし、採用する値はCommandで反映する。音色のロード後は以前の音声測定を使わず、新しいrevisionをレンダー・測定してから完了を報告する。測定結果には`measurement_revision`、対象、`range`、`fidelity`、`truncated`を付け、現在の`observed_revision`と混同しない。部分解析から全曲の音質を推測しない。
 
 ## 保存した音とループ

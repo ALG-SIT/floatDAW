@@ -302,6 +302,15 @@ impl PluginCatalogManager {
         snapshot_of(&state)
     }
 
+    /// Looks up a catalog display name without cloning the catalog snapshot.
+    pub(crate) fn plugin_display_name(&self, id: &str) -> Option<String> {
+        self.lock_state()
+            .plugins
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name.clone())
+    }
+
     /// Subscribes to catalog changes. The initial state is signaled immediately.
     pub(crate) fn subscribe(&self) -> PluginCatalogSubscription {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);

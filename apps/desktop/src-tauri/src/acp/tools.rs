@@ -982,7 +982,10 @@ mod tests {
             .map(|field| field.as_str().unwrap())
             .collect::<Vec<_>>();
         required.sort_unstable();
-        assert_eq!(required, ["expected_revision", "parameter_id", "value"]);
+        assert_eq!(required, ["expected_revision", "value"]);
+        for field in ["parameter_id", "instance_id", "name"] {
+            assert!(schema["properties"][field].is_object(), "missing {field}");
+        }
         assert_ne!(
             gate.call("execute_commands", params.clone()).is_error,
             Some(true)

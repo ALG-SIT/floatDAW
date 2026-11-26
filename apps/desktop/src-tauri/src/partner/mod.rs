@@ -915,7 +915,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
 - Honor every condition in the request. A conditional no-change guard is evaluated by the router and harness; never invent a condition in finish. If a guard cannot be represented or verified, ask_user without editing.\n\
-- External instruments and effects (list_sounds source \"plugin\", VST3 or AU) are set by id from list_sounds; their parameters cannot be set by name. Search captured sounds with search_plugin_sounds (for example \"warm pad\"; keep limit 5-10), inspect a candidate with get_plugin_sound, and load_plugin_sound into the matching instance after creating the part. The captured library covers AU and VST3. Read the numerical analysis and measurement conditions before choosing; cosine similarity retrieves candidates and is not sound quality or confidence. A saved preview does not prove that the current runtime restored all samples or licenses: check runtime health and audition the resulting part after loading. Use include_unready=true to discover state-only sounds by metadata when their audition failed. When the user selects a sound in an external plug-in window, stop playback and save or close it to trigger automatic capture, then poll get_plugin_sound_capture_status until pending is zero and active is false before searching. For vendor preset files, use list_plugin_presets and load_plugin_preset; those load into the VST3 version, so prefer its catalog entry. If no captured sound fits, the user can choose one in the plug-in window; save_plugin_preset remains available for explicitly named VST3 sounds. Factory sampler starters (list_sounds kind \"preset\") use Float Sampler plus load_factory_instrument (find_tools first). When the user names an external plug-in, use it; do not swap it for a built-in instrument or delete it because a measurement is silent or degraded. Do not create throwaway tracks to test a plug-in.\n\
+- When choosing an instrument or creating a part, compare suitable external instruments (list_sounds source=plugin; search_plugin_sounds for captured patches) with built-ins even when none is named. If no suitable external sound is available or it cannot load or sound after checking, use a built-in and say why. Honor an explicitly named plug-in; do not silently replace it. Read the sound-selection skill for loading, audition and verification.\n\
 - Reply in the language of the user's request.\n\n\
 ## Production Skill (workflow guidance)\n{}\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
@@ -4792,12 +4792,16 @@ fn selection_track(
 
 /// The facts a check measured: revision, range, fidelity, truncation.
 fn measurement_evidence(result: &Value) -> Value {
-    json!({
+    let mut evidence = json!({
         "revision": result.get("revision").or_else(|| result.get("source_revision")),
         "range": result.get("range"),
         "fidelity": result.pointer("/fidelity/status"),
         "truncated": result.get("truncated"),
-    })
+    });
+    if let Some(hint) = result.get("retry_hint") {
+        evidence["retry_hint"] = hint.clone();
+    }
+    evidence
 }
 
 /// Smallest sample range covering all `ranges`.
@@ -4966,7 +4970,7 @@ fn tool_error_text(error: &float_tools::ToolError) -> String {
 fn compact_measurement(result: &Value) -> Value {
     fn levels(value: &Value) -> Value {
         let analysis = value.get("analysis").unwrap_or(&Value::Null);
-        json!({
+        let mut levels = json!({
             "integrated_lufs": analysis.pointer("/loudness/integrated_lufs"),
             "max_short_term_lufs": analysis.pointer("/loudness/max_short_term_lufs"),
             "true_peak_dbtp": analysis.pointer("/loudness/true_peak_dbtp"),
@@ -4979,7 +4983,11 @@ fn compact_measurement(result: &Value) -> Value {
             "range": value.get("range"),
             "revision": value.get("revision"),
             "truncated": value.get("truncated"),
-        })
+        });
+        if let Some(hint) = value.get("retry_hint") {
+            levels["retry_hint"] = hint.clone();
+        }
+        levels
     }
     if result.get("proposed").is_some() {
         json!({"current": levels(result.get("base").unwrap_or(&Value::Null)), "draft": levels(&result["proposed"]), "delta": result.get("delta")})

@@ -1074,6 +1074,67 @@ fn list_sounds_filters_and_pages() {
     );
 }
 
+#[test]
+fn external_sounds_source_pages_after_filtering() {
+    let catalog = SoundCatalog::new(
+        &(0..3)
+            .map(|i| crate::plugin_catalog::PluginCatalogEntry {
+                id: format!("vst3:piano{i}"),
+                backend: float_plugin::BackendKind::Vst3,
+                name: format!("Piano {i}"),
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                enabled: i != 2,
+                availability_reason: None,
+                bundle_path: None,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let params =
+        json!({"kind":"instrument", "source":"plugin", "query":"piano", "limit":1, "offset":1});
+    let page = read_music_state("list_sounds", params.clone(), &empty(), &catalog).unwrap();
+    assert_eq!(page["sounds"][0]["id"], "vst3:piano1");
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["source_counts"]["plugin"], 2);
+    assert_eq!(page["plugin_scan"]["disabled"], 1);
+    assert_eq!(page["source_counts"]["builtin"], 2);
+    assert!(page["next_offset"].is_null());
+    let out = read_music_state(
+        "list_sounds",
+        json!({"kind":"instrument", "source":"plugin", "offset":999}),
+        &empty(),
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(out["sounds"], json!([]));
+}
+
+#[test]
+fn external_sounds_report_unstarted_scan() {
+    let result = read(&empty(), "list_sounds", json!({"kind":"instrument"}));
+    assert_eq!(result["plugin_scan"]["phase"], "idle");
+}
+
+#[test]
+fn external_sounds_report_failed_scan_without_error_paths() {
+    use crate::plugin_catalog::{PluginCatalogManager, PluginScanPhase};
+    let mut snapshot = PluginCatalogManager::default().snapshot();
+    snapshot.status.phase = PluginScanPhase::Failed;
+    snapshot.status.error = Some("read failed at /private/folder".into());
+    snapshot.status.remaining_bundles = Some(4);
+    let result = read_music_state(
+        "list_sounds",
+        json!({"kind":"instrument"}),
+        &empty(),
+        &SoundCatalog::from_snapshot(snapshot),
+    )
+    .unwrap();
+    assert_eq!(result["plugin_scan"]["phase"], "failed");
+    assert_eq!(result["plugin_scan"]["remaining_bundles"], 4);
+    assert_eq!(result["plugin_scan"]["catalog_incomplete"], true);
+    assert!(!result.to_string().contains("/private"));
+}
+
 // --- registry ----------------------------------------------------------------
 
 #[test]

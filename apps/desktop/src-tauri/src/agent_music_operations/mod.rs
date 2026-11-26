@@ -60,6 +60,14 @@ enum ListSoundsKind {
     Preset,
 }
 
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ListSoundsSource {
+    Builtin,
+    Plugin,
+    Preset,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListSoundsArgs {
@@ -68,6 +76,12 @@ struct ListSoundsArgs {
     /// Case-insensitive text matched against names and IDs.
     #[serde(default)]
     query: Option<String>,
+    /// Restrict to one source; omit to compare all sources.
+    #[serde(default)]
+    source: Option<ListSoundsSource>,
+    /// Number of matching entries to skip (default 0).
+    #[serde(default)]
+    offset: usize,
     /// Maximum entries (1-100, default 30).
     #[serde(default)]
     limit: Option<usize>,
@@ -78,7 +92,7 @@ struct ListSoundsArgs {
 struct CreateMidiPartArgs {
     /// Name of the new MIDI track.
     name: String,
-    /// Instrument name or ID, e.g. "Float Synth" or "builtin:float.synth". See list_sounds.
+    /// Instrument name or ID returned by list_sounds.
     instrument: String,
     /// Bars the part covers, such as "1-4". At most 64 bars.
     bars: String,
@@ -209,7 +223,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<ListSoundsArgs>(
             "list_sounds",
-            "List sounds. The required kind must be instrument, effect, or preset; optionally filter by query and limit.",
+            "List sounds by kind (instrument, effect, or preset); compare sources or filter by source and query. Returns source counts, scan status, and next_offset for paging.",
         ),
         description::<CreateMidiPartArgs>(
             "create_midi_part",
