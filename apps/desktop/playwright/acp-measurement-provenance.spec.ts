@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
-import { openContextPanel } from "./workspaceHelpers";
+import { openAgentSetup, openContextPanel } from "./workspaceHelpers";
 
 // Synthetic IPC events exercise rendering only, not audio measurement or provider access.
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
@@ -34,7 +34,7 @@ for (const width of [1280, 1920]) {
     await page.goto("/");
     await page.getByRole("button", { name: /^Empty project/ }).click();
     await openContextPanel(page);
-    await page.locator('[name="partner-backend"]').selectOption("codex");
+    await openAgentSetup(page, "Codex");
     const panel = page.locator(".acp-panel:visible");
     await expect(panel.getByRole("checkbox")).toHaveCount(0);
     await panel.getByRole("button", { name: "Connect Codex" }).click();

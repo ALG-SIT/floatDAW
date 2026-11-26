@@ -83,7 +83,17 @@ function normalizedMeterSegments(segments?: MeterSegment[]): MeterSegment[] {
 }
 
 function meterBarLengthTicks(segment: MeterSegment): number {
-  return TICKS_PER_QUARTER * 4 / segment.time_signature.denominator * segment.time_signature.numerator;
+  return meterBeatLengthTicks(segment) * segment.time_signature.numerator;
+}
+
+function meterBeatLengthTicks(segment: MeterSegment): number {
+  return TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
+}
+
+/** Length of a notated beat (an eighth in 3/8, for example). */
+export function meterBeatTicksAt(tick: number, segments?: MeterSegment[]): number {
+  const map = normalizedMeterSegments(segments);
+  return meterBeatLengthTicks(map[meterSegmentIndexAt(tick, map)]);
 }
 
 function barsBeforeMeterSegment(index: number, map: MeterSegment[]): number {
@@ -172,6 +182,9 @@ export function meterPosition(tick: number, segments?: MeterSegment[]): { bar: n
     isBar: local % barTicks === 0,
   };
 }
+
+/** Shared vertical inset of the clip body, in CSS pixels. */
+export const CLIP_BODY_INSET_PX = 2;
 
 /** Shared height of the DOM clip title; the canvas note preview starts below it. */
 export const CLIP_TITLE_HEIGHT_PX = 16;

@@ -1,0 +1,136 @@
+import { expect, test, type Page } from "@playwright/test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { installTauriFixture } from "./tauriFixture";
+
+async function startHub(page: Page, providerFixture: false | "add" | "remove" | "edit" = false) {
+  await installTauriFixture(page);
+  await page.addInitScript(providerFixture => {
+    const ipc = (window as Window & { __TAURI_INTERNALS__?: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__!;
+    const original = ipc.invoke.bind(ipc);
+    ipc.invoke = async (command, args) => {
+      if (providerFixture) {
+        const data = document.documentElement.dataset;
+        if (command === "list_ai_models") return [{ id: "fixture-chat" }];
+        if (command === "save_ai_secret") { data.fixtureKey = "present"; return; }
+        if (command === "delete_ai_secret") {
+          if ((providerFixture === "remove" || providerFixture === "edit") && JSON.stringify(args).includes("old.example")) {
+            if (data.failedDelete !== "once") { data.failedDelete = "once"; throw new Error("fixture keychain busy"); }
+          }
+          data.fixtureKey = "removed"; return;
+        }
+        if (command === "get_app_settings" && providerFixture !== "add") {
+          const settings = await original(command, args) as import("../src/types").AppSettings;
+          return { ...settings, ai: { ...settings.ai, connections: [{ name: "Saved fixture", provider: { open_ai_compatible: { id: "606c4313-a389-4eae-8c10-14967a15cc58", endpoint: "https://old.example/v1" } } }] } };
+        }
+      }
+      const scanStatus = { phase: "ready", scan_id: 1, pass_index: 0, remaining_bundles: null,
+        stop_reason: null, catalog_revision: 1, discovered: 0, stage: null, error: null };
+      if (command === "get_plugin_scan_status") return scanStatus;
+      if (command === "get_plugin_catalog") return { plugins: [], status: scanStatus };
+      if (command === "get_startup_state") return { phase: "hub" };
+      if (command === "get_recent_projects") return [
+        { path: "/Music/Jazz.float", name: "Jazz", available: true, last_opened_unix: 0 },
+        { path: "/Music/Old.float", name: "Old", available: false, last_opened_unix: 0 },
+      ];
+      if (command === "list_project_templates") return [
+        { id: "fixture-band", name: "Studio Template", description: "Recording setup", kind: "template", required_plugins: [] },
+      ];
+      if (command === "choose_startup_project") {
+        document.documentElement.dataset.startupChoice = JSON.stringify(args);
+        return null;
+      }
+      return original(command, args);
+    };
+  }, providerFixture);
+  await page.goto("/");
+}
+
+test("startup shows catalog tiles and recent locations without a sidebar", async ({ page }) => {
+  await startHub(page);
+  await expect(page.getByRole("heading", { name: "Start something new" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Studio Template/ })).toBeVisible();
+  const row = page.getByRole("listitem").filter({ hasText: "/Music/Jazz.float" });
+  const remove = row.getByRole("button", { name: /Remove from recents/ });
+  await expect(remove).toHaveCSS("opacity", "0");
+  await row.hover();
+  await expect(remove).toHaveCSS("opacity", "1");
+  await page.getByRole("button", { name: /Locate/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-startup-choice", /"kind":"open"/);
+});
+
+test("settings search finds rows by description and opens their page", async ({ page }) => {
+  await startHub(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await expect(dialog.getByRole("tab", { name: "ACP", exact: true })).toHaveCount(0);
+  await dialog.getByRole("searchbox", { name: "Search settings" }).fill("Undo");
+  await expect(dialog.getByRole("tab", { name: "Audio", exact: true })).toHaveCount(0);
+  await dialog.getByRole("tab", { name: "General", exact: true }).click();
+  await expect(dialog.locator("#settings-terminology")).toBeVisible();
+  await expect(dialog.locator("#settings-language")).toHaveCount(0);
+});
+
+// Optional fixed-size evidence capture; test fixture paths are never opened.
+const evidence = process.env.FLOAT_HUB_EVIDENCE;
+if (evidence) {
+  for (const theme of ["light", "dark"] as const) {
+    test(`capture ${theme} startup and non-AI settings`, async ({ page }) => {
+      mkdirSync(evidence, { recursive: true });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.emulateMedia({ colorScheme: theme });
+      await startHub(page);
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await expect(page.getByRole("button", { name: /Studio Template/ })).toBeVisible();
+      await page.screenshot({ path: join(evidence, `hub-${theme}.png`) });
+      await page.getByRole("button", { name: "Settings" }).click();
+      const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+      for (const [key, label] of [["general", "General"], ["audio", "Audio"], ["editing", "Editing"],
+        ["plugins", "Plugins"], ["library", "Loop library"], ["integrations", "External Tool Integrations"]]) {
+        await dialog.getByRole("tab", { name: label, exact: true }).click();
+        if (key === "plugins") await expect(dialog.getByText("Catalog ready (0 plugins)").first()).toBeVisible();
+        await page.mouse.move(0, 0);
+        await page.screenshot({ path: join(evidence, `settings-${key}-${theme}.png`) });
+      }
+    });
+  }
+}
+
+
+test("startup saves a tested compatible connection without removing its key", async ({ page }) => {
+  await startHub(page, "add");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "AI Partner", exact: true }).click();
+  await page.getByRole("button", { name: /Add compatible endpoint/ }).click();
+  const form = page.getByRole("dialog", { name: "Add compatible endpoint…" });
+  await form.getByRole("textbox", { name: "Name", exact: true }).fill("Studio fixture");
+  await form.getByRole("textbox", { name: /Base URL/ }).fill("https://studio.example/v1");
+  await form.getByLabel("API key (optional)").fill("fixture-only");
+  await form.getByRole("button", { name: "Test connection" }).click();
+  await form.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(form).toBeHidden({ timeout: 3000 });
+  await expect(page.locator("html")).toHaveAttribute("data-fixture-key", "present");
+  await expect(page.getByText("Studio fixture", { exact: true })).toBeVisible();
+});
+
+for (const operation of ["remove", "edit"] as const) test(`startup can retry compatible key cleanup during ${operation}`, async ({ page }) => {
+  await startHub(page, operation);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "AI Partner", exact: true }).click();
+  const row = page.locator(".aiP-entry").filter({ hasText: "Saved fixture" });
+  await row.getByRole("button", { name: "Change", exact: true }).click();
+  const form = page.getByRole("dialog", { name: "Change", exact: true });
+  if (operation === "edit") {
+    await form.getByRole("textbox", { name: /Base URL/ }).fill("https://new.example/v1");
+    await form.getByRole("button", { name: "Test connection" }).click();
+  }
+  const action = form.getByRole("button", { name: operation === "edit" ? "Save" : "Remove", exact: true });
+  await action.click();
+  await expect(form.getByRole("alert")).toBeVisible({ timeout: 3000 });
+  await expect(row.getByText(/old\.example/)).toBeVisible({ timeout: 3000 });
+  await action.click();
+  await expect(form).toBeHidden();
+  await expect(page.locator("html")).toHaveAttribute("data-fixture-key", "removed");
+  if (operation === "edit") await expect(row.getByText(/new\.example/)).toBeVisible();
+  else await expect(row).toHaveCount(0);
+});

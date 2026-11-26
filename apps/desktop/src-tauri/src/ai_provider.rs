@@ -20,6 +20,14 @@ pub type TextDeltaCallback = Arc<dyn Fn(String) + Send + Sync>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProviderKind {
+    /// Official OpenAI API.
+    OpenAi,
+    /// Official Anthropic API.
+    Anthropic,
+    /// Named OpenAI-compatible connection.
+    OpenAiCompatible(CompatibleConnection),
+    /// Named Anthropic-compatible connection.
+    AnthropicCompatible(CompatibleConnection),
     /// Ollama local provider.
     Ollama,
     /// LM Studio local provider.
@@ -29,6 +37,18 @@ pub enum AiProviderKind {
     /// ChatGPT subscription-backed Responses provider.
     ChatgptPlan,
 }
+
+/// Identity and base URL of a compatible connection. Credentials are bound to both.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompatibleConnection {
+    /// User-defined connection identity.
+    pub id: uuid::Uuid,
+    /// Base URL including an optional path prefix.
+    pub endpoint: String,
+}
+
+#[path = "ai_http_api.rs"]
+mod api;
 
 /// Model identification details.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,7 +248,7 @@ pub fn validate_endpoint(
     Ok(())
 }
 
-fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
+fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
@@ -238,6 +258,10 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
         builder = builder.timeout(timeout);
     }
     builder
+}
+
+fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    client_builder(timeout)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
@@ -542,6 +566,20 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::OpenAi
+                | AiProviderKind::Anthropic
+                | AiProviderKind::OpenAiCompatible(_)
+                | AiProviderKind::AnthropicCompatible(_) => {
+                    api::models(
+                        &client,
+                        timeout,
+                        kind,
+                        endpoint,
+                        secret,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::Ollama | AiProviderKind::LmStudio => {
                     validate_endpoint(endpoint, false, allow_loopback_http_for_https, true)?;
                     let url = join_openai_path(endpoint, "models")?;
@@ -678,6 +716,25 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::OpenAi
+                | AiProviderKind::Anthropic
+                | AiProviderKind::OpenAiCompatible(_)
+                | AiProviderKind::AnthropicCompatible(_) => {
+                    api::chat(
+                        &client,
+                        timeout,
+                        kind,
+                        endpoint,
+                        model,
+                        secret,
+                        messages,
+                        system_instruction,
+                        schema,
+                        on_text_delta,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::ChatgptPlan => {
                     chatgpt_chat(
                         &client,
@@ -1281,6 +1338,22 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::OpenAi
+                | AiProviderKind::Anthropic
+                | AiProviderKind::OpenAiCompatible(_)
+                | AiProviderKind::AnthropicCompatible(_) => {
+                    api::tools(
+                        &client,
+                        timeout,
+                        kind,
+                        endpoint,
+                        model,
+                        secret,
+                        request,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::ChatgptPlan => {
                     chatgpt_tools(
                         &client,
@@ -3133,6 +3206,216 @@ mod chatgpt_plan_adapter_tests {
             String::from_utf8(bytes).unwrap()
         });
         (format!("http://{address}"), thread)
+    }
+
+    #[tokio::test]
+    async fn api_anthropic_stream_preserves_initial_tool_input_without_deltas() {
+        for (input, deltas, expected) in [
+            (json!({}), vec![], json!({})),
+            (
+                json!({"initial": true}),
+                vec!["{\"bat", "ches\":2}"],
+                json!({"batches":2}),
+            ),
+        ] {
+            let mut events = vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"project_summary","input":input}}),
+            ];
+            events.extend(deltas.into_iter().map(|delta| json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":delta}})));
+            events.extend([
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                json!({"type":"message_stop"}),
+            ]);
+            let frames: String = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            let (url, handle) = server("200 OK", "text/event-stream", &frames);
+            let kind = AiProviderKind::AnthropicCompatible(CompatibleConnection {
+                id: uuid::Uuid::new_v4(),
+                endpoint: url,
+            });
+            let tools = [crate::ai_tools::ToolSpec {
+                name: "project_summary".into(),
+                description: "Summarize".into(),
+                parameters: json!({"type":"object"}),
+            }];
+            let result = RealAiProvider
+                .chat_tools(
+                    &kind,
+                    "",
+                    "fixture-model",
+                    None,
+                    crate::ai_tools::ToolChatRequest {
+                        system: "",
+                        messages: &[],
+                        tools: &tools,
+                        require_tool: true,
+                        reasoning: false,
+                        on_stream: Some(Arc::new(|_| {})),
+                    },
+                    Duration::from_secs(3),
+                    false,
+                )
+                .await;
+            handle.join().unwrap();
+            let result = result.unwrap();
+            assert_eq!(result.tool_calls.len(), 1);
+            assert_eq!(result.tool_calls[0].arguments, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn api_openai_official_catalog_excludes_non_chat_models() {
+        let (url, handle) = server(
+            "200 OK",
+            "application/json",
+            r#"{"data":[{"id":"whisper-1"},{"id":"tts-1-hd"},{"id":"dall-e-3"},{"id":"text-embedding-3-small"},{"id":"omni-moderation-latest"},{"id":"gpt-image-1"},{"id":"gpt-audio"},{"id":"gpt-realtime"},{"id":"gpt-4o-transcribe"},{"id":"gpt-4o-mini"},{"id":"o3"}]}"#,
+        );
+        let token = RedactedSecret("fixture-token".into());
+        let result = RealAiProvider
+            .list_models(
+                &AiProviderKind::OpenAi,
+                &url,
+                Some(&token),
+                Duration::from_secs(3),
+                true,
+            )
+            .await;
+        handle.join().unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>(),
+            ["gpt-4o-mini", "o3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn api_compatible_catalog_preserves_custom_model_names() {
+        let (url, handle) = server(
+            "200 OK",
+            "application/json",
+            r#"{"data":[{"id":"audio-assistant"},{"id":"studio-embedding-explainer"}]}"#,
+        );
+        let kind = AiProviderKind::OpenAiCompatible(CompatibleConnection {
+            id: uuid::Uuid::new_v4(),
+            endpoint: url,
+        });
+        let result = RealAiProvider
+            .list_models(&kind, "", None, Duration::from_secs(3), false)
+            .await;
+        handle.join().unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>(),
+            ["audio-assistant", "studio-embedding-explainer"]
+        );
+    }
+
+    #[tokio::test]
+    async fn api_model_catalogs_use_protocol_specific_authentication() {
+        for (kind, response, auth) in [
+            (
+                "open_ai",
+                r#"{"data":[{"id":"fixture-model"}]}"#,
+                "authorization: bearer fixture-token",
+            ),
+            (
+                "anthropic",
+                r#"{"data":[{"id":"fixture-model","display_name":"Fixture"}],"has_more":false}"#,
+                "x-api-key: fixture-token",
+            ),
+        ] {
+            let (url, handle) = server("200 OK", "application/json", response);
+            let provider: AiProviderKind = serde_json::from_value(json!(kind)).unwrap();
+            let token = RedactedSecret("fixture-token".into());
+            let models = RealAiProvider
+                .list_models(&provider, &url, Some(&token), Duration::from_secs(2), true)
+                .await
+                .unwrap();
+            assert_eq!(models[0].id, "fixture-model");
+            let request = handle.join().unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /v1/models "));
+            assert!(request.contains(auth));
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_chat_streams_through_the_existing_provider_boundary() {
+        for (anthropic, path, frames) in [
+            (
+                false,
+                "chat/completions",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ),
+            (
+                true,
+                "messages",
+                concat!(
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ),
+            ),
+        ] {
+            let (url, handle) = server("200 OK", "text/event-stream", frames);
+            let connection = CompatibleConnection {
+                id: uuid::Uuid::new_v4(),
+                endpoint: format!("{url}/custom/v1"),
+            };
+            let kind = if anthropic {
+                AiProviderKind::AnthropicCompatible(connection)
+            } else {
+                AiProviderKind::OpenAiCompatible(connection)
+            };
+            let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+            let store = Arc::clone(&streamed);
+            let result = RealAiProvider
+                .chat(
+                    &kind,
+                    "",
+                    "music-model",
+                    None,
+                    &[AiChatRole {
+                        role: "user".into(),
+                        content: "Check the chorus".into(),
+                    }],
+                    Some("Music only"),
+                    None,
+                    Some(Arc::new(move |delta| {
+                        store.lock().unwrap().push_str(&delta)
+                    })),
+                    Duration::from_secs(3),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.text, "hi");
+            assert_eq!(*streamed.lock().unwrap(), "hi");
+            let request = handle.join().unwrap();
+            assert!(request.starts_with(&format!("POST /custom/v1/{path} ")));
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["model"], "music-model");
+            if anthropic {
+                assert_eq!(body["system"], "Music only");
+            } else {
+                assert_eq!(body["messages"][0]["role"], "system");
+            }
+        }
     }
 
     #[tokio::test]

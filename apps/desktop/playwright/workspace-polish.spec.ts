@@ -79,7 +79,7 @@ for (const width of [1280, 1920]) {
   }
 }
 
-test("topbar sidebar toggles stay available and ACP backend choice persists locally", async ({ page }) => {
+test("topbar sidebar toggles stay available and settings has one AI entry", async ({ page }) => {
   await installTauriFixture(page, { tracks: [midiTrack] });
   await page.goto("/");
   const emptyProject = page.getByRole("button", { name: /^Empty project/ });
@@ -99,15 +99,8 @@ test("topbar sidebar toggles stay available and ACP backend choice persists loca
   await runNativeMenuCommand(page, "view.settings");
   const settings = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(settings).toBeVisible();
-  await settings.getByRole("tab", { name: "ACP", exact: true }).click();
-  const backend = settings.locator("#settings-acp-backend");
-  await backend.selectOption("claude");
-  await expect.poll(() => page.evaluate(() => localStorage.getItem("floatdaw.partnerBackend"))).toBe("claude");
-  await page.reload();
-  await runNativeMenuCommand(page, "view.settings");
-  const reloadedSettings = page.getByRole("dialog", { name: "Settings", exact: true });
-  await reloadedSettings.getByRole("tab", { name: "ACP", exact: true }).click();
-  await expect(reloadedSettings.locator("#settings-acp-backend")).toHaveValue("claude");
+  await expect(settings.getByRole("tab", { name: "ACP", exact: true })).toHaveCount(0);
+  await expect(settings.getByRole("tab", { name: "AI Partner", exact: true })).toHaveCount(1);
 });
 
 test("MIDI note details and mute action remain available in the workspace", async ({ page }) => {

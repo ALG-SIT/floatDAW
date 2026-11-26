@@ -176,10 +176,12 @@ test("recording options dismiss and tempo commits on blur without duplicate Ente
       return invoke(command, args);
     };
   });
-  const tempo = page.getByRole("spinbutton", { name: "BPM", exact: true });
+  const tempo = page.getByRole("textbox", { name: "BPM", exact: true });
+  await tempo.dblclick();
   await tempo.fill("130");
   await tempo.press("Tab");
   await expect.poll(() => page.locator("body").getAttribute("data-tempo-batch")).toContain('"bpm":130');
+  await tempo.dblclick();
   await tempo.fill("999");
   await tempo.press("Enter");
   await expect(tempo).toHaveValue("120");

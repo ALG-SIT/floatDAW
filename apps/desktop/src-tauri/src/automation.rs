@@ -1367,10 +1367,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             let endpoint: Option<String> = param_opt(params, "endpoint")?;
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
-            let redacted = ctx
-                .secrets
-                .read_secret(&provider)?
-                .map(crate::secrets::RedactedSecret);
+            let test_secret: Option<String> = param_opt(params, "test_secret")?;
+            let redacted = match test_secret {
+                Some(secret) if matches!(provider, crate::ai_provider::AiProviderKind::OpenAiCompatible(_) | crate::ai_provider::AiProviderKind::AnthropicCompatible(_)) => Some(secret),
+                Some(_) => return Err(RpcError::new("Temporary credentials are only allowed for compatible connections")),
+                None => ctx.secrets.read_secret(&provider)?,
+            }.map(crate::secrets::RedactedSecret);
             let boundary = Arc::clone(&ctx.ai_provider);
             let models = ctx.block_on_ai(async move {
                 boundary

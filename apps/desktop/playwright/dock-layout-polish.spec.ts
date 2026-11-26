@@ -61,7 +61,7 @@ test("the clip fill stays inside the rounded region border", async ({ page }) =>
   await expect(region).toBeVisible();
   await page.waitForTimeout(400);
   const box = (await region.boundingBox())!;
-  const shot = await page.screenshot({ clip: { x: box.x - 4, y: box.y - 4, width: 40, height: 40 } });
+  const shot = await page.screenshot({ clip: { x: box.x, y: box.y - 2, width: 40, height: 40 } });
   // Decode the PNG in the page to sample pixels without extra dependencies.
   const samples = await page.evaluate(async (data) => {
     const img = new Image();
@@ -72,8 +72,9 @@ test("the clip fill stays inside the rounded region border", async ({ page }) =>
     const ctx = canvas.getContext("2d")!;
     ctx.drawImage(img, 0, 0);
     const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data.slice(0, 3));
-    // 2x device scale: CSS (4,4) is the region corner. (5,5) lies outside the 6px arc.
-    return { outsideCorner: px(10, 10), lane: px(2, 2), inside: px(40, 40) };
+    // 2x device scale, clip origin 2 CSS px above the region: the 2px lane gap above the region is
+    // the lane reference, and region-relative CSS (1,1) lies outside the 6px arc.
+    return { outsideCorner: px(2, 6), lane: px(40, 1), inside: px(40, 40) };
   }, shot.toString("base64"));
   const distance = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
   // Just inside the box but outside the arc the lane colour shows, not the clip fill.

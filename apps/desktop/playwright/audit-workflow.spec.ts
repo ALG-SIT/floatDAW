@@ -115,11 +115,13 @@ test("tempo restores authoritative BPM after immediate and delayed rejection, th
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  const tempo = page.getByRole("spinbutton", { name: "BPM", exact: true });
+  const tempo = page.getByRole("textbox", { name: "BPM", exact: true });
+  await tempo.dblclick();
   await tempo.fill("130");
   await tempo.press("Enter");
   await expect(tempo).toHaveValue("120");
   await expect(page.locator(".session-notices [role=alert]")).toContainText("Audit tempo rejection");
+  await tempo.dblclick();
   await tempo.fill("140");
   await tempo.press("Enter");
   await expect(page.locator("body")).toHaveAttribute("data-tempo-attempts", "2");
@@ -131,6 +133,7 @@ test("tempo restores authoritative BPM after immediate and delayed rejection, th
   await expect(tempo).toHaveValue("120");
   await expect(page.locator(".session-notices [role=alert]")).toContainText("Audit tempo rejection");
   await screenshot(page, "tempo-rejected");
+  await tempo.dblclick();
   await tempo.fill("155");
   await expect(tempo).toHaveValue("155");
   await tempo.press("Escape");

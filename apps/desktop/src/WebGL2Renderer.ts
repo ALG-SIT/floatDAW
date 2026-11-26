@@ -10,13 +10,16 @@ import {
   clipStartSample,
   clipStartTick,
   clipToPixels,
+  CLIP_BODY_INSET_PX,
   CLIP_TITLE_HEIGHT_PX,
   beatTickToSample,
   midiNotePixelRange,
-  meterPosition,
+  meterBeatTicksAt,
+  barPositionToTick,
+  tickToBarPosition,
   sampleToBeatTick,
-  TICKS_PER_QUARTER,
   sampleToX,
+  xToSample,
 } from "./renderer";
 import { visibleWaveformColumns } from "./waveform";
 import { timelinePalette } from "./timelinePalette";
@@ -26,8 +29,6 @@ const FLOATS_PER_VERTEX = 6;
 const VERTS_PER_QUAD = 6;
 const MAX_QUADS = 16_384;
 
-/** Clip body inset and corner radius in CSS px; must match `.timeline-region` (top +5, height lane-10, `--radius-sm`). */
-export const CLIP_BODY_INSET_PX = 5;
 export const CLIP_CORNER_RADIUS_PX = 6;
 
 export interface PixelRect { x: number; y: number; w: number; h: number }
@@ -95,26 +96,47 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
   ctx.fillStyle = palette.rulerText;
   ctx.font = `${10 * vp.dpr}px monospace`;
   ctx.textBaseline = "top";
-  const visibleStartBeat = sampleToBeatTick(vp.startSample, vp) / TICKS_PER_QUARTER;
-  const visibleEndBeat = sampleToBeatTick(vp.endSample, vp) / TICKS_PER_QUARTER;
-  const representativeBeat = Math.floor(visibleStartBeat);
-  const beatSamples = Math.max(1,
-    beatTickToSample((representativeBeat + 1) * TICKS_PER_QUARTER, vp)
-      - beatTickToSample(representativeBeat * TICKS_PER_QUARTER, vp));
-  const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
-  const beatStride = beatWidth >= 36 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
-  const firstBeat = Math.ceil(visibleStartBeat / beatStride) * beatStride;
-  for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
-    const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
-    const x = sampleToX(s, vp);
-    ctx.fillRect(x, timeScaleHeight - 4 * vp.dpr, vp.dpr, 3 * vp.dpr);
-    const position = meterPosition(beatIndex * TICKS_PER_QUARTER, vp.meterSegments);
-    const label = beatStride === 1 && !position.isBar
-      ? `${position.bar}.${position.beat}`
-      : `${position.bar}`;
-    ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
+  let lastLabelX = -Infinity;
+  const marks = timelineGridMarks(vp);
+  for (let i = 0; i < marks.length; i++) {
+    const { x, bar, beat, isBar } = marks[i];
+    ctx.fillRect(x, timeScaleHeight - 4 * vp.dpr, vp.dpr, (isBar ? 3 : 2) * vp.dpr);
+    const label = isBar ? `${bar}` : `${bar}.${beat}`;
+    const nextX = marks[i + 1]?.x ?? vp.widthPx;
+    if (x - lastLabelX >= 36 * vp.dpr && (isBar || nextX - x >= 36 * vp.dpr)) {
+      ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
+      lastLabelX = x;
+    }
   }
+}
 
+/** Pixel-aligned musical marks shared by the pinned ruler and the grid. */
+export function timelineGridMarks(vp: Viewport): { x: number; bar: number; beat: number; isBar: boolean }[] {
+  if (vp.widthPx <= 0 || vp.endSample <= vp.startSample) return [];
+  const { meterSegments } = vp;
+  const marks: { x: number; bar: number; beat: number; isBar: boolean }[] = [];
+  const barAtSample = (sample: number) => tickToBarPosition(sampleToBeatTick(sample, vp), meterSegments);
+  const projectX = (tick: number) => sampleToX(beatTickToSample(tick, vp), vp);
+  const endBar = Math.floor(barAtSample(vp.endSample));
+  for (let bar = Math.floor(barAtSample(vp.startSample)); bar <= endBar;) {
+    const start = barPositionToTick(bar, meterSegments);
+    const end = barPositionToTick(bar + 1, meterSegments);
+    const x = projectX(start);
+    const pixel = Math.round(x);
+    if (x >= 0 && pixel < vp.widthPx && pixel !== marks.at(-1)?.x) marks.push({ x: pixel, bar, beat: 1, isBar: true });
+    const barWidth = projectX(end) - x;
+    if (barWidth > 48 * vp.dpr) {
+      const step = meterBeatTicksAt(start, meterSegments);
+      for (let beat = 2, tick = start + step; tick < end; beat++, tick = start + (beat - 1) * step) {
+        const beatX = projectX(tick);
+        if (beatX >= 0 && Math.round(beatX) < vp.widthPx) marks.push({ x: Math.round(beatX), bar, beat, isBar: false });
+      }
+    }
+    // Dense zoom-to-fit views need at most one mark per raster column.
+    const nextVisibleBar = barWidth < 1 ? Math.floor(barAtSample(xToSample(pixel + 0.5, vp))) : bar + 1;
+    bar = Math.max(bar + 1, nextVisibleBar);
+  }
+  return marks;
 }
 
 export class WebGL2Renderer implements TimelineRenderer {
@@ -213,8 +235,7 @@ export class WebGL2Renderer implements TimelineRenderer {
       }
     }
     const bodyQuads = 2 * Math.floor(CLIP_CORNER_RADIUS_PX * vp.dpr) + 1;
-    const waveformColumnLimit = visibleAudioClips === 0 ? 0 : Math.max(1,
-      Math.floor((MAX_QUADS - 1 - tracks.length - visibleClips * bodyQuads) / visibleAudioClips));
+
 
     // Track lane backgrounds
     if (trackLayouts) {
@@ -237,6 +258,35 @@ export class WebGL2Renderer implements TimelineRenderer {
         this.pushQuad(0, y, vp.widthPx, vp.laneHeightPx, col, vp);
       }
     }
+
+    // Grid belongs to the lane background: opaque clip fills cover it before notes and peaks.
+    const dark = palette.laneBg[0] < 0.5;
+    const ink = dark ? 1 : 0;
+    const gridMarks = timelineGridMarks(vp);
+    const rows = tracks.map((_, i) => ({
+      y: trackLayouts ? trackLayouts[i].top * vp.dpr : contentY + i * vp.laneHeightPx,
+      h: vp.laneHeightPx,
+      bg: i % 2 === 0 ? palette.laneBg : palette.laneSep,
+    }));
+    const lastLayout = trackLayouts?.at(-1);
+    const bottom = lastLayout ? (lastLayout.top + lastLayout.height) * vp.dpr : contentY + rows.length * vp.laneHeightPx;
+    rows.push({ y: bottom, h: vp.heightPx - bottom, bg: palette.laneSep });
+    const gridBudget = Math.max(0, MAX_QUADS - this.quadCount - visibleClips * bodyQuads - visibleAudioClips);
+    const maxGridQuad = this.quadCount + Math.min(gridBudget, MAX_QUADS / 4);
+    // Keep bar lines ahead of optional beat lines when the quad budget is tight.
+    for (const bars of [true, false]) {
+      for (const { x, isBar } of gridMarks) {
+        if (isBar !== bars) continue;
+        const amount = isBar ? (dark ? 0.14 : 0.13) : 0.05;
+        for (const { y, h, bg } of rows) {
+          if (y >= vp.heightPx || h <= 0 || this.quadCount >= maxGridQuad) continue;
+          const mix = (value: number) => value + (ink - value) * amount;
+          this.pushQuad(x, y, Math.max(1, vp.dpr), h, [mix(bg[0]), mix(bg[1]), mix(bg[2]), 1], vp);
+        }
+      }
+    }
+    const waveformColumnLimit = visibleAudioClips === 0 ? 0 : Math.max(1,
+      Math.floor((MAX_QUADS - this.quadCount - visibleClips * bodyQuads) / visibleAudioClips));
 
     // Clips
     for (let ti = 0; ti < tracks.length; ti++) {

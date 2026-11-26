@@ -166,7 +166,7 @@ describe("SettingsModal integrations tab", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
             initialTab="integrations"
           />

@@ -9,7 +9,7 @@ test("workspace readouts omit missing score metadata and show confirmed save tim
   } });
   await page.goto("/");
   const display = page.locator(".transport-display");
-  await expect(display.getByRole("spinbutton", { name: "BPM" })).toHaveValue("120");
+  await expect(display.getByRole("textbox", { name: "BPM" })).toHaveValue("120");
   await expect(display).toContainText("0:00.0");
   await expect(display).not.toContainText("4/4");
   await expect(display.locator(".transport-key")).toHaveCount(0);

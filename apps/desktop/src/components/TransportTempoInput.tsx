@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FocusEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Command, TempoChange } from "../types";
 
 export type TempoEditCommand = Extract<Command, { kind: "set_tempo" | "set_tempo_change_bpm" }>;
@@ -68,34 +68,26 @@ export function TransportTempoInput({
 }: TransportTempoInputProps) {
   const activeTempo = tempoAtSample(tempoBpm, tempoChanges, playheadSample);
   const [draft, setDraft] = useState(String(activeTempo.bpm));
-  const focusedRef = useRef(false);
-  const focusSnapshot = useRef<TempoAtSample | null>(null);
-  const cancelFocusRef = useRef(false);
+  const [editing, setEditing] = useState(false);
+  const edit = useRef<TempoAtSample | null>(null);
+  const drag = useRef<{ id: number; y: number; tempo: TempoAtSample; bpm: number; moved: boolean } | null>(null);
   const editGenerationRef = useRef(0);
   const authoritativeBpmRef = useRef(activeTempo.bpm);
   authoritativeBpmRef.current = activeTempo.bpm;
 
   useEffect(() => {
-    if (!focusedRef.current) setDraft(String(activeTempo.bpm));
+    if (!edit.current && !drag.current) setDraft(String(activeTempo.bpm));
   }, [activeTempo.bpm]);
 
-  const finishEdit = (event: FocusEvent<HTMLInputElement>) => {
-    const snapshot = focusSnapshot.current ?? activeTempo;
-    focusSnapshot.current = null;
-    focusedRef.current = false;
-    if (cancelFocusRef.current) {
-      cancelFocusRef.current = false;
-      setDraft(String(activeTempo.bpm));
-      return;
-    }
-    const bpm = Number(event.currentTarget.value);
+  const reset = () => setDraft(String(authoritativeBpmRef.current));
+  const commit = (snapshot: TempoAtSample, bpm: number) => {
     if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) {
-      setDraft(String(activeTempo.bpm));
+      reset();
       onInvalid?.();
       return;
     }
     if (bpm === snapshot.bpm) {
-      setDraft(String(activeTempo.bpm));
+      reset();
       return;
     }
     const command = tempoEditCommandForSegment(snapshot.segment, bpm);
@@ -118,31 +110,77 @@ export function TransportTempoInput({
     setDraft(String(bpm));
   };
 
+  const beginEdit = (input: HTMLInputElement) => {
+    if (busy || edit.current) return;
+    editGenerationRef.current++;
+    edit.current = activeTempo;
+    setEditing(true);
+    input.select();
+  };
+
+  const finishEdit = (value?: string) => {
+    const snapshot = edit.current;
+    if (!snapshot) return;
+    edit.current = null;
+    setEditing(false);
+    if (value === undefined || busy) reset();
+    else commit(snapshot, /^\d+(?:[.,]\d*)?$/.test(value.trim()) ? Number(value.replace(",", ".")) : NaN);
+  };
+
+  const cancelDrag = (id: number) => {
+    if (drag.current?.id !== id) return;
+    drag.current = null;
+    reset();
+  };
+
   return (
     <input
-      type="number"
-      min="20"
-      max="400"
-      step="0.1"
+      type="text"
+      inputMode="decimal"
       aria-label={label}
+      aria-keyshortcuts="Enter F2"
       value={draft}
+      readOnly={!editing}
       disabled={busy}
-      onFocus={() => {
-        editGenerationRef.current += 1;
-        focusSnapshot.current = activeTempo;
-        cancelFocusRef.current = false;
-        focusedRef.current = true;
-      }}
-      onChange={(event) => setDraft(event.currentTarget.value)}
-      onBlur={finishEdit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") event.currentTarget.blur();
-        if (event.key === "Escape") {
+      onDoubleClick={event => beginEdit(event.currentTarget)}
+      onChange={event => setDraft(event.currentTarget.value)}
+      onBlur={event => finishEdit(event.currentTarget.value)}
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Enter" || event.key === "F2") {
           event.preventDefault();
-          cancelFocusRef.current = true;
-          event.currentTarget.blur();
+          if (edit.current) finishEdit(event.currentTarget.value);
+          else beginEdit(event.currentTarget);
+        } else if (event.key === "Escape" && (edit.current || drag.current)) {
+          event.preventDefault();
+          if (drag.current) cancelDrag(drag.current.id);
+          finishEdit();
         }
       }}
+      onPointerDown={event => {
+        if (event.button !== 0 || edit.current || busy || drag.current) return;
+        drag.current = { id: event.pointerId, y: event.clientY, tempo: activeTempo, bpm: activeTempo.bpm, moved: false };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={event => {
+        const gesture = drag.current;
+        if (!gesture || gesture.id !== event.pointerId) return;
+        const delta = gesture.y - event.clientY;
+        if (!gesture.moved && Math.abs(delta) < 3) return;
+        if (!gesture.moved) editGenerationRef.current++;
+        gesture.moved = true;
+        gesture.bpm = Math.min(400, Math.max(20, Math.round((gesture.tempo.bpm + delta / 2) * 10) / 10));
+        setDraft(String(gesture.bpm));
+      }}
+      onPointerUp={event => {
+        const gesture = drag.current;
+        if (!gesture || gesture.id !== event.pointerId) return;
+        drag.current = null;
+        if (gesture.moved && !busy) commit(gesture.tempo, gesture.bpm);
+        else if (gesture.moved || gesture.tempo.bpm !== activeTempo.bpm) reset();
+      }}
+      onPointerCancel={event => cancelDrag(event.pointerId)}
+      onLostPointerCapture={event => cancelDrag(event.pointerId)}
     />
   );
 }

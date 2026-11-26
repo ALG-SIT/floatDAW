@@ -136,5 +136,5 @@ test("empty-project actions remain reachable above a tall mixer", async ({ page 
   expect(box.y + box.height).toBeLessThanOrEqual(viewport.y + viewport.height);
   await page.screenshot({ path: "../../artifacts/ux-session/empty-actions.png" });
   await action.click();
-  await expect(page.locator(".partner-panel").getByRole("heading", { name: "AI Partner", exact: true })).toBeVisible();
+  await expect(page.locator(".partner-panel")).toBeVisible();
 });

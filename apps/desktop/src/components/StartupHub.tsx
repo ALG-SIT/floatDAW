@@ -9,6 +9,7 @@ import type {
   AppSettings,
   InputDeviceInfo,
   OutputDeviceView,
+  PluginScanStatus,
   ProjectTemplateEntry,
   RecentProject,
   SampleProjectItem,
@@ -37,6 +38,7 @@ export interface StartupHubProps {
   onClearError?: () => void;
   busy?: boolean;
   initialTab?: StartupHubTab;
+  pluginScanStatus?: PluginScanStatus | null;
 }
 
 /** Formats a last-opened timestamp relative to now in the given UI language. */
@@ -115,15 +117,14 @@ export function StartupHub({
   onChooseProject,
   onCreateFromTemplate,
   onRemoveRecent,
-  onRefreshRecents,
-  onRefreshTemplates,
   onRetry,
   onClearError,
   busy = false,
   initialTab = "home",
+  pluginScanStatus,
 }: StartupHubProps) {
   const { t, language, setLanguage } = useI18n();
-  const [activeTab, setActiveTab] = useState<StartupHubTab>(initialTab);
+  const [showSamples, setShowSamples] = useState(initialTab === "samples");
   const [searchQuery, setSearchQuery] = useState("");
 
   // SettingsModal state
@@ -137,8 +138,7 @@ export function StartupHub({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const prevSettingsRef = useRef<AppSettings | null>(null);
+  const saveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const settingsRequestRef = useRef(0);
 
   // Surface retryable visible error when reading settings fails
@@ -215,7 +215,6 @@ export function StartupHub({
       settingsRequestRef.current += 1;
       setSettingsLoading(false);
       const prev = appSettings;
-      prevSettingsRef.current = prev;
       setAppSettings(next);
       setSettingsBusy(true);
       setSettingsError(null);
@@ -228,6 +227,7 @@ export function StartupHub({
             // Projectless state: audio settings are saved to disk and will be applied upon project open
             setSettingsNotice(t("settings.savedPending"));
           }
+          return true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           setSettingsError(t("settings.applyFailed", { message: msg }));
@@ -239,6 +239,7 @@ export function StartupHub({
               .then((reloaded) => setAppSettings(reloaded))
               .catch(() => {});
           }
+          return false;
         } finally {
           setSettingsBusy(false);
         }
@@ -286,15 +287,11 @@ export function StartupHub({
     );
   }, [recentProjects, searchQuery]);
 
-  // Quick recents for home tab (max 5)
-  const homeRecents = useMemo(
-    () => recentProjects.slice(0, 5),
-    [recentProjects],
-  );
-
   // Split real API template entries into templates and samples
   const templateList = useMemo(() => {
     return templates.filter((item) => {
+      // The dedicated blank tile already covers this factory entry.
+      if ("factory_key" in item && item.factory_key === "empty") return false;
       if ("kind" in item && item.kind) {
         return item.kind === "template";
       }
@@ -318,78 +315,21 @@ export function StartupHub({
       className="startup-hub-layout"
       data-testid="startup-hub"
     >
-      {/* Sidebar navigation using accessible ordinary navigation buttons */}
-      <aside className="startup-hub-sidebar" aria-label={t("hub.navAriaLabel")}>
+      <header className="hub-top">
         <div className="startup-hub-brand">
           <AppIcon className="startup-hub-logo-mark" />
-          <div className="startup-hub-brand-text">
-            <span className="startup-hub-brand-title">Float</span>
-          </div>
+          <span className="startup-hub-brand-title">Float</span>
         </div>
-
-        <nav className="startup-hub-nav" aria-label={t("hub.sectionsAriaLabel")}>
-          <button
-            type="button"
-            aria-current={activeTab === "home" ? "page" : undefined}
-            className={`startup-hub-nav-item ${activeTab === "home" ? "active" : ""}`}
-            onClick={() => setActiveTab("home")}
-          >
-            <Icon name="home" size={18} />
-            <span>{t("hub.home")}</span>
-          </button>
-
-          <button
-            type="button"
-            aria-current={activeTab === "recent" ? "page" : undefined}
-            className={`startup-hub-nav-item ${activeTab === "recent" ? "active" : ""}`}
-            onClick={() => setActiveTab("recent")}
-          >
-            <Icon name="recent" size={18} />
-            <span>{t("hub.recent")}</span>
-            {recentProjects.length > 0 && (
-              <span className="startup-hub-nav-badge">
-                {recentProjects.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            aria-current={activeTab === "templates" ? "page" : undefined}
-            className={`startup-hub-nav-item ${activeTab === "templates" ? "active" : ""}`}
-            onClick={() => setActiveTab("templates")}
-          >
-            <Icon name="template" size={18} />
-            <span>{t("hub.templates")}</span>
-          </button>
-
-          <button
-            type="button"
-            aria-current={activeTab === "samples" ? "page" : undefined}
-            className={`startup-hub-nav-item ${activeTab === "samples" ? "active" : ""}`}
-            onClick={() => setActiveTab("samples")}
-          >
-            <Icon name="sample" size={18} />
-            <span>{t("hub.samples")}</span>
-          </button>
-        </nav>
-
-        <div className="startup-hub-sidebar-footer">
-          <button
-            type="button"
-            className="startup-hub-nav-item startup-hub-settings-btn"
-            onClick={openSettings}
-            aria-label={t("hub.settings")}
-          >
-            <Icon name="settings" size={18} />
-            <span>{t("hub.settings")}</span>
-            <kbd className="startup-hub-keyhint">⌘,</kbd>
-          </button>
-          <div className="startup-hub-version-info">
-            <span>Float DAW</span>
-          </div>
+        <div className="startup-hub-search-bar">
+          <Icon name="search" size={16} />
+          <input type="search" value={searchQuery} placeholder={t("hub.recentSearchPlaceholder")}
+            aria-label={t("hub.recentSearchPlaceholder")}
+            onChange={(event) => { setSearchQuery(event.target.value); setShowSamples(false); }} />
         </div>
-      </aside>
+        <button type="button" className="startup-hub-btn startup-hub-settings-btn" onClick={openSettings}>
+          <Icon name="settings" size={16} />{t("hub.settings")}
+        </button>
+      </header>
 
       {/* Main Content Area */}
       <main className="startup-hub-content">
@@ -421,339 +361,78 @@ export function StartupHub({
           </div>
         )}
 
-        {/* HOME TAB */}
-        {activeTab === "home" && (
-          <div className="startup-hub-tab-pane" data-testid="tab-pane-home">
-            <header className="startup-hub-home-heading">
-              <h1>{t("hub.welcomeTitle")}</h1>
-              <div className="startup-hub-action-cards" aria-label={t("hub.welcomeTitle")}>
-                <button
-                  type="button"
-                  className="startup-hub-action startup-hub-action-primary"
-                  disabled={busy}
-                  onClick={() => onChooseProject({ kind: "new" })}
-                  data-testid="action-new-project"
-                >
-                  <Icon name="plus" size={17} />
-                  <span>{t("hub.newProject")}</span>
-                  <kbd className="startup-hub-keyhint">⌘N</kbd>
-                </button>
-
-                <button
-                  type="button"
-                  className="startup-hub-action"
-                  disabled={busy}
-                  onClick={() => onChooseProject({ kind: "open" })}
-                  data-testid="action-open-project"
-                >
-                  <Icon name="folderOpen" size={17} />
-                  <span>{t("hub.openProject")}</span>
-                  <kbd className="startup-hub-keyhint">⌘O</kbd>
-                </button>
-              </div>
-            </header>
-
-            {/* Recent projects preview on Home */}
-            <section className="startup-hub-section">
-              <div className="startup-hub-section-header">
-                <h2>{t("hub.recentTitle")}</h2>
-                {recentProjects.length > 5 && (
-                  <button
-                    type="button"
-                    className="startup-hub-text-btn"
-                    onClick={() => setActiveTab("recent")}
-                  >
-                    {t("hub.recentViewAll", { count: recentProjects.length })}
+        {!showSamples && <>
+          <section aria-labelledby="hub-start-title">
+            <h1 className="hub-section-title" id="hub-start-title">{t("hubS.start")}</h1>
+            <div className="hub-tiles">
+              <button className="hub-tile hub-tile-blank" disabled={busy} data-testid="action-new-project"
+                onClick={() => onChooseProject({ kind: "new" })}>
+                <span className="hub-tile-art"><Icon name="plus" size={24} /></span>
+                <strong>{t("factory.empty.name")}</strong><kbd>⌘N</kbd>
+              </button>
+              {templateList.map((template) => {
+                const count = "tracks" in template ? template.tracks : undefined;
+                const requirements = getPluginRequirements("required_plugins" in template ? template.required_plugins : undefined);
+                const desc = getTemplateDisplayDesc(template, t);
+                return <button key={template.id} className="hub-tile" disabled={busy || !onCreateFromTemplate}
+                  title={desc || undefined} onClick={() => onCreateFromTemplate?.(template.id)}>
+                  <span className="hub-tile-art"><Icon name="template" size={22} /></span>
+                  <strong>{getTemplateDisplayName(template, t)}</strong>
+                  {count != null ? <small>{t("hubS.trackCount", { count })}</small> : desc && <small>{desc}</small>}
+                  {"user_created" in template && template.user_created && <small>{t("template.userBadge")}</small>}
+                  {"badge" in template && template.badge && <small>{template.badge}</small>}
+                  {"bpm" in template && template.bpm != null && <small>{template.bpm} BPM</small>}
+                  {requirements.externalCount > 0
+                    ? <small>{t("template.pluginsRequired", { count: requirements.externalCount })}</small>
+                    : requirements.hasBuiltin && <small>{t("template.builtinIncluded")}</small>}
+                </button>;
+              })}
+              <button className="hub-tile" disabled={busy} onClick={() => setShowSamples(true)}>
+                <span className="hub-tile-art"><Icon name="play" size={22} /></span>
+                <strong>{t("hub.samples")}</strong>
+              </button>
+              <button className="hub-tile" disabled={busy} data-testid="action-open-project"
+                onClick={() => onChooseProject({ kind: "open" })}>
+                <span className="hub-tile-art"><Icon name="folderOpen" size={22} /></span>
+                <strong>{t("hub.openProject")}</strong><kbd>⌘O</kbd>
+              </button>
+            </div>
+          </section>
+          <section aria-labelledby="hub-recent-title">
+            <h2 className="hub-section-title" id="hub-recent-title">{t("hub.recentTitle")}</h2>
+            {filteredRecents.length ? <ul className="hub-recents" role="list">
+              {filteredRecents.map((project) => (
+                <li key={project.path} className={`hub-recent ${project.available ? "" : "unavailable"}`}>
+                  <button type="button" className="startup-hub-recent-open-btn" disabled={busy || !project.available}
+                    onClick={() => onChooseProject({ kind: "open", path: project.path })} title={project.path}>
+                    <span className="hub-recent-icon" data-color={(project.name.codePointAt(0) ?? 0) % 3} aria-hidden="true">
+                      {Array.from(project.name)[0] || <Icon name="fileAudio" size={18} />}
+                    </span>
+                    <span className="startup-hub-recent-info">
+                      <strong className="startup-hub-recent-name">{project.name}</strong>
+                      <small className="startup-hub-recent-path">{project.path}</small>
+                      {!project.available && <small>{t("hub.recentUnavailable")}</small>}
+                    </span>
                   </button>
-                )}
-              </div>
-
-              {homeRecents.length === 0 ? (
-                <div className="startup-hub-empty-state startup-hub-empty-compact">
-                  <Icon name="recent" size={32} />
-                  <h3>{t("hub.recentEmptyTitle")}</h3>
-                  <p>{t("hub.recentEmptyDesc")}</p>
-                </div>
-              ) : (
-                <table
-                  className="startup-hub-home-recents-table"
-                  aria-label={t("hub.recentTitle")}
-                >
-                  <thead>
-                    <tr>
-                      <th scope="col">{t("hub.columnName")}</th>
-                      <th scope="col">
-                        {t("hub.columnLastOpened")}
-                      </th>
-                      <th className="startup-hub-table-actions-heading" aria-hidden="true" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                  {homeRecents.map((project) => (
-                    <tr
-                      key={project.path}
-                      className={`startup-hub-recent-row ${!project.available ? "unavailable" : ""}`}
-                    >
-                      <td className="startup-hub-home-project-cell">
-                        <button
-                          type="button"
-                          className="startup-hub-recent-open-btn"
-                          disabled={busy || !project.available}
-                          onClick={() => onChooseProject({ kind: "open", path: project.path })}
-                          title={project.path}
-                        >
-                          <span className="startup-hub-recent-name">{project.name}</span>
-                          {!project.available && (
-                            <span className="startup-hub-tag startup-hub-tag-warning">
-                              {t("hub.recentUnavailable")}
-                            </span>
-                          )}
-                        </button>
-                      </td>
-                      <td className="startup-hub-home-date-cell">
-                        {formatRelativeTime(project.last_opened_unix, language)}
-                      </td>
-                      <td className="startup-hub-home-actions-cell">
-                        {onRemoveRecent && (
-                          <button
-                            type="button"
-                            className="startup-hub-row-action"
-                            disabled={busy}
-                            onClick={() => onRemoveRecent(project.path)}
-                            aria-label={`${t("hub.recentRemove")}: ${project.name}`}
-                            title={t("hub.recentRemove")}
-                          >
-                            <Icon name="delete" size={15} />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  </tbody>
-                </table>
-              )}
-            </section>
-          </div>
-        )}
-
-        {/* RECENT TAB */}
-        {activeTab === "recent" && (
-          <div className="startup-hub-tab-pane" data-testid="tab-pane-recent">
-            <header className="startup-hub-header">
-              <h1>{t("hub.recentTitle")}</h1>
-              <div className="startup-hub-search-bar">
-                <Icon name="search" size={16} />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={t("hub.recentSearchPlaceholder")}
-                  aria-label={t("hub.recentSearchPlaceholder")}
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="startup-hub-search-clear"
-                    onClick={() => setSearchQuery("")}
-                    aria-label={t("hub.recentClearSearch")}
-                  >
-                    <Icon name="close" size={14} />
-                  </button>
-                )}
-              </div>
-            </header>
-
-            {recentProjects.length === 0 ? (
-              <div className="startup-hub-empty-state">
-                <Icon name="recent" size={48} />
-                <h2>{t("hub.recentEmptyTitle")}</h2>
-                <p>{t("hub.recentEmptyDesc")}</p>
-                <div className="startup-hub-empty-actions">
-                  <button
-                    type="button"
-                    className="startup-hub-btn startup-hub-btn-primary"
-                    disabled={busy}
-                    onClick={() => onChooseProject({ kind: "new" })}
-                  >
-                    <Icon name="plus" size={16} />
-                    <span>{t("hub.newProject")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="startup-hub-btn"
-                    disabled={busy}
-                    onClick={() => onChooseProject({ kind: "open" })}
-                  >
-                    <Icon name="folderOpen" size={16} />
-                    <span>{t("hub.openProject")}</span>
-                  </button>
-                </div>
-              </div>
-            ) : filteredRecents.length === 0 ? (
-              <div className="startup-hub-empty-state startup-hub-empty-compact">
-                <p>{t("hub.recentNoResults")}</p>
-                <button
-                  type="button"
-                  className="startup-hub-btn"
-                  onClick={() => setSearchQuery("")}
-                >
-                  <span>{t("hub.recentClearSearch")}</span>
-                </button>
-              </div>
-            ) : (
-              <ul className="startup-hub-recents-list" role="list">
-                {filteredRecents.map((project) => (
-                  <li
-                    key={project.path}
-                    className={`startup-hub-recent-row ${!project.available ? "unavailable" : ""}`}
-                  >
-                    <button
-                      type="button"
-                      className="startup-hub-recent-open-btn"
-                      disabled={busy || !project.available}
-                      onClick={() =>
-                        onChooseProject({ kind: "open", path: project.path })
-                      }
-                      title={project.path}
-                    >
-                      <Icon name="fileAudio" size={18} />
-                      <div className="startup-hub-recent-info">
-                        <span className="startup-hub-recent-name">
-                          {project.name}
-                        </span>
-                        <span className="startup-hub-recent-path">
-                          {project.path}
-                        </span>
-                      </div>
-                      {!project.available && (
-                        <span className="startup-hub-tag startup-hub-tag-warning">
-                          {t("hub.recentUnavailable")}
-                        </span>
-                      )}
-                      <span className="startup-hub-recent-date">
-                        {formatRelativeTime(project.last_opened_unix, language)}
-                      </span>
-                    </button>
-                    {onRemoveRecent && (
-                      <button
-                        type="button"
-                        className="startup-hub-row-action"
-                        disabled={busy}
-                        onClick={() => onRemoveRecent(project.path)}
-                        aria-label={`${t("hub.recentRemove")}: ${project.name}`}
-                        title={t("hub.recentRemove")}
-                      >
-                        <Icon name="delete" size={15} />
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-
-        {/* TEMPLATES TAB */}
-        {activeTab === "templates" && (
-          <div className="startup-hub-tab-pane" data-testid="tab-pane-templates">
-            <header className="startup-hub-header">
-              <h1>{t("hub.templatesTitle")}</h1>
-              <p className="startup-hub-lead">{t("hub.templatesDesc")}</p>
-            </header>
-
-            {templateList.length === 0 ? (
-              <div className="startup-hub-empty-state">
-                <Icon name="template" size={48} />
-                <h2>{t("hub.templatesEmptyTitle")}</h2>
-                <p>{t("hub.templatesEmptyDesc")}</p>
-                <div className="startup-hub-empty-actions">
-                  <button
-                    type="button"
-                    className="startup-hub-btn startup-hub-btn-primary"
-                    disabled={busy}
-                    onClick={() => onChooseProject({ kind: "new" })}
-                  >
-                    <Icon name="plus" size={16} />
-                    <span>{t("hub.templatesStartBlank")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="startup-hub-btn"
-                    disabled={busy}
-                    onClick={() => onChooseProject({ kind: "open" })}
-                  >
-                    <Icon name="folderOpen" size={16} />
-                    <span>{t("hub.openProject")}</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="startup-hub-card-grid">
-                {templateList.map((tmpl) => {
-                  const displayName = getTemplateDisplayName(tmpl, t);
-                  const displayDesc = getTemplateDisplayDesc(tmpl, t);
-                  const isUser = "user_created" in tmpl && tmpl.user_created;
-                  const reqs = getPluginRequirements(
-                    "required_plugins" in tmpl ? tmpl.required_plugins : undefined,
-                  );
-                  const legacyBadge = "badge" in tmpl ? tmpl.badge : undefined;
-                  const legacyBpm = "bpm" in tmpl ? tmpl.bpm : undefined;
-                  const legacyTracks = "tracks" in tmpl ? tmpl.tracks : undefined;
-
-                  return (
-                    <div key={tmpl.id} className="startup-hub-item-card">
-                      <div className="startup-hub-item-header">
-                        <strong>{displayName}</strong>
-                        {isUser && (
-                          <span className="startup-hub-tag startup-hub-tag-user">
-                            {t("template.userBadge")}
-                          </span>
-                        )}
-                        {legacyBadge && (
-                          <span className="startup-hub-tag">{legacyBadge}</span>
-                        )}
-                      </div>
-                      <p>{displayDesc}</p>
-                      <div className="startup-hub-item-meta">
-                        {reqs.externalCount > 0 ? (
-                          <span>
-                            {t("template.pluginsRequired", { count: reqs.externalCount })}
-                          </span>
-                        ) : reqs.hasBuiltin ? (
-                          <span className="startup-hub-tag startup-hub-tag-builtin">
-                            {t("template.builtinIncluded")}
-                          </span>
-                        ) : null}
-                        {legacyBpm && <span>{legacyBpm} BPM</span>}
-                        {legacyTracks && <span>{legacyTracks} tracks</span>}
-                      </div>
-                      <button
-                        type="button"
-                        className="startup-hub-btn startup-hub-btn-primary"
-                        disabled={busy}
-                        onClick={() => {
-                          if (onCreateFromTemplate) {
-                            void onCreateFromTemplate(tmpl.id);
-                          } else {
-                            void onChooseProject({ kind: "new" });
-                          }
-                        }}
-                      >
-                        <Icon name="plus" size={14} />
-                        <span>{t("template.createProject")}</span>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+                  <div className="hub-recent-actions">
+                    {!project.available && <button className="startup-hub-btn" disabled={busy}
+                      onClick={() => onChooseProject({ kind: "open" })}>{t("hubS.locate")}</button>}
+                    {onRemoveRecent && <button className="hub-remove startup-hub-row-action" disabled={busy}
+                      onClick={() => onRemoveRecent(project.path)} title={t("hub.recentRemove")}
+                      aria-label={`${t("hub.recentRemove")}: ${project.name}`}><Icon name="close" size={15} /></button>}
+                  </div>
+                  <span className="hub-recent-time">{formatRelativeTime(project.last_opened_unix, language)}</span>
+                </li>
+              ))}
+            </ul> : searchQuery.trim() && <p className="hub-empty">{t("hub.recentNoResults")}</p>}
+          </section>
+        </>}
 
         {/* SAMPLES TAB */}
-        {activeTab === "samples" && (
+        {showSamples && (
           <div className="startup-hub-tab-pane" data-testid="tab-pane-samples">
             <header className="startup-hub-header">
+              <button type="button" className="startup-hub-btn" onClick={() => setShowSamples(false)}>{t("hub.backToHub")}</button>
               <h1>{t("hub.samplesTitle")}</h1>
               <p className="startup-hub-lead">{t("hub.samplesDesc")}</p>
             </header>
@@ -853,6 +532,11 @@ export function StartupHub({
           </div>
         )}
       </main>
+      <footer className="hub-footer">
+        <span>Float DAW</span>
+        {pluginScanStatus?.phase === "ready" && <span>{t("plugins.statusReady", { count: pluginScanStatus.discovered })}</span>}
+      </footer>
+
 
       {/* Settings Dialog when loaded */}
       {showSettings && appSettings && (
@@ -904,9 +588,7 @@ export function StartupHub({
           onApplyAudio={() => {
             void persistSettings(appSettings, true);
           }}
-          onChangeAi={(ai) => {
-            void persistSettings({ ...appSettings, ai }, false);
-          }}
+          onChangeAi={(ai) => persistSettings({ ...appSettings, ai }, false)}
           onClose={closeSettings}
         />
       )}

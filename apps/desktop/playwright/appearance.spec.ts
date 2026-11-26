@@ -36,8 +36,8 @@ test('an explicit appearance overrides the OS and survives reload', async ({ pag
   await open(page);
   await runNativeMenuCommand(page, "view.settings");
   const theme = page.locator('#settings-theme');
-  await expect(theme).toHaveValue('system');
-  await theme.selectOption('dark');
+  await expect(theme.getByRole('button', { name: 'System' })).toHaveAttribute('aria-pressed', 'true');
+  await theme.getByRole('button', { name: 'Dark' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
   await page.reload();
