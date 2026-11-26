@@ -204,10 +204,10 @@ describe("built-in device editors", () => {
     expect(hard[0].note).toBe(46);
     expect(hard[0].velocity).toBeGreaterThan(110);
 
-    // Hitting a pad also selects it, so its knobs come up.
+    // Hitting a pad selects its source without hiding the other strips.
     expect(container.querySelector("[data-pad='open_hat'][data-active='true']")).not.toBeNull();
     expect(container.querySelector(".device-knob[data-param='open_hat_decay_ms']")).not.toBeNull();
-    expect(container.querySelector(".device-knob[data-param='kick_decay_ms']")).toBeNull();
+    expect(container.querySelector(".device-knob[data-param='kick_decay_ms']")).not.toBeNull();
 
     await act(async () => {
       // Near the bottom of the same pad: a soft one.
@@ -226,7 +226,10 @@ describe("built-in device editors", () => {
     expect(container.querySelector("[data-testid='drums-sample-name']")!.textContent).toBe("Synth");
     // A detached editor may not reach an arbitrary file, so it offers no Load.
     const labels = Array.from(container.querySelectorAll(".device-sample-strip button")).map((node) => node.textContent);
-    expect(labels).toEqual(["Clear", "Factory kit"]);
+    expect(labels).toEqual(["Clear"]);
+    expect(container.querySelector(".device-frame-actions button")?.textContent).toBe("Factory kit");
+    expect(container.querySelectorAll(".drum-strip")).toHaveLength(8);
+    expect(container.querySelectorAll(".drum-fader input[type=range]")).toHaveLength(8);
     expect((container.querySelector(".device-sample-strip button") as HTMLButtonElement).disabled).toBe(true);
 
   });

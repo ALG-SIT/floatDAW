@@ -1,0 +1,47 @@
+import { createContext, useContext, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useI18n } from "../../i18n";
+import { Icon } from "../Icon";
+import { LevelMeter } from "./DeviceControls";
+import type { DeviceMeters } from "./useEditorMeters";
+import "./device-frame.css";
+
+const HeaderSlot = createContext<HTMLDivElement | null>(null);
+
+export function DeviceHeaderControls({ children }: { children: ReactNode }) {
+  const slot = useContext(HeaderSlot);
+  return slot ? createPortal(children, slot) : children;
+}
+
+export function DeviceFrame({ name, instrument, enabled, meters, onClose, children }: {
+  name: string;
+  instrument: boolean;
+  enabled: boolean;
+  meters: DeviceMeters;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const { t } = useI18n();
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const [menu, setMenu] = useState(false);
+  const status = t(enabled ? "device.enabled" : "device.bypassed");
+  return <div className={`device-host device-frame ${enabled ? "" : "bypassed"}`} data-testid="builtin-device">
+    <header className="device-frame-header">
+      <span className="device-frame-power" role="img" aria-label={status} title={status}><Icon name="power" size={15} /></span>
+      <h1 className="plugin-editor-title" title={name}>{name}</h1>
+      <span className="device-frame-kind">{t(instrument ? "plugins.roleInstrument" : "plugins.roleEffect")}</span>
+      <div className="device-frame-actions" ref={setSlot} />
+      <div className="device-frame-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false); }} onKeyDown={event => { if (event.key === "Escape" && menu) { event.stopPropagation(); setMenu(false); event.currentTarget.querySelector("button")?.focus(); } }}>
+        <button type="button" className="device-frame-more" aria-label={t("track.moreActionsAriaLabel", { name })} aria-expanded={menu} onClick={() => setMenu(open => !open)}><Icon name="more" size={16} /></button>
+        {menu && <button type="button" className="device-frame-close" onClick={() => { setMenu(false); onClose(); }}>{t("common.close")}</button>}
+      </div>
+    </header>
+    <div className="device-frame-content">
+      <HeaderSlot.Provider value={slot}>{children}</HeaderSlot.Provider>
+      <aside className="device-frame-meters">
+        {!instrument && <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />}
+        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
+      </aside>
+    </div>
+  </div>;
+}

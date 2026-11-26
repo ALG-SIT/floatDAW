@@ -56,7 +56,7 @@ describe("dedicated preamp on the production editor path", () => {
     expect(host.querySelectorAll(".preamp-section")).toHaveLength(3);
     expect(host.querySelectorAll(".device-knob input.knob")).toHaveLength(3);
     expect(host.querySelector(".plugin-editor-param-grid")).toBeNull();
-    expect(host.querySelector("[role='meter']")).toBeNull();
+    expect(host.querySelectorAll(".device-frame-meters [role='meter']")).toHaveLength(2);
     expect(host.textContent).toContain("+6.0 dB");
     expect(host.textContent).toContain("-3.0 dB");
     expect(host.querySelector("[role='radio'][aria-checked='true']")?.textContent).toBe("Analog");
@@ -72,7 +72,7 @@ describe("dedicated preamp on the production editor path", () => {
     await render();
     expect(host.querySelector("[role='radio'][aria-checked='true']")?.textContent).toBe(mode >= 0.5 ? "Analog" : "Clean");
     expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
-    const radios = host.querySelectorAll<HTMLButtonElement>(".device-preamp [role='radio']");
+    const radios = host.querySelectorAll<HTMLButtonElement>(".device-frame-actions [role='radio']");
     await act(async () => { radios[0].click(); await vi.advanceTimersByTimeAsync(40); });
     expect(calls("set_plugin_editor_parameter")).toEqual([{ instanceId: "preamp", paramId: "mode", value: 0, baseRevision: 1 }]);
     expect(state.parameters.find(p => p.id === "drive_db")?.value).toBe(9);

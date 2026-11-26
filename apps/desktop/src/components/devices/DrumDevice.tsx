@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { DeviceHeaderControls } from "./DeviceFrame";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { PAN_ENTRY, formatPan } from "../../panUnits";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../../i18n";
 import type { MessageKey } from "../../locales/en";
 import type { DeviceProps } from "./BuiltinDeviceHost";
-import { DeviceKnob, DeviceScreen, LevelMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
+import { DeviceKnob, DeviceScreen, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import { clamp, formatDb, formatMs } from "./deviceMath";
 
@@ -31,6 +32,7 @@ const KEY_VELOCITY = 110;
 /** Softest velocity the bottom of a pad can send; below this nothing is audible. */
 const MIN_POINTER_VELOCITY = 24;
 const FLASH_MS = 180;
+const PAD_TONES = ["#dc896c", "#d9b44a", "#c98bd1", "#6fb3c9", "#6fb3c9", "#7fbf8e", "#7fbf8e", "#7fbf8e"];
 
 /** Documented defaults, used when the instance does not report a parameter. */
 const DEFAULTS: Record<string, number> = {
@@ -85,7 +87,7 @@ async function triggerPad(instanceId: string, note: number, velocity: number): P
   }
 }
 
-export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
+export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
   const { t } = useI18n();
   const [selected, setSelected] = useState(0);
   const [flashed, setFlashed] = useState<number | null>(null);
@@ -155,8 +157,8 @@ export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }
 
   // A sampled pad's decay knob reads FULL at the top of its range, where the
   // sample plays whole; the same knob still reads in milliseconds below that.
-  const formatDecay = (ms: number) =>
-    selectedSample && ms >= DRUM_DECAY_FULL_MS ? t("drums.decayFull") : formatMs(ms);
+  const formatDecay = (index: number, ms: number) =>
+    sampleOf(index) && ms >= DRUM_DECAY_FULL_MS ? t("drums.decayFull") : formatMs(ms);
 
   return (
     <div className="device-layout device-drums">
@@ -166,7 +168,7 @@ export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }
           hint={t("device.drums.hint")}
           footer={<span className="device-readout-chip">{t("drums.note", { note: pad.note })}</span>}
         >
-          <svg viewBox={`0 0 ${W} ${H}`} className="device-svg" data-testid="drums-display" tabIndex={0} {...drag} {...keys}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${W} ${H}`} className="device-svg" data-testid="drums-display" tabIndex={0} {...drag} {...keys}>
             <line x1={P.left} y1={P.bottom} x2={P.right} y2={P.bottom} className="device-axis" />
             {DRUM_PADS.map((item, index) => {
               const top = yOfGain(value(`${item.id}_gain_db`));
@@ -191,19 +193,18 @@ export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }
             })}
           </svg>
         </DeviceScreen>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
 
-      <div className="device-pad-row" aria-label={t("device.drums.padSelector")}>
+      <div className="drum-deck" aria-label={t("device.drums.padSelector")}>
         {DRUM_PADS.map((item, index) => {
-          const sample = sampleOf(index);
           const classes = ["device-pad", index === selected ? "active" : "", flashed === index ? "hit" : ""];
           return (
+            <section key={item.id} className={`drum-strip${index === selected ? " selected" : ""}`} style={{ "--pad-tone": PAD_TONES[index] } as CSSProperties} aria-label={t(item.label)}>
             <button
-              key={item.id}
               type="button"
               data-pad-button={item.id}
               aria-pressed={index === selected}
+              title={t("drums.padHint")}
               aria-label={t("drums.padAction", { pad: t(item.label), note: item.note })}
               className={classes.filter(Boolean).join(" ")}
               onPointerDown={(event) => {
@@ -223,14 +224,19 @@ export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }
             >
               <span className="device-pad-name">{t(item.label)}</span>
               <span className="device-pad-meta">
-                {hovered?.pad === index ? hovered.velocity : sample ? t("drums.sampled") : t("drums.synthesized")}
+                {hovered?.pad === index ? hovered.velocity : item.note}
               </span>
             </button>
+            <DeviceKnob ctl={ctl} id={`${item.id}_tune`} label={t("device.tune")} format={formatSemitones} centerSnap step={0.1} />
+            <DeviceKnob ctl={ctl} id={`${item.id}_decay_ms`} label={t("device.decay")} format={ms => formatDecay(index, ms)} logarithmic fallback={DEFAULTS[`${item.id}_decay_ms`]} />
+            <DeviceKnob ctl={ctl} id={`${item.id}_tone`} label={t("device.tone")} format={formatUnit} step={0.01} fallback={DEFAULTS[`${item.id}_tone`]} />
+            <DeviceKnob ctl={ctl} id={`${item.id}_pan`} label={t("device.pan")} format={formatPan} entry={PAN_ENTRY} centerSnap step={0.01} fallback={DEFAULTS[`${item.id}_pan`]} />
+            <DrumFader ctl={ctl} id={`${item.id}_gain_db`} label={`${t(item.label)} · ${t("device.gain")}`} />
+            </section>
           );
         })}
+        <div className="drum-master"><DeviceKnob ctl={ctl} id="gain_db" label={t("device.output")} format={formatDb} fallback={DEFAULTS.gain_db} step={0.1} /></div>
       </div>
-
-      <p className="device-pad-hint">{t("drums.padHint")}</p>
 
       <div className="device-sample-strip">
         <span className="device-sample-label">{t("drums.padSource", { pad: t(pad.label) })}</span>
@@ -241,25 +247,32 @@ export function DrumDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }
           <button type="button" onClick={loadSample} disabled={busy}>{t("drums.loadSample")}</button>
         )}
         <button type="button" onClick={clearSample} disabled={busy || !selectedSample}>{t("drums.clearSample")}</button>
-        <button type="button" onClick={loadFactoryKit} disabled={busy}>{t("drums.factoryKit")}</button>
+        <DeviceHeaderControls><button type="button" onClick={loadFactoryKit} disabled={busy}>{t("drums.factoryKit")}</button></DeviceHeaderControls>
       </div>
 
-      <div className="device-controls-row">
-        <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id={`${pad.id}_gain_db`} label={t("device.gain")} format={(v) => formatDb(v)} size="large" fallback={DEFAULTS[`${pad.id}_gain_db`] ?? 0} step={0.1} />
-          <DeviceKnob ctl={ctl} id={`${pad.id}_pan`} label={t("device.pan")} format={formatPan} entry={PAN_ENTRY} centerSnap step={0.01} fallback={DEFAULTS[`${pad.id}_pan`] ?? 0} />
-        </div>
-        <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id={`${pad.id}_tune`} label={t("device.tune")} format={formatSemitones} centerSnap step={0.1} />
-          <DeviceKnob ctl={ctl} id={`${pad.id}_decay_ms`} label={t("device.decay")} format={formatDecay} logarithmic fallback={DEFAULTS[`${pad.id}_decay_ms`] ?? 200} />
-          <DeviceKnob ctl={ctl} id={`${pad.id}_tone`} label={t("device.tone")} format={formatUnit} step={0.01} fallback={DEFAULTS[`${pad.id}_tone`] ?? 0.5} />
-        </div>
-        <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id="gain_db" label={t("device.output")} format={(v) => formatDb(v)} size="large" fallback={DEFAULTS.gain_db} step={0.1} />
-        </div>
-      </div>
     </div>
   );
+}
+
+function DrumFader({ ctl, id, label }: { ctl: DeviceController; id: string; label: string }) {
+  const spec = ctl.spec(id);
+  const value = ctl.value(id, DEFAULTS[id] ?? 0);
+  const dirty = useRef(false);
+  const commit = (next: number) => {
+    if (!dirty.current) return;
+    dirty.current = false;
+    void ctl.commit({ [id]: next });
+  };
+  return <div className="drum-fader" data-param={id}>
+    <input type="range" aria-label={label} aria-orientation="vertical" aria-valuetext={formatDb(value)}
+      min={spec?.minimum ?? GAIN_FLOOR_DB} max={spec?.maximum ?? GAIN_CEILING_DB} step={0.1} value={value} disabled={!spec}
+      onChange={event => { dirty.current = true; ctl.preview({ [id]: event.currentTarget.valueAsNumber }); }}
+      onPointerUp={event => commit(event.currentTarget.valueAsNumber)}
+      onPointerCancel={() => { dirty.current = false; ctl.cancel([id]); }}
+      onKeyUp={event => commit(event.currentTarget.valueAsNumber)}
+      onBlur={event => commit(event.currentTarget.valueAsNumber)} />
+    <span>{formatDb(value)}</span>
+  </div>;
 }
 
 function formatSemitones(value: number): string {
