@@ -35,7 +35,9 @@ export function DspLoadStatus({ backend, playing, onBufferSettings }: {
       if (disposed || pending || document.hidden) return;
       pending = true;
       try {
-        const metrics = await invoke<AudioRuntimeMetrics>("get_audio_runtime_metrics");
+        const metrics = await invoke<AudioRuntimeMetrics | null>("get_audio_runtime_metrics");
+        // A missing or malformed reading is "not measured", never a crash of the status bar.
+        if (!metrics || typeof metrics.xrun_count !== "number") throw new Error("audio runtime metrics unavailable");
         if (!disposed) {
           const now = Date.now();
           setSnapshot(prev => {
