@@ -2341,6 +2341,45 @@ async fn gemini_calls_from_a_response_stopped_early_are_not_returned() {
 }
 
 #[tokio::test]
+async fn gemini_tool_free_summary_preserves_completion_status() {
+    for (finish_reason, expected) in [
+        ("MAX_TOKENS", Some("Gemini stopped with MAX_TOKENS")),
+        ("STOP", None),
+    ] {
+        let server = MockServer::start(move |request| {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(body.get("tools").is_none());
+            assert!(body.get("toolConfig").is_none());
+            let response = serde_json::json!({"candidates":[{"finishReason":finish_reason,
+                "content":{"parts":[{"text":"Keep the drums dry"}]}}]});
+            ("HTTP/1.1 200 OK".into(), response.to_string())
+        });
+        let messages = [HarnessMessage::User {
+            content: "Summarize the old conversation".into(),
+        }];
+        let result = RealAiProvider
+            .chat_tools(
+                &AiProviderKind::Gemini,
+                &server.endpoint(),
+                "gemini-test",
+                None,
+                ToolChatRequest {
+                    require_tool: false,
+                    ..tool_request(&messages, &[])
+                },
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.text, "Keep the drums dry");
+        assert_eq!(result.incomplete_reason.as_deref(), expected);
+        assert!(result.tool_calls.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn gemini_missing_finish_reason_and_invalid_arguments_are_incomplete() {
     for response in [
         serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"finish","args":{"message":"partial"}}}]}}]}),
