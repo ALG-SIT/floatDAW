@@ -3138,10 +3138,22 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
-        self.import_media_at(app, source, Some(track_id), start_sample, job_id, None)
+        self.import_media_at(
+            app,
+            source,
+            Some(track_id),
+            start_sample,
+            job_id,
+            None,
+            None,
+        )
     }
 
     /// Imports audio at the given position, optionally stretching its duration without changing pitch.
+    ///
+    /// `base_revision` binds the commit to the project the caller measured (for example the
+    /// tempo a loop was stretched to); the import fails if the project changed meanwhile.
+    #[allow(clippy::too_many_arguments)]
     pub fn import_media_at<S: EventSink>(
         &self,
         app: S,
@@ -3150,6 +3162,7 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
         stretch_factor: Option<f64>,
+        base_revision: Option<u64>,
     ) -> Result<String, DesktopError> {
         self.spawn_audio_clip_import(
             app,
@@ -3159,7 +3172,7 @@ impl DesktopFacade {
             ImportCommitFence {
                 context: user_context(PermissionLevel::ExecuteSafe, false)
                     .with_source(ActionSource::Ui),
-                expected_revision: None,
+                expected_revision: base_revision.map(ProjectRevision::new),
             },
             stretch_factor,
         )
@@ -6350,6 +6363,49 @@ mod async_agent_import_revision_tests {
     }
 
     #[test]
+    fn loop_import_rejects_a_project_changed_after_the_stretch_was_measured() {
+        let (temp, facade, service, track) = fixture("stale-stretch-import");
+        let wav = temp.path().join("loop.wav");
+        write_wav(&wav, 1);
+        let app = tauri::test::mock_app();
+        let events = listen(app.handle());
+        let measured = service.snapshot().unwrap().revision().get();
+        // The tempo (or anything else) changes after the drop computed its stretch.
+        let concurrent = facade
+            .apply_batch(Batch::new(
+                "Concurrent project edit",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Audio,
+                    name: "Concurrent edit".into(),
+                })],
+            ))
+            .unwrap();
+        facade
+            .import_media_at(
+                app.handle().clone(),
+                &wav,
+                Some(track),
+                0,
+                "stale-stretch-loop".into(),
+                Some(0.75),
+                Some(measured),
+            )
+            .unwrap();
+        let terminal = wait_for_stage(&events, "failed", Duration::from_secs(30));
+        assert!(
+            terminal["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("revision")
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), concurrent.revision);
+        assert!(snapshot.project().pool().is_empty());
+        assert!(snapshot.project().track(track).unwrap().clips().is_empty());
+    }
+
+    #[test]
     fn loop_import_commits_stretch_and_creation_as_one_undoable_edit() {
         for on_existing_track in [false, true] {
             let (temp, facade, service, track) = fixture("stretch-import");
@@ -6367,6 +6423,7 @@ mod async_agent_import_revision_tests {
                     24_000,
                     "stretch-loop".into(),
                     Some(0.75),
+                    None,
                 )
                 .unwrap();
             wait_for_stage(&events, "done", Duration::from_secs(30));

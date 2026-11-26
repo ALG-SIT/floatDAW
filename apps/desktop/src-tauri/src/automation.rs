@@ -492,8 +492,8 @@ fn method_params() -> Value {
         "apply_batch":["batch","source?","action_id?","base_revision?"],
         "transport_control":["action"], "capture_start":["path","sample_rate?"],
         "wait_revision":["min_revision","timeout_ms?"], "wait_transport":["playing","timeout_ms?"],
-        "import_media":["path"], "import_media_to_track":["path","track_id","start_sample","job_id","stretch_factor?"],
-        "import_media_new_track":["path","start_sample","job_id","stretch_factor?"], "export_audio":["config"], "cancel_export":[],
+        "import_media":["path"], "import_media_to_track":["path","track_id","start_sample","job_id","stretch_factor?","base_revision?"],
+        "import_media_new_track":["path","start_sample","job_id","stretch_factor?","base_revision?"], "export_audio":["config"], "cancel_export":[],
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
         "inject_midi":["events"],
@@ -1036,6 +1036,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             param(params, "start_sample")?,
             param(params, "job_id")?,
             param_opt(params, "stretch_factor")?,
+            param_opt(params, "base_revision")?,
         )?),
         "import_media_new_track" => ok(facade.import_media_at(
             ctx.progress_sink(),
@@ -1044,6 +1045,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             param(params, "start_sample")?,
             param(params, "job_id")?,
             param_opt(params, "stretch_factor")?,
+            param_opt(params, "base_revision")?,
         )?),
         "cancel_import" => {
             facade.cancel_import(&param::<String>(params, "job_id")?);

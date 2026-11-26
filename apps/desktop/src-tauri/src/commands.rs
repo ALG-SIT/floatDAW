@@ -689,6 +689,7 @@ pub async fn import_midi_file(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn import_media_to_track(
     app: tauri::AppHandle,
@@ -698,6 +699,7 @@ pub async fn import_media_to_track(
     start_sample: i64,
     job_id: String,
     stretch_factor: Option<f64>,
+    base_revision: Option<u64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
@@ -711,6 +713,7 @@ pub async fn import_media_to_track(
                 start_sample,
                 job_id,
                 stretch_factor,
+                base_revision,
             )
             .map_err(error_string)
     })
@@ -725,13 +728,22 @@ pub async fn import_media_new_track(
     start_sample: i64,
     job_id: String,
     stretch_factor: Option<f64>,
+    base_revision: Option<u64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
     let sink = state.sink_with(app);
     run_service_call("import_media_new_track", move || {
         facade
-            .import_media_at(sink, &path, None, start_sample, job_id, stretch_factor)
+            .import_media_at(
+                sink,
+                &path,
+                None,
+                start_sample,
+                job_id,
+                stretch_factor,
+                base_revision,
+            )
             .map_err(error_string)
     })
     .await
@@ -1509,6 +1521,7 @@ pub async fn undo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
+    base_revision: Option<u64>,
 ) -> Result<Option<HistoryMoveView>, String> {
     let editors = editors.inner().clone();
     let editors_for_retry = editors.clone();
@@ -1517,7 +1530,12 @@ pub async fn undo(
         .map_err(|_| "undo editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("undo", move || {
-        let expected_revision = facade.revision().map_err(error_string)?;
+        // A caller that reviewed the history passes the revision it saw, so a
+        // concurrent edit is rejected instead of being undone in its place.
+        let expected_revision = match base_revision {
+            Some(revision) => revision,
+            None => facade.revision().map_err(error_string)?,
+        };
         match facade.undo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {

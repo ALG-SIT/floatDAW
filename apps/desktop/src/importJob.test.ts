@@ -207,4 +207,23 @@ describe("runImportJob", () => {
     expect(backend.calls.filter((call) => call === "listen")).toHaveLength(3);
     expect(backend.calls.filter((call) => call === "unlisten")).toHaveLength(3);
   });
+
+  it("forwards the measured revision and stretch for a loop drop", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const handlers = new Set<Handler>();
+    await runImportJob(
+      {
+        async listen(_event: string, handler: Handler) {
+          handlers.add(handler);
+          return () => handlers.delete(handler);
+        },
+        async invoke(_command: string, args: Record<string, unknown>) {
+          seen.push(args);
+          for (const handler of handlers) handler({ payload: progress("job-loop", "done") });
+        },
+      },
+      { path: "/a/loop.wav", trackId: "t1", startSample: 0, jobId: "job-loop", stretchFactor: 0.75, baseRevision: 42 },
+    );
+    expect(seen).toEqual([{ path: "/a/loop.wav", trackId: "t1", startSample: 0, jobId: "job-loop", stretchFactor: 0.75, baseRevision: 42 }]);
+  });
 });
