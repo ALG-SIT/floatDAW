@@ -1,4 +1,4 @@
-import type { TimelinePalette } from "./WebGL2Renderer";
+import type { TimelinePalette } from "./timelinePalette";
 
 type Rgb = readonly [number, number, number];
 

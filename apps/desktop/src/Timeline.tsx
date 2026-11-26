@@ -39,7 +39,8 @@ import {
 } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
 import { CLIP_TITLE_HEIGHT_PX } from "./renderer";
-import { drawTimelineRuler, timelinePalette, WebGL2Renderer } from "./WebGL2Renderer";
+import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
+import { timelinePalette } from "./timelinePalette";
 import { clipBodyColor, clipTitleColors } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";

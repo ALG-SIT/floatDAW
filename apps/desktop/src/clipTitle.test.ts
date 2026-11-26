@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CLIP_TITLE_ALPHA, clipBodyColor, clipTitleColors, contrast } from "./clipTitle";
 import { TRACK_COLORS } from "./components/trackColors";
-import { timelinePalette } from "./WebGL2Renderer";
+import { timelinePalette } from "./timelinePalette";
 
 const parse = (css: string) => css.match(/[\d.]+/g)!.map(Number);
 
