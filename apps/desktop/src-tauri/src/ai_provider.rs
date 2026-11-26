@@ -3260,6 +3260,59 @@ mod chatgpt_plan_adapter_tests {
     }
 
     #[tokio::test]
+    async fn api_openai_official_catalog_excludes_non_chat_models() {
+        let (url, handle) = server(
+            "200 OK",
+            "application/json",
+            r#"{"data":[{"id":"whisper-1"},{"id":"tts-1-hd"},{"id":"dall-e-3"},{"id":"text-embedding-3-small"},{"id":"omni-moderation-latest"},{"id":"gpt-image-1"},{"id":"gpt-audio"},{"id":"gpt-realtime"},{"id":"gpt-4o-transcribe"},{"id":"gpt-4o-mini"},{"id":"o3"}]}"#,
+        );
+        let token = RedactedSecret("fixture-token".into());
+        let result = RealAiProvider
+            .list_models(
+                &AiProviderKind::OpenAi,
+                &url,
+                Some(&token),
+                Duration::from_secs(3),
+                true,
+            )
+            .await;
+        handle.join().unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>(),
+            ["gpt-4o-mini", "o3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn api_compatible_catalog_preserves_custom_model_names() {
+        let (url, handle) = server(
+            "200 OK",
+            "application/json",
+            r#"{"data":[{"id":"audio-assistant"},{"id":"studio-embedding-explainer"}]}"#,
+        );
+        let kind = AiProviderKind::OpenAiCompatible(CompatibleConnection {
+            id: uuid::Uuid::new_v4(),
+            endpoint: url,
+        });
+        let result = RealAiProvider
+            .list_models(&kind, "", None, Duration::from_secs(3), false)
+            .await;
+        handle.join().unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>(),
+            ["audio-assistant", "studio-embedding-explainer"]
+        );
+    }
+
+    #[tokio::test]
     async fn api_model_catalogs_use_protocol_specific_authentication() {
         for (kind, response, auth) in [
             (

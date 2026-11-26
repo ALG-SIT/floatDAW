@@ -137,7 +137,7 @@ pub(super) async fn models(
                 .into_iter()
                 .filter(|m| {
                     !m.id.is_empty()
-                        && (anthropic || is_generation_model_candidate(&m.id))
+                        && (!matches!(kind, AiProviderKind::OpenAi) || is_openai_chat_model(&m.id))
                         && seen.insert(m.id.clone())
                 })
                 .map(|m| AiModelInfo {
@@ -154,6 +154,25 @@ pub(super) async fn models(
         cursor = page.last_id;
     }
     Err("Invalid or oversized model catalog pagination".into())
+}
+
+// The official catalog includes dedicated models that cannot serve Chat Completions.
+// Compatible providers choose their own IDs, so this heuristic applies only to OpenAI.
+fn is_openai_chat_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    is_generation_model_candidate(&id)
+        && ![
+            "whisper",
+            "tts",
+            "dall-e",
+            "moderation",
+            "image",
+            "audio",
+            "realtime",
+            "transcribe",
+        ]
+        .iter()
+        .any(|marker| id.contains(marker))
 }
 
 fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -> Vec<Value> {
