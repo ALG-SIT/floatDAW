@@ -201,6 +201,9 @@ pub struct RpcError {
     /// Structured Tool API failure, preserved for machine clients when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_error: Option<float_tools::ToolError>,
+    /// Typed reason for a confirmation-required edit.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<Box<crate::facade::EditConfirmationDetails>>,
 }
 
 impl RpcError {
@@ -208,6 +211,15 @@ impl RpcError {
         Self {
             message: message.into(),
             tool_error: None,
+            confirmation: None,
+        }
+    }
+
+    fn from_edit(error: crate::facade::DesktopError) -> Self {
+        Self {
+            message: error.to_string(),
+            tool_error: None,
+            confirmation: error.edit_confirmation().map(Box::new),
         }
     }
 
@@ -215,6 +227,7 @@ impl RpcError {
         Self {
             message: error.to_string(),
             tool_error: Some(error),
+            confirmation: None,
         }
     }
 }
@@ -474,10 +487,14 @@ fn history_move_params(params: &Value) -> Result<(bool, Option<u64>), RpcError> 
         .map(|_| param(params, "approve"))
         .transpose()?
         .unwrap_or(false);
-    let base_revision = params
-        .get("base_revision")
-        .map(|_| param(params, "base_revision"))
-        .transpose()?;
+    let base_revision = if approve {
+        Some(param(params, "base_revision")?)
+    } else {
+        params
+            .get("base_revision")
+            .map(|_| param(params, "base_revision"))
+            .transpose()?
+    };
     Ok((approve, base_revision))
 }
 
@@ -928,7 +945,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 source.unwrap_or(ActionSource::Ui),
                 action_id.map(ActionId::new),
                 base_revision,
-            )?)
+            ).map_err(RpcError::from_edit)?)
         }
         "confirm_destructive" => {
             let batch: Batch = param(params, "batch")?;
@@ -977,16 +994,16 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "undo" => {
             let (approve, base_revision) = history_move_params(params)?;
             ok(match base_revision {
-                Some(revision) => facade.undo_at_revision(revision, approve)?,
-                None => facade.undo(approve)?,
-            })
+                Some(revision) => facade.undo_at_revision(revision, approve),
+                None => facade.undo(approve),
+            }.map_err(RpcError::from_edit)?)
         }
         "redo" => {
             let (approve, base_revision) = history_move_params(params)?;
             ok(match base_revision {
-                Some(revision) => facade.redo_at_revision(revision, approve)?,
-                None => facade.redo(approve)?,
-            })
+                Some(revision) => facade.redo_at_revision(revision, approve),
+                None => facade.redo(approve),
+            }.map_err(RpcError::from_edit)?)
         }
         "apply_internal_arrangement_batch" => {
             ok(facade.apply_internal_arrangement_batch(param(params, "batch")?)?)

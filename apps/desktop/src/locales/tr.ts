@@ -701,6 +701,8 @@ export const tr: Record<MessageKey, string> = {
   "inspC.insertPosition": "Eklenti yuvası {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Geçmiş değişti; geri alma durduruldu.",
+  "history.confirmationRequired": "Bu düzenleme tamamen geri alınamaz.",
+  "history.pluginStateUnavailable": "Şu eklentilerin mevcut durumu kaydedilemedi: {plugins}. Geri alma, eklentilerin şu anki sesini geri getirmeyebilir.",
   "history.title": "Geçmiş",
   "history.subtitle": "Kullanıcı ve yapay zekâ",
   "history.changesCount": "{count} değişiklik",

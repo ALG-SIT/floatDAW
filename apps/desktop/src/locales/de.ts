@@ -741,6 +741,8 @@ export const de: Record<MessageKey, string> = {
   "inspC.insertPosition": "Insert {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Verlauf geändert; Rückgängig gestoppt.",
+  "history.confirmationRequired": "Diese Änderung kann nicht vollständig rückgängig gemacht werden.",
+  "history.pluginStateUnavailable": "Der aktuelle Zustand folgender Plug-ins konnte nicht erfasst werden: {plugins}. Beim Rückgängigmachen wird ihr aktueller Klang möglicherweise nicht wiederhergestellt.",
   "history.title": "Verlauf",
   "history.subtitle": "Benutzer und KI",
   "history.changesCount": "{count} Änderungen",

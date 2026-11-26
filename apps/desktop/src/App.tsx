@@ -1,3 +1,4 @@
+import { editConfirmationRequired } from "./editConfirmation";
 import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
@@ -2199,13 +2200,18 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           await invoke("apply_batch", payload);
           return true;
         } catch (error) {
-          if (!errorMessage(error).startsWith("confirmation is required for ")) throw error;
+          const confirmation = editConfirmationRequired(error);
+          if (!confirmation) throw error;
+          const plugins = confirmation.unavailable_plugins;
+          const confirmationReason = plugins.length > 0
+            ? t("history.pluginStateUnavailable", { plugins: plugins.join(", ") })
+            : t("history.confirmationRequired");
           const revision = destructiveBatchRevision(baseRevision, ui.project?.revision);
-          return invoke("confirm_destructive", { ...payload, baseRevision: revision });
+          return invoke("confirm_destructive", { ...payload, baseRevision: revision, confirmationReason });
         }
       }, true, result => result === null);
     },
-    [run, ui.project?.revision],
+    [run, t, ui.project?.revision],
   );
 
   const [isSaving, setIsSaving] = useState(false);

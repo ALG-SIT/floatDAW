@@ -344,6 +344,121 @@ fn remote_history_moves_need_no_approval_and_remain_revision_bound() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn history_approval_requires_revision_with_live_au(method: &str, test: &str) {
+    use float_desktop::{TransportAction, automation::dispatch};
+    use serde_json::json;
+    const MARKER: &str = "FLOAT_RPC_LEGACY_AU_HISTORY_CHILD";
+    if std::env::var(MARKER).as_deref() != Ok(test) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env(MARKER, test)
+            .env("FLOAT_MUSIC_MAKING_ENGINE", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        return;
+    }
+    headless_rpc(|facade, ctx| {
+        let track = uuid::Uuid::new_v4();
+        let instance = uuid::Uuid::new_v4();
+        dispatch(ctx, "apply_batch", &json!({"batch":{"label":"AU track", "commands":[
+            {"kind":"add_track","payload":{"id":track,"kind":"audio","name":"AU"}},
+            {"kind":"insert_effect","payload":{"track":track,"instance":instance,"plugin_id":"au:aufx:lpas:appl","at":0}}
+        ]}})).unwrap();
+        if method == "redo" {
+            dispatch(
+                ctx,
+                "apply_batch",
+                &json!({"batch":{"label":"Remove AU track", "commands":[
+                    {"kind":"delete_track","payload":{"track":track}}
+                ]}}),
+            )
+            .unwrap();
+            dispatch(ctx, "undo", &json!({})).unwrap();
+        }
+        assert!(
+            facade
+                .native_plugin_editor(float_core::InstanceId::from_uuid(instance))
+                .unwrap()
+                .is_some(),
+            "expected live AU"
+        );
+        facade.transport_control(TransportAction::Play).unwrap();
+        let revision = facade.revision().unwrap();
+        let before = serde_json::to_value(facade.query_state().unwrap()).unwrap();
+        let error = dispatch(ctx, method, &json!({"base_revision":revision})).unwrap_err();
+        assert!(error.message.contains("confirmation"), "{error:?}");
+        let error = serde_json::to_value(error).unwrap();
+        assert_eq!(error["code"], "confirmation_required");
+        assert!(
+            error["unavailable_plugins"][0]
+                .as_str()
+                .unwrap()
+                .contains("aufx:lpas:appl")
+        );
+        let error = dispatch(ctx, method, &json!({"approve":true})).unwrap_err();
+        assert!(
+            error.message.contains("missing param \"base_revision\""),
+            "{error:?}"
+        );
+        assert!(
+            dispatch(
+                ctx,
+                method,
+                &json!({"approve":true,"base_revision":revision-1})
+            )
+            .is_err()
+        );
+        let after = serde_json::to_value(facade.query_state().unwrap()).unwrap();
+        for field in ["revision", "history", "tracks"] {
+            assert_eq!(before[field], after[field], "{field}");
+        }
+        dispatch(
+            ctx,
+            method,
+            &json!({"approve":true,"base_revision":revision}),
+        )
+        .unwrap();
+        assert_eq!(facade.revision().unwrap(), revision + 1);
+        assert!(
+            dispatch(
+                ctx,
+                method,
+                &json!({"approve":true,"base_revision":revision})
+            )
+            .is_err()
+        );
+        assert_eq!(facade.revision().unwrap(), revision + 1);
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+fn review2_undo_approval_requires_its_revision() {
+    history_approval_requires_revision_with_live_au(
+        "undo",
+        "review2_undo_approval_requires_its_revision",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+fn review2_redo_approval_requires_its_revision() {
+    history_approval_requires_revision_with_live_au(
+        "redo",
+        "review2_redo_approval_requires_its_revision",
+    );
+}
+
 /// `t<epoch>x<generation>`: the generation counter shows whether a registration was issued at all.
 fn ticket_generation(ticket: &str) -> u64 {
     let (_, generation) = ticket.rsplit_once('x').expect("ticket shape");

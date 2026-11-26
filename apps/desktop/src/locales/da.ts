@@ -707,6 +707,8 @@ export const da: Record<MessageKey, string> = {
   "inspC.insertPosition": "Indsætning {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Historikken blev ændret; fortrydelse stoppet.",
+  "history.confirmationRequired": "Denne ændring kan ikke fortrydes fuldstændigt.",
+  "history.pluginStateUnavailable": "Den aktuelle tilstand kunne ikke registreres for: {plugins}. Hvis du fortryder, gendannes deres aktuelle lyd muligvis ikke.",
   "history.title": "Historik",
   "history.subtitle": "Bruger og AI",
   "history.changesCount": "{count} ændringer",

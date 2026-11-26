@@ -23,6 +23,14 @@ describe("remote destructive approval", () => {
     delete window.__TAURI_INTERNALS__;
   });
 
+  it("sends the card adoption as an explicit decision without a second dialog", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await window.__TAURI_INTERNALS__!.invoke("adopt_draft", { draftId: "draft-a" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ draft_id: "draft-a", approve: true });
+  });
+
   it("cancels without any network request", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const result = await window.__TAURI_INTERNALS__!.invoke("confirm_destructive", original());

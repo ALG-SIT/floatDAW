@@ -880,6 +880,8 @@ export const ja: Record<MessageKey, string> = {
   "inspC.insertPosition": "インサート {position} 番目",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "履歴が変わったため、取り消しを中止しました。",
+  "history.confirmationRequired": "この編集は完全には元に戻せません。",
+  "history.pluginStateUnavailable": "次のプラグインの状態を取得できませんでした：{plugins}。元に戻しても、現在の音色は復元されない場合があります。",
   "history.title": "履歴",
   "history.subtitle": "ユーザーとAI",
   "history.changesCount": "{count} 件の変更",

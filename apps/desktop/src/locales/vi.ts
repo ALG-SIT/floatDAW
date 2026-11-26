@@ -715,6 +715,8 @@ export const vi: Record<MessageKey, string> = {
   "inspC.insertPosition": "Khe chèn {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Lịch sử đã đổi; đã dừng hoàn tác.",
+  "history.confirmationRequired": "Không thể hoàn tác hoàn toàn chỉnh sửa này.",
+  "history.pluginStateUnavailable": "Không thể ghi lại trạng thái hiện tại của các plug-in sau: {plugins}. Khi hoàn tác, âm thanh hiện tại của các plug-in này có thể không được khôi phục.",
   "history.title": "Lịch sử",
   "history.subtitle": "Người dùng và AI",
   "history.changesCount": "{count} thay đổi",

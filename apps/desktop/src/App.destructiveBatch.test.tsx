@@ -30,6 +30,7 @@ let host: HTMLDivElement;
 let project: DesktopState;
 let rejectNext: boolean;
 let requiresApproval: boolean;
+let misleadingConfirmationText: boolean;
 let nativeVoid: unknown = undefined;
 let useRemote = true;
 const requests: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -40,7 +41,7 @@ const track = (name: string, kind: TrackDetail["kind"] = "midi"): TrackDetail =>
 
 beforeEach(async () => {
   edits.length = 0; requests.length = 0; history.length = 0; responses.length = 0;
-  requiresApproval = false; rejectNext = false; nativeVoid = undefined; useRemote = true;
+  requiresApproval = false; misleadingConfirmationText = false; rejectNext = false; nativeVoid = undefined; useRemote = true;
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -92,7 +93,8 @@ beforeEach(async () => {
     if (command === "apply_batch" || command === "confirm_destructive") {
       edits.push({ command, args: structuredClone(args) });
       if (args.base_revision !== undefined && args.base_revision !== project.revision) throw new Error("Stale revision");
-      if (requiresApproval && command === "apply_batch") throw new Error("confirmation is required for None");
+      if (requiresApproval && command === "apply_batch") throw { code: "confirmation_required", message: "この変更には確認が必要です", unavailable_plugins: ["Apple Lowpass"] };
+      if (misleadingConfirmationText && command === "apply_batch") throw new Error("confirmation is required for None");
       if (rejectNext) throw new Error("Atomic edit refused");
       history.push(structuredClone(project));
       const batch = args.batch as Batch;
@@ -117,7 +119,7 @@ beforeEach(async () => {
     const args = JSON.parse(String(options?.body ?? "{}"));
     requests.push({ command, args });
     try { const result = await backend(command, args); return { ok: true, json: async () => ({ result }) }; }
-    catch (error) { return { ok: true, json: async () => ({ error: error instanceof Error ? error.message : String(error) }) }; }
+    catch (error) { return { ok: true, json: async () => ({ error: error instanceof Error ? error.message : error }) }; }
   }));
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async (command, args = {}) => {
@@ -341,6 +343,7 @@ it.each([true, false])("a backend confirmation request prompts once (approve: %s
   const before = structuredClone(project);
   await click(host.querySelector('[data-testid="replace-instrument"]')!);
   expect(window.confirm).toHaveBeenCalledTimes(1);
+  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("Apple Lowpass"));
   expect(edits.map(edit => edit.command)).toEqual(approve ? ["apply_batch", "confirm_destructive"] : ["apply_batch"]);
   if (approve) {
     expect(edits[1].args).toEqual({ ...edits[0].args, base_revision: before.revision, approve: true });
@@ -350,4 +353,13 @@ it.each([true, false])("a backend confirmation request prompts once (approve: %s
     expect(project).toEqual(before);
   }
   noErrors();
+});
+
+it("does not treat an untyped English error as authorization to prompt", async () => {
+  misleadingConfirmationText = true;
+  await click(host.querySelector('[data-testid="replace-instrument"]')!);
+  expect(window.confirm).not.toHaveBeenCalled();
+  expect(history).toHaveLength(0);
+  expect(edits.map(edit => edit.command)).toEqual(["apply_batch"]);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("confirmation is required for None");
 });

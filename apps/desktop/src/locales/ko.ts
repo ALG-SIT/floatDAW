@@ -735,6 +735,8 @@ export const ko: Record<MessageKey, string> = {
   "inspC.insertPosition": "인서트 {position}번",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "기록이 변경되어 실행 취소를 중단했습니다.",
+  "history.confirmationRequired": "이 편집을 완전히 되돌릴 수 없습니다.",
+  "history.pluginStateUnavailable": "현재 상태를 저장하지 못한 플러그인: {plugins}. 실행을 취소해도 현재 소리가 복원되지 않을 수 있습니다.",
   "history.title": "기록",
   "history.subtitle": "사용자 및 AI",
   "history.changesCount": "{count}개 변경됨",

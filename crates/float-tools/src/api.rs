@@ -2422,7 +2422,7 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, None)
+        self.propose_commands_inner(batch, intent_ref, None, false)
     }
 
     /// Proposes a batch only if the compiled draft is rooted at the observed revision.
@@ -2432,7 +2432,18 @@ impl ToolApi {
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: u64,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, Some(expected_revision))
+        self.propose_commands_inner(batch, intent_ref, Some(expected_revision), false)
+    }
+
+    /// Records a proposal rejected by the live service as requiring confirmation.
+    /// This in-process Partner path is not exposed as a model or external tool;
+    /// recording the decision requirement does not grant approval.
+    pub fn propose_commands_requiring_confirmation(
+        &self,
+        batch: Batch,
+        expected_revision: u64,
+    ) -> ToolResult<ProposalResult> {
+        self.propose_commands_inner(batch, None, Some(expected_revision), true)
     }
 
     fn propose_commands_inner(
@@ -2440,6 +2451,7 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: Option<u64>,
+        requires_confirmation: bool,
     ) -> ToolResult<ProposalResult> {
         let context =
             float_core::ApplyContext::propose(self.actor(), now_timestamp(), self.policy.clone())
@@ -2453,7 +2465,7 @@ impl ToolApi {
             None => self.service.propose_batch(batch.clone(), context),
         }
         .map_err(map_service_thread_error)?;
-        let destructive = batch_is_destructive(&batch);
+        let destructive = requires_confirmation || batch_is_destructive(&batch);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
         let plan = plan_for_batch(&batch, draft.structured_diff());
@@ -5894,7 +5906,7 @@ fn map_command_error(error: CommandError) -> ToolError {
             "The connection policy does not allow destructive execution.",
         )
         .with_hint("Use propose_commands and wait for a trusted UI confirmation flow."),
-        CommandError::ConfirmationRequired { kind } => {
+        CommandError::ConfirmationRequired { kind, unavailable_plugins } => {
             let mut result = ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
                 "The operation requires trusted UI confirmation.",
@@ -5902,6 +5914,9 @@ fn map_command_error(error: CommandError) -> ToolError {
             .with_hint("Use the future Float DAW UI confirmation flow.");
             if let Some(kind) = kind {
                 result = result.with_detail("command_kind", json!(kind));
+            }
+            if !unavailable_plugins.is_empty() {
+                result = result.with_detail("unavailable_plugins", json!(unavailable_plugins));
             }
             result
         }

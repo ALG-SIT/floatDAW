@@ -314,6 +314,8 @@ pub enum CommandError {
     ConfirmationRequired {
         /// Command kind that triggered confirmation, if command-based.
         kind: Option<CommandKind>,
+        /// Affected plug-ins whose outgoing live state could not be preserved.
+        unavailable_plugins: Vec<String>,
     },
     /// The command count exceeded the policy budget.
     #[error("batch size {actual} exceeds maximum {maximum}")]

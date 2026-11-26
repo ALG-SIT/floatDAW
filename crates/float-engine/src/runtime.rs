@@ -967,18 +967,7 @@ impl PlaybackRuntime {
         {
             return Ok(None);
         }
-        let published = self.graph.current.get();
-        let source = self
-            .rt_metrics
-            .actual_graph()
-            .and_then(|(address, _)| {
-                self.graph
-                    .retained
-                    .as_ref()
-                    .filter(|retained| GraphRuntime::graph_address(&retained.graph) == address)
-                    .map(|retained| Shared::clone(&retained.graph))
-            })
-            .unwrap_or(published);
+        let source = self.graph_activation_source();
         if !source.has_shared_sandbox_instances(candidate) {
             return Ok(None);
         }
@@ -1017,6 +1006,26 @@ impl PlaybackRuntime {
             }
             std::thread::yield_now();
         }
+    }
+
+    fn graph_activation_source(&self) -> Shared<CompiledGraph> {
+        let published = self.graph.current.get();
+        self.rt_metrics
+            .actual_graph()
+            .and_then(|(address, _)| {
+                self.graph
+                    .retained
+                    .as_ref()
+                    .filter(|retained| GraphRuntime::graph_address(&retained.graph) == address)
+                    .map(|retained| Shared::clone(&retained.graph))
+            })
+            .unwrap_or(published)
+    }
+
+    /// Reopens retained sandbox helpers if a late edit check cancels publication.
+    pub(crate) fn abort_graph_activation(&self, candidate: &CompiledGraph) {
+        self.graph_activation_source()
+            .resume_sandbox_activation_quiesce(candidate);
     }
 
     /// Publishes a graph compiled under `publication`, consuming the reservation.
@@ -1327,6 +1336,7 @@ impl PlaybackRuntime {
     pub(crate) fn capture_plugin_states_for_edit(
         &self,
         instances: &[InstanceId],
+        deadline: Option<Instant>,
     ) -> Option<(
         crate::transport::PluginStateCaptureGuard,
         PluginControlCaptureGuard,
@@ -1346,7 +1356,11 @@ impl PlaybackRuntime {
             .graph
             .current
             .get()
-            .capture_external_plugin_states_quiescent(Some(instances), Some(&self.transport));
+            .capture_external_plugin_states_with_deadline(
+                Some(instances),
+                Some(&self.transport),
+                deadline,
+            );
         Some((guard, control_guard, captured))
     }
 

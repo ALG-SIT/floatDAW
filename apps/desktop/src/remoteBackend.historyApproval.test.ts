@@ -9,7 +9,7 @@ describe.each(["undo", "redo"])("remote %s approval", (method) => {
     installRemoteBackend("http://127.0.0.1:43123");
     fetchMock.mockReset()
       .mockResolvedValueOnce(response({ result: { revision: 42 } }))
-      .mockResolvedValueOnce(response({ error: { message: "confirmation is required for Some(DeleteTrack)" } }))
+      .mockResolvedValueOnce(response({ error: { code: "confirmation_required", message: "History change needs confirmation", unavailable_plugins: ["Lowpass"] } }))
       .mockResolvedValueOnce(response({ result: { revision: 43 } }));
     vi.stubGlobal("fetch", fetchMock);
   });
@@ -77,7 +77,7 @@ describe.each(["undo", "redo"])("remote %s approval", (method) => {
   it("does not refresh or retry a stale approved history target", async () => {
     fetchMock.mockReset()
       .mockResolvedValueOnce(response({ result: { revision: 42 } }))
-      .mockResolvedValueOnce(response({ error: { message: "confirmation is required for Some(DeleteTrack)" } }))
+      .mockResolvedValueOnce(response({ error: { code: "confirmation_required", message: "History change needs confirmation", unavailable_plugins: ["Lowpass"] } }))
       .mockResolvedValueOnce(response({ error: { message: "stale history move" } }));
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     await expect(window.__TAURI_INTERNALS__!.invoke(method)).rejects.toThrow("stale history");

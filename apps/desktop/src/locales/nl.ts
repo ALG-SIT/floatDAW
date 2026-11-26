@@ -721,6 +721,8 @@ export const nl: Record<MessageKey, string> = {
   "inspC.insertPosition": "Insertie {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Geschiedenis gewijzigd; ongedaan maken gestopt.",
+  "history.confirmationRequired": "Deze wijziging kan niet volledig ongedaan worden gemaakt.",
+  "history.pluginStateUnavailable": "De huidige toestand van deze plug-ins kon niet worden vastgelegd: {plugins}. Ongedaan maken herstelt hun huidige geluid mogelijk niet.",
   "history.title": "Geschiedenis",
   "history.subtitle": "Gebruiker en AI",
   "history.changesCount": "{count} wijzigingen",

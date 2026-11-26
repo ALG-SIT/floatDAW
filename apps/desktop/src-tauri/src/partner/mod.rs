@@ -3125,34 +3125,26 @@ Context used: about {used}%.",
         if batch.commands.is_empty() {
             return Outcome::Error("The change needs approval but could not be prepared.".into());
         }
-        let value = match serde_json::to_value(&batch) {
-            Ok(value) => value,
-            Err(error) => return Outcome::Error(error.to_string()),
+        let Some(revision) = edit.base_revision else {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(
+                "The change needs approval, but its target revision is unavailable.".into(),
+            );
         };
-        match self
-            .call_api(
-                "propose_commands",
-                json!({"batch": value, "expected_revision": edit.base_revision}),
-            )
-            .await
-        {
+        let api = Arc::clone(&self.api);
+        let proposal = tokio::task::spawn_blocking(move || {
+            api.propose_commands_requiring_confirmation(batch, revision)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(float_tools::ToolError::new(
+                float_tools::ToolErrorCode::Internal,
+                "Partner proposal worker failed",
+            ))
+        });
+        match proposal {
             Ok(result) => {
-                let id = result
-                    .get("draft_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let base = result.get("base_revision").and_then(Value::as_u64);
-                if let (Some(expected), Some(base)) = (edit.base_revision, base)
-                    && expected != base
-                {
-                    let _ = self.call_api("reject_draft", json!({"draft_id": id})).await;
-                    self.failed_edit_attempts += 1;
-                    return Outcome::Error(format!(
-                        "The project changed while {} was being prepared. Nothing was stored; read the current state and try again.",
-                        edit.tool
-                    ));
-                }
+                let id = result.draft_id.to_string();
                 self.approvals.push((id.clone(), edit.summary.clone()));
                 Outcome::Protected(json!({
                     "outcome": "needs_user_approval",

@@ -797,6 +797,35 @@ impl From<()> for DesktopError {
     }
 }
 
+/// Machine-readable approval requirement for a structural edit or history move.
+#[derive(Clone, Debug, Serialize)]
+pub struct EditConfirmationDetails {
+    code: &'static str,
+    /// Display labels for outgoing plug-ins whose live state is unavailable.
+    pub unavailable_plugins: Vec<String>,
+}
+
+impl DesktopError {
+    pub(crate) fn edit_confirmation(&self) -> Option<EditConfirmationDetails> {
+        if let Self::Service(EngineServiceThreadError::Service(
+            float_engine::EngineServiceError::Command(
+                float_core::CommandError::ConfirmationRequired {
+                    unavailable_plugins,
+                    ..
+                },
+            ),
+        )) = self
+        {
+            Some(EditConfirmationDetails {
+                code: "confirmation_required",
+                unavailable_plugins: unavailable_plugins.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// Desktop façade failures converted to controlled IPC strings.
 #[derive(Debug, Error)]
 pub enum DesktopError {
@@ -2637,7 +2666,10 @@ impl DesktopFacade {
         if batch_is_destructive(&batch) {
             return Err(DesktopError::Service(
                 float_engine::EngineServiceError::Command(
-                    float_core::CommandError::ConfirmationRequired { kind: None },
+                    float_core::CommandError::ConfirmationRequired {
+                        kind: None,
+                        unavailable_plugins: Vec::new(),
+                    },
                 )
                 .into(),
             ));

@@ -433,6 +433,32 @@ pub async fn revoke_http_grant(app: tauri::AppHandle, grant_id: String) -> Resul
     Ok(state.http_auth.revoke_grant(&grant_id))
 }
 
+/// Preserves string errors except when an edit requires explicit confirmation.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum EditIpcError {
+    /// The UI can offer approval for this exact edit.
+    Confirmation {
+        /// Human-readable compatibility message.
+        message: String,
+        /// Machine-readable code and affected plug-ins.
+        #[serde(flatten)]
+        details: crate::facade::EditConfirmationDetails,
+    },
+    /// Existing human-readable IPC failure.
+    Other(String),
+}
+
+impl EditIpcError {
+    fn from_facade(error: crate::facade::DesktopError) -> Self {
+        let message = error.to_string();
+        match error.edit_confirmation() {
+            Some(details) => Self::Confirmation { message, details },
+            None => Self::Other(message),
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn apply_batch(
     state: State<'_, Arc<DesktopRuntime>>,
@@ -440,19 +466,20 @@ pub async fn apply_batch(
     source: Option<ActionSource>,
     action_id: Option<String>,
     base_revision: Option<u64>,
-) -> Result<CommitView, String> {
+) -> Result<CommitView, EditIpcError> {
     let facade = state.facade.clone();
     run_service_call("apply_batch", move || {
-        facade
+        Ok(facade
             .apply_batch_with_metadata(
                 batch,
                 source.unwrap_or(ActionSource::Ui),
                 action_id.map(ActionId::new),
                 base_revision,
             )
-            .map_err(error_string)
+            .map_err(EditIpcError::from_facade))
     })
     .await
+    .map_err(EditIpcError::Other)?
 }
 
 /// Duplicates the selected tracks atomically and returns the normal batch commit view.
@@ -1526,11 +1553,8 @@ pub async fn undo(
         match facade.undo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
-                if !native_confirmation(
-                    &app,
-                    "Undo destructive history entry?",
-                    "This undo affects a destructive edit.",
-                ) {
+                let reason = history_confirmation_reason(&error);
+                if !native_confirmation(&app, "Undo destructive history entry?", &reason) {
                     return Ok(None);
                 }
                 editors_for_retry.flush_pending_gestures()?;
@@ -1566,11 +1590,8 @@ pub async fn redo(
         match facade.redo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
-                if !native_confirmation(
-                    &app,
-                    "Redo destructive history entry?",
-                    "This redo affects a destructive edit.",
-                ) {
+                let reason = history_confirmation_reason(&error);
+                if !native_confirmation(&app, "Redo destructive history entry?", &reason) {
                     return Ok(None);
                 }
                 editors_for_retry.flush_pending_gestures()?;
@@ -1593,12 +1614,14 @@ pub async fn confirm_destructive(
     source: Option<ActionSource>,
     action_id: Option<String>,
     base_revision: Option<u64>,
+    confirmation_reason: Option<String>,
 ) -> Result<Option<CommitView>, String> {
     let facade = state.facade.clone();
     run_service_call("confirm_destructive", move || {
-        let Some(revision) = confirm_batch(&batch, base_revision, |message| {
-            native_confirmation(&app, "Apply destructive edit?", message)
-        })?
+        let Some(revision) =
+            confirm_batch(&batch, base_revision, confirmation_reason, |message| {
+                native_confirmation(&app, "Apply destructive edit?", message)
+            })?
         else {
             return Ok(None);
         };
@@ -1619,12 +1642,16 @@ pub async fn confirm_destructive(
 fn confirm_batch(
     batch: &Batch,
     base_revision: Option<u64>,
+    confirmation_reason: Option<String>,
     confirm: impl FnOnce(&str) -> bool,
 ) -> Result<Option<u64>, String> {
     let revision = base_revision
         .ok_or_else(|| "destructive confirmation requires a target revision".to_owned())?;
     let details = serde_json::to_string_pretty(batch).map_err(error_string)?;
-    Ok(confirm(&format!("Target revision: {revision}\n\n{details}")).then_some(revision))
+    let reason = confirmation_reason
+        .map(|reason| format!("{reason}\n\n"))
+        .unwrap_or_default();
+    Ok(confirm(&format!("{reason}Target revision: {revision}\n\n{details}")).then_some(revision))
 }
 
 #[cfg(test)]
@@ -1639,18 +1666,29 @@ mod destructive_confirmation_tests {
                 clip: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
             })],
         );
-        assert!(confirm_batch(&batch, None, |_| panic!("missing revision must fail")).is_err());
+        assert!(
+            confirm_batch(&batch, None, None, |_| panic!("missing revision must fail")).is_err()
+        );
         assert_eq!(
-            confirm_batch(&batch, Some(7), |message| {
-                assert!(message.contains("Target revision: 7"));
-                assert!(message.contains("Join"));
-                assert!(message.contains("delete_clip"));
-                false
-            })
+            confirm_batch(
+                &batch,
+                Some(7),
+                Some("Lowpass state was unavailable".to_owned()),
+                |message| {
+                    assert!(message.contains("Lowpass"));
+                    assert!(message.contains("Target revision: 7"));
+                    assert!(message.contains("Join"));
+                    assert!(message.contains("delete_clip"));
+                    false
+                }
+            )
             .unwrap(),
             None
         );
-        assert_eq!(confirm_batch(&batch, Some(7), |_| true).unwrap(), Some(7));
+        assert_eq!(
+            confirm_batch(&batch, Some(7), None, |_| true).unwrap(),
+            Some(7)
+        );
     }
 }
 
@@ -1664,14 +1702,17 @@ fn native_confirmation(app: &tauri::AppHandle, title: &str, message: &str) -> bo
 }
 
 fn requires_confirmation(error: &crate::facade::DesktopError) -> bool {
-    matches!(
-        error,
-        crate::facade::DesktopError::Service(float_engine::EngineServiceThreadError::Service(
-            float_engine::EngineServiceError::Command(
-                float_core::CommandError::ConfirmationRequired { .. }
-            )
-        ))
-    )
+    error.edit_confirmation().is_some()
+}
+
+fn history_confirmation_reason(error: &crate::facade::DesktopError) -> String {
+    match error.edit_confirmation() {
+        Some(reason) if !reason.unavailable_plugins.is_empty() => format!(
+            "The current sound could not be captured for: {}. It may not be restored when reversing this move.",
+            reason.unavailable_plugins.join(", "),
+        ),
+        _ => "This history move cannot be fully reversed.".to_owned(),
+    }
 }
 
 fn error_string(error: impl std::fmt::Display) -> String {
@@ -3840,7 +3881,10 @@ mod tests {
     fn undo_redo_confirmation_retry_matches_structured_command_error() {
         let confirmation = crate::facade::DesktopError::Service(
             float_engine::EngineServiceError::Command(
-                float_core::CommandError::ConfirmationRequired { kind: None },
+                float_core::CommandError::ConfirmationRequired {
+                    kind: None,
+                    unavailable_plugins: Vec::new(),
+                },
             )
             .into(),
         );

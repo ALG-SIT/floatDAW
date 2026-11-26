@@ -717,6 +717,8 @@ export const sv: Record<MessageKey, string> = {
   "inspC.insertPosition": "Instick {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Historiken har ändrats; ångringen avbröts.",
+  "history.confirmationRequired": "Den här ändringen går inte att ångra helt.",
+  "history.pluginStateUnavailable": "Det gick inte att spara det aktuella tillståndet för: {plugins}. Om du ångrar ändringen kanske deras nuvarande ljud inte återställs.",
   "history.title": "Historik",
   "history.subtitle": "Användare och AI",
   "history.changesCount": "{count} ändringar",

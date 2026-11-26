@@ -715,6 +715,8 @@ export const zhHant: Record<MessageKey, string> = {
   "inspC.insertPosition": "插入槽 {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "歷程記錄已變更，已停止復原。",
+  "history.confirmationRequired": "此編輯無法完全復原。",
+  "history.pluginStateUnavailable": "無法取得下列外掛程式的目前狀態：{plugins}。復原編輯時可能無法還原它們目前的音色。",
   "history.title": "歷史記錄",
   "history.subtitle": "使用者與 AI",
   "history.changesCount": "{count} 項變更",

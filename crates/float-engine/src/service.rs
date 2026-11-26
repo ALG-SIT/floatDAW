@@ -51,17 +51,50 @@ struct QueuedParameterEdit {
     enabled: Vec<(InstanceId, bool)>,
 }
 
+// Protect the serialized Service from slow AU/VST3 state calls. Every
+// retiring target shares one budget, not one timeout per child.
+const RETIRING_PLUGIN_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
+
 struct StagedEditCapture {
     _guard: crate::transport::PluginStateCaptureGuard,
     control_guard: crate::runtime::PluginControlCaptureGuard,
     captured: crate::graph::ExternalPluginStateCapture,
     commit: Option<MaintenanceCommitResult>,
+    retirement: Option<RetirementCapture>,
+}
+
+struct RetirementCapture {
+    instances: Vec<InstanceId>,
+    blobs: Arc<HashMap<String, Vec<u8>>>,
+    base_revision: ProjectRevision,
 }
 
 enum CaptureProjection<'a> {
     Live,
     Recovery,
-    Retiring(&'a [InstanceId]),
+    Retiring {
+        instances: &'a [InstanceId],
+        undo: Option<bool>,
+        blobs: &'a mut HashMap<String, Vec<u8>>,
+    },
+}
+
+fn record_capture_candidates(
+    project_dir: &Path,
+    revision: ProjectRevision,
+    hashes: Vec<String>,
+) -> Result<(), float_persist::SaveError> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64;
+    float_persist::record_recovery_plugin_state_candidates(
+        project_dir,
+        revision.get(),
+        &hashes,
+        timestamp,
+    )
 }
 
 fn plugin_state_refs(
@@ -3723,7 +3756,11 @@ impl EngineService {
                 return Err(EngineServiceError::NoConfirmationTarget);
             }
             if !context.confirmed() {
-                return Err(CommandError::ConfirmationRequired { kind: None }.into());
+                return Err(CommandError::ConfirmationRequired {
+                    kind: None,
+                    unavailable_plugins: Vec::new(),
+                }
+                .into());
             }
         }
         if metadata_only {
@@ -3802,6 +3839,7 @@ impl EngineService {
             &retiring,
             context.policy().allow_destructive(),
             context.confirmed(),
+            None,
         )?;
         if capture.is_some() {
             let ApplyBatchResult::Proposed(updated) =
@@ -3818,15 +3856,13 @@ impl EngineService {
         };
         // Callback adoption stays reserved from processor selection through publication.
         let mut publication = None;
+        let compiler = self.edit_graph_compiler(capture.as_ref());
         let graph = if force_rebuild {
             publication = Some(self.runtime.begin_publication(staged_bus.project())?);
             // A failed active graph may contain a dynamic vendor latency report that
             // exceeds its delay buffers. Never adopt processors or raw runtime state
             // from that graph while preparing the recovery candidate.
-            Some(
-                self.compiler
-                    .compile(draft.project(), &self.media, self.next_generation)?,
-            )
+            Some(compiler.compile(draft.project(), &self.media, self.next_generation)?)
         } else if loop_only || (parameter_only && !may_rebuild) {
             // A mix-only edit the live graph cannot apply already sets may_rebuild.
             None
@@ -3834,7 +3870,7 @@ impl EngineService {
             let reserved =
                 publication.insert(self.runtime.begin_publication(staged_bus.project())?);
             Some(
-                self.compiler.compile_reusing(
+                compiler.compile_reusing(
                     draft.project(),
                     &self.media,
                     self.next_generation,
@@ -3868,17 +3904,21 @@ impl EngineService {
                     .map_err(EngineServiceError::from)
             })
             .transpose()?;
+        let graph_rebuilt = graph.is_some();
+        self.seal_retirement_capture(capture.as_ref(), graph.as_ref())?;
         self.bus = staged_bus;
+        if let Some(graph) = graph {
+            let publication = publication.expect("every compiled graph has a reservation");
+            self.runtime.publish_reserved(publication, graph);
+            self.next_generation = self.next_generation.saturating_add(1);
+        }
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
             .advance_commands(&gesture_epoch_commands);
         if let Some(touched) = &mut self.capture_touched_instances {
             touched.extend(capture_edits);
         }
-        if let Some(graph) = graph {
-            let publication = publication.expect("every compiled graph has a reservation");
-            self.runtime.publish_reserved(publication, graph);
-            self.next_generation = self.next_generation.saturating_add(1);
+        if graph_rebuilt {
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if loop_only {
             let region = self.bus.project().loop_region();
@@ -3997,7 +4037,7 @@ impl EngineService {
         bus: &mut CommandBus,
         instances: &[InstanceId],
     ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
-        self.stage_live_states_with_retirement(bus, instances, &[], false, false)
+        self.stage_live_states_with_retirement(bus, instances, &[], false, false, None)
     }
 
     fn retiring_external_instances(
@@ -4032,6 +4072,7 @@ impl EngineService {
         base: &mut CommandBus,
         candidate: &Project,
         rebuild_clap: bool,
+        undo: bool,
         policy: &CommandPolicy,
         confirmed: bool,
     ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
@@ -4053,6 +4094,7 @@ impl EngineService {
             &retiring,
             policy.allow_destructive(),
             confirmed,
+            Some(undo),
         )
     }
 
@@ -4063,6 +4105,7 @@ impl EngineService {
         retiring: &[InstanceId],
         allow_destructive: bool,
         confirmed: bool,
+        departure_is_undo: Option<bool>,
     ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
         // The self-CLAP profile has no native editor or direct parameter path;
         // its validated project is the authoritative program. Callers validate
@@ -4070,9 +4113,9 @@ impl EngineService {
         if instances.is_empty() || self.compiler.is_semantic_self_clap_profile() {
             return Ok(None);
         }
-        let approve_loss = || -> Result<(), EngineServiceError> {
+        let approve_loss = |unavailable: &[InstanceId]| -> Result<(), EngineServiceError> {
             if !confirmed {
-                Err(CommandError::ConfirmationRequired { kind: None }.into())
+                Err(self.capture_confirmation_required(unavailable))
             } else if !allow_destructive {
                 Err(CommandError::DestructiveNotAllowed.into())
             } else {
@@ -4081,7 +4124,7 @@ impl EngineService {
         };
         let capture_unavailable = || {
             if !retiring.is_empty() {
-                approve_loss()?;
+                approve_loss(retiring)?;
                 if instances.iter().all(|id| retiring.contains(id)) {
                     return Ok(None);
                 }
@@ -4091,8 +4134,11 @@ impl EngineService {
         let Some(project_dir) = self.compiler.project_dir() else {
             return capture_unavailable();
         };
-        let Some((guard, control_guard, mut captured)) =
-            self.runtime.capture_plugin_states_for_edit(instances)
+        let deadline =
+            (!retiring.is_empty()).then(|| Instant::now() + RETIRING_PLUGIN_CAPTURE_BUDGET);
+        let Some((guard, control_guard, mut captured)) = self
+            .runtime
+            .capture_plugin_states_for_edit(instances, deadline)
         else {
             return capture_unavailable();
         };
@@ -4101,17 +4147,33 @@ impl EngineService {
         captured
             .states
             .retain(|(id, bytes)| !retiring.contains(id) || !bytes.is_empty());
+        let mut blobs = HashMap::new();
+        let base_revision = bus.revision();
+        let projection = if retiring.is_empty() {
+            CaptureProjection::Live
+        } else {
+            CaptureProjection::Retiring {
+                instances: retiring,
+                undo: departure_is_undo,
+                blobs: &mut blobs,
+            }
+        };
         let (failed, commit, _) = Self::stage_captured_plugin_states(
             project_dir,
             &captured,
             bus,
-            CaptureProjection::Retiring(retiring),
+            projection,
             None,
             false,
             None,
         )?;
-        if retiring.iter().any(|id| failed.contains(id)) {
-            approve_loss()?;
+        let unavailable = retiring
+            .iter()
+            .copied()
+            .filter(|id| failed.contains(id))
+            .collect::<Vec<_>>();
+        if !unavailable.is_empty() {
+            approve_loss(&unavailable)?;
         }
         if instances
             .iter()
@@ -4120,11 +4182,25 @@ impl EngineService {
             // A confirmation to remove a processor must not sacrifice surviving processors.
             return Err(EngineServiceError::PluginStateCaptureRequired);
         }
+        // Approved fallback may discard an unavailable outgoing state, but only
+        // successfully captured boundaries should be fenced or acknowledged.
+        captured
+            .sandbox_boundaries
+            .retain(|boundary| !failed.contains(&boundary.instance));
         Ok(Some(StagedEditCapture {
             _guard: guard,
             control_guard,
             captured,
             commit,
+            retirement: (!retiring.is_empty()).then(|| RetirementCapture {
+                instances: retiring
+                    .iter()
+                    .copied()
+                    .filter(|id| !failed.contains(id))
+                    .collect(),
+                blobs: Arc::new(blobs),
+                base_revision,
+            }),
         }))
     }
 
@@ -4140,6 +4216,112 @@ impl EngineService {
             })
             .map(|effect| effect.id())
             .collect()
+    }
+
+    fn capture_confirmation_required(&self, unavailable: &[InstanceId]) -> EngineServiceError {
+        let label = |value: &str| {
+            value
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(120)
+                .collect::<String>()
+        };
+        let unavailable_plugins = self
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .filter(|effect| unavailable.contains(&effect.id()))
+                    .map(move |effect| {
+                        let plugin = effect
+                            .plugin_id()
+                            .id
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or_default();
+                        format!("{} ({})", label(plugin), label(track.name()))
+                    })
+            })
+            .collect();
+        CommandError::ConfirmationRequired {
+            kind: None,
+            unavailable_plugins,
+        }
+        .into()
+    }
+
+    fn edit_graph_compiler<'a>(
+        &'a self,
+        capture: Option<&StagedEditCapture>,
+    ) -> std::borrow::Cow<'a, GraphCompiler> {
+        match capture.and_then(|capture| capture.retirement.as_ref()) {
+            Some(retirement) if !retirement.blobs.is_empty() => std::borrow::Cow::Owned(
+                self.compiler
+                    .clone()
+                    .with_staged_plugin_states(Arc::clone(&retirement.blobs)),
+            ),
+            _ => std::borrow::Cow::Borrowed(&self.compiler),
+        }
+    }
+
+    fn seal_retirement_capture(
+        &self,
+        capture: Option<&StagedEditCapture>,
+        graph: Option<&CompiledGraph>,
+    ) -> Result<(), EngineServiceError> {
+        let Some(capture) = capture else {
+            return Ok(());
+        };
+        let Some(retirement) = &capture.retirement else {
+            return Ok(());
+        };
+        #[cfg(all(test, target_os = "macos"))]
+        plugin_state_transaction_tests::before_retirement_publication_for_test();
+        let verify = || -> Result<(), EngineServiceError> {
+            let unavailable = capture
+                .captured
+                .sandbox_boundaries
+                .iter()
+                .filter(|boundary| {
+                    retirement.instances.contains(&boundary.instance)
+                        && !boundary
+                            .chain
+                            .editor_capture_token_is_current(boundary.token)
+                })
+                .map(|boundary| boundary.instance)
+                .collect::<Vec<_>>();
+            if !unavailable.is_empty() {
+                return Err(self.capture_confirmation_required(&unavailable));
+            }
+            Ok(())
+        };
+        let result = (|| {
+            verify()?;
+            if !retirement.blobs.is_empty() {
+                let project_dir = self
+                    .compiler
+                    .project_dir()
+                    .expect("capture required a project directory");
+                record_capture_candidates(
+                    project_dir,
+                    retirement.base_revision,
+                    retirement.blobs.keys().cloned().collect(),
+                )?;
+                for bytes in retirement.blobs.values() {
+                    float_persist::store_plugin_state(project_dir, bytes)?;
+                }
+            }
+            verify()
+        })();
+        if result.is_err()
+            && let Some(graph) = graph
+        {
+            self.runtime.abort_graph_activation(graph);
+        }
+        result
     }
 
     fn commit_edit_capture(&mut self, capture: Option<&StagedEditCapture>) {
@@ -4464,6 +4646,7 @@ impl EngineService {
                 control_guard,
                 captured,
                 commit,
+                retirement: None,
             })
         } else {
             self.stage_live_states_for_edit(&mut candidate, &required)?
@@ -5480,6 +5663,7 @@ impl EngineService {
             candidate.project(),
             !loop_only
                 && (!mix_only || !self.runtime.can_update_mix_parameters(candidate.project())),
+            true,
             policy,
             confirmed,
         )?;
@@ -5501,7 +5685,7 @@ impl EngineService {
         } else {
             // Callback adoption stays reserved from processor selection through publication.
             let publication = self.runtime.begin_publication(base.project())?;
-            let graph = self.compiler.compile_reusing(
+            let graph = self.edit_graph_compiler(capture.as_ref()).compile_reusing(
                 candidate.project(),
                 &self.media,
                 self.next_generation,
@@ -5523,13 +5707,17 @@ impl EngineService {
                     .map_err(EngineServiceError::from)
             })
             .transpose()?;
+        let graph_rebuilt = graph.is_some();
+        self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
-        self.commit_edit_capture(capture.as_ref());
-        self.plugin_editor_epochs.advance_commands(&epoch_commands);
-        self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if let Some((publication, graph)) = graph {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
+        }
+        self.commit_edit_capture(capture.as_ref());
+        self.plugin_editor_epochs.advance_commands(&epoch_commands);
+        self.mark_capture_parameter_updates(&foreign_parameter_updates);
+        if graph_rebuilt {
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if loop_only {
             let region = self.bus.project().loop_region();
@@ -5598,6 +5786,7 @@ impl EngineService {
             candidate.project(),
             !loop_only
                 && (!mix_only || !self.runtime.can_update_mix_parameters(candidate.project())),
+            false,
             policy,
             confirmed,
         )?;
@@ -5619,7 +5808,7 @@ impl EngineService {
         } else {
             // Callback adoption stays reserved from processor selection through publication.
             let publication = self.runtime.begin_publication(base.project())?;
-            let graph = self.compiler.compile_reusing(
+            let graph = self.edit_graph_compiler(capture.as_ref()).compile_reusing(
                 candidate.project(),
                 &self.media,
                 self.next_generation,
@@ -5641,13 +5830,17 @@ impl EngineService {
                     .map_err(EngineServiceError::from)
             })
             .transpose()?;
+        let graph_rebuilt = graph.is_some();
+        self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
-        self.commit_edit_capture(capture.as_ref());
-        self.plugin_editor_epochs.advance_commands(&epoch_commands);
-        self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if let Some((publication, graph)) = graph {
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
+        }
+        self.commit_edit_capture(capture.as_ref());
+        self.plugin_editor_epochs.advance_commands(&epoch_commands);
+        self.mark_capture_parameter_updates(&foreign_parameter_updates);
+        if graph_rebuilt {
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if loop_only {
             let region = self.bus.project().loop_region();
@@ -6080,7 +6273,7 @@ impl EngineService {
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
         bus: &mut CommandBus,
-        projection: CaptureProjection<'_>,
+        mut projection: CaptureProjection<'_>,
         context: Option<ApplyContext>,
         update_runtime: bool,
         mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
@@ -6132,28 +6325,20 @@ impl EngineService {
         // Record candidate hashes before writing any blob. If a later blob or
         // autosave write fails, GC can still reclaim the unreferenced payload
         // after the normal grace period and a later committed save.
-        let candidate_hashes = captured
-            .states
-            .iter()
-            .map(|(_, bytes)| blake3::hash(bytes).to_hex().to_string())
-            .collect::<Vec<_>>();
-        let mut recovery_candidates_recorded = candidate_hashes.is_empty();
-        if !candidate_hashes.is_empty() {
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .min(i64::MAX as u64) as i64;
-            recovery_candidates_recorded = float_persist::record_recovery_plugin_state_candidates(
-                project_dir,
-                bus.revision().get(),
-                &candidate_hashes,
-                timestamp,
-            )
-            .is_ok();
-            if !recovery_candidates_recorded {
-                failed_instances.extend(captured.states.iter().map(|(instance, _)| *instance));
-            }
+        let recovery_candidates_recorded =
+            if matches!(&projection, CaptureProjection::Retiring { .. }) {
+                // Editing must validate every target before recording anything.
+                true
+            } else {
+                let candidate_hashes = captured
+                    .states
+                    .iter()
+                    .map(|(_, bytes)| blake3::hash(bytes).to_hex().to_string())
+                    .collect();
+                record_capture_candidates(project_dir, bus.revision(), candidate_hashes).is_ok()
+            };
+        if !recovery_candidates_recorded {
+            failed_instances.extend(captured.states.iter().map(|(instance, _)| *instance));
         }
 
         let mut commands = Vec::new();
@@ -6191,8 +6376,12 @@ impl EngineService {
             let has_overrides = committed_effect.is_some_and(|effect| !effect.params().is_empty());
             let editor_authoritative =
                 boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
-            let retiring =
-                matches!(projection, CaptureProjection::Retiring(ids) if ids.contains(&instance));
+            let retiring = matches!(&projection, CaptureProjection::Retiring { instances, .. } if instances.contains(&instance));
+            let departure = retiring
+                && matches!(
+                    &projection,
+                    CaptureProjection::Retiring { undo: Some(_), .. }
+                );
             let authoritative = editor_authoritative || hosted_snapshot;
             let committed_hash = committed_effect
                 .and_then(|effect| effect.state_ref())
@@ -6216,33 +6405,47 @@ impl EngineService {
                             && !boundary.chain.editor_was_opened())
                 })
             {
-                // For a retiring processor a skipped, different blob is not a
-                // proven rollback. Retain the prior reference and require consent.
-                if retiring
-                    && !committed_hash
-                        .as_ref()
-                        .is_some_and(|hash| blake3::hash(bytes).to_hex().as_str() == hash)
-                {
-                    failed_instances.push(instance);
+                if retiring {
+                    // A matching saved state proves the rollback despite the
+                    // reflected-state guard. Carry it across this endpoint,
+                    // preserving the overrides on the currently loaded side.
+                    match committed_hash {
+                        Some(hash) if blake3::hash(bytes).to_hex().as_str() == hash => {
+                            if departure {
+                                commands.push(Command::LoadPluginPreset(LoadPluginPreset {
+                                    instance,
+                                    preset_ref: hash,
+                                    clear_parameter_overrides: false,
+                                }));
+                            }
+                        }
+                        _ => failed_instances.push(instance),
+                    }
                 }
                 continue;
             }
             // A snapshot of the processor that is about to leave must restore the
             // captured state, not replay older overrides on top of that state.
             let authoritative = authoritative || retiring;
-            let state_ref = match float_persist::store_plugin_state(project_dir, bytes) {
-                Ok(state_ref) => state_ref,
-                Err(_) => {
-                    // Blob storage failure must not discard arrangement recovery.
-                    // Retain this instance's previous reference and report incomplete.
-                    failed_instances.push(instance);
-                    continue;
+            let state_ref = if let CaptureProjection::Retiring { blobs, .. } = &mut projection {
+                let hash = blake3::hash(bytes).to_hex().to_string();
+                blobs.entry(hash.clone()).or_insert_with(|| bytes.clone());
+                float_core::StateBlobRef { hash }
+            } else {
+                match float_persist::store_plugin_state(project_dir, bytes) {
+                    Ok(state_ref) => state_ref,
+                    Err(_) => {
+                        // Blob storage failure must not discard arrangement recovery.
+                        failed_instances.push(instance);
+                        continue;
+                    }
                 }
             };
             if let Some(stored) = stored.as_deref_mut() {
                 stored.push((instance, state_ref.clone(), bytes.clone()));
             }
-            if committed_hash.as_deref() == Some(state_ref.hash.as_str())
+            if !departure
+                && committed_hash.as_deref() == Some(state_ref.hash.as_str())
                 && !editor_authoritative
                 && !(hosted_snapshot && has_overrides)
             {
@@ -6280,10 +6483,17 @@ impl EngineService {
                 .with_source(ActionSource::Ui)
                 .with_action_id(ActionId::new("persistence.capture_plugin_state"))
         });
-        let result = bus.apply_plugin_state_maintenance(
-            Batch::new("Capture live plug-in state", commands),
-            context,
-        )?;
+        let batch = Batch::new("Capture live plug-in state", commands);
+        let result = match projection {
+            CaptureProjection::Retiring {
+                instances,
+                undo: Some(undo),
+                ..
+            } => bus.apply_history_departure_plugin_state_maintenance(
+                batch, context, undo, instances,
+            )?,
+            _ => bus.apply_plugin_state_maintenance(batch, context)?,
+        };
         // The children now reflect the blobs their captures were stored as.
         for (chain, hash) in reflected_updates {
             chain.set_reflected_state(Some(hash));
@@ -9460,7 +9670,8 @@ mod offline_graph_cache_tests {
             service.undo_at_revision(approved_revision, policy.clone(), false),
             Err(EngineServiceThreadError::Service(
                 EngineServiceError::Command(CommandError::ConfirmationRequired {
-                    kind: Some(float_core::CommandKind::DeleteTrack)
+                    kind: Some(float_core::CommandKind::DeleteTrack),
+                    ..
                 })
             ))
         ));
@@ -9503,7 +9714,8 @@ mod offline_graph_cache_tests {
             service.redo_at_revision(approved_redo_revision, policy.clone(), false),
             Err(EngineServiceThreadError::Service(
                 EngineServiceError::Command(CommandError::ConfirmationRequired {
-                    kind: Some(float_core::CommandKind::DeleteTrack)
+                    kind: Some(float_core::CommandKind::DeleteTrack),
+                    ..
                 })
             ))
         ));
@@ -16123,6 +16335,421 @@ mod plugin_state_transaction_tests {
         let service =
             EngineService::new_with_project_dir(bus, PlaybackMedia::new(), 64, dir.path()).unwrap();
         (service, dir)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review2_undo_then_redo_restores_captured_preset_batch_endpoint() {
+        let (fixture, dir) = reversible_au_fixture();
+        let original = fixture.project();
+        let preset_ref = original.tracks()[0].chain()[0]
+            .state_ref()
+            .unwrap()
+            .hash
+            .clone();
+        let empty = Track::from_parts(
+            tid(1),
+            TrackKind::Audio,
+            "AU",
+            vec![],
+            vec![],
+            vec![],
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            original.meta().clone(),
+            vec![empty],
+            MixerState::default(),
+            vec![],
+        )
+        .unwrap();
+        fixture.shutdown().unwrap();
+        let mut service = EngineService::new_with_project_dir(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            64,
+            dir.path(),
+        )
+        .unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Insert and load",
+                    vec![
+                        Command::InsertEffect(float_core::InsertEffect {
+                            track: tid(1),
+                            instance: iid(10),
+                            plugin_id: "au:aufx:lpas:appl".into(),
+                            at: 0,
+                        }),
+                        Command::LoadPluginPreset(LoadPluginPreset {
+                            instance: iid(10),
+                            preset_ref,
+                            clear_parameter_overrides: false,
+                        }),
+                    ],
+                ),
+                context(),
+            )
+            .unwrap();
+        let old = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert_eq!(old.read_parameter(0).unwrap(), 500.0);
+        change_opaque_au_state(&old, 2400.0);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service.undo(&policy, false).unwrap();
+        assert!(service.project().tracks()[0].chain().is_empty());
+        service.redo(&policy, false).unwrap();
+        let restored = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert!(!old.same_processor(&restored));
+        assert_eq!(restored.read_parameter(0).unwrap(), 2400.0);
+        drop((old, restored));
+        service.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review2_redo_then_undo_restores_captured_preset_batch_endpoint() {
+        let (mut service, _dir) = reversible_au_fixture();
+        let preset_ref = service.project().tracks()[0].chain()[0]
+            .state_ref()
+            .unwrap()
+            .hash
+            .clone();
+        let mut batch = remove_live_effect();
+        batch.commands.insert(
+            0,
+            Command::LoadPluginPreset(LoadPluginPreset {
+                instance: iid(10),
+                preset_ref,
+                clear_parameter_overrides: false,
+            }),
+        );
+        service.apply_batch(batch, context()).unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service.undo(&policy, false).unwrap();
+        let old = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert_eq!(old.read_parameter(0).unwrap(), 500.0);
+        change_opaque_au_state(&old, 3600.0);
+        service.redo(&policy, false).unwrap();
+        assert!(service.project().tracks()[0].chain().is_empty());
+        service.undo(&policy, false).unwrap();
+        let restored = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert!(!old.same_processor(&restored));
+        assert_eq!(restored.read_parameter(0).unwrap(), 3600.0);
+        // The neighboring pure preset entry is not the outgoing endpoint.
+        let preset = service.bus.history()[0].undo_strategy();
+        let float_core::UndoStrategy::Snapshot { after, .. } = preset else {
+            panic!("expected snapshot")
+        };
+        assert_ne!(
+            after.project().tracks()[0].chain()[0].state_ref(),
+            service.project().tracks()[0].chain()[0].state_ref()
+        );
+        drop((old, restored));
+        service.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review2_adjacent_departure_endpoints_can_have_different_captured_hashes() {
+        let (mut service, _dir) = reversible_au_fixture();
+        let instance = iid(20);
+        let load = Command::LoadPluginPreset(LoadPluginPreset {
+            instance,
+            preset_ref: service.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash
+                .clone(),
+            clear_parameter_overrides: false,
+        });
+        service
+            .apply_batch(
+                Batch::new(
+                    "Insert and load",
+                    vec![
+                        Command::InsertEffect(float_core::InsertEffect {
+                            track: tid(1),
+                            instance,
+                            plugin_id: "au:aufx:lpas:appl".into(),
+                            at: 1,
+                        }),
+                        load.clone(),
+                    ],
+                ),
+                context(),
+            )
+            .unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Load and remove",
+                    vec![
+                        load,
+                        Command::RemoveEffect(float_core::RemoveEffect {
+                            track: tid(1),
+                            instance,
+                        }),
+                    ],
+                ),
+                context(),
+            )
+            .unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service.undo(&policy, false).unwrap();
+        {
+            let editor = service.runtime.native_plugin_editor(instance).unwrap();
+            assert_eq!(editor.read_parameter(0).unwrap(), 500.0);
+            change_opaque_au_state(&editor, 2400.0);
+        }
+        service.undo(&policy, false).unwrap();
+        service.redo(&policy, false).unwrap();
+        {
+            let editor = service.runtime.native_plugin_editor(instance).unwrap();
+            assert_eq!(editor.read_parameter(0).unwrap(), 2400.0);
+            change_opaque_au_state(&editor, 3600.0);
+        }
+        service.redo(&policy, false).unwrap();
+        service.undo(&policy, false).unwrap();
+        assert_eq!(
+            service
+                .runtime
+                .native_plugin_editor(instance)
+                .unwrap()
+                .read_parameter(0)
+                .unwrap(),
+            3600.0
+        );
+        service.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn recovery_blob_files(root: &Path) -> (Vec<std::ffi::OsString>, Option<Vec<u8>>) {
+        let mut names = std::fs::read_dir(root.join(float_persist::PLUGIN_STATE_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        let candidate_path = root.join(float_persist::RECOVERY_GC_CANDIDATES);
+        let ledger = match std::fs::read(candidate_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{error}"),
+        };
+        (names, ledger)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review2_partial_capture_leaves_blobs_and_gc_ledger_unchanged() {
+        let (mut service, dir) = reversible_au_fixture();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Second AU",
+                    vec![Command::InsertEffect(float_core::InsertEffect {
+                        track: tid(1),
+                        instance: iid(20),
+                        plugin_id: "au:aufx:lpas:appl".into(),
+                        at: 1,
+                    })],
+                ),
+                context(),
+            )
+            .unwrap();
+        let first = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        let second = service.runtime.native_plugin_editor(iid(20)).unwrap();
+        change_opaque_au_state(&first, 2400.0);
+        second.chain.mark_editor_capture_uncertain();
+        let (states, failed) = {
+            let (guard, control, captured) = service
+                .runtime
+                .capture_plugin_states_for_edit(&[iid(10), iid(20)], None)
+                .unwrap();
+            drop((guard, control));
+            (captured.states, captured.failed_instances)
+        };
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].0, iid(10));
+        assert_eq!(failed, vec![iid(20)]);
+        let before = recovery_blob_files(dir.path());
+        assert!(!before.0.contains(&std::ffi::OsString::from(
+            blake3::hash(&states[0].1).to_hex().as_str()
+        )));
+        let snapshot = service.snapshot();
+        let error = service
+            .apply_batch(
+                Batch::new(
+                    "Remove both AUs",
+                    vec![Command::DeleteTrack(float_core::DeleteTrack {
+                        track: tid(1),
+                    })],
+                ),
+                context().with_confirmation(false),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineServiceError::Command(CommandError::ConfirmationRequired { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(service.project(), snapshot.project());
+        assert_eq!(service.revision(), snapshot.revision());
+        assert_eq!(
+            service.snapshot().graph_generation(),
+            snapshot.graph_generation()
+        );
+        assert_eq!(recovery_blob_files(dir.path()), before);
+        drop((first, second));
+        service.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        static BEFORE_RETIREMENT_PUBLICATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn before_retirement_publication_for_test() {
+        if let Some(hook) = BEFORE_RETIREMENT_PUBLICATION.take() {
+            hook();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review2_editor_change_before_publication_requires_confirmation() {
+        let (mut service, dir) = reversible_au_fixture();
+        let editor = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        change_opaque_au_state(&editor, 2400.0);
+        let before = service.snapshot();
+        let files_before = recovery_blob_files(dir.path());
+        let edited = editor.clone();
+        BEFORE_RETIREMENT_PUBLICATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let before = edited.chain.editor_capture_token().unwrap();
+                change_opaque_au_state(&edited, 3600.0);
+                // Settle a new editor generation without leaving the token uncertain.
+                edited.chain.mark_editor_capture_uncertain();
+                assert!(edited.chain.acknowledge_editor_external_state_change(0));
+                assert!(edited.chain.editor_capture_token().is_some());
+                assert!(!edited.chain.editor_capture_token_is_current(before));
+            }));
+        });
+        let result = service.apply_batch(remove_live_effect(), context().with_confirmation(false));
+        assert!(
+            matches!(
+                result,
+                Err(EngineServiceError::Command(
+                    CommandError::ConfirmationRequired { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(service.revision(), before.revision());
+        assert_eq!(service.project(), before.project());
+        assert_eq!(
+            service.snapshot().graph_generation(),
+            before.graph_generation()
+        );
+        assert_eq!(recovery_blob_files(dir.path()), files_before);
+        assert!(
+            BEFORE_RETIREMENT_PUBLICATION.with(|hook| hook.borrow().is_none()),
+            "must reach the publication fence"
+        );
+        assert!(
+            service
+                .runtime
+                .native_plugin_editor(iid(10))
+                .unwrap()
+                .same_processor(&editor)
+        );
+        drop(editor);
+        service.shutdown().unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", feature = "test-activation-publisher"))]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review2_slow_child_cannot_stall_edit_or_snapshot_past_deadline() {
+        use std::process::Command as Process;
+        let (engine, _dir) = reversible_au_fixture();
+        let editor = engine.runtime.native_plugin_editor(iid(10)).unwrap();
+        let pid = editor.chain.child_pid_for_test().to_string();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let before = service.snapshot().unwrap();
+        assert!(
+            Process::new("/bin/kill")
+                .args(["-STOP", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Independently resume the fixture, including on the old unbounded path.
+        let resume = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3500));
+            assert!(
+                Process::new("/bin/kill")
+                    .args(["-CONT", &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        });
+        let started = Instant::now();
+        let (reply, result) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Apply {
+                batch: remove_live_effect(),
+                context: context().with_confirmation(false),
+                response: reply,
+            })
+            .unwrap();
+        let snapshot = service.snapshot().unwrap();
+        let outcome = result.recv_timeout(Duration::from_secs(1)).unwrap();
+        let elapsed = started.elapsed();
+        resume.join().unwrap();
+        if elapsed < Duration::from_millis(2900) {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match editor.read_parameter(0) {
+                    Ok(value) => {
+                        assert_eq!(value, 500.0);
+                        break;
+                    }
+                    Err(error) => assert!(
+                        Instant::now() < deadline,
+                        "late reply was not drained: {error}"
+                    ),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        drop((rt, editor));
+        service.shutdown().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(2900),
+            "edit and snapshot took {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(EngineServiceError::Command(
+                    CommandError::ConfirmationRequired { .. }
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(snapshot.revision(), before.revision());
+        assert_eq!(snapshot.graph_generation(), before.graph_generation());
     }
 
     #[cfg(target_os = "macos")]

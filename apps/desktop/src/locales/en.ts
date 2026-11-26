@@ -879,6 +879,8 @@ export const en = {
   "inspC.insertPosition": "Insert {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "History changed; stopped undoing.",
+  "history.confirmationRequired": "This edit cannot be fully undone.",
+  "history.pluginStateUnavailable": "The current state could not be captured for: {plugins}. Undo may not restore their current sound.",
   "history.title": "History",
   "history.subtitle": "User and AI",
   "history.changesCount": "{count} changes",

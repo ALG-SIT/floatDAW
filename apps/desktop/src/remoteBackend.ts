@@ -1,3 +1,4 @@
+import { editConfirmationRequired } from "./editConfirmation";
 import type { FloatAutomationApi } from "./automationTypes";
 
 declare global {
@@ -268,7 +269,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
       if ("error" in obj && obj.error) {
         const errObj = obj.error as { message?: string } | string;
         const msg = typeof errObj === "object" && errObj.message ? errObj.message : String(errObj);
-        throw new Error(msg);
+        throw Object.assign(new Error(msg), editConfirmationRequired(errObj));
       }
       if ("result" in obj) {
         return obj.result;
@@ -359,6 +360,9 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           throw new Error("Duplicate tracks requires a valid target revision");
         }
       }
+      // This bridge command represents the Draft card’s explicit Adopt click,
+      // just like the native handler. The raw automation RPC still defaults to no.
+      if (cmd === "adopt_draft") converted.approve = true;
       let body = JSON.stringify(converted);
       if (cmd === "undo" || cmd === "redo") {
         // Snapshot caller data before the read, and never refresh the target after a decision.
@@ -377,8 +381,11 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         try {
           return await invokeRpc(cmd, unapproved);
         } catch (error) {
-          if (!(error instanceof Error) || !error.message.startsWith("confirmation is required for ")) throw error;
-          if (!browserApproval(`Apply destructive ${cmd}?\nTarget revision: ${revision}\nAction: ${cmd} the history entry at this revision`)) return null;
+          const confirmation = editConfirmationRequired(error);
+          if (!confirmation) throw error;
+          const plugins = confirmation.unavailable_plugins;
+          const reason = plugins.length > 0 ? `\nCurrent sound could not be captured: ${plugins.join(", ")}` : "";
+          if (!browserApproval(`Apply destructive ${cmd}?${reason}\nTarget revision: ${revision}\nAction: ${cmd} the history entry at this revision`)) return null;
           return invokeRpc(cmd, approved);
         }
       }
@@ -392,8 +399,10 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           throw new Error("Destructive approval requires an exact batch");
         }
         // Serialize before asking: caller mutations during the decision cannot replace its scope.
-        body = JSON.stringify({ ...converted, approve: true });
-        const message = `Apply destructive edit?\nTarget revision: ${revision}\nBatch label: ${JSON.stringify(batch.label)}\nActions:\n${JSON.stringify(batch.commands, null, 2)}`;
+        const { confirmation_reason: confirmationReason, ...scope } = converted;
+        const reason = typeof confirmationReason === "string" ? `\n${confirmationReason}` : "";
+        body = JSON.stringify({ ...scope, approve: true });
+        const message = `Apply destructive edit?${reason}\nTarget revision: ${revision}\nBatch label: ${JSON.stringify(batch.label)}\nActions:\n${JSON.stringify(batch.commands, null, 2)}`;
         if (!browserApproval(message)) return null;
       }
       // A release may be sent while the page closes, so it must outlive it.

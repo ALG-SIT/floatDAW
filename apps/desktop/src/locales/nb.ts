@@ -721,6 +721,8 @@ export const nb: Record<MessageKey, string> = {
   "inspC.insertPosition": "Innstikk {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Historikken ble endret; angring stoppet.",
+  "history.confirmationRequired": "Denne endringen kan ikke angres fullstendig.",
+  "history.pluginStateUnavailable": "Gjeldende tilstand kunne ikke lagres for disse programtilleggene: {plugins}. Angre gjenoppretter kanskje ikke lyden de har nå.",
   "history.title": "Historikk",
   "history.subtitle": "Bruker og AI",
   "history.changesCount": "{count} endringer",

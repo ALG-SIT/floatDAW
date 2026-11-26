@@ -721,6 +721,8 @@ export const it: Record<MessageKey, string> = {
   "inspC.insertPosition": "Inserto {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "Cronologia modificata; annullamento interrotto.",
+  "history.confirmationRequired": "Questa modifica non può essere annullata completamente.",
+  "history.pluginStateUnavailable": "Non è stato possibile acquisire lo stato attuale di questi plug-in: {plugins}. Annullare la modifica potrebbe non ripristinarne il suono attuale.",
   "history.title": "Cronologia",
   "history.subtitle": "Utente e IA",
   "history.changesCount": "{count} modifiche",

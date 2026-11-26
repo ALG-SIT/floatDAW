@@ -637,6 +637,27 @@ impl CommandBus {
         batch: Batch,
         context: ApplyContext,
     ) -> Result<MaintenanceCommitResult, CommandError> {
+        self.apply_plugin_state_maintenance_inner(batch, context, None)
+    }
+
+    /// Captures retiring processors on the history endpoint the next move leaves.
+    /// Other instances retain the normal save-maintenance rebase semantics.
+    pub fn apply_history_departure_plugin_state_maintenance(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+        undo: bool,
+        retiring: &[crate::InstanceId],
+    ) -> Result<MaintenanceCommitResult, CommandError> {
+        self.apply_plugin_state_maintenance_inner(batch, context, Some((undo, retiring)))
+    }
+
+    fn apply_plugin_state_maintenance_inner(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+        departure: Option<(bool, &[crate::InstanceId])>,
+    ) -> Result<MaintenanceCommitResult, CommandError> {
         if context.mode != ApplyMode::Execute {
             return Err(CommandError::ExecuteNotAllowed);
         }
@@ -697,7 +718,8 @@ impl CommandBus {
                     .state_ref()?
                     .hash
                     .clone();
-                (old_hash.as_deref() != Some(new_hash.as_str())
+                (departure.is_some_and(|(_, retiring)| retiring.contains(&instance))
+                    || old_hash.as_deref() != Some(new_hash.as_str())
                     || clear_parameter_overrides && !previous_effect.params().is_empty())
                 .then_some((
                     instance,
@@ -737,6 +759,25 @@ impl CommandBus {
         );
 
         for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {
+            if let Some((undo, retiring)) = departure
+                && retiring.contains(&instance)
+            {
+                let endpoint = if undo {
+                    self.history_cursor.checked_sub(1)
+                } else {
+                    Some(self.history_cursor).filter(|&index| index < self.history.len())
+                };
+                if let Some(index) = endpoint {
+                    Arc::make_mut(&mut self.history)[index].rebase_departure_plugin_state_ref(
+                        undo,
+                        instance,
+                        &identity,
+                        &new_hash,
+                        clear_parameter_overrides,
+                    );
+                }
+                continue;
+            }
             let is_explicit_boundary = |entry: &HistoryEntry| {
                 entry.forward_commands().iter().any(|command| {
                     // Each command-authored plug-in edit owns exact before/after
@@ -1176,6 +1217,7 @@ fn check_permission_for_kinds(
     if !confirmed && required_kind.is_some() {
         return Err(CommandError::ConfirmationRequired {
             kind: required_kind,
+            unavailable_plugins: Vec::new(),
         });
     }
     Ok(())
@@ -1659,14 +1701,16 @@ mod plugin_capture_history_tests {
         assert!(matches!(
             bus.undo(&policy, false),
             Err(CommandError::ConfirmationRequired {
-                kind: Some(CommandKind::SetTrackParam)
+                kind: Some(CommandKind::SetTrackParam),
+                ..
             })
         ));
         bus.undo(&policy, true).unwrap();
         assert!(matches!(
             bus.redo(&policy, false),
             Err(CommandError::ConfirmationRequired {
-                kind: Some(CommandKind::SetTrackParam)
+                kind: Some(CommandKind::SetTrackParam),
+                ..
             })
         ));
         bus.redo(&policy, true).unwrap();
@@ -2781,7 +2825,8 @@ mod plugin_capture_history_tests {
         assert!(matches!(
             bus.undo(&custom, false),
             Err(CommandError::ConfirmationRequired {
-                kind: Some(CommandKind::DeleteTrack)
+                kind: Some(CommandKind::DeleteTrack),
+                ..
             })
         ));
         assert_eq!(bus.project(), &project_before);

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(feature = "vst3-child", feature = "au-child"))]
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1963,6 +1963,8 @@ pub struct SandboxGainChain {
     control_tx: Mutex<Option<std::sync::mpsc::SyncSender<(String, Duration)>>>,
     control_rx: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
     control_request_lock: Mutex<()>,
+    edit_state_tx: Option<std::sync::mpsc::SyncSender<EditStateSaveRequest>>,
+    edit_state_in_flight: Arc<AtomicBool>,
 }
 
 #[cfg(any(test, feature = "test-activation-publisher"))]
@@ -2238,10 +2240,74 @@ fn rebase_pending_parameter_events(transport: &SandboxTransport, sequence: u64) 
     true
 }
 
+struct EditStateSaveReservation(Arc<AtomicBool>);
+
+impl Drop for EditStateSaveReservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct EditStateSaveRequest {
+    deadline: Instant,
+    result: std::sync::mpsc::SyncSender<Result<Vec<u8>, SandboxError>>,
+    reservation: EditStateSaveReservation,
+}
+
+// The broker owns the private directory even when the edit times out. A late
+// child cannot recreate the directory or satisfy a later control command.
+struct EditStateScratch(PathBuf);
+
+impl Drop for EditStateScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// None means pipe synchronization was lost and the broker must stop.
+fn broker_save_edit_state(
+    stdin: &mut ChildStdin,
+    responses: &std::sync::mpsc::Receiver<String>,
+    recovery_generation: &AtomicU64,
+    deadline: Instant,
+) -> Option<Result<Vec<u8>, SandboxError>> {
+    if Instant::now() >= deadline {
+        return Some(Err(SandboxError::Unhealthy));
+    }
+    let directory = std::env::temp_dir().join(format!("float-edit-state-{}", uuid::Uuid::new_v4()));
+    if let Err(error) = std::fs::create_dir(&directory) {
+        return Some(Err(error.into()));
+    }
+    let scratch = EditStateScratch(directory);
+    let path = scratch.0.join("state.bin");
+    if Instant::now() >= deadline {
+        return Some(Err(SandboxError::Unhealthy));
+    }
+    writeln!(stdin, "save {}", path.display()).ok()?;
+    stdin.flush().ok()?;
+    // Drain even after the editing caller stops waiting. Do not reduce the
+    // vendor's normal deadline or kill the still-live processor on edit timeout.
+    let drain_deadline = Instant::now() + SANDBOX_STATE_TIMEOUT;
+    loop {
+        let remaining = drain_deadline.checked_duration_since(Instant::now())?;
+        let response = responses.recv_timeout(remaining).ok()?;
+        if response.is_empty()
+            || is_replayed_continuity_ack(&response, recovery_generation.load(Ordering::Acquire))
+        {
+            continue;
+        }
+        if Instant::now() >= deadline || plugin_state_response_category(response.trim()) != "ok" {
+            return Some(Err(SandboxError::Unhealthy));
+        }
+        return Some(std::fs::read(&path).map_err(SandboxError::from));
+    }
+}
+
 struct ControlBrokerContext {
     stdin: ChildStdin,
     responses_from_child: std::sync::mpsc::Receiver<String>,
     requests: std::sync::mpsc::Receiver<(String, Duration)>,
+    edit_state_requests: std::sync::mpsc::Receiver<EditStateSaveRequest>,
     responses: std::sync::mpsc::SyncSender<String>,
     transport: Arc<SandboxTransport>,
     submission_gate: Arc<AtomicUsize>,
@@ -2259,6 +2325,7 @@ fn control_broker(context: ControlBrokerContext) {
         mut stdin,
         responses_from_child,
         requests,
+        edit_state_requests,
         responses,
         transport,
         submission_gate,
@@ -2489,6 +2556,24 @@ fn control_broker(context: ControlBrokerContext) {
                     }
                 }
             }
+        }
+        if let Ok(request) = edit_state_requests.try_recv() {
+            let EditStateSaveRequest {
+                deadline,
+                result,
+                reservation,
+            } = request;
+            let Some(saved) = broker_save_edit_state(
+                &mut stdin,
+                &responses_from_child,
+                &recovery_generation,
+                deadline,
+            ) else {
+                transport.health().store(HEALTH_CRASHED, Ordering::Release);
+                break;
+            };
+            drop(reservation);
+            let _ = result.send(saved);
         }
         let (command, timeout) = match requests.recv_timeout(Duration::from_millis(10)) {
             Ok(command) => command,
@@ -3503,7 +3588,7 @@ impl SandboxGainChain {
         let strict_receipt_certificate = Arc::new(StrictReceiptCertificate::new());
         let input_sequence = Arc::new(AtomicU64::new(0));
         let cross_process = child.is_some();
-        let (control_tx, control_rx) = match (stdin, stdout) {
+        let (control_tx, control_rx, edit_state_tx) = match (stdin, stdout) {
             (Some(stdin), Some(stdout)) => {
                 // Keep the sole stdout reader off the broker's control path. A
                 // bounded channel lets recovery ACK waits time out without
@@ -3520,6 +3605,7 @@ impl SandboxGainChain {
                 });
                 let (request_tx, request_rx) = std::sync::mpsc::sync_channel(1);
                 let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+                let (edit_state_tx, edit_state_rx) = std::sync::mpsc::sync_channel(1);
                 std::thread::spawn({
                     let transport = Arc::clone(&transport);
                     let submission_gate = Arc::clone(&submission_gate);
@@ -3535,6 +3621,7 @@ impl SandboxGainChain {
                             stdin,
                             responses_from_child: child_response_rx,
                             requests: request_rx,
+                            edit_state_requests: edit_state_rx,
                             responses: response_tx,
                             transport,
                             submission_gate,
@@ -3548,9 +3635,9 @@ impl SandboxGainChain {
                         })
                     }
                 });
-                (Some(request_tx), Some(response_rx))
+                (Some(request_tx), Some(response_rx), Some(edit_state_tx))
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
         Self {
             latency_samples: ready.latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
@@ -3613,6 +3700,8 @@ impl SandboxGainChain {
             control_tx: Mutex::new(control_tx),
             control_rx: Mutex::new(control_rx),
             control_request_lock: Mutex::new(()),
+            edit_state_tx,
+            edit_state_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3782,6 +3871,9 @@ impl SandboxGainChain {
                 .lock()
                 .map_err(|_| SandboxError::SharedMemory("control lock poisoned".to_owned()))?
         };
+        if self.edit_state_in_flight.load(Ordering::Acquire) {
+            return Err(SandboxError::Unhealthy);
+        }
         let tx = self
             .control_tx
             .lock()
@@ -3944,6 +4036,38 @@ impl SandboxGainChain {
         self.last_block_valid.store(false, Ordering::Release);
         self.last_block_frames.store(0, Ordering::Release);
         Ok(())
+    }
+
+    /// Captures state for a reversible structural edit with a caller-owned
+    /// deadline. A late reply is drained by the existing sandbox broker.
+    pub fn save_state_for_edit(&self, deadline: Instant) -> Result<Vec<u8>, SandboxError> {
+        self.transport.require_certain_parameter_controls()?;
+        if !self.cross_process {
+            return Ok(Vec::new());
+        }
+        let Some(tx) = self.edit_state_tx.as_ref() else {
+            return Err(SandboxError::Unhealthy);
+        };
+        let _request = self
+            .control_request_lock
+            .try_lock()
+            .map_err(|_| SandboxError::Unhealthy)?;
+        if Instant::now() >= deadline || self.edit_state_in_flight.swap(true, Ordering::AcqRel) {
+            return Err(SandboxError::Unhealthy);
+        }
+        let (result, reply) = std::sync::mpsc::sync_channel(1);
+        tx.try_send(EditStateSaveRequest {
+            deadline,
+            result,
+            reservation: EditStateSaveReservation(Arc::clone(&self.edit_state_in_flight)),
+        })
+        .map_err(|_| SandboxError::Unhealthy)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let bytes = reply
+            .recv_timeout(remaining)
+            .map_err(|_| SandboxError::Unhealthy)??;
+        self.transport.require_certain_parameter_controls()?;
+        Ok(bytes)
     }
 
     /// Saves the VST3 plug-in state from the child process.
@@ -4597,7 +4721,15 @@ impl SandboxGainChain {
     /// state capture. The caller must already exclude audio callbacks; this is
     /// control-thread only and never relaxes the receipt or editor checks.
     pub fn editor_capture_token_after_settlement(&self) -> Option<SandboxEditorCaptureToken> {
-        let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
+        self.editor_capture_token_before(Instant::now() + SANDBOX_HEARTBEAT_DEADLINE)
+    }
+
+    /// Settles the final DSP receipt without extending the caller's deadline.
+    pub fn editor_capture_token_before(
+        &self,
+        deadline: Instant,
+    ) -> Option<SandboxEditorCaptureToken> {
+        let deadline = deadline.min(Instant::now() + SANDBOX_HEARTBEAT_DEADLINE);
         while self.settled_control_input_sequence().is_none() {
             if self.recovery_pending()
                 || !matches!(
@@ -14635,6 +14767,7 @@ mod control_broker_timeout_tests {
                     stdin,
                     responses_from_child: child_response_rx,
                     requests: request_rx,
+                    edit_state_requests: mpsc::sync_channel(1).1,
                     responses: response_tx,
                     transport: Arc::clone(&chain.transport),
                     submission_gate: Arc::new(AtomicUsize::new(0)),

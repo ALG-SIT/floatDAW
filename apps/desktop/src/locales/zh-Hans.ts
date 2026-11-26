@@ -715,6 +715,8 @@ export const zhHans: Record<MessageKey, string> = {
   "inspC.insertPosition": "插入槽 {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "历史记录已更改，已停止撤销。",
+  "history.confirmationRequired": "此编辑无法完全撤销。",
+  "history.pluginStateUnavailable": "无法获取以下插件的当前状态：{plugins}。撤销编辑时可能无法恢复它们当前的音色。",
   "history.title": "历史记录",
   "history.subtitle": "用户与 AI",
   "history.changesCount": "{count} 项更改",

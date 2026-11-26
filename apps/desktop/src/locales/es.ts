@@ -707,6 +707,8 @@ export const es: Record<MessageKey, string> = {
   "inspC.insertPosition": "Inserción {position}",
   "inspC.repeats": "×{count}",
   "inspC.historyChanged": "El historial cambió; se detuvo la operación.",
+  "history.confirmationRequired": "Este cambio no se puede deshacer por completo.",
+  "history.pluginStateUnavailable": "No se pudo capturar el estado actual de estos plug-ins: {plugins}. Puede que al deshacer el cambio no se recupere su sonido actual.",
   "history.title": "Historial",
   "history.subtitle": "Usuario e IA",
   "history.changesCount": "{count} cambios",

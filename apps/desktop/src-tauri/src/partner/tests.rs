@@ -2442,6 +2442,115 @@ fn review_partner_stops_repeated_successful_plan_search_cycle() {
     booted.runtime.close_session().unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+fn review2_dynamic_partner_draft_requires_explicit_automation_adoption() {
+    use crate::automation::{AutomationConfig, AutomationServer, dispatch};
+    use float_core::{AddTrack, Batch, Command, InsertEffect, InstanceId, TrackId, TrackKind};
+    let directory = tempfile::tempdir().unwrap();
+    let project_dir = directory.path().join("d.floatproj");
+    let booted = crate::boot::boot_legacy_fixture(
+        &crate::boot::BootOptions {
+            project_dir: project_dir.clone(),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: directory.path().join("conf"),
+            work_root: directory.path().join("work"),
+            audio: crate::AudioMode::Null,
+            plugin_catalog: None,
+        },
+        &crate::boot::NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+    let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(Batch::new(
+            "Add AU",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Lowpass".into(),
+                }),
+                Command::InsertEffect(InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    assert!(
+        booted
+            .facade
+            .native_plugin_editor(instance)
+            .unwrap()
+            .is_some()
+    );
+    booted
+        .facade
+        .transport_control(crate::TransportAction::Play)
+        .unwrap();
+    let revision = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"raw command schema"})),
+        call(
+            "edit_commands",
+            json!({"label":"Delete Lowpass","commands":[{"kind":"delete_track","payload":{"track":track}}]}),
+        ),
+        finish("Awaiting approval."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Delete the Lowpass track",
+        edit_route(),
+    );
+    let drafts = booted.facade.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1, "{}", result.response.text);
+    let draft = &drafts[0];
+    assert!(
+        draft.destructive,
+        "the engine refused to remove the running AU without confirmation"
+    );
+    assert_eq!(draft.base_revision, revision);
+    let runtime = Arc::new(booted.runtime);
+    let server = AutomationServer::start(
+        runtime.clone(),
+        Default::default(),
+        AutomationConfig {
+            dir: project_dir.join(".floatdaw"),
+            http_port: Some(0),
+            project_dir,
+            config_dir: directory.path().join("conf"),
+            mirror_sink: None,
+            app_handle: None,
+        },
+    )
+    .unwrap();
+    let ctx = server.context();
+    assert!(dispatch(&ctx, "adopt_draft", &json!({"draft_id":draft.draft_id})).is_err());
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    assert_eq!(
+        booted.facade.list_drafts().unwrap()[0].status,
+        float_tools::DraftStatus::Pending
+    );
+    dispatch(
+        &ctx,
+        "adopt_draft",
+        &json!({"draft_id":draft.draft_id,"approve":true}),
+    )
+    .unwrap();
+    assert_eq!(booted.facade.revision().unwrap(), revision + 1);
+    assert!(project_snapshot(&booted.facade).track(track).is_none());
+    drop(server);
+    runtime.shutdown().unwrap();
+}
+
 #[test]
 fn review_partner_cycle_with_adjacent_duplicates_stops() {
     let directory = tempfile::tempdir().unwrap();
