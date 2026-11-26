@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { loopStretchFactor } from "./LoopTempoMatch";
 import { subscribeLoopDrag } from "../loopDrag";
 import { clipEndSample, clipStartSample, sampleToBeatTick, tickToBarPosition, type Viewport } from "../renderer";
 import type { SongSection } from "../songMap";
@@ -7,10 +8,10 @@ import { useI18n } from "../i18n";
 import { LoopWaveformBars, useLoopWaveform } from "./LoopWaveform";
 import "./loop-drop-preview.css";
 
-interface LoopLanding { sample: number; top: number; track?: TrackDetail }
-interface DraggedLoop { path: string; name: string }
+interface LoopLanding { sample: number; top: number; track?: TrackDetail; targetBpm: number }
+interface DraggedLoop { path: string; name: string; bpm?: number }
 type ResolveLanding = (x: number, y: number) => LoopLanding | null;
-type Import = (paths: string[], trackId: string | null, sample: number) => void;
+type Import = (paths: string[], trackId: string | null, sample: number, options: { stretchFactor?: number }) => void;
 
 export function useLoopDrop(resolve: ResolveLanding, onImport?: Import) {
   const current = useRef({ resolve, onImport });
@@ -20,14 +21,14 @@ export function useLoopDrop(resolve: ResolveLanding, onImport?: Import) {
   useEffect(() => {
     let loop: DraggedLoop | null = null;
     return subscribeLoopDrag(event => {
-      if (event.type === "enter") loop = event.paths[0] ? { path: event.paths[0], name: event.name } : null;
+      if (event.type === "enter") loop = event.paths[0] ? { path: event.paths[0], name: event.name, bpm: event.bpm } : null;
       if (event.type === "leave" || event.type === "drop") {
         const dragged = loop;
         loop = null;
         setDrag(null);
         if (event.type === "drop" && dragged && event.paths[0] === dragged.path) {
           const landing = current.current.resolve(event.x, event.y);
-          if (landing) current.current.onImport?.([dragged.path], landing.track?.track_id ?? null, landing.sample);
+          if (landing) current.current.onImport?.([dragged.path], landing.track?.track_id ?? null, landing.sample, { stretchFactor: loopStretchFactor(dragged.bpm, landing.targetBpm) });
         }
       } else if (loop) {
         setDrag({ ...loop, x: event.x, y: event.y });
@@ -64,10 +65,13 @@ export function LoopDropPreview({ drop, view, timebase, meterSegments, laneHeigh
   const { t, language } = useI18n();
   const [element, setElement] = useState<HTMLDivElement | null>(null);
   const waveform = useLoopWaveform(drop.path, element);
-  // The existing audio import preserves source time. Convert that span through the project
-  // tempo/meter map for the readout rather than assuming 4/4 or a constant BPM.
+  const factor = loopStretchFactor(drop.bpm, drop.targetBpm);
   const duration = waveform?.duration_seconds;
-  const durationSamples = duration && Number.isFinite(duration) && duration > 0 ? Math.round(duration * timebase.sampleRate) : 0;
+  const sourceRate = waveform?.sample_rate ?? timebase.sampleRate;
+  // Import resampling floors its frame count. Recover the integer source frames first.
+  const sourceSamples = duration && Number.isFinite(duration) && duration > 0 && sourceRate > 0
+    ? Math.floor(Math.round(duration * sourceRate) * timebase.sampleRate / sourceRate) : 0;
+  const durationSamples = sourceSamples ? Math.max(1, Math.round(sourceSamples * (factor ?? 1))) : 0;
   const end = drop.sample + durationSamples;
   const toX = (sample: number) => (sample - view.startSample) / view.samplesPerPixel;
   const barAt = (sample: number) => tickToBarPosition(sampleToBeatTick(sample, timebase), meterSegments);
@@ -81,7 +85,9 @@ export function LoopDropPreview({ drop, view, timebase, meterSegments, laneHeigh
       <strong>{t("loopE.newTrack")}</strong>
     </div>}
     <div className="loop-drop-label" style={{ top: drop.top + 4, left: Math.min(Math.max(4, left), Math.max(4, width - 168)) }}>{label}</div>
-    <div className={`loop-drop-region${durationSamples ? "" : " is-length-unknown"}`} data-anchor-sample={drop.sample}
+    {factor !== undefined && sourceSamples > 0 && <div className="loop-drop-original"
+      style={{ left, top: drop.top + 5, width: sourceSamples / view.samplesPerPixel, height: laneHeight - 10 }} />}
+    <div className={`loop-drop-region${factor === undefined ? "" : " is-tempo-matched"}${durationSamples ? "" : " is-length-unknown"}`} data-anchor-sample={drop.sample}
       style={{ left, top: drop.top + 5, width: durationSamples ? durationSamples / view.samplesPerPixel : undefined, height: laneHeight - 10 }}>
       <div className="loop-drop-region-body">
         <strong title={drop.name}>{drop.name}</strong>

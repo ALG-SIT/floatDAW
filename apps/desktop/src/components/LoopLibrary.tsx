@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as R
 import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
+import { LoopTempoSetting, LoopTempoBadge, useLoopTempoMatch } from "./LoopTempoMatch";
 import { emitLoopDrag } from "../loopDrag";
 import { type AcousticCandidates, candidateLabel, GENRE_CANDIDATES, BPM_FILTER_MIN, BPM_FILTER_MAX, loopFacts, type MusicalMetadata } from "../sampleMetadata";
 import { LoopWaveform } from "./LoopWaveform";
@@ -249,6 +250,7 @@ export function LoopLibrary({
   }, [loadMore, refreshIndexBusy]);
 
   const drag = useLoopDragSource();
+  const tempoMatch = useLoopTempoMatch();
 
   return (
     <div className="loop-library-shell">
@@ -285,13 +287,16 @@ export function LoopLibrary({
           <div className={`loop-library-results${searching ? " is-stale" : ""}`}>
             {filteredEntries.slice(0, shownCount).map((loop) => {
               const result = resultById.get(loop.id);
+              const bpm = result?.analysis?.musical?.tempo_candidates[0]?.bpm;
               const facts = loopFacts(t, result?.analysis?.musical, result?.analysis?.acoustic_candidates);
               const playing = playingPreview === loop.path;
               return (
                 <article
                   key={loop.id}
                   className={`loop-entry${playing ? " is-playing" : ""}${drag.draggingPath === loop.path ? " is-dragging" : ""}`}
-                  {...drag.handlers(loop)}
+                  {...drag.handlers(loop, tempoMatch.enabled ? bpm : undefined)}
+                  onPointerEnter={() => tempoMatch.setBpm(bpm)}
+                  onFocus={() => tempoMatch.setBpm(bpm)}
                 >
                   <button
                     type="button"
@@ -303,7 +308,10 @@ export function LoopLibrary({
                     <Icon name={playing ? "stop" : "play"} />
                   </button>
                   <div className="loop-entry-body">
-                    <strong className="loop-entry-name" title={loop.path}>{loop.name}</strong>
+                    <div className="loop-tempo-entry-title">
+                      <strong className="loop-entry-name" title={loop.path}>{loop.name}</strong>
+                      <LoopTempoBadge from={bpm} to={tempoMatch.enabled ? projectBpm : undefined} />
+                    </div>
                     <LoopWaveform showDuration path={loop.path} playing={playing} label={t("browser.loopWaveform", { name: loop.name })} onActivate={() => onPreview(loop.path)} />
                     {result?.analysis?.description && <small className="loop-entry-description">{result.analysis.description}</small>}
                     {facts.length > 0
@@ -323,6 +331,7 @@ export function LoopLibrary({
           </div>
         )}
       </div>
+      {projectBpm !== undefined && entries.length > 0 && <LoopTempoSetting {...tempoMatch} targetBpm={projectBpm} />}
       {drag.ghost && createPortal(
         <div className="loop-drag-ghost" style={{ left: drag.ghost.x + 14, top: drag.ghost.y + 10 }} aria-hidden="true">
           <Icon name="plus" />{drag.ghost.name}
@@ -373,7 +382,7 @@ const DRAG_THRESHOLD_PX = 5;
  * moves less than the threshold stays an ordinary click, so audition keeps working.
  */
 function useLoopDragSource() {
-  const stateRef = useRef<{ path: string; name: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLElement } | null>(null);
+  const stateRef = useRef<{ path: string; name: string; bpm?: number; pointerId: number; x: number; y: number; active: boolean; element: HTMLElement } | null>(null);
   const suppressClickRef = useRef(false);
   const [ghost, setGhost] = useState<{ path: string; name: string; x: number; y: number } | null>(null);
 
@@ -399,11 +408,11 @@ function useLoopDragSource() {
   // Unmounting mid-drag must not leave the timeline highlighted.
   useEffect(() => () => { if (stateRef.current?.active) emitLoopDrag({ type: "leave" }); }, []);
 
-  const handlers = (loop: LoopEntry) => ({
+  const handlers = (loop: LoopEntry, bpm?: number) => ({
     onPointerDown(event: ReactPointerEvent<HTMLElement>) {
       if (event.button !== 0 || !event.isPrimary) return;
       if ((event.target as HTMLElement).closest(".loop-entry-play")) return;
-      stateRef.current = { path: loop.path, name: loop.name, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, element: event.currentTarget };
+      stateRef.current = { path: loop.path, name: loop.name, bpm, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, element: event.currentTarget };
     },
     onPointerMove(event: ReactPointerEvent<HTMLElement>) {
       const state = stateRef.current;
@@ -412,7 +421,7 @@ function useLoopDragSource() {
         if (Math.hypot(event.clientX - state.x, event.clientY - state.y) < DRAG_THRESHOLD_PX) return;
         state.active = true;
         state.element.setPointerCapture?.(event.pointerId);
-        emitLoopDrag({ type: "enter", paths: [state.path], name: state.name, x: event.clientX, y: event.clientY });
+        emitLoopDrag({ type: "enter", paths: [state.path], name: state.name, bpm: state.bpm, x: event.clientX, y: event.clientY });
       } else {
         emitLoopDrag({ type: "over", x: event.clientX, y: event.clientY });
       }

@@ -8,7 +8,7 @@
 import type { FileDragEvent } from "./fileDrop";
 
 export type LoopDragEvent = Exclude<FileDragEvent, { type: "enter" }>
-  | (Extract<FileDragEvent, { type: "enter" }> & { name: string });
+  | (Extract<FileDragEvent, { type: "enter" }> & { name: string; bpm?: number });
 type Handler = (event: LoopDragEvent) => void;
 const handlers = new Set<Handler>();
 

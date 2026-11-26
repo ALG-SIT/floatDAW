@@ -7,6 +7,7 @@ export interface LoopWaveformData {
   peaks: number[];
   rms: number[];
   duration_seconds: number;
+  sample_rate?: number;
   truncated?: boolean;
 }
 

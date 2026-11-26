@@ -697,13 +697,21 @@ pub async fn import_media_to_track(
     track_id: TrackId,
     start_sample: i64,
     job_id: String,
+    stretch_factor: Option<f64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
     let sink = state.sink_with(app);
     run_service_call("import_media_to_track", move || {
         facade
-            .import_media_to_track(sink, &path, track_id, start_sample, job_id)
+            .import_media_at(
+                sink,
+                &path,
+                Some(track_id),
+                start_sample,
+                job_id,
+                stretch_factor,
+            )
             .map_err(error_string)
     })
     .await
@@ -716,13 +724,14 @@ pub async fn import_media_new_track(
     path: String,
     start_sample: i64,
     job_id: String,
+    stretch_factor: Option<f64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
     let sink = state.sink_with(app);
     run_service_call("import_media_new_track", move || {
         facade
-            .import_media_new_track(sink, &path, start_sample, job_id)
+            .import_media_at(sink, &path, None, start_sample, job_id, stretch_factor)
             .map_err(error_string)
     })
     .await

@@ -45,6 +45,7 @@ export type ImportJobRequest = {
   path: string;
   trackId: string | null;
   startSample: number;
+  stretchFactor?: number;
   /** Caller-minted job id. Must be known before `invoke` so the listener can precede it. */
   jobId: string;
 };
@@ -59,7 +60,7 @@ export async function runImportJob(
   deps: ImportJobDeps,
   request: ImportJobRequest,
 ): Promise<void> {
-  const { path, trackId, startSample, jobId } = request;
+  const { path, trackId, startSample, jobId, stretchFactor } = request;
 
   let settle: ((error?: Error) => void) | null = null;
   let pendingResult: Error | "done" | null = null;
@@ -97,7 +98,7 @@ export async function runImportJob(
       : { path, startSample, jobId };
     await deps.invoke(
       trackId ? "import_media_to_track" : "import_media_new_track",
-      args,
+      stretchFactor === undefined ? args : { ...args, stretchFactor },
     );
     await completion;
   } finally {
