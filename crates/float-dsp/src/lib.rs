@@ -3289,6 +3289,17 @@ pub struct LoudnessSummary {
     pub true_peak_dbtp: f64,
 }
 
+/// Regularly sampled BS.1770 three-second loudness windows for offline analysis.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ShortTermLoudnessSeries {
+    /// Center of the first complete window, relative to the rendered range.
+    pub first_frame: u64,
+    /// Distance in frames between successive window centers.
+    pub interval_frames: u64,
+    /// LUFS per window; undefined loudness is represented by `None`, not zero.
+    pub values: Vec<Option<f64>>,
+}
+
 /// Five fixed-band RMS energy values in dBFS.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BandEnergySummary {
@@ -3374,6 +3385,45 @@ pub fn analyze_interleaved(
     sample_rate: u32,
     kind: AnalysisKind,
 ) -> AnalysisSummary {
+    analyze_interleaved_inner(samples, channels, sample_rate, kind, None)
+}
+
+/// Measures the full offline mix and its bounded short-term series in the same pass.
+pub fn analyze_interleaved_with_short_term_series(
+    samples: &[f32],
+    channels: u16,
+    sample_rate: u32,
+) -> (AnalysisSummary, Option<ShortTermLoudnessSeries>) {
+    const MAX_POINTS: usize = 480;
+    let frames = samples.len() / usize::from(channels.max(1));
+    let window = sample_rate as usize * 3;
+    let step = ((f64::from(sample_rate) * 0.1).round() as usize).max(1);
+    let mut series = (sample_rate > 0 && frames >= window).then(|| {
+        let steps = (frames - window) / step + 1;
+        let stride = step * steps.div_ceil(MAX_POINTS).max(5);
+        ShortTermLoudnessSeries {
+            first_frame: (window / 2) as u64,
+            interval_frames: stride as u64,
+            values: Vec::with_capacity((frames - window) / stride + 1),
+        }
+    });
+    let summary = analyze_interleaved_inner(
+        samples,
+        channels,
+        sample_rate,
+        AnalysisKind::Full,
+        series.as_mut(),
+    );
+    (summary, series)
+}
+
+fn analyze_interleaved_inner(
+    samples: &[f32],
+    channels: u16,
+    sample_rate: u32,
+    kind: AnalysisKind,
+    series: Option<&mut ShortTermLoudnessSeries>,
+) -> AnalysisSummary {
     let channel_count = usize::from(channels.max(1));
     let frames = samples.len() / channel_count;
     let wants_loudness = matches!(kind, AnalysisKind::Full | AnalysisKind::Loudness);
@@ -3384,7 +3434,8 @@ pub fn analyze_interleaved(
         sample_rate,
         channels,
         frames: frames as u64,
-        loudness: wants_loudness.then(|| loudness_interleaved(samples, channel_count, sample_rate)),
+        loudness: wants_loudness
+            .then(|| loudness_interleaved(samples, channel_count, sample_rate, series)),
         spectrum: wants_spectrum.then(|| spectrum(samples, channel_count, sample_rate)),
         diagnostics: wants_diagnostics
             .then(|| diagnostics_interleaved(samples, channel_count, sample_rate)),
@@ -3392,7 +3443,12 @@ pub fn analyze_interleaved(
     }
 }
 
-fn loudness_interleaved(samples: &[f32], channels: usize, sample_rate: u32) -> LoudnessSummary {
+fn loudness_interleaved(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    mut series: Option<&mut ShortTermLoudnessSeries>,
+) -> LoudnessSummary {
     let block = ((sample_rate as f64 * 0.4).round() as usize).max(1);
     let step = ((sample_rate as f64 * 0.1).round() as usize).max(1);
     let short = ((sample_rate as f64 * 3.0).round() as usize).max(1);
@@ -3441,6 +3497,11 @@ fn loudness_interleaved(samples: &[f32], channels: usize, sample_rate: u32) -> L
         }
         if short_ring.len() == short && (frames - short).is_multiple_of(step) {
             let value = energy_to_lufs(short_sum / short as f64);
+            if let Some(series) = series.as_deref_mut()
+                && ((frames - short) as u64).is_multiple_of(series.interval_frames)
+            {
+                series.values.push(value.is_finite().then_some(value));
+            }
             if value.is_finite() {
                 max_short = Some(max_short.map_or(value, |current: f64| current.max(value)));
             }
@@ -3587,6 +3648,57 @@ fn window_energies(samples: &[f64], window: usize, step: usize) -> Vec<f64> {
         start = start.saturating_add(step);
     }
     result
+}
+
+#[cfg(test)]
+mod short_term_series_tests {
+    use super::*;
+
+    #[test]
+    fn measures_complete_three_second_windows_at_their_centers() {
+        let rate = 48_000;
+        let samples: Vec<_> = (0..4 * rate)
+            .map(|i| (i as f32 * std::f32::consts::TAU / 48.0).sin() * 0.1)
+            .collect();
+        let (summary, series) = analyze_interleaved_with_short_term_series(&samples, 1, rate);
+        let series = series.unwrap();
+        assert_eq!(series.first_frame, 72_000);
+        assert_eq!(series.interval_frames, 24_000);
+        assert_eq!(series.values.len(), 3);
+        for value in series.values {
+            assert!((value.unwrap() + 23.0).abs() < 0.2);
+        }
+        assert_eq!(
+            summary,
+            analyze_interleaved(&samples, 1, rate, AnalysisKind::Full)
+        );
+    }
+
+    #[test]
+    fn preserves_silence_and_omits_incomplete_windows() {
+        let samples = vec![0.0; 144_000];
+        assert!(
+            analyze_interleaved_with_short_term_series(&samples[1..], 1, 48_000)
+                .1
+                .is_none()
+        );
+        let series = analyze_interleaved_with_short_term_series(&samples, 1, 48_000)
+            .1
+            .unwrap();
+        assert_eq!(series.values, [None]);
+    }
+
+    #[test]
+    fn long_audio_is_sampled_across_the_range_at_a_bounded_resolution() {
+        let rate = 1_000;
+        let samples = vec![0.0; 600 * rate as usize];
+        let series = analyze_interleaved_with_short_term_series(&samples, 1, rate)
+            .1
+            .unwrap();
+        assert!(series.values.len() <= 480);
+        let last = series.first_frame + series.interval_frames * (series.values.len() - 1) as u64;
+        assert!(last <= 598_500 && 598_500 - last < series.interval_frames);
+    }
 }
 
 fn energy_to_lufs(energy: f64) -> f64 {

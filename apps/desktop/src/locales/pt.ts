@@ -1929,4 +1929,10 @@ export const pt: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (candidato)",
   "loopE.seconds": "{seconds} seg.",
 
+  "loudV5.title": "Evolução da sonoridade",
+  "loudV5.shortTerm": "LUFS de curto prazo (3 s)",
+  "loudV5.target": "Meta {value}",
+  "loudV5.louder": "{name} está {distance} LU acima das outras seções",
+  "loudV5.quieter": "{name} está {distance} LU abaixo das outras seções",
+  "loudV5.play": "Selecionar e reproduzir este intervalo",
 };

@@ -4228,16 +4228,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const showRightResizer = contextDockVisible;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
-  const selectSection = (section: SongSection | null) => {
+  const selectSection = (section: Pick<SongSection, "id" | "name" | "start" | "end"> | null, play = false) => {
     setSelectedSectionId(section?.id ?? null);
     void applySectionSelection(section, {
       applyBatch: batch => applyBatch(batch, "ui", "command.set_loop_region", ui.project?.revision),
-      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }).catch(error => dispatch({ type: "error", error: errorMessage(error) })),
+      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }),
+      play: play ? () => invoke("transport_control", { action: { action: "play" } }) : undefined,
       focusRange: (start, end) => timelineRef.current?.focusRange(start, end),
       fit: () => timelineRef.current?.fit(),
       label: target => t("cmd.loopSection", { name: target.name }),
       canMove: !isCaptureActive && !ui.project?.recording.recording,
-    });
+    }).catch(error => dispatch({ type: "error", error: errorMessage(error) }));
   };
   const detailVisible = bottomOpen && activeBottomTab !== null;
 
@@ -4930,6 +4931,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             void invoke("transport_control", { action: { action: "seek", sample: start } })
               .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
           } : undefined}
+          sections={sections}
+          onPlaySection={!ui.busy && !isCaptureActive && !ui.project.recording.recording ? section => selectSection(section, true) : undefined}
           section={sections.find(section => section.id === visibleSectionId)}
           loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
         />}

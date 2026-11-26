@@ -1928,4 +1928,10 @@ export const zhHant: Record<MessageKey, string> = {
   "loopE.candidate": "{genre}（候選）",
   "loopE.seconds": "{seconds} 秒",
 
+  "loudV5.title": "響度變化",
+  "loudV5.shortTerm": "短時 LUFS（3 秒視窗）",
+  "loudV5.target": "目標 {value}",
+  "loudV5.louder": "{name} 比其他段落高 {distance} LU",
+  "loudV5.quieter": "{name} 比其他段落低 {distance} LU",
+  "loudV5.play": "選取並播放此範圍",
 };

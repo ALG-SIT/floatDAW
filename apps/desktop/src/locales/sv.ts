@@ -1928,4 +1928,10 @@ export const sv: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (förslag)",
   "loopE.seconds": "{seconds} sek.",
 
+  "loudV5.title": "Utveckling av ljudstyrka",
+  "loudV5.shortTerm": "Korttids-LUFS (3 sek.)",
+  "loudV5.target": "Mål {value}",
+  "loudV5.louder": "{name} är {distance} LU starkare än övriga avsnitt",
+  "loudV5.quieter": "{name} är {distance} LU svagare än övriga avsnitt",
+  "loudV5.play": "Välj och spela upp det här intervallet",
 };

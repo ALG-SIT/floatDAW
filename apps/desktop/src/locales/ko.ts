@@ -1918,4 +1918,10 @@ export const ko: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (후보)",
   "loopE.seconds": "{seconds}초",
 
+  "loudV5.title": "라우드니스 추이",
+  "loudV5.shortTerm": "단기 LUFS(3초 구간)",
+  "loudV5.target": "목표 {value}",
+  "loudV5.louder": "{name} 구간은 다른 구간보다 {distance} LU 큽니다",
+  "loudV5.quieter": "{name} 구간은 다른 구간보다 {distance} LU 작습니다",
+  "loudV5.play": "이 범위 선택 및 재생",
 };

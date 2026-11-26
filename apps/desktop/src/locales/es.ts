@@ -1930,4 +1930,10 @@ export const es: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (candidato)",
   "loopE.seconds": "{seconds} seg.",
 
+  "loudV5.title": "Evolución de la sonoridad",
+  "loudV5.shortTerm": "LUFS de corto plazo (3 s)",
+  "loudV5.target": "Objetivo {value}",
+  "loudV5.louder": "{name} suena {distance} LU más alto que las demás secciones",
+  "loudV5.quieter": "{name} suena {distance} LU más bajo que las demás secciones",
+  "loudV5.play": "Seleccionar y reproducir este intervalo",
 };

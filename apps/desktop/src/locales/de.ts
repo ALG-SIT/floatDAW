@@ -1919,4 +1919,10 @@ export const de: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (Vorschlag)",
   "loopE.seconds": "{seconds} Sek.",
 
+  "loudV5.title": "Lautheitsverlauf",
+  "loudV5.shortTerm": "Kurzzeit-LUFS (3 s)",
+  "loudV5.target": "Ziel {value}",
+  "loudV5.louder": "{name} ist {distance} LU lauter als die anderen",
+  "loudV5.quieter": "{name} ist {distance} LU leiser als die anderen",
+  "loudV5.play": "Bereich auswählen und abspielen",
 };

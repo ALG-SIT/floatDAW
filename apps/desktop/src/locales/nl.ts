@@ -1928,4 +1928,10 @@ export const nl: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (kandidaat)",
   "loopE.seconds": "{seconds} sec.",
 
+  "loudV5.title": "Verloop van de luidheid",
+  "loudV5.shortTerm": "Kortetermijn-LUFS (3 s)",
+  "loudV5.target": "Doel {value}",
+  "loudV5.louder": "{name} is {distance} LU luider dan de overige delen",
+  "loudV5.quieter": "{name} is {distance} LU zachter dan de overige delen",
+  "loudV5.play": "Dit bereik selecteren en afspelen",
 };

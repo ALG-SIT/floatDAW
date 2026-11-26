@@ -26,6 +26,14 @@ IDはファイルパスではなくregistry IDであり、未知のIDは拒否�
 `compare_preview`を用いる。結果に含まれる対象、project revision、sample range、tap point、sample rate、
 render fidelity、truncated、missing plugin、RT drop／xrunなどの情報を保持する。
 
+`analyze_project` の `short_term_series` は、レンダーしたミックスの短期ラウドネスを
+3秒窓で測った時系列である。`first_frame` はレンダー開始から最初の窓の中心までのフレーム数、
+`interval_frames` は測定点の間隔を表す。`values` は最大480点で、測定値のない点は `null` になる。
+3秒未満の範囲や旧版の分析結果ではフィールドを省略する。
+デスクトップの「分析」では、この時系列にセクション名を重ね、マーカーで区切ったセクションのうち、
+他のセクションとの差が3 LU以上ある区間を最大1件示す。区間を押すと、その範囲をループ再生する。
+
+
 記録は次の種類を分ける。
 
 - **測定事実**: 対象・条件・単位つきの値。例: 指定範囲のmaster renderで低中域のenergyが増えた。

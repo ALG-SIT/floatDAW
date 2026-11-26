@@ -1967,4 +1967,10 @@ export const ja: Record<MessageKey, string> = {
   "loopE.candidate": "{genre}（候補）",
   "loopE.seconds": "{seconds}秒",
 
+  "loudV5.title": "ラウドネスの推移",
+  "loudV5.shortTerm": "短期 LUFS（3秒窓）",
+  "loudV5.target": "目標 {value}",
+  "loudV5.louder": "{name} が他より {distance} LU 大きい",
+  "loudV5.quieter": "{name} が他より {distance} LU 小さい",
+  "loudV5.play": "押すとその範囲を選択して再生",
 };

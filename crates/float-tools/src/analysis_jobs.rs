@@ -798,6 +798,7 @@ mod tests {
             truncated: false,
             fidelity: crate::PreviewFidelity::Full,
             analysis: float_dsp::analyze_interleaved(&[], 2, 48_000, float_dsp::AnalysisKind::Full),
+            short_term_series: None,
             stereo: None,
         };
         store
@@ -858,6 +859,7 @@ mod tests {
                     48_000,
                     float_dsp::AnalysisKind::Full,
                 ),
+                short_term_series: None,
                 stereo: None,
             }),
             error: None,
