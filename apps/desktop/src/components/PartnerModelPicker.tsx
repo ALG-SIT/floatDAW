@@ -35,7 +35,10 @@ export function PartnerModelPicker({ ai, disabled, onSave, onSettings }: {
     let current = true;
     void (async () => {
       try {
-        if (!target.endpoint && await invoke<CredentialSource>("ai_secret_source", { provider: target.id }) === "missing") {
+        const connected = target.id === "chatgpt_plan"
+          ? await invoke<{ signedIn: boolean; planAllowed: boolean }>("chatgpt_plan_status").then(status => status.signedIn && status.planAllowed)
+          : target.endpoint || await invoke<CredentialSource>("ai_secret_source", { provider: target.id }) !== "missing";
+        if (!connected) {
           if (current) setListing({ state: "disconnected" });
           return;
         }

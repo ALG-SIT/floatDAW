@@ -789,3 +789,23 @@ test("switches model from the composer without clearing the dialogue or sending 
   await composer.getByRole("button", { name: "Connect to use" }).click();
   await expect(page.locator("#settings-ai-provider")).toHaveValue("gemini");
 });
+
+
+test("lists models with a permitted ChatGPT sign-in even without an API key", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
+      if (command === "get_app_settings") return { ...await original<object>(command, args), ai: { provider: "chatgpt_plan", model: "account-default" } };
+      if (command === "chatgpt_plan_status") return { signedIn: true, planAllowed: true };
+      if (command === "ai_secret_source") return "missing";
+      if (command === "list_ai_models" && args.provider === "chatgpt_plan") return [{ id: "account-next", name: "Account model" }];
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await openContextPanel(page);
+  await page.getByRole("button", { name: "Switch model" }).click();
+  await expect(page.getByRole("button", { name: "Account model" })).toBeVisible();
+});
