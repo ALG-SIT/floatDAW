@@ -487,6 +487,21 @@ fn sdk_instrument_rpc_rejects_second_instrument_but_allows_effect_and_product_na
 }
 
 #[test]
+fn audio_runtime_metrics_rpc_has_the_same_engine_payload_as_diagnostics() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|_, ctx| {
+        let reading = dispatch(ctx, "get_audio_runtime_metrics", &json!({})).unwrap();
+        let diagnostics = dispatch(ctx, "runtime_metrics", &json!({})).unwrap();
+        let reading: float_engine::RuntimeMetrics = serde_json::from_value(reading).unwrap();
+        let engine: float_engine::RuntimeMetrics =
+            serde_json::from_value(diagnostics["engine"].clone()).unwrap();
+        // Timing values can change between reads; the meaning must agree.
+        assert_eq!(reading.callback_timing_kind, engine.callback_timing_kind);
+    });
+}
+
+#[test]
 fn every_tauri_command_is_registered_for_automation() {
     let source = include_str!("../src/lib.rs");
     let commands = source
@@ -720,6 +735,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
         "undo",
         "redo",
         "get_plugin_editor_state",
+        "get_audio_runtime_metrics",
         "get_plugin_editor_meters",
         "focus_drum_midi_clip",
         "preview_plugin_editor_parameter",

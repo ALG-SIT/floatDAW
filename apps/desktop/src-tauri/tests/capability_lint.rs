@@ -54,6 +54,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "transport_release",
     "transport_toggle",
     "get_plugin_editor_state",
+    "get_audio_runtime_metrics",
     "get_plugin_editor_meters",
     "focus_drum_midi_clip",
     "preview_plugin_editor_parameter",

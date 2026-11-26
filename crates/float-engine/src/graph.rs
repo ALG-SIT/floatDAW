@@ -2923,6 +2923,9 @@ impl GraphCompiler {
                             meter: Some(Arc::new(crate::metering::InstanceMeterTap::new(
                                 project.meta().sample_rate(),
                                 effect.plugin_id().id == "float.eq",
+                                effect.plugin_id().id == "float.eq"
+                                    || float_dsp::physical::registration(&effect.plugin_id().id)
+                                        .is_some(),
                             ))),
                             previewed: AtomicBool::new(false),
                         });

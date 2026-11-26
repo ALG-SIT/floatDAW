@@ -239,6 +239,7 @@ pub const METHODS: &[&str] = &[
     "capture_start",
     "capture_stop",
     "capture_status",
+    "get_audio_runtime_metrics",
     "runtime_metrics",
     "wait_revision",
     "wait_transport",
@@ -881,6 +882,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        "get_audio_runtime_metrics" => ok(ctx.runtime.service().runtime_metrics()?),
         "runtime_metrics" => {
             let tap = ctx.runtime.service().output_tap();
             let metrics = ctx.runtime.service().runtime_metrics()?;

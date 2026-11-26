@@ -2006,6 +2006,22 @@ export const en = {
   "drumV5.bars": "Bars {first}–{last}",
   "drumV5.openClip": "Open clip",
   "drumV5.openFailed": "Could not open the MIDI clip.",
+  "loadV5.title": "Audio processing load",
+  "loadV5.budget": "Time per buffer",
+  "loadV5.median": "Median",
+  "loadV5.max": "Max",
+  "loadV5.xruns": "Audio dropouts",
+  "loadV5.xrunShort": "Dropouts {count}",
+  "loadV5.lastXrun": "Last detected dropout",
+  "loadV5.kind": "Measurement",
+  "loadV5.arrival": "Arrival interval",
+  "loadV5.processing": "Processing time",
+  "loadV5.reset": "Reset count",
+  "loadV5.buffer": "Change buffer…",
+  "loadV5.range": "Note range",
+  "loadV5.breath": "Breath envelope",
+  "loadV5.harmonics": "Current harmonics",
+  "loadV5.estimated": "Estimated pitch",
 } as const;
 
 export type MessageKey = keyof typeof en;

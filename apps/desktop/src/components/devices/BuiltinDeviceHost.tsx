@@ -24,6 +24,7 @@ export interface DeviceProps {
   parameters: readonly PluginEditorParameter[];
   meters: DeviceMeters;
   sampleRate: number;
+  noteRange?: readonly [number, number] | null;
   /** Instance this device edits, for commands addressed to it directly. */
   instanceId: string;
   /** ADR-0090 media slots, one entry per pad or zone; null where empty. */
@@ -81,6 +82,7 @@ export interface BuiltinDeviceHostProps {
   instanceId: string;
   pluginId: string;
   sampleRate: number;
+  noteRange?: readonly [number, number] | null;
   device: DeviceComponent;
   enabled: boolean;
   name: string;
@@ -102,13 +104,13 @@ export interface BuiltinDeviceHostProps {
   drumTrack?: DrumEditorTrack;
 }
 
-export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, device: Device, enabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false, drumTrack }: BuiltinDeviceHostProps) {
+export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, noteRange, device: Device, enabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false, drumTrack }: BuiltinDeviceHostProps) {
   const ctl = useDeviceController({ parameters, onCommit, onPreview });
-  const meters = useEditorMeters(instanceId, meterIntervalMs > 0, meterIntervalMs);
+  const meters = useEditorMeters(instanceId, meterIntervalMs > 0, Device === PhysicalDevice ? Math.max(120, meterIntervalMs) : meterIntervalMs);
   const instrument = Device === PhysicalDevice || Device === DrumDevice || Device === SamplerDevice || Device === SynthEditorDevice;
   return (
     <DeviceFrame name={name} enabled={enabled} onClose={onClose} instrument={instrument} meters={meters} hasOwnOutputMeter={Device === DrumDevice}>
-      <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} drumTrack={drumTrack} />
+      <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} noteRange={noteRange} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} drumTrack={drumTrack} />
     </DeviceFrame>
   );
 }

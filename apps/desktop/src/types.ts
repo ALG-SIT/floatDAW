@@ -1099,6 +1099,7 @@ export interface PluginEditorState {
   revision: number;
   sample_rate: number;
   parameters: PluginEditorParameter[];
+  note_range?: [number, number] | null;
   /** Media the instance plays, one entry per pad or zone; null where empty. */
   media_slots: (PluginEditorMediaSlot | null)[];
 }
