@@ -34,6 +34,29 @@ for (const width of [1440, 960]) {
       await page.goto("/");
       await expect(page.locator(".track-header")).toHaveCount(3);
     });
+    test("blank group title space toggles without taking over name interactions", async ({ page }) => {
+      const header = page.locator('.track-header[data-track-id="Group"]');
+      const title = header.locator(".track-header-title");
+      const name = title.locator("strong");
+      const nameText = await name.evaluate(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getBoundingClientRect().toJSON();
+      });
+      const box = (await title.boundingBox())!;
+      const blankX = box.x + box.width - 12;
+      expect(blankX).toBeGreaterThan(nameText.right);
+      await page.mouse.click(blankX, nameText.y + nameText.height / 2);
+      await expect(page.getByRole("button", { name: "Expand group", exact: true })).toBeVisible();
+      await expect(page.locator(".track-header")).toHaveCount(1);
+      await page.mouse.click(blankX, nameText.y + nameText.height / 2);
+      await expect(page.locator(".track-header")).toHaveCount(3);
+      await page.mouse.click(nameText.x + 4, nameText.y + nameText.height / 2);
+      await expect(header).toHaveClass(/selected/);
+      await page.mouse.dblclick(nameText.x + 4, nameText.y + nameText.height / 2);
+      await expect(header.getByRole("textbox")).toHaveValue("Group");
+      await expect(page.locator(".track-header")).toHaveCount(3);
+    });
     test("status divider reaches both viewport edges", async ({ page }) => {
       const box = (await page.locator(".status-bar").boundingBox())!;
       console.log(JSON.stringify({ width, status: box }));
