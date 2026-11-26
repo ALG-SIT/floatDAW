@@ -3189,8 +3189,10 @@ impl ToolApi {
             )
             .with_detail("draft_id", json!(draft_id)));
         }
-        // An explicit decision can also approve a dynamic EngineService loss
-        // even when the serialized draft contains only statically safe commands.
+        // Adopting an unwarned proposal accepts the edit, not a loss the card never
+        // showed. Only a warned proposal's adoption approves losing plug-in state; a
+        // loss discovered at adoption turns the proposal into a warned one below.
+        let confirmed = confirmed && draft.destructive;
         let policy_level = if confirmed {
             PermissionLevel::ExecuteDestructiveRequiresConfirm
         } else {
@@ -3251,6 +3253,18 @@ impl ToolApi {
             Err(error) => {
                 let mapped = map_service_thread_error(error);
                 let outdated = mapped.code() == ToolErrorCode::StaleDraft;
+                if !confirmed && mapped.code() == ToolErrorCode::ConfirmationRequired {
+                    // Keep the proposal and show the loss on its card; the next
+                    // adoption of the warned card is the informed approval.
+                    if let Ok(mut store) = self.drafts.lock()
+                        && let Some(stored) = store.get_mut(&draft_id)
+                    {
+                        stored.destructive = true;
+                        stored.execution_status = AiExecutionStatus::PreviewAvailable;
+                    }
+                    self.drafts.notify();
+                    return Err(mapped);
+                }
                 if let Ok(mut store) = self.drafts.lock()
                     && let Some(stored) = store.get_mut(&draft_id)
                 {

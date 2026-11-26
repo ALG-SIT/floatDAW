@@ -2570,6 +2570,104 @@ fn review3_partner_can_report_same_plan_between_active_polls() {
     booted.runtime.close_session().unwrap();
 }
 
+/// Adopting an ordinary (unwarned) Draft is not approval of losing plug-in state:
+/// when the outgoing state cannot be captured at adoption, the Draft must become a
+/// warned proposal instead of silently discarding the state.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+fn review5_adopting_unwarned_draft_does_not_approve_state_loss() {
+    use float_core::{
+        AddTrack, Batch, Command, DeleteTrack, InsertEffect, InstanceId, TrackId, TrackKind,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let project_dir = directory.path().join("d.floatproj");
+    let booted = crate::boot::boot_legacy_fixture(
+        &crate::boot::BootOptions {
+            project_dir: project_dir.clone(),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: directory.path().join("conf"),
+            work_root: directory.path().join("work"),
+            audio: crate::AudioMode::Null,
+            plugin_catalog: None,
+        },
+        &crate::boot::NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+    let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(Batch::new(
+            "Add AU",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Lowpass".into(),
+                }),
+                Command::InsertEffect(InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    // While stopped the proposal is statically safe, so it is stored unwarned.
+    let proposal = booted
+        .facade
+        .propose_ai_batch(Batch::new(
+            "Delete Lowpass",
+            vec![Command::DeleteTrack(DeleteTrack { track })],
+        ))
+        .unwrap();
+    let draft = booted
+        .facade
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == proposal.draft_id)
+        .unwrap();
+    assert!(!draft.destructive);
+    // Playback makes the live AU state unavailable for capture at adoption time.
+    booted
+        .facade
+        .transport_control(crate::TransportAction::Play)
+        .unwrap();
+    let revision = booted.facade.revision().unwrap();
+    let first = booted.facade.adopt_draft(draft.draft_id, true);
+    assert!(
+        first.is_err(),
+        "unwarned adoption must not approve state loss"
+    );
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    assert!(
+        booted
+            .facade
+            .native_plugin_editor(instance)
+            .unwrap()
+            .is_some()
+    );
+    let warned = booted
+        .facade
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.draft_id == draft.draft_id)
+        .expect("the proposal stays available for an informed decision");
+    assert!(
+        warned.destructive,
+        "the proposal now carries the loss warning"
+    );
+    // The second click on the warned card is the informed approval.
+    booted.facade.adopt_draft(draft.draft_id, true).unwrap();
+    assert!(booted.facade.revision().unwrap() > revision);
+    booted.runtime.close_session().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
