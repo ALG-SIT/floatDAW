@@ -552,6 +552,18 @@ export function constrainContextWidth(
 export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
 
 /**
+ * The mixer and the piano roll share one dock height: switching tabs never resizes the dock.
+ * Only a drag, a keyboard resize, the splitter double-click or a smaller window changes it.
+ */
+export const DOCK_MIN_TIMELINE_HEIGHT = 80;
+export const DOCK_MIN_HEIGHT = 200;
+
+/** Clamps the shared dock height with the same limits for every bottom tab. */
+export function clampDockHeight(value: unknown, editorHeight: number): number {
+  return clampBottomHeight(value, editorHeight, DOCK_MIN_TIMELINE_HEIGHT, DOCK_MIN_HEIGHT);
+}
+
+/**
  * Vertical chrome inside `.editor-pane` that the dock may never cover (arrangement
  * ruler/header row and scroll gutter). This was 120px while the 53px workspace
  * toolbar lived inside the pane; the toolbar now spans the shell in its own grid
@@ -1683,18 +1695,18 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
     // Give the vertical channel layout room while retaining a usable timeline on short windows.
     const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.4)));
-    return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
+    return clampDockHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
   useEffect(() => {
     const editorPane = document.querySelector(".editor-pane");
     const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
-    const clamped = clampBottomHeight(bottomHeight, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+    const clamped = clampDockHeight(bottomHeight, editorHeight);
     if (clamped !== bottomHeight) {
       setBottomHeight(clamped);
       localStorage.setItem("float-bottom-height", String(clamped));
     }
-  }, [windowHeight, bottomHeight, bottomTab]);
+  }, [windowHeight, bottomHeight]);
 
   const isNarrow = windowWidth <= 1366;
 
@@ -1735,16 +1747,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
     let nextHeight = bottomHeight;
     if (e.key === "ArrowUp") {
-      nextHeight = clampBottomHeight(bottomHeight + 10, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+      nextHeight = clampDockHeight(bottomHeight + 10, editorHeight);
     } else if (e.key === "ArrowDown") {
-      nextHeight = clampBottomHeight(bottomHeight - 10, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+      nextHeight = clampDockHeight(bottomHeight - 10, editorHeight);
     } else {
       return;
     }
     e.preventDefault();
     setBottomHeight(nextHeight);
     localStorage.setItem("float-bottom-height", String(nextHeight));
-  }, [bottomHeight, bottomTab]);
+  }, [bottomHeight]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [browserQuery, setBrowserQuery] = useState("");
@@ -1795,11 +1807,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const openBottomTab = useCallback((tab: BottomTab) => {
     setBottomTab(tab === "device" ? "mixer" : tab);
     setBottomOpen(true);
-    if (tab === "piano") {
-      const height = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
-      setBottomHeight(previous => clampBottomHeight(Math.max(previous, 640), height, 80, 520));
-    }
-  }, [windowHeight]);
+  }, []);
 
   const pluginHealthAttentionRef = useRef<HTMLDetailsElement | null>(null);
   const pendingPluginHealthTargetRef = useRef<{ trackId: string; effectId: string } | null>(null);
@@ -4715,20 +4723,20 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
 
         <PanelSplitter orientation="horizontal" label={t("layout.resizerMixerEditor")} value={bottomHeight}
-          min={bottomTab === "piano" ? clampBottomHeight(520, windowHeight - 38, 80, 520) : 200} max={Math.max(200, windowHeight - (bottomTab === "piano" ? 200 : 300))} className="resizer-bottom" hidden={!detailVisible}
+          min={DOCK_MIN_HEIGHT} max={Math.max(DOCK_MIN_HEIGHT, windowHeight - 200)} className="resizer-bottom" hidden={!detailVisible}
           onKeyDown={handleBottomKeyDown}
-          onResize={value => { const height = clampBottomHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
+          onResize={value => { const height = clampDockHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
           onDoubleClick={() => {
             // Toggle between a compact dock and a tall editing dock.
             const editorHeight = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
-            const tall = clampBottomHeight(Math.round(editorHeight * (bottomTab === "piano" ? 0.82 : 0.6)), editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
-            const next = bottomHeight >= tall - 8 ? clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200) : tall;
+            const tall = clampDockHeight(Math.round(editorHeight * 0.72), editorHeight);
+            const next = bottomHeight >= tall - 8 ? clampDockHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight) : tall;
             setBottomHeight(next);
             localStorage.setItem("float-bottom-height", String(next));
           }}
           title={t("layout.resizerHint")} />
 
-        {availableBottomTabs.length > 0 && <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
+        {availableBottomTabs.length > 0 && <section className="bottom-dock" hidden={!detailVisible} style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
           <div className="dock-header">
             <PanelTabs<BottomTab> className="deck-tabs" label={t("layout.editorDetailPanels")} idPrefix="bottom"
               active={bottomOpen ? activeBottomTab : null} onSelect={openBottomTab} controls="bottom-editor-content"

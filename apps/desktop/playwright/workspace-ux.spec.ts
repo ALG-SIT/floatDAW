@@ -126,12 +126,14 @@ async function selectClip(page: import("@playwright/test").Page) {
 test("lower editor preserves its saved height, collapses from its own keyboard focus and restores its size", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
+  const mixerDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
   const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
-  expect(savedDockHeight).toBeGreaterThanOrEqual(520);
+  // Switching to the piano roll keeps the shared dock height.
+  expect(savedDockHeight).toBe(mixerDockHeight);
   expect((await page.locator(".timeline-section").boundingBox())!.height).toBeGreaterThanOrEqual(80);
-  expect((await page.locator(".piano-roll-workspace").boundingBox())!.height).toBeGreaterThanOrEqual(200);
+  expect((await page.locator(".piano-roll-workspace").boundingBox())!.height).toBeGreaterThanOrEqual(150);
   await page.locator(".piano-roll-workspace").focus();
   await page.keyboard.press("ControlOrMeta+j");
   await expect(page.locator(".dock-content")).toBeHidden();

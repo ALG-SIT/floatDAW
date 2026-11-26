@@ -35,7 +35,7 @@ input[type=range] { accent-color: var(--accent); }
 .song-map-shell > .ai-pane > [role="tabpanel"]:not(.partner-panel) { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .song-map-shell.browser-closed > .browser-pane, .song-map-shell.context-closed > .ai-pane { display: none; }
 .song-map-shell.browser-open > .browser-pane { display: flex; flex-direction: column; }
-.workspace-toolbar { position: relative; display: flex; align-items: center; flex-wrap: wrap; flex: 0 0 auto; min-height: 68px; gap: 4px 18px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
+.workspace-toolbar { position: relative; display: flex; align-items: center; flex-wrap: wrap; flex: 0 0 auto; min-height: 68px; gap: 4px 18px; padding: 10px 0; }
 .topbar { display: contents; }
 .topbar > div:first-child { flex: 0 0 auto; }
 .brand-row { gap: 12px; }
@@ -134,8 +134,8 @@ input[type=range] { accent-color: var(--accent); }
 .add-track-row { padding: 8px; gap: 5px; }
 .add-track-row button { font-size: var(--font-xs); }
 .bottom-dock { background: var(--surface-1); border: 1px solid var(--line-soft); border-radius: var(--island-radius); margin: 0 0 8px; padding: 0 10px 8px; min-height: 0; overflow: auto; }
-.bottom-dock.detail-empty { min-height: 64px; overflow: hidden; }
-.bottom-dock.detail-empty .dock-empty { display: none; }
+/* A hidden editor panel leaves nothing behind; the toolbar toggle reopens it. */
+.bottom-dock[hidden] { display: none !important; }
 .selection-toolbar { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-bottom: 4px; }
 .selection-toolbar > div { display: flex; align-items: center; gap: 8px; margin-right: auto; min-width: 0; }
 .selection-toolbar strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-lg); }
