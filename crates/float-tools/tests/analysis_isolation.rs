@@ -769,3 +769,76 @@ fn clip_analysis_excludes_an_overlapping_clip_on_the_same_track() {
     );
     assert_eq!(api.get_project_overview().unwrap().revision, revision);
 }
+
+#[test]
+fn render_visual_shared_operation_returns_png_and_revision() {
+    let media = media_id(950);
+    let tone = Track::with_clips(
+        TrackId::from_uuid(uid(951)),
+        TrackKind::Audio,
+        "1 kHz Tone",
+        vec![clip(953, media, FRAMES)],
+        TrackMixState::default(),
+    );
+    let silent = Track::with_clips(
+        TrackId::from_uuid(uid(952)),
+        TrackKind::Audio,
+        "Silent Track",
+        vec![],
+        TrackMixState::default(),
+    );
+    let api = api(
+        project(vec![tone, silent], vec![asset(media, "tone")]),
+        HashMap::from([(media, sine(1000.0, 0.5, FRAMES))]),
+    );
+    for kind in ["stems", "spectrogram"] {
+        let result = api
+            .agent_call("render_visual", serde_json::json!({"kind":kind}))
+            .unwrap();
+        assert_eq!(result["summary"]["revision"], 0);
+        assert_eq!(result["summary"]["range"]["end_sample"], FRAMES);
+        assert!(result["summary"]["target"].is_object());
+        assert_eq!(result["image"]["mime_type"], "image/png");
+        let png: Vec<u8> = serde_json::from_value(result["image"]["bytes"].clone()).unwrap();
+        let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        assert!(img.width() <= 1600 && img.height() <= 1200);
+        if kind == "stems" {
+            let summary = &result["summary"];
+            let lanes = summary["lanes"].as_array().unwrap();
+            assert_eq!(lanes.len(), 2);
+            let h = summary["scale"]["lane_height_pixels"].as_u64().unwrap() as u32;
+            assert_eq!(img.height(), 2 * h);
+            assert!(lanes[0]["peak_linear"].as_f64().unwrap() > 0.2);
+            assert_eq!(lanes[1]["rms_linear"].as_f64(), Some(0.0));
+            let ink: Vec<_> = img
+                .enumerate_pixels()
+                .filter(|(_, _, p)| p.0 == [88, 220, 204])
+                .collect();
+            assert!(ink.iter().any(|(_, y, _)| *y < h && *y != h / 2));
+            assert_eq!(
+                ink.iter().filter(|(_, y, _)| *y == h + h / 2).count(),
+                img.width() as usize
+            );
+            assert!(!ink.iter().any(|(_, y, _)| *y >= h && *y != h + h / 2));
+        } else {
+            let y = (0..img.height())
+                .max_by_key(|&y| img.get_pixel(img.width() / 2, y).0[1])
+                .unwrap();
+            let frequency =
+                20.0 * 1000.0_f64.powf(1.0 - f64::from(y) / f64::from(img.height() - 1));
+            assert!(
+                (frequency - 1000.0).abs() < 40.0,
+                "brightest row at {frequency} Hz"
+            );
+        }
+        if let Some(dir) = std::env::var_os("FLOAT_VISUAL_TEST_SAMPLES") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join(format!("{kind}.png")),
+                png,
+            )
+            .unwrap();
+        }
+    }
+}

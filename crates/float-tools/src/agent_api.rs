@@ -71,6 +71,11 @@ arguments!(BulkAnalysisArgs {
     kind: float_dsp::AnalysisKind,
     range: Option<SampleRange>
 });
+arguments!(VisualArgs {
+    kind: crate::VisualKind,
+    track_id: Option<TrackId>,
+    range: Option<SampleRange>
+});
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
 arguments!(AnalysisJobIdArgs { job_id: String });
 #[derive(Deserialize, JsonSchema)]
@@ -302,6 +307,10 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         entry::<BulkAnalysisArgs>(
             "analyze_audio_bulk",
             "Measure 1..=32 targets from one immutable revision with bounded parallelism; results retain input order.",
+        ),
+        entry::<VisualArgs>(
+            "render_visual",
+            "Render a PNG of aligned isolated stem waveforms or a mix/track spectrogram. Pass kind (stems or spectrogram), optional track_id, and optional half-open range in project sample frames. The image is a guide, not a substitute for numeric measurements.",
         ),
         entry::<ProjectAnalysisArgs>(
             "analyze_project",
@@ -557,6 +566,10 @@ impl ToolApi {
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;
                 encode(self.analyze_audio_in_range(p.target, p.kind, p.range)?)
+            }
+            "render_visual" => {
+                let p: VisualArgs = decode(params)?;
+                encode(self.render_visual(p.kind, p.track_id, p.range)?)
             }
             "analyze_audio_bulk" => {
                 let p: BulkAnalysisArgs = decode(params)?;

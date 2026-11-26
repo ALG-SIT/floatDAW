@@ -1,5 +1,9 @@
 //! v3 §6.2 single Tool API implementation and v3 §11 permission boundary.
 
+#[path = "visual.rs"]
+mod visual;
+pub use visual::{VisualImage, VisualKind, VisualResult};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1100,17 +1104,6 @@ impl ToolApi {
         requested: Option<SampleRange>,
         renderer: Option<&float_engine::OfflineSnapshotRenderer>,
     ) -> ToolResult<AnalyzeAudioResult> {
-        let render_project = |project: Project, range: SampleRange, target: Option<TrackId>| {
-            if let Some(renderer) = renderer {
-                renderer
-                    .render_project_target(&project, range.start_sample, range.end_sample, target)
-                    .map_err(map_service_error)
-            } else {
-                self.service
-                    .render_project_target(project, range.start_sample, range.end_sample, target)
-                    .map_err(map_service_thread_error)
-            }
-        };
         let range = match requested {
             None => resolve_analysis_range(snapshot.project(), target)?,
             Some(range) => {
@@ -1149,6 +1142,63 @@ impl ToolApi {
                 }
                 validate_range(range)?;
                 range
+            }
+        };
+        let (render, isolated_track, render_scope, fidelity) =
+            self.render_analysis_target(snapshot, target, range, renderer)?;
+        if kind == AnalysisKind::Embedding {
+            let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
+            return Ok(AnalyzeAudioResult {
+                target,
+                revision: snapshot.revision().get(),
+                range,
+                isolated_track,
+                render_scope,
+                fidelity,
+                analysis: AnalysisSummary {
+                    kind,
+                    sample_rate: render.sample_rate,
+                    channels: 2,
+                    frames: (render.samples.len() / 2) as u64,
+                    loudness: None,
+                    spectrum: None,
+                    diagnostics: None,
+                    embedding,
+                },
+            });
+        }
+        Ok(AnalyzeAudioResult {
+            target,
+            revision: snapshot.revision().get(),
+            range,
+            isolated_track,
+            render_scope,
+            fidelity,
+            analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
+        })
+    }
+
+    fn render_analysis_target(
+        &self,
+        snapshot: &float_engine::EngineSnapshot,
+        target: AnalysisTarget,
+        range: SampleRange,
+        renderer: Option<&float_engine::OfflineSnapshotRenderer>,
+    ) -> ToolResult<(
+        float_engine::OfflineRender,
+        Option<TrackId>,
+        AnalysisRenderScope,
+        PreviewFidelity,
+    )> {
+        let render_project = |project: Project, range: SampleRange, target: Option<TrackId>| {
+            if let Some(renderer) = renderer {
+                renderer
+                    .render_project_target(&project, range.start_sample, range.end_sample, target)
+                    .map_err(map_service_error)
+            } else {
+                self.service
+                    .render_project_target(project, range.start_sample, range.end_sample, target)
+                    .map_err(map_service_thread_error)
             }
         };
         let (render, isolated_track, render_scope) = match target {
@@ -1225,36 +1275,7 @@ impl ToolApi {
         {
             fidelity = scope_fidelity_to_track(fidelity, snapshot.project(), track_id);
         }
-        if kind == AnalysisKind::Embedding {
-            let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
-            return Ok(AnalyzeAudioResult {
-                target,
-                revision: snapshot.revision().get(),
-                range,
-                isolated_track,
-                render_scope,
-                fidelity,
-                analysis: AnalysisSummary {
-                    kind,
-                    sample_rate: render.sample_rate,
-                    channels: 2,
-                    frames: (render.samples.len() / 2) as u64,
-                    loudness: None,
-                    spectrum: None,
-                    diagnostics: None,
-                    embedding,
-                },
-            });
-        }
-        Ok(AnalyzeAudioResult {
-            target,
-            revision: snapshot.revision().get(),
-            range,
-            isolated_track,
-            render_scope,
-            fidelity,
-            analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
-        })
+        Ok((render, isolated_track, render_scope, fidelity))
     }
 
     /// Renders and analyzes the whole mix (or an explicit range) without mutating the

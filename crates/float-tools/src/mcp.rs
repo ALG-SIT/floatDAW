@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
+use base64::Engine;
 use float_core::{Batch, CommandKind, IntentScope, TrackId};
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{Implementation, ServerCapabilities, ServerInfo},
+    model::{CallToolResult, Content, Implementation, ServerCapabilities, ServerInfo},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -285,6 +286,23 @@ impl ToolApiBackend for ToolApi {
     }
 }
 
+/// Converts a `render_visual` result to numeric structured data and a separate MCP image.
+pub fn render_visual_mcp_result(mut result: serde_json::Value) -> CallToolResult {
+    let image = result
+        .as_object_mut()
+        .and_then(|object| object.remove("image"));
+    let mut response = CallToolResult::structured(result);
+    if let Some(image) =
+        image.and_then(|value| serde_json::from_value::<crate::VisualImage>(value).ok())
+    {
+        response.content.push(Content::image(
+            base64::engine::general_purpose::STANDARD.encode(image.bytes),
+            image.mime_type,
+        ));
+    }
+    response
+}
+
 /// Uniform structured MCP result envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct ToolResponse<T: JsonSchema> {
@@ -496,11 +514,23 @@ impl FloatMcpServer {
         name = "agent_call",
         description = "Call one shared Float DAW Agent operation. Start with method get_agent_tools, then use the published parameter schemas."
     )]
-    async fn agent_call(
-        &self,
-        input: Parameters<AgentCall>,
-    ) -> Json<ToolResponse<serde_json::Value>> {
-        Json(self.api.agent_call(&input.0.method, input.0.params).into())
+    async fn agent_call(&self, input: Parameters<AgentCall>) -> CallToolResult {
+        let method = input.0.method;
+        let api = self.api.clone();
+        let params = input.0.params;
+        if method == "render_visual" {
+            return match tokio::task::spawn_blocking(move || api.agent_call(&method, params)).await
+            {
+                Ok(Ok(result)) => render_visual_mcp_result(result),
+                Ok(Err(error)) => CallToolResult::structured_error(serde_json::json!(error)),
+                Err(_) => {
+                    CallToolResult::error(vec![Content::text("Visual render worker failed.")])
+                }
+            };
+        }
+        CallToolResult::structured(serde_json::json!(ToolResponse::from(
+            api.agent_call(&method, params)
+        )))
     }
 
     /// Returns project tempo, meter, sample rate, tracks, length, and recent history.

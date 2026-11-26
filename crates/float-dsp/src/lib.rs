@@ -3870,7 +3870,9 @@ fn empty_spectrum() -> SpectrumSummary {
     }
 }
 
-fn fft_radix2(values: &mut [(f64, f64)]) {
+/// Transforms complex samples in place. The input length must be a nonzero power of two.
+pub fn fft_radix2(values: &mut [(f64, f64)]) {
+    assert!(values.len().is_power_of_two());
     let length = values.len();
     debug_assert!(length.is_power_of_two());
     let mut reversed = 0;

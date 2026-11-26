@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 float-core = { path = "../float-core" }
 float-dsp = { path = "../float-dsp" }
 float-engine = { path = "../float-engine" }
