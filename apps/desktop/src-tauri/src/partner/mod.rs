@@ -229,6 +229,7 @@ struct Run<'a> {
 
     plan: Vec<(String, String)>,
     plan_summary: Option<String>,
+    seen_plans: HashSet<Vec<(String, String)>>,
     model_calls: usize,
     tool_calls: usize,
     format_repairs: usize,
@@ -239,6 +240,7 @@ struct Run<'a> {
     last_call: Option<(String, String, usize, u32)>,
     success_cycle: VecDeque<(String, blake3::Hash, blake3::Hash)>,
     seen_results: HashSet<blake3::Hash>,
+    waiting_polls: HashMap<(String, String), tokio::time::Instant>,
     cycle_revision: Option<u64>,
     /// Every call ID used in this run.
     call_ids: HashSet<String>,
@@ -406,6 +408,7 @@ pub(crate) async fn run(
         measured_input: None,
         plan: Vec::new(),
         plan_summary: None,
+        seen_plans: HashSet::new(),
         model_calls: 0,
         tool_calls: 0,
         format_repairs: 0,
@@ -415,6 +418,7 @@ pub(crate) async fn run(
         last_call: None,
         success_cycle: VecDeque::new(),
         seen_results: HashSet::new(),
+        waiting_polls: HashMap::new(),
         cycle_revision: None,
         call_ids: HashSet::new(),
         warnings: Vec::new(),
@@ -2110,7 +2114,16 @@ Context used: about {used}%.",
             self.last_call = None;
             self.cycle_revision = revision_before_dispatch;
         }
-        if !matches!(call.name.as_str(), "finish" | "ask_user" | "measure_mix")
+        let waiting = self.waiting_polls.remove(&key);
+        if let Some(next_poll) = waiting {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Some(Terminal::Cancelled),
+                _ = tokio::time::sleep_until(next_poll) => {},
+            }
+        }
+        if waiting.is_none()
+            && !matches!(call.name.as_str(), "finish" | "ask_user" | "measure_mix")
             && let Some((name, arguments, observation, repeats)) = self.last_call.as_mut()
             && *name == key.0
             && *arguments == key.1
@@ -2263,13 +2276,25 @@ Context used: about {used}%.",
             }
             return None;
         }
+        if outcome_value(&outcome).is_some_and(|value| active_job_poll(&call.name, value)) {
+            // Unchanged progress is expected while a worker runs. Rate-limit each
+            // job without hiding failures or terminal statuses from the model.
+            self.waiting_polls.insert(
+                key,
+                tokio::time::Instant::now() + Duration::from_millis(250),
+            );
+            self.push_result(call, text, false, protect);
+            return None;
+        }
         // Compare the full observation, not its truncated display.
         let revision_after = self.facade.revision().ok();
         let result_hash = blake3::hash(text.as_bytes());
         let novel_result = self.seen_results.insert(result_hash);
         let progressed = novel_result
             || revision_before_dispatch != revision_after
-            || plan_before.is_some_and(|before| before != self.plan)
+            || plan_before.is_some_and(|before| {
+                before != self.plan && self.seen_plans.insert(self.plan.clone())
+            })
             || self.edits.len() != previous_edits;
         self.cycle_revision = revision_after;
         if progressed {
@@ -5261,6 +5286,24 @@ fn reported_true_peak(detail: &str) -> Option<f64> {
         numeric.parse::<f64>().ok()
     })?;
     Some(value)
+}
+
+fn active_job_poll(name: &str, value: &Value) -> bool {
+    match name {
+        "get_plugin_sound_capture_status" => {
+            value.get("cancelled").and_then(Value::as_bool) != Some(true)
+                && (value.get("active").and_then(Value::as_bool) == Some(true)
+                    || value
+                        .get("pending")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|count| count > 0))
+        }
+        "get_import_status" | "get_export_status" => matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("pending" | "running" | "active")
+        ),
+        _ => false,
+    }
 }
 
 fn outcome_value(outcome: &Outcome) -> Option<&Value> {

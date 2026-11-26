@@ -3692,6 +3692,14 @@ impl DesktopFacade {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_sound_capture_active_for_test(&self, active: bool) {
+        self.sound_capture
+            .as_ref()
+            .unwrap()
+            .set_active_for_test(active);
+    }
+
     pub(crate) fn plugin_sound_capture_status(&self) -> serde_json::Value {
         self.sound_capture.as_ref().map_or_else(
             || serde_json::json!({"enabled":false}),

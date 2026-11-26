@@ -2442,6 +2442,67 @@ fn review_partner_stops_repeated_successful_plan_search_cycle() {
     booted.runtime.close_session().unwrap();
 }
 
+#[test]
+fn review2_partner_can_poll_unchanged_running_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted.facade.set_sound_capture_active_for_test(true);
+    let facade = booted.facade.clone();
+    let mut responses = vec![call(
+        "find_tools",
+        json!({"query":"get_plugin_sound_capture_status"}),
+    )];
+    responses.extend((0..7).map(|_| call("get_plugin_sound_capture_status", json!({}))));
+    responses.push(call(
+        "ask_user",
+        json!({"question":"Capture finished. What next?"}),
+    ));
+    let provider = ScriptedProvider::new(responses).before_request(7, move || {
+        facade.set_sound_capture_active_for_test(false);
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Check the sound capture",
+        edit_route(),
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("Capture finished. What next?"),
+        "{}",
+        result.response.text
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 9, "{}", result.response.text);
+    for (index, (_, messages)) in requests.iter().enumerate().skip(2) {
+        let result = messages
+            .iter()
+            .rev()
+            .find_map(|msg| match msg {
+                HarnessMessage::ToolResult {
+                    name,
+                    content,
+                    is_error: false,
+                    ..
+                } if name == "get_plugin_sound_capture_status" => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            result.contains(if index == 8 {
+                "\"active\":false"
+            } else {
+                "\"active\":true"
+            }),
+            "{result}"
+        );
+    }
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
@@ -2549,6 +2610,38 @@ fn review2_dynamic_partner_draft_requires_explicit_automation_adoption() {
     assert!(project_snapshot(&booted.facade).track(track).is_none());
     drop(server);
     runtime.shutdown().unwrap();
+}
+
+#[test]
+fn review2_partner_stops_plan_status_oscillation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut responses = (0..6)
+        .flat_map(|_| {
+            ["pending", "in_progress"].map(|status| {
+                call(
+                    "update_plan",
+                    json!({"steps":[{"text":"Write drums", "status":status}]}),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    responses.push(call(
+        "ask_user",
+        json!({"question":"The loop was not stopped."}),
+    ));
+    let scripted_count = responses.len();
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(&booted.facade, &provider, "Write drums", edit_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(
+        result.response.text.contains("repeating"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("The loop was not stopped."));
+    assert!(provider.requests.lock().unwrap().len() < scripted_count);
+    booted.runtime.close_session().unwrap();
 }
 
 #[test]
