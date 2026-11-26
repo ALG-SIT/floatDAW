@@ -55,6 +55,9 @@ import TrackHeader from "./components/TrackHeader";
 import { resolveTrackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
+import { PartnerModelPicker } from "./components/PartnerModelPicker";
+import { PartnerSetup, PartnerSuggestions } from "./components/PartnerSetup";
+import type { AiProviderId, PartnerAiSettings } from "./partnerProviders";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
@@ -85,7 +88,6 @@ export interface ChatMessage {
   role: "user" | "model";
   content: string;
   provider?: string;
-  scope?: string;
   draftId?: string;
   route?: AiRouteSummary;
   streaming?: boolean;
@@ -94,6 +96,7 @@ export interface ChatMessage {
   proposalStatus?: "not_requested" | "ready" | "needs_repair";
   validationErrors?: { code: string; message: string }[];
   planArtifacts?: { stage: string; status: string; content: unknown }[];
+  plan?: AiProgressPlanStep[];
   /** What the Partner said and did while answering; absent on messages saved before this existed. */
   activity?: PartnerActivity;
 }
@@ -136,18 +139,6 @@ export interface AiRouteSummary {
   plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
   reason: string;
   confidence: number | null;
-}
-
-export type AiScopeMode = "project" | "selection";
-
-export function resolveAiScope(
-  mode: AiScopeMode,
-  selection: { trackId?: string | null; clipId?: string | null },
-): { trackId: string | null; clipId: string | null } {
-  if (mode === "selection" && selection.trackId) {
-    return { trackId: selection.trackId, clipId: selection.clipId ?? null };
-  }
-  return { trackId: null, clipId: null };
 }
 
 type AiPlanStep = Draft["plan"][number];
@@ -274,7 +265,7 @@ import type {
   SendRoute,
   TransportView,
 } from "./types";
-import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, barPositionToTick, nearestBarTick, tickToBarPosition, type Viewport } from "./renderer";
+import { formatMusicalTick, barPositionToTick, nearestBarTick, tickToBarPosition } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
@@ -371,12 +362,6 @@ function formatRecordingElapsed(frames: number, sampleRate: number): string {
   return `${String(minutes).padStart(2, "0")}:${rest.toFixed(1).padStart(4, "0")}`;
 }
 
-/** Human label for a clip, which has no name: where it starts, in bars. */
-function clipBarLabel(clip: ClipDetail, timebase: Viewport, t: TranslateFn): string {
-  const position = meterPosition(sampleToBeatTick(clipStartSample(clip, timebase), timebase), timebase.meterSegments ?? []);
-  return t("clip.atBar", { bar: position.bar });
-}
-
 function objectValue(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
@@ -443,12 +428,6 @@ function formatSignedDb(value: number | null | undefined, fallback: string): str
   return `${value > 0 ? "+" : ""}${value.toFixed(1)} dB`;
 }
 
-const PARTNER_SUGGESTION_KEYS = [
-  "partner.suggestion.chorus",
-  "partner.suggestion.mixCheck",
-  "partner.suggestion.drums",
-] as const satisfies readonly MessageKey[];
-
 function executionStatusLabel(status: Draft["execution_status"], t: (key: MessageKey) => string): string {
   const keys: Record<Draft["execution_status"], MessageKey> = {
     queued: "partner.statusQueued",
@@ -487,8 +466,8 @@ function LivePartnerPlan({ plan, t }: {
     done: "partner.planDone",
     blocked: "partner.planBlocked",
   };
-  return <div className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading">
-    <div className="partner-live-plan-heading" id="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
+  return <div className="partner-live-plan" role="group" aria-label={t("partner.planProgress", { complete, total: plan.length })}>
+    <div className="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
     <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
       <span className="partner-plan-mark" aria-hidden="true">{step.status === "done" ? "✓" : step.status === "in_progress" ? "•" : "○"}</span>
       <span>{step.text}</span>
@@ -1469,7 +1448,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       });
       if (!aiRequestGateRef.current.isCurrent(requestId)) return;
       if (stage === "partner_plan_updated") {
-        if (plan) setAiProgressPlan(plan);
+        if (plan) {
+          setAiProgressPlan(plan);
+          setChatMessages(messages => messages.map(message => message.id === `assistant-${requestId}` ? { ...message, plan } : message));
+        }
         setAiProgressSummary(summary ?? "");
         return;
       }
@@ -1489,7 +1471,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
-  const setSettingsOpen = setShowSettings;
+  const [settingsAiProvider, setSettingsAiProvider] = useState<AiProviderId>();
+  const savingPartnerModel = useRef(false);
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   useEffect(() => {
     if (!showShortcutsHelp) return;
@@ -2625,7 +2608,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, [run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
-  const openSettings = useCallback(async () => {
+  const openSettings = useCallback(async (tab: SettingsTab = "general", provider?: AiProviderId) => {
+    setSettingsInitialTab(tab);
+    setSettingsAiProvider(provider);
     setSettingsError(null);
     setSettingsNotice(null);
     try {
@@ -2644,20 +2629,28 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, []);
 
   const persistSettings = useCallback(
-    async (next: AppSettings, applyAudio: boolean) => {
-      appSettingsRef.current = next;
-      setAppSettings(next);
+    async (next: AppSettings, applyAudio: boolean, waitForSave = false) => {
+      if (!waitForSave) {
+        appSettingsRef.current = next;
+        setAppSettings(next);
+      }
       setSettingsBusy(true);
       setSettingsError(null);
       setSettingsNotice(null);
       try {
         await invoke("set_app_settings", { settings: next, applyAudio });
+        if (waitForSave) {
+          appSettingsRef.current = next;
+          setAppSettings(next);
+        }
         if (applyAudio) {
           setSettingsNotice(t("settings.applied"));
           await refresh();
         }
+        return true;
       } catch (error) {
         setSettingsError(t("settings.applyFailed", { message: String(error) }));
+        return false;
       } finally {
         setSettingsBusy(false);
       }
@@ -3780,12 +3773,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
   }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
-  const aiScope = resolveAiScope("project", {
-    trackId: selectedClip?.track.track_id ?? selectedTrack?.track_id,
-    clipId: selectedClip?.clip.clip_id,
+  const undoPartnerChanges = (group: string) => void run(async () => {
+    const current = await invoke<DesktopState>("query_state");
+    if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
+    await invoke("undo");
   });
-  const aiTargetTrack = aiScope.trackId ? tracks.find((track) => track.track_id === aiScope.trackId) ?? null : null;
-
+  const openPartnerSettings = (provider?: AiProviderId) => void openSettings("ai", provider);
+  const choosePartnerPrompt = (key: MessageKey) => {
+    setAiPrompt(t(key));
+    aiPromptRef.current?.focus();
+  };
+  const savePartnerModel = async (ai: PartnerAiSettings) => {
+    const latest = appSettingsRef.current;
+    if (!latest || savingPartnerModel.current || aiRequestGateRef.current.hasActive()) return false;
+    savingPartnerModel.current = true;
+    try { return await persistSettings({ ...latest, ai }, false, true); }
+    finally { savingPartnerModel.current = false; }
+  };
 
   const startBeatProject = async () => {
     setShowProjectStart(false);
@@ -3858,7 +3862,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         role: "model",
         content: t("partner.refineCreated"),
         provider: ai.provider ?? undefined,
-        scope: t("ai.scopeProject"),
         draftId: result.draft_id,
       }]);
       setRefineFeedback((current) => ({ ...current, [draft.draft_id]: "" }));
@@ -3921,17 +3924,18 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const submitAiPrompt = async (overridePrompt?: string, retry = false) => {
     const prompt = (overridePrompt ?? aiPrompt).trim();
-    if (!prompt || aiRequestGateRef.current.hasActive()) return;
+    if (!prompt || savingPartnerModel.current || aiRequestGateRef.current.hasActive()) return;
 
-    if (!appSettings?.ai?.provider) {
+    const ai = appSettingsRef.current?.ai;
+    if (!ai?.provider) {
       setAiError(t("ai.errorNotConfigured"));
       return;
     }
 
-    const provider = appSettings.ai.provider;
-    const endpoint = appSettings.ai.endpoint;
-    const model = appSettings.ai.model;
-    const consent = appSettings.ai.cloud_consent;
+    const provider = ai.provider;
+    const endpoint = ai.endpoint;
+    const model = ai.model;
+    const consent = ai.cloud_consent;
 
     if (!model || model.trim() === "") {
       setAiError(t("ai.errorModelRequired"));
@@ -3945,20 +3949,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       return;
     }
 
-    // Determine target scope string for frontend logs
-    const scopeStr = aiScope.clipId && selectedClip && ui.project
-      ? clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)
-      : aiTargetTrack
-      ? t("ai.scopeTrack", { name: aiTargetTrack.name })
-      : t("ai.scopeProject");
-
     const userMsgId = crypto.randomUUID();
     const newUserMsg: ChatMessage = {
       id: userMsgId,
       role: "user",
       content: prompt,
       provider,
-      scope: scopeStr,
     };
 
     // A failed attempt leaves its activity log as a reply with no text after
@@ -3990,7 +3986,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       role: "model",
       content: "",
       provider,
-      scope: scopeStr,
       streaming: true,
       activity: emptyActivity(reqId),
     }]);
@@ -4020,8 +4015,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         endpoint,
         model,
         messages: apiMessages,
-        scopeTrackId: aiScope.trackId,
-        scopeClipId: aiScope.clipId,
       });
 
       if (!aiRequestGateRef.current.isCurrent(reqId)) return;
@@ -4031,7 +4024,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         role: "model",
         content: localizedRouterFallback(res.route, t) ?? res.response.text,
         provider,
-        scope: scopeStr,
         draftId: res.draft_id,
         route: res.route,
         streaming: false,
@@ -4049,7 +4041,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       }
 
       setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id
-        ? { ...modelMsg, activity: finalizeActivity(message.activity) }
+        ? { ...modelMsg, plan: message.plan, activity: finalizeActivity(message.activity) }
         : message));
       if (res.draft_id) {
         await refreshDraftProjection();
@@ -4956,9 +4948,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
           {partnerBackend === "builtin" && (
             <div className="acp-session-bar">
-              {appSettings?.ai?.provider && <span className="acp-session-status" data-connected="true" role="status">
-                {appSettings.ai.provider} ({appSettings.ai.model || t("ai.noModel")})
-              </span>}
               <div className="acp-session-controls">
                 <button
                   type="button"
@@ -4987,27 +4976,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <ExternalPartnerPanel agent={"opencode" as AcpAgent} active={partnerBackend === "opencode"} onBusy={setExternalBusy} onSettingsControllerChange={updateOpenCodeSettings} />
           {partnerBackend === "builtin" && <>
           <div className="partner-content-scroll">
-            {!appSettings?.ai?.provider && <div className="acp-onboarding ai-not-configured" role="status">
-              <Icon name="audio" size={28} />
-              <p>{t("partner.notConfigured")}</p>
-            </div>}
+            {appSettings && (!appSettings.ai?.provider || !appSettings.ai.model) && <PartnerSetup
+              onSettings={openPartnerSettings} onExternal={() => void openSettings("acp")} onPrompt={choosePartnerPrompt}
+            />}
             <>
               <div className="chat-messages-list" hidden={!appSettings?.ai?.provider && chatMessages.length === 0 && !aiGenerating && !aiError && orphanPendingDrafts.length === 0 && inactiveDrafts.length === 0} ref={attachChatViewport} tabIndex={0} onScroll={(event) => {
                 const node = event.currentTarget;
                 chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
               }}>
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
-                appSettings?.ai?.provider ? (
+                appSettings?.ai?.model ? (
                   <div className="chat-empty-note">
                     <p>{t("partner.noHistory")}</p>
-                    <div className="partner-suggestions" role="group" aria-label={t("partner.suggestionsLabel")}>
-                      {PARTNER_SUGGESTION_KEYS.map((key) => (
-                        <button key={key} type="button" className="partner-suggestion" onClick={() => {
-                          setAiPrompt(t(key));
-                          aiPromptRef.current?.focus();
-                        }}>{t(key)}</button>
-                      ))}
-                    </div>
+                    <PartnerSuggestions onPrompt={choosePartnerPrompt} />
                   </div>
                 ) : null
               ) : (
@@ -5054,6 +5035,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                                 </div>}
                                 {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
                                 {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
+                                {!msg.streaming && msg.plan?.length ? <LivePartnerPlan plan={msg.plan} t={t} /> : null}
                                 <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
                               </>
                             )}
@@ -5077,7 +5059,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                             )}
                             {(() => {
                               const run = partnerRun(msg.planArtifacts);
-                              return run ? <PartnerRunSummary run={run} /> : null;
+                              return run ? <PartnerRunSummary run={run} history={history} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
                             })()}
                             {(() => {
                               const candidate = preferenceCandidate(msg.planArtifacts);
@@ -5144,30 +5126,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 value={aiPrompt}
                 placeholder={t("aiDock.placeholder")}
                 autoResize
-                canEnter={!aiGenerating}
+                canEnter={!aiGenerating && !settingsBusy && Boolean(appSettings?.ai?.model)}
                 textareaRef={element => { aiPromptRef.current = element; }}
                 onChange={setAiPrompt}
                 onSubmit={() => void submitAiPrompt()}
               >
                 <div className="acp-composer-toolbar">
-                  {appSettings?.ai?.provider ? (
-                    <span className="acp-model-unavailable">{`${appSettings.ai.provider} · ${appSettings.ai.model || t("ai.noModel")}`}</span>
-                  ) : (
-                    <span className="acp-model-unavailable">{t("acp.modelUnavailable")}</span>
-                  )}
-                  <button
-                    type="button"
-                    className="acp-config-trigger"
-                    aria-label={t("partner.settings")}
-                    title={t("partner.settings")}
-                    disabled={aiGenerating}
-                    onClick={() => {
-                      setSettingsInitialTab("ai");
-                      setSettingsOpen(true);
-                    }}
-                  >
-                    <Icon name="settings" size={16} />
-                  </button>
+                  <PartnerModelPicker ai={appSettings?.ai} disabled={aiGenerating || settingsBusy || !appSettings}
+                    onSave={savePartnerModel} onSettings={openPartnerSettings} />
                   {aiGenerating ? (
                     <button
                       className="acp-send ai-send-button"
@@ -5184,7 +5150,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                       type="submit"
                       aria-label={t("partner.send")}
                       title={t("partner.send")}
-                      disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}
+                      disabled={ui.busy || settingsBusy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider || !appSettings.ai.model}
                     >
                       <Icon name="send" />
                     </button>
@@ -5547,6 +5513,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       {showSettings && appSettings && (
         <SettingsModal
           initialTab={settingsInitialTab}
+          initialAiProvider={settingsAiProvider}
           settings={appSettings}
           partnerBackend={partnerBackend as PartnerBackend}
           acpSettingsController={partnerBackend === "builtin" ? null : acpControllers[partnerBackend as keyof typeof acpControllers] ?? null}

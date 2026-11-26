@@ -139,10 +139,11 @@ describe("PartnerRunSummary", () => {
     expect(preferenceCandidate([{ stage: "preference_candidate", status: "pending_approval", content: candidate }])?.text).toBe(candidate.text);
   });
 
-  it("explains the single Undo and no longer lists edits or verification", async () => {
+  it("shows the change card and Undo guidance without duplicating verification", async () => {
     await render(<PartnerRunSummary run={partnerRun(artifacts)!} />, "en");
     expect(container.textContent).toContain("One Undo reverts every change");
-    expect(container.textContent).not.toContain("Lead -3 dB");
+    expect(container.textContent).toContain("Changes: 1");
+    expect(container.textContent).toContain("Lead -3 dB");
     expect(container.textContent).not.toContain("Verification");
     expect(container.querySelector("[data-status]")).toBeNull();
   });

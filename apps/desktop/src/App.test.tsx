@@ -42,7 +42,6 @@ import {
   calculateContextWidth,
   calculateGridColumns,
   AiRequestGate,
-  resolveAiScope,
   planDependencies,
   updatePlanSelection,
   canUseAdjustRouting,
@@ -243,18 +242,6 @@ describe("parallel proposal selection", () => {
 });
 
 describe("AI request and MCP client helpers", () => {
-  it("uses whole-project scope unless a concrete selection scope is requested", () => {
-    expect(resolveAiScope("project", { trackId: "track-1", clipId: "clip-1" })).toEqual({
-      trackId: null,
-      clipId: null,
-    });
-    expect(resolveAiScope("selection", { trackId: "track-1", clipId: "clip-1" })).toEqual({
-      trackId: "track-1",
-      clipId: "clip-1",
-    });
-    expect(resolveAiScope("selection", {})).toEqual({ trackId: null, clipId: null });
-  });
-
   it("shows and enforces dependencies when selecting plan commands", () => {
     const plan = [
       { command_index: 0, action_id: "add_track", label: "Add track", enabled: true },
