@@ -41,30 +41,34 @@ for (const theme of ["light", "dark"] as const) {
     await expect(audio).toHaveClass(/\bselected\b/);
     await expect(midi).toHaveClass(/\bmuted\b/);
 
+    await page.waitForTimeout(300);
     for (const [region, dominantChannel] of [[audio, 0], [midi, 2]] as const) {
-      const { tint, composite, text } = await region.locator(".timeline-region-title").evaluate((band) => {
+      const band = region.locator(".timeline-region-title");
+      const { tint, text } = await band.evaluate((node) => {
         const ctx = document.createElement("canvas").getContext("2d")!;
         const sample = () => Array.from(ctx.getImageData(0, 0, 1, 1).data);
-        const bg = getComputedStyle(band).backgroundColor;
-        const fg = getComputedStyle(band.querySelector("strong")!).color;
-        ctx.fillStyle = bg;
+        ctx.fillStyle = getComputedStyle(node).backgroundColor;
         ctx.fillRect(0, 0, 1, 1);
         const tint = sample();
-        // White bounds the brightest possible underlying clip fill/peak for light text.
-        ctx.fillStyle = "white";
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = getComputedStyle(node.querySelector("strong")!).color;
         ctx.fillRect(0, 0, 1, 1);
-        ctx.globalAlpha = Number(getComputedStyle(band.parentElement!).opacity);
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, 1, 1);
-        const composite = sample().slice(0, 3);
-        ctx.fillStyle = fg;
-        ctx.fillRect(0, 0, 1, 1);
-        return { tint, composite, text: sample().slice(0, 3) };
+        return { tint, text: sample().slice(0, 3) };
       });
+      // Translucent and derived from the track hue.
       expect(tint[3]).toBeGreaterThan(0);
       expect(tint[3]).toBeLessThan(255);
       expect(tint[dominantChannel]).toBeGreaterThan(tint[2 - dominantChannel] + 10);
-      expect((luminance(text) + 0.05) / (luminance(composite) + 0.05)).toBeGreaterThanOrEqual(4.5);
+      // Measure the real composited band pixel (band over the WebGL clip body) away from the text.
+      const box = (await band.boundingBox())!;
+      const shot = await page.screenshot({ clip: { x: box.x + 120, y: box.y + box.height / 2, width: 1, height: 1 } });
+      const composite = await page.evaluate(async (data) => {
+        const img = new Image(); img.src = `data:image/png;base64,${data}`; await img.decode();
+        const ctx = document.createElement("canvas").getContext("2d")!;
+        ctx.drawImage(img, 0, 0);
+        return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+      }, shot.toString("base64"));
+      expect((Math.max(luminance(text), luminance(composite)) + 0.05) / (Math.min(luminance(text), luminance(composite)) + 0.05)).toBeGreaterThanOrEqual(4.5);
     }
   });
 }

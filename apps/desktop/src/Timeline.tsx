@@ -39,7 +39,8 @@ import {
 } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
 import { CLIP_TITLE_HEIGHT_PX } from "./renderer";
-import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
+import { drawTimelineRuler, timelinePalette, WebGL2Renderer } from "./WebGL2Renderer";
+import { clipBodyColor, clipTitleColors } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
@@ -293,6 +294,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
+  // Title bands are composited over the WebGL clip body, so they follow the same theme palette.
+  const titlePalette = useMemo(() => timelinePalette(), [themeVersion]);
   useEffect(() => {
     const onThemeChange = () => setThemeVersion((version) => version + 1);
     window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
@@ -1349,7 +1352,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
             "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
             ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
-            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX }}>
+            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>
               <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
               <span>{clip.content.type.toUpperCase()}</span>
             </div>
