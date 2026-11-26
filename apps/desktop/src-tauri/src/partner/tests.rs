@@ -751,6 +751,58 @@ fn track_exists_guard(name: &str, expected: bool) -> crate::jev_router::NoChange
 }
 
 #[test]
+fn vision_partner_attaches_image_once_and_traces_only_numeric_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(dir.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Notes","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 96"}),
+        )
+        .unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"render_visual"})),
+        call("render_visual", json!({"kind":"stems"})),
+        call("project_summary", json!({})),
+        finish("Done"),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Show the arrangement",
+        Some(dir.path()),
+        CancellationToken::new(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    let attached: Vec<_> = requests
+        .iter()
+        .flat_map(|(_, messages)| messages.iter())
+        .filter_map(|m| match m {
+            HarnessMessage::ToolResult {
+                name,
+                content,
+                image: Some(image),
+                ..
+            } if name == "render_visual" => Some((content, image)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attached.len(), 1);
+    assert!(attached[0].0.contains("rms_linear"));
+    assert!(attached[0].1.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let trace_dir = dir.path().join("partner-traces");
+    let trace = std::fs::read_dir(trace_dir)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(trace.contains("rms_linear"));
+    assert!(!trace.contains("iVBORw0KGgo"));
+    assert!(!trace.contains("137,80,78,71"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn project_has_content_guard_ignores_empty_tracks_and_empty_midi_clips() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());

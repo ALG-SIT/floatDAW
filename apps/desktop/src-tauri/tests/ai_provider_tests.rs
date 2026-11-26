@@ -1446,6 +1446,7 @@ fn prior_messages() -> Vec<HarnessMessage> {
             call_id: "call-7".into(),
             name: "finish".into(),
             content: "done".into(),
+            image: None,
             is_error: false,
         },
     ]
@@ -1576,12 +1577,14 @@ async fn gemini_keeps_first_candidate_parts_call_ids_and_same_name_call_results(
             call_id: "same-a".into(),
             name: "ask_user".into(),
             content: "answer one".into(),
+            image: None,
             is_error: false,
         },
         HarnessMessage::ToolResult {
             call_id: "same-b".into(),
             name: "ask_user".into(),
             content: "answer two".into(),
+            image: None,
             is_error: false,
         },
     ];
@@ -1679,6 +1682,7 @@ async fn gemini_reuses_a_real_call_id_across_turns_without_losing_either_round_t
             call_id: "local-first".into(),
             name: "ask_user".into(),
             content: "first answer".into(),
+            image: None,
             is_error: false,
         },
         HarnessMessage::Assistant {
@@ -1699,6 +1703,7 @@ async fn gemini_reuses_a_real_call_id_across_turns_without_losing_either_round_t
             call_id: "local-second".into(),
             name: "ask_user".into(),
             content: "second answer".into(),
+            image: None,
             is_error: false,
         },
     ];
@@ -1913,6 +1918,7 @@ async fn lm_studio_does_not_retry_generic_500_and_retries_tool_continuation_once
             call_id: "prior-call".into(),
             name: "ask_user".into(),
             content: "yes".into(),
+            image: None,
             is_error: false,
         },
     ];

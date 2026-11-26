@@ -71,6 +71,7 @@ fn allowed(name: &str) -> bool {
             | "set_plugin_parameter"
             | "analyze_audio"
             | "analyze_audio_bulk"
+            | "render_visual"
             | "analyze_project"
             | "start_analysis_job"
             | "get_analysis_job_status"
@@ -174,6 +175,16 @@ impl Gate {
         } else {
             api.agent_call(name, params)
         };
+        // Keep raw bytes out of trace and activity serialization.
+        let visual_image = if name == "render_visual" {
+            result
+                .as_mut()
+                .ok()
+                .and_then(Value::as_object_mut)
+                .and_then(|value| value.remove("image"))
+        } else {
+            None
+        };
         if let Ok(value) = &mut result
             && let Ok((_, revision)) = api.current_project()
         {
@@ -205,6 +216,12 @@ impl Gate {
             super::activity::outcome(api, result.as_ref()),
         );
         match result {
+            Ok(mut result) if name == "render_visual" => {
+                if let Some(image) = visual_image {
+                    result["image"] = image;
+                }
+                float_tools::render_visual_mcp_result(result)
+            }
             Ok(result) if name == "get_plugin_editor_snapshot" => image_result(result),
             Ok(result) if result.is_object() => CallToolResult::structured(result),
             Ok(result) => CallToolResult::success(vec![Content::text(result.to_string())]),
@@ -508,7 +525,10 @@ mod tests {
             PermissionLevel::ReadOnly,
             None,
         ));
+        let trace = crate::agent_trace::TraceWriter::open(dir.path(), uuid::Uuid::new_v4());
+        let trace_path = trace.path().unwrap().to_owned();
         let gate = Gate {
+            trace: Some(Arc::new(Mutex::new(trace))),
             api: Some(api),
             ..Gate::default()
         };
@@ -528,6 +548,18 @@ mod tests {
             assert_eq!(result["revision"], before.revision().get());
             assert_eq!(result["render_scope"], "isolated_track");
         }
+        let visual = gate.call("render_visual", json!({"kind":"stems", "track_id":midi}));
+        assert_ne!(visual.is_error, Some(true), "{visual:?}");
+        let payload = serde_json::to_value(visual).unwrap();
+        assert_eq!(payload["content"][1]["type"], "image");
+        assert_eq!(payload["content"][1]["mimeType"], "image/png");
+        let pixels = payload["content"][1]["data"].as_str().unwrap();
+        assert!(pixels.starts_with("iVBORw0KGgo"));
+        assert!(payload["structuredContent"].get("image").is_none());
+        let trace = std::fs::read_to_string(trace_path).unwrap();
+        assert!(trace.contains("render_visual"));
+        assert!(!trace.contains(pixels));
+        assert!(!trace.contains("\"bytes\""));
         let after = service.snapshot().unwrap();
         assert_eq!(after.project(), before.project());
         assert_eq!(after.revision(), before.revision());

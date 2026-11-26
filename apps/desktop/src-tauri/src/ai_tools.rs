@@ -52,6 +52,8 @@ pub enum HarnessMessage {
         name: String,
         /// Tool output.
         content: String,
+        /// Binary tool image, kept out of observation text and traces.
+        image: Option<float_tools::VisualImage>,
         /// Whether the tool returned an error.
         is_error: bool,
     },
