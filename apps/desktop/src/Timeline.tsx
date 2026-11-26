@@ -39,9 +39,10 @@ import {
   type PeakData,
   type Viewport,
 } from "./renderer";
-import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
+import type { Batch, ClipDetail, TrackDetail, TrackGroup, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
 import { CLIP_BODY_INSET_PX, CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
+import { groupPreviewRegions } from "./groupPreview";
 import { timelinePalette } from "./timelinePalette";
 import { clipBodyColor, clipTitleColors } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
@@ -88,6 +89,8 @@ export function timelineContentHeight(availableContentHeight: number, tracksHeig
 interface Props {
   trackColors?: TrackColors;
   tracks: TrackDetail[];
+  projectTracks?: TrackDetail[];
+  trackGroups?: TrackGroup[];
   markers: MarkerDetail[];
   sampleRate: number;
   tempoBpm: number;
@@ -183,6 +186,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const { t } = useI18n();
   const {
     tracks,
+    projectTracks = tracks,
+    trackGroups,
     markers,
     sampleRate,
     tempoBpm,
@@ -250,7 +255,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const rendererRef = useRef<WebGL2Renderer | null>(null);
   const peaksRef = useRef<Map<string, PeakData>>(new Map());
   const pendingPeaksRef = useRef<Map<string, string>>(new Map());
-  const tracksRef = useRef(tracks);
+  const tracksRef = useRef(projectTracks);
   const clipboardRef = useRef<LocatedClip[]>([]);
   const dragRef = useRef<DragState | null>(null);
   const seekingRef = useRef(false);
@@ -307,7 +312,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return () => window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
   }, []);
   const located = useMemo(() => locateClips(tracks), [tracks]);
-  tracksRef.current = tracks;
+  tracksRef.current = projectTracks;
 
   // Tempo-map-only viewport for clip timebase conversion. The tick<->sample
   // helpers ignore the pixel geometry, so this stays valid before the canvas is
@@ -325,7 +330,17 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     dpr: 1,
   }), [sampleRate, tempoBpm, tempoChanges, tracks.length, view.startSample, view.samplesPerPixel]);
 
-  const projectEnd = Math.max(sampleRate, projectEndSample(tracks, timebase));
+  const groupPreviews = useMemo(() => {
+    const byId = new Map(projectTracks.map(track => [track.track_id, track]));
+    const previews = new Map<string, ReturnType<typeof groupPreviewRegions>>();
+    for (const group of trackGroups ?? []) {
+      if (!group.collapsed) continue;
+      const clips = group.members.flatMap(id => byId.get(id)?.clips ?? []);
+      previews.set(group.bus, groupPreviewRegions(clips, timebase));
+    }
+    return previews;
+  }, [projectTracks, trackGroups, timebase]);
+  const projectEnd = Math.max(sampleRate, projectEndSample(projectTracks, timebase));
 
   // Read by the long-lived drag subscription below, which must not resubscribe on every
   // playhead tick.
@@ -477,15 +492,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, [tempoLaneOpen, chordLaneOpen]);
 
   useEffect(() => {
-    const liveClipIds = new Set(tracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
+    const liveClipIds = new Set(projectTracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
     for (const clipId of garbageCollectPeakCache(peaksRef.current, pendingPeaksRef.current, liveClipIds)) {
       rendererRef.current?.deletePeaks(clipId);
     }
-  }, [tracks]);
+  }, [projectTracks]);
 
   const loadVisiblePeaks = useCallback((vp: Viewport) => {
     for (let ti = 0; ti < tracks.length; ti++) {
-      for (const clip of tracks[ti].clips) {
+      const track = tracks[ti];
+      const groups = groupPreviews.get(track.track_id);
+      const clips = groups ? [...track.clips, ...groups.flatMap(region => region.clips)] : track.clips;
+      for (const clip of clips) {
         if (clip.content.type !== "audio" || pendingPeaksRef.current.has(clip.clip_id)) continue;
         const geometry = clipToPixels(clip, ti, vp);
         if (!geometry) continue;
@@ -548,7 +566,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         });
       }
     }
-  }, [tracks, view.samplesPerPixel, peakVersion]);
+  }, [tracks, groupPreviews, peakVersion]);
 
   const previewTracks = useMemo(() => {
     const drag = dragRef.current;
@@ -683,10 +701,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         0,
         trackLayouts,
         props.trackColors,
+        groupPreviews,
       );
       loadVisiblePeaks(vp);
     });
-  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, peakVersion, surfaceVersion, themeVersion, props.trackColors]);
+  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, peakVersion, surfaceVersion, themeVersion, props.trackColors, groupPreviews]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -716,11 +735,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   const initialFit = useRef(false);
   useEffect(() => {
-    if (!initialFit.current && tracks.some(track => track.clips.length) && (glRef.current?.clientWidth ?? 0) > 0) {
+    if (!initialFit.current && projectTracks.some(track => track.clips.length) && (glRef.current?.clientWidth ?? 0) > 0) {
       initialFit.current = true;
       fit();
     }
-  }, [tracks, fit, surfaceVersion]);
+  }, [projectTracks, fit, surfaceVersion]);
 
   const onWheel = useCallback((event: WheelEvent) => {
     if (event.ctrlKey || event.metaKey) {
@@ -1360,6 +1379,26 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           if (magicDelay === undefined) return null;
           return <div key={`magic-track-${layout.trackId}`} className="partner-magic-track-arrival"
             style={{ top: layout.top, height: layout.height, "--partner-magic-delay": `${magicDelay}ms` } as CSSProperties} />;
+        })}
+        {trackLayouts.flatMap(layout => {
+          const regions = groupPreviews.get(layout.trackId);
+          if (!regions?.length) return [];
+          const track = tracks.find(track => track.track_id === layout.trackId);
+          const color = resolveTrackColor(layout.trackId, props.trackColors);
+          return regions.map(({ start, end }) => {
+            const left = (start - view.startSample) / view.samplesPerPixel;
+            const right = (end - view.startSample) / view.samplesPerPixel;
+            if (right <= 0 || left >= visibleWidth) return null;
+            return <div key={`${layout.trackId}:${start}`} className="timeline-region" data-group-preview={layout.trackId}
+              style={{ left: Math.max(0, left), top: layout.top + CLIP_BODY_INSET_PX,
+                width: Math.min(right, visibleWidth) - Math.max(0, left), height: LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX,
+                borderColor: color }}>
+              <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX,
+                ...clipTitleColors(color, clipBodyColor(color, titlePalette, false, Boolean(track?.mute))) }}>
+                <strong>{track?.name}</strong>
+              </div>
+            </div>;
+          });
         })}
         {previewTracks.flatMap((track, trackIndex) => track.clips.map((clip) => {
         const left = (clipStartSample(clip, timebase) - view.startSample) / view.samplesPerPixel;

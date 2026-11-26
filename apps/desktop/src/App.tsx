@@ -4429,17 +4429,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               { id: "loops", label: t("browser.loops") }, { id: "sections", label: t("song.sections") },
             ]} />
         </div>
-        <div className="browser-search-row">
+        {browserTab === "loops" && <div className="browser-search-row">
           <label className="search-field">
             <Icon name="search" />
             <input ref={browserSearchRef} type="search" aria-label={t("browser.searchPlaceholder")}
-              value={browserQuery} onChange={event => {
-                updateBrowserQuery(event.target.value);
-                if (browserTab !== "loops" && event.target.value) setBrowserTab("loops");
-              }} placeholder={t(browserTab === "loops" ? "loopE.search" : "browser.searchPlaceholder")} />
+              value={browserQuery} onChange={event => updateBrowserQuery(event.target.value)} placeholder={t("loopE.search")} />
             {browserQuery ? <button type="button" className="browser-search-clear" aria-label={t("plugins.clearSearch")} onClick={() => { updateBrowserQuery(""); browserSearchRef.current?.focus(); }}><Icon name="close" size={14} /></button> : <kbd>{primaryShortcutLabel("F")}</kbd>}
           </label>
-        </div>
+        </div>}
         <div id="browser-results" className={`browser-tree browser-content-${browserTab}`} role={browserTab === "inspector" ? undefined : "tabpanel"} aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "inspector" ? t("context.tabInspector") : browserTab === "sections" ? t("song.sections") : t("browser.loops")}>
           {browserTab === "sections" && <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
             onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
@@ -4679,6 +4676,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
+              projectTracks={tracks}
+              trackGroups={ui.project.track_groups}
               loopSections={sections}
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}

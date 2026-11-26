@@ -59,12 +59,28 @@ test("startup shows catalog tiles and recent locations without a sidebar", async
   await expect(page.locator("html")).toHaveAttribute("data-startup-choice", /"kind":"open"/);
 });
 
+test("startup search keeps the focus indicator on its single outer frame", async ({ page }) => {
+  await startHub(page);
+  const frame = page.locator(".startup-hub-search-bar");
+  const search = frame.getByRole("searchbox");
+  await search.focus();
+  await expect(search).toHaveCSS("border-top-width", "0px");
+  await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(search).toHaveCSS("outline-width", "0px");
+  await expect(frame).toHaveCSS("border-top-width", "1px");
+});
+
 test("settings search finds rows by description and opens their page", async ({ page }) => {
   await startHub(page);
   await page.getByRole("button", { name: "Settings" }).click();
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(dialog.getByRole("tab", { name: "ACP", exact: true })).toHaveCount(0);
-  await dialog.getByRole("searchbox", { name: "Search settings" }).fill("Undo");
+  const search = dialog.getByRole("searchbox", { name: "Search settings" });
+  await search.fill("Undo");
+  await expect(search).toHaveCSS("border-top-width", "0px");
+  await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(search).toHaveCSS("outline-width", "0px");
+  await expect(dialog.locator(".settings-search")).toHaveCSS("border-top-width", "1px");
   await expect(dialog.getByRole("tab", { name: "Audio", exact: true })).toHaveCount(0);
   await dialog.getByRole("tab", { name: "General", exact: true }).click();
   await expect(dialog.locator("#settings-terminology")).toBeVisible();

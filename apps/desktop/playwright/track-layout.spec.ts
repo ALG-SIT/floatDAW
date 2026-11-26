@@ -2,6 +2,11 @@ import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
 
+const memberClip = (clip_id: string, start: number): TrackDetail["clips"][number] => ({
+  clip_id, gain_db: 0, placement: { type: "absolute", start }, extent: { type: "samples", len: 48_000 },
+  fades: { fade_in: null, fade_out: null },
+  content: { type: "midi", value: { local_start: 0, local_len: 1_920_000, notes: [{ start: 0, len: 960_000, key: 60, velocity: 90 }] } },
+});
 const evidence = process.env.FLOAT_LAYOUT_EVIDENCE;
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 const track = (name: string, kind: TrackDetail["kind"] = "audio"): TrackDetail => ({ track_id: name, name, kind, gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [] });
@@ -9,7 +14,7 @@ for (const width of [1440, 960]) {
   test.describe(`${width}px`, () => {
     test.beforeEach(async ({ page }) => {
       await page.setViewportSize({ width, height: 1000 });
-      await installTauriFixture(page, { tracks: [track("Group", "bus"), track("Drums"), track("Bass", "midi")], track_groups: [{ bus: "Group", members: ["Drums", "Bass"], collapsed: false }] });
+      await installTauriFixture(page, { tracks: [track("Group", "bus"), { ...track("Drums", "midi"), clips: [memberClip("drums", 0)] }, { ...track("Bass", "midi"), clips: [memberClip("bass", 24_000)] }], track_groups: [{ bus: "Group", members: ["Drums", "Bass"], collapsed: false }] });
       await page.addInitScript(() => {
         localStorage.setItem("float-bottom-height", "150");
         const ipc = window.__TAURI_INTERNALS__!;
@@ -51,7 +56,7 @@ for (const width of [1440, 960]) {
           expect(control.bottom).toBeLessThanOrEqual(geometry.bounds.bottom);
         }
         const collapse = header.getByRole("button", { name: "Collapse group", exact: true });
-        if (await collapse.count()) expect((await collapse.boundingBox())!.height).toBeLessThanOrEqual(20);
+        if (await collapse.count()) expect(await collapse.boundingBox()).toMatchObject({ width: 24, height: 24 });
         // Fader, pan dial and channel buttons never overlap each other.
         const boxes = await header.locator(".knob-body, .track-header-controls .track-channel-button").evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
         for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
@@ -62,9 +67,21 @@ for (const width of [1440, 960]) {
       if (evidence) await page.screenshot({ path: `${evidence}/layout-${width}.png` });
       await page.getByRole("button", { name: "Collapse group", exact: true }).click();
       await expect(page.locator(".track-header")).toHaveCount(1);
+      const groupRegion = page.locator('[data-group-preview="Group"]');
+      await expect(groupRegion).toHaveCount(1);
+      await expect(groupRegion.locator("strong")).toHaveText("Group");
+      await expect(page.locator("[data-clip-id]")).toHaveCount(0);
+      const preview = (await groupRegion.boundingBox())!;
+      const header = (await page.locator('.track-header[data-track-id="Group"]').boundingBox())!;
+      expect(preview.y - header.y).toBeCloseTo(2);
+      expect(preview.height).toBe(76);
+      await page.mouse.click(preview.x + 20, preview.y + 30);
+      await expect(groupRegion).not.toHaveClass(/selected/);
       if (evidence) await page.screenshot({ path: `${evidence}/collapsed-${width}.png` });
       await page.getByRole("button", { name: "Expand group", exact: true }).click();
       await expect(page.locator(".track-header")).toHaveCount(3);
+      await expect(groupRegion).toHaveCount(0);
+      await expect(page.locator("[data-clip-id]")).toHaveCount(2);
     });
     test("menu stays at the pointer when its scroll container moves, including body zoom", async ({ page }) => {
       await page.evaluate(() => {

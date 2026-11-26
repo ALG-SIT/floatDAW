@@ -232,7 +232,11 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .track-headers .track-header-title input { flex:1; text-align:left; }
 .track-headers .track-header-title small { flex:none; }
 .track-header[data-group-member] .track-header-title { padding-left:10px; }
-.track-headers .track-header-title .track-group-toggle { flex:0 0 16px; width:16px; height:18px; min-height:18px; padding:0; border:0; border-radius:var(--radius-xs); background:transparent; font-size:var(--font-xs); line-height:18px; }
+.track-headers .track-header-title:has(.track-group-toggle) { flex-basis:24px; height:24px; min-height:24px; max-height:24px; cursor:pointer; }
+.track-headers .track-header-title:has(.track-group-toggle) > strong { cursor:default; }
+.track-headers .track-header-title .track-group-toggle { display:grid; place-items:center; flex:0 0 24px; width:24px; height:24px; min-height:24px; padding:0; border:0; border-radius:6px; background:color-mix(in srgb, var(--text-primary) 10%, transparent); }
+.track-headers .track-header-title .track-group-toggle:hover:not(:disabled) { background:color-mix(in srgb, var(--text-primary) 18%, transparent); }
+.track-group-toggle[aria-expanded="false"] svg { transform:rotate(-90deg); }
 /* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */
 .add-track-row { display:flex; gap:4px; height:50px; padding:8px 5px; }.add-track-row button { flex:1; padding:4px; font-size:var(--font-2xs); }
 .add-track-row .primary-action { border-color:var(--success); color:var(--text-primary); background:var(--success-soft); }

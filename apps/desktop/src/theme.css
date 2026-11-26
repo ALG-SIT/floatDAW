@@ -375,7 +375,7 @@
 .plugins-filters-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .plugins-search-input-wrapper { position: relative; flex: 1; min-width: 160px; display: flex; align-items: center; }
 .plugins-search-input-wrapper svg { position: absolute; left: 10px; color: var(--text-secondary); pointer-events: none; }
-.plugins-search-input { width: 100%; box-sizing: border-box; padding: 6px 28px 6px 30px; background: var(--surface-0); border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-primary); font-size: var(--font-md); }
+.plugins-search-input-wrapper > .plugins-search-input[type="text"] { width: 100%; box-sizing: border-box; padding: 6px 28px 6px 30px; background: var(--surface-0); border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-primary); font-size: var(--font-md); }
 .plugins-search-clear { position: absolute; right: 8px; background: transparent; border: none; color: var(--text-secondary); cursor: pointer; font-size: var(--font-sm); }
 .plugins-filter-select { background: var(--surface-0); border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-primary); padding: 6px 10px; font-size: var(--font-md); }
 
