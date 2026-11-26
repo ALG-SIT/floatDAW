@@ -4,9 +4,10 @@ import type { Page } from "@playwright/test";
 /** Install a small, stateful implementation of the Tauri boundary before Vite
  * loads application modules. It intentionally models only test-owned backend
  * responses; production IPC and the native WDIO suite are unaffected. */
-export async function installTauriFixture(page: Page, initial: Partial<DesktopState> = {}, options: { cancelHistoryUndoAt?: number } = {}): Promise<void> {
+export async function installTauriFixture(page: Page, initial: Partial<DesktopState> = {}, options: { cancelHistoryUndoAt?: number; cancelHistoryRedoAt?: number } = {}): Promise<void> {
   await page.addInitScript(({ initial, options }) => {
     let historyUndoCalls = 0;
+    let historyRedoCalls = 0;
     type Track = TrackDetail;
 
     const emptyProject = () => ({
@@ -53,6 +54,8 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
     });
 
     let project = { ...emptyProject(), ...initial };
+    const redoHistory = initial.redo_history ?? [];
+    project.redo_history = redoHistory;
     let redoTrack: Track | null = null;
     const clone = () => structuredClone(project);
     const callbacks = new Map<number, (message: unknown) => void>();
@@ -145,8 +148,9 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
         if (command === "undo" && initial.history?.length) {
           if (++historyUndoCalls === options.cancelHistoryUndoAt) return null;
           const group = project.history[0]?.undo_group?.id;
-          project.history.shift();
-          if (group) while (project.history[0]?.undo_group?.id === group) project.history.shift();
+          let size = 1;
+          if (group) while (project.history[size]?.undo_group?.id === group) size++;
+          redoHistory.unshift(...project.history.splice(0, size).reverse());
           project.can_undo = project.history.length > 0;
           project.can_redo = true;
           return { revision: ++project.revision };
@@ -157,6 +161,17 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
           project.can_undo = false;
           project.can_redo = true;
           return null;
+        }
+        if (command === "redo" && redoHistory.length > 0) {
+          if (args.baseRevision !== undefined && args.baseRevision !== project.revision) throw new Error("Stale redo");
+          if (++historyRedoCalls === options.cancelHistoryRedoAt) return null;
+          const group = redoHistory[0].undo_group?.id;
+          let size = 1;
+          if (group) while (redoHistory[size]?.undo_group?.id === group) size++;
+          project.history.unshift(...redoHistory.splice(0, size).reverse());
+          project.can_redo = redoHistory.length > 0;
+          project.can_undo = true;
+          return { revision: ++project.revision };
         }
         if (command === "redo") {
           if (redoTrack) project.tracks.push(structuredClone(redoTrack));

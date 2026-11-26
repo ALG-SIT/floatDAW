@@ -275,7 +275,7 @@ import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
-import { HistoryList, historyClock, type HistoryUndoPlan } from "./components/HistoryList";
+import { HistoryList, historyClock, type HistoryMovePlan } from "./components/HistoryList";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -2103,29 +2103,31 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     [refresh],
   );
 
-  const historyUndoActive = useRef(false);
-  const undoHistory = (plan: HistoryUndoPlan) => {
+  const historyMoveActive = useRef(false);
+  const moveHistory = (direction: "undo" | "redo", plan: HistoryMovePlan) => {
     const project = ui.project;
-    if (ui.busy || historyUndoActive.current || !project?.can_undo || plan.length === 0) return;
-    historyUndoActive.current = true;
+    const canMove = direction === "redo" ? "can_redo" : "can_undo";
+    if (ui.busy || historyMoveActive.current || !project?.[canMove] || plan.length === 0) return;
+    historyMoveActive.current = true;
     void run(async () => {
       let revision = project.revision;
       for (const step of plan) {
         const state = await invoke<DesktopState>("query_state");
-        if (state.project_path !== project.project_path || state.revision !== revision || !state.can_undo
-          || !step.every((entry, index) => state.history[index]?.history_entry_id === entry.history_entry_id
-            && state.history[index]?.resulting_snapshot_id === entry.resulting_snapshot_id)) {
+        const history = direction === "redo" ? state.redo_history : state.history;
+        if (state.project_path !== project.project_path || state.revision !== revision || !state[canMove]
+          || !step.every((entry, index) => history?.[index]?.history_entry_id === entry.history_entry_id
+            && history[index]?.resulting_snapshot_id === entry.resulting_snapshot_id)) {
           throw new Error(t("inspC.historyChanged"));
         }
-        // The existing Undo command remains responsible for permission and confirmation.
+        // The existing history command remains responsible for permission and confirmation.
         // A rejected confirmation returns null; never proceed to the next step.
-        const result = await invoke<{ revision: number } | null>("undo", { baseRevision: revision });
+        const result = await invoke<{ revision: number } | null>(direction, { baseRevision: revision });
         if (result === null) break;
         if (result.revision !== revision + 1) throw new Error(t("inspC.historyChanged"));
         revision = result.revision;
       }
     }, false).finally(async () => {
-      try { await refresh(); } finally { historyUndoActive.current = false; }
+      try { await refresh(); } finally { historyMoveActive.current = false; }
     });
   };
 
@@ -3081,13 +3083,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "z") {
         event.preventDefault();
-        if (!historyUndoActive.current) void run(() => invoke(event.shiftKey ? "redo" : "undo"));
+        if (!historyMoveActive.current) void run(() => invoke(event.shiftKey ? "redo" : "undo"));
         return;
       }
 
       if (isCmdOrCtrl && !event.shiftKey && event.key.toLowerCase() === "y") {
         event.preventDefault();
-        if (!historyUndoActive.current) void run(() => invoke("redo"));
+        if (!historyMoveActive.current) void run(() => invoke("redo"));
         return;
       }
 
@@ -5169,7 +5171,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </>}
         </section>
 
-        {contextTab === "history" && <HistoryList key={ui.project.project_path} project={ui.project} busy={ui.busy} onUndo={undoHistory} />}
+        {contextTab === "history" && <HistoryList key={ui.project.project_path} project={ui.project} busy={ui.busy} onUndo={plan => moveHistory("undo", plan)} onRedo={plan => moveHistory("redo", plan)} />}
       </aside>
       <footer className="status-bar">
         <div className="session-notices">

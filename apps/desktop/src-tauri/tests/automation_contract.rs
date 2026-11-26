@@ -1311,6 +1311,60 @@ fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
 }
 
 #[test]
+fn query_state_exposes_redo_in_replay_order_until_a_new_edit() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|_, ctx| {
+        let add = |label: &str| {
+            dispatch(
+                ctx,
+                "apply_batch",
+                &json!({"batch":{"label":label,"commands":[
+                    {"kind":"add_track","payload":{"id":uuid::Uuid::new_v4(),"kind":"audio","name":label}}
+                ]}}),
+            )
+            .unwrap();
+        };
+        let state = || dispatch(ctx, "query_state", &json!({})).unwrap();
+        for label in ["A", "B", "C"] {
+            add(label);
+        }
+        assert_eq!(state()["redo_history"], json!([]));
+        for _ in 0..2 {
+            let revision = state()["revision"].as_u64().unwrap();
+            dispatch(
+                ctx,
+                "undo",
+                &json!({"base_revision":revision,"approve":true}),
+            )
+            .unwrap();
+        }
+        let undone = state();
+        assert_eq!(undone["history"][0]["label"], "A");
+        assert_eq!(undone["redo_history"][0]["label"], "B");
+        assert_eq!(undone["redo_history"][1]["label"], "C");
+        let stale = undone["revision"].as_u64().unwrap() - 1;
+        assert!(dispatch(ctx, "redo", &json!({"base_revision":stale})).is_err());
+        assert_eq!(state()["redo_history"], undone["redo_history"]);
+        dispatch(ctx, "redo", &json!({"base_revision":undone["revision"]})).unwrap();
+        let redone = state();
+        assert_eq!(redone["history"][0], undone["redo_history"][0]);
+        assert_eq!(redone["redo_history"], json!([undone["redo_history"][1]]));
+        assert!(
+            redone["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|track| track["name"] == "B")
+        );
+        add("D");
+        let branched = state();
+        assert_eq!(branched["redo_history"], json!([]));
+        assert_eq!(branched["can_redo"], false);
+    });
+}
+
+#[test]
 fn duplicate_tracks_permission_and_invocation_are_registered() {
     let permissions = include_str!("../permissions/desktop-commands.toml");
     assert!(permissions.contains("identifier = \"allow-duplicate-tracks\""));

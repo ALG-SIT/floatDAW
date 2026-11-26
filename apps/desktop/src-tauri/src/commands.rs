@@ -1536,6 +1536,7 @@ pub async fn redo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
+    base_revision: Option<u64>,
 ) -> Result<Option<HistoryMoveView>, String> {
     let editors = editors.inner().clone();
     let editors_for_retry = editors.clone();
@@ -1544,7 +1545,10 @@ pub async fn redo(
         .map_err(|_| "redo editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("redo", move || {
-        let expected_revision = facade.revision().map_err(error_string)?;
+        let expected_revision = match base_revision {
+            Some(revision) => revision,
+            None => facade.revision().map_err(error_string)?,
+        };
         match facade.redo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
@@ -4076,6 +4080,7 @@ mod tests {
             markers: vec![],
             harmony: float_core::Harmony::default(),
             history: vec![],
+            redo_history: vec![],
             prior_history: Arc::new(vec![]),
             prior_history_truncated: false,
             can_undo: false,

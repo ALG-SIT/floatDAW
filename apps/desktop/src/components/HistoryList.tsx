@@ -4,11 +4,13 @@ import { groupHistory } from "../historyGroups";
 import { formatPan } from "../panUnits";
 import type { DesktopState, DiffChange, HistoryEntry } from "../types";
 import { Icon, type IconName } from "./Icon";
+import { shortcutHint } from "./ShortcutsDialog";
 import "../history-list.css";
+import "../history-redo.css";
 
 type Filter = "all" | "user" | "ai";
-type UndoPlan = readonly HistoryEntry[][];
-export type HistoryUndoPlan = UndoPlan;
+export type HistoryMovePlan = readonly HistoryEntry[][];
+const EMPTY_HISTORY: HistoryEntry[] = [];
 
 function trackParam(value: unknown) {
   if (!value || typeof value !== "object" || !("type" in value) || value.type !== "track_param"
@@ -58,21 +60,27 @@ function changeIcon(change?: DiffChange): IconName {
   return "draw";
 }
 
-export function HistoryList({ project, busy, onUndo }: {
-  project: DesktopState;
+export function HistoryList({ project, busy, onUndo, onRedo }: {
+  project: Pick<DesktopState, "history" | "redo_history" | "prior_history" | "prior_history_truncated" | "can_undo" | "can_redo" | "tracks">;
   busy: boolean;
-  onUndo: (plan: HistoryUndoPlan) => void;
+  onUndo: (plan: HistoryMovePlan) => void;
+  onRedo: (plan: HistoryMovePlan) => void;
 }) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<Filter>("all");
   const [priorOpen, setPriorOpen] = useState(false);
   const priorId = useId();
   const { steps, rows } = useMemo(() => projectRows(project.history), [project.history]);
+  const redoHistory = project.redo_history ?? EMPTY_HISTORY;
+  const redoSteps = useMemo(() => groupHistory(redoHistory).map(row =>
+    row.kind === "group" ? row.entries : [row.entry]), [redoHistory]);
   const matches = (actor: "user" | "ai") => filter === "all" || filter === actor;
   const prior = project.prior_history ?? [];
   const visiblePrior = prior.filter(entry => matches(entry.actor));
   const visibleRows = rows.filter(row => row.entries.some(entry => matches(entry.actor.type)));
-  const describe = (entry: HistoryEntry, oldest: HistoryEntry) => {
+  const redoRows = redoSteps.map((entries, index) => ({ entries, index }))
+    .filter(row => row.entries.some(entry => matches(entry.actor.type))).reverse();
+  const describe = (entry: HistoryEntry, oldest: HistoryEntry, applied = true) => {
     const first = entry.diff.changes[0];
     if (entry.diff.changes.length !== 1 || !first) return t("history.changesCount", { count: entry.diff_summary.change_count });
     const before = trackParam(oldest.diff.changes[0]?.before);
@@ -89,7 +97,7 @@ export function HistoryList({ project, busy, onUndo }: {
         return `${t(after.type === "mute" ? "contextInspector.track.muteLabel" : "contextInspector.track.soloLabel")} ${state(a)} → ${state(b)}`;
       }
     }
-    if (first.target.type === "effect" && first.operation === "add") {
+    if (applied && first.target.type === "effect" && first.operation === "add") {
       for (const track of project.tracks) {
         const index = track.effects.findIndex(effect => effect.id === first.target.id);
         if (index >= 0) return t("inspC.insertPosition", { position: index + 1 });
@@ -125,9 +133,30 @@ export function HistoryList({ project, busy, onUndo }: {
         ))}
       </div>
     </header>
+    {redoRows.length > 0 && <div data-testid="history-redo-list">
+      <div className="hist-redo-heading">
+        <span>{t("redoV5.undone", { count: redoRows.reduce((count, { entries }) => count + entries.length, 0) })}</span>
+        <span>{t("redoV5.shortcut", { shortcut: shortcutHint("redo") ?? "" })}</span>
+      </div>
+      {redoRows.map(({ entries, index }) => {
+        const entry = entries[entries.length - 1];
+        const label = entry.undo_group?.label ?? entry.label;
+        const detail = entries.length > 1 ? t("redoV5.undone", { count: entries.length }) : describe(entry, entry, false);
+        const time = historyClock(entry.timestamp);
+        const action = t("redoV5.toHere");
+        return <button type="button" key={entry.history_entry_id} className="hist-row hist-redo-row"
+          disabled={busy || !project.can_redo} aria-label={`${action} · ${label}`}
+          onClick={() => onRedo(redoSteps.slice(0, index + 1))}>
+          <span className="hist-icon"><Icon name={entries.length > 1 ? "partner" : changeIcon(entry.diff.changes[0])} size={13} /></span>
+          <span className="hist-text"><strong title={label}>{label}</strong><small title={detail}>{detail}</small></span>
+          {time && <time className="hist-time" dateTime={new Date(entry.timestamp).toISOString()}>{time}</time>}
+          <span className="hist-redo-action" aria-hidden="true">{action}</span>
+        </button>;
+      })}
+    </div>}
     <div className="hist-current">{t("inspC.current")}</div>
     <div data-testid="history-session-list">
-      {visibleRows.length === 0 && visiblePrior.length === 0 && <p className="history-empty">{t("history.empty")}</p>}
+      {visibleRows.length === 0 && visiblePrior.length === 0 && redoRows.length === 0 && <p className="history-empty">{t("history.empty")}</p>}
       {visibleRows.map(({ entries, start, end, repeat }) => {
         const entry = entries[0];
         const group = entry.undo_group;
@@ -143,6 +172,7 @@ export function HistoryList({ project, busy, onUndo }: {
         </div>;
       })}
     </div>
+    {redoHistory.length > 0 && <p className="hist-redo-warning">{t("redoV5.warning", { count: redoHistory.length })}</p>}
     {(visiblePrior.length > 0 || project.prior_history_truncated) && <>
       <button className="hist-prior-toggle" type="button" aria-controls={priorId} aria-expanded={priorOpen} onClick={() => setPriorOpen(open => !open)}>
         {t("history.priorTitle")} <small>{visiblePrior.length}</small><Icon name="chevronDown" size={14} />

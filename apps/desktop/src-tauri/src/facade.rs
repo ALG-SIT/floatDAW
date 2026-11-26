@@ -506,6 +506,9 @@ pub struct DesktopStateView {
     pub harmony: float_core::Harmony,
     /// Newest-first applied User/AI history for this session (undoable).
     pub history: Vec<HistoryEntryView>,
+    /// Unapplied session history in replay order (next redo first).
+    #[serde(default)]
+    pub redo_history: Vec<HistoryEntryView>,
     /// Newest-first audit entries recorded before this session (not undoable).
     pub prior_history: Arc<Vec<PriorHistoryEntryView>>,
     /// True when the audit log was cut short by a corrupted line.
@@ -1398,6 +1401,7 @@ impl DesktopFacade {
             markers: snapshot.project().markers().to_vec(),
             harmony: snapshot.project().harmony().clone(),
             history,
+            redo_history: ToolApi::redo_history_from(&snapshot),
             prior_history: Arc::clone(&self.prior_history),
             prior_history_truncated: self.prior_history_truncated,
             can_undo: snapshot.can_undo(),
