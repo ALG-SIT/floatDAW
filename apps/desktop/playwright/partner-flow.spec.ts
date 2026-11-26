@@ -477,6 +477,7 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   const historyPanel = page.locator("#context-panel-history");
   await expect(historyPanel).toBeVisible();
   await expect(historyPanel).toHaveCSS("overflow-y", "auto");
+  await historyPanel.getByRole("button", { name: /^Earlier sessions/ }).click();
   await historyPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
   await expect(historyPanel.getByText("Earlier edit 31")).toBeInViewport();
 

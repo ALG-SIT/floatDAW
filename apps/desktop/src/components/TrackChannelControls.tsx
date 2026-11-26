@@ -51,7 +51,6 @@ export function TrackChannelControls({
   children,
 }: TrackChannelControlsProps) {
   const { t } = useI18n();
-  const compact = variant !== "inspector";
   const header = variant === "header";
 
   return (
@@ -89,7 +88,7 @@ export function TrackChannelControls({
           aria-pressed={mute}
           className={`track-channel-button${mute ? " active" : ""}`}
           onClick={(event) => { event.stopPropagation(); onToggleMute(); }}
-        >{compact ? "M" : t("contextInspector.track.muteLabel")}</button>
+        >M</button>
         <button
           type="button"
           disabled={busy}
@@ -98,9 +97,10 @@ export function TrackChannelControls({
           aria-pressed={solo}
           className={`track-channel-button${solo ? " active" : ""}`}
           onClick={(event) => { event.stopPropagation(); onToggleSolo(); }}
-        >{compact ? "S" : t("contextInspector.track.soloLabel")}</button>
+        >S</button>
+        {!header && children}
       </div>
-      {children}
+      {header && children}
     </div>
   );
 }

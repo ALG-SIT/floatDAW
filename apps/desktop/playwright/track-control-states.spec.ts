@@ -76,7 +76,7 @@ for (const width of [1440, 1000]) {
       const surfaces = [page.locator(".track-channel-controls-header").nth(index), page.locator(".mixer-strips .track-channel-controls-compact").nth(index), page.locator(".browser-pane .track-channel-controls-inspector")];
       for (const [surfaceIndex, surface] of surfaces.entries()) {
         await expect(surface).toBeVisible();
-        const pair = surface.locator(".channel-buttons > button");
+        const pair = surface.locator(".channel-buttons > button:not(.record-arm)");
         await expect(pair).toHaveCount(2);
         const normal = await pair.evaluateAll(nodes => nodes.map(e => ({ width: e.getBoundingClientRect().width, height: e.getBoundingClientRect().height })));
         for (const [buttonIndex, button] of (await pair.all()).entries()) {

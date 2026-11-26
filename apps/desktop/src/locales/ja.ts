@@ -844,6 +844,17 @@ export const ja: Record<MessageKey, string> = {
   "http.btnRevoke": "無効化",
 
   // History
+  "inspC.channel": "チャンネル",
+  "inspC.io": "入出力",
+  "inspC.inputWhenArmed": "録音待機中のみ",
+  "inspC.velocityRange": "ベロシティ範囲",
+  "inspC.all": "すべて",
+  "inspC.current": "現在",
+  "inspC.undoTo": "ここまで戻す",
+  "inspC.undoGroup": "まとめて取り消す",
+  "inspC.insertPosition": "インサート {position} 番目",
+  "inspC.repeats": "×{count}",
+  "inspC.historyChanged": "履歴が変わったため、取り消しを中止しました。",
   "history.title": "履歴",
   "history.subtitle": "ユーザーとAI",
   "history.changesCount": "{count} 件の変更",

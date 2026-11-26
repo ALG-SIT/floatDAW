@@ -148,6 +148,7 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.screenshot({ path: '../../artifacts/theme-controls/track-menu.png' });
   await page.keyboard.press('Escape');
   await page.locator('.track-header-title strong').click();
+  await page.getByTestId('ci-track-panel').getByRole('tab', { name: 'Inserts' }).click();
   const deviceSection = page.locator('.ci-device-section');
   await expect(deviceSection).toBeVisible();
   // Compact insert rows expose power, the named editor button, and reorder/remove actions.
@@ -165,6 +166,7 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   const inspectorPanel = page.locator('.ci-track-panel');
   await expect(inspectorPanel).toBeVisible();
   const panelBox = (await inspectorPanel.boundingBox())!;
+  await inspectorPanel.getByRole('tab', { name: 'Channel' }).click();
   const inspectorControls = inspectorPanel.locator('.track-channel-controls');
   await expect(inspectorControls).toBeVisible();
   const controlsBox = (await inspectorControls.boundingBox())!;
@@ -172,7 +174,7 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   expect(controlsBox.x + controlsBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width + 1);
   await expect(inspectorControls.locator('.knob')).toBeVisible();
   await expect(inspectorControls.locator('.channel-fader')).toBeVisible();
-  await expect(inspectorControls.locator('.channel-buttons button')).toHaveCount(2);
+  await expect(inspectorControls.locator('.channel-buttons button')).toHaveCount(3);
   await page.screenshot({ path: '../../artifacts/theme-controls/inspector.png' });
   await page.locator('.context-toggle').click();
   for (const tab of ['History', 'Analysis', 'Partner']) {

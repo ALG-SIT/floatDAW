@@ -30,7 +30,7 @@ test("creates an audio track through the visible UI and supports undo/redo", asy
   await expect(page.getByLabel("Input for Audio 1")).toHaveCount(0);
   const [headerBounds, armBounds] = await Promise.all([
     page.locator(".track-header").boundingBox(),
-    page.getByRole("button", { name: "Arm Audio 1", exact: true }).boundingBox(),
+    page.locator(".track-header").getByRole("button", { name: "Arm Audio 1", exact: true }).boundingBox(),
   ]);
   expect(headerBounds).not.toBeNull();
   expect(armBounds).not.toBeNull();

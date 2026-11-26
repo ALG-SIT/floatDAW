@@ -843,6 +843,17 @@ export const en = {
   "http.btnRevoke": "Revoke",
 
   // History
+  "inspC.channel": "Channel",
+  "inspC.io": "I/O",
+  "inspC.inputWhenArmed": "Input available when armed",
+  "inspC.velocityRange": "Velocity range",
+  "inspC.all": "All",
+  "inspC.current": "Current",
+  "inspC.undoTo": "Undo to here",
+  "inspC.undoGroup": "Undo group",
+  "inspC.insertPosition": "Insert {position}",
+  "inspC.repeats": "×{count}",
+  "inspC.historyChanged": "History changed; stopped undoing.",
   "history.title": "History",
   "history.subtitle": "User and AI",
   "history.changesCount": "{count} changes",

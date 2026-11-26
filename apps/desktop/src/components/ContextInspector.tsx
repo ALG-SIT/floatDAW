@@ -1,7 +1,7 @@
 import { Icon } from "./Icon";
-import { useEffect, useState, useRef, type ReactNode } from "react";
+import { useEffect, useState, useRef, useId, type ReactNode } from "react";
 import { useI18n } from "../i18n";
-import type { Batch, TrackDetail, ClipDetail, EffectInstance } from "../types";
+import type { Batch, TrackDetail, ClipDetail, EffectInstance, InputDeviceInfo } from "../types";
 import DeviceChain from "./DeviceChain";
 import { TrackChannelControls } from "./TrackChannelControls";
 import "../browser-inspector-ux.css";
@@ -40,6 +40,9 @@ function NoSelectionPanel() {
 
 interface TrackPanelProps {
   track: TrackDetail;
+  clip?: ClipDetail;
+  trackColor?: string;
+  recording?: InspectorRecording;
   outputLabel?: string;
   sampleRate: number;
   busy: boolean;
@@ -49,6 +52,15 @@ interface TrackPanelProps {
   pluginBrowser?: ReactNode;
   instrumentControls?: ReactNode;
   mixActions?: InspectorMixActions;
+}
+
+interface InspectorRecording {
+  armed: boolean;
+  disabled: boolean;
+  inputSource: string | null;
+  inputDevices: InputDeviceInfo[];
+  onArm: () => void;
+  onInput: (source: string | null) => void;
 }
 
 export interface InspectorMixActions {
@@ -73,8 +85,33 @@ export interface InspectorPluginActions {
   onAddEffect: (trackId: string) => void;
 }
 
+const tabs = [
+  ["channel", "inspC.channel"], ["inserts", "mixer.inserts"],
+  ["sends", "track.sends"], ["io", "inspC.io"],
+] as const;
+type InspectorTab = typeof tabs[number][0];
+const tabPreference = "float-inspector-tab";
+const kindLabel = { audio: "track.kindAudio", midi: "track.kindMidi", bus: "track.kindBus", master: "track.kindMaster" } as const;
+
+function ClipSummary({ clip, sampleRate }: { clip: ClipDetail; sampleRate: number }) {
+  const { t } = useI18n();
+  const notes = clip.content.type === "midi" ? clip.content.value.notes : null;
+  const range = notes?.reduce(([low, high], note) => [Math.min(low, note.velocity), Math.max(high, note.velocity)], [Infinity, -Infinity]);
+  return <section className="ci-clip-summary" data-testid="ci-clip-summary">
+    <strong>{t("clip.title")}</strong>
+    <dl className="ci-props">
+      <dt>{t("contextInspector.clip.startLabel")}</dt>
+      <dd>{clip.placement.type === "musical" ? t("contextInspector.clip.ticks", { ticks: clip.placement.start }) : formatSampleTime(clip.placement.start, sampleRate)}</dd>
+      <dt>{t("contextInspector.clip.durationLabel")}</dt>
+      <dd>{clip.extent.type === "musical" ? t("contextInspector.clip.ticks", { ticks: clip.extent.len }) : formatSampleTime(clip.extent.len, sampleRate)}</dd>
+      {notes && <><dt>{t("clip.noteCount")}</dt><dd>{notes.length}</dd></>}
+      {notes && notes.length > 0 && range && <><dt>{t("inspC.velocityRange")}</dt><dd>{range[0]}–{range[1]}</dd></>}
+    </dl>
+  </section>;
+}
+
 function TrackPanel({
-  track,
+  track, clip, trackColor, recording,
   outputLabel,
   sampleRate,
   busy,
@@ -186,75 +223,75 @@ function TrackPanel({
     });
   };
 
-  const totalClipCount = track.clips.length;
-  const allClipsUseSamples = track.clips.every(
-    (candidate) => candidate.extent.type === "samples",
-  );
-  const totalDuration = track.clips.reduce(
-    (sum, candidate) => sum + candidate.extent.len,
-    0,
-  );
-
+  const id = useId();
+  const [preferredTab, setPreferredTab] = useState(() => globalThis.localStorage?.getItem(tabPreference));
+  const availableTabs = tabs.filter(([tab]) => tab !== "sends" || routingControls != null);
+  const activeTab = availableTabs.find(([tab]) => tab === preferredTab)?.[0] ?? "channel";
+  const selectTab = (tab: InspectorTab) => {
+    setPreferredTab(tab);
+    localStorage.setItem(tabPreference, tab);
+  };
+  const instrument = track.kind === "midi" && pluginActions
+    ? track.effects.find(effect => pluginActions.isInstrument(effect))
+    : undefined;
+  const output = outputLabel ?? (track.kind === "master" ? t("send.stereo") : t("track.kindMaster"));
+  const metadata = [t(kindLabel[track.kind]), instrument && pluginActions?.getDisplayName(instrument)].filter(Boolean).join(" · ") + ` → ${output}`;
   return (
-    <section
-      className="ci-panel ci-track-panel"
-      data-testid="ci-track-panel"
-    >
-      {/* Thin insert slots lead the single-channel controls, as in the Mixer. */}
-      <section className="ci-device-section" data-testid="ci-device-chain-section">
-        <div className="ci-section-heading">
-          <h4>{t("mixer.inserts")}</h4>
-        </div>
-        {pluginActions ? (
-          <DeviceChain
-            key={track.track_id}
-            effects={track.effects}
-            compact
-            showInstrumentSection={track.kind === "midi"}
-            instrumentControls={instrumentControls}
-            openingEditorId={pluginActions.openingEditorId}
-            getDisplayName={pluginActions.getDisplayName}
-            isInstrument={pluginActions.isInstrument}
-            isRoleKnown={pluginActions.isRoleKnown}
-            onOpenEditor={pluginActions.onOpenEditor}
-            onToggleEnabled={pluginActions.onToggleEnabled}
-            onRemove={pluginActions.onRemove}
-            onReorder={pluginActions.onReorder}
-            addControls={
-              <button type="button" className="ci-add-effect plugin-insert-add" aria-label={t("device.addEffect")} title={t("device.addEffect")} disabled={busy} onClick={() => pluginActions.onAddEffect(track.track_id)}>
-                +
-              </button>
-            }
-            busy={busy}
+    <section className="ci-panel ci-track-panel" data-testid="ci-track-panel">
+      {clip && <ClipSummary clip={clip} sampleRate={sampleRate} />}
+      <header className="ci-track-header">
+        <span className="ci-track-color" style={{ backgroundColor: trackColor }} aria-hidden="true" />
+        <div className="ci-track-identity">
+          <input
+            className="ci-track-name-input"
+            aria-label={t("cmd.renameTrackNamed", { track: track.name })}
+            value={nameDraft}
+            disabled={busy}
+            onChange={(event) => { nameDraftRef.current = event.target.value; setNameDraft(event.target.value); }}
+            onBlur={() => void commitTrackName()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.stopPropagation();
+                void commitTrackName();
+              }
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelRenameOnBlurRef.current = true;
+                nameDraftRef.current = currentTrack.current.name;
+                setNameDraft(currentTrack.current.name);
+                event.currentTarget.blur();
+              }
+            }}
+            title={track.name}
+            data-testid="ci-track-name"
           />
-        ) : (
-          <ul className="ci-plugin-list" aria-label={t("mixer.inserts")}>
-            {track.effects.length === 0 ? <li>{t("contextInspector.track.noEffects")}</li> : track.effects.map((effect) => (
-              <li key={effect.id} className={effect.enabled ? "" : "bypassed"}>
-                <span>{effect.plugin_id.id}</span>
-                <span>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {pluginBrowser}
-      </section>
+          <small data-testid="ci-track-output" title={metadata}>{metadata}</small>
+        </div>
+      </header>
 
-      {routingControls && <details className="ci-routing-controls" data-testid="ci-track-routing">
-        <summary>{t("track.sends")}</summary>
-        {routingControls}
-      </details>}
-
-      <div className="ci-output-route" data-testid="ci-track-output">
-        <span>{t("device.output")}</span>
-        <strong>{outputLabel ?? (track.kind === "master" ? t("send.stereo") : t("track.kindMaster"))}</strong>
+      <div className="ci-tabs" role="tablist" aria-label={t("context.tabInspector")}>
+        {availableTabs.map(([tab, label], index) => <button type="button" key={tab} role="tab"
+          id={`${id}-${tab}`} aria-controls={`${id}-panel-${tab}`} aria-selected={activeTab === tab}
+          tabIndex={activeTab === tab ? 0 : -1} onClick={() => selectTab(tab)}
+          onKeyDown={event => {
+            const last = availableTabs.length - 1;
+            const next = event.key === "ArrowRight" ? (index + 1) % availableTabs.length
+              : event.key === "ArrowLeft" ? (index + last) % availableTabs.length
+              : event.key === "Home" ? 0 : event.key === "End" ? last : -1;
+            if (next < 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const nextTab = availableTabs[next][0];
+            selectTab(nextTab);
+            document.getElementById(`${id}-${nextTab}`)?.focus();
+          }}>{t(label)}</button>)}
       </div>
-
-      {/* Shared mixer controls for the selected track. */}
-      {track.kind === "midi" && <label>{t("piano.bendRange")} <select aria-label={t("piano.bendRange")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
-        const value = Number(event.target.value);
-        void onApplyBatch({ label: t("piano.bendRange"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
-      }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</label>}
+      {availableTabs.map(([tab]) => <div key={tab} className="ci-tab-panel" role="tabpanel"
+        id={`${id}-panel-${tab}`} aria-labelledby={`${id}-${tab}`} hidden={activeTab !== tab}
+        tabIndex={tab === "io" && !recording?.armed ? 0 : undefined}>
+        {activeTab === tab && (tab === "channel" ? <>
       <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
         <TrackChannelControls
           key={track.track_id}
@@ -292,49 +329,70 @@ function TrackPanel({
           }}
           onToggleMute={handleMuteToggle}
           onToggleSolo={handleSoloToggle}
-        />
+        >
+          {recording && <button type="button" className={`track-channel-button record-arm${recording.armed ? " active" : ""}`}
+            disabled={busy || recording.disabled} aria-pressed={recording.armed}
+            aria-label={t(recording.armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
+            title={t(recording.armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
+            onClick={recording.onArm}><Icon name="record" size={10} /></button>}
+        </TrackChannelControls>
       </div>
 
-      {/* Keep the selected track name adjacent to its mute/solo controls. */}
-      <header className="ci-track-header">
-        <span className="ci-track-kind" aria-label={track.kind}>
-          {track.kind.toUpperCase()}
-        </span>
-        <input
-          className="ci-track-name-input"
-          aria-label={t("cmd.renameTrackNamed", { track: track.name })}
-          value={nameDraft}
-          disabled={busy}
-          onChange={(event) => { nameDraftRef.current = event.target.value; setNameDraft(event.target.value); }}
-          onBlur={() => void commitTrackName()}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              event.stopPropagation();
-              void commitTrackName();
+      {track.kind === "midi" && <label className="ci-bend-range">{t("piano.bendRange")} <select aria-label={t("piano.bendRange")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
+        const value = Number(event.target.value);
+        void onApplyBatch({ label: t("piano.bendRange"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
+      }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</label>}
+        </> : tab === "inserts" ? (
+      <section className="ci-device-section" data-testid="ci-device-chain-section">
+        {pluginActions ? (
+          <DeviceChain
+            key={track.track_id}
+            effects={track.effects}
+            compact
+            showInstrumentSection={track.kind === "midi"}
+            instrumentControls={instrumentControls}
+            openingEditorId={pluginActions.openingEditorId}
+            getDisplayName={pluginActions.getDisplayName}
+            isInstrument={pluginActions.isInstrument}
+            isRoleKnown={pluginActions.isRoleKnown}
+            onOpenEditor={pluginActions.onOpenEditor}
+            onToggleEnabled={pluginActions.onToggleEnabled}
+            onRemove={pluginActions.onRemove}
+            onReorder={pluginActions.onReorder}
+            addControls={
+              <button type="button" className="ci-add-effect plugin-insert-add" aria-label={t("device.addEffect")} title={t("device.addEffect")} disabled={busy} onClick={() => pluginActions.onAddEffect(track.track_id)}>
+                +
+              </button>
             }
-            if (event.key === "Escape") {
-              event.preventDefault();
-              event.stopPropagation();
-              cancelRenameOnBlurRef.current = true;
-              nameDraftRef.current = currentTrack.current.name;
-              setNameDraft(currentTrack.current.name);
-              event.currentTarget.blur();
-            }
-          }}
-          title={track.name}
-          data-testid="ci-track-name"
-        />
-      </header>
+            busy={busy}
+          />
+        ) : (
+          <ul className="ci-plugin-list" aria-label={t("mixer.inserts")}>
+            {track.effects.length === 0 ? <li>{t("contextInspector.track.noEffects")}</li> : track.effects.map((effect) => (
+              <li key={effect.id} className={effect.enabled ? "" : "bypassed"}>
+                <span>{effect.plugin_id.id}</span>
+                <span>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {pluginBrowser}
+      </section>
 
-      {/* Stats row */}
-      <dl className="ci-props ci-props-secondary">
-        <dt>{t("contextInspector.track.clipCount")}</dt>
-        <dd>{totalClipCount}</dd>
-        <dt>{t("contextInspector.track.totalDuration")}</dt>
-        <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
-      </dl>
-
+        ) : tab === "sends" ? <div className="ci-routing-controls" data-testid="ci-track-routing">{routingControls}</div> : <>
+          <div className="ci-output-route"><span>{t("device.output")}</span><strong title={output}>{output}</strong></div>
+          {recording && <label className="ci-output-route"><span>{t("device.input")}</span>
+            {recording.armed ? <select aria-label={t("track.inputAriaLabel", { name: track.name })}
+              value={recording.inputSource ?? ""} disabled={busy || recording.disabled}
+              onChange={event => recording.onInput(event.target.value || null)}>
+              <option value="">{t("track.defaultInput")}</option>
+              {recording.inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+              {recording.inputSource && !recording.inputDevices.some(device => device.id === recording.inputSource) &&
+                <option value={recording.inputSource}>{recording.inputSource}</option>}
+            </select> : <span>{t("inspC.inputWhenArmed")}</span>}
+          </label>}
+        </>)}
+      </div>)}
     </section>
   );
 }
@@ -360,6 +418,8 @@ export type InspectorSelection =
 
 export interface ContextInspectorProps {
   selection: InspectorSelection;
+  trackColor?: string;
+  recording?: InspectorRecording;
   outputLabel?: string;
   sampleRate: number;
   busy: boolean;
@@ -388,7 +448,7 @@ export interface ContextInspectorProps {
  * Uses ONLY existing applyBatch / facade command paths.
  */
 export function ContextInspector({
-  selection,
+  selection, trackColor, recording,
   outputLabel,
   sampleRate,
   busy,
@@ -403,6 +463,9 @@ export function ContextInspector({
     return (
       <TrackPanel
         track={selection.track}
+        clip={selection.kind === "clip" ? selection.clip : undefined}
+        trackColor={trackColor}
+        recording={recording}
         outputLabel={outputLabel}
         sampleRate={sampleRate}
         busy={busy}

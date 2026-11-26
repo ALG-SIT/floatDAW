@@ -705,6 +705,17 @@ export const de: Record<MessageKey, string> = {
   "http.btnRevoke": "Widerrufen",
 
   // History
+  "inspC.channel": "Kanal",
+  "inspC.io": "Ein/Aus",
+  "inspC.inputWhenArmed": "Eingang nur bei Aufnahmebereitschaft",
+  "inspC.velocityRange": "Anschlagstärkebereich",
+  "inspC.all": "Alle",
+  "inspC.current": "Aktuell",
+  "inspC.undoTo": "Bis hierher zurück",
+  "inspC.undoGroup": "Gruppe rückgängig",
+  "inspC.insertPosition": "Insert {position}",
+  "inspC.repeats": "×{count}",
+  "inspC.historyChanged": "Verlauf geändert; Rückgängig gestoppt.",
   "history.title": "Verlauf",
   "history.subtitle": "Benutzer und KI",
   "history.changesCount": "{count} Änderungen",
