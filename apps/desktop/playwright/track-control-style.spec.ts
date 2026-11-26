@@ -76,6 +76,17 @@ for (const width of [1440, 1000]) {
     // The input source is shown only for the armed track; nothing is armed here.
     await expect(headers.locator("select.track-input-select")).toHaveCount(0);
     await expect(headers.locator(".knob-control")).toHaveCount(8);
+    // The in-place pan entry stays inside the header and clear of the button pairs.
+    const first = headers.first();
+    await first.locator(".knob-control:not(.fader) input.knob").dblclick();
+    const entry = await first.evaluate(el => {
+      const e = el.querySelector(".knob-value-input")!.getBoundingClientRect(), h = el.closest(".track-header")!.getBoundingClientRect();
+      const right = Math.max(...[...el.querySelectorAll(".track-channel-button")].map(b => b.getBoundingClientRect().right));
+      return { left: e.left, right: e.right, headerLeft: h.left, headerRight: h.right, buttonsRight: right };
+    });
+    expect(entry.left).toBeGreaterThanOrEqual(entry.buttonsRight - 0.5);
+    expect(entry.right).toBeLessThanOrEqual(entry.headerRight);
+    await page.keyboard.press("Escape");
     await page.evaluate(async () => { const m = await import("/src/meteringStore.ts"); m.updateMetering({ tracks: { audio: [0.5, 0.4], midi: [0.3, 0.3], bus: [0.2, 0.2], master: [0.1, 0.1] } }); });
     await expect(headers.locator(".peak-meter.decorative")).toHaveCount(4);
     // The pan dial is 28px, its hit area matches the drawn dial, and it sits centred
