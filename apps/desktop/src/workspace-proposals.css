@@ -51,6 +51,8 @@
 .transport-display .transport-readout:first-child strong { min-width: 9ch; }
 .transport-display .transport-readout > span { color: var(--text-secondary); font-size: 10px; }
 .transport-display .transport-leading-zero { font: inherit; opacity: .35; }
+.transport-display .transport-beat { font: inherit; margin-inline-start: .45em; }
+.transport-display .transport-tick { margin-inline-start: .15em; font-size: .7em; opacity: .75; }
 .transport-display .transport-bpm input {
   width: 7ch;
   min-height: 0;

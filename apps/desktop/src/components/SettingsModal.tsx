@@ -37,7 +37,7 @@ const PAGES = {
   editing: { label: "settings.tabEditing", icon: Pencil, color: "#4779b8", rows: [["timeline.snap", "settings.editorSnapModeDescription"], ["timeline.follow", "settings.editorFollowPlayheadDescription"]], lead: "settings.editorPreferencesDescription" },
   plugins: { label: "settings.tabPlugins", icon: Puzzle, color: "#805db1", rows: [["plugins.scan"], ["plugins.vst3Paths", "plugins.clapPaths"]], lead: undefined },
   library: { label: "browser.loopLibrary", icon: Repeat2, color: "#387e62", rows: [["browser.loopFolders"], ["settings.loopAnalysis", "settings.loopAnalysisHelp"]], lead: undefined },
-  ai: { label: "settings.tabAi", icon: Sparkles, color: "#af6345", rows: [], lead: undefined },
+  ai: { label: "settings.tabAi", icon: Sparkles, color: "#af6345", rows: [], lead: "aiP.settingsIntro" },
   integrations: { label: "hubS.integrations", icon: Braces, color: "#61758b", rows: [["mcp.title"], ["mcp.endpoint"], ["mcp.httpDescriptor"], ["mcp.stdioConfig"]], lead: undefined },
 } as const;
 

@@ -144,7 +144,6 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, agents, onConnectAg
   const services = aiServices(ai);
   useEffect(() => { if (initial === "acp") document.getElementById("aiP-acp")?.scrollIntoView?.({ block: "nearest" }); }, [initial]);
   return <div className="aiP-settings settings-section" id="settings-ai-panel" role="tabpanel">
-    <h2>{t("settings.tabAi")}</h2><p>{t("aiP.settingsIntro")}</p>
     <section><h3>{t("aiP.account")}</h3><div className="aiP-group"><ChatgptPlanSettings /></div></section>
     <section><h3>{t("aiP.api")}</h3><div className="aiP-group">
       {services.slice(1).map(service => {

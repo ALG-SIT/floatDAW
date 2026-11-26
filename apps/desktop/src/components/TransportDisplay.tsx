@@ -24,7 +24,7 @@ export function TransportDisplay({ project, transport, tempoInput, onRevealKeyLa
   const keyMode = key?.mode === "major" ? "maj" : key?.mode === "natural_minor" ? "m" : key ? ` ${t(`chords.mode.${key.mode}`)}` : "";
   return <div className="transport-display">
     <div className="transport-readout" title={t("transport.musicalPosition")}>
-      <strong><span className="transport-leading-zero">{"0".repeat(Math.max(0, 3 - bar.length))}</span>{bar}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}</strong>
+      <strong><span className="transport-leading-zero">{"0".repeat(Math.max(0, 3 - bar.length))}</span>{bar}<span className="transport-beat">{transport?.musical.beat ?? 1}</span><small className="transport-tick">.{formatMusicalTick(transport?.musical.tick ?? 0)}</small></strong>
       <span>{t("tbar.barBeat")}</span>
     </div>
     <div className="transport-readout"><strong>{Math.floor(tenths / 600)}:{seconds}.{tenths % 10}</strong><span>{t("propG.time")}</span></div>
