@@ -2403,8 +2403,23 @@ pub async fn list_ai_models(
     provider: crate::ai_provider::AiProviderKind,
     endpoint: Option<String>,
     timeout_seconds: Option<u32>,
+    test_secret: Option<String>,
 ) -> Result<Vec<crate::ai_provider::AiModelInfo>, String> {
-    let raw_secret = secrets.read_secret(&provider)?;
+    let raw_secret = match test_secret {
+        Some(secret)
+            if matches!(
+                provider,
+                crate::ai_provider::AiProviderKind::OpenAiCompatible(_)
+                    | crate::ai_provider::AiProviderKind::AnthropicCompatible(_)
+            ) =>
+        {
+            Some(secret)
+        }
+        Some(_) => {
+            return Err("Temporary credentials are only allowed for compatible connections".into());
+        }
+        None => secrets.read_secret(&provider)?,
+    };
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
     // Listing models is a connectivity probe, not AI work, so it stays bounded.

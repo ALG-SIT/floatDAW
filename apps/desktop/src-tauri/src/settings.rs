@@ -51,9 +51,24 @@ pub struct RecentProject {
     pub last_opened_unix: i64,
 }
 
+/// A user-named compatible connection. The provider identity contains no secret.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedAiConnection {
+    /// Name displayed when starting a conversation.
+    pub name: String,
+    /// Compatible provider identity and base URL.
+    pub provider: crate::ai_provider::AiProviderKind,
+}
+
 /// Settings related to the AI assistant partner.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AiSettings {
+    /// Registered compatible services.
+    #[serde(default)]
+    pub connections: Vec<NamedAiConnection>,
+    /// Local address overrides, independently of the last chosen service.
+    #[serde(default)]
+    pub local_endpoints: std::collections::BTreeMap<String, String>,
     /// Selected provider.
     pub provider: Option<crate::ai_provider::AiProviderKind>,
     /// Provider base endpoint URL.
@@ -89,6 +104,8 @@ fn default_jev_model() -> String {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
+            connections: Vec::new(),
+            local_endpoints: Default::default(),
             provider: None,
             endpoint: None,
             model: None,

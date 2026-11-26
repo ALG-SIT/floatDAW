@@ -20,6 +20,14 @@ pub type TextDeltaCallback = Arc<dyn Fn(String) + Send + Sync>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProviderKind {
+    /// Official OpenAI API.
+    OpenAi,
+    /// Official Anthropic API.
+    Anthropic,
+    /// Named OpenAI-compatible connection.
+    OpenAiCompatible(CompatibleConnection),
+    /// Named Anthropic-compatible connection.
+    AnthropicCompatible(CompatibleConnection),
     /// Ollama local provider.
     Ollama,
     /// LM Studio local provider.
@@ -29,6 +37,18 @@ pub enum AiProviderKind {
     /// ChatGPT subscription-backed Responses provider.
     ChatgptPlan,
 }
+
+/// Identity and base URL of a compatible connection. Credentials are bound to both.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompatibleConnection {
+    /// User-defined connection identity.
+    pub id: uuid::Uuid,
+    /// Base URL including an optional path prefix.
+    pub endpoint: String,
+}
+
+#[path = "ai_http_api.rs"]
+mod api;
 
 /// Model identification details.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -542,6 +562,19 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::OpenAi
+                | AiProviderKind::Anthropic
+                | AiProviderKind::OpenAiCompatible(_)
+                | AiProviderKind::AnthropicCompatible(_) => {
+                    api::models(
+                        &client,
+                        kind,
+                        endpoint,
+                        secret,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::Ollama | AiProviderKind::LmStudio => {
                     validate_endpoint(endpoint, false, allow_loopback_http_for_https, true)?;
                     let url = join_openai_path(endpoint, "models")?;
@@ -678,6 +711,24 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::OpenAi
+                | AiProviderKind::Anthropic
+                | AiProviderKind::OpenAiCompatible(_)
+                | AiProviderKind::AnthropicCompatible(_) => {
+                    api::chat(
+                        &client,
+                        kind,
+                        endpoint,
+                        model,
+                        secret,
+                        messages,
+                        system_instruction,
+                        schema,
+                        on_text_delta,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::ChatgptPlan => {
                     chatgpt_chat(
                         &client,
@@ -1281,6 +1332,21 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
+                AiProviderKind::OpenAi
+                | AiProviderKind::Anthropic
+                | AiProviderKind::OpenAiCompatible(_)
+                | AiProviderKind::AnthropicCompatible(_) => {
+                    api::tools(
+                        &client,
+                        kind,
+                        endpoint,
+                        model,
+                        secret,
+                        request,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
                 AiProviderKind::ChatgptPlan => {
                     chatgpt_tools(
                         &client,
@@ -3133,6 +3199,34 @@ mod chatgpt_plan_adapter_tests {
             String::from_utf8(bytes).unwrap()
         });
         (format!("http://{address}"), thread)
+    }
+
+    #[tokio::test]
+    async fn api_model_catalogs_use_protocol_specific_authentication() {
+        for (kind, response, auth) in [
+            (
+                "open_ai",
+                r#"{"data":[{"id":"fixture-model"}]}"#,
+                "authorization: bearer fixture-token",
+            ),
+            (
+                "anthropic",
+                r#"{"data":[{"id":"fixture-model","display_name":"Fixture"}],"has_more":false}"#,
+                "x-api-key: fixture-token",
+            ),
+        ] {
+            let (url, handle) = server("200 OK", "application/json", response);
+            let provider: AiProviderKind = serde_json::from_value(json!(kind)).unwrap();
+            let token = RedactedSecret("fixture-token".into());
+            let models = RealAiProvider
+                .list_models(&provider, &url, Some(&token), Duration::from_secs(2), true)
+                .await
+                .unwrap();
+            assert_eq!(models[0].id, "fixture-model");
+            let request = handle.join().unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /v1/models "));
+            assert!(request.contains(auth));
+        }
     }
 
     #[tokio::test]

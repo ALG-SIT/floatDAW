@@ -161,12 +161,30 @@ impl Default for AiSecretManager {
 }
 
 impl AiSecretManager {
-    fn provider_key(&self, provider: &crate::ai_provider::AiProviderKind) -> &str {
+    fn provider_key(&self, provider: &crate::ai_provider::AiProviderKind) -> String {
+        use crate::ai_provider::AiProviderKind::*;
         match provider {
-            crate::ai_provider::AiProviderKind::Ollama => "ollama",
-            crate::ai_provider::AiProviderKind::LmStudio => "lm_studio",
-            crate::ai_provider::AiProviderKind::Gemini => "gemini",
-            crate::ai_provider::AiProviderKind::ChatgptPlan => "chatgpt_plan",
+            Ollama => "ollama".into(),
+            LmStudio => "lm_studio".into(),
+            Gemini => "gemini".into(),
+            ChatgptPlan => "chatgpt_plan".into(),
+            OpenAi => "open_ai".into(),
+            Anthropic => "anthropic".into(),
+            OpenAiCompatible(connection) | AnthropicCompatible(connection) => {
+                let format = if matches!(provider, OpenAiCompatible(_)) {
+                    "openai"
+                } else {
+                    "anthropic"
+                };
+                let digest =
+                    ring::digest::digest(&ring::digest::SHA256, connection.endpoint.as_bytes());
+                let hash = digest
+                    .as_ref()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                format!("compatible-{format}-{}-{hash}", connection.id)
+            }
         }
     }
 
@@ -187,9 +205,7 @@ impl AiSecretManager {
             crate::ai_provider::AiProviderKind::Gemini => {
                 Self::development_env("FLOAT_GEMINI_API_KEY")
             }
-            crate::ai_provider::AiProviderKind::Ollama
-            | crate::ai_provider::AiProviderKind::LmStudio
-            | crate::ai_provider::AiProviderKind::ChatgptPlan => None,
+            _ => None,
         }
     }
 
@@ -207,11 +223,11 @@ impl AiSecretManager {
         if session_only {
             // Do not report a session-only transition while a durable credential
             // remains in the OS store.
-            self.keychain_store.delete_secret(key)?;
-            self.session_store.save_secret(key, secret)?;
+            self.keychain_store.delete_secret(&key)?;
+            self.session_store.save_secret(&key, secret)?;
         } else {
-            self.keychain_store.save_secret(key, secret)?;
-            self.session_store.delete_secret(key)?;
+            self.keychain_store.save_secret(&key, secret)?;
+            self.session_store.delete_secret(&key)?;
         }
         Ok(())
     }
@@ -225,10 +241,10 @@ impl AiSecretManager {
             return Ok(None);
         }
         let key = self.provider_key(provider);
-        if let Some(sec) = self.session_store.read_secret(key)? {
+        if let Some(sec) = self.session_store.read_secret(&key)? {
             return Ok(Some(sec));
         }
-        if let Some(secret) = self.keychain_store.read_secret(key)? {
+        if let Some(secret) = self.keychain_store.read_secret(&key)? {
             return Ok(Some(secret));
         }
         Ok(Self::provider_env(provider))
@@ -243,8 +259,8 @@ impl AiSecretManager {
             return Err("Use ChatGPT plan sign out".into());
         }
         let key = self.provider_key(provider);
-        self.keychain_store.delete_secret(key)?;
-        self.session_store.delete_secret(key)?;
+        self.keychain_store.delete_secret(&key)?;
+        self.session_store.delete_secret(&key)?;
         Ok(())
     }
 
@@ -261,7 +277,7 @@ impl AiSecretManager {
         let key = self.provider_key(provider);
         if self
             .session_store
-            .read_secret(key)
+            .read_secret(&key)
             .map(|opt| opt.is_some())
             .unwrap_or(false)
         {
@@ -269,7 +285,7 @@ impl AiSecretManager {
         }
         if self
             .keychain_store
-            .read_secret(key)
+            .read_secret(&key)
             .map(|opt| opt.is_some())
             .unwrap_or(false)
         {

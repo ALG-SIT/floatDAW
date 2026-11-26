@@ -1,0 +1,574 @@
+//! OpenAI Chat Completions and Anthropic Messages transports.
+use super::*;
+use crate::ai_tools::{
+    HarnessMessage, ToolCall, ToolChatRequest, ToolChatResponse, ToolSpec, ToolStreamDelta,
+    normalized_tool, parse_arguments,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+fn connection<'a>(
+    kind: &'a AiProviderKind,
+    test_endpoint: &'a str,
+    test_override: bool,
+) -> Result<(&'a str, bool, bool), String> {
+    use AiProviderKind::*;
+    let (base, anthropic, official) = match kind {
+        OpenAi => ("https://api.openai.com", false, true),
+        Anthropic => ("https://api.anthropic.com", true, true),
+        OpenAiCompatible(c) => (c.endpoint.as_str(), false, false),
+        AnthropicCompatible(c) => (c.endpoint.as_str(), true, false),
+        _ => unreachable!("only HTTP API providers enter this adapter"),
+    };
+    if official && cfg!(test) && test_override {
+        validate_endpoint(test_endpoint, false, false, true)?;
+        return Ok((test_endpoint, anthropic, official));
+    }
+    if !official {
+        validate_compatible(base)?;
+    }
+    Ok((base, anthropic, official))
+}
+
+fn validate_compatible(base: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(base).map_err(|_| "Invalid base URL".to_owned())?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || url.password().is_some()
+        || !url.username().is_empty()
+    {
+        return Err("Base URL cannot contain credentials, a query or a fragment".into());
+    }
+    if url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+            host.ends_with(".local")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_private(),
+                    std::net::IpAddr::V6(v6) => v6.is_unique_local(),
+                })
+        })
+    {
+        return Ok(());
+    }
+    validate_endpoint(base, false, false, false)
+}
+
+fn authorize(
+    builder: reqwest::RequestBuilder,
+    secret: Option<&RedactedSecret>,
+    anthropic: bool,
+    official: bool,
+) -> Result<reqwest::RequestBuilder, String> {
+    let secret = secret.filter(|s| !s.as_str().is_empty());
+    if official && secret.is_none() {
+        return Err("API key is not configured".into());
+    }
+    let builder = if anthropic {
+        builder.header("anthropic-version", "2023-06-01")
+    } else {
+        builder
+    };
+    Ok(match secret {
+        Some(secret) if anthropic => builder.header("x-api-key", secret.as_str()),
+        Some(secret) => builder.bearer_auth(secret.as_str()),
+        None => builder,
+    })
+}
+
+async fn send(
+    builder: reqwest::RequestBuilder,
+    secret: Option<&RedactedSecret>,
+) -> Result<reqwest::Response, String> {
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| describe_transport_error(&e, secret))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "AI API request failed (HTTP {})",
+            response.status().as_u16()
+        ));
+    }
+    Ok(response)
+}
+
+pub(super) async fn models(
+    client: &reqwest::Client,
+    kind: &AiProviderKind,
+    endpoint: &str,
+    secret: Option<&RedactedSecret>,
+    test_override: bool,
+) -> Result<Vec<AiModelInfo>, String> {
+    #[derive(Deserialize)]
+    struct Page {
+        data: Vec<Model>,
+        #[serde(default)]
+        has_more: bool,
+        last_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        display_name: Option<String>,
+    }
+    let (base, anthropic, official) = connection(kind, endpoint, test_override)?;
+    let url = reqwest::Url::parse(&join_openai_path(base, "models")?)
+        .map_err(|_| "Invalid model catalog URL".to_owned())?;
+    let mut cursor: Option<String> = None;
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for _ in 0..32 {
+        let mut page_url = url.clone();
+        if let Some(cursor) = &cursor {
+            page_url.query_pairs_mut().append_pair("after_id", cursor);
+        }
+        let page: Page = read_response_json(
+            send(
+                authorize(client.get(page_url), secret, anthropic, official)?,
+                secret,
+            )
+            .await?,
+            secret,
+        )
+        .await?;
+        result.extend(
+            page.data
+                .into_iter()
+                .filter(|m| {
+                    !m.id.is_empty()
+                        && (anthropic || is_generation_model_candidate(&m.id))
+                        && seen.insert(m.id.clone())
+                })
+                .map(|m| AiModelInfo {
+                    name: m.display_name.unwrap_or_else(|| m.id.clone()),
+                    id: m.id,
+                }),
+        );
+        if !anthropic || !page.has_more {
+            return Ok(result);
+        }
+        if page.last_id.is_none() || page.last_id == cursor {
+            break;
+        }
+        cursor = page.last_id;
+    }
+    Err("Invalid or oversized model catalog pagination".into())
+}
+
+fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -> Vec<Value> {
+    let mut out = Vec::<Value>::new();
+    if !anthropic && !system.is_empty() {
+        out.push(json!({"role":"system","content":system}));
+    }
+    for message in messages {
+        let value = match message {
+            HarnessMessage::User { content } => {
+                if anthropic {
+                    json!({"role":"user","content":[{"type":"text","text":content}]})
+                } else {
+                    json!({"role":"user","content":content})
+                }
+            }
+            HarnessMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                if anthropic {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(json!({"type":"text","text":text}));
+                    }
+                    content.extend(tool_calls.iter().map(
+                        |c| json!({"type":"tool_use","id":c.id,"name":c.name,"input":c.arguments}),
+                    ));
+                    if content.is_empty() {
+                        continue;
+                    }
+                    json!({"role":"assistant","content":content})
+                } else if tool_calls.is_empty() {
+                    json!({"role":"assistant","content":text})
+                } else {
+                    json!({"role":"assistant","content":text,"tool_calls":tool_calls.iter().map(|c| json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}})).collect::<Vec<_>>()})
+                }
+            }
+            HarnessMessage::ToolResult {
+                call_id,
+                content,
+                is_error,
+                ..
+            } => {
+                if anthropic {
+                    json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error}]})
+                } else {
+                    json!({"role":"tool","tool_call_id":call_id,"content":content})
+                }
+            }
+        };
+        // Anthropic requires all results in one user turn immediately after the calls.
+        if anthropic
+            && let Some(last) = out.last_mut()
+            && last["role"] == value["role"]
+        {
+            if let (Some(target), Some(blocks)) =
+                (last["content"].as_array_mut(), value["content"].as_array())
+            {
+                target.extend(blocks.iter().cloned());
+            }
+        } else {
+            out.push(value);
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Output {
+    text: String,
+    calls: BTreeMap<u64, (String, String, String)>,
+    stop: Option<String>,
+    ended: bool,
+}
+
+fn invalid() -> String {
+    "AI API returned invalid or incomplete output".into()
+}
+
+impl Output {
+    fn text(&mut self, text: Option<&str>, request: &ToolChatRequest<'_>) {
+        if let Some(text) = text {
+            self.text.push_str(text);
+            if let Some(cb) = &request.on_stream {
+                emit_stream(cb, ToolStreamDelta::Text(text.to_owned()));
+            }
+        }
+    }
+    fn event(
+        &mut self,
+        value: &Value,
+        anthropic: bool,
+        request: &ToolChatRequest<'_>,
+    ) -> Result<(), String> {
+        if self.ended || !value["error"].is_null() {
+            return Err(invalid());
+        }
+        if anthropic {
+            match value["type"].as_str() {
+                Some("content_block_start") => {
+                    let block = &value["content_block"];
+                    if block["type"] == "tool_use" {
+                        let index = value["index"].as_u64().ok_or_else(invalid)?;
+                        if self
+                            .calls
+                            .insert(
+                                index,
+                                (
+                                    block["id"].as_str().ok_or_else(invalid)?.into(),
+                                    block["name"].as_str().ok_or_else(invalid)?.into(),
+                                    String::new(),
+                                ),
+                            )
+                            .is_some()
+                        {
+                            return Err(invalid());
+                        }
+                    } else if block["type"] == "text" {
+                        self.text(block["text"].as_str(), request);
+                    }
+                }
+                Some("content_block_delta") => match value["delta"]["type"].as_str() {
+                    Some("text_delta") => self.text(value["delta"]["text"].as_str(), request),
+                    Some("input_json_delta") => self
+                        .calls
+                        .get_mut(&value["index"].as_u64().ok_or_else(invalid)?)
+                        .ok_or_else(invalid)?
+                        .2
+                        .push_str(
+                            value["delta"]["partial_json"]
+                                .as_str()
+                                .ok_or_else(invalid)?,
+                        ),
+                    _ => {}
+                },
+                Some("message_delta") => {
+                    self.stop = value["delta"]["stop_reason"].as_str().map(str::to_owned)
+                }
+                Some("message_stop") => self.ended = true,
+                _ => {}
+            }
+        } else if let Some(choice) = value["choices"].get(0) {
+            let delta = &choice["delta"];
+            self.text(delta["content"].as_str(), request);
+            if let Some(reasoning) = delta["reasoning_content"].as_str()
+                && let Some(cb) = &request.on_stream
+            {
+                emit_stream(cb, ToolStreamDelta::Thinking(reasoning.to_owned()));
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for item in calls {
+                    let call = self
+                        .calls
+                        .entry(item["index"].as_u64().ok_or_else(invalid)?)
+                        .or_default();
+                    if let Some(id) = item["id"].as_str() {
+                        call.0.push_str(id);
+                    }
+                    if let Some(name) = item["function"]["name"].as_str() {
+                        call.1.push_str(name);
+                    }
+                    if let Some(arguments) = item["function"]["arguments"].as_str() {
+                        call.2.push_str(arguments);
+                    }
+                }
+            }
+            if let Some(stop) = choice["finish_reason"].as_str() {
+                self.stop = Some(stop.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn complete(value: &Value, anthropic: bool) -> Result<Self, String> {
+        let mut output = Self {
+            ended: true,
+            ..Self::default()
+        };
+        if anthropic {
+            output.stop = value["stop_reason"].as_str().map(str::to_owned);
+            for (i, item) in value["content"]
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .enumerate()
+            {
+                match item["type"].as_str() {
+                    Some("text") => output
+                        .text
+                        .push_str(item["text"].as_str().ok_or_else(invalid)?),
+                    Some("tool_use") => {
+                        output.calls.insert(
+                            i as u64,
+                            (
+                                item["id"].as_str().ok_or_else(invalid)?.into(),
+                                item["name"].as_str().ok_or_else(invalid)?.into(),
+                                item["input"].to_string(),
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let choice = &value["choices"][0];
+            output.stop = choice["finish_reason"].as_str().map(str::to_owned);
+            let message = choice["message"].as_object().ok_or_else(invalid)?;
+            if let Some(text) = message.get("content").and_then(Value::as_str) {
+                output.text.push_str(text);
+            }
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for (i, item) in calls.iter().enumerate() {
+                    output.calls.insert(
+                        i as u64,
+                        (
+                            item["id"].as_str().ok_or_else(invalid)?.into(),
+                            item["function"]["name"]
+                                .as_str()
+                                .ok_or_else(invalid)?
+                                .into(),
+                            item["function"]["arguments"]
+                                .as_str()
+                                .ok_or_else(invalid)?
+                                .into(),
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn finish(self, anthropic: bool, tools: &[ToolSpec]) -> Result<ToolChatResponse, String> {
+        let reason = self.stop.as_deref().ok_or_else(invalid)?;
+        if !self.ended {
+            return Err(invalid());
+        }
+        let complete = if anthropic {
+            matches!(reason, "end_turn" | "tool_use" | "stop_sequence")
+        } else {
+            matches!(reason, "stop" | "tool_calls")
+        };
+        let mut ids = HashSet::new();
+        let calls = if complete && matches!(reason, "tool_use" | "tool_calls") {
+            if self.calls.is_empty() {
+                return Err(invalid());
+            }
+            self.calls
+                .into_values()
+                .map(|(id, name, args)| {
+                    if id.is_empty()
+                        || !ids.insert(id.clone())
+                        || !tools.iter().any(|t| t.name == name)
+                    {
+                        return Err(invalid());
+                    }
+                    let arguments = parse_arguments(&Value::String(args)).map_err(|_| invalid())?;
+                    Ok(ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        provider_echo: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            if complete && !self.calls.is_empty() {
+                return Err(invalid());
+            }
+            Vec::new()
+        };
+        Ok(ToolChatResponse {
+            text: self.text,
+            tool_calls: calls,
+            provider_echo: None,
+            telemetry: None,
+            recovered_from_text: false,
+            incomplete_reason: (!complete)
+                .then(|| "AI API stopped without completing the response".into()),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn tools(
+    client: &reqwest::Client,
+    kind: &AiProviderKind,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    request: ToolChatRequest<'_>,
+    test_override: bool,
+) -> Result<ToolChatResponse, String> {
+    let (base, anthropic, official) = connection(kind, endpoint, test_override)?;
+    let path = if anthropic {
+        "messages"
+    } else {
+        "chat/completions"
+    };
+    let stream = request.on_stream.is_some();
+    let mut body = json!({"model":model,"messages":message_payload(request.messages, request.system, anthropic),"stream":stream});
+    if anthropic {
+        body["max_tokens"] = json!(8192);
+        if !request.system.is_empty() {
+            body["system"] = json!(request.system);
+        }
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = json!(request.tools.iter().map(|t| if anthropic { json!({"name":t.name,"description":t.description,"input_schema":normalized_tool(t)}) } else { json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":normalized_tool(t)}}) }).collect::<Vec<_>>());
+        if request.require_tool {
+            body["tool_choice"] = if anthropic {
+                json!({"type":"any"})
+            } else {
+                json!("required")
+            };
+        }
+    }
+    let url = join_openai_path(base, path)?;
+    let response = send(
+        authorize(client.post(url).json(&body), secret, anthropic, official)?,
+        secret,
+    )
+    .await?;
+    let output = if stream {
+        let mut output = Output::default();
+        read_stream_frames(response, secret, "AI API", true, |data| {
+            let event = serde_json::from_str(data).map_err(|_| invalid())?;
+            output.event(&event, anthropic, &request)
+        })
+        .await?;
+        // Chat Completions' finish_reason marks the completion; the shared SSE reader strips [DONE].
+        if !anthropic {
+            output.ended = output.stop.is_some();
+        }
+        output
+    } else {
+        Output::complete(&read_response_json(response, secret).await?, anthropic)?
+    };
+    output.finish(anthropic, request.tools)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn chat(
+    client: &reqwest::Client,
+    kind: &AiProviderKind,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    messages: &[AiChatRole],
+    system: Option<&str>,
+    schema: Option<Value>,
+    callback: Option<TextDeltaCallback>,
+    test_override: bool,
+) -> Result<AiResponse, String> {
+    let messages = messages
+        .iter()
+        .map(|m| {
+            if m.role == "model" || m.role == "assistant" {
+                HarnessMessage::Assistant {
+                    text: m.content.clone(),
+                    tool_calls: Vec::new(),
+                    provider_echo: None,
+                }
+            } else {
+                HarnessMessage::User {
+                    content: m.content.clone(),
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    let specs = schema
+        .map(|parameters| {
+            vec![ToolSpec {
+                name: "propose_commands".into(),
+                description: "Propose editing commands".into(),
+                parameters,
+            }]
+        })
+        .unwrap_or_default();
+    let response = tools(
+        client,
+        kind,
+        endpoint,
+        model,
+        secret,
+        ToolChatRequest {
+            system: system.unwrap_or_default(),
+            messages: &messages,
+            tools: &specs,
+            require_tool: !specs.is_empty(),
+            reasoning: false,
+            on_stream: callback.map(|cb| {
+                Arc::new(move |delta| {
+                    if let ToolStreamDelta::Text(text) = delta {
+                        cb(text)
+                    }
+                }) as crate::ai_tools::ToolStreamCallback
+            }),
+        },
+        test_override,
+    )
+    .await?;
+    if let Some(reason) = response.incomplete_reason {
+        return Err(reason);
+    }
+    if response.tool_calls.len() > 1 {
+        return Err("AI API returned multiple proposals".into());
+    }
+    Ok(AiResponse {
+        text: response.text,
+        proposed_batch: response
+            .tool_calls
+            .into_iter()
+            .next()
+            .map(|call| call.arguments),
+        telemetry: response.telemetry,
+    })
+}
