@@ -1,12 +1,11 @@
 import { LoudnessTrend } from "./LoudnessTrend";
 import type { TrendSection } from "../loudnessTrendModel";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import {
-  runAnalysis,
-  setAnalysisScope,
-  useAnalysisStore,
+  type createAnalysisStore,
+  emptyAnalysis,
   type AnalysisScope,
 } from "../analysisStore";
 import type { ProjectAnalysisResult } from "../types";
@@ -24,9 +23,10 @@ import {
   type Severity,
 } from "../analysisModel";
 
-type AnalysisSection = { name: string; start: number; end: number };
+type AnalysisSection = { id: string; name: string; start: number; end: number };
 
 export interface AnalysisPanelProps {
+  store: ReturnType<typeof createAnalysisStore>;
   /** Current project revision; a different revision than the analysed one marks the result stale. */
   revision: number;
   section?: AnalysisSection;
@@ -74,15 +74,18 @@ function displayDb(value: number | null | undefined, digits = 1) {
 }
 
 /** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance. */
-export function AnalysisPanel({ revision, loop, section, sections, onPlaySection, onLocate }: AnalysisPanelProps) {
+export function AnalysisPanel({ store, revision, loop, section, sections, onPlaySection, onLocate }: AnalysisPanelProps) {
   const { t, language } = useI18n();
-  const { scope, status, result, error, measuredAt } = useAnalysisStore();
+  const { scope, entries } = useSyncExternalStore(store.subscribe, store.snapshot);
   const loopUsable = Boolean(loop && loop.enabled && loop.end > loop.start);
 
   const effectiveScope: Scope = scope === "loop" && !loopUsable || scope === "section" && !section ? "project" : scope;
   const selectedRange = effectiveScope === "section" ? section : effectiveScope === "loop" ? loop : null;
+  const key = effectiveScope === "section" && section ? `section:${section.id}`
+    : effectiveScope === "loop" && loop ? `loop:${loop.start}-${loop.end}` : "project";
+  const { status, result, error, measuredAt } = entries.get(key) ?? emptyAnalysis;
   const analyze = () => {
-    void runAnalysis(selectedRange ? { start_sample: selectedRange.start, end_sample: selectedRange.end } : null);
+    void store.analyze(key, selectedRange ? { start_sample: selectedRange.start, end_sample: selectedRange.end } : null);
   };
 
   const stale = result !== null && status !== "loading" && result.revision !== revision;
@@ -100,7 +103,7 @@ export function AnalysisPanel({ revision, loop, section, sections, onPlaySection
             type="button"
             className={effectiveScope === "project" ? "active" : ""}
             aria-pressed={effectiveScope === "project"}
-            onClick={() => setAnalysisScope("project")}
+            onClick={() => store.select("project")}
           >
             {t("partF.wholeSong")}
           </button>
@@ -110,7 +113,7 @@ export function AnalysisPanel({ revision, loop, section, sections, onPlaySection
             aria-pressed={effectiveScope === "loop"}
             disabled={!loopUsable}
             title={loopUsable ? undefined : t("analysis.scopeLoopDisabled")}
-            onClick={() => setAnalysisScope("loop")}
+            onClick={() => store.select("loop")}
           >
             {t("partF.loopRange")}
           </button>
@@ -120,7 +123,7 @@ export function AnalysisPanel({ revision, loop, section, sections, onPlaySection
             aria-pressed={effectiveScope === "section"}
             disabled={!section}
             title={section?.name}
-            onClick={() => setAnalysisScope("section")}
+            onClick={() => store.select("section")}
           >
             {t("partF.section")}
           </button>}
@@ -146,7 +149,9 @@ export function AnalysisPanel({ revision, loop, section, sections, onPlaySection
           {t("analysis.failed", { message: error })}
         </div>
       )}
-      {status === "idle" && !result && <p className="analysis-empty">{t("analysis.empty")}</p>}
+      {status === "idle" && !result && <div className="analysis-empty">
+        <p>{t("anz.unmeasured")}</p><button type="button" onClick={analyze}>{t("anz.analyzeRange")}</button>
+      </div>}
 
       {result && <AnalysisResults
         result={result}

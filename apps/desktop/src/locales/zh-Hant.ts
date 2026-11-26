@@ -1674,6 +1674,8 @@ export const zhHant: Record<MessageKey, string> = {
   "partF.changes": "{count} 項變更",
   "partF.undo": "一併復原",
   "analysis.stale": "分析後專案已變更。重新分析以更新數值。",
+  "anz.unmeasured": "尚未分析此範圍。",
+  "anz.analyzeRange": "分析此範圍",
   "analysis.empty": "離線算繪混音，在輸出前檢查響度、真實峰值、頻率平衡、立體聲像與削波。",
   "analysis.measured": "從 {from} 起測量 {length}",
   "analysis.silent": "算繪範圍為靜音，沒有可測量的內容。請加入片段或取消軌道靜音後重新分析。",

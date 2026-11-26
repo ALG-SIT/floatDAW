@@ -1675,6 +1675,8 @@ export const zhHans: Record<MessageKey, string> = {
   "partF.changes": "{count} 项更改",
   "partF.undo": "一并撤销",
   "analysis.stale": "分析后项目已更改。请重新分析以更新数据。",
+  "anz.unmeasured": "尚未分析此范围。",
+  "anz.analyzeRange": "分析此范围",
   "analysis.empty": "导出前离线渲染混音，检查响度、真峰值、频率平衡、立体声和削波。",
   "analysis.measured": "从 {from} 开始测量，时长 {length}",
   "analysis.silent": "渲染范围内没有声音，无法测量。请添加片段或取消轨道静音后重新分析。",

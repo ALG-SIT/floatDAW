@@ -1687,6 +1687,8 @@ export const ja: Record<MessageKey, string> = {
   "partF.changes": "変更 {count}件",
   "partF.undo": "まとめて取り消す",
   "analysis.stale": "この分析のあとにプロジェクトが変更されました。もう一度分析すると数値が更新されます。",
+  "anz.unmeasured": "この範囲はまだ分析していません",
+  "anz.analyzeRange": "この範囲を分析",
   "analysis.empty": "書き出し前に、ミックスをオフラインで測定して、ラウドネス、トゥルーピーク、音域バランス、ステレオ感、クリップを確認できます。",
   "analysis.measured": "{from} から {length} 分を測定",
   "analysis.silent": "測定した範囲が無音のため、数値を出せません。クリップを追加するかミュートを解除して、もう一度分析してください。",

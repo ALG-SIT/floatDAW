@@ -1325,6 +1325,8 @@ export const vi: Record<MessageKey, string> = {
   "partF.changes": "Số thay đổi: {count}",
   "partF.undo": "Hoàn tác cùng lúc",
   "analysis.stale": "Dự án đã thay đổi sau lần phân tích này. Hãy phân tích lại để cập nhật số liệu.",
+  "anz.unmeasured": "Phạm vi này chưa được phân tích.",
+  "anz.analyzeRange": "Phân tích phạm vi này",
   "analysis.empty": "Render bản mix ngoại tuyến để kiểm tra độ lớn, true peak, cân bằng âm sắc, hình ảnh stereo và clipping trước khi xuất.",
   "analysis.measured": "Đo từ {from} trong {length}",
   "analysis.silent": "Phạm vi đã render im lặng nên không có gì để đo. Hãy thêm clip hoặc bỏ tắt tiếng track rồi phân tích lại.",

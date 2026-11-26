@@ -1315,6 +1315,8 @@ export const da: Record<MessageKey, string> = {
   "partF.changes": "Ændringer: {count}",
   "partF.undo": "Fortryd samlet",
   "analysis.stale": "Projektet er ændret efter denne analyse. Analysér igen for at opdatere tallene.",
+  "anz.unmeasured": "Dette område er ikke analyseret endnu.",
+  "anz.analyzeRange": "Analysér dette område",
   "analysis.empty": "Render mixet offline for at tjekke lydstyrke, true peak, tonebalance, stereobillede og clipping før eksport.",
   "analysis.measured": "Målt fra {from} i {length}",
   "analysis.silent": "Det renderede område er stille, så der er intet at måle. Tilføj klip eller slå sporene til igen, og analysér igen.",

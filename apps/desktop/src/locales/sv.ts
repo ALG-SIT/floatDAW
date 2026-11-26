@@ -1346,6 +1346,8 @@ export const sv: Record<MessageKey, string> = {
   "partF.changes": "Ändringar: {count}",
   "partF.undo": "Ångra tillsammans",
   "analysis.stale": "Projektet har ändrats efter den här analysen. Analysera igen för att uppdatera värdena.",
+  "anz.unmeasured": "Det här området har inte analyserats än.",
+  "anz.analyzeRange": "Analysera det här området",
   "analysis.empty": "Rendera mixen offline för att kontrollera ljudstyrka, true peak, tonbalans, stereobild och klippning före export.",
   "analysis.measured": "Mätt från {from} i {length}",
   "analysis.silent": "Det renderade området är tyst, så det finns inget att mäta. Lägg till klipp eller slå på spåren igen och analysera på nytt.",

@@ -1330,6 +1330,8 @@ export const nl: Record<MessageKey, string> = {
   "partF.changes": "Wijzigingen: {count}",
   "partF.undo": "Samen ongedaan maken",
   "analysis.stale": "Het project is veranderd na deze analyse. Analyseer opnieuw om de waarden bij te werken.",
+  "anz.unmeasured": "Dit bereik is nog niet geanalyseerd.",
+  "anz.analyzeRange": "Dit bereik analyseren",
   "analysis.empty": "Render de mix offline om vóór het exporteren luidheid, true peak, toonbalans, stereobeeld en clipping te controleren.",
   "analysis.measured": "Gemeten vanaf {from} gedurende {length}",
   "analysis.silent": "Het gerenderde bereik is stil, dus er valt niets te meten. Voeg clips toe of hef demping op en analyseer opnieuw.",

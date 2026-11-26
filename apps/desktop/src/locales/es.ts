@@ -1317,6 +1317,8 @@ export const es: Record<MessageKey, string> = {
   "partF.changes": "Cambios: {count}",
   "partF.undo": "Deshacer en conjunto",
   "analysis.stale": "El proyecto cambió después de este análisis. Analiza de nuevo para actualizar los valores.",
+  "anz.unmeasured": "Este intervalo aún no se ha analizado.",
+  "anz.analyzeRange": "Analizar este intervalo",
   "analysis.empty": "Renderiza la mezcla sin conexión para revisar sonoridad, true peak, balance tonal, imagen estéreo y recorte antes de exportar.",
   "analysis.measured": "Medido desde {from} durante {length}",
   "analysis.silent": "El rango renderizado está en silencio, no hay nada que medir. Añade clips o activa pistas silenciadas y analiza de nuevo.",
