@@ -62,9 +62,10 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
     const timer = window.setInterval(() => {
       const [peakL, peakR] = latestLevel.current ?? [0, 0];
       const decay = (peak: number, current: number) => { const next = Math.max(peak, current * 0.75); return next < 0.001 ? 0 : next; };
-      setHolds(([l, r]) => {
-        const next: [number, number] = [decay(peakL, l), decay(peakR, r)];
-        return next[0] === l && next[1] === r ? [l, r] as [number, number] : next;
+      // Return the same tuple when nothing moved so a silent meter does not re-render every tick.
+      setHolds(previous => {
+        const next: [number, number] = [decay(peakL, previous[0]), decay(peakR, previous[1])];
+        return next[0] === previous[0] && next[1] === previous[1] ? previous : next;
       });
     }, 100);
     return () => window.clearInterval(timer);
