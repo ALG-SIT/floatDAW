@@ -107,6 +107,8 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     const zeroTick = strip.locator(".fader-scale i", { hasText: /^0$/ });
     const zb = (await zeroTick.boundingBox())!;
     await page.mouse.click(x, zb.y + zb.height / 2);
+    // A plain click on the travel commits once the double-click interval has passed.
+    await expect.poll(async () => (await read()).length).toBe(3);
     const vols = await read();
     expect(vols[0]).toBeGreaterThan(5);
     expect(vols[1]).toBeLessThan(-80);

@@ -116,3 +116,25 @@ describe("PeakMeter clip indication", () => {
     view.unmount();
   });
 });
+
+describe("PeakMeter decorative per-channel hold", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { vi.runOnlyPendingTimers(); vi.useRealTimers(); document.body.innerHTML = ""; });
+
+  it("holds the left and right peaks separately on the fader meter", () => {
+    const host = document.createElement("div"); document.body.append(host);
+    const root = createRoot(host);
+    const scale = (v: number) => v; // linear so positions read back directly
+    const render = (level: [number, number]) => act(() => root.render(<PeakMeter level={level} orientation="horizontal" decorative scale={scale} />));
+    render([0.8, 0.3]);
+    render([0.1, 0.1]);
+    const left = host.querySelector<HTMLElement>(".peak-meter-hold.left")!;
+    const right = host.querySelector<HTMLElement>(".peak-meter-hold.right")!;
+    expect(parseFloat(left.style.left)).toBeGreaterThan(70);
+    expect(parseFloat(right.style.left)).toBeGreaterThan(25);
+    expect(parseFloat(right.style.left)).toBeLessThan(35);
+    // Neither marker is a button or focus stop.
+    expect(host.querySelector("button")).toBeNull();
+    act(() => root.unmount());
+  });
+});

@@ -38,9 +38,10 @@
 
 /* ---- Track header controls (lane stays 80px tall, ~180px wide) ----
    Row 1: volume fader with the track meter behind a translucent thumb.
-   Row 2: M|S and A|arm as rounded pairs. The pan dial spans both rows on the right.
+   Row 2: M|S and A|arm as rounded pairs. The 28px pan dial sits centred across both rows on the right
+   (40px read as too heavy on a laptop display).
    Values are not shown at rest; double-click a control to type a value in place. */
-.track-header .track-channel-controls-header { display: grid; grid-template-columns: 1fr 1fr 5px 1fr 1fr 8px 40px; grid-template-rows: 20px 22px; column-gap: 0; row-gap: 4px; flex: 0 0 46px; min-height: 46px; width: 100%; min-width: 0; align-items: center; }
+.track-header .track-channel-controls-header { display: grid; grid-template-columns: 1fr 1fr 5px 1fr 1fr 8px 28px; grid-template-rows: 20px 22px; column-gap: 0; row-gap: 4px; flex: 0 0 46px; min-height: 46px; width: 100%; min-width: 0; align-items: center; }
 .track-header .track-channel-controls-header .channel-buttons { display: contents; }
 .track-header .track-channel-controls-header > .knob-control { position: relative; min-width: 0; gap: 0; }
 .track-header .track-channel-controls-header > .knob-control.fader { grid-column: 1 / 6; grid-row: 1; display: block; }
@@ -53,21 +54,24 @@
 .knob-control.fader .knob-face::after { display: none; }
 .knob-control.fader input.knob { border-radius: inherit; cursor: ew-resize; z-index: 3; }
 .knob-control.fader .knob-thumb { position: absolute; top: 2px; left: calc(2px + var(--knob-unit, 0) * (100% - 20px)); width: 16px; height: 16px; box-sizing: border-box; border-radius: 50%; border: 1.5px solid var(--fader-thumb-ring); background: radial-gradient(circle at 50% 30%, var(--fader-thumb-hi), var(--fader-thumb-lo)); box-shadow: 0 1px 2px var(--shadow-color), inset 0 0 0 .5px rgb(255 255 255 / 35%); pointer-events: none; z-index: 2; }
-.knob-control.fader .peak-meter.decorative { position: absolute; inset: 5px 9px; display: flex; flex: none; flex-direction: column; gap: 2px; width: auto; height: auto; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; pointer-events: none; }
+/* Two 3px bars and a 2px gap (8px) centred on the 20px track, like the thumb. */
+.knob-control.fader .peak-meter.decorative { position: absolute; top: calc(50% - 4px); right: 9px; bottom: auto; left: 9px; display: flex; flex: none; flex-direction: column; gap: 2px; width: auto; height: 8px; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; pointer-events: none; }
 /* The bars are <i> like the dial needle; undo the needle geometry. */
 .knob-control.fader .knob-face .peak-meter.decorative i { position: static; left: auto; bottom: auto; flex: 0 0 3px; height: 3px; min-height: 0; transform: none; border-radius: 2px; background: var(--fader-meter); }
-.knob-control.fader .peak-meter.decorative .peak-meter-hold { position: absolute; top: -1px; bottom: -1px; width: 2px; background: var(--fader-meter-hold); transform: translateX(-1px); }
+.knob-control.fader .peak-meter.decorative .peak-meter-hold { position: absolute; width: 2px; height: 3px; background: var(--fader-meter-hold); transform: translateX(-1px); }
+.knob-control.fader .peak-meter.decorative .peak-meter-hold.left { top: 0; }
+.knob-control.fader .peak-meter.decorative .peak-meter-hold.right { top: 5px; }
 .knob-control.fader .peak-meter.decorative.clipped::after { content: ''; position: absolute; top: -1px; right: -1px; bottom: -1px; width: 3px; border-radius: 1px; background: var(--danger); }
 .knob-control:focus-within .knob-body:has(input.knob:focus-visible) { outline: 2px solid var(--info); outline-offset: 1px; }
 /* Ring dial (pan) */
-.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-body { width: 40px; height: 40px; border-radius: 50%; background: conic-gradient(from -135deg, var(--dial-ring) 0 var(--knob-arc-from), var(--accent) var(--knob-arc-from) var(--knob-arc-to), var(--dial-ring) var(--knob-arc-to) 270deg, transparent 270deg); }
-.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face { inset: 4px; border: 1px solid var(--dial-cap-edge); background: radial-gradient(circle at 50% 30%, var(--dial-cap-hi), var(--dial-cap-lo) 75%); box-shadow: 0 1px 2px var(--shadow-color); }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-body { width: 28px; height: 28px; border-radius: 50%; background: conic-gradient(from -135deg, var(--dial-ring) 0 var(--knob-arc-from), var(--accent) var(--knob-arc-from) var(--knob-arc-to), var(--dial-ring) var(--knob-arc-to) 270deg, transparent 270deg); }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face { inset: 3px; border: 1px solid var(--dial-cap-edge); background: radial-gradient(circle at 50% 30%, var(--dial-cap-hi), var(--dial-cap-lo) 75%); box-shadow: 0 1px 2px var(--shadow-color); }
 .track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face::after { display: none; }
 .track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face i { left: calc(50% - 1px); width: 2px; height: 40%; }
 /* In-place numeric entry (double-click / Enter) */
 .track-header .track-channel-controls-header > .knob-control > input.knob-value-input { position: absolute; z-index: 5; box-sizing: border-box; margin: 0; border: 2px solid var(--info); border-radius: 6px; outline: none; background: var(--surface-0); color: var(--text-primary); font-size: var(--font-xs); font-weight: 600; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 3px var(--info-soft); }
 .track-header .track-channel-controls-header > .knob-control.fader > input.knob-value-input { inset: 0; width: 100%; height: 20px; min-height: 20px; padding: 0 8px; text-align: left; }
-.track-header .track-channel-controls-header > .knob-control:not(.fader) > input.knob-value-input { left: 0; top: 9px; width: 40px; height: 22px; min-height: 22px; padding: 0 2px; text-align: center; }
+.track-header .track-channel-controls-header > .knob-control:not(.fader) > input.knob-value-input { right: 0; top: 3px; width: 40px; height: 22px; min-height: 22px; padding: 0 2px; text-align: center; }
 /* Button pairs */
 .track-header .track-channel-controls-header .track-channel-button { grid-row: 2; box-sizing: border-box; width: auto; min-width: 0; height: 22px; min-height: 22px; margin: 0; padding: 0; border: 0; border-radius: 0; background: var(--track-button-bg); color: var(--text-primary); box-shadow: none; font-size: var(--font-xs); font-weight: 600; line-height: 1; }
 .track-header .track-channel-controls-header .track-channel-button:hover:not(:disabled):not(.active) { background: var(--surface-3); }
