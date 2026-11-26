@@ -717,6 +717,7 @@ export const zhHans: Record<MessageKey, string> = {
   "inspC.historyChanged": "历史记录已更改，已停止撤销。",
   "history.confirmationRequired": "此编辑无法完全撤销。",
   "history.pluginStateUnavailable": "无法获取以下插件的当前状态：{plugins}。撤销编辑时可能无法恢复它们当前的音色。",
+  "partner.proposalLossWarning": "采用后，撤销可能无法恢复此提案移除的插件中未保存的音色（例如：{plugins}）。此提案移除的所有插件都适用。",
   "history.confirmUndo": "要撤销此编辑吗？",
   "history.confirmRedo": "要重做此编辑吗？",
   "history.moveConfirmationRequired": "此操作无法完全逆转。",

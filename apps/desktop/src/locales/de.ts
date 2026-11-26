@@ -743,6 +743,7 @@ export const de: Record<MessageKey, string> = {
   "inspC.historyChanged": "Verlauf geändert; Rückgängig gestoppt.",
   "history.confirmationRequired": "Diese Änderung kann nicht vollständig rückgängig gemacht werden.",
   "history.pluginStateUnavailable": "Der aktuelle Zustand folgender Plug-ins konnte nicht erfasst werden: {plugins}. Beim Rückgängigmachen wird ihr aktueller Klang möglicherweise nicht wiederhergestellt.",
+  "partner.proposalLossWarning": "Beim Übernehmen stellt Rückgängig den nicht gespeicherten Klang der entfernten Plug-ins möglicherweise nicht wieder her (z. B. {plugins}). Das gilt für alle Plug-ins, die dieser Vorschlag entfernt.",
   "history.confirmUndo": "Änderung rückgängig machen?",
   "history.confirmRedo": "Änderung wiederholen?",
   "history.moveConfirmationRequired": "Dieser Vorgang lässt sich nicht vollständig umkehren.",

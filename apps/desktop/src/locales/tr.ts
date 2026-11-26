@@ -703,6 +703,7 @@ export const tr: Record<MessageKey, string> = {
   "inspC.historyChanged": "Geçmiş değişti; geri alma durduruldu.",
   "history.confirmationRequired": "Bu düzenleme tamamen geri alınamaz.",
   "history.pluginStateUnavailable": "Şu eklentilerin mevcut durumu kaydedilemedi: {plugins}. Geri alma, eklentilerin şu anki sesini geri getirmeyebilir.",
+  "partner.proposalLossWarning": "Benimsenirse, bu önerinin kaldırdığı eklentilerin kaydedilmemiş sesi geri almayla geri gelmeyebilir (örneğin: {plugins}). Bu, önerinin kaldırdığı tüm eklentiler için geçerlidir.",
   "history.confirmUndo": "Değişiklik geri alınsın mı?",
   "history.confirmRedo": "Değişiklik yinelensin mi?",
   "history.moveConfirmationRequired": "Bu işlem tamamen tersine çevrilemez.",

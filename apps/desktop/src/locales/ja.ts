@@ -882,6 +882,7 @@ export const ja: Record<MessageKey, string> = {
   "inspC.historyChanged": "履歴が変わったため、取り消しを中止しました。",
   "history.confirmationRequired": "この編集は完全には元に戻せません。",
   "history.pluginStateUnavailable": "次のプラグインの状態を取得できませんでした：{plugins}。元に戻しても、現在の音色は復元されない場合があります。",
+  "partner.proposalLossWarning": "採用すると、この提案で外すプラグインの保存していない音色は、元に戻しても復元されない場合があります（例：{plugins}）。この提案で外すすべてのプラグインが対象です。",
   "history.confirmUndo": "元に戻しますか？",
   "history.confirmRedo": "やり直しますか？",
   "history.moveConfirmationRequired": "この操作は完全には取り消せません。",

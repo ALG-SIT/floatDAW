@@ -717,6 +717,7 @@ export const vi: Record<MessageKey, string> = {
   "inspC.historyChanged": "Lịch sử đã đổi; đã dừng hoàn tác.",
   "history.confirmationRequired": "Không thể hoàn tác hoàn toàn chỉnh sửa này.",
   "history.pluginStateUnavailable": "Không thể ghi lại trạng thái hiện tại của các plug-in sau: {plugins}. Khi hoàn tác, âm thanh hiện tại của các plug-in này có thể không được khôi phục.",
+  "partner.proposalLossWarning": "Nếu chấp nhận, thao tác hoàn tác có thể không khôi phục âm thanh chưa lưu của các plug-in bị gỡ (ví dụ: {plugins}). Điều này áp dụng cho mọi plug-in mà đề xuất này gỡ bỏ.",
   "history.confirmUndo": "Hoàn tác thay đổi?",
   "history.confirmRedo": "Làm lại thay đổi?",
   "history.moveConfirmationRequired": "Không thể đảo ngược hoàn toàn thao tác này.",

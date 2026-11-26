@@ -709,6 +709,7 @@ export const da: Record<MessageKey, string> = {
   "inspC.historyChanged": "Historikken blev ændret; fortrydelse stoppet.",
   "history.confirmationRequired": "Denne ændring kan ikke fortrydes fuldstændigt.",
   "history.pluginStateUnavailable": "Den aktuelle tilstand kunne ikke registreres for: {plugins}. Hvis du fortryder, gendannes deres aktuelle lyd muligvis ikke.",
+  "partner.proposalLossWarning": "Hvis du vedtager forslaget, gendanner Fortryd muligvis ikke den ikke-gemte lyd i de plug-ins, det fjerner (f.eks. {plugins}). Det gælder alle plug-ins, som forslaget fjerner.",
   "history.confirmUndo": "Vil du fortryde?",
   "history.confirmRedo": "Vil du gentage?",
   "history.moveConfirmationRequired": "Denne handling kan ikke omgøres fuldstændigt.",

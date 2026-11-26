@@ -723,6 +723,7 @@ export const nb: Record<MessageKey, string> = {
   "inspC.historyChanged": "Historikken ble endret; angring stoppet.",
   "history.confirmationRequired": "Denne endringen kan ikke angres fullstendig.",
   "history.pluginStateUnavailable": "Gjeldende tilstand kunne ikke lagres for disse programtilleggene: {plugins}. Angre gjenoppretter kanskje ikke lyden de har nå.",
+  "partner.proposalLossWarning": "Hvis du godtar forslaget, gjenoppretter Angre kanskje ikke ulagret lyd i programtilleggene det fjerner (for eksempel {plugins}). Dette gjelder alle programtillegg forslaget fjerner.",
   "history.confirmUndo": "Vil du angre endringen?",
   "history.confirmRedo": "Vil du gjøre endringen om igjen?",
   "history.moveConfirmationRequired": "Denne handlingen kan ikke reverseres fullstendig.",

@@ -881,6 +881,7 @@ export const en = {
   "inspC.historyChanged": "History changed; stopped undoing.",
   "history.confirmationRequired": "This edit cannot be fully undone.",
   "history.pluginStateUnavailable": "The current state could not be captured for: {plugins}. Undo may not restore their current sound.",
+  "partner.proposalLossWarning": "Adopting removes plug-ins whose unsaved sound Undo may not restore (for example: {plugins}). This applies to every plug-in this proposal removes.",
   "history.confirmUndo": "Proceed with undo?",
   "history.confirmRedo": "Proceed with redo?",
   "history.moveConfirmationRequired": "This history move cannot be fully reversed.",

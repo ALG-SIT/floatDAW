@@ -717,6 +717,7 @@ export const zhHant: Record<MessageKey, string> = {
   "inspC.historyChanged": "歷程記錄已變更，已停止復原。",
   "history.confirmationRequired": "此編輯無法完全復原。",
   "history.pluginStateUnavailable": "無法取得下列外掛程式的目前狀態：{plugins}。復原編輯時可能無法還原它們目前的音色。",
+  "partner.proposalLossWarning": "採用後，復原可能無法還原此提案移除的外掛程式中未儲存的音色（例如：{plugins}）。此提案移除的所有外掛程式都適用。",
   "history.confirmUndo": "要還原此編輯嗎？",
   "history.confirmRedo": "要重做此編輯嗎？",
   "history.moveConfirmationRequired": "此操作無法完全逆轉。",

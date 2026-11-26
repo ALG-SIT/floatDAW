@@ -737,6 +737,7 @@ export const ko: Record<MessageKey, string> = {
   "inspC.historyChanged": "기록이 변경되어 실행 취소를 중단했습니다.",
   "history.confirmationRequired": "이 편집을 완전히 되돌릴 수 없습니다.",
   "history.pluginStateUnavailable": "현재 상태를 저장하지 못한 플러그인: {plugins}. 실행을 취소해도 현재 소리가 복원되지 않을 수 있습니다.",
+  "partner.proposalLossWarning": "채택하면 이 제안이 제거하는 플러그인의 저장하지 않은 소리는 실행 취소로 복원되지 않을 수 있습니다(예: {plugins}). 이 제안이 제거하는 모든 플러그인에 해당합니다.",
   "history.confirmUndo": "이 변경을 취소할까요?",
   "history.confirmRedo": "이 변경을 다시 실행할까요?",
   "history.moveConfirmationRequired": "이 작업은 완전히 되돌릴 수 없습니다.",

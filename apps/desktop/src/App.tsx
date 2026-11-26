@@ -3199,7 +3199,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   </div>
                   {draft.loss_plugins && draft.loss_plugins.length > 0 && (
                     <p className="proposal-loss-warning">
-                      {t("history.pluginStateUnavailable", { plugins: draft.loss_plugins.join(", ") })}
+                      {t("partner.proposalLossWarning", { plugins: draft.loss_plugins.join(", ") })}
                     </p>
                   )}
                   <h3>{draft.label}</h3>

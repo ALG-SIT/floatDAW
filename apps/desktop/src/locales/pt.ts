@@ -713,6 +713,7 @@ export const pt: Record<MessageKey, string> = {
   "inspC.historyChanged": "O histórico mudou; operação interrompida.",
   "history.confirmationRequired": "Não é possível desfazer completamente esta alteração.",
   "history.pluginStateUnavailable": "Não foi possível capturar o estado atual destes plug-ins: {plugins}. Desfazer a alteração pode não restaurar o som atual.",
+  "partner.proposalLossWarning": "Ao adotar, desfazer pode não restaurar o som não salvo dos plug-ins removidos (por exemplo: {plugins}). Isso vale para todos os plug-ins que esta proposta remove.",
   "history.confirmUndo": "Desfazer a alteração?",
   "history.confirmRedo": "Refazer a alteração?",
   "history.moveConfirmationRequired": "Esta operação não pode ser totalmente revertida.",

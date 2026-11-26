@@ -723,6 +723,7 @@ export const it: Record<MessageKey, string> = {
   "inspC.historyChanged": "Cronologia modificata; annullamento interrotto.",
   "history.confirmationRequired": "Questa modifica non può essere annullata completamente.",
   "history.pluginStateUnavailable": "Non è stato possibile acquisire lo stato attuale di questi plug-in: {plugins}. Annullare la modifica potrebbe non ripristinarne il suono attuale.",
+  "partner.proposalLossWarning": "Adottando la proposta, l’annullamento potrebbe non ripristinare il suono non salvato dei plug-in rimossi (ad esempio: {plugins}). Vale per tutti i plug-in rimossi da questa proposta.",
   "history.confirmUndo": "Annullare la modifica?",
   "history.confirmRedo": "Ripetere la modifica?",
   "history.moveConfirmationRequired": "Questa operazione non può essere invertita completamente.",

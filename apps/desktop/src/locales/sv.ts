@@ -719,6 +719,7 @@ export const sv: Record<MessageKey, string> = {
   "inspC.historyChanged": "Historiken har ändrats; ångringen avbröts.",
   "history.confirmationRequired": "Den här ändringen går inte att ångra helt.",
   "history.pluginStateUnavailable": "Det gick inte att spara det aktuella tillståndet för: {plugins}. Om du ångrar ändringen kanske deras nuvarande ljud inte återställs.",
+  "partner.proposalLossWarning": "Om du godkänner förslaget kanske Ångra inte återställer det osparade ljudet i de insticksprogram som tas bort (till exempel {plugins}). Det gäller alla insticksprogram som förslaget tar bort.",
   "history.confirmUndo": "Vill du ångra ändringen?",
   "history.confirmRedo": "Vill du göra om ändringen?",
   "history.moveConfirmationRequired": "Åtgärden går inte att återställa helt.",

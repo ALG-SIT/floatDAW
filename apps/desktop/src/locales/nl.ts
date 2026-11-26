@@ -723,6 +723,7 @@ export const nl: Record<MessageKey, string> = {
   "inspC.historyChanged": "Geschiedenis gewijzigd; ongedaan maken gestopt.",
   "history.confirmationRequired": "Deze wijziging kan niet volledig ongedaan worden gemaakt.",
   "history.pluginStateUnavailable": "De huidige toestand van deze plug-ins kon niet worden vastgelegd: {plugins}. Ongedaan maken herstelt hun huidige geluid mogelijk niet.",
+  "partner.proposalLossWarning": "Bij overnemen herstelt Ongedaan maken mogelijk het niet-opgeslagen geluid van de verwijderde plug-ins niet (bijvoorbeeld {plugins}). Dit geldt voor alle plug-ins die dit voorstel verwijdert.",
   "history.confirmUndo": "Wijziging ongedaan maken?",
   "history.confirmRedo": "Wijziging opnieuw uitvoeren?",
   "history.moveConfirmationRequired": "Deze actie kan niet volledig worden teruggedraaid.",

@@ -717,6 +717,7 @@ export const fr: Record<MessageKey, string> = {
   "inspC.historyChanged": "L’historique a changé ; annulation interrompue.",
   "history.confirmationRequired": "Cette modification ne peut pas être entièrement annulée.",
   "history.pluginStateUnavailable": "L’état actuel des plug-ins suivants n’a pas pu être capturé : {plugins}. Annuler la modification risque de ne pas rétablir leur son actuel.",
+  "partner.proposalLossWarning": "En adoptant cette proposition, l’annulation risque de ne pas rétablir le son non enregistré des plug-ins retirés (par exemple : {plugins}). Cela concerne tous les plug-ins retirés par cette proposition.",
   "history.confirmUndo": "Annuler la modification ?",
   "history.confirmRedo": "Rétablir la modification ?",
   "history.moveConfirmationRequired": "Cette opération ne peut pas être inversée complètement.",
