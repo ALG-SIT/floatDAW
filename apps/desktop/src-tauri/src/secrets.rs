@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+
+#[path = "credential_cache.rs"]
+mod credential_cache;
+use credential_cache::CredentialCache;
 
 /// Where an available credential was resolved from, without exposing its value.
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
@@ -45,6 +49,18 @@ pub trait SecretStore: Send + Sync {
     fn save_secret(&self, key: &str, secret: &str) -> Result<(), String>;
     /// Reads a secret by key, returning None if not found.
     fn read_secret(&self, key: &str) -> Result<Option<String>, String>;
+    /// Rechecks a credential before OAuth token rotation.
+    fn read_secret_fresh(&self, key: &str) -> Result<Option<String>, String> {
+        self.read_secret(key)
+    }
+    /// Allows an explicit reconnect or sign-out to retry a declined read.
+    fn retry_failed_reads(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether an OAuth session can be stored without Windows-sized chunks.
+    fn supports_large_values(&self) -> bool {
+        false
+    }
     /// Deletes a secret by key.
     fn delete_secret(&self, key: &str) -> Result<(), String>;
 }
@@ -89,13 +105,13 @@ impl SecretStore for SessionSecretStore {
 }
 
 /// Production Keychain secret store using the OS credential store.
-pub struct KeychainSecretStore {
+struct KeychainSecretStore {
     service_name: String,
 }
 
 impl KeychainSecretStore {
     /// Creates a new KeychainSecretStore.
-    pub fn new(service_name: &str) -> Self {
+    fn new(service_name: &str) -> Self {
         Self {
             service_name: service_name.to_string(),
         }
@@ -133,10 +149,22 @@ impl SecretStore for KeychainSecretStore {
     }
 }
 
+/// Shared by status, inference and OAuth, including headless entry points.
+pub(crate) fn keychain_store() -> &'static dyn SecretStore {
+    static STORE: LazyLock<CredentialCache<KeychainSecretStore>> = LazyLock::new(|| {
+        CredentialCache::new(
+            KeychainSecretStore::new("floatAIDAW"),
+            crate::headless::default_config_dir(),
+            cfg!(target_os = "macos"),
+        )
+    });
+    &*STORE
+}
+
 /// Unified manager for managing session-only and keychain secrets for AI providers.
 pub struct AiSecretManager {
     session_store: SessionSecretStore,
-    keychain_store: KeychainSecretStore,
+    keychain_store: &'static dyn SecretStore,
 }
 
 impl AiSecretManager {
@@ -149,7 +177,7 @@ impl AiSecretManager {
         }
         Self {
             session_store: SessionSecretStore::default(),
-            keychain_store: KeychainSecretStore::new("floatAIDAW"),
+            keychain_store: keychain_store(),
         }
     }
 }
