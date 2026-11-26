@@ -350,7 +350,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       {view.overflow && <p role="alert">{t("acp.disconnected")}</p>}
       {error && <p role="alert" className="ai-error-text">{error}</p>}
     </div>
-    <PartnerComposer className="acp-composer" fieldClassName="acp-composer-field" label={t("aiDock.label")} name={`acp-prompt-${agent}`} value={prompt} placeholder={t("aiDock.placeholder")} canEnter={ready && !busy} autoResize textareaRef={element => { composer.current = element; }} onChange={value => { setPrompt(value); setCommandIndex(0); setCommandsDismissed(false); }} onSubmit={send} beforeSendKeyDown={handleCommandKey}>
+    <PartnerComposer className="acp-composer" fieldClassName="acp-composer-field" label={t("aiDock.label")} name={`acp-prompt-${agent}`} value={prompt} placeholder={t("aiDock.label")} canEnter={ready && !busy} autoResize textareaRef={element => { composer.current = element; }} onChange={value => { setPrompt(value); setCommandIndex(0); setCommandsDismissed(false); }} onSubmit={send} beforeSendKeyDown={handleCommandKey}>
       {commandMatches.length > 0 && <div className="acp-command-menu" role="listbox" aria-label={t("acp.commands")}>
         {commandMatches.map((command, index) => <button type="button" role="option" aria-selected={index === commandIndex} key={command.name} onMouseDown={event => event.preventDefault()} onClick={() => chooseCommand(command.name)}>
           <span>/{command.name}</span>{command.description && <small>{command.description}</small>}

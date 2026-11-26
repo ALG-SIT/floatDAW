@@ -5108,7 +5108,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 fieldClassName="acp-composer-field ai-prompt-field"
                 label={t("aiDock.label")}
                 value={aiPrompt}
-                placeholder={t("aiDock.placeholder")}
+                placeholder={t("aiDock.label")}
                 autoResize
                 canEnter={!aiGenerating && !settingsBusy && Boolean(appSettings?.ai?.model)}
                 textareaRef={element => { aiPromptRef.current = element; }}

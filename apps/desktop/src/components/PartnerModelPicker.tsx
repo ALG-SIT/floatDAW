@@ -70,7 +70,7 @@ export function PartnerModelPicker({ ai, disabled, onSave, onNew, onUsage }: {
       <span className="aiP-model-label">{active?.name}{ai?.model && <small> · {ai.model}</small>}</span><Icon name="chevronDown" size={12} />
     </button>
     {target && <div className="partner-model-popover" id={id} role="group" aria-label={t("partF.switch")}>
-      <div className="partner-model-group-title">{target.name}{target.endpoint ? ` · ${t("partF.local")}` : ""}</div>
+      <div className="partner-model-group-title">{target.name}{` · ${t(target.method)}`}</div>
       {listing.state === "loading" && <small role="status">{t("aiSettings.fetching")}</small>}
       {listing.state === "ready" && listing.models.length === 0 && <small>{t("partF.noModels")}</small>}
       {listing.state === "ready" && listing.models.map(model => {

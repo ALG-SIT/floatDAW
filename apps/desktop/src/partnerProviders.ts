@@ -59,7 +59,8 @@ export async function serviceConnected(service: AiService): Promise<boolean> {
       return status.signedIn && status.planAllowed;
     }
     if (service.endpoint) return (await listModels(service)).length > 0;
-    return await invoke<CredentialSource>("ai_secret_source", { provider: service.id }) !== "missing";
+    const source = await invoke<CredentialSource>("ai_secret_source", { provider: service.id });
+    return source === "keychain" || source === "session" || source === "development_env";
   } catch { return false; }
 }
 
