@@ -1,4 +1,5 @@
-import { resolveClipColor, type TrackColors } from "./components/trackColors";
+import type { GroupPreviewRegion } from "./groupPreview";
+import { resolveTrackColor, resolveClipColor, type TrackColors } from "./components/trackColors";
 import type { TrackDetail } from "./types";
 import {
   type PeakData,
@@ -211,6 +212,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     loopEnd: number,
     trackLayouts?: { top: number; height: number; lanes: { top: number; height: number }[] }[],
     trackColors?: TrackColors,
+    groupPreviews?: ReadonlyMap<string, GroupPreviewRegion[]>,
   ): void {
     const { gl } = this;
     this.quadCount = 0;
@@ -224,12 +226,35 @@ export class WebGL2Renderer implements TimelineRenderer {
     // Give unused space below the last lane the same alternating background
     // used by the timeline lanes instead of leaving a flat WebGL clear region.
     this.pushQuad(0, contentY, vp.widthPx, Math.max(0, vp.heightPx - contentY), palette.laneSep, vp);
-    let visibleClips = 0;
+    const clipViewport = { ...vp, heightPx: vp.heightPx - contentY };
+    const groupEndX = (end: number) => Math.min(vp.widthPx, sampleToX(end, vp));
+    const groupStartX = (start: number) => Math.max(0, sampleToX(start, vp));
+    const lanes = tracks.map((track, index) => {
+      const previews = groupPreviews?.get(track.track_id)?.filter(({ start, end }) => groupEndX(end) > groupStartX(start)) ?? [];
+      return {
+        track,
+        previews,
+        y: trackLayouts ? trackLayouts[index].top * vp.dpr : contentY + index * vp.laneHeightPx,
+        clips: [
+          ...previews.flatMap(region => region.clips.map(clip => ({ clip, preview: true }))),
+          ...track.clips.map(clip => ({ clip, preview: false })),
+        ].flatMap(entry => {
+          const px = clipToPixels(entry.clip, index, clipViewport);
+          return px && px.w > 0 ? [{ ...entry, px }] : [];
+        }),
+      };
+    });
+    let visibleGroupBodies = 0;
+    let visibleClipBodies = 0;
     let visibleAudioClips = 0;
-    for (let ti = 0; ti < tracks.length; ti++) {
-      for (const clip of tracks[ti].clips) {
-        if (clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY })) {
-          visibleClips++;
+    let hasPreviewDetails = false;
+    for (const lane of lanes) {
+      visibleGroupBodies += lane.previews.length;
+      for (const { clip, preview } of lane.clips) {
+        if (preview) {
+          hasPreviewDetails = true;
+        } else {
+          visibleClipBodies++;
           if (clip.content.type === "audio") visibleAudioClips++;
         }
       }
@@ -271,7 +296,8 @@ export class WebGL2Renderer implements TimelineRenderer {
     const lastLayout = trackLayouts?.at(-1);
     const bottom = lastLayout ? (lastLayout.top + lastLayout.height) * vp.dpr : contentY + rows.length * vp.laneHeightPx;
     rows.push({ y: bottom, h: vp.heightPx - bottom, bg: palette.laneSep });
-    const gridBudget = Math.max(0, MAX_QUADS - this.quadCount - visibleClips * bodyQuads - visibleAudioClips);
+    const gridBudget = Math.max(0, MAX_QUADS - this.quadCount
+      - (visibleClipBodies + visibleGroupBodies) * bodyQuads - visibleAudioClips);
     const maxGridQuad = this.quadCount + Math.min(gridBudget, MAX_QUADS / 4);
     // Keep bar lines ahead of optional beat lines when the quad budget is tight.
     for (const bars of [true, false]) {
@@ -285,42 +311,46 @@ export class WebGL2Renderer implements TimelineRenderer {
         }
       }
     }
+    // Reserve normal clip bodies and waveform space before admitting group previews.
+    // Preview details share a frame-wide cap, so overlapping members cannot exhaust it per clip.
+    const afterClipBodies = Math.max(0, MAX_QUADS - this.quadCount - visibleClipBodies * bodyQuads);
+    let groupBodiesLeft = Math.min(visibleGroupBodies, Math.floor(Math.max(0, afterClipBodies - visibleAudioClips) / bodyQuads));
+    const detailSpace = afterClipBodies - groupBodiesLeft * bodyQuads;
+    let previewDetailsLeft = hasPreviewDetails ? Math.min(MAX_QUADS / 4,
+      Math.floor(Math.max(0, detailSpace - visibleAudioClips) / 2)) : 0;
     const waveformColumnLimit = visibleAudioClips === 0 ? 0 : Math.max(1,
-      Math.floor((MAX_QUADS - this.quadCount - visibleClips * bodyQuads) / visibleAudioClips));
+      Math.floor((detailSpace - previewDetailsLeft) / visibleAudioClips));
 
-    // Clips
-    for (let ti = 0; ti < tracks.length; ti++) {
-      const track = tracks[ti];
-      for (const clip of track.clips) {
-        const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY });
-        if (!px) continue;
-        if (trackLayouts) {
-          px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
-          px.h = vp.laneHeightPx; // clip height is fixed
-        }
-        const cy = contentY + px.y;
-        // The body matches the rounded DOM region box exactly, so no square corner shows outside its border.
-        const bodyY = cy + CLIP_BODY_INSET_PX * vp.dpr;
-        const bodyH = Math.max(1, px.h - 2 * CLIP_BODY_INSET_PX * vp.dpr);
-        const selected = selectedClipIds.has(clip.clip_id);
-        const muted = track.mute;
-        const hex = resolveClipColor(clip.color, track.track_id, trackColors);
-        const rgb: RGBA = [parseInt(hex.slice(1,3),16)/255, parseInt(hex.slice(3,5),16)/255, parseInt(hex.slice(5,7),16)/255, 1];
-        const baseColor = muted
-          ? palette.clipMuted
-          : selected
-            ? [rgb[0] * palette.selectedTint, rgb[1] * palette.selectedTint, rgb[2] * palette.selectedTint, 1] as RGBA
-            : [
-              rgb[0] * palette.clipTint[0] + palette.clipTint[1],
-              rgb[1] * palette.clipTint[0] + palette.clipTint[1],
-              rgb[2] * palette.clipTint[0] + palette.clipTint[1],
-              1,
-            ] as RGBA;
-        // Clip body
-        for (const strip of roundedRectStrips(px.x, bodyY, px.w, bodyH, CLIP_CORNER_RADIUS_PX * vp.dpr)) {
-          this.pushQuad(strip.x, strip.y, strip.w, strip.h, baseColor, vp);
+    const drawBody = (x: number, y: number, w: number, h: number, hex: string, selected: boolean, muted: boolean) => {
+      const rgb = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+      const baseColor: RGBA = muted ? palette.clipMuted : [
+        selected ? rgb[0] * palette.selectedTint : rgb[0] * palette.clipTint[0] + palette.clipTint[1],
+        selected ? rgb[1] * palette.selectedTint : rgb[1] * palette.clipTint[0] + palette.clipTint[1],
+        selected ? rgb[2] * palette.selectedTint : rgb[2] * palette.clipTint[0] + palette.clipTint[1],
+        1,
+      ];
+      for (const strip of roundedRectStrips(x, y, w, h, CLIP_CORNER_RADIUS_PX * vp.dpr)) {
+        this.pushQuad(strip.x, strip.y, strip.w, strip.h, baseColor, vp);
+      }
+    };
+
+    for (const { track, previews, clips, y: cy } of lanes) {
+      // Paint one opaque group body first; member content must never cover another member's content.
+      const bodyY = cy + CLIP_BODY_INSET_PX * vp.dpr;
+      const bodyH = Math.max(1, vp.laneHeightPx - 2 * CLIP_BODY_INSET_PX * vp.dpr);
+      for (const { start, end } of previews) {
+        if (groupBodiesLeft === 0) break;
+        groupBodiesLeft--;
+        const x = groupStartX(start);
+        drawBody(x, bodyY, groupEndX(end) - x, bodyH, resolveTrackColor(track.track_id, trackColors), false, track.mute);
+      }
+      for (const { clip, preview, px } of clips) {
+        if (!preview) {
+          drawBody(px.x, bodyY, px.w, bodyH, resolveClipColor(clip.color, track.track_id, trackColors), selectedClipIds.has(clip.clip_id), track.mute);
         }
 
+        if (preview && previewDetailsLeft === 0) continue;
+        const beforeDetails = this.quadCount;
         // Waveform peaks
         if (clip.content.type === "audio") {
           const peak =
@@ -336,15 +366,23 @@ export class WebGL2Renderer implements TimelineRenderer {
             const clipSamples = clipLengthSamples(clip, vp);
             const periodW = looped && clipSamples > 0 ? px.fullW * sourcePass / clipSamples : px.fullW;
             const repeats = looped ? Math.max(1, Math.ceil(px.fullW / periodW)) : 1;
-            const columnsPerRepeat = Math.max(1, Math.floor(waveformColumnLimit / repeats));
-            for (let repeat = 0; repeat < repeats; repeat++) {
+            const firstRepeat = preview ? Math.max(0, Math.floor((px.x - px.fullX) / periodW)) : 0;
+            const lastRepeat = preview ? Math.min(repeats, Math.ceil((px.x + px.w - px.fullX) / periodW)) : repeats;
+            const columnsPerRepeat = Math.max(1, Math.floor(
+              (preview ? previewDetailsLeft : waveformColumnLimit) / (lastRepeat - firstRepeat)));
+            const repeatStep = preview ? Math.max(1, Math.ceil((lastRepeat - firstRepeat) / previewDetailsLeft)) : 1;
+            for (let repeat = firstRepeat; repeat < lastRepeat; repeat += repeatStep) {
+              const columns = preview ? Math.min(columnsPerRepeat, previewDetailsLeft - (this.quadCount - beforeDetails)) : columnsPerRepeat;
+              if (columns <= 0) break;
               const repeatX = px.fullX + repeat * periodW;
               const repeatW = Math.min(periodW, px.fullX + px.fullW - repeatX);
               if (repeatW <= 0) break;
-              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, bodyY, periodW,
-                bodyH, px.x, Math.min(px.x + px.w, repeatX + repeatW), columnsPerRepeat, vp,
+              const titleInset = preview ? (CLIP_TITLE_HEIGHT_PX + 4) * vp.dpr : 0;
+              const bottomInset = preview ? 4 * vp.dpr : 0;
+              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, bodyY + titleInset, periodW,
+                Math.max(1, bodyH - titleInset - bottomInset), px.x, Math.min(px.x + px.w, repeatX + repeatW), columns, vp,
                 palette.waveform);
-              if (repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
+              if (!preview && repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
                 this.pushQuad(repeatX, bodyY, Math.max(1, vp.dpr), bodyH,
                   palette.loopBoundary, vp);
               }
@@ -376,7 +414,7 @@ export class WebGL2Renderer implements TimelineRenderer {
             const rowH = innerH / span;
             const clipStartX = sampleToX(clipStartSample(clip, vp), vp);
             const clipEndX = sampleToX(clipEndSample(clip, vp), vp);
-            const budget = Math.max(0, MAX_QUADS - this.quadCount - 8);
+            const budget = preview ? previewDetailsLeft : Math.max(0, MAX_QUADS - this.quadCount - 8);
             const step = Math.max(1, Math.ceil(notes.length / Math.max(1, budget)));
             for (let i = 0; i < notes.length; i += step) {
               const note = notes[i];
@@ -392,6 +430,7 @@ export class WebGL2Renderer implements TimelineRenderer {
             }
           }
         }
+        if (preview) previewDetailsLeft -= this.quadCount - beforeDetails;
       }
     }
 

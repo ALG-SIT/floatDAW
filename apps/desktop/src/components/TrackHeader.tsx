@@ -384,8 +384,15 @@ export default function TrackHeader({
       draggable={false}
       onDragStart={event => event.preventDefault()}
     >
-      <div className="track-header-title">
-        {onToggleGroup && <button className="track-group-toggle" type="button" aria-label={t(groupCollapsed ? "trackGroup.expand" : "trackGroup.collapse")} aria-expanded={!groupCollapsed} disabled={busy} onClick={event => { event.stopPropagation(); onToggleGroup(); }}>{groupCollapsed ? "▸" : "▾"}</button>}
+      <div className="track-header-title" onClick={event => {
+        // Keep the track name available for selection/double-click rename and let
+        // modifier clicks and drag gestures fall through to the track header.
+        if (event.target !== event.currentTarget || !onToggleGroup || busy
+          || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.stopPropagation();
+        onToggleGroup();
+      }}>
+        {onToggleGroup && <button className="track-group-toggle" type="button" aria-label={t(groupCollapsed ? "trackGroup.expand" : "trackGroup.collapse")} aria-expanded={!groupCollapsed} disabled={busy} onClick={event => { event.stopPropagation(); onToggleGroup(); }}><Icon name="chevronDown" size={13} /></button>}
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
             ref={colorTriggerRef}

@@ -1,6 +1,64 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
-import { drawTimelineRuler, timelineGridMarks } from "./WebGL2Renderer";
+import { drawTimelineRuler, timelineGridMarks, timelinePalette, WebGL2Renderer } from "./WebGL2Renderer";
+import type { ClipDetail, TrackDetail } from "./types";
+
+it("keeps a later clip body and waveform when a collapsed group has dense notes", () => {
+  const view = {
+    startSample: 0, endSample: 96_000, widthPx: 960, heightPx: 290,
+    trackCount: 3, laneHeightPx: 80, sampleRate: 48_000, tempoBpm: 120, dpr: 1,
+  };
+  const uploads: Float32Array[] = [];
+  const gl = {
+    createShader: () => ({}), shaderSource: vi.fn(), compileShader: vi.fn(), getShaderParameter: () => true,
+    createProgram: () => ({}), attachShader: vi.fn(), linkProgram: vi.fn(), getProgramParameter: () => true, deleteShader: vi.fn(),
+    createVertexArray: () => ({}), createBuffer: () => ({}), bindVertexArray: vi.fn(), bindBuffer: vi.fn(), bufferData: vi.fn(),
+    getAttribLocation: () => 0, enableVertexAttribArray: vi.fn(), vertexAttribPointer: vi.fn(), useProgram: vi.fn(),
+    bufferSubData: (_target: number, _offset: number, vertices: Float32Array, start: number, length: number) => {
+      uploads.push(vertices.slice(start, start + length));
+    },
+    clearColor: vi.fn(), clear: vi.fn(), drawArrays: vi.fn(),
+  };
+  const renderer = new WebGL2Renderer(
+    { getContext: () => gl } as unknown as HTMLCanvasElement,
+    { getContext: () => ({ clearRect: vi.fn(), fillText: vi.fn(), fillRect: vi.fn() }) } as unknown as HTMLCanvasElement,
+  );
+  const track = (id: string, kind: TrackDetail["kind"], clips: ClipDetail[]): TrackDetail => ({
+    track_id: id, name: id, kind, clips, gain_db: 0, pan: 0, mute: false, solo: false,
+    effects: [], plugin_health: [], automation: [],
+  });
+  const region = { extent: { type: "samples", len: 48_000 } as const, fades: { fade_in: null, fade_out: null }, gain_db: 0 };
+  const midi: ClipDetail = {
+    ...region, clip_id: "member", placement: { type: "absolute", start: 0 },
+    content: { type: "midi", value: { local_start: 0, local_len: 1_920_000,
+      notes: Array.from({ length: 32_000 }, (_, i) => ({ start: i * 60, len: 60, key: 60, velocity: 90 })) } },
+  };
+  const audio: ClipDetail = {
+    ...region, clip_id: "audio", placement: { type: "absolute", start: 48_000 }, color: "#ff0000",
+    content: { type: "audio", value: { media_id: "media", source_start: 0, source_len: 48_000, stretch: { type: "none" } } },
+  };
+  renderer.updatePeaks("audio", { mediaId: "media", startFrame: 0, endFrame: 48_000, bins: 1, data: new Float32Array([-0.5, 0.5]) });
+  const laterClip = { ...audio, clip_id: "later", color: "#00ff00" };
+  renderer.draw(view, [track("group", "bus", []), track("other", "audio", [audio]), track("later", "audio", [laterClip])], new Set(), new Map(), false, 0, 0,
+    undefined, undefined, new Map([["group", [{ start: 0, end: 48_000,
+      clips: [midi, { ...midi, clip_id: "member-2" }, { ...midi, clip_id: "member-3" }] }]]]));
+
+  const palette = timelinePalette();
+  const [scale, bias] = palette.clipTint;
+  const body = [scale + bias, bias, bias, 1];
+  const hasQuad = (color: number[], inRegion: (x: number, y: number) => boolean) => {
+    const vertices = uploads[0];
+    for (let i = 0; i < vertices.length; i += 36) {
+      if (inRegion(vertices[i], vertices[i + 1]) && color.every((c, j) => vertices[i + 2 + j] === Math.fround(c))) return true;
+    }
+    return false;
+  };
+  const onAudioTracks = (x: number, y: number) => x >= 0 && y < 0.1;
+  expect.soft(hasQuad(body, onAudioTracks)).toBe(true);
+  expect.soft(hasQuad([bias, scale + bias, bias, 1], onAudioTracks)).toBe(true);
+  expect.soft(hasQuad(palette.waveform, onAudioTracks)).toBe(true);
+  expect(hasQuad(palette.midiNote, x => x < 0)).toBe(true);
+});
 
 it("projects the partial bar and 3/8 beats onto the same ruler coordinates", () => {
   const view = {

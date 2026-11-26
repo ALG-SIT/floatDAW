@@ -95,11 +95,13 @@ test("browser categories work, search has one frame and instrument menu never mo
   await page.locator(".mixer-strips .strip-name").click();
   await browser.getByRole("tab", { name: "Inspector", exact: true }).click();
   const search = browser.getByRole("searchbox");
-  await expect(search).toBeVisible();
-  await expect(search).toBeEnabled();
-  await browser.getByRole("tab", { name: "Loops", exact: true }).click();
-  await expect(search).toBeEnabled();
-  await search.focus();
+  await expect(search).toHaveCount(0);
+  await browser.getByRole("tab", { name: "Sections", exact: true }).click();
+  await expect(search).toHaveCount(0);
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+f" : "Control+f");
+  await expect(search).toBeFocused();
+  await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(browser.locator(".search-field")).toHaveCSS("border-top-width", "1px");
   expect(await search.evaluate(node => getComputedStyle(node).borderWidth)).toBe("0px");
   expect(await search.evaluate(node => getComputedStyle(node).outlineWidth)).toBe("0px");
   const tabs = browser.getByRole("tablist");
@@ -228,4 +230,20 @@ test("track menus support keyboard navigation and Escape abandons a renamed trac
   await input.press("Escape");
   await expect(input).toBeHidden();
   await expect(header.locator(".track-header-title > strong")).toHaveText("Piano");
+});
+
+
+test("command palette uses its search row as the focus indicator", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  await expect(page.locator(".track-headers")).toBeVisible();
+  await page.locator(".status-commands").click();
+  const palette = page.locator(".command-palette");
+  const search = palette.getByRole("combobox");
+  await expect(search).toBeFocused();
+  await expect(search).toHaveCSS("border-top-width", "0px");
+  await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(search).toHaveCSS("outline-width", "0px");
+  await expect(palette).toHaveCSS("border-top-width", "1px");
+  await expect(palette.locator(":scope > label")).toHaveCSS("box-shadow", /inset/);
 });

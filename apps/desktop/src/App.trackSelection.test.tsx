@@ -79,6 +79,31 @@ const button = (parent: Element, label: string) => Array.from(parent.querySelect
 const click = async (element: Element, modifiers = {}) => { expect(element).toBeTruthy(); await act(async () => element.dispatchEvent(new MouseEvent("click", { bubbles: true, ...modifiers }))); };
 const select = (name: string, modifiers = {}) => click(header(name).querySelector("strong")!, modifiers);
 
+it("only mounts the library search on the Loops tab", async () => {
+  const browser = host.querySelector(".browser-pane")!;
+  const tab = (id: string) => browser.querySelector(`#browser-tab-${id}`)!;
+  const search = () => browser.querySelector(".browser-search-row input");
+  await click(tab("inspector"));
+  expect(search()).toBeNull();
+  await click(tab("sections"));
+  expect(search()).toBeNull();
+  await click(tab("loops"));
+  expect(search()).toBeInstanceOf(HTMLInputElement);
+});
+
+it("opens the browser on Loops and focuses its search on Command+F", async () => {
+  const toggle = host.querySelector(".library-toggle")!;
+  await click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => {
+    toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }));
+  });
+  await act(async () => { await new Promise(requestAnimationFrame); });
+  const search = host.querySelector(".browser-search-row input");
+  expect(search).toBeInstanceOf(HTMLInputElement);
+  expect(document.activeElement).toBe(search);
+});
+
 it("duplicates selected non-master tracks through the exact IPC, refreshes opaque results, preserves focus, and protects typing", async () => {
   await select("A"); await select("Master", { ctrlKey: true }); await select("B", { metaKey: true });
   await act(async () => header("B").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));

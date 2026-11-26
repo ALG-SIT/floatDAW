@@ -14,6 +14,17 @@ button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: 2px solid var(--focus); outline-offset: 3px;
 }
+/* Wrapped search controls paint their frame and keyboard focus on the wrapper. */
+:is(.search-field, .startup-hub-search-bar, .settings-search, .shortcuts-search, .command-palette > label) > input[type="search"],
+.plugin-editor-search-wrapper > input.plugin-editor-search-input {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+}
+.plugin-editor-search-wrapper:focus-within { border-color: var(--focus); }
 button.active, button[aria-pressed=true], .primary-action { background: var(--accent-soft); color: var(--selected-fg); border-color: var(--selected-border); }
 input[type=range] { accent-color: var(--accent); }
 [hidden] { display: none !important; }
@@ -254,7 +265,7 @@ body { min-width: 0; }
 /* Keyboard shortcuts reference */
 .settings-modal.shortcuts-dialog { width: min(760px, 100%); }
 .shortcuts-search { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface-0); color: var(--text-secondary); }
-.shortcuts-search input { flex: 1; min-width: 0; border: 0 !important; background: transparent !important; padding: 8px 0; font: inherit; color: var(--text-primary); outline: none; }
+.shortcuts-search input { flex: 1; min-width: 0; padding: 8px 0; font: inherit; color: var(--text-primary); }
 .shortcuts-search:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
 .shortcuts-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px 24px; align-content: start; }
 .shortcuts-group h3 { margin: 8px 0 4px; font-size: var(--font-xs); font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--text-secondary); }
