@@ -407,6 +407,11 @@ impl SoundCaptureWorker {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_active_for_test(&self, active: bool) {
+        self.progress.lock().unwrap().active = active;
+    }
+
     pub(crate) fn status(&self) -> Value {
         let status = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         json!({"enabled":true,"pending":status.pending,"active":status.active,

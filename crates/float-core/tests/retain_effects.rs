@@ -20,7 +20,7 @@ fn policy() -> CommandPolicy {
     CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 64)
 }
 fn context() -> ApplyContext {
-    ApplyContext::execute(Actor::User, Timestamp::new(1), policy()).with_confirmation(true)
+    ApplyContext::execute(Actor::User, Timestamp::new(1), policy())
 }
 fn replay(key: &str, removed: InstanceId) {
     let before = fixture();
@@ -72,9 +72,9 @@ fn replay(key: &str, removed: InstanceId) {
             assert_eq!(new, old, "unremoved automation must be verbatim");
         }
     }
-    bus.undo(&policy(), true).unwrap();
+    bus.undo(&policy(), false).unwrap();
     assert_eq!(bus.project(), &before);
-    bus.redo(&policy(), true).unwrap();
+    bus.redo(&policy(), false).unwrap();
     assert_eq!(bus.project(), &after);
 }
 #[test]
@@ -119,7 +119,91 @@ fn send(incoming: bool, effect: InstanceId) -> SendRoute {
     }
 }
 #[test]
-fn remove_effect_publishes_destructive_structural_action_and_precise_diff() {
+fn reversible_edits_apply_without_confirmation_and_restore_the_entire_project() {
+    let base = fixture();
+    let clip_id = ClipId::from_uuid(Uuid::from_u128(51));
+    let clip = Clip::new(
+        clip_id,
+        ClipPlacement::Absolute {
+            start: SampleTime::ZERO,
+        },
+        ClipExtent::samples(480).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(
+                base.pool()[0].id(),
+                SampleTime::ZERO,
+                480,
+                StretchMode::None,
+            )
+            .unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let mut tracks = base.tracks().to_vec();
+    tracks.push(Track::with_clips(
+        track_id(3),
+        TrackKind::Audio,
+        "Audio",
+        vec![clip],
+        TrackMixState::default(),
+    ));
+    let before = Project::new(
+        base.meta().clone(),
+        tracks,
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source_output: None,
+                ..send(false, instance(11))
+            }],
+        ),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let commands = [
+        Command::ReplacePluginChain(ReplacePluginChain {
+            track: track_id(1),
+            plugin_ids: vec!["builtin:float.synth".to_owned()],
+        }),
+        remove(track_id(1), instance(11)),
+        Command::DeleteTrack(DeleteTrack { track: track_id(1) }),
+        Command::DeleteClip(DeleteClip { clip: clip_id }),
+    ];
+    for level in [
+        PermissionLevel::ExecuteSafe,
+        PermissionLevel::ExecuteDestructiveRequiresConfirm,
+    ] {
+        let policy = CommandPolicy::for_level(level, 64);
+        for command in &commands {
+            let mut bus = CommandBus::new(before.clone());
+            bus.apply_batch(
+                Batch::new("Reversible edit", vec![command.clone()]),
+                ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone()),
+            )
+            .unwrap_or_else(|error| panic!("{level:?} {:?}: {error:?}", command.kind()));
+            let after = bus.project().clone();
+            assert_ne!(after, before);
+            assert_eq!(after.pool(), before.pool(), "edits do not delete media");
+            bus.undo(&policy, false).unwrap();
+            assert_eq!(
+                bus.project(),
+                &before,
+                "Undo must restore the entire snapshot"
+            );
+            bus.redo(&policy, false).unwrap();
+            assert_eq!(
+                bus.project(),
+                &after,
+                "Redo must reapply the exact snapshot"
+            );
+        }
+    }
+}
+
+#[test]
+fn remove_effect_publishes_safe_structural_action_and_precise_diff() {
     let before = fixture();
     let command = remove(track_id(1), instance(11));
     assert_eq!(
@@ -131,10 +215,10 @@ fn remove_effect_publishes_destructive_structural_action_and_precise_diff() {
     assert!(COMMAND_KINDS.contains(&command.kind()));
     assert_eq!(
         command_capability(command.kind()).permission_class(),
-        PermissionClass::Destructive
+        PermissionClass::Safe
     );
     let action = action_definition(command.kind());
-    assert_eq!(action.risk, ActionRisk::Destructive);
+    assert_eq!(action.risk, ActionRisk::Safe);
     assert_eq!(action.scope, ActionScope::Device);
     assert!(action_registry().contains(&action));
     let diff = command.describe(&before);
@@ -201,7 +285,7 @@ fn invalid_owner_instance_and_late_failure_leave_entire_batch_unapplied() {
         assert_eq!(bus.project(), &before);
         assert_eq!(bus.revision(), ProjectRevision::ZERO);
         assert!(bus.history().is_empty());
-        assert!(bus.redo(&policy(), true).is_err());
+        assert!(bus.redo(&policy(), false).is_err());
     }
     assert!(matches!(
         remove(track_id(2), instance(11)).validate(&fixture()),
@@ -250,7 +334,7 @@ fn send_endpoints_block_removal_until_explicit_preceding_remove_send() {
                 before.tracks()[0].chain()[2].clone()
             ]
         );
-        bus.undo(&policy(), true).unwrap();
+        bus.undo(&policy(), false).unwrap();
         assert_eq!(bus.project(), &before);
         let retained = with_sends(&fixture(), vec![send(incoming, instance(12))]);
         let mut bus = CommandBus::new(retained.clone());
@@ -263,13 +347,8 @@ fn send_endpoints_block_removal_until_explicit_preceding_remove_send() {
     }
 }
 #[test]
-fn destructive_authorization_and_redo_are_required_but_undo_restores_safely() {
-    for (level, confirmed) in [
-        (PermissionLevel::ReadOnly, true),
-        (PermissionLevel::ProposeOnly, true),
-        (PermissionLevel::ExecuteSafe, true),
-        (PermissionLevel::ExecuteDestructiveRequiresConfirm, false),
-    ] {
+fn removal_and_redo_require_execution_privilege_but_no_confirmation() {
+    for level in [PermissionLevel::ReadOnly, PermissionLevel::ProposeOnly] {
         let before = fixture();
         let mut bus = CommandBus::new(before.clone());
         assert!(
@@ -282,7 +361,7 @@ fn destructive_authorization_and_redo_are_required_but_undo_restores_safely() {
                     Timestamp::new(1),
                     CommandPolicy::for_level(level, 64)
                 )
-                .with_confirmation(confirmed)
+                .with_confirmation(true)
             )
             .is_err()
         );
@@ -304,11 +383,7 @@ fn destructive_authorization_and_redo_are_required_but_undo_restores_safely() {
     let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64);
     bus.undo(&safe, false).unwrap();
     assert_eq!(bus.project(), &before);
-    assert!(bus.redo(&safe, true).is_err());
-    assert_eq!(bus.project(), &before);
-    assert!(bus.redo(&policy(), false).is_err());
-    assert_eq!(bus.project(), &before);
-    bus.redo(&policy(), true).unwrap();
+    bus.redo(&safe, false).unwrap();
     assert_eq!(bus.project(), &after);
 }
 #[test]
@@ -380,6 +455,6 @@ fn only_automation_targeting_removed_instance_is_orphaned_across_tracks() {
     assert_eq!(lanes[0].target(), other_lanes[0].target());
     assert_eq!(lanes[0].points(), other_lanes[0].points());
     assert_eq!(lanes[1], other_lanes[1]);
-    bus.undo(&policy(), true).unwrap();
+    bus.undo(&policy(), false).unwrap();
     assert_eq!(bus.project(), &before);
 }

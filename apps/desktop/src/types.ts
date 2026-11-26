@@ -572,6 +572,7 @@ export interface Draft {
   scope_summary: string;
   strength: number;
   failure_reason?: string;
+  loss_plugins?: string[];
   parent?: string;
   routing?: "replace" | "extend" | "adjust";
   intent_ref?: string;

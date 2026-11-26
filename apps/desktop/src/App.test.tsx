@@ -18,10 +18,8 @@ import {
   makeInsertOrReplaceInstrumentCommand,
   makeRemoveEffectsCommand,
   makeReorderEffectChainCommand,
-  isDestructiveBatch,
   isInstrumentEffect,
   isEffectRoleKnown,
-  DESTRUCTIVE_COMMAND_KINDS,
   makeAddMidiTrackWithSynthCommand,
   makeSynthPresetCommand,
   SYNTH_PRESETS,
@@ -464,7 +462,6 @@ describe("built-in effect chain helpers", () => {
       kind: "reorder_plugin_chain",
       payload: { track: "track-fx", instances: ["second-eq", "eq-id"] },
     }]);
-    expect(isDestructiveBatch(batch)).toBe(false);
   });
 
   it("inserts a catalog VST3 effect through insert_effect with its stable plugin id", () => {
@@ -735,45 +732,6 @@ describe("instrument and destructive batch helpers", () => {
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "float.eq" } })).toBe(true);
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "float.synth" } })).toBe(true);
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "unknown" } })).toBe(false);
-  });
-
-  it("identifies destructive batches including remove_effect and delete_track", () => {
-    const dummyTrack = {
-      track_id: "tr-1",
-      effects: [],
-    } as unknown as TrackDetail;
-
-    // Removal targets one explicit instance.
-    const removeBatch = makeRemoveEffectsCommand(dummyTrack.track_id, ["device-id"], "Remove device");
-    expect(isDestructiveBatch(removeBatch)).toBe(true);
-
-    const deleteTrackBatch: Batch = {
-      label: "Delete Track",
-      commands: [{ kind: "delete_track", payload: { track: "tr-1" } }],
-    };
-    expect(isDestructiveBatch(deleteTrackBatch)).toBe(true);
-
-    const deleteClipBatch: Batch = {
-      label: "Delete Clip",
-      commands: [{ kind: "delete_clip", payload: { clip: "cl-1" } }],
-    };
-    expect(isDestructiveBatch(deleteClipBatch)).toBe(true);
-
-    const removeSendBatch: Batch = {
-      label: "Remove Send",
-      commands: [{ kind: "remove_send", payload: { source: "a", destination: "b" } }],
-    };
-    expect(isDestructiveBatch(removeSendBatch)).toBe(true);
-
-    // Safe operations
-    const insertBatch = makeInsertBuiltinEffectCommand("tr-1", "float.eq", "inst-eq", 0);
-    expect(isDestructiveBatch(insertBatch)).toBe(false);
-
-    const addTrackBatch: Batch = {
-      label: "Add Track",
-      commands: [{ kind: "add_track", payload: { id: "tr-2", kind: "midi", name: "MIDI 2" } }],
-    };
-    expect(isDestructiveBatch(addTrackBatch)).toBe(false);
   });
 
   it("replaces an existing instrument while preserving the following effect order", () => {

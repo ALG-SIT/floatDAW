@@ -226,7 +226,7 @@ fn invalid_symbols_and_lengths_are_rejected_before_apply() {
 }
 
 #[test]
-fn deletes_require_existing_targets_and_are_destructive() {
+fn harmony_removals_require_existing_targets_and_are_reversible() {
     for kind in [
         CommandKind::DeleteChord,
         CommandKind::DeleteKeySignature,
@@ -234,7 +234,7 @@ fn deletes_require_existing_targets_and_are_destructive() {
     ] {
         assert_eq!(
             command_capability(kind).permission_class(),
-            PermissionClass::Destructive
+            PermissionClass::Safe
         );
     }
     for kind in [

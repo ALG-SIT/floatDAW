@@ -1,3 +1,4 @@
+import { editConfirmationRequired, historyConfirmationCopy, type HistoryDirection } from "./editConfirmation";
 import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
@@ -882,20 +883,6 @@ export function getEffectDisplayName(
   return formatPluginIdName(effect.plugin_id.backend, effect.plugin_id.id);
 }
 
-export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
-  "delete_track",
-  "ungroup_tracks",
-  "delete_clip",
-  "delete_marker",
-  "delete_tempo_change",
-  "delete_meter_change",
-  "replace_plugin_chain",
-  "remove_effect",
-  "clear_automation",
-  "delete_automation_point",
-  "remove_send",
-]);
-
 /** Bind approval to an explicit target, or the project revision currently displayed. */
 export function destructiveBatchRevision(baseRevision: number | undefined, displayedRevision: number | undefined): number {
   const revision = baseRevision ?? displayedRevision;
@@ -903,10 +890,6 @@ export function destructiveBatchRevision(baseRevision: number | undefined, displ
     throw new Error("Destructive approval requires a valid target revision");
   }
   return revision;
-}
-
-export function isDestructiveBatch(batch: Batch): boolean {
-  return batch.commands.some((c) => DESTRUCTIVE_COMMAND_KINDS.has(c.kind));
 }
 
 export function makeInsertBuiltinEffectCommand(
@@ -2076,7 +2059,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const historyMoveActive = useRef(false);
-  const moveHistory = (direction: "undo" | "redo", plan: HistoryMovePlan) => {
+  const invokeHistoryMove = useCallback((direction: HistoryDirection, baseRevision?: number) =>
+    invoke<{ revision: number } | null>(direction, { baseRevision, confirmationCopy: historyConfirmationCopy(direction, t) }), [t]);
+  const moveHistory = (direction: HistoryDirection, plan: HistoryMovePlan) => {
     const project = ui.project;
     const canMove = direction === "redo" ? "can_redo" : "can_undo";
     if (ui.busy || historyMoveActive.current || !project?.[canMove] || plan.length === 0) return;
@@ -2093,7 +2078,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         }
         // The existing history command remains responsible for permission and confirmation.
         // A rejected confirmation returns null; never proceed to the next step.
-        const result = await invoke<{ revision: number } | null>(direction, { baseRevision: revision });
+        const result = await invokeHistoryMove(direction, revision);
         if (result === null) break;
         if (result.revision !== revision + 1) throw new Error(t("inspC.historyChanged"));
         revision = result.revision;
@@ -2209,16 +2194,26 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const applyBatch = useCallback(
     (batch: Batch, source: "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro" = "ui", actionId?: string, baseRevision?: number) => {
-      const destructive = isDestructiveBatch(batch);
-      const command = destructive ? "confirm_destructive" : "apply_batch";
-      // Only destructive confirmation uses null to signal cancellation. Ordinary
-      // void IPC may return null or undefined and must still refresh and succeed.
-      return run(() => {
-        const revision = destructive ? destructiveBatchRevision(baseRevision, ui.project?.revision) : baseRevision;
-        return invoke(command, { batch, source, actionId, baseRevision: revision });
-      }, true, destructive ? result => result === null : undefined);
+      return run(async () => {
+        // A safe batch can complete with a void IPC result. Only the approval
+        // endpoint uses null to mean that the user cancelled the edit.
+        const payload = { batch: structuredClone(batch), source, actionId, baseRevision };
+        try {
+          await invoke("apply_batch", payload);
+          return true;
+        } catch (error) {
+          const confirmation = editConfirmationRequired(error);
+          if (!confirmation) throw error;
+          const plugins = confirmation.unavailable_plugins;
+          const confirmationReason = plugins.length > 0
+            ? t("history.pluginStateUnavailable", { plugins: plugins.join(", ") })
+            : t("history.confirmationRequired");
+          const revision = destructiveBatchRevision(baseRevision, ui.project?.revision);
+          return invoke("confirm_destructive", { ...payload, baseRevision: revision, confirmationReason });
+        }
+      }, true, result => result === null);
     },
-    [run, ui.project?.revision],
+    [run, t, ui.project?.revision],
   );
 
   const [isSaving, setIsSaving] = useState(false);
@@ -2227,7 +2222,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
   const [dismissedLoadNotice, setDismissedLoadNotice] = useState<string | null>(null);
-  // Offer Undo only after the confirmed deletion has committed.
+  // Offer Undo only after the deletion has committed.
   const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
   const { notice: undoNotice, show: showUndoNotice, dismiss: dismissUndoNotice, canUndo: undoNoticeCanUndo } = useUndoNotice(ui.project?.revision);
   const saveGateRef = useRef(false);
@@ -3071,13 +3066,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "z") {
         event.preventDefault();
-        if (!historyMoveActive.current) void run(() => invoke(event.shiftKey ? "redo" : "undo"));
+        if (!historyMoveActive.current) void run(() => invokeHistoryMove(event.shiftKey ? "redo" : "undo"));
         return;
       }
 
       if (isCmdOrCtrl && !event.shiftKey && event.key.toLowerCase() === "y") {
         event.preventDefault();
-        if (!historyMoveActive.current) void run(() => invoke("redo"));
+        if (!historyMoveActive.current) void run(() => invokeHistoryMove("redo"));
         return;
       }
 
@@ -3180,7 +3175,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
+  }, [controlTransport, run, invokeHistoryMove, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -3202,6 +3197,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     <span>{t("partner.sourceAi")}</span>
                     {draft.destructive && <b>{t("partner.destructive")}</b>}
                   </div>
+                  {draft.loss_plugins && draft.loss_plugins.length > 0 && (
+                    <p className="proposal-loss-warning">
+                      {t("partner.proposalLossWarning", { plugins: draft.loss_plugins.join(", ") })}
+                    </p>
+                  )}
                   <h3>{draft.label}</h3>
                   <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
                     <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
@@ -3436,7 +3436,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                       aria-busy={ui.busy}
                       onClick={() =>
                         void run(() =>
-                          invoke("adopt_draft", { draftId: draft.draft_id }),
+                          invoke("adopt_draft", { draftId: draft.draft_id, acknowledgedWarning: draft.destructive }),
                         )
                       }
                     >
@@ -3791,7 +3791,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const undoPartnerChanges = (group: string) => void run(async () => {
     const current = await invoke<DesktopState>("query_state");
     if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
-    await invoke("undo", { baseRevision: current.revision });
+    await invokeHistoryMove("undo", current.revision);
   });
   const openPartnerSettings = (provider?: SetupTarget) => void openSettings("ai", provider);
   const savePartnerModel = async (ai: PartnerAiSettings) => {
@@ -4161,8 +4161,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("transport", "transport.returnToStart", "start", () => void controlTransport("seek"), { shortcut: shortcutHint("home") }),
     paletteItem("transport", "transport.loop", "loop", () => void toggleLoop(), { shortcut: shortcutHint("loop") }),
     paletteItem("transport", "transport.metronome", "metronome", () => void toggleMetronome()),
-    paletteItem("edit", "transport.undo", "undo", () => void run(() => invoke("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
-    paletteItem("edit", "transport.redo", "redo", () => void run(() => invoke("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
+    paletteItem("edit", "transport.undo", "undo", () => void run(() => invokeHistoryMove("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
+    paletteItem("edit", "transport.redo", "redo", () => void run(() => invokeHistoryMove("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
     paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "trackBulk.duplicate", "copy", () => void duplicateTracks(), { shortcut: shortcutHint("duplicate"), disabled: ui.busy || !tracks.some(track => selectedTrackIds.has(track.track_id) && track.kind !== "master") }),
     paletteItem("edit", "shortcuts.duplicate", "copy", () => timelineRef.current?.duplicate(), { shortcut: shortcutHint("duplicate"), disabled: selectedClipIds.size === 0 }),
@@ -4198,8 +4198,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "project.save": () => { if (!ui.busy) void saveProject(); },
     "project.save_template": () => { if (!ui.busy && !isSaving) setShowSaveTemplate(true); },
     "transport.export": () => { if (!ui.busy) setShowExportDialog(true); },
-    "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invoke("undo")); },
-    "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invoke("redo")); },
+    "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invokeHistoryMove("undo")); },
+    "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invokeHistoryMove("redo")); },
     "transport.play": () => { if (!ui.busy) void controlTransport(transport?.playing ? "stop" : "play"); },
     "transport.stop": () => { void controlTransport("stop"); },
     "transport.record": () => { if (!ui.busy) void toggleRecording(); },
@@ -4361,7 +4361,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}
               title={`${t("transport.undo")} (${shortcutHint("undo")})`}
-              onClick={() => void run(() => invoke("undo"))}
+              onClick={() => void run(() => invokeHistoryMove("undo"))}
             >
               <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
             </button>
@@ -4369,7 +4369,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               className="transport-icon-button"
               disabled={!ui.project.can_redo || ui.busy}
               title={`${t("transport.redo")} (${shortcutHint("redo")})`}
-              onClick={() => void run(() => invoke("redo"))}
+              onClick={() => void run(() => invokeHistoryMove("redo"))}
             >
               <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
             </button>
@@ -4647,7 +4647,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                           },
                         },
                       ],
-                    });
+                    }, "ui", undefined, ui.project?.revision);
                   }}
                 />)}
                 <div className="add-track-row"><button data-testid="add-track" aria-haspopup="dialog" onClick={() => setShowAddTrack(true)}><Icon name="plus" />{t("track.addNew")}</button>
@@ -4671,7 +4671,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onMove={(id, beat) => applyBatch({ label: t("cmd.moveTempoChange"),
                   commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
-                  commands: [{ kind: "delete_tempo_change", payload: { id } }] }).then(() => {})} /> : undefined}
+                  commands: [{ kind: "delete_tempo_change", payload: { id } }] }, "ui", undefined, ui.project?.revision).then(() => {})} /> : undefined}
               onToggleChordLane={() => setChordLaneOpen(open => !open)}
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
@@ -4707,7 +4707,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 if (owner) setSelectedTrackId(owner.track_id);
               }}
               onApplyBatch={(batch) => {
-                // Delete clip goes through confirm_destructive; others through apply_batch
                 const hasDelete = batch.commands.some((c) => c.kind === "delete_clip");
                 if (hasDelete) {
                   const source = pendingTimelineSource.current;
@@ -5170,7 +5169,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <span>{undoNotice.message}</span>
             <button className="undo-notice-action" disabled={ui.busy || !ui.project.can_undo || !undoNoticeCanUndo} onClick={() => {
               dismissUndoNotice();
-              void run(() => invoke("undo"));
+              void run(() => invokeHistoryMove("undo"));
             }}>{t("transport.undo")}</button>
             <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={dismissUndoNotice} />
           </div>

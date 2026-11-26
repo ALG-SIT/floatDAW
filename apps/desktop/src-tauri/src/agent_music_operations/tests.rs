@@ -825,7 +825,7 @@ fn set_effect_params_edits_values_and_bypass() {
 }
 
 #[test]
-fn set_instrument_inserts_or_rebuilds_the_chain_keeping_effects() {
+fn set_instrument_inserts_or_replaces_only_the_instrument() {
     let bare = {
         let track = Track::new(
             TrackId::from_uuid(Uuid::from_u128(0x77 << 120)),
@@ -876,7 +876,7 @@ fn set_instrument_inserts_or_rebuilds_the_chain_keeping_effects() {
         "set_instrument",
         json!({"track": "Keys", "instrument": "Float Drums"}),
     );
-    assert!(edit.destructive, "rebuilding the chain needs approval");
+    assert!(!edit.destructive, "replacing the instrument is reversible");
     assert!(Uuid::parse_str(edit.created["instrument_instance_id"].as_str().unwrap()).is_ok());
     assert_eq!(
         edit.created["instance_id"],
@@ -891,11 +891,7 @@ fn set_instrument_inserts_or_rebuilds_the_chain_keeping_effects() {
         "effect settings are restored"
     );
     assert!(!chain[2].enabled(), "bypass is restored");
-    assert!(
-        edit.warnings
-            .iter()
-            .any(|w| w.contains("Effect IDs changed"))
-    );
+    assert_eq!(&chain[1..], &project.tracks()[0].chain()[1..]);
     assert_eq!(
         read(&next, "read_notes", json!({"track": "Keys"}))["note_count"],
         json!(1)
@@ -1311,18 +1307,32 @@ mod runtime {
         assert!(error.to_string().contains("outside bars 1"), "{error}");
         assert_eq!(facade.revision().unwrap(), revision);
 
-        // Replacing an existing instrument is destructive; the ExecuteSafe connection is refused.
-        let refused = facade
+        let replaced = facade
             .agent_call(
                 "set_instrument".into(),
-                json!({"track": track, "instrument": "Float Drums"}),
+                json!({"track":track,"instrument":"Float Drums"}),
             )
-            .unwrap_err();
-        let crate::facade::DesktopError::Tool(refused) = refused else {
-            panic!("expected a tool error")
-        };
-        assert_eq!(refused.code(), ToolErrorCode::PermissionDenied, "{refused}");
-        assert_eq!(facade.revision().unwrap(), revision);
+            .unwrap();
+        assert_eq!(replaced["revision"], revision + 1);
+        let after = facade.query_state().unwrap();
+        let effects = &after
+            .tracks
+            .iter()
+            .find(|row| row.name == "Bass")
+            .unwrap()
+            .effects;
+        assert_eq!(effects[0].plugin_id().id, "float.drums");
+        assert_eq!(effects.len(), 2);
+        facade.undo(false).unwrap();
+        let undone = facade.query_state().unwrap();
+        let old_effects = &undone
+            .tracks
+            .iter()
+            .find(|row| row.name == "Bass")
+            .unwrap()
+            .effects;
+        assert_ne!(old_effects[0].plugin_id().id, "float.drums");
+        assert_eq!(old_effects[1].params(), effects[1].params());
     }
 }
 
@@ -1571,8 +1581,11 @@ fn chain_ids(project: &Project, track: &str) -> Vec<String> {
 }
 
 #[test]
-fn set_instrument_keeps_other_effect_state_and_reports_what_is_lost() {
-    use float_core::{AddAutomationPoint, ClipPlacement, LoadPluginPreset};
+fn set_instrument_preserves_other_effects_lanes_and_port_sends() {
+    use float_core::{
+        AddAutomationPoint, ClipPlacement, LoadPluginPreset, PluginBusPort, SendRoute,
+        SetEffectEnabled,
+    };
     let project = part(&empty(), "Keys", "1", "1:1 C4 1\n");
     let (project, _) = apply(
         &project,
@@ -1588,6 +1601,10 @@ fn set_instrument_keeps_other_effect_state_and_reports_what_is_lost() {
                 preset_ref: "abc123".into(),
                 clear_parameter_overrides: false,
             }),
+            Command::SetEffectEnabled(SetEffectEnabled {
+                instance: eq,
+                enabled: false,
+            }),
             Command::AddAutomationPoint(AddAutomationPoint {
                 target: format!("{}:low_gain_db", eq.as_uuid()),
                 at: ClipPlacement::Musical {
@@ -1600,31 +1617,60 @@ fn set_instrument_keeps_other_effect_state_and_reports_what_is_lost() {
     );
     let project = simulate(&project, &batch).unwrap();
 
-    let (next, edit) = apply(
-        &project,
-        "set_instrument",
-        json!({"track": "Keys", "instrument": "Float Drums"}),
+    let mut tracks = project.tracks().to_vec();
+    let keys = tracks[0].id();
+    let instrument = tracks[0].chain()[0].id();
+    let bus = TrackId::from_uuid(Uuid::from_u128(0x99));
+    tracks.push(Track::new(bus, TrackKind::Bus, "FX bus"));
+    let send = SendRoute {
+        source: keys,
+        destination: bus,
+        gain: float_core::Db::UNITY,
+        enabled: false,
+        pre_fader: true,
+        source_output: Some(PluginBusPort {
+            instance: eq,
+            bus: 1,
+        }),
+        destination_input: None,
+    };
+    let with_send = |send| {
+        Project::new(
+            project.meta().clone(),
+            tracks.clone(),
+            MixerState::with_sends(None, vec![send]),
+            project.pool().to_vec(),
+        )
+        .unwrap()
+    };
+    let args = json!({"track": "Keys", "instrument": "Float Drums"});
+    let routed_instrument = with_send(SendRoute {
+        source_output: Some(PluginBusPort {
+            instance: instrument,
+            bus: 1,
+        }),
+        ..send.clone()
+    });
+    assert!(
+        compile_music_edit(
+            "set_instrument",
+            args.clone(),
+            &routed_instrument,
+            &sounds()
+        )
+        .is_err()
     );
-    assert!(edit.destructive, "rebuilding the chain is destructive");
+    let project = with_send(send);
+    let (next, edit) = apply(&project, "set_instrument", args);
+    assert!(!edit.destructive);
     assert_eq!(chain_ids(&next, "Keys"), vec!["float.drums", "float.eq"]);
-    let kept = &next.tracks()[0].chain()[1];
-    assert_eq!(kept.state_ref().map(|s| s.hash.as_str()), Some("abc123"));
-    assert_eq!(kept.params()["low_gain_db"], -2.5);
-    assert!(
-        edit.losses
-            .iter()
-            .any(|l| l.contains("Automation of float.eq.low_gain_db")),
-        "{:?}",
-        edit.losses
-    );
-    assert!(
-        edit.losses
-            .iter()
-            .any(|l| l.contains("previous instrument"))
-    );
-    for loss in &edit.losses {
-        assert!(edit.warnings.iter().any(|w| w.contains(loss)), "{loss}");
-    }
+    let before = project.track(keys).unwrap();
+    let after = next.track(keys).unwrap();
+    assert_eq!(after.chain()[1], before.chain()[1]);
+    assert_eq!(after.automation(), before.automation());
+    assert_eq!(next.mixer(), project.mixer());
+    assert_eq!(edit.losses.len(), 1);
+    assert!(edit.losses[0].contains("previous instrument"));
 
     // Adding to a track with no instrument loses nothing and is not destructive.
     let bare = project_with(

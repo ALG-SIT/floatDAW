@@ -23,17 +23,16 @@ use crate::jev_router::{GuardExpr, GuardOperator, NoChangeGuard, RoutePlan};
 use crate::secrets::RedactedSecret;
 use context::{ContextBudget, ObservationStore};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use verify::{Levels, Verification};
 
-/// Model requests allowed in one run.
-const MAX_MODEL_CALLS: usize = 40;
-const MAX_SUMMARY_CALLS: usize = 4;
-/// Tool calls allowed in one run (a response may carry several).
-const MAX_TOOL_CALLS: usize = 80;
+/// Stop when alternate tool calls also fail to make progress.
+const MAX_CONSECUTIVE_TOOL_FAILURES: usize = 8;
+/// Stop when consecutive compactions cannot bring input below the trigger.
+const MAX_INSUFFICIENT_COMPACTIONS: usize = 2;
 /// Malformed or text-only responses tolerated before giving up.
 const MAX_FORMAT_REPAIRS: usize = 2;
 const MAX_EDIT_REPAIRS: usize = 1;
@@ -227,17 +226,23 @@ struct Run<'a> {
     last_input_tokens: Option<usize>,
     /// Measured and estimated input tokens for the last request.
     measured_input: Option<(usize, usize)>,
-    summary_calls: usize,
 
     plan: Vec<(String, String)>,
     plan_summary: Option<String>,
+    seen_plans: HashSet<Vec<(String, String)>>,
     model_calls: usize,
     tool_calls: usize,
     format_repairs: usize,
     edit_repairs: usize,
     failures: HashMap<(String, String), (String, u32)>,
+    consecutive_tool_failures: usize,
     /// The previous call and how many times in a row it was repeated unchanged.
     last_call: Option<(String, String, usize, u32)>,
+    success_cycle: VecDeque<(String, blake3::Hash, blake3::Hash)>,
+    seen_results: HashSet<blake3::Hash>,
+    waiting_polls: HashMap<(String, String), tokio::time::Instant>,
+    last_dispatch_was_active_poll: bool,
+    cycle_revision: Option<u64>,
     /// Every call ID used in this run.
     call_ids: HashSet<String>,
     warnings: Vec<String>,
@@ -402,15 +407,21 @@ pub(crate) async fn run(
         budget,
         last_input_tokens: None,
         measured_input: None,
-        summary_calls: 0,
         plan: Vec::new(),
         plan_summary: None,
+        seen_plans: HashSet::new(),
         model_calls: 0,
         tool_calls: 0,
         format_repairs: 0,
         edit_repairs: 0,
         failures: HashMap::new(),
+        consecutive_tool_failures: 0,
         last_call: None,
+        success_cycle: VecDeque::new(),
+        seen_results: HashSet::new(),
+        waiting_polls: HashMap::new(),
+        last_dispatch_was_active_poll: false,
+        cycle_revision: None,
         call_ids: HashSet::new(),
         warnings: Vec::new(),
         edits: Vec::new(),
@@ -842,7 +853,7 @@ impl Run<'_> {
             .join("\n");
         let mode = match self.mode {
             Mode::Direct => {
-                "Edits are applied to the project as you make them. The whole request undoes as one step, so make purposeful edits; do not ask for confirmation of ordinary edits the user requested."
+                "Edits are applied to the project as you make them. The whole request undoes as one step, so make purposeful edits; do not ask for approval of requested edits that Undo can restore, including instrument replacement and track or clip removal. Only irreversible edits require the user's approval."
             }
             Mode::Draft => {
                 "The user asked for a proposal. Your edits build one Draft that the user reviews and adopts; the project itself does not change during this request. Tools that record, import, export, or load files are unavailable. Because the user reviews the Draft before anything changes, choose unspecified details yourself (placement, range, instrument) and state them in finish instead of asking."
@@ -1002,7 +1013,6 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
                     .join("; ")
             )
         };
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
         let mut state = format!(
             "[Work state from the harness — not a user message]\n\
 Request: {}\n\
@@ -1011,15 +1021,13 @@ Edit scope: {scope}{approvals}\n\
 Plan:\n{plan}\n\
 Plan summary: {}\n\
 Edits so far: {edits}\n\
-Budget: {} model calls left, about {used}% of context used, {} s left.",
+Context used: about {used}%.",
             self.prompt.chars().take(400).collect::<String>(),
             match self.mode {
                 Mode::Direct => "direct (edits apply now; the request undoes as one step)",
                 Mode::Draft => "draft (edits build one Draft; the project does not change)",
             },
             self.plan_summary.as_deref().unwrap_or("(none)"),
-            MAX_MODEL_CALLS.saturating_sub(self.model_calls),
-            remaining.as_secs()
         );
         let revision = self
             .current_revision
@@ -1201,11 +1209,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let mut summary = String::new();
         let mut rest = transcript.as_str();
         while !rest.is_empty() {
-            if self.summary_calls >= MAX_SUMMARY_CALLS {
-                self.trace
-                    .event("compact_failed", json!({"reason": "call_limit"}));
-                return Err(Terminal::Partial);
-            }
             self.live()?;
             let mut end = chunk_bytes.min(rest.len());
             while !rest.is_char_boundary(end) {
@@ -1222,7 +1225,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 on_stream: None,
                 reasoning: false,
             };
-            self.summary_calls += 1;
             let timeout = (model_request_budget(self.deadline) / 2).min(Duration::from_secs(45));
             let response = tokio::select! {
                 biased;
@@ -1304,6 +1306,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             ));
             return Terminal::NeedsInput;
         }
+        let mut insufficient_compactions = 0;
         loop {
             if let Err(terminal) = self.live() {
                 self.note(match terminal {
@@ -1320,13 +1323,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 } else {
                     self.stopped_terminal()
                 };
-            }
-            if self.model_calls >= MAX_MODEL_CALLS || self.tool_calls >= MAX_TOOL_CALLS {
-                self.note((
-                    "ステップ数の上限に達したため、作業を途中で止めました。",
-                    "Stopped at the step limit before the work was finished.",
-                ));
-                return Terminal::Partial;
             }
             self.current_revision = self.current_project().await.map(|(_, revision)| revision);
             self.reconcile_stale_audio_analysis().await;
@@ -1352,11 +1348,14 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let mut full_estimate = overhead + context::conversation_tokens(&self.messages);
             let mut estimate = self.corrected_input_estimate(full_estimate);
             let mut compaction_failed = false;
-            if estimate >= self.budget.compact_threshold() {
+            let compact_threshold = self.budget.compact_threshold();
+            let mut compacted = false;
+            if estimate >= compact_threshold {
                 match self.compact_context().await {
                     Ok(true) => {
                         full_estimate = overhead + context::conversation_tokens(&self.messages);
                         estimate = self.corrected_input_estimate(full_estimate);
+                        compacted = true;
                     }
                     Ok(false) => {}
                     Err(Terminal::Cancelled) => {
@@ -1376,6 +1375,22 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     json!({"estimate": estimate, "limit": self.budget.input_limit()}),
                 );
                 return self.stopped_terminal();
+            }
+            if estimate < compact_threshold {
+                insufficient_compactions = 0;
+            } else if compacted {
+                insufficient_compactions += 1;
+                if insufficient_compactions >= MAX_INSUFFICIENT_COMPACTIONS {
+                    self.note((
+                        "履歴を2回続けて要約しても文脈を十分に減らせなかったため、作業を止めました。",
+                        "Summarizing twice in a row did not free enough context, so the work stopped.",
+                    ));
+                    self.trace.event(
+                        "compact_stalled",
+                        json!({"estimate": estimate, "threshold": compact_threshold}),
+                    );
+                    return self.stopped_terminal();
+                }
             }
             let mut request_messages = self.messages.clone();
             request_messages.push(work_state);
@@ -1689,7 +1704,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let mut audio_analysis_blocked_in_batch = false;
             for call in &calls {
                 if edit_repair_requested {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: the harness requested one edit repair.".into(),
                         true,
@@ -1697,9 +1712,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     );
                     continue;
                 }
+                terminal = terminal.or_else(|| self.tool_failure_terminal());
                 if terminal.is_some() {
                     // The turn already ended; every call still gets a result.
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: the request already ended.".into(),
                         true,
@@ -1708,7 +1724,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     continue;
                 }
                 if let Err(stop) = self.live() {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: the request was stopped.".into(),
                         true,
@@ -1754,7 +1770,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     if call.name == "ask_user" && terminal.is_none() {
                         terminal = self.dispatch_visible(call).await;
                     } else {
-                        self.push_result(
+                        self.record_result(
                             call,
                             "Not run: the requested plan was not recorded after the repair attempt; no project change was made.".into(),
                             true,
@@ -1767,26 +1783,12 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     && call.name != "update_plan"
                     && requires_recorded_plan(&call.name)
                 {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: an earlier edit in this tool batch was skipped because the plan had not yet been recorded. No later edit or finish call in this batch ran; retry all requested edits in a new turn now that the plan is available.".into(),
                         true,
                         true,
                     );
-                    continue;
-                }
-                if self.tool_calls >= MAX_TOOL_CALLS {
-                    self.push_result(
-                        call,
-                        "Not run: the tool call limit was reached.".into(),
-                        true,
-                        false,
-                    );
-                    self.note((
-                        "ステップ数の上限に達したため、作業を途中で止めました。",
-                        "Stopped at the step limit before the work was finished.",
-                    ));
-                    terminal = Some(Terminal::Partial);
                     continue;
                 }
                 self.tool_calls += 1;
@@ -1811,7 +1813,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 if audio_analysis_blocked_in_batch
                     && (call.name == "finish" || project_changing_tool(&call.name))
                 {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: an earlier project edit in this batch was skipped pending audio analysis. No later edit or finish ran; retry every skipped edit in a new turn after the required measurement.".into(),
                         true,
@@ -1850,7 +1852,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 {
                     if !self.preference_repair_sent {
                         self.preference_repair_sent = true;
-                        self.push_result(
+                        self.record_result(
                             call,
                             "A preference-capture request is not complete until remember_preference creates a candidate from the user's exact words. Record the candidate if possible; otherwise ask_user. Do not edit the project.".into(),
                             false,
@@ -1911,7 +1913,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     && call.arguments.get("outcome").and_then(Value::as_str) != Some("no_change")
                 {
                     self.edit_repairs += 1;
-                    self.push_result(
+                    self.record_result(
                         call,
                         "No edit or Draft exists yet. Use an edit tool before finishing, or ask the user only if a required detail is genuinely missing.".into(),
                         false,
@@ -1922,6 +1924,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 terminal = self.dispatch_visible(call).await;
             }
+            let terminal = terminal.or_else(|| self.tool_failure_terminal());
             if audio_analysis_blocked_in_batch && terminal.is_none() {
                 if self.audio_analysis_satisfied {
                     self.audio_analysis_repair_sent = true;
@@ -2063,7 +2066,33 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             .push_str(if self.japanese { japanese } else { english });
     }
 
+    fn tool_failure_terminal(&mut self) -> Option<Terminal> {
+        if self.consecutive_tool_failures < MAX_CONSECUTIVE_TOOL_FAILURES {
+            return None;
+        }
+        self.note((
+            "ツールの呼び出しが8回続けて失敗したため、作業を止めました。続け方を指示してください。",
+            "I stopped after eight consecutive tool calls failed. Please advise how to continue.",
+        ));
+        self.trace.event(
+            "tool_failure_streak",
+            json!({"count": self.consecutive_tool_failures}),
+        );
+        Some(Terminal::NeedsInput)
+    }
+
     fn push_result(&mut self, call: &ToolCall, text: String, is_error: bool, protect: bool) {
+        self.consecutive_tool_failures = if is_error {
+            self.consecutive_tool_failures + 1
+        } else {
+            0
+        };
+        self.record_result(call, text, is_error, protect);
+    }
+
+    // Protocol results for calls skipped after stopping or awaiting a repair
+    // do not constitute tool failures or successes.
+    fn record_result(&mut self, call: &ToolCall, text: String, is_error: bool, protect: bool) {
         let (_, shown) = self
             .observations
             .record(&call.name, text, is_error || protect);
@@ -2078,8 +2107,28 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     /// Runs one call. Returns a terminal when the call ends the run.
     async fn dispatch(&mut self, call: &ToolCall) -> Option<Terminal> {
         let started = Instant::now();
-        let key = (call.name.clone(), call.arguments.to_string());
-        if !matches!(call.name.as_str(), "finish" | "ask_user" | "measure_mix")
+        let mut arguments = call.arguments.clone();
+        arguments.sort_all_objects();
+        let key = (call.name.clone(), arguments.to_string());
+        let after_active_poll = std::mem::take(&mut self.last_dispatch_was_active_poll);
+        let report_while_waiting = after_active_poll && call.name == "update_plan";
+        let revision_before_dispatch = self.facade.revision().ok();
+        if self.cycle_revision != revision_before_dispatch {
+            self.success_cycle.clear();
+            self.last_call = None;
+            self.cycle_revision = revision_before_dispatch;
+        }
+        let waiting = self.waiting_polls.remove(&key);
+        if let Some(next_poll) = waiting {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Some(Terminal::Cancelled),
+                _ = tokio::time::sleep_until(next_poll) => {},
+            }
+        }
+        if waiting.is_none()
+            && !report_while_waiting
+            && !matches!(call.name.as_str(), "finish" | "ask_user" | "measure_mix")
             && let Some((name, arguments, observation, repeats)) = self.last_call.as_mut()
             && *name == key.0
             && *arguments == key.1
@@ -2115,10 +2164,11 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let inspected_revision_before = project_state_inspection_tool(&call.name)
             .then(|| self.facade.revision().ok())
             .flatten();
-        let revision_before_dispatch = self.facade.revision().ok();
         let analysis_revision_before = self.audio_analysis_revision;
         let guard_revision_before = self.no_change_guard_revision;
         let previous_edits = self.edits.len();
+        let plan_before = (call.name == "update_plan").then(|| self.plan.clone());
+        let summary_before = report_while_waiting.then(|| self.plan_summary.clone());
         let outcome = self.execute(call).await;
         if matches!(
             call.name.as_str(),
@@ -2199,6 +2249,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             return Some(terminal);
         }
         if is_error {
+            self.success_cycle.clear();
             self.last_call = None;
             let entry = self
                 .failures
@@ -2231,9 +2282,66 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             }
             return None;
         }
+        if outcome_value(&outcome).is_some_and(|value| active_job_poll(&call.name, value)) {
+            // Unchanged progress is expected while a worker runs. Rate-limit each
+            // job without hiding failures or terminal statuses from the model.
+            self.waiting_polls.insert(
+                key,
+                tokio::time::Instant::now() + Duration::from_millis(250),
+            );
+            self.last_dispatch_was_active_poll = true;
+            self.push_result(call, text, false, protect);
+            return None;
+        }
+        let revision_after = self.facade.revision().ok();
+        // A plan report immediately after a live poll is also waiting if it
+        // changed neither the steps nor the summary. Preserve the cycle window
+        // so interleaving polls cannot hide a separate non-waiting cycle.
+        if summary_before.as_ref() == Some(&self.plan_summary)
+            && plan_before.as_ref() == Some(&self.plan)
+            && revision_before_dispatch == revision_after
+        {
+            self.push_result(call, text, false, protect);
+            return None;
+        }
+        // Compare the full observation, not its truncated display.
+        let result_hash = blake3::hash(text.as_bytes());
+        let novel_result = self.seen_results.insert(result_hash);
+        let progressed = novel_result
+            || revision_before_dispatch != revision_after
+            || plan_before.is_some_and(|before| {
+                before != self.plan && self.seen_plans.insert(self.plan.clone())
+            })
+            || self.edits.len() != previous_edits;
+        self.cycle_revision = revision_after;
+        if progressed {
+            self.success_cycle.clear();
+        } else {
+            if self.success_cycle.len() == 12 {
+                self.success_cycle.pop_front();
+            }
+            self.success_cycle.push_back((
+                key.0.clone(),
+                blake3::hash(key.1.as_bytes()),
+                result_hash,
+            ));
+        }
         self.push_result(call, text, false, protect);
         let observation = self.observations.len();
         self.last_call = Some((key.0, key.1, observation, 1));
+        let len = self.success_cycle.len();
+        if let Some(period) = (1..=4).find(|&period| {
+            len >= 3 * period
+                && (len - 3 * period..len - period)
+                    .all(|i| self.success_cycle[i] == self.success_cycle[i + period])
+        }) {
+            self.trace.event("repeat_cycle", json!({"period": period}));
+            self.note((
+                "進展のない操作を繰り返したため、作業を止めました。続け方を指示してください。",
+                "The Partner kept repeating a sequence without progress, so the work stopped. Please advise how to continue.",
+            ));
+            return Some(Terminal::NeedsInput);
+        }
         None
     }
 
@@ -2927,7 +3035,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     }
 
     /// The one path every edit takes: scope check, then stage into the Draft
-    /// or commit through the run's API (its Undo group). A destructive change
+    /// or commit through the run's API (its Undo group). An irreversible change
     /// becomes a separate Draft that waits for the user's approval.
     async fn apply_edit(&mut self, batch: float_core::Batch, edit: PendingEdit) -> Outcome {
         let (created_tracks, created_clips) = created_ids(&batch);
@@ -3043,12 +3151,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     .or(self.no_change_guard_revision);
                 Outcome::Protected(save_failed_result(&label, &error))
             }
-            Err(error)
-                if error.code() == float_tools::ToolErrorCode::PermissionDenied
-                    || error.code() == float_tools::ToolErrorCode::ConfirmationRequired =>
-            {
-                // The policy refused to commit this content directly (for
-                // example a destructive command); the user decides instead.
+            Err(error) if error.code() == float_tools::ToolErrorCode::ConfirmationRequired => {
                 self.request_approval(batch, edit).await
             }
             Err(error) => {
@@ -3064,39 +3167,31 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         if batch.commands.is_empty() {
             return Outcome::Error("The change needs approval but could not be prepared.".into());
         }
-        let value = match serde_json::to_value(&batch) {
-            Ok(value) => value,
-            Err(error) => return Outcome::Error(error.to_string()),
+        let Some(revision) = edit.base_revision else {
+            self.failed_edit_attempts += 1;
+            return Outcome::Error(
+                "The change needs approval, but its target revision is unavailable.".into(),
+            );
         };
-        match self
-            .call_api(
-                "propose_commands",
-                json!({"batch": value, "expected_revision": edit.base_revision}),
-            )
-            .await
-        {
+        let api = Arc::clone(&self.api);
+        let proposal = tokio::task::spawn_blocking(move || {
+            api.propose_commands_requiring_confirmation(batch, revision)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(float_tools::ToolError::new(
+                float_tools::ToolErrorCode::Internal,
+                "Partner proposal worker failed",
+            ))
+        });
+        match proposal {
             Ok(result) => {
-                let id = result
-                    .get("draft_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let base = result.get("base_revision").and_then(Value::as_u64);
-                if let (Some(expected), Some(base)) = (edit.base_revision, base)
-                    && expected != base
-                {
-                    let _ = self.call_api("reject_draft", json!({"draft_id": id})).await;
-                    self.failed_edit_attempts += 1;
-                    return Outcome::Error(format!(
-                        "The project changed while {} was being prepared. Nothing was stored; read the current state and try again.",
-                        edit.tool
-                    ));
-                }
+                let id = result.draft_id.to_string();
                 self.approvals.push((id.clone(), edit.summary.clone()));
                 Outcome::Protected(json!({
                     "outcome": "needs_user_approval",
                     "draft_id": id,
-                    "text": format!("{} replaces or removes existing material, so it was not applied. It is saved as a Draft for the user to review and adopt. Do not try to apply it another way; continue with other work or finish and tell the user it awaits approval.", edit.summary),
+                    "text": format!("{} cannot be fully undone, so it was not applied. It is saved as a Draft for the user to review and adopt. Do not try to apply it another way; continue with other work or finish and tell the user it awaits approval.", edit.summary),
                     "warnings": edit.warnings,
                 }))
             }
@@ -4389,82 +4484,17 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         self.settle.export_pending = false;
     }
 
-    /// Undo steps needed to return to the state before this run, and how
-    /// many other edits those steps would also revert. One Undo reverts one
-    /// group (or one ungrouped entry), newest first.
-    async fn undo_steps(&self) -> Option<UndoSteps> {
-        let history = self.call_api("get_history", json!({"n": 100})).await.ok()?;
-        let entries = history
-            .get("entries")
-            .and_then(Value::as_array)
-            .or_else(|| history.as_array())?;
-        // The first entry this run committed must be within the listed
-        // history; otherwise the count is unknown and nothing is promised.
-        // A commit without a known history entry (an import, a save failure)
-        // makes the first commit of the run unknowable: promise nothing.
-        if self.edits.iter().any(|edit| edit.entry_id.is_none()) {
-            return None;
-        }
-        if let Some(first) = self.edits.iter().filter_map(|edit| edit.entry_id).min()
-            && !entries
-                .iter()
-                .any(|entry| entry.get("history_entry_id").and_then(Value::as_u64) == Some(first))
-        {
-            return None;
-        }
-        Some(count_undo_steps(entries, &self.run_id.to_string())).filter(|steps| steps.steps > 0)
-    }
-
-    async fn finish(
-        mut self,
-        terminal: Terminal,
-        route: RoutePlan,
-    ) -> Result<ChatAiResult, String> {
-        let (draft_id, base_revision) = match self.mode {
-            Mode::Draft => (self.draft.draft_id, Some(self.start_revision)),
-            Mode::Direct => (
-                None,
-                self.current_project().await.map(|(_, revision)| revision),
-            ),
-        };
-        if self.mode == Mode::Draft && draft_id.is_some() {
-            self.note((
-                "変更はDraftにまとめました。内容を確認して採用してください。",
-                "The changes are in one Draft; review and adopt it when ready.",
-            ));
-        }
-        let undo = if self.mode == Mode::Direct && !self.edits.is_empty() {
-            self.undo_steps().await
-        } else {
-            None
-        };
-        match undo {
-            Some(UndoSteps {
-                steps: 1,
-                others: 0,
-            }) => self.note((
-                "この依頼の変更は、Undo1回で取り消せます。",
-                "One Undo reverts all changes from this request.",
-            )),
-            Some(UndoSteps { steps, others }) => {
-                let japanese = format!(
-                    "この依頼の前に戻すにはUndoが{steps}回必要で、その間に入った他の編集{others}件も戻ります。"
-                );
-                let english = format!(
-                    "Returning to the state before this request takes {steps} Undo steps and also reverts {others} other edit(s) made in between."
-                );
-                self.note((&japanese, &english));
-            }
-            None => {}
-        }
-        if terminal == Terminal::Partial && !self.edits.is_empty() {
-            let count = self.edits.len();
-            let done_steps = self
-                .plan
-                .iter()
-                .filter(|(_, status)| status == "done")
-                .count();
-            let total_steps = self.plan.len();
+    fn append_handoff(&mut self) {
+        let total_steps = self.plan.len();
+        let remaining = self
+            .plan
+            .iter()
+            .filter(|(_, status)| status != "done")
+            .map(|(text, _)| format!("- {text}"))
+            .collect::<Vec<_>>();
+        let done_steps = total_steps - remaining.len();
+        let count = self.edits.len();
+        if count > 0 {
             let items = self
                 .edits
                 .iter()
@@ -4490,15 +4520,111 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             } else {
                 String::new()
             };
-            if self.japanese {
-                self.text.push_str(&format!(
-                    "\n\nここまでに適用した編集（{count}件）{progress_line}:\n{items}{more}"
-                ));
+            let title = match (self.mode, self.japanese, self.draft.draft_id.is_some()) {
+                (Mode::Direct, true, _) => format!("ここまでに適用した編集（{count}件）"),
+                (Mode::Direct, false, _) => format!("Edits applied before stopping ({count})"),
+                (Mode::Draft, true, true) => format!("提案に含めた変更（本体は未変更、{count}件）"),
+                (Mode::Draft, false, true) => {
+                    format!("Proposed changes (project unchanged) ({count})")
+                }
+                (Mode::Draft, true, false) => {
+                    format!("提案に保存できなかった変更（本体は未変更、{count}件）")
+                }
+                (Mode::Draft, false, false) => {
+                    format!("Changes not saved to a proposal (project unchanged) ({count})")
+                }
+            };
+            self.text
+                .push_str(&format!("\n\n{title}{progress_line}:\n{items}{more}"));
+        } else if total_steps > 0 {
+            self.note((
+                &format!("計画 {done_steps}/{total_steps} ステップ完了。"),
+                &format!("{done_steps}/{total_steps} plan steps completed."),
+            ));
+        }
+        if !remaining.is_empty() {
+            self.text.push_str(if self.japanese {
+                "\n\n未完了の計画ステップ:\n"
             } else {
-                self.text.push_str(&format!(
-                    "\n\nEdits applied before stopping ({count}){progress_line}:\n{items}{more}"
-                ));
+                "\n\nRemaining plan steps:\n"
+            });
+            self.text.push_str(&remaining.join("\n"));
+        }
+    }
+
+    /// Undo steps needed to return to the state before this run, and how
+    /// many other edits those steps would also revert. One Undo reverts one
+    /// group (or one ungrouped entry), newest first.
+    fn undo_steps(&self) -> Option<UndoSteps> {
+        let snapshot = self.facade.retained_history_snapshot().ok()?;
+        let mut expected = self
+            .edits
+            .iter()
+            .map(|edit| edit.entry_id)
+            .collect::<Option<HashSet<_>>>()?;
+        let history = snapshot.history().iter().rev();
+        for entry in history.clone() {
+            if entry
+                .undo_group()
+                .is_some_and(|group| group.id == self.run_id)
+            {
+                expected.remove(&entry.id().get());
             }
+        }
+        if !expected.is_empty() {
+            return None;
+        }
+        let steps = count_undo_steps(
+            history.map(|entry| entry.undo_group().map(|group| group.id)),
+            self.run_id,
+        );
+        (steps.steps > 0).then_some(steps)
+    }
+
+    async fn finish(
+        mut self,
+        terminal: Terminal,
+        route: RoutePlan,
+    ) -> Result<ChatAiResult, String> {
+        let (draft_id, base_revision) = match self.mode {
+            Mode::Draft => (self.draft.draft_id, Some(self.start_revision)),
+            Mode::Direct => (
+                None,
+                self.current_project().await.map(|(_, revision)| revision),
+            ),
+        };
+        if self.mode == Mode::Draft && draft_id.is_some() {
+            self.note((
+                "変更はDraftにまとめました。内容を確認して採用してください。",
+                "The changes are in one Draft; review and adopt it when ready.",
+            ));
+        }
+        let undo = if self.mode == Mode::Direct && !self.edits.is_empty() {
+            self.undo_steps()
+        } else {
+            None
+        };
+        match undo {
+            Some(UndoSteps {
+                steps: 1,
+                others: 0,
+            }) => self.note((
+                "この依頼の変更は、Undo1回で取り消せます。",
+                "One Undo reverts all changes from this request.",
+            )),
+            Some(UndoSteps { steps, others }) => {
+                let japanese = format!(
+                    "この依頼の前に戻すにはUndoが{steps}回必要で、その間に入った他の編集{others}件も戻ります。"
+                );
+                let english = format!(
+                    "Returning to the state before this request takes {steps} Undo steps and also reverts {others} other edit(s) made in between."
+                );
+                self.note((&japanese, &english));
+            }
+            None => {}
+        }
+        if matches!(terminal, Terminal::Partial | Terminal::NeedsInput) {
+            self.append_handoff();
         }
         if let Some(verification) = &self.verification {
             let summary = verification_summary(verification, self.japanese);
@@ -4550,7 +4676,9 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 });
             }
         }
-        let undo_group = undo.map(|_| self.run_id);
+        let undo_group = undo
+            .filter(|undo| undo.steps == 1 && undo.others == 0)
+            .map(|_| self.run_id);
         self.artifacts.push(AiPlanArtifact {
             stage: "partner_run".into(),
             status: format!("{terminal:?}").to_lowercase(),
@@ -4693,37 +4821,29 @@ struct UndoSteps {
 }
 
 /// Counts Undo steps over history entries listed newest first.
-fn count_undo_steps(entries: &[Value], run_id: &str) -> UndoSteps {
-    let group = |entry: &Value| {
-        entry
-            .pointer("/undo_group/id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let Some(oldest) = entries
-        .iter()
-        .rposition(|entry| group(entry).as_deref() == Some(run_id))
-    else {
-        return UndoSteps {
-            steps: 0,
-            others: 0,
-        };
-    };
+fn count_undo_steps<T: Copy + Eq>(
+    entries: impl Iterator<Item = Option<T>>,
+    run_id: T,
+) -> UndoSteps {
     let mut steps = 0;
     let mut others = 0;
-    let mut previous: Option<Option<String>> = None;
-    for entry in &entries[..=oldest] {
-        let current = group(entry);
-        let same_group = current.is_some() && previous.as_ref() == Some(&current);
-        if !same_group {
+    let mut previous = None;
+    let mut result = UndoSteps {
+        steps: 0,
+        others: 0,
+    };
+    for current in entries {
+        if current.is_none() || current != previous {
             steps += 1;
         }
-        if current.as_deref() != Some(run_id) {
+        if current == Some(run_id) {
+            result = UndoSteps { steps, others };
+        } else {
             others += 1;
         }
-        previous = Some(current);
+        previous = current;
     }
-    UndoSteps { steps, others }
+    result
 }
 
 /// Whether a failed call had already committed (only saving failed).
@@ -5183,6 +5303,24 @@ fn reported_true_peak(detail: &str) -> Option<f64> {
         numeric.parse::<f64>().ok()
     })?;
     Some(value)
+}
+
+fn active_job_poll(name: &str, value: &Value) -> bool {
+    match name {
+        "get_plugin_sound_capture_status" => {
+            value.get("cancelled").and_then(Value::as_bool) != Some(true)
+                && (value.get("active").and_then(Value::as_bool) == Some(true)
+                    || value
+                        .get("pending")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|count| count > 0))
+        }
+        "get_import_status" | "get_export_status" => matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("pending" | "running" | "active")
+        ),
+        _ => false,
+    }
 }
 
 fn outcome_value(outcome: &Outcome) -> Option<&Value> {

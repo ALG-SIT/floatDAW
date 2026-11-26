@@ -797,6 +797,35 @@ impl From<()> for DesktopError {
     }
 }
 
+/// Machine-readable approval requirement for a structural edit or history move.
+#[derive(Clone, Debug, Serialize)]
+pub struct EditConfirmationDetails {
+    code: &'static str,
+    /// Display labels for outgoing plug-ins whose live state is unavailable.
+    pub unavailable_plugins: Vec<String>,
+}
+
+impl DesktopError {
+    pub(crate) fn edit_confirmation(&self) -> Option<EditConfirmationDetails> {
+        if let Self::Service(EngineServiceThreadError::Service(
+            float_engine::EngineServiceError::Command(
+                float_core::CommandError::ConfirmationRequired {
+                    unavailable_plugins,
+                    ..
+                },
+            ),
+        )) = self
+        {
+            Some(EditConfirmationDetails {
+                code: "confirmation_required",
+                unavailable_plugins: unavailable_plugins.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// Desktop façade failures converted to controlled IPC strings.
 #[derive(Debug, Error)]
 pub enum DesktopError {
@@ -2570,6 +2599,13 @@ impl DesktopFacade {
         self.tool_api.draft_store().subscribe()
     }
 
+    /// Gives the internal harness the untruncated session history; public tools retain their cap.
+    pub(crate) fn retained_history_snapshot(
+        &self,
+    ) -> Result<float_engine::EngineSnapshot, DesktopError> {
+        Ok(self.service.snapshot()?)
+    }
+
     /// Returns the committed project and its revision from one atomic snapshot.
     pub(crate) fn project_snapshot(&self) -> Result<(Project, ProjectRevision), DesktopError> {
         let snapshot = self.service.snapshot()?;
@@ -2630,7 +2666,10 @@ impl DesktopFacade {
         if batch_is_destructive(&batch) {
             return Err(DesktopError::Service(
                 float_engine::EngineServiceError::Command(
-                    float_core::CommandError::ConfirmationRequired { kind: None },
+                    float_core::CommandError::ConfirmationRequired {
+                        kind: None,
+                        unavailable_plugins: Vec::new(),
+                    },
                 )
                 .into(),
             ));
@@ -2730,8 +2769,7 @@ impl DesktopFacade {
     }
 
     /// Applies the editor's atomic move/paste plus automatic overlap cleanup.
-    /// The narrow command allowlist prevents this confirmed path from becoming a
-    /// general-purpose destructive WebView capability; normal history is the audit log.
+    /// The narrow command allowlist restricts this endpoint to arrangement edits.
     pub fn apply_internal_arrangement_batch(
         &self,
         batch: Batch,
@@ -2753,10 +2791,9 @@ impl DesktopFacade {
         if !has_primary || !allowed {
             return Err(DesktopError::NotDestructive);
         }
-        let result = self.service.apply_batch(
-            batch,
-            user_context(PermissionLevel::ExecuteDestructiveRequiresConfirm, true),
-        )?;
+        let result = self
+            .service
+            .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
         Ok(CommitView::from(result))
     }
 
@@ -2779,45 +2816,44 @@ impl DesktopFacade {
         &self,
         batch: Batch,
         confirmed: bool,
+        base_revision: u64,
     ) -> Result<CommitView, DesktopError> {
         self.apply_confirmed_destructive_with_metadata(
             batch,
             confirmed,
             ActionSource::Ui,
             None,
-            None,
+            base_revision,
         )
     }
 
-    /// Applies a confirmed destructive batch with source and snapshot audit metadata.
+    /// Applies a confirmed destructive batch with source and mandatory snapshot audit metadata.
     pub fn apply_confirmed_destructive_with_metadata(
         &self,
         batch: Batch,
         confirmed: bool,
         source: ActionSource,
         action_id: Option<ActionId>,
-        base_revision: Option<u64>,
+        base_revision: u64,
     ) -> Result<CommitView, DesktopError> {
-        if !batch_is_destructive(&batch) {
-            return Err(DesktopError::NotDestructive);
-        }
         let mut context = user_context(
             PermissionLevel::ExecuteDestructiveRequiresConfirm,
             confirmed,
         )
-        .with_source(source);
+        .with_source(source)
+        .with_confirmation_target_only();
         if let Some(action_id) = action_id {
             context = context.with_action_id(action_id);
         }
-        let result = if let Some(base_revision) = base_revision {
-            self.service.apply_batch_at_revision(
-                batch,
-                ProjectRevision::new(base_revision),
-                context,
-            )?
-        } else {
-            self.service.apply_batch(batch, context)?
-        };
+        let result = self
+            .service
+            .apply_batch_at_revision(batch, ProjectRevision::new(base_revision), context)
+            .map_err(|error| match error {
+                EngineServiceThreadError::Service(
+                    float_engine::EngineServiceError::NoConfirmationTarget,
+                ) => DesktopError::NotDestructive,
+                other => other.into(),
+            })?;
         Ok(CommitView::from(result))
     }
 
@@ -3656,6 +3692,14 @@ impl DesktopFacade {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_sound_capture_active_for_test(&self, active: bool) {
+        self.sound_capture
+            .as_ref()
+            .unwrap()
+            .set_active_for_test(active);
+    }
+
     pub(crate) fn plugin_sound_capture_status(&self) -> serde_json::Value {
         self.sound_capture.as_ref().map_or_else(
             || serde_json::json!({"enabled":false}),
@@ -4280,7 +4324,7 @@ impl DesktopFacade {
         })
     }
 
-    /// Returns whether a pending draft requires native confirmation.
+    /// Returns whether a pending draft needs explicit approval for automation.
     pub fn draft_requires_confirmation(&self, draft_id: Uuid) -> Result<bool, DesktopError> {
         self.list_drafts()?
             .into_iter()

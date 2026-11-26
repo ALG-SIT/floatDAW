@@ -592,28 +592,11 @@ mod tests {
         assert_eq!(commit_res.revision, 1);
         assert_eq!(service.snapshot().unwrap().project().tracks().len(), 1);
 
-        // e) Undo restores state
-        let denied = service.undo(
-            float_core::CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 100),
-            true,
-        );
-        assert!(matches!(
-            denied,
-            Err(float_engine::EngineServiceThreadError::Service(
-                float_engine::EngineServiceError::Command(
-                    float_core::CommandError::DestructiveNotAllowed
-                )
-            ))
-        ));
-        assert_eq!(service.snapshot().unwrap().revision().get(), 1);
-        assert_eq!(service.snapshot().unwrap().project().tracks().len(), 1);
+        // e) ExecuteSafe Undo removes the newly created track without approval.
         let undo_res = service
             .undo(
-                float_core::CommandPolicy::for_level(
-                    PermissionLevel::ExecuteDestructiveRequiresConfirm,
-                    100,
-                ),
-                true,
+                float_core::CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 100),
+                false,
             )
             .unwrap();
         assert_eq!(undo_res.revision().get(), 2);

@@ -23,6 +23,21 @@ describe("remote destructive approval", () => {
     delete window.__TAURI_INTERNALS__;
   });
 
+  it("approves state loss only when the adopted card displayed the warning", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await window.__TAURI_INTERNALS__!.invoke("adopt_draft", { draftId: "draft-a", acknowledgedWarning: true });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ draft_id: "draft-a", approve: true });
+  });
+
+  it("does not approve state loss from an unwarned or stale card", async () => {
+    await window.__TAURI_INTERNALS__!.invoke("adopt_draft", { draftId: "draft-a", acknowledgedWarning: false });
+    await window.__TAURI_INTERNALS__!.invoke("adopt_draft", { draftId: "draft-b" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ draft_id: "draft-a", approve: false });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ draft_id: "draft-b", approve: false });
+  });
+
   it("cancels without any network request", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const result = await window.__TAURI_INTERNALS__!.invoke("confirm_destructive", original());

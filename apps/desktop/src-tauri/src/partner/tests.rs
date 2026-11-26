@@ -1177,6 +1177,86 @@ fn compacts_old_history_and_continues_with_latest_request() {
 }
 
 #[test]
+fn partner_compaction_keeps_working_after_four_summaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut responses = (0..30)
+        .map(|index| {
+            let mut response = calls(vec![scripted_read(index)]).unwrap();
+            response.text = "A detailed analysis observation. ".repeat(350);
+            Ok(response)
+        })
+        .collect::<Vec<_>>();
+    responses.push(finish("The full analysis is finished."));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("The full analysis is finished.")
+    );
+    assert!(provider.summary_requests.lock().unwrap().len() >= 5);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_compaction_stops_after_two_insufficient_summaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let measured_turn = |index| {
+        let mut response = calls(vec![scripted_read(index)]).unwrap();
+        response.text = "Detailed observation. ".repeat(375);
+        // Each summary removes old observations but the measured estimate
+        // remains in the band between the compaction trigger and hard limit.
+        response.telemetry = Some(crate::ai_provider::AiGenerationTelemetry {
+            input_tokens: Some(19_000),
+            ..Default::default()
+        });
+        Ok(response)
+    };
+    let provider = ScriptedProvider::new(vec![
+        measured_turn(0),
+        measured_turn(1),
+        finish("unexpected"),
+    ]);
+    let messages = [
+        ("user", "Original goal".into()),
+        ("assistant", "Previous observation. ".repeat(150)),
+        ("user", "Inspect the project".into()),
+    ]
+    .into_iter()
+    .map(|(role, content)| AiChatRole {
+        role: role.into(),
+        content,
+    })
+    .collect();
+    let result =
+        run_scripted_messages_with_route(&booted.facade, &provider, messages, read_only_route());
+    assert_eq!(
+        run_artifact(&result).status,
+        "failed",
+        "{}",
+        result.response.text
+    );
+    assert!(result.response.text.contains("Summarizing twice"));
+    assert_eq!(provider.summary_requests.lock().unwrap().len(), 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn incomplete_summary_with_text_does_not_replace_history() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -2328,6 +2408,731 @@ fn public_verification_preserves_preexisting_clipping_and_stale_measurements() {
     assert!(english.contains("superseded by another edit"));
 }
 
+fn scripted_read(index: usize) -> (&'static str, Value) {
+    ("find_tools", json!({"query": format!("zznomatch{index}")}))
+}
+
+#[test]
+fn review_partner_stops_repeated_successful_plan_search_cycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let plan = json!({"steps": [{"text":"Write drums", "status":"in_progress"}]});
+    let mut responses = (0..5)
+        .flat_map(|_| {
+            [
+                call("update_plan", plan.clone()),
+                call("find_tools", json!({"query":"zznomatch"})),
+            ]
+        })
+        .collect::<Vec<_>>();
+    responses.push(call(
+        "ask_user",
+        json!({"question":"The loop was not stopped."}),
+    ));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(&booted.facade, &provider, "Write drums", edit_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(
+        result.response.text.contains("repeating"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("The loop was not stopped."));
+    assert_eq!(provider.requests.lock().unwrap().len(), 8);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review2_partner_can_poll_unchanged_running_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted.facade.set_sound_capture_active_for_test(true);
+    let facade = booted.facade.clone();
+    let mut responses = vec![call(
+        "find_tools",
+        json!({"query":"get_plugin_sound_capture_status"}),
+    )];
+    responses.extend((0..7).map(|_| call("get_plugin_sound_capture_status", json!({}))));
+    responses.push(call(
+        "ask_user",
+        json!({"question":"Capture finished. What next?"}),
+    ));
+    let provider = ScriptedProvider::new(responses).before_request(7, move || {
+        facade.set_sound_capture_active_for_test(false);
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Check the sound capture",
+        edit_route(),
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("Capture finished. What next?"),
+        "{}",
+        result.response.text
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 9, "{}", result.response.text);
+    for (index, (_, messages)) in requests.iter().enumerate().skip(2) {
+        let result = messages
+            .iter()
+            .rev()
+            .find_map(|msg| match msg {
+                HarnessMessage::ToolResult {
+                    name,
+                    content,
+                    is_error: false,
+                    ..
+                } if name == "get_plugin_sound_capture_status" => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            result.contains(if index == 8 {
+                "\"active\":false"
+            } else {
+                "\"active\":true"
+            }),
+            "{result}"
+        );
+    }
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review3_partner_can_report_same_plan_between_active_polls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    booted.facade.set_sound_capture_active_for_test(true);
+    let facade = booted.facade.clone();
+    let mut responses = vec![call(
+        "find_tools",
+        json!({"query":"get_plugin_sound_capture_status"}),
+    )];
+    let plan = json!({"steps":[{"text":"Wait for sound capture", "status":"in_progress"}]});
+    responses.extend((0..6).flat_map(|_| {
+        [
+            call("update_plan", plan.clone()),
+            call("get_plugin_sound_capture_status", json!({})),
+        ]
+    }));
+    responses.push(call(
+        "ask_user",
+        json!({"question":"Capture finished. What next?"}),
+    ));
+    let provider = ScriptedProvider::new(responses).before_request(12, move || {
+        facade.set_sound_capture_active_for_test(false);
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Check the sound capture",
+        edit_route(),
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("Capture finished. What next?"),
+        "{}",
+        result.response.text
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 14);
+    for index in (3..14).step_by(2) {
+        assert!(
+            requests[index]
+                .1
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    HarnessMessage::ToolResult {
+                        name,
+                        content,
+                        is_error: false,
+                        ..
+                    } if name == "get_plugin_sound_capture_status" => Some(content),
+                    _ => None,
+                })
+                .unwrap()
+                .contains(if index == 13 {
+                    "\"active\":false"
+                } else {
+                    "\"active\":true"
+                })
+        );
+    }
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+/// Adopting an ordinary (unwarned) Draft is not approval of losing plug-in state:
+/// when the outgoing state cannot be captured at adoption, the Draft must become a
+/// warned proposal instead of silently discarding the state.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+fn review5_adopting_unwarned_draft_does_not_approve_state_loss() {
+    use float_core::{
+        AddTrack, Batch, Command, DeleteTrack, InsertEffect, InstanceId, TrackId, TrackKind,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let project_dir = directory.path().join("d.floatproj");
+    let booted = crate::boot::boot_legacy_fixture(
+        &crate::boot::BootOptions {
+            project_dir: project_dir.clone(),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: directory.path().join("conf"),
+            work_root: directory.path().join("work"),
+            audio: crate::AudioMode::Null,
+            plugin_catalog: None,
+        },
+        &crate::boot::NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+    let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(Batch::new(
+            "Add AU",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Lowpass".into(),
+                }),
+                Command::InsertEffect(InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    // While stopped the proposal is statically safe, so it is stored unwarned.
+    let proposal = booted
+        .facade
+        .propose_ai_batch(Batch::new(
+            "Delete Lowpass",
+            vec![Command::DeleteTrack(DeleteTrack { track })],
+        ))
+        .unwrap();
+    let draft = booted
+        .facade
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == proposal.draft_id)
+        .unwrap();
+    assert!(!draft.destructive);
+    // Playback makes the live AU state unavailable for capture at adoption time.
+    booted
+        .facade
+        .transport_control(crate::TransportAction::Play)
+        .unwrap();
+    let revision = booted.facade.revision().unwrap();
+    let first = booted.facade.adopt_draft(draft.draft_id, true);
+    assert!(
+        first.is_err(),
+        "unwarned adoption must not approve state loss"
+    );
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    assert!(
+        booted
+            .facade
+            .native_plugin_editor(instance)
+            .unwrap()
+            .is_some()
+    );
+    let warned = booted
+        .facade
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.draft_id == draft.draft_id)
+        .expect("the proposal stays available for an informed decision");
+    assert!(
+        warned.destructive,
+        "the proposal now carries the loss warning"
+    );
+    assert!(
+        !warned.loss_plugins.is_empty(),
+        "the card names the plug-in whose state would be lost"
+    );
+    // A click on the card rendered before the warning arrived does not approve it.
+    assert!(booted.facade.adopt_draft(draft.draft_id, false).is_err());
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    // The second click on the warned card is the informed approval.
+    booted.facade.adopt_draft(draft.draft_id, true).unwrap();
+    assert!(booted.facade.revision().unwrap() > revision);
+    booted.runtime.close_session().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+fn review2_dynamic_partner_draft_requires_explicit_automation_adoption() {
+    use crate::automation::{AutomationConfig, AutomationServer, dispatch};
+    use float_core::{AddTrack, Batch, Command, InsertEffect, InstanceId, TrackId, TrackKind};
+    let directory = tempfile::tempdir().unwrap();
+    let project_dir = directory.path().join("d.floatproj");
+    let booted = crate::boot::boot_legacy_fixture(
+        &crate::boot::BootOptions {
+            project_dir: project_dir.clone(),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: directory.path().join("conf"),
+            work_root: directory.path().join("work"),
+            audio: crate::AudioMode::Null,
+            plugin_catalog: None,
+        },
+        &crate::boot::NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+    let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+    booted
+        .facade
+        .apply_batch(Batch::new(
+            "Add AU",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Lowpass".into(),
+                }),
+                Command::InsertEffect(InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    assert!(
+        booted
+            .facade
+            .native_plugin_editor(instance)
+            .unwrap()
+            .is_some()
+    );
+    booted
+        .facade
+        .transport_control(crate::TransportAction::Play)
+        .unwrap();
+    let revision = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"raw command schema"})),
+        call(
+            "edit_commands",
+            json!({"label":"Delete Lowpass","commands":[{"kind":"delete_track","payload":{"track":track}}]}),
+        ),
+        finish("Awaiting approval."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Delete the Lowpass track",
+        edit_route(),
+    );
+    let drafts = booted.facade.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 1, "{}", result.response.text);
+    let draft = &drafts[0];
+    assert!(
+        draft.destructive,
+        "the engine refused to remove the running AU without confirmation"
+    );
+    assert_eq!(draft.base_revision, revision);
+    let runtime = Arc::new(booted.runtime);
+    let server = AutomationServer::start(
+        runtime.clone(),
+        Default::default(),
+        AutomationConfig {
+            dir: project_dir.join(".floatdaw"),
+            http_port: Some(0),
+            project_dir,
+            config_dir: directory.path().join("conf"),
+            mirror_sink: None,
+            app_handle: None,
+        },
+    )
+    .unwrap();
+    let ctx = server.context();
+    assert!(dispatch(&ctx, "adopt_draft", &json!({"draft_id":draft.draft_id})).is_err());
+    assert_eq!(booted.facade.revision().unwrap(), revision);
+    assert_eq!(
+        booted.facade.list_drafts().unwrap()[0].status,
+        float_tools::DraftStatus::Pending
+    );
+    dispatch(
+        &ctx,
+        "adopt_draft",
+        &json!({"draft_id":draft.draft_id,"approve":true}),
+    )
+    .unwrap();
+    assert_eq!(booted.facade.revision().unwrap(), revision + 1);
+    assert!(project_snapshot(&booted.facade).track(track).is_none());
+    drop(server);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn review2_partner_stops_plan_status_oscillation() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut responses = (0..6)
+        .flat_map(|_| {
+            ["pending", "in_progress"].map(|status| {
+                call(
+                    "update_plan",
+                    json!({"steps":[{"text":"Write drums", "status":status}]}),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    responses.push(call(
+        "ask_user",
+        json!({"question":"The loop was not stopped."}),
+    ));
+    let scripted_count = responses.len();
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(&booted.facade, &provider, "Write drums", edit_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(
+        result.response.text.contains("repeating"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("The loop was not stopped."));
+    assert!(provider.requests.lock().unwrap().len() < scripted_count);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review_partner_cycle_with_adjacent_duplicates_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let plan = json!({"steps": [{"text":"Write drums", "status":"in_progress"}]});
+    let mut responses = (0..5)
+        .flat_map(|_| {
+            [
+                call("update_plan", plan.clone()),
+                call("update_plan", plan.clone()),
+                call("find_tools", json!({"query":"zznomatch"})),
+            ]
+        })
+        .collect::<Vec<_>>();
+    responses.push(call(
+        "ask_user",
+        json!({"question":"The loop was not stopped."}),
+    ));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(&booted.facade, &provider, "Write drums", edit_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(
+        result.response.text.contains("repeating"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("The loop was not stopped."));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review_partner_card_undo_uses_full_retained_history() {
+    for interleaved in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY}),
+            )
+            .unwrap();
+        let before = booted.facade.query_state().unwrap();
+        let track = before
+            .tracks
+            .iter()
+            .find(|track| track.name == "Keys")
+            .unwrap();
+        let before_gain = track.gain_db;
+        let original_track = track.track_id;
+        let mut responses = (0..101)
+            .collect::<Vec<_>>()
+            .chunks(10)
+            .map(|batch| {
+                calls(
+                    batch
+                        .iter()
+                        .map(|i| {
+                            (
+                                "set_track_mix",
+                                json!({"track":"Keys", "gain_db": f64::from(*i) * 0.125 - 30.0}),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        responses.push(finish("Applied the track changes."));
+        let facade = booted.facade.clone();
+        let provider = ScriptedProvider::new(responses).before_request(5, move || {
+            if interleaved {
+                facade
+                    .apply_batch(float_core::Batch::new(
+                        "Human edit",
+                        vec![float_core::Command::AddTrack(float_core::AddTrack {
+                            id: float_core::TrackId::from_uuid(uuid::Uuid::new_v4()),
+                            kind: float_core::TrackKind::Audio,
+                            name: "Unrelated".into(),
+                        })],
+                    ))
+                    .unwrap();
+            }
+        });
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Adjust the Keys level",
+            edit_route(),
+        );
+        let artifact = run_artifact(&result);
+        assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 101);
+        if interleaved {
+            assert_eq!(artifact.content["undo_steps"], 3);
+            assert!(artifact.content["undo_group"].is_null());
+        } else {
+            assert_eq!(artifact.status, "completed", "{}", result.response.text);
+            assert_eq!(artifact.content["undo_steps"], 1);
+            let id = artifact.content["undo_group"]
+                .as_str()
+                .expect("card has an Undo group");
+            let history = booted
+                .facade
+                .agent_call("get_history".into(), json!({"n": 100}))
+                .unwrap();
+            assert_eq!(history["entries"][0]["undo_group"]["id"], id);
+            booted.facade.undo(false).unwrap();
+            let after = booted.facade.query_state().unwrap();
+            assert_eq!(
+                after
+                    .tracks
+                    .iter()
+                    .find(|track| track.track_id == original_track)
+                    .unwrap()
+                    .gain_db,
+                before_gain
+            );
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn review_partner_plan_repair_ignores_skipped_sibling_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let part = json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY});
+    let mut early = vec![("create_midi_part", part.clone()); 8];
+    early.push((
+        "update_plan",
+        json!({"steps":[{"text":"Write Keys", "status":"in_progress"}]}),
+    ));
+    let provider = ScriptedProvider::new(vec![
+        calls(early),
+        call("create_midi_part", part),
+        finish("Wrote Keys."),
+    ]);
+    let before = booted.facade.revision().unwrap();
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Tell me your plan, then write keys",
+        edit_route_with_plan(),
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before + 1);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review_partner_draft_handoff_does_not_claim_applied_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY}),
+        ),
+        call(
+            "ask_user",
+            json!({"question":"Which reference should I use?"}),
+        ),
+    ]);
+    let before = booted.facade.revision().unwrap();
+    let result = run_scripted_with_route(&booted.facade, &provider, "Draft keys", draft_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    assert!(result.draft_id.is_some());
+    assert!(
+        result
+            .response
+            .text
+            .contains("Proposed changes (project unchanged)"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("Edits applied"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_finishes_after_more_than_forty_model_and_eighty_tool_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut responses = (0..41)
+        .map(|turn| calls(vec![scripted_read(turn * 2), scripted_read(turn * 2 + 1)]))
+        .collect::<Vec<_>>();
+    responses.push(finish("Finished the long read-only analysis."));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["model_calls"], 42);
+    assert_eq!(artifact.content["tool_calls"], 83);
+    assert!(
+        result
+            .response
+            .text
+            .contains("Finished the long read-only analysis.")
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(
+        requests.last().unwrap().1.last(),
+        Some(HarnessMessage::User { content })
+            if content.contains("Context used: about ") && !content.contains("model calls left")
+    ));
+    assert!(requests.iter().all(|(_, messages)| {
+        !messages
+            .iter()
+            .any(|message| matches!(message, HarnessMessage::ToolResult { is_error: true, .. }))
+    }));
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_executes_calls_in_a_batch_past_the_old_tool_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut batch = (0..81).map(scripted_read).collect::<Vec<_>>();
+    batch.push(("finish", json!({"message": "The whole batch ran."})));
+    let provider = ScriptedProvider::new(vec![calls(batch)]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["model_calls"], 1);
+    assert_eq!(artifact.content["tool_calls"], 82);
+    assert!(result.response.text.contains("The whole batch ran."));
+    booted.runtime.close_session().unwrap();
+}
+
+fn scripted_failure(index: usize) -> (&'static str, Value) {
+    ("read_observation", json!({"id": 1000 + index}))
+}
+
+#[test]
+fn partner_run_stops_at_eight_consecutive_distinct_tool_failures() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    for tail in [vec![], vec![scripted_read(0)]] {
+        let mut last_batch = vec![("ask_user", json!({"question": ""}))];
+        last_batch.extend(tail);
+        let provider = ScriptedProvider::new(vec![
+            calls((0..7).map(scripted_failure).collect()),
+            calls(last_batch),
+            finish("Should not reach this model turn."),
+        ]);
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Inspect the project",
+            read_only_route(),
+        );
+        let artifact = run_artifact(&result);
+        assert_eq!(artifact.status, "needsinput", "{}", result.response.text);
+        assert_eq!(artifact.content["model_calls"], 2);
+        assert_eq!(artifact.content["tool_calls"], 8);
+        assert!(
+            result
+                .response
+                .text
+                .contains("eight consecutive tool calls failed")
+        );
+        assert!(
+            result
+                .response
+                .text
+                .contains("Please advise how to continue.")
+        );
+        let requests = provider.requests.lock().unwrap();
+        for id in 1000..1007 {
+            assert!(requests[1].1.iter().any(|message| matches!(
+                message, HarnessMessage::ToolResult { content, is_error: true, .. }
+                    if content.contains(&format!("No observation obs#{id}."))
+            )));
+        }
+    }
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_resets_consecutive_failures_on_one_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        calls((0..7).map(scripted_failure).collect()),
+        calls(vec![scripted_read(0)]),
+        calls((7..14).map(scripted_failure).collect()),
+        finish("Recovered after the errors."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["tool_calls"], 16);
+    assert!(result.response.text.contains("Recovered after the errors."));
+    booted.runtime.close_session().unwrap();
+}
+
 #[test]
 fn the_same_failing_call_three_times_stops_and_asks_the_user() {
     let directory = tempfile::tempdir().unwrap();
@@ -2930,66 +3735,89 @@ fn live_lm_studio_partner_reads_and_finishes_without_editing() {
 }
 
 #[test]
-fn replacing_an_instrument_waits_as_a_draft_for_the_users_approval() {
+fn replacing_an_existing_instrument_commits_in_the_runs_undo_group() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({
+                "name": "Keys", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY,
+            }),
+        )
+        .unwrap();
+    let read_keys = || {
+        booted
+            .facade
+            .query_state()
+            .unwrap()
+            .tracks
+            .into_iter()
+            .find(|track| track.name == "Keys")
+            .unwrap()
+    };
+    let before = read_keys();
+    assert_eq!(before.effects[0].plugin_id().id, "float.synth");
     let provider = ScriptedProvider::new(vec![
         call(
-            "create_midi_part",
-            json!({"name": "Keys", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY}),
-        ),
-        call(
             "set_instrument",
-            json!({"track": "Keys", "instrument": "Float Sampler"}),
+            json!({"track": "Keys", "instrument": "Float Piano"}),
         ),
-        finish("Switched the instrument."),
+        call("set_track_mix", json!({"track": "Keys", "gain_db": -3.0})),
+        finish("Switched the instrument and adjusted the gain."),
     ]);
     let result = run_scripted(
         &booted.facade,
         &provider,
-        "Make a keys part and use the sampler",
+        "Change the existing Keys part to piano and set its gain to -3 dB",
         None,
         CancellationToken::new(),
     );
     let artifact = run_artifact(&result);
-    assert_eq!(artifact.status, "needsinput", "{}", result.response.text);
-    let approvals = artifact.content["approvals"].as_array().unwrap();
-    assert_eq!(approvals.len(), 1);
-    // The committed track still uses the original instrument.
-    let state = booted.facade.query_state().unwrap();
-    let keys = state
-        .tracks
-        .iter()
-        .find(|track| track.name == "Keys")
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["mode"], "direct");
+    assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 2);
+    assert!(artifact.content["approvals"].as_array().unwrap().is_empty());
+    assert!(result.draft_id.is_none());
+    assert!(booted.facade.list_drafts().unwrap().is_empty());
+    assert_eq!(artifact.content["undo_steps"], 1);
+    let undo_group = &artifact.content["undo_group"];
+    assert!(undo_group.is_string());
+    let history = booted
+        .facade
+        .agent_call("get_history".into(), json!({"n": 2}))
         .unwrap();
-    assert!(serde_json::to_string(keys).unwrap().contains("float.synth"));
+    for entry in history["entries"].as_array().unwrap() {
+        assert_eq!(&entry["undo_group"]["id"], undo_group);
+    }
+    let after = read_keys();
+    assert_eq!(after.effects[0].plugin_id().id, "float.piano");
+    assert_eq!(after.gain_db, float_core::Db::new(-3.0).unwrap());
+    assert_eq!(after.clips, before.clips);
+    booted.facade.undo(false).unwrap();
+    let undone = read_keys();
+    assert_eq!(undone.effects, before.effects);
+    assert_eq!(undone.gain_db, before.gain_db);
+    booted.facade.redo(false).unwrap();
+    assert_eq!(read_keys().effects, after.effects);
     booted.runtime.close_session().unwrap();
 }
 
 #[test]
 fn undo_steps_count_presses_and_other_edits_in_between() {
     let run = "run";
-    let entry = |group: Option<&str>| match group {
-        Some(id) => json!({"undo_group": {"id": id, "label": "x"}}),
-        None => json!({"undo_group": null}),
-    };
     // Newest first: run, run, GUI edit, run, older user edit.
-    let entries = [
-        entry(Some(run)),
-        entry(Some(run)),
-        entry(None),
-        entry(Some(run)),
-        entry(None),
-    ];
+    let entries = [Some(run), Some(run), None, Some(run), None];
     assert_eq!(
-        count_undo_steps(&entries, run),
+        count_undo_steps(entries.into_iter(), run),
         UndoSteps {
             steps: 3,
             others: 1
         }
     );
     assert_eq!(
-        count_undo_steps(&[entry(Some(run)), entry(None)], run),
+        count_undo_steps([Some(run), None].into_iter(), run),
         UndoSteps {
             steps: 1,
             others: 0
@@ -2997,13 +3825,13 @@ fn undo_steps_count_presses_and_other_edits_in_between() {
     );
     // A GUI edit after the run must be undone first.
     assert_eq!(
-        count_undo_steps(&[entry(None), entry(Some(run))], run),
+        count_undo_steps([None, Some(run)].into_iter(), run),
         UndoSteps {
             steps: 2,
             others: 1
         }
     );
-    assert_eq!(count_undo_steps(&[entry(None)], run).steps, 0);
+    assert_eq!(count_undo_steps([None].into_iter(), run).steps, 0);
 }
 
 #[test]
@@ -4281,11 +5109,28 @@ fn draft_raw_lead_note_deletion_is_measured_alone_while_bass_remains_audible() {
 }
 
 #[test]
-fn deleting_selected_bus_with_incoming_sends_waits_for_approval_without_committing() {
+fn deleting_selected_bus_with_incoming_sends_commits_and_undo_restores_routes() {
     use float_core::{Batch, Command, Db, UpsertSend};
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
-    let bass = add_midi_track(&booted.facade, "Bass");
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({
+                "name": "Bass", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY,
+            }),
+        )
+        .unwrap();
+    let bass = booted
+        .facade
+        .query_state()
+        .unwrap()
+        .tracks
+        .into_iter()
+        .find(|track| track.name == "Bass")
+        .unwrap()
+        .track_id;
     let hall = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
     booted
         .facade
@@ -4321,7 +5166,7 @@ fn deleting_selected_bus_with_incoming_sends_waits_for_approval_without_committi
             "edit_commands",
             json!({"label": "Delete Hall", "commands": [{"kind": "delete_track", "payload": {"track": hall}}]}),
         ),
-        finish("The Hall bus is ready to remove."),
+        finish("Removed the Hall bus."),
     ]);
     let result = run_scoped(
         &booted.facade,
@@ -4332,18 +5177,24 @@ fn deleting_selected_bus_with_incoming_sends_waits_for_approval_without_committi
         Some(hall.as_uuid().to_string()),
     );
     let after = booted.facade.query_state().unwrap();
-    assert_eq!(after.revision, revision);
-    assert_eq!(after.tracks.len(), before.tracks.len());
+    assert_eq!(after.revision, revision + 1);
+    assert_eq!(after.tracks.len(), before.tracks.len() - 1);
+    assert!(after.sends.is_empty());
     let artifact = run_artifact(&result);
     assert_eq!(
         artifact.status,
-        "needsinput",
+        "completed",
         "response={} artifact={} requests={:?}",
         result.response.text,
         artifact.content,
         provider.requests.lock().unwrap()
     );
-    assert_eq!(artifact.content["approvals"].as_array().unwrap().len(), 1);
+    assert!(artifact.content["approvals"].as_array().unwrap().is_empty());
+    assert!(result.draft_id.is_none());
+    booted.facade.undo(false).unwrap();
+    let undone = booted.facade.query_state().unwrap();
+    assert_eq!(undone.tracks, before.tracks);
+    assert_eq!(undone.sends, before.sends);
     booted.runtime.close_session().unwrap();
 }
 
@@ -5658,6 +6509,53 @@ fn partial_runs_report_applied_edits_and_plan_progress_in_reply() {
         "{}",
         result.response.text
     );
+    assert!(
+        result
+            .response
+            .text
+            .contains("未完了の計画ステップ:\n- マスタリングを行う")
+    );
+    assert!(!result.response.text.contains("ドラムを作成する"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_needing_input_reports_remaining_plan_without_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "update_plan",
+            json!({"steps": [
+                {"text": "Inspect the arrangement", "status": "done"},
+                {"text": "Review the bridge", "status": "in_progress"},
+                {"text": "Check the ending", "status": "pending"},
+                {"text": "Compare the references", "status": "blocked"}
+            ]}),
+        ),
+        call(
+            "ask_user",
+            json!({"question": "Which reference should I use?"}),
+        ),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Review the arrangement",
+        RoutePlan {
+            response_language: "en".into(),
+            ..read_only_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    let text = result.response.text;
+    assert!(text.contains("Which reference should I use?"));
+    assert!(text.contains("1/4 plan steps completed"));
+    assert!(text.contains(
+        "Remaining plan steps:\n- Review the bridge\n- Check the ending\n- Compare the references"
+    ));
+    assert!(!text.contains("Inspect the arrangement"));
+    assert!(!text.contains("Edits applied before stopping"));
     booted.runtime.close_session().unwrap();
 }
 

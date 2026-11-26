@@ -316,6 +316,50 @@ impl HistoryEntry {
         self.undo_group.as_ref()
     }
 
+    pub(crate) fn rebase_departure_plugin_state_ref(
+        &mut self,
+        undo: bool,
+        instance: InstanceId,
+        identity: &PluginStateIdentity,
+        new_hash: &str,
+        clear_parameter_overrides: bool,
+    ) {
+        let UndoStrategy::Snapshot { before, after } = &mut self.undo_strategy else {
+            return;
+        };
+        let outgoing = if undo { after } else { before };
+        // The other entry at this cursor may have captured a newer blob or
+        // cleared older parameter overrides. Match placement, not either of
+        // those mutable values, when updating this particular endpoint.
+        let matches = |effect: &crate::EffectInstance| {
+            effect.id() == instance
+                && effect.plugin_id() == &identity.plugin_id
+                && effect.stable_slot_id() == identity.stable_slot_id
+        };
+        let Some(track) = outgoing
+            .0
+            .tracks()
+            .iter()
+            .position(|track| track.chain().iter().any(matches))
+        else {
+            return;
+        };
+        let effect = outgoing.0.tracks_mut()[track]
+            .chain_mut()
+            .iter_mut()
+            .find(|effect| matches(effect))
+            .expect("outgoing placement was found");
+        effect.set_state_ref(StateBlobRef {
+            hash: new_hash.to_owned(),
+        });
+        effect.clear_params();
+        if !clear_parameter_overrides {
+            for (parameter, value) in &identity.params {
+                effect.set_param(parameter.clone(), *value);
+            }
+        }
+    }
+
     pub(crate) fn rebase_plugin_state_ref(
         &mut self,
         instance: InstanceId,

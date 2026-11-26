@@ -1,4 +1,4 @@
-//! Actual frontend batches use the existing destructive apply_batch façade.
+//! Actual frontend batches use the ordinary apply_batch façade.
 use float_core::*;
 use float_desktop::{BackendStatusView, DesktopFacade};
 use float_engine::{EngineService, EngineServiceThread, PlaybackMedia};
@@ -9,7 +9,7 @@ use uuid::Uuid;
 mod support;
 
 #[test]
-fn frontend_removal_requires_confirmation_and_preserves_survivors_in_desktop() {
+fn frontend_removal_applies_at_revision_and_preserves_survivors_in_desktop() {
     let data: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../crates/float-core/tests/fixtures/retain_frontend_commands.json"
     ))
@@ -38,25 +38,14 @@ fn frontend_removal_requires_confirmation_and_preserves_survivors_in_desktop() {
             Arc::new(Mutex::new(BackendStatusView::default())),
         );
         let batch: Batch = serde_json::from_value(data[key].clone()).unwrap();
-        assert!(facade.apply_batch(batch.clone()).is_err());
-        assert!(
-            facade
-                .apply_confirmed_destructive(batch.clone(), false)
-                .is_err()
-        );
-        assert!(
-            facade
-                .apply_confirmed_destructive_with_metadata(
-                    batch.clone(),
-                    true,
-                    ActionSource::Ui,
-                    None,
-                    Some(99),
-                )
-                .is_err()
-        );
+        let error = facade
+            .apply_batch_with_metadata(batch.clone(), ActionSource::Ui, None, Some(99))
+            .unwrap_err();
+        assert!(error.to_string().contains("revision"), "{error:?}");
         assert_eq!(service.snapshot().unwrap().project(), &before);
-        facade.apply_confirmed_destructive(batch, true).unwrap();
+        facade
+            .apply_batch_with_metadata(batch, ActionSource::Ui, None, Some(0))
+            .unwrap();
         let after = service.snapshot().unwrap().project().clone();
         let removed =
             InstanceId::from_uuid(Uuid::from_u128(if key == "deletion" { 11 } else { 10 }));
@@ -75,9 +64,9 @@ fn frontend_removal_requires_confirmation_and_preserves_survivors_in_desktop() {
             .cloned()
             .collect();
         assert_eq!(actual, survivors);
-        facade.undo(true).unwrap();
+        facade.undo(false).unwrap();
         assert_eq!(service.snapshot().unwrap().project(), &before);
-        facade.redo(true).unwrap();
+        facade.redo(false).unwrap();
         assert_eq!(service.snapshot().unwrap().project(), &after);
         service.shutdown_shared().unwrap();
     }

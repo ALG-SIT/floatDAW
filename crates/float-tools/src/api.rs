@@ -183,6 +183,8 @@ struct StoredDraft {
     plan: Vec<AiPlanStep>,
     strength: f32,
     failure_reason: Option<String>,
+    /// Plug-ins whose live state this proposal cannot preserve (shown on the card).
+    loss_plugins: Vec<String>,
 }
 
 struct SemanticRuntime {
@@ -260,6 +262,7 @@ impl DraftStore {
                 scope_summary: summarize_plan_scope(&draft.diff),
                 strength: draft.strength,
                 failure_reason: draft.failure_reason.clone(),
+                loss_plugins: draft.loss_plugins.clone(),
             })
             .collect();
         drafts.sort_by_key(|draft| draft.draft_id);
@@ -2422,7 +2425,7 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, None)
+        self.propose_commands_inner(batch, intent_ref, None, false)
     }
 
     /// Proposes a batch only if the compiled draft is rooted at the observed revision.
@@ -2432,7 +2435,18 @@ impl ToolApi {
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: u64,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, Some(expected_revision))
+        self.propose_commands_inner(batch, intent_ref, Some(expected_revision), false)
+    }
+
+    /// Records a proposal rejected by the live service as requiring confirmation.
+    /// This in-process Partner path is not exposed as a model or external tool;
+    /// recording the decision requirement does not grant approval.
+    pub fn propose_commands_requiring_confirmation(
+        &self,
+        batch: Batch,
+        expected_revision: u64,
+    ) -> ToolResult<ProposalResult> {
+        self.propose_commands_inner(batch, None, Some(expected_revision), true)
     }
 
     fn propose_commands_inner(
@@ -2440,6 +2454,7 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: Option<u64>,
+        requires_confirmation: bool,
     ) -> ToolResult<ProposalResult> {
         let context =
             float_core::ApplyContext::propose(self.actor(), now_timestamp(), self.policy.clone())
@@ -2453,8 +2468,7 @@ impl ToolApi {
             None => self.service.propose_batch(batch.clone(), context),
         }
         .map_err(map_service_thread_error)?;
-        let destructive = batch_is_destructive(&batch)
-            || draft.structured_diff().impact().destructive_effects() > 0;
+        let destructive = requires_confirmation || batch_is_destructive(&batch);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
         let plan = plan_for_batch(&batch, draft.structured_diff());
@@ -2480,6 +2494,7 @@ impl ToolApi {
                 plan,
                 strength: 1.0,
                 failure_reason: None,
+                loss_plugins: Vec::new(),
             },
         )?;
         Ok(ProposalResult {
@@ -2872,8 +2887,7 @@ impl ToolApi {
             )
             .map_err(map_service_thread_error)?;
 
-        let destructive = batch_is_destructive(&batch_delta)
-            || draft.structured_diff().impact().destructive_effects() > 0;
+        let destructive = batch_is_destructive(&batch_delta);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
 
@@ -2931,6 +2945,7 @@ impl ToolApi {
                 plan: plan_for_batch(&batch_delta, draft.structured_diff()),
                 strength: 1.0,
                 failure_reason: None,
+                loss_plugins: Vec::new(),
             },
         )?;
 
@@ -3175,11 +3190,15 @@ impl ToolApi {
         if draft.destructive && !confirmed {
             return Err(ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
-                "The destructive proposal was not confirmed by the native UI.",
+                "The irreversible proposal was not explicitly approved.",
             )
             .with_detail("draft_id", json!(draft_id)));
         }
-        let policy_level = if draft.destructive {
+        // Adopting an unwarned proposal accepts the edit, not a loss the card never
+        // showed. Only a warned proposal's adoption approves losing plug-in state; a
+        // loss discovered at adoption turns the proposal into a warned one below.
+        let confirmed = confirmed && draft.destructive;
+        let policy_level = if confirmed {
             PermissionLevel::ExecuteDestructiveRequiresConfirm
         } else {
             PermissionLevel::ExecuteSafe
@@ -3239,6 +3258,30 @@ impl ToolApi {
             Err(error) => {
                 let mapped = map_service_thread_error(error);
                 let outdated = mapped.code() == ToolErrorCode::StaleDraft;
+                if !confirmed && mapped.code() == ToolErrorCode::ConfirmationRequired {
+                    // Keep the proposal and show the loss on its card; the next
+                    // adoption of the warned card is the informed approval.
+                    if let Ok(mut store) = self.drafts.lock()
+                        && let Some(stored) = store.get_mut(&draft_id)
+                    {
+                        stored.destructive = true;
+                        stored.execution_status = AiExecutionStatus::PreviewAvailable;
+                        stored.loss_plugins = mapped
+                            .details()
+                            .get("unavailable_plugins")
+                            .and_then(Value::as_array)
+                            .map(|names| {
+                                names
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    self.drafts.notify();
+                    return Err(mapped);
+                }
                 if let Ok(mut store) = self.drafts.lock()
                     && let Some(stored) = store.get_mut(&draft_id)
                 {
@@ -3957,7 +4000,7 @@ pub struct DiffSummary {
     pub change_count: usize,
     /// Number of materially affected entities.
     pub affected_entities: usize,
-    /// Number of destructive effects.
+    /// Legacy count of selected removal effects; not the total removals or an approval criterion.
     pub destructive_effects: usize,
     /// Ordered semantic operations.
     pub operations: Vec<DiffOperation>,
@@ -3985,7 +4028,7 @@ pub struct DraftView {
     pub label: String,
     /// Revision used to validate the proposal.
     pub base_revision: u64,
-    /// Whether native confirmation is required before adoption.
+    /// Whether this proposal cannot be fully reversed by CommandBus Undo.
     pub destructive: bool,
     /// Complete proposed structured change.
     pub diff: StructuredDiff,
@@ -4028,6 +4071,9 @@ pub struct DraftView {
     /// Controlled failure detail when lifecycle or execution failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Plug-ins whose live state this proposal cannot preserve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loss_plugins: Vec<String>,
 }
 
 /// One editable AI plan item, mapped to one command in the stored batch.
@@ -5894,7 +5940,7 @@ fn map_command_error(error: CommandError) -> ToolError {
             "The connection policy does not allow destructive execution.",
         )
         .with_hint("Use propose_commands and wait for a trusted UI confirmation flow."),
-        CommandError::ConfirmationRequired { kind } => {
+        CommandError::ConfirmationRequired { kind, unavailable_plugins } => {
             let mut result = ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
                 "The operation requires trusted UI confirmation.",
@@ -5902,6 +5948,9 @@ fn map_command_error(error: CommandError) -> ToolError {
             .with_hint("Use the future Float DAW UI confirmation flow.");
             if let Some(kind) = kind {
                 result = result.with_detail("command_kind", json!(kind));
+            }
+            if !unavailable_plugins.is_empty() {
+                result = result.with_detail("unavailable_plugins", json!(unavailable_plugins));
             }
             result
         }

@@ -314,6 +314,8 @@ pub enum CommandError {
     ConfirmationRequired {
         /// Command kind that triggered confirmation, if command-based.
         kind: Option<CommandKind>,
+        /// Affected plug-ins whose outgoing live state could not be preserved.
+        unavailable_plugins: Vec<String>,
     },
     /// The command count exceeded the policy budget.
     #[error("batch size {actual} exceeds maximum {maximum}")]
@@ -725,9 +727,9 @@ pub enum CommandAvailability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionClass {
-    /// Non-destructive edit under normal Phase 0 semantics.
+    /// Project edit that CommandBus Undo can fully reverse.
     Safe,
-    /// Deletion or replacement that requires elevated policy.
+    /// Operation that CommandBus Undo cannot fully reverse.
     Destructive,
 }
 
@@ -756,29 +758,95 @@ impl CommandCapability {
     }
 }
 
-/// v3 §3.3: returns the current command capability for one command kind.
+/// Returns the current command capability for one command kind.
+///
+/// Destructive means CommandBus Undo cannot fully restore the prior state.
+/// All current commands are reversible project edits, including removals.
 pub fn command_capability(kind: CommandKind) -> CommandCapability {
-    let availability = CommandAvailability::Available;
+    use CommandKind::*;
     let permission_class = match kind {
-        CommandKind::DeleteTrack
-        | CommandKind::UngroupTracks
-        | CommandKind::DeleteClip
-        | CommandKind::DeleteMarker
-        | CommandKind::DeleteTempoChange
-        | CommandKind::DeleteMeterChange
-        | CommandKind::ReplacePluginChain
-        | CommandKind::RemoveEffect
-        | CommandKind::ClearAutomation
-        | CommandKind::DeleteAutomationPoint
-        | CommandKind::RemoveSend
-        | CommandKind::DeleteChord
-        | CommandKind::ReplaceChords
-        | CommandKind::DeleteKeySignature => PermissionClass::Destructive,
-        _ => PermissionClass::Safe,
+        AddMediaAsset
+        | SetMediaStorage
+        | AddTrack
+        | CreateTrackGroup
+        | UngroupTracks
+        | SetTrackGroupCollapsed
+        | DuplicateTracks
+        | ReorderTrack
+        | DeleteTrack
+        | RenameTrack
+        | SetTrackParam
+        | AddClip
+        | MoveClip
+        | SplitClip
+        | TrimClip
+        | SetFade
+        | SetCrossfade
+        | SetClipGain
+        | SetClipTimebase
+        | DeleteClip
+        | SetTempo
+        | SetLoopRegion
+        | AddTempoChange
+        | MoveTempoChange
+        | SetTempoChangeBpm
+        | DeleteTempoChange
+        | SetTimeSignature
+        | AddMeterChange
+        | MoveMeterChange
+        | SetMeterChangeValue
+        | DeleteMeterChange
+        | SetClipStretch
+        | SetClipPitch
+        | SetClipLoop
+        | AddNotes
+        | DeleteNotes
+        | MoveNotes
+        | ResizeNotes
+        | SetNoteVelocity
+        | AddMidiEvents
+        | DeleteMidiEvents
+        | MoveMidiEvents
+        | SetMidiEventValue
+        | InsertEffect
+        | RemoveEffect
+        | SetEffectParam
+        | SetEffectEnabled
+        | SetPluginMedia
+        | LoadPluginPreset
+        | ReplacePluginChain
+        | ReorderPluginChain
+        | AddAutomationPoint
+        | UpdateAutomationPoint
+        | DeleteAutomationPoint
+        | SetAutomationCurve
+        | ClearAutomation
+        | UpsertSend
+        | RemoveSend
+        | SetCreativeIntent
+        | SetCreativeIntentVector
+        | DuplicateClip
+        | SetClipMuted
+        | SetClipColor
+        | AddMarker
+        | MoveMarker
+        | RenameMarker
+        | DeleteMarker
+        | QuantizeNotes
+        | TransposeNotes
+        | HumanizeNotes
+        | LegatoNotes
+        | SetClipReversed
+        | UpsertChord
+        | DeleteChord
+        | ReplaceChords
+        | UpsertKeySignature
+        | DeleteKeySignature
+        | ConformNotes => PermissionClass::Safe,
     };
     CommandCapability {
         kind,
-        availability,
+        availability: CommandAvailability::Available,
         permission_class,
     }
 }
@@ -888,7 +956,7 @@ pub struct SetMediaStorage {
     pub original_ref: Option<String>,
 }
 
-/// v2 §3.2: destructive track deletion.
+/// v2 §3.2: removes a track from the project.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeleteTrack {
     /// Track to delete.
@@ -1022,7 +1090,7 @@ pub struct SetClipTimebase {
     pub timebase: TimeBase,
 }
 
-/// v2 §3.2: destructive clip deletion.
+/// v2 §3.2: removes a clip from the project.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeleteClip {
     /// Clip to delete.
@@ -2084,10 +2152,11 @@ pub struct DiffChange {
     pub quantize_error_samples: Option<i64>,
 }
 
-/// v3 §4: policy-visible size and destructive effect summary.
+/// v3 §4: policy-visible size and informational removal summary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffImpact {
     affected_entities: usize,
+    /// Removed entities (including trims to zero length); not an approval input.
     destructive_effects: usize,
 }
 
@@ -2097,7 +2166,8 @@ impl DiffImpact {
         self.affected_entities
     }
 
-    /// Returns result-level destructive effects, including zero-length trims.
+    /// Returns the number of removed entities, including trims to zero length.
+    /// This informational count does not determine permissions or confirmation.
     pub const fn destructive_effects(self) -> usize {
         self.destructive_effects
     }

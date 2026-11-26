@@ -82,15 +82,9 @@ fn groups_are_atomic_and_undoable() {
     .unwrap();
     let collapsed = bus.project().clone();
     let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 32);
-    bus.undo(&policy, true).unwrap();
+    bus.undo(&policy, false).unwrap();
     assert!(bus.project().mixer().sends().is_empty());
-    bus.redo(&policy, true).unwrap();
-    assert_eq!(bus.project(), &collapsed);
-    let ungroup = Batch::new(
-        "ungroup",
-        vec![Command::UngroupTracks(UngroupTracks { bus: id(3) })],
-    );
-    assert!(bus.apply_batch(ungroup, context()).is_err());
+    bus.redo(&policy, false).unwrap();
     assert_eq!(bus.project(), &collapsed);
     assert!(
         bus.apply_batch(
@@ -98,7 +92,7 @@ fn groups_are_atomic_and_undoable() {
                 "delete member",
                 vec![Command::DeleteTrack(DeleteTrack { track: id(1) })]
             ),
-            context().with_confirmation(true)
+            context()
         )
         .is_err()
     );
@@ -107,19 +101,19 @@ fn groups_are_atomic_and_undoable() {
             "ungroup",
             vec![Command::UngroupTracks(UngroupTracks { bus: id(3) })],
         ),
-        context().with_confirmation(true),
+        context(),
     )
     .unwrap();
     assert!(bus.project().track_groups().is_empty());
     assert!(bus.project().track(id(3)).is_none());
     assert!(bus.project().mixer().sends().is_empty());
-    bus.undo(&policy, true).unwrap();
+    bus.undo(&policy, false).unwrap();
     assert_eq!(bus.project(), &collapsed);
-    bus.undo(&policy, true).unwrap();
-    bus.undo(&policy, true).unwrap();
-    bus.undo(&policy, true).unwrap();
+    bus.undo(&policy, false).unwrap();
+    bus.undo(&policy, false).unwrap();
+    bus.undo(&policy, false).unwrap();
     assert_eq!(bus.project(), &initial);
-    bus.redo(&policy, true).unwrap();
+    bus.redo(&policy, false).unwrap();
     assert_eq!(bus.project().track_groups().len(), 1);
 }
 

@@ -46,6 +46,7 @@ fn duplicate_revision_is_strict_and_aliases_accept_identical_values() {
 #[test]
 fn history_decisions_and_revisions_are_strict_without_changing_legacy_omission() {
     assert_eq!(history_move_params(&json!({})).unwrap(), (false, None));
+    assert!(history_move_params(&json!({"approve":true})).is_err());
     assert_eq!(
         history_move_params(&json!({"approve":false,"base_revision":0})).unwrap(),
         (false, Some(0))
@@ -70,13 +71,7 @@ fn history_decisions_and_revisions_are_strict_without_changing_legacy_omission()
     }
     assert_eq!(
         method_params()["confirm_destructive"],
-        json!([
-            "batch",
-            "approve",
-            "source?",
-            "action_id?",
-            "base_revision?"
-        ])
+        json!(["batch", "approve", "source?", "action_id?", "base_revision"])
     );
     for method in ["undo", "redo"] {
         assert!(METHODS.contains(&method));

@@ -1,4 +1,4 @@
-//! RemoveEffect is one destructive typed command in every published tool envelope.
+//! RemoveEffect is one reversible typed command in every published tool envelope.
 use float_core::*;
 use float_tools::{BatchInput, ProposeCommandsInput, command_schema, published_command_schema};
 use schemars::schema_for;
@@ -32,6 +32,6 @@ fn remove_effect_schema_is_published_by_core_tool_and_mcp_envelopes() {
     }
     assert_eq!(
         command_capability(CommandKind::RemoveEffect).permission_class(),
-        PermissionClass::Destructive
+        PermissionClass::Safe
     );
 }

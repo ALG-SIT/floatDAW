@@ -1,3 +1,5 @@
+import { editConfirmationRequired, historyConfirmationCopy, readHistoryConfirmationCopy } from "./editConfirmation";
+import { en } from "./locales/en";
 import type { FloatAutomationApi } from "./automationTypes";
 
 declare global {
@@ -268,7 +270,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
       if ("error" in obj && obj.error) {
         const errObj = obj.error as { message?: string } | string;
         const msg = typeof errObj === "object" && errObj.message ? errObj.message : String(errObj);
-        throw new Error(msg);
+        throw Object.assign(new Error(msg), editConfirmationRequired(errObj));
       }
       if ("result" in obj) {
         return obj.result;
@@ -359,10 +361,17 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           throw new Error("Duplicate tracks requires a valid target revision");
         }
       }
-      let body = JSON.stringify(converted);
+      // The Draft card's Adopt click approves state loss only when that card showed the
+      // warning, just like the native handler. The raw automation RPC still defaults to no.
+      if (cmd === "adopt_draft") {
+        converted.approve = converted.acknowledged_warning === true;
+        delete converted.acknowledged_warning;
+      }
       if (cmd === "undo" || cmd === "redo") {
+        const { confirmation_copy, ...scope } = converted;
+        const copy = readHistoryConfirmationCopy(confirmation_copy) ?? historyConfirmationCopy(cmd, key => en[key]);
         // Snapshot caller data before the read, and never refresh the target after a decision.
-        const original: unknown = JSON.parse(body);
+        const original: unknown = JSON.parse(JSON.stringify(scope));
         if (!original || typeof original !== "object" || Array.isArray(original)) {
           throw new Error("History approval requires an object payload");
         }
@@ -377,11 +386,18 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
         try {
           return await invokeRpc(cmd, unapproved);
         } catch (error) {
-          if (!(error instanceof Error) || !error.message.startsWith("confirmation is required for ")) throw error;
-          if (!browserApproval(`Apply destructive ${cmd}?\nTarget revision: ${revision}\nAction: ${cmd} the history entry at this revision`)) return null;
+          const confirmation = editConfirmationRequired(error);
+          if (!confirmation) throw error;
+          const plugins = confirmation.unavailable_plugins;
+          const reason = plugins.length > 0
+            ? copy.unavailable.replaceAll("{plugins}", () => plugins.join(", "))
+            : copy.generic;
+          const target = copy.revision.replaceAll("{revision}", String(revision));
+          if (!browserApproval(`${copy.title}\n${reason}\n${target}`)) return null;
           return invokeRpc(cmd, approved);
         }
       }
+      let body = JSON.stringify(converted);
       if (cmd === "confirm_destructive") {
         const revision = converted.base_revision;
         if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
@@ -392,8 +408,10 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           throw new Error("Destructive approval requires an exact batch");
         }
         // Serialize before asking: caller mutations during the decision cannot replace its scope.
-        body = JSON.stringify({ ...converted, approve: true });
-        const message = `Apply destructive edit?\nTarget revision: ${revision}\nBatch label: ${JSON.stringify(batch.label)}\nActions:\n${JSON.stringify(batch.commands, null, 2)}`;
+        const { confirmation_reason: confirmationReason, ...scope } = converted;
+        const reason = typeof confirmationReason === "string" ? `\n${confirmationReason}` : "";
+        body = JSON.stringify({ ...scope, approve: true });
+        const message = `Apply destructive edit?${reason}\nTarget revision: ${revision}\nBatch label: ${JSON.stringify(batch.label)}\nActions:\n${JSON.stringify(batch.commands, null, 2)}`;
         if (!browserApproval(message)) return null;
       }
       // A release may be sent while the page closes, so it must outlive it.

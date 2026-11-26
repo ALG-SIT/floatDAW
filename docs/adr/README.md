@@ -80,3 +80,4 @@
 | [ADR-0119: 切断後の解析結果と書き出しartifactの由来を回収する](0119-durable-analysis-jobs-and-export-artifacts.md) | `0119-durable-analysis-jobs-and-export-artifacts.md` |
 | [ADR-0125: コードトラックとキー](0125-chord-track-and-key-signatures.md) | `0125-chord-track-and-key-signatures.md` |
 | [ADR-0126: トラックヘッダーの横フェーダーとダブルクリックによる数値入力](0126-track-header-fader-and-double-click-entry.md) | `0126-track-header-fader-and-double-click-entry.md` |
+| [ADR-0132: Undoで戻せる編集は承認なしで反映する](0132-reversible-edits-need-no-approval.md) | `0132-reversible-edits-need-no-approval.md` |

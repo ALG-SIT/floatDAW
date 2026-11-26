@@ -1300,6 +1300,7 @@ pub struct GraphCompiler {
     /// Shared by clones, so a proposal compile and the commit compile agree.
     foreign_start_failures: Arc<Mutex<ForeignStartFailures>>,
     project_dir: Option<PathBuf>,
+    staged_plugin_states: Option<Arc<HashMap<String, Vec<u8>>>>,
     captured_state_locations: HashMap<(InstanceId, String), PathBuf>,
     captured_effect_bindings: Vec<CapturedEffectBinding>,
     disabled_backends: DisabledPluginBackends,
@@ -1564,6 +1565,7 @@ impl GraphCompiler {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             foreign_start_failures: Arc::default(),
             project_dir: None,
+            staged_plugin_states: None,
             captured_state_locations: HashMap::new(),
             captured_effect_bindings: Vec::new(),
             disabled_backends: DisabledPluginBackends::from_env(),
@@ -1581,6 +1583,7 @@ impl GraphCompiler {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             foreign_start_failures: Arc::default(),
             project_dir: Some(project_dir.into()),
+            staged_plugin_states: None,
             captured_state_locations: HashMap::new(),
             captured_effect_bindings: Vec::new(),
             disabled_backends: DisabledPluginBackends::from_env(),
@@ -1630,6 +1633,14 @@ impl GraphCompiler {
                 None => failures.entries.clear(),
             }
         }
+    }
+
+    pub(crate) fn with_staged_plugin_states(
+        mut self,
+        blobs: Arc<HashMap<String, Vec<u8>>>,
+    ) -> Self {
+        self.staged_plugin_states = Some(blobs);
+        self
     }
 
     pub(crate) fn project_dir(&self) -> Option<&std::path::Path> {
@@ -2397,7 +2408,14 @@ impl GraphCompiler {
                     // that chain would otherwise be constructed and discarded.
                     continue;
                 }
-                let state = if let Some(state_ref) = effect.state_ref() {
+                let state = if let Some(state_ref) = effect.state_ref()
+                    && let Some(bytes) = self
+                        .staged_plugin_states
+                        .as_ref()
+                        .and_then(|blobs| blobs.get(&state_ref.hash))
+                {
+                    Some(bytes.clone())
+                } else if let Some(state_ref) = effect.state_ref() {
                     let captured_dir = matches!(
                         self.profile,
                         CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
@@ -6300,12 +6318,25 @@ impl CompiledGraph {
         instances: Option<&[InstanceId]>,
         transport: Option<&crate::TransportControl>,
     ) -> ExternalPluginStateCapture {
+        self.capture_external_plugin_states_with_deadline(instances, transport, None)
+    }
+
+    pub(crate) fn capture_external_plugin_states_with_deadline(
+        &self,
+        instances: Option<&[InstanceId]>,
+        transport: Option<&crate::TransportControl>,
+        deadline: Option<std::time::Instant>,
+    ) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
         let mut sandbox_boundaries = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
                 if instances.is_some_and(|instances| !instances.contains(&processor.instance_id)) {
+                    continue;
+                }
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    failed_instances.push(processor.instance_id);
                     continue;
                 }
                 let state = match &processor.processor {
@@ -6316,6 +6347,12 @@ impl CompiledGraph {
                             float_plugin_sandbox::PluginHealth::Available
                                 | float_plugin_sandbox::PluginHealth::BypassedUnhealthy
                         ) {
+                            failed_instances.push(processor.instance_id);
+                            continue;
+                        }
+                        // Re-arming a broken receipt can invoke a different long-lived
+                        // control command. A retiring edit instead asks for confirmation.
+                        if deadline.is_some() && chain.has_input_gap() {
                             failed_instances.push(processor.instance_id);
                             continue;
                         }
@@ -6337,11 +6374,19 @@ impl CompiledGraph {
                                 continue;
                             }
                         }
-                        let Some(token) = chain.editor_capture_token_after_settlement() else {
+                        let token = match deadline {
+                            Some(deadline) => chain.editor_capture_token_before(deadline),
+                            None => chain.editor_capture_token_after_settlement(),
+                        };
+                        let Some(token) = token else {
                             failed_instances.push(processor.instance_id);
                             continue;
                         };
-                        match chain.save_state() {
+                        let state = match deadline {
+                            Some(deadline) => chain.save_state_for_edit(deadline),
+                            None => chain.save_state(),
+                        };
+                        match state {
                             Ok(state) if chain.editor_capture_token_is_current(token) => {
                                 sandbox_boundaries.push(CapturedSandboxBoundary {
                                     instance: processor.instance_id,
@@ -6370,7 +6415,11 @@ impl CompiledGraph {
                         }
                     }
                 };
-                states.push((processor.instance_id, state));
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    failed_instances.push(processor.instance_id);
+                } else {
+                    states.push((processor.instance_id, state));
+                }
             }
         }
         ExternalPluginStateCapture {

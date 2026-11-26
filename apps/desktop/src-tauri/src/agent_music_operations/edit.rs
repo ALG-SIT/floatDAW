@@ -16,11 +16,10 @@ use super::{
 use float_core::{
     Actor, AddClip, AddNotes, AddTrack, ApplyBatchResult, ApplyContext, Batch, BeatTick,
     ClipContent, ClipExtent, ClipId, ClipPlacement, Command, CommandBus, CommandImpl,
-    CommandPolicy, Db, DeleteNotes, InsertEffect, InstanceId, LoadPluginPreset, MidiClipContent,
-    Note, Pan, PermissionClass, PermissionLevel, PluginBackendKind, PluginId, Project,
-    ProjectRevision, ReplacePluginChain, SetEffectEnabled, SetEffectParam, SetPluginMedia,
-    SetTrackParam, TRACK_GAIN_MAX_DB, TRACK_GAIN_MIN_DB, Timestamp, TrackId, TrackKind, TrackParam,
-    command_capability,
+    CommandPolicy, Db, DeleteNotes, InsertEffect, InstanceId, MidiClipContent, Note, Pan,
+    PermissionClass, PermissionLevel, PluginBackendKind, PluginId, Project, ProjectRevision,
+    RemoveEffect, SetEffectEnabled, SetEffectParam, SetTrackParam, TRACK_GAIN_MAX_DB,
+    TRACK_GAIN_MIN_DB, Timestamp, TrackId, TrackKind, TrackParam, command_capability,
 };
 use float_tools::{ToolError, ToolErrorCode, ToolResult};
 use serde_json::{Map, Value, json};
@@ -660,156 +659,70 @@ fn set_instrument(
         .chain()
         .iter()
         .position(|e| sounds.is_instrument(e.plugin_id()));
-    let mut warnings = Vec::new();
-    let mut losses: Vec<String> = Vec::new();
+    let instance = InstanceId::from_uuid(Uuid::new_v4());
     let mut created = Map::new();
-    let batch = match current {
-        None => {
-            let instance = InstanceId::from_uuid(Uuid::new_v4());
-            created.insert(
-                "instrument".into(),
-                json!(new_effect_short_id(project, instance.as_uuid())),
-            );
-            created.insert(
-                "instrument_instance_id".into(),
-                json!(instance.as_uuid().to_string()),
-            );
-            created.insert("instance_id".into(), json!(instance.as_uuid().to_string()));
-            Batch::new(
-                format!("Set instrument on \"{}\"", track.name()),
-                vec![Command::InsertEffect(InsertEffect {
-                    track: track.id(),
-                    instance,
-                    plugin_id: entry.id.clone(),
-                    at: 0,
-                })],
-            )
+    created.insert(
+        "instrument".into(),
+        json!(new_effect_short_id(project, instance.as_uuid())),
+    );
+    created.insert(
+        "instrument_instance_id".into(),
+        json!(instance.as_uuid().to_string()),
+    );
+    created.insert("instance_id".into(), json!(instance.as_uuid().to_string()));
+    let mut commands = Vec::new();
+    let mut losses = Vec::new();
+    if let Some(index) = current {
+        let old = &track.chain()[index];
+        if qualified_id(old.plugin_id()) == entry.id {
+            return Err(invalid(
+                "instrument",
+                format!("Track \"{}\" already uses {}.", track.name(), entry.name),
+            ));
         }
-        Some(index) => {
-            if qualified_id(track.chain()[index].plugin_id()) == entry.id {
-                return Err(invalid(
-                    "instrument",
-                    format!("Track \"{}\" already uses {}.", track.name(), entry.name),
+        // Leave every other instance (and its automation/ports) alone. The
+        // CommandBus rejects removal if the old instrument has a routed port.
+        commands.push(Command::RemoveEffect(RemoveEffect {
+            track: track.id(),
+            instance: old.id(),
+        }));
+        losses.push("The previous instrument's settings, saved state and loaded samples are not carried over.".to_owned());
+        for lane in track.automation() {
+            if let float_core::AutomationTarget::Plugin {
+                instance_id,
+                plugin_id,
+                param_id,
+                ..
+            } = lane.target()
+                && *instance_id == old.id()
+            {
+                losses.push(format!(
+                    "Automation of {}.{param_id} is detached from the previous instrument.",
+                    plugin_id.id
                 ));
             }
-            // The chain is rebuilt in place: the new instrument takes the old one's slot and every
-            // other effect keeps its position. Rebuilding gives those effects new instance IDs, so
-            // their settings are written back by a dry run's new IDs.
-            let plugin_ids: Vec<String> = track
-                .chain()
-                .iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    if i == index {
-                        entry.id.clone()
-                    } else {
-                        qualified_id(e.plugin_id())
-                    }
-                })
-                .collect();
-            let replace = Batch::new(
-                "replace chain",
-                vec![Command::ReplacePluginChain(ReplacePluginChain {
-                    track: track.id(),
-                    plugin_ids,
-                })],
-            );
-            let replaced = simulate(project, &replace)?;
-            let new_chain = replaced
-                .track(track.id())
-                .map(|t| t.chain().to_vec())
-                .unwrap_or_default();
-            let mut commands = replace.commands;
-            let mut id_changes = Vec::new();
-            for (i, (old, new)) in track.chain().iter().zip(&new_chain).enumerate() {
-                if i == index {
-                    created.insert(
-                        "instrument".into(),
-                        json!(new_effect_short_id(project, new.id().as_uuid())),
-                    );
-                    created.insert(
-                        "instrument_instance_id".into(),
-                        json!(new.id().as_uuid().to_string()),
-                    );
-                    created.insert("instance_id".into(), json!(new.id().as_uuid().to_string()));
-                    continue;
-                }
-                // The saved plug-in state goes back first so parameter overrides land on top of it.
-                if let Some(state) = old.state_ref() {
-                    commands.push(Command::LoadPluginPreset(LoadPluginPreset {
-                        instance: new.id(),
-                        preset_ref: state.hash.clone(),
-                        clear_parameter_overrides: false,
-                    }));
-                }
-                for (slot, media) in old.media_slots().iter().enumerate() {
-                    if let Some(media) = media {
-                        commands.push(Command::SetPluginMedia(SetPluginMedia {
-                            instance: new.id(),
-                            slot: u32::try_from(slot).unwrap_or(u32::MAX),
-                            media: Some(*media),
-                        }));
-                    }
-                }
-                for (param, value) in old.params() {
-                    commands.push(Command::SetEffectParam(SetEffectParam {
-                        instance: new.id(),
-                        param_id: param.clone(),
-                        value: *value,
-                    }));
-                }
-                if !old.enabled() {
-                    commands.push(Command::SetEffectEnabled(SetEffectEnabled {
-                        instance: new.id(),
-                        enabled: false,
-                    }));
-                }
-                if old.latency_samples() != new.latency_samples() {
-                    losses.push(format!(
-                        "{}: reported latency ({} samples) resets until the plug-in is re-instantiated.",
-                        old.plugin_id().id,
-                        old.latency_samples()
-                    ));
-                }
-                id_changes.push(format!(
-                    "{} -> {}",
-                    effect_short_id(project, old),
-                    new_effect_short_id(project, new.id().as_uuid())
-                ));
-            }
-            losses.push(
-                "The previous instrument's settings, saved state and loaded samples are not carried over."
-                    .to_owned(),
-            );
-            if !id_changes.is_empty() {
-                warnings.push(format!("Effect IDs changed: {}.", id_changes.join(", ")));
-                created.insert("effect_ids".into(), json!(id_changes));
-            }
-            for lane in track.automation() {
-                if let float_core::AutomationTarget::Plugin {
-                    plugin_id,
-                    param_id,
-                    ..
-                } = lane.target()
-                {
-                    losses.push(format!(
-                        "Automation of {}.{param_id} is detached: the chain is rebuilt with new effect instances.",
-                        plugin_id.id
-                    ));
-                }
-            }
-            Batch::new(
-                format!("Replace instrument on \"{}\"", track.name()),
-                commands,
-            )
         }
-    };
+    }
+    commands.push(Command::InsertEffect(InsertEffect {
+        track: track.id(),
+        instance,
+        plugin_id: entry.id.clone(),
+        at: current.unwrap_or(0),
+    }));
+    let batch = Batch::new(
+        format!(
+            "{} instrument on \"{}\"",
+            if current.is_some() { "Replace" } else { "Set" },
+            track.name()
+        ),
+        commands,
+    );
     let summary = format!(
         "{}: instrument set to {}.",
         label_of(project, track),
         entry.name
     );
-    warnings.extend(losses.iter().map(|loss| format!("Lost: {loss}")));
+    let warnings = losses.iter().map(|loss| format!("Lost: {loss}")).collect();
     let mut edit = finish(project, batch, summary, warnings, Vec::new(), created)?;
     edit.losses = losses;
     Ok(edit)

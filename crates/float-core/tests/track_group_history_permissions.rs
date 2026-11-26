@@ -56,7 +56,7 @@ fn assert_unchanged_after_denied_undo(bus: &mut CommandBus, kind: CommandKind) {
     let cursor = bus.history_cursor();
     let history_len = bus.history().len();
     assert!(
-        matches!(bus.undo(&policy(vec![kind]), false), Err(CommandError::ConfirmationRequired { kind: Some(actual) }) if actual == kind)
+        matches!(bus.undo(&policy(vec![kind]), false), Err(CommandError::ConfirmationRequired { kind: Some(actual), .. }) if actual == kind)
     );
     assert_eq!(bus.project(), &before);
     assert_eq!(bus.revision(), revision);
@@ -104,7 +104,7 @@ fn assert_redo_requires(bus: &mut CommandBus, kind: CommandKind) {
     let cursor = bus.history_cursor();
     let history_len = bus.history().len();
     assert!(
-        matches!(bus.redo(&policy(vec![kind]), false), Err(CommandError::ConfirmationRequired { kind: Some(actual) }) if actual == kind)
+        matches!(bus.redo(&policy(vec![kind]), false), Err(CommandError::ConfirmationRequired { kind: Some(actual), .. }) if actual == kind)
     );
     assert_eq!(bus.project(), &before);
     assert_eq!(bus.revision(), revision);

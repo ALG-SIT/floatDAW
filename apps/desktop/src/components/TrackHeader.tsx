@@ -110,13 +110,10 @@ export default function TrackHeader({
   const reorderDrag = useTrackReorderDrag({ trackId: track.track_id, busy, onReorder });
   const [menu, setMenu] = useState(false);
   const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
-  const [confirmUngroup, setConfirmUngroup] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [automationPickerOpen, setAutomationPickerOpen] = useState(false);
   const [automationSearch, setAutomationSearch] = useState("");
   const [automationPickerPosition, setAutomationPickerPosition] = useState({ top: 8, left: 8 });
-  // Lane whose "clear automation" is awaiting an inline confirm (undoable via CommandBus, but destructive enough for two steps).
-  const [clearingLane, setClearingLane] = useState<string | null>(null);
   const isCancellingRef = useRef(false);
   const colorTriggerRef = useRef<HTMLButtonElement>(null);
   const colorPaletteRef = useRef<HTMLDivElement>(null);
@@ -127,7 +124,6 @@ export default function TrackHeader({
   const automationPickerRef = useRef<HTMLDivElement>(null);
   const automationPickerSearchRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { if (!menu) setConfirmUngroup(false); }, [menu]);
 
   useLayoutEffect(() => {
     if (!menu && !pickerOpen) return;
@@ -304,11 +300,6 @@ export default function TrackHeader({
     };
   }, [automationPickerOpen]);
 
-  useEffect(() => {
-    if (!clearingLane) return;
-    const timer = window.setTimeout(() => setClearingLane(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [clearingLane]);
 
   const activeColor = customColor || trackColor(index);
 
@@ -360,7 +351,7 @@ export default function TrackHeader({
     <article
       ref={menuTriggerRef}
       {...reorderDrag}
-      onContextMenu={event => { event.preventDefault(); setMenuPoint({ x: event.clientX, y: event.clientY }); setPickerOpen(false); setConfirmUngroup(false); setMenu(true); }}
+      onContextMenu={event => { event.preventDefault(); setMenuPoint({ x: event.clientX, y: event.clientY }); setPickerOpen(false); setMenu(true); }}
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={active ? "true" : undefined}
@@ -632,9 +623,8 @@ export default function TrackHeader({
               onClick={() => { setMenu(false); onDuplicate(); }}>{t("trackBulk.duplicate")}</button>}
             {onCreateGroup && <button type="button" role="menuitem" disabled={busy} onClick={() => { setMenu(false); onCreateGroup(); }}>{t("trackGroup.create")}</button>}
             {onUngroup && <button type="button" role="menuitem" disabled={busy} onClick={() => {
-              if (!confirmUngroup) { setConfirmUngroup(true); return; }
-              setConfirmUngroup(false); setMenu(false); onUngroup();
-            }}>{t(confirmUngroup ? "trackGroup.confirmUngroup" : "trackGroup.ungroup")}</button>}
+              setMenu(false); onUngroup();
+            }}>{t("trackGroup.ungroup")}</button>}
             <hr role="separator" className="track-menu-divider" />
             <button
               type="button"
@@ -702,29 +692,13 @@ export default function TrackHeader({
                   <span style={{ fontSize: "10px", color: "var(--text-secondary)" }}>{rangeStr}</span>
                 </div>
                 <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
-                  {clearingLane === lane.id ? (
-                    <span role="group" aria-label={t("automation.clear")} style={{ display: "flex", gap: "6px", alignItems: "center" }}
-                      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setClearingLane(null); } }}>
-                      <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>{t("track.clearAutomationPrompt")}</span>
-                      <button
-                        autoFocus
-                        className="automation-clear-confirm"
-                        onClick={(e) => { e.stopPropagation(); setClearingLane(null); onClearAutomation(prefix, paramId); }}
-                        style={{ fontSize: "11px", padding: "3px 8px", border: "1px solid var(--danger)", borderRadius: "3px", color: "var(--danger)", background: "var(--surface-2)", cursor: "pointer" }}
-                      >{t("track.confirm")}</button>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setClearingLane(null); }}
-                        style={{ fontSize: "11px", padding: "3px 8px", border: "1px solid var(--line)", borderRadius: "3px", color: "var(--text-primary)", background: "var(--surface-2)", cursor: "pointer" }}
-                      >{t("track.cancel")}</button>
-                    </span>
-                  ) : (
-                    <button
-                      onClick={(e) => { e.stopPropagation(); setClearingLane(lane.id); }}
-                      style={{ fontSize: "11px", padding: "3px 8px", background: "var(--surface-2)", border: "none", borderRadius: "3px", color: "var(--text-primary)", cursor: "pointer" }}
-                    >
-                      {t("automation.clear")}
-                    </button>
-                  )}
+                  <button
+                    disabled={busy}
+                    onClick={(e) => { e.stopPropagation(); onClearAutomation(prefix, paramId); }}
+                    style={{ fontSize: "11px", padding: "3px 8px", background: "var(--surface-2)", border: "none", borderRadius: "3px", color: "var(--text-primary)", cursor: "pointer" }}
+                  >
+                    {t("automation.clear")}
+                  </button>
                 </div>
                 <div role="separator" tabIndex={0} aria-label={label} aria-orientation="horizontal"
                   aria-valuemin={MIN_AUTOMATION_LANE_HEIGHT} aria-valuemax={MAX_AUTOMATION_LANE_HEIGHT}
