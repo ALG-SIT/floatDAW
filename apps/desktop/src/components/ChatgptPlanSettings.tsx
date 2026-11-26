@@ -7,7 +7,7 @@ export type ChatgptPlanStatus = { signedIn: boolean; email: string | null; planA
 /** Opens the fixed ChatGPT usage URL in the system browser. */
 export function manageChatgptUsage() { return invoke("open_chatgpt_usage"); }
 
-export function ChatgptPlanSettings() {
+export function ChatgptPlanSettings({ onConnectionChange }: { onConnectionChange?: () => void }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<ChatgptPlanStatus | null>(null);
   const [pending, setPending] = useState(false);
@@ -33,6 +33,7 @@ export function ChatgptPlanSettings() {
     setPending(true); setSigningIn(true); setError(null);
     try {
       const value = await invoke<ChatgptPlanStatus>("chatgpt_plan_sign_in", { reconsent });
+      onConnectionChange?.();
       if (current === attempt.current) setStatus(value);
     } catch { if (current === attempt.current && !current.cancelling) setError(t("chatgptPlan.error")); }
     finally {
@@ -58,6 +59,7 @@ export function ChatgptPlanSettings() {
     setPending(true); setError(null);
     try {
       const result = await invoke<{ remoteRevocationConfirmed: boolean }>("chatgpt_plan_sign_out");
+      onConnectionChange?.();
       setStatus({ signedIn: false, email: null, planAllowed: false, welcomeShown: true });
       if (!result.remoteRevocationConfirmed) setError(t("chatgptPlan.revocationFailed"));
     } catch { setError(t("chatgptPlan.error")); }

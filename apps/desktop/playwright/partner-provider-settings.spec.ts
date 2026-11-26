@@ -91,3 +91,45 @@ for (const theme of ["light", "dark"] as const) test(`registers named compatible
   await expect(composer.getByRole("button", { name: /Home server/ })).toHaveCount(0);
   await shot("conversation");
 });
+
+for (const service of ["OpenAI", "ChatGPT"] as const) test(`refreshes the open chooser when ${service} credentials change`, async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const ipc = window.__TAURI_INTERNALS__!;
+    const original = ipc.invoke.bind(ipc);
+    let key = false;
+    let signedIn = false;
+    const plan = () => ({ signedIn, planAllowed: signedIn, email: null, welcomeShown: true });
+    ipc.invoke = async (command, args = {}) => {
+      if (command === "ai_secret_source") return args.provider === "open_ai" && key ? "keychain" : "missing";
+      if (command === "save_ai_secret") { key = true; return; }
+      if (command === "delete_ai_secret") { key = false; return; }
+      if (command === "chatgpt_plan_status") return plan();
+      if (command === "chatgpt_plan_sign_in") { signedIn = true; return plan(); }
+      if (command === "chatgpt_plan_sign_out") { signedIn = false; return { remoteRevocationConfirmed: true }; }
+      if (command === "list_ai_models") return [];
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  const pane = await openContextPanel(page);
+  await expect(pane.getByText("Connect an AI partner", { exact: true })).toBeVisible();
+  await pane.getByRole("button", { name: service === "OpenAI" ? /OpenAI · Anthropic · Gemini/ : /ChatGPT/ }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  const row = settings.locator(".aiP-entry").filter({ has: page.getByText(service, { exact: true }) });
+  if (service === "OpenAI") {
+    await row.getByLabel("OpenAI API key").fill("fixture-only");
+    await row.getByRole("button", { name: "Register credential" }).click();
+  } else await row.getByRole("button", { name: "Continue with ChatGPT" }).click();
+  await expect(row.getByText("Connected", { exact: true })).toBeVisible();
+  const card = pane.locator(".aiP-services").getByText(service, { exact: true });
+  await expect(card).toBeVisible({ timeout: 3000 });
+  if (service === "OpenAI") {
+    await row.getByRole("button", { name: "Change", exact: true }).click();
+    await row.getByRole("button", { name: "Delete credential" }).click();
+  } else await row.getByRole("button", { name: "Sign out" }).click();
+  await expect(card).toHaveCount(0);
+  await settings.locator(".close-button").click();
+  await expect(pane.getByText("Connect an AI partner", { exact: true })).toBeVisible();
+});

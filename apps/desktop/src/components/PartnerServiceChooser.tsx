@@ -6,15 +6,16 @@ import type { MessageKey } from "../locales/en";
 import { Icon } from "./Icon";
 import "./settings/ai-partner-settings.css";
 
-export function PartnerServiceChooser({ ai, agents, disabled, choose, chooseAgent, setup }: { ai?: PartnerAiSettings; agents: Partial<Record<AcpAgent, boolean>>; disabled: boolean; choose: (service: AiService) => void; chooseAgent: (agent: AcpAgent) => void; setup: (target?: SetupTarget) => void }) {
+export function PartnerServiceChooser({ ai, connectionRevision, agents, disabled, choose, chooseAgent, setup }: { ai?: PartnerAiSettings; connectionRevision: number; agents: Partial<Record<AcpAgent, boolean>>; disabled: boolean; choose: (service: AiService) => void; chooseAgent: (agent: AcpAgent) => void; setup: (target?: SetupTarget) => void }) {
   const { t } = useI18n();
-  const [connected, setConnected] = useState<AiService[]>();
+  const [snapshot, setSnapshot] = useState<{ ai: PartnerAiSettings | undefined; revision: number; services: AiService[] }>();
   useEffect(() => {
     let active = true;
     const services = aiServices(ai);
-    void Promise.all(services.map(serviceConnected)).then(flags => { if (active) setConnected(services.filter((_, i) => flags[i])); });
+    void Promise.all(services.map(serviceConnected)).then(flags => { if (active) setSnapshot({ ai, revision: connectionRevision, services: services.filter((_, i) => flags[i]) }); });
     return () => { active = false; };
-  }, [ai]);
+  }, [ai, connectionRevision]);
+  const connected = snapshot && snapshot.ai === ai && snapshot.revision === connectionRevision ? snapshot.services : undefined;
   const external = ACP_AGENTS.filter(agent => agents[agent]);
   const accounts = connected?.filter(service => service.id === "chatgpt_plan") ?? [];
   const apis = connected?.filter(service => service.id !== "chatgpt_plan") ?? [];

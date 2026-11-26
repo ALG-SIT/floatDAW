@@ -1455,6 +1455,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [planSelections, setPlanSelections] = useState<Record<string, number[]>>({});
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
+  const [providerConnectionRevision, setProviderConnectionRevision] = useState(0);
+  const refreshProviderConnections = () => setProviderConnectionRevision(revision => revision + 1);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
   const [settingsAiProvider, setSettingsAiProvider] = useState<SetupTarget>();
   const savingPartnerModel = useRef(false);
@@ -4965,7 +4967,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled ? " ✓" : ""}</button></div>
             </details>
           </div>
-          {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}
+          {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} connectionRevision={providerConnectionRevision} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}
             choose={service => void choosePartnerService(service)} chooseAgent={agent => choosePartnerAgent(agent, true)} setup={openPartnerSettings} />
             {aiError && <small role="alert" className="aiP-feedback">{aiError}</small>}</>}
           {ACP_AGENTS.map(agent => <ExternalPartnerPanel key={agent} agent={agent} active={!showPartnerChooser && partnerBackend === agent} onBusy={setExternalBusy}
@@ -5513,7 +5515,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             if (saved && removed && partnerBackend === "builtin") resetPartnerDraft();
             return saved;
           }}
-          onClose={() => setShowSettings(false)}
+          onProviderConnectionChange={refreshProviderConnections}
+          onClose={() => { setShowSettings(false); refreshProviderConnections(); }}
           onInsertPlugin={(plugin) => {
             handleInsertPluginFromCatalog(plugin);
             setShowSettings(false);

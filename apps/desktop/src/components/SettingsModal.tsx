@@ -61,6 +61,7 @@ export interface SettingsModalProps {
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
+  onProviderConnectionChange?: () => void;
   onChangeAi: (ai: AppSettings["ai"]) => Promise<boolean>;
   onClose: () => void;
   initialTab?: SettingsTab;
@@ -96,6 +97,7 @@ export default function SettingsModal({
   onChangeAudio,
   onApplyAudio,
   onChangeAi,
+  onProviderConnectionChange,
   onClose,
   initialTab,
   initialAiProvider,
@@ -486,7 +488,7 @@ export default function SettingsModal({
         )}
 
         {tab === "ai" && <AiPartnerSettingsPage ai={settings.ai ?? DEFAULT_AI} initial={initialAiProvider ?? (initialTab === "acp" ? "acp" : undefined)}
-          onSave={onChangeAi} agents={connectedAgents} onConnectAgent={onChangePartnerBackend} />}
+          onSave={onChangeAi} onConnectionChange={onProviderConnectionChange} agents={connectedAgents} onConnectAgent={onChangePartnerBackend} />}
 
             </SettingsFilter.Provider>
         <div className="settings-feedback">

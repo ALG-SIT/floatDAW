@@ -12,7 +12,7 @@ export function AiSettingsRow({ name, detail, children, color = "#556580" }: { n
   return <div className="aiP-sr"><span className="aiP-logo" aria-hidden="true" style={{ background: color }}>{name.slice(0, 1)}</span><div className="aiP-tx"><strong>{name}</strong>{detail && <small>{detail}</small>}</div>{children}</div>;
 }
 
-function KeyRow({ service, initial, label }: { service?: AiService; initial?: boolean; label: string }) {
+function KeyRow({ service, initial, label, onConnectionChange }: { service?: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(Boolean(initial));
   const [source, setSource] = useState<CredentialSource>();
@@ -27,6 +27,7 @@ function KeyRow({ service, initial, label }: { service?: AiService; initial?: bo
     try {
       const command = `${remove ? "delete" : "save"}_${provider ? "ai" : "jev"}_secret`;
       await invoke(command, { ...(provider ? { provider } : {}), ...(remove ? {} : { secret: secret.trim(), sessionOnly: false }) });
+      onConnectionChange?.();
       setSource(await check()); setSecret("");
       setFeedback({ error: false, text: t(remove ? "aiSettings.secretDeleted" : "aiSettings.secretSaved") });
       if (!remove) setOpen(false);
@@ -150,18 +151,18 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
   </div>;
 }
 
-export function AiPartnerSettingsPage({ ai, initial, onSave, agents, onConnectAgent }: { ai: PartnerAiSettings; initial?: SetupTarget; onSave: (next: PartnerAiSettings) => Promise<boolean>; agents?: Partial<Record<AcpAgent, boolean>>; onConnectAgent?: (agent: AcpAgent) => void }) {
+export function AiPartnerSettingsPage({ ai, initial, onSave, onConnectionChange, agents, onConnectAgent }: { ai: PartnerAiSettings; initial?: SetupTarget; onSave: (next: PartnerAiSettings) => Promise<boolean>; onConnectionChange?: () => void; agents?: Partial<Record<AcpAgent, boolean>>; onConnectAgent?: (agent: AcpAgent) => void }) {
   const { t } = useI18n();
   const [editor, setEditor] = useState<NamedAiConnection | null | undefined>(initial === "compatible" ? null : undefined);
   const services = aiServices(ai);
   useEffect(() => { if (initial === "acp") document.getElementById("aiP-acp")?.scrollIntoView?.({ block: "nearest" }); }, [initial]);
   return <div className="aiP-settings settings-section" id="settings-ai-panel" role="tabpanel">
-    <section><h3>{t("aiP.account")}</h3><div className="aiP-group"><ChatgptPlanSettings /></div></section>
+    <section><h3>{t("aiP.account")}</h3><div className="aiP-group"><ChatgptPlanSettings onConnectionChange={onConnectionChange} /></div></section>
     <section><h3>{t("aiP.api")}</h3><div className="aiP-group">
       {services.slice(1).map(service => {
         const id = service.id;
         if (id === "ollama" || id === "lm_studio") return <LocalRow key={id} service={service} initial={initial === id} onSave={async endpoint => Boolean(await onSave({ ...ai, local_endpoints: { ...ai.local_endpoints, [id]: endpoint } }))} />;
-        if (typeof id === "string") return <KeyRow key={id} service={service} initial={initial === id} label={service.name} />;
+        if (typeof id === "string") return <KeyRow key={id} service={service} initial={initial === id} label={service.name} onConnectionChange={onConnectionChange} />;
         const connection = ai.connections?.find(c => sameProvider(c.provider, id));
         if (!connection) return null;
         return <CompatibleRow key={providerKey(id)} service={service} onEdit={() => setEditor(connection)} />;
