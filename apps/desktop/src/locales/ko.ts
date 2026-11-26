@@ -1870,4 +1870,12 @@ export const ko: Record<MessageKey, string> = {
   "chords.mode.blues": "블루스",
   "chords.mode.whole_tone": "온음 음계",
   "chords.mode.chromatic": "크로매틱",
+  "loopE.position": "{bar}번째 마디",
+  "loopE.bars": "{count}마디",
+  "loopE.newTrack": "새 오디오 트랙",
+  "loopE.nearBpm": "곡과 비슷한 BPM",
+  "loopE.songKey": "곡의 조성",
+  "loopE.candidate": "{genre} (후보)",
+  "loopE.seconds": "{seconds}초",
+
 };

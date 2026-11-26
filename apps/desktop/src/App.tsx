@@ -5,7 +5,7 @@ import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPlugi
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
 import { ChordLane } from "./components/ChordLane";
-import { voicingPitchClasses, chordBassPitchClass, emptyHarmony } from "./harmony";
+import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from "./harmony";
 import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
 import { TransportTempoInput } from "./components/TransportTempoInput";
@@ -4506,6 +4506,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <p className="tree-label">{t("browser.loopLibrary")}</p>
             <LoopLibrary
               entries={loopEntries}
+              projectBpm={ui.project.tempo_bpm}
+              projectKey={keyAt(ui.project.harmony, 0)}
               semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
               onSemanticSearch={searchLoops}
               semanticSearchNotice={loopSearch?.query === browserQuery.trim()
@@ -4531,7 +4533,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               query={browserQuery}
               playingPreview={playingPreview}
               onPreview={togglePreview}
-              onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
             />
           </>}
         </div>
@@ -4662,6 +4663,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
+              loopSections={sections}
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}

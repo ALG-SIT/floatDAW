@@ -1882,4 +1882,12 @@ export const es: Record<MessageKey, string> = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "tonos enteros",
   "chords.mode.chromatic": "cromática",
+  "loopE.position": "Compás {bar}",
+  "loopE.bars": "{count} compases",
+  "loopE.newTrack": "Nueva pista de audio",
+  "loopE.nearBpm": "Tempo cercano al de la canción",
+  "loopE.songKey": "Tonalidad de la canción",
+  "loopE.candidate": "{genre} (candidato)",
+  "loopE.seconds": "{seconds} seg.",
+
 };

@@ -1880,4 +1880,12 @@ export const sv: Record<MessageKey, string> = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "heltonsskala",
   "chords.mode.chromatic": "kromatisk",
+  "loopE.position": "Takt {bar}",
+  "loopE.bars": "{count} takter",
+  "loopE.newTrack": "Nytt ljudspår",
+  "loopE.nearBpm": "Nära låtens tempo",
+  "loopE.songKey": "Låtens tonart",
+  "loopE.candidate": "{genre} (förslag)",
+  "loopE.seconds": "{seconds} sek.",
+
 };

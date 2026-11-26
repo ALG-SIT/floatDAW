@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useI18n } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 
 /** Peaks returned by `get_loop_waveform`, normalized to the file's own loudest sample. */
@@ -46,7 +47,7 @@ export function clearLoopWaveformCache() {
 }
 
 /** Loads peaks only while the row is near the viewport; idle rows cost nothing. */
-function useLoopWaveform(path: string, element: HTMLElement | null) {
+export function useLoopWaveform(path: string, element: HTMLElement | null) {
   const [, setVersion] = useState(0);
   useEffect(() => {
     if (!element || cache.has(path) || typeof IntersectionObserver === "undefined") return;
@@ -78,12 +79,18 @@ function barsPath(values: number[]): string {
   }).join("");
 }
 
-export function LoopWaveform({ path, playing, label, onActivate }: { path: string; playing: boolean; label: string; onActivate(): void }) {
+export function LoopWaveformBars({ data }: { data: LoopWaveformData }) {
+  const paths = useMemo(() => ({ peaks: barsPath(data.peaks), rms: barsPath(data.rms) }), [data]);
+  return <svg viewBox={`0 0 ${data.peaks.length} 2`} preserveAspectRatio="none" aria-hidden="true" focusable="false">
+    <path className="loop-waveform-peak" d={paths.peaks} />
+    <path className="loop-waveform-rms" d={paths.rms} />
+  </svg>;
+}
+
+export function LoopWaveform({ path, playing, label, onActivate, showDuration }: { path: string; playing: boolean; label: string; onActivate(): void; showDuration?: boolean }) {
+  const { t, language } = useI18n();
   const [element, setElement] = useState<HTMLButtonElement | null>(null);
   const data = useLoopWaveform(path, element);
-  const pathsRef = useRef<{ data: LoopWaveformData; peaks: string; rms: string } | null>(null);
-  if (data && pathsRef.current?.data !== data) pathsRef.current = { data, peaks: barsPath(data.peaks), rms: barsPath(data.rms) };
-  const paths = data ? pathsRef.current : null;
   const state = data === undefined ? "loading" : data === null ? "unavailable" : "ready";
   const duration = data?.duration_seconds ?? 0;
   return (
@@ -96,12 +103,8 @@ export function LoopWaveform({ path, playing, label, onActivate }: { path: strin
       data-duration={duration > 0 ? duration.toFixed(2) : undefined}
       onClick={onActivate}
     >
-      {paths && (
-        <svg viewBox={`0 0 ${data!.peaks.length} 2`} preserveAspectRatio="none" aria-hidden="true" focusable="false">
-          <path className="loop-waveform-peak" d={paths.peaks} />
-          <path className="loop-waveform-rms" d={paths.rms} />
-        </svg>
-      )}
+      {data && <LoopWaveformBars data={data} />}
+      {showDuration && duration > 0 && <span className="loop-waveform-duration">{t("loopE.seconds", { seconds: new Intl.NumberFormat(language, { maximumFractionDigits: 2 }).format(duration) })}</span>}
       {playing && duration > 0 && <span className="loop-waveform-playhead" style={{ animationDuration: `${duration}s` }} aria-hidden="true" />}
     </button>
   );

@@ -3,11 +3,11 @@ import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { emitLoopDrag } from "../loopDrag";
-import { type AcousticCandidates, loopFacts, type MusicalMetadata } from "../sampleMetadata";
+import { type AcousticCandidates, candidateLabel, GENRE_CANDIDATES, BPM_FILTER_MIN, BPM_FILTER_MAX, loopFacts, type MusicalMetadata } from "../sampleMetadata";
 import { LoopWaveform } from "./LoopWaveform";
 import { EMPTY_LOOP_FILTERS, LoopFilterPanel, buildSampleFilters, type LoopFilterDraft } from "./LoopFilterPanel";
 import { useI18n } from "../i18n";
-import type { LoopEntry } from "../types";
+import type { KeySignature, LoopEntry } from "../types";
 import "./loop-library-ux.css";
 
 export interface LoopLibraryProps {
@@ -15,7 +15,8 @@ export interface LoopLibraryProps {
   query: string;
   playingPreview: string | null;
   onPreview(path: string): void;
-  onImport(path: string): void;
+  projectBpm?: number;
+  projectKey?: KeySignature | null;
   semanticResults?: SemanticLoopResult[];
   onSemanticSearch?(query: string): void;
   semanticSearchBusy?: boolean;
@@ -62,7 +63,8 @@ export function LoopLibrary({
   query,
   playingPreview,
   onPreview,
-  onImport,
+  projectBpm,
+  projectKey,
   semanticResults,
   onSemanticSearch,
   semanticSearchBusy = false,
@@ -75,6 +77,16 @@ export function LoopLibrary({
   const { t } = useI18n();
   const [filterDraft, setFilterDraft] = useState<LoopFilterDraft>(EMPTY_LOOP_FILTERS);
   const { filters, bpmError } = useMemo(() => buildSampleFilters(filterDraft), [filterDraft]);
+  const [browseMetadata, setBrowseMetadata] = useState<SemanticLoopResult[]>([]);
+  const browsing = projectBpm !== undefined && entries.length > 0 && !query.trim();
+  useEffect(() => {
+    if (!browsing) return;
+    let cancelled = false;
+    invoke<{ results: SemanticLoopResult[] }>("search_loop_library", { query: "", limit: 100 })
+      .then(response => { if (!cancelled) setBrowseMetadata(response?.results ?? []); })
+      .catch(() => { if (!cancelled) setBrowseMetadata([]); });
+    return () => { cancelled = true; };
+  }, [browsing, entries, indexStatus?.indexing]);
   const hasFilters = Object.keys(filters).length > 0;
   const filterRequestKey = JSON.stringify([query.trim(), filters]);
   const [filterResponse, setFilterResponse] = useState<{ key: string; results: SemanticLoopResult[] } | null>(null);
@@ -177,7 +189,7 @@ export function LoopLibrary({
   }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults]);
   const hasSelectedSemanticResults = hasFilters || (normalizedQuery !== "" && semanticResults !== undefined);
   const selectedResults = hasFilters ? filteredResults : semanticResults;
-  const resultById = new Map(selectedResults?.map(result => [result.id, result]));
+  const resultById = new Map((selectedResults ?? browseMetadata).map(result => [result.id, result]));
   const progress = indexStatus?.vectorization;
   const phaseTotal = progress?.phase_total ?? progress?.total ?? 0;
   const phaseDone = Math.min(phaseTotal, progress?.phase_done ?? progress?.processed ?? 0);
@@ -244,6 +256,7 @@ export function LoopLibrary({
         <span>{indexProgressText}</span>
         <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />
       </div>}
+      <LoopQuickFilters draft={filterDraft} onChange={setFilterDraft} bpm={projectBpm} projectKey={projectKey} />
       <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError} />
       {filterError && <small className="loop-library-filter-error" role="alert">{filterError}</small>}
       <div
@@ -291,7 +304,7 @@ export function LoopLibrary({
                   </button>
                   <div className="loop-entry-body">
                     <strong className="loop-entry-name" title={loop.path}>{loop.name}</strong>
-                    <LoopWaveform path={loop.path} playing={playing} label={t("browser.loopWaveform", { name: loop.name })} onActivate={() => onPreview(loop.path)} />
+                    <LoopWaveform showDuration path={loop.path} playing={playing} label={t("browser.loopWaveform", { name: loop.name })} onActivate={() => onPreview(loop.path)} />
                     {result?.analysis?.description && <small className="loop-entry-description">{result.analysis.description}</small>}
                     {facts.length > 0
                       ? <div className="loop-entry-facts">
@@ -299,14 +312,6 @@ export function LoopLibrary({
                       </div>
                       : loop.tags.length > 0 && <small className="loop-entry-tags">{loop.tags.slice(0, 4).join(" · ")}</small>}
                   </div>
-                  <button
-                    type="button"
-                    className="loop-entry-add"
-                    aria-label={t("browser.addLoop", { name: loop.name })}
-                    onClick={() => onImport(loop.path)}
-                  >
-                    <Icon name="plus" />
-                  </button>
                 </article>
               );
             })}
@@ -328,11 +333,44 @@ export function LoopLibrary({
   );
 }
 
+function LoopQuickFilters({ draft, onChange, bpm, projectKey }: {
+  draft: LoopFilterDraft; onChange(draft: LoopFilterDraft): void; bpm?: number; projectKey?: KeySignature | null;
+}) {
+  const { t } = useI18n();
+  const update = (patch: Partial<LoopFilterDraft>) => onChange({ ...draft, ...patch });
+  const nearBpm = bpm !== undefined && bpm >= BPM_FILTER_MIN && bpm <= BPM_FILTER_MAX;
+  const min = nearBpm ? String(Math.max(BPM_FILTER_MIN, Math.floor(bpm * .9))) : "";
+  const max = nearBpm ? String(Math.min(BPM_FILTER_MAX, Math.ceil(bpm * 1.1))) : "";
+  const tempoActive = draft.bpmMin === min && draft.bpmMax === max;
+  const keyMode = projectKey?.mode === "major" ? "major"
+    : projectKey?.mode.endsWith("_minor") ? "minor" : "";
+  const keyTonic = projectKey ? String(projectKey.tonic) : "";
+  const keyActive = draft.keyTonic === keyTonic && draft.keyMode === keyMode;
+  return <div className="loop-quick-filters">
+    <select aria-label={t("loopFilter.kind")} className={draft.kind ? "is-active" : undefined} value={draft.kind} onChange={event => {
+      const kind = event.target.value;
+      if (kind === "" || kind === "loop" || kind === "oneshot" || kind === "unknown") update({ kind });
+    }}>
+      <option value="">{t("loopFilter.kind")}</option>
+      <option value="loop">{t("loopFilter.kindLoop")}</option>
+      <option value="oneshot">{t("loopFilter.kindOneshot")}</option>
+      <option value="unknown">{t("loopFilter.unknown")}</option>
+    </select>
+    {nearBpm && <button type="button" title={`${min}–${max} BPM`} aria-pressed={tempoActive} onClick={() => update({ bpmMin: tempoActive ? "" : min, bpmMax: tempoActive ? "" : max })}>{t("loopE.nearBpm")}</button>}
+    {keyTonic && <button type="button" aria-pressed={keyActive} onClick={() => update({ keyTonic: keyActive ? "" : keyTonic, keyMode: keyActive ? "" : keyMode })}>{t("loopE.songKey")}</button>}
+    <select aria-label={t("loopE.candidate", { genre: t("loopFilter.genre") })} className={draft.genre ? "is-active" : undefined} value={draft.genre} onChange={event => update({ genre: event.target.value })}>
+      <option value="">{t("loopE.candidate", { genre: t("loopFilter.genre") })}</option>
+      {GENRE_CANDIDATES.map(label => <option key={label} value={label}>{candidateLabel(t, "genre", label)}</option>)}
+      <option value="unknown">{t("loopFilter.unknown")}</option>
+    </select>
+  </div>;
+}
+
 const DRAG_THRESHOLD_PX = 5;
 
 /**
  * Drags a loop row onto the timeline with pointer events (see loopDrag.ts). A press that
- * moves less than the threshold stays an ordinary click, so preview and add buttons keep working.
+ * moves less than the threshold stays an ordinary click, so audition keeps working.
  */
 function useLoopDragSource() {
   const stateRef = useRef<{ path: string; name: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLElement } | null>(null);
@@ -353,7 +391,7 @@ function useLoopDragSource() {
 
   useEffect(() => {
     if (!ghost) return;
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); finish("leave"); } };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopImmediatePropagation(); finish("leave"); } };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [ghost !== null, finish]);
@@ -364,7 +402,7 @@ function useLoopDragSource() {
   const handlers = (loop: LoopEntry) => ({
     onPointerDown(event: ReactPointerEvent<HTMLElement>) {
       if (event.button !== 0 || !event.isPrimary) return;
-      if ((event.target as HTMLElement).closest(".loop-entry-play, .loop-entry-add")) return;
+      if ((event.target as HTMLElement).closest(".loop-entry-play")) return;
       stateRef.current = { path: loop.path, name: loop.name, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, element: event.currentTarget };
     },
     onPointerMove(event: ReactPointerEvent<HTMLElement>) {
@@ -374,7 +412,7 @@ function useLoopDragSource() {
         if (Math.hypot(event.clientX - state.x, event.clientY - state.y) < DRAG_THRESHOLD_PX) return;
         state.active = true;
         state.element.setPointerCapture?.(event.pointerId);
-        emitLoopDrag({ type: "enter", paths: [state.path], x: event.clientX, y: event.clientY });
+        emitLoopDrag({ type: "enter", paths: [state.path], name: state.name, x: event.clientX, y: event.clientY });
       } else {
         emitLoopDrag({ type: "over", x: event.clientX, y: event.clientY });
       }
@@ -385,6 +423,9 @@ function useLoopDragSource() {
       if (stateRef.current?.pointerId !== event.pointerId) return;
       if (stateRef.current.active) finish("drop", event.clientX, event.clientY);
       else stateRef.current = null;
+    },
+    onPointerLeave(event: ReactPointerEvent<HTMLElement>) {
+      if (!stateRef.current?.active && stateRef.current?.pointerId === event.pointerId) stateRef.current = null;
     },
     onPointerCancel(event: ReactPointerEvent<HTMLElement>) {
       if (stateRef.current?.pointerId === event.pointerId) finish("leave");
