@@ -116,3 +116,43 @@
 
 .device-frame-meters .device-meter { flex: 0 0 22px; }
 .device-frame .device-layout > .device-controls-row { z-index: 0; }
+
+.sampler-deck-content { display: flex; flex-direction: column; gap: 8px; }
+@media (max-width: 620px) and (max-height: 440px) {
+  .device-frame-header { gap: 4px 8px; }
+  .device-frame-header .device-frame-actions:not(:empty) { flex: 0 0 100%; order: 1; justify-content: flex-start; }
+  .device-frame-header .device-frame-menu { margin-left: auto; }
+  .device-frame-actions .physical-model { flex: 1 1 auto; }
+  .device-frame-actions .physical-caption { display: none; }
+  .device-frame-actions .physical-model .device-segmented button { flex: 0 0 auto; }
+  .device-frame-actions .synth-presets { display: flex; gap: 4px; flex-wrap: wrap; }
+  .device-frame-actions .synth-presets > span { display: none; }
+  .device-frame .device-synth-top .synth-section { gap: 0; }
+  .device-frame .device-synth-top .synth-section > span { display: none; }
+  .device-frame .synth-waveforms button { min-width: 0; padding: 2px 4px; }
+  .device-frame .preamp-header, .device-frame .preamp-clean-hint { display: none; }
+  .device-frame .preamp-section { min-height: 0; }
+  .device-frame .sampler-deck { overflow: auto hidden; }
+  .device-frame .sampler-deck-content { min-width: 720px; gap: 4px; }
+  .device-frame .sampler-deck .device-pad-hint { display: none; }
+  .device-frame .sampler-deck .device-controls-row { overflow: visible; }
+  .device-frame .sampler-deck :is(.device-pad-row, .device-sample-strip) { padding: 3px 6px; }
+  .device-frame .sampler-deck .device-pad { min-height: 30px; padding-block: 2px; }
+  .device-frame .sampler-deck .device-controls-row { padding: 3px; }
+  .device-frame .sampler-deck .device-knob .knob-body { width: 27px; height: 27px; }
+  .device-frame .sampler-deck .device-knob-group { padding-bottom: 1px; }
+  .device-frame .device-sampler .sampler-empty { display: none; }
+}
+
+@media (max-width: 620px) and (max-height: 440px) {
+  .device-frame .sampler-deck-content { min-width: 780px; }
+  .device-frame .sampler-deck :is(.sampler-factory, .sampler-zones, .device-sample-strip) { flex-wrap: nowrap; }
+  .device-frame .sampler-deck .sampler-factory button { white-space: nowrap; flex: none; padding: 2px 6px; }
+  .device-frame .sampler-deck .sampler-zones .device-pad { flex: 1 1 0; min-width: 0; }
+  .device-frame .sampler-deck .sampler-zones .device-pad-name { white-space: nowrap; }
+  .device-frame .synth-stage .device-screen-caption { display: none; }
+  .device-frame .preamp-section .preamp-scale { padding: 0; }
+  .device-frame .preamp-section { gap: 3px; }
+  .device-frame .preamp-section .knob-value { font-size: var(--font-sm); }
+  .device-frame .preamp-section .device-knob .knob-control .knob-body { width: 32px; height: 32px; }
+}

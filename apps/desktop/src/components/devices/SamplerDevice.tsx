@@ -422,6 +422,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
         </DeviceScreen>
       </div>
 
+      <div className="sampler-deck"><div className="sampler-deck-content">
       <div className={`sampler-factory ${loaded ? "" : "inviting"}`}>
         <span className="device-sample-label">{t("sampler.factory")}</span>
         {FACTORY_INSTRUMENTS.map((instrument) => (
@@ -498,6 +499,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
           <DeviceKnob ctl={ctl} id="gain_db" label={t("device.output")} format={(v) => formatDb(v)} size="large" step={0.1} fallback={DEFAULTS.gain_db} />
         </div>
       </div>
+      </div></div>
     </div>
   );
 }

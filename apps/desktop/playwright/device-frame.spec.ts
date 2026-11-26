@@ -32,5 +32,14 @@ for (const [id, params] of Object.entries(parameters)) {
       const bounds = await stage.boundingBox();
       expect(bounds?.height).toBeGreaterThan(45);
     }
+    await page.setViewportSize({ width: 360, height: 280 });
+    const narrow = await host.evaluate(element => ({
+      pageWidth: document.documentElement.scrollWidth,
+      below: [...element.querySelectorAll("button,input,select,[tabindex='0']")].flatMap(e => {
+        const r = e.getBoundingClientRect();
+        return r.height && r.bottom > innerHeight + 1 ? [e.getAttribute("aria-label") ?? e.textContent] : [];
+      }),
+    }));
+    expect(narrow).toEqual({ pageWidth: 360, below: [] });
   });
 }
