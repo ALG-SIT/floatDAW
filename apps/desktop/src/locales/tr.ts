@@ -669,6 +669,7 @@ export const tr: Record<MessageKey, string> = {
   "inspC.io": "G/Ç",
   "inspC.inputWhenArmed": "Giriş yalnızca kayıt hazırken seçilir",
   "inspC.velocityRange": "Tuş vuruşu aralığı",
+  "inspC.clipBars": "{count} ölçü",
   "inspC.all": "Tümü",
   "inspC.current": "Geçerli",
   "inspC.undoTo": "Buraya kadar geri al",

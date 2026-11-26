@@ -685,6 +685,7 @@ export const sv: Record<MessageKey, string> = {
   "inspC.io": "In/ut",
   "inspC.inputWhenArmed": "Ingång tillgänglig när spåret är inspelningsklart",
   "inspC.velocityRange": "Anslagsintervall",
+  "inspC.clipBars": "{count} takter",
   "inspC.all": "Alla",
   "inspC.current": "Aktuellt",
   "inspC.undoTo": "Ångra hit",

@@ -683,6 +683,7 @@ export const zhHant: Record<MessageKey, string> = {
   "inspC.io": "輸入輸出",
   "inspC.inputWhenArmed": "僅在錄音待命時可選擇輸入",
   "inspC.velocityRange": "力度範圍",
+  "inspC.clipBars": "{count} 小節",
   "inspC.all": "全部",
   "inspC.current": "目前位置",
   "inspC.undoTo": "復原至此",

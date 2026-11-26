@@ -532,4 +532,22 @@ describe("ContextInspector – clip selection state", () => {
     expect(html).toContain("0:02.0");
     expect(html).not.toContain("-3.0 dB");
   });
+
+  it("reads a musical clip in bars and beats instead of raw ticks", () => {
+    const track = makeTrack({ name: "Piano" });
+    const clip = { ...makeClip(), placement: { type: "musical" as const, start: 4 * 960_000 * 4 + 960_000 }, extent: { type: "musical" as const, len: 4 * 960_000 * 8 } };
+    const html = renderToString(
+      <ContextInspector
+        selection={{ kind: "clip", track, clip }}
+        sampleRate={48000}
+        busy={false}
+        onApplyBatch={() => {}}
+        onOpenPartner={() => {}}
+        onShowDeviceChain={() => {}}
+      />,
+    );
+    expect(html).toContain("5.2.000");
+    expect(html).toContain("8 bars");
+    expect(html).not.toContain("ticks");
+  });
 });

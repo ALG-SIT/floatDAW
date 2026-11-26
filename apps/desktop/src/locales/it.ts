@@ -689,6 +689,7 @@ export const it: Record<MessageKey, string> = {
   "inspC.io": "I/O",
   "inspC.inputWhenArmed": "Ingresso disponibile con traccia armata",
   "inspC.velocityRange": "Intervallo di velocity",
+  "inspC.clipBars": "{count} battute",
   "inspC.all": "Tutto",
   "inspC.current": "Attuale",
   "inspC.undoTo": "Torna qui",

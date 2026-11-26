@@ -689,6 +689,7 @@ export const nl: Record<MessageKey, string> = {
   "inspC.io": "In/uit",
   "inspC.inputWhenArmed": "Ingang beschikbaar bij opnamegereedheid",
   "inspC.velocityRange": "Aanslagbereik",
+  "inspC.clipBars": "{count} maten",
   "inspC.all": "Alles",
   "inspC.current": "Huidig",
   "inspC.undoTo": "Terug tot hier",

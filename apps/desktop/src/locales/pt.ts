@@ -679,6 +679,7 @@ export const pt: Record<MessageKey, string> = {
   "inspC.io": "E/S",
   "inspC.inputWhenArmed": "Entrada disponível ao armar a faixa",
   "inspC.velocityRange": "Faixa de velocidade",
+  "inspC.clipBars": "{count} compassos",
   "inspC.all": "Tudo",
   "inspC.current": "Atual",
   "inspC.undoTo": "Voltar até aqui",

@@ -683,6 +683,7 @@ export const vi: Record<MessageKey, string> = {
   "inspC.io": "Vào/ra",
   "inspC.inputWhenArmed": "Chỉ chọn đầu vào khi sẵn sàng thu",
   "inspC.velocityRange": "Dải lực nhấn",
+  "inspC.clipBars": "{count} ô nhịp",
   "inspC.all": "Tất cả",
   "inspC.current": "Hiện tại",
   "inspC.undoTo": "Hoàn tác đến đây",

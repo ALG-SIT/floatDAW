@@ -675,6 +675,7 @@ export const da: Record<MessageKey, string> = {
   "inspC.io": "Ind/ud",
   "inspC.inputWhenArmed": "Indgang kun ved optageklar kanal",
   "inspC.velocityRange": "Anslagsområde",
+  "inspC.clipBars": "{count} takter",
   "inspC.all": "Alle",
   "inspC.current": "Aktuelt",
   "inspC.undoTo": "Fortryd hertil",

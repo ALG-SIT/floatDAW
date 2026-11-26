@@ -703,6 +703,7 @@ export const ko: Record<MessageKey, string> = {
   "inspC.io": "입출력",
   "inspC.inputWhenArmed": "녹음 대기 중에만 입력 사용 가능",
   "inspC.velocityRange": "벨로시티 범위",
+  "inspC.clipBars": "{count}마디",
   "inspC.all": "전체",
   "inspC.current": "현재",
   "inspC.undoTo": "여기까지 되돌리기",

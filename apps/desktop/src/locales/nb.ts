@@ -689,6 +689,7 @@ export const nb: Record<MessageKey, string> = {
   "inspC.io": "Inn/ut",
   "inspC.inputWhenArmed": "Inngang tilgjengelig når sporet er opptaksklart",
   "inspC.velocityRange": "Anslagsområde",
+  "inspC.clipBars": "{count} takter",
   "inspC.all": "Alle",
   "inspC.current": "Nåværende",
   "inspC.undoTo": "Angre hit",
