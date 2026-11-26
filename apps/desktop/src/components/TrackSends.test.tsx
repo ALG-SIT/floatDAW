@@ -110,6 +110,7 @@ describe("TrackSends", () => {
 
   async function renderTrackSends(props: Partial<React.ComponentProps<typeof TrackSends>> = {}, language: "en" | "ja" = "en") {
     const defaultProps: React.ComponentProps<typeof TrackSends> = {
+      variant: "device",
       track: audioTrack1,
       tracks: [audioTrack1, audioTrack2, busTrack1],
       sends: [],
@@ -425,7 +426,7 @@ describe("TrackSends", () => {
       });
 
       // Item should have unavailable class and badge
-      const unavailableItem = container.querySelector(".mixer-send-item.is-unavailable");
+      const unavailableItem = container.querySelector(".device-send-item.is-unavailable");
       expect(unavailableItem).toBeTruthy();
 
       const badge = container.querySelector(".send-unavailable-badge");
@@ -544,12 +545,18 @@ describe("TrackSends", () => {
       expect(onAddSend).toHaveBeenCalledTimes(2);
     });
 
-    it("opens mixer routing outside clipping ancestors and restores keyboard focus on Escape", async () => {
-      await renderTrackSends({ sends: [route] });
-      const trigger = container.querySelector<HTMLButtonElement>('.send-expand');
-      expect(trigger).not.toBeNull();
+    it("shows each send directly and opens its actions outside clipping ancestors", async () => {
+      const onTogglePreFader = vi.fn();
+      await renderTrackSends({ variant: "mixer", sends: [route], onTogglePreFader });
+      expect(container.querySelector('.send-expand')).toBeNull();
+      const trigger = container.querySelector<HTMLInputElement>('input[type="range"]');
+      expect(trigger?.getAttribute('aria-valuetext')).toBe('-9.0 dB');
       trigger!.focus();
-      await act(async () => trigger!.click());
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+      const pre = document.body.querySelector<HTMLButtonElement>('.send-pre-toggle');
+      expect(pre).not.toBeNull();
+      await act(async () => pre!.click());
+      expect(onTogglePreFader).toHaveBeenCalledExactlyOnceWith(route);
       const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
       expect(dialog).not.toBeNull();
       expect(container.contains(dialog)).toBe(false);
@@ -633,18 +640,16 @@ describe("TrackSends", () => {
     });
 
     it("traps Tab and closes Escape from the editor controls, then restores the opener", async () => {
-      await renderTrackSends({ onCreateBusSend: vi.fn() });
-      const trigger = container.querySelector<HTMLButtonElement>(".send-expand")!;
+      await renderTrackSends({ variant: "mixer", sends: [{ source: audioTrack1.track_id, destination: busTrack1.track_id, gain: 0, enabled: true, pre_fader: false }] });
+      const trigger = container.querySelector<HTMLInputElement>('input[type="range"]')!;
       trigger.focus();
-      await act(async () => trigger.click());
+      await act(async () => trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true })));
       const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-      const last = dialog.querySelector<HTMLSelectElement>(".add-send-select")!;
+      const last = Array.from(dialog.querySelectorAll<HTMLElement>("button:not(:disabled), select:not(:disabled)")).at(-1)!;
       last.focus();
       await act(async () => last.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
       expect(document.activeElement).toBe(dialog.querySelector("button"));
-      const select = dialog.querySelector<HTMLSelectElement>(".add-send-select")!;
-      select.focus();
-      await act(async () => select.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+      await act(async () => last.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
       expect(document.body.querySelector('[role="dialog"]')).toBeNull();
       expect(document.activeElement).toBe(trigger);
     });

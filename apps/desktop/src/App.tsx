@@ -4811,8 +4811,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   </div>
                 </details>
               ) : (
-                <details className="mixer-routing" onClick={event => event.stopPropagation()}>
-                  <summary>{t("track.sends")}</summary>
+                <div className="mixer-routing">
                   <TrackSends
                     track={track}
                     tracks={tracks}
@@ -4834,7 +4833,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     disabled={ui.busy}
                     onUpdateSendRoute={updateSendRoute}
                   />
-                </details>
+                </div>
               )}
               <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${outputLabel(track)}`}>
                 <span>{t("device.output")}</span>

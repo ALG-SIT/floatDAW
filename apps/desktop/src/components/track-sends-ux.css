@@ -56,52 +56,38 @@
   row-gap: 4px;
 }
 
-/* Keep the strip compact, with a full-size editor outside scroll/clip ancestors. */
-.mixer-sends .sends-list {
-  max-height: 240px;
-}
-
-.mixer-sends .send-controls {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.mixer-sends .send-controls .knob-control {
-  grid-column: 1 / -1;
-  justify-self: center;
-  transform: none;
-  margin: 0;
-}
-
-.mixer-sends .send-controls > button,
 .device-sends-panel .send-controls > button,
-.send-expand,
-.send-create-bus {
-  min-height: 28px;
-  min-width: 28px;
-  font-size: var(--font-xs);
-}
-
-.mixer-sends .send-controls > button {
-  min-width: 0;
-  padding: 2px;
-  overflow-wrap: anywhere;
-}
-
-.send-expand,
-.send-create-bus {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-xs);
-  background: var(--surface-2);
-  color: var(--text-primary);
-  cursor: pointer;
-}
-
-.send-expand { display: grid; place-items: center; padding: 4px; }
+.send-create-bus { min-height: 28px; min-width: 28px; font-size: var(--font-xs); }
 .send-create-bus { width: 100%; margin-bottom: 6px; padding: 4px; white-space: normal; }
-.mixer-sends .add-send-select,
 .device-sends-panel .add-send-select { min-height: 32px; font-size: var(--font-sm); }
+.mixer-routing .mixer-sends { display: flex; flex-direction: column; max-height: 100px; margin: 0; padding: 0; border: 0; }
+.mixer-sends .sends-header { margin: 0 0 2px; }
+.mixer-sends .sends-title { margin: 0; color: var(--text-secondary); text-transform: none; letter-spacing: normal; }
+.mixer-sends .sends-list { min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; gap: 2px; margin: 0 0 2px; }
+.mixer-sends .sends-list:empty { display: none; }
+.mixer-send-row {
+  position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) 3px; align-items: center; height: 24px;
+  flex: 0 0 24px; gap: 0 4px; box-sizing: border-box; padding: 1px 4px 3px;
+  background: var(--surface-2); border-radius: var(--radius-xs);
+  font-size: var(--font-2xs); line-height: 1; white-space: nowrap;
+}
+.mixer-send-row:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+.mixer-send-arrow { color: var(--mint); }
+.mixer-send-label { overflow: hidden; text-overflow: ellipsis; }
+.mixer-send-value { font-variant-numeric: tabular-nums; }
+.mixer-send-row.send-off { color: var(--text-secondary); }
+.mixer-send-row.send-off :is(.mixer-send-arrow,.mixer-send-meter) { opacity: .45; }
+.mixer-send-meter { grid-column: 2; height: 3px; border-radius: 2px; overflow: hidden; background: var(--line); }
+.mixer-send-meter > span { display: block; height: 100%; background: var(--mint); }
+.mixer-send-row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; touch-action: none; }
+.mixer-sends .add-send-wrapper { flex: none; }
+.mixer-sends .add-send-select {
+  display: block; appearance: none; height: 20px; min-height: 0; padding: 0 4px; text-align: center;
+  border: 1px dashed var(--line); border-radius: var(--radius-xs); background: transparent;
+  color: var(--text-secondary); cursor: pointer; font-size: var(--font-2xs);
+}
+
 .device-sends-panel { width: 100%; }
 .device-sends-panel .send-controls { flex-wrap: wrap; }
 .device-sends-panel .send-controls .knob-control { transform: none; margin: 0; }
@@ -111,18 +97,14 @@
   position: fixed;
   inset: 0;
   z-index: 1200;
-  display: grid;
-  place-items: center;
-  padding: 16px;
-  box-sizing: border-box;
-  background: rgb(0 0 0 / 40%);
+
 }
 
 .send-dialog {
-  width: min(520px, 100%);
-  max-height: calc(100dvh - 32px);
+  position: absolute;
+  width: min(288px, calc(100vw - 16px));
   overflow-y: auto;
-  padding: 16px;
+  padding: 8px;
   box-sizing: border-box;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
@@ -131,8 +113,8 @@
   box-shadow: 0 16px 48px rgb(0 0 0 / 30%);
 }
 
-.send-dialog-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-.send-dialog-header h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--font-lg); overflow-wrap: anywhere; }
+.send-dialog-header { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+.send-dialog-header h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--font-sm); overflow-wrap: anywhere; }
 .send-dialog-header button { min-width: 32px; min-height: 32px; }
 .send-dialog .device-sends-panel { border: 0; padding: 0; }
 .send-dialog .device-sends-list { overflow: visible; }
@@ -143,25 +125,6 @@
 .add-send-select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
-}
-
-/* The shared Mixer reserves 54px for routing. Its editor lives in the portal,
-   so expanding Sends never creates nested, clipped control rows in that slot. */
-.dock-content .mixer-strips .mixer-sends {
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.dock-content .mixer-strips .mixer-sends > .sends-list,
-.dock-content .mixer-strips .mixer-sends > .add-send-wrapper,
-.dock-content .mixer-strips .mixer-sends > .send-action-error {
-  display: none;
-}
-
-.dock-content .mixer-strips .mixer-sends .sends-header,
-.dock-content .mixer-strips .mixer-sends .sends-title {
-  margin: 0;
 }
 
 /* Override the older 240px panel width and single-line send labels. */
