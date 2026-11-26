@@ -395,6 +395,32 @@ test("numeric gain entry replaces the previous value without select-all", async 
 });
 
 
+test("Tab from an in-place value entry commits and moves on instead of refocusing the control", async ({ page }) => {
+  const voice = track("Voice");
+  await installTauriFixture(page, { tracks: [voice] });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let committed: unknown = null;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      if (command === "apply_batch") committed = args?.batch;
+      if (command === "test_tab_batch") return committed;
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  const pan = page.getByRole("slider", { name: "Voice, Pan", exact: true });
+  await pan.dblclick();
+  const entry = page.locator(".knob-value-input");
+  await expect(entry).toBeFocused();
+  await entry.fill("L20");
+  await entry.press("Tab");
+  await expect.poll(() => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_tab_batch"))).toMatchObject({
+    commands: [{ kind: "set_track_param", payload: { track: "Voice", value: { type: "pan", value: -0.2 } } }],
+  });
+  await expect(entry).toHaveCount(0);
+  await expect(pan).not.toBeFocused();
+});
+
 test("Undo remains available while a track gain slider is focused", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track("Voice")], can_undo: true });
   await page.addInitScript(() => {

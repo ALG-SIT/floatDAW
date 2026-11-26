@@ -295,6 +295,55 @@ describe("Fader", () => {
     expect(onCommit).not.toHaveBeenCalled();
   });
 
+  it("discards a travel click's jump when it turns into a double-click", async () => {
+    const { onChange, onCommit, onCancel } = await renderFader({ value: 0 });
+    const el = travel();
+    stubRect(el, 0, 200);
+    await act(async () => {
+      // Real event order of a double-click on the travel away from the thumb.
+      pointer(el, "pointerdown", 150, false);
+      pointer(el, "pointerup", 150, false);
+      pointer(el, "pointerdown", 150, false);
+      pointer(el, "pointerup", 150, false);
+      el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    });
+    expect(onChange).toHaveBeenCalled(); // the jump was audible
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onCancel).toHaveBeenCalled();
+    expect(container.querySelector(".fader-value-input")).not.toBeNull();
+  });
+
+  it("commits a plain travel click once no double-click follows", async () => {
+    const { onCommit } = await renderFader({ value: 0 });
+    const el = travel();
+    stubRect(el, 0, 200);
+    await act(async () => {
+      pointer(el, "pointerdown", 100, false);
+      pointer(el, "pointerup", 100, false);
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit.mock.calls[0][0]).toBeCloseTo(snapDb(unitToDb(0.5), 0.7), 5);
+  });
+
+  it("moves relative to a grabbed thumb instead of jumping to the pointer", async () => {
+    const { onChange, onCommit } = await renderFader({ value: 0 });
+    const el = travel();
+    stubRect(el, 0, 200);
+    stubRect(el.querySelector("span") as HTMLElement, 40, 14);
+    await act(async () => { pointer(el, "pointerdown", 47, false); });
+    expect(onChange).not.toHaveBeenCalled();
+    await act(async () => {
+      pointer(el, "pointermove", 67, false);
+      pointer(el, "pointerup", 67, false);
+    });
+    const expected = snapDb(0 + (unitToDb(1 - 67 / 200) - unitToDb(1 - 47 / 200)), .7);
+    expect(onChange.mock.calls.at(-1)![0]).toBeCloseTo(expected, 5);
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith(onChange.mock.calls.at(-1)![0]);
+  });
+
   it("resets to 0 with an explicit commit on Option/Alt-click", async () => {
     const { onChange, onCommit } = await renderFader({ value: -6 });
     await act(async () => {

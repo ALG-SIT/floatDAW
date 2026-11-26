@@ -116,3 +116,4 @@ it('hides the readout but still edits in place, and drags a fader horizontally',
   await act(async () => { input().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
   expect(node.querySelector('.knob-value-input')).not.toBeNull();
 });
+

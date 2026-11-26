@@ -62,12 +62,13 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
     if (dirty.current) { if (onCancel) onCancel(); else onChange(anchor.current); }
     dirty.current = false; drag.current = null; latest.current = value;
   };
-  const commitEdit = (raw: string) => {
+  /** `refocus` returns focus to the control after Enter; a blur keeps focus where the user moved it. */
+  const commitEdit = (raw: string, refocus = true) => {
     if (editDone.current) return;
     editDone.current = true;
     const typed = entry ? entry.fromEntry(raw) : /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) && Number.isFinite(Number(raw)) ? Number(raw) : null;
     if (typed !== null) { update(typed); commit(); }
-    setEditing(false); input.current?.focus();
+    setEditing(false); if (refocus) input.current?.focus();
   };
   const unit = Math.max(0, Math.min(1, normalized(value)));
   const angle = -135 + unit * 270;
@@ -131,7 +132,7 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
         }} />
     </div>
     {editing ? <input className="knob-value-input" type="text" inputMode={entry ? "text" : "decimal"} aria-label={label}
-      defaultValue={entry ? entry.toEntry(value) : value} autoFocus onFocus={event => event.currentTarget.select()} onBlur={event => commitEdit(event.currentTarget.value)}
+      defaultValue={entry ? entry.toEntry(value) : value} autoFocus onFocus={event => event.currentTarget.select()} onBlur={event => commitEdit(event.currentTarget.value, false)}
       onDoubleClick={event => event.stopPropagation()}
       onKeyDown={event => {
         event.stopPropagation();
