@@ -183,6 +183,8 @@ struct StoredDraft {
     plan: Vec<AiPlanStep>,
     strength: f32,
     failure_reason: Option<String>,
+    /// Plug-ins whose live state this proposal cannot preserve (shown on the card).
+    loss_plugins: Vec<String>,
 }
 
 struct SemanticRuntime {
@@ -260,6 +262,7 @@ impl DraftStore {
                 scope_summary: summarize_plan_scope(&draft.diff),
                 strength: draft.strength,
                 failure_reason: draft.failure_reason.clone(),
+                loss_plugins: draft.loss_plugins.clone(),
             })
             .collect();
         drafts.sort_by_key(|draft| draft.draft_id);
@@ -2491,6 +2494,7 @@ impl ToolApi {
                 plan,
                 strength: 1.0,
                 failure_reason: None,
+                loss_plugins: Vec::new(),
             },
         )?;
         Ok(ProposalResult {
@@ -2941,6 +2945,7 @@ impl ToolApi {
                 plan: plan_for_batch(&batch_delta, draft.structured_diff()),
                 strength: 1.0,
                 failure_reason: None,
+                loss_plugins: Vec::new(),
             },
         )?;
 
@@ -3261,6 +3266,18 @@ impl ToolApi {
                     {
                         stored.destructive = true;
                         stored.execution_status = AiExecutionStatus::PreviewAvailable;
+                        stored.loss_plugins = mapped
+                            .details()
+                            .get("unavailable_plugins")
+                            .and_then(Value::as_array)
+                            .map(|names| {
+                                names
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                     }
                     self.drafts.notify();
                     return Err(mapped);
@@ -4054,6 +4071,9 @@ pub struct DraftView {
     /// Controlled failure detail when lifecycle or execution failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Plug-ins whose live state this proposal cannot preserve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loss_plugins: Vec<String>,
 }
 
 /// One editable AI plan item, mapped to one command in the stored batch.

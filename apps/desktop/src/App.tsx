@@ -3197,6 +3197,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     <span>{t("partner.sourceAi")}</span>
                     {draft.destructive && <b>{t("partner.destructive")}</b>}
                   </div>
+                  {draft.loss_plugins && draft.loss_plugins.length > 0 && (
+                    <p className="proposal-loss-warning">
+                      {t("history.pluginStateUnavailable", { plugins: draft.loss_plugins.join(", ") })}
+                    </p>
+                  )}
                   <h3>{draft.label}</h3>
                   <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
                     <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
@@ -3431,7 +3436,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                       aria-busy={ui.busy}
                       onClick={() =>
                         void run(() =>
-                          invoke("adopt_draft", { draftId: draft.draft_id }),
+                          invoke("adopt_draft", { draftId: draft.draft_id, acknowledgedWarning: draft.destructive }),
                         )
                       }
                     >

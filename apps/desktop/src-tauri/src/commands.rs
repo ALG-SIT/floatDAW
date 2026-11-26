@@ -1505,13 +1505,15 @@ pub async fn get_parameter_metadata(
 pub async fn adopt_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
+    acknowledged_warning: bool,
 ) -> Result<Option<CommitView>, String> {
-    // The trusted UI's Adopt action is the explicit decision; the facade applies only
-    // this stored draft at its base revision.
+    // The trusted UI's Adopt action accepts the edit. It approves losing plug-in state
+    // only when the clicked card displayed that warning; a card rendered before the
+    // warning appeared sends false and is refused again instead of losing state.
     let facade = state.facade.clone();
     run_service_call("adopt_draft", move || {
         facade
-            .adopt_draft(draft_id, true)
+            .adopt_draft(draft_id, acknowledged_warning)
             .map(Some)
             .map_err(error_string)
     })

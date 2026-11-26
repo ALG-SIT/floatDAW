@@ -2662,6 +2662,13 @@ fn review5_adopting_unwarned_draft_does_not_approve_state_loss() {
         warned.destructive,
         "the proposal now carries the loss warning"
     );
+    assert!(
+        !warned.loss_plugins.is_empty(),
+        "the card names the plug-in whose state would be lost"
+    );
+    // A click on the card rendered before the warning arrived does not approve it.
+    assert!(booted.facade.adopt_draft(draft.draft_id, false).is_err());
+    assert_eq!(booted.facade.revision().unwrap(), revision);
     // The second click on the warned card is the informed approval.
     booted.facade.adopt_draft(draft.draft_id, true).unwrap();
     assert!(booted.facade.revision().unwrap() > revision);

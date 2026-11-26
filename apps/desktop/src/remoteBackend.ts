@@ -361,9 +361,12 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           throw new Error("Duplicate tracks requires a valid target revision");
         }
       }
-      // This bridge command represents the Draft card’s explicit Adopt click,
-      // just like the native handler. The raw automation RPC still defaults to no.
-      if (cmd === "adopt_draft") converted.approve = true;
+      // The Draft card's Adopt click approves state loss only when that card showed the
+      // warning, just like the native handler. The raw automation RPC still defaults to no.
+      if (cmd === "adopt_draft") {
+        converted.approve = converted.acknowledged_warning === true;
+        delete converted.acknowledged_warning;
+      }
       if (cmd === "undo" || cmd === "redo") {
         const { confirmation_copy, ...scope } = converted;
         const copy = readHistoryConfirmationCopy(confirmation_copy) ?? historyConfirmationCopy(cmd, key => en[key]);
