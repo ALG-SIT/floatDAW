@@ -2139,7 +2139,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
    * one batch per file. When a file declares a tempo the project does not have, the user
    * decides first whether the project adopts it.
    */
-  const importFiles = useCallback(async (paths: string[], dropTrackId: string | null, sample: number) => {
+  const importFiles = useCallback(async (paths: string[], dropTrackId: string | null, sample: number, loop?: { stretchFactor?: number }) => {
     if (paths.length === 0 || importActivity) return;
     // Import deliberately does NOT go through `run()`: that sets the global busy flag, which
     // disables the whole UI. An import can take tens of seconds, and the task requires the app
@@ -2155,7 +2155,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       }
 
       let startSample = sample;
-      if (plan.steps.length > 0 && plan.tempoChoices.length > 0) {
+      if (!loop && plan.steps.length > 0 && plan.tempoChoices.length > 0) {
         const decision = await askImportTempo(plan.tempoChoices);
         if (decision.kind === "cancel") return;
         if (decision.kind === "adopt") {
@@ -2195,7 +2195,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     stage: payload.stage,
                   }),
               },
-              { path: step.path, trackId: step.trackId, startSample, jobId },
+              { path: step.path, trackId: step.trackId, startSample, jobId, stretchFactor: loop?.stretchFactor },
             );
           }
           // Publish each file as it lands rather than after the whole batch, so a long
@@ -4687,6 +4687,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               automationLaneHeights={automationLaneHeights}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
+              onDroppedLoop={importFiles}
               onCreateMidiClip={(trackId, sample) => void createMidiClip(trackId, sample)}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}

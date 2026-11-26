@@ -12,14 +12,15 @@ async function ensureBrowserVisible(page: Page) {
   await expect(browser).toBeVisible();
 }
 
-async function openLoops(page: Page, tracks: TrackDetail[] = []) {
+async function openLoops(page: Page, tracks: TrackDetail[] = [], bpm?: number) {
   await installTauriFixture(page, { tracks });
-  await page.addInitScript((loop) => {
+  await page.addInitScript(({ loop, bpm }) => {
     const internals = window.__TAURI_INTERNALS__!;
     const original = internals.invoke;
     window.__importRequests = [];
     internals.invoke = async (command, args = {}) => {
       if (command === "list_loop_library") return [loop];
+      if (command === "search_loop_library" && bpm) return { results: [{ ...loop, analysis: { musical: { tempo_candidates: [{ bpm, source: "filename", relation: "primary", periodicity: 1 }], key_candidates: [] } } }] };
       if (command === "get_loop_library_index_status") return { indexing: false, total: 1, embedded: 1, last_error: null, retry_pending: false };
       if (command === "get_loop_waveform") return { peaks: Array.from({ length: 96 }, (_, i) => (i % 8) / 8), rms: Array.from({ length: 96 }, (_, i) => (i % 8) / 16), duration_seconds: 2 };
       if (command === "inspect_import_files") {
@@ -32,7 +33,7 @@ async function openLoops(page: Page, tracks: TrackDetail[] = []) {
       }
       return original(command, args);
     };
-  }, item);
+  }, { loop: item, bpm });
   await page.goto("/");
   if (tracks.length === 0) await page.getByRole("button", { name: /^Empty project/ }).click();
   await expect(page.locator(".timeline-container")).toBeVisible();
@@ -139,4 +140,46 @@ test("a snapped loop highlights only the intersection and imports to the existin
   const [, request] = await page.evaluate(() => window.__importRequests!);
   expect(request.command).toBe("import_media_to_track");
   expect(request.args).toMatchObject({ trackId: "audio-target", startSample: 24_000, path: item.path });
+});
+
+
+test("tempo-matched loop preview and drop use the same duration factor", async ({ page }) => {
+  await openLoops(page, [], 90);
+  const timeline = (await page.locator(".timeline-container").boundingBox())!;
+  const x = timeline.x + timeline.width / 2;
+  const y = timeline.y + Math.min(120, timeline.height / 2);
+  const release = await dragRowTo(page, x, y);
+  const preview = page.locator(".loop-drop-region");
+  await expect(preview.locator("svg")).toBeVisible();
+  expect((await preview.boundingBox())!.width).toBeCloseTo(150, 0);
+  expect((await page.locator(".loop-drop-original").boundingBox())!.width).toBeCloseTo(200, 0);
+  const anchor = Number(await preview.getAttribute("data-anchor-sample"));
+  await release();
+  await expect.poll(() => page.evaluate(() => window.__importRequests?.length)).toBe(2);
+  const [, request] = await page.evaluate(() => window.__importRequests!);
+  expect(request.args).toMatchObject({ startSample: anchor, stretchFactor: 0.75 });
+});
+
+
+test("disabling tempo match preserves source length and the preference", async ({ page }) => {
+  await openLoops(page, [], 90);
+  await expect(page.locator(".loop-tempo-badge")).toHaveText("→120");
+  const match = page.getByRole("switch", { name: "Match tempo" });
+  await match.uncheck();
+  const timeline = (await page.locator(".timeline-container").boundingBox())!;
+  const release = await dragRowTo(page, timeline.x + timeline.width / 2, timeline.y + Math.min(120, timeline.height / 2));
+  const preview = page.locator(".loop-drop-region");
+  await expect(preview.locator("svg")).toBeVisible();
+  expect((await preview.boundingBox())!.width).toBeCloseTo(200, 0);
+  await expect(page.locator(".loop-drop-original")).toHaveCount(0);
+  await release();
+  await expect.poll(() => page.evaluate(() => window.__importRequests?.length)).toBe(2);
+  const [, request] = await page.evaluate(() => window.__importRequests!);
+  expect(request.args).not.toHaveProperty("stretchFactor");
+  await page.reload();
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await ensureBrowserVisible(page);
+  await page.getByRole("tab", { name: "Loops", exact: true }).click();
+  await expect(match).toBeVisible();
+  await expect(match).not.toBeChecked();
 });

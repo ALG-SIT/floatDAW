@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { draggedKinds, subscribeFileDrag, type FileDragEvent } from "./fileDrop";
+import { ClipStretchBadge } from "./components/LoopTempoMatch";
 import { useLoopDrop, LoopDropPreview } from "./components/LoopDropPreview";
 import type { SongSection } from "./songMap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
@@ -111,6 +112,7 @@ interface Props {
   automationLaneHeights?: Record<string, number>;
   parameterMetadata: ParameterMetadata[];
   loopSections?: SongSection[];
+  onDroppedLoop?: (paths: string[], trackId: string | null, sample: number, options: { stretchFactor?: number }) => void;
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   onToggleTempoLane?: () => void;
   renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
@@ -1203,8 +1205,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     // bottom of the visible arrangement without changing the track layout or scroll position.
     const viewportBottom = Math.min(rect.bottom, container.closest(".timeline-viewport")?.getBoundingClientRect().bottom ?? rect.bottom);
     const newTrackTop = Math.max(RULER_HEIGHT_PX, Math.min(tracksHeight, (viewportBottom - rect.top) / scale - LANE_HEIGHT_PX));
-    return { sample, track, top: track && layout ? layout.top : newTrackTop };
-  }, props.onDroppedFiles);
+    const targetBpm = props.tempoChanges?.reduce((bpm, change) => change.start_sample <= sample ? change.bpm : bpm, tempoBpm) ?? tempoBpm;
+    return { sample, track, targetBpm, top: track && layout ? layout.top : newTrackTop };
+  }, props.onDroppedLoop);
 
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
@@ -1374,7 +1377,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
             <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>
               <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
-              <span>{clip.content.type.toUpperCase()}</span>
+              {clip.content.type === "audio" && clip.content.value.stretch?.type === "rate"
+                ? <ClipStretchBadge factor={clip.content.value.stretch.value} />
+                : <span>{clip.content.type.toUpperCase()}</span>}
             </div>
           </div>;
       }))}</div>

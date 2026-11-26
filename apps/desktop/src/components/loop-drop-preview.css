@@ -29,3 +29,9 @@
 .loop-drop-region.is-length-unknown { width: 2px; background: var(--accent); }
 .loop-drop-region.is-length-unknown .loop-drop-region-body { overflow: visible; border: 0; }
 .loop-drop-region.is-length-unknown strong { position: absolute; left: 2px; width: max-content; }
+
+.loop-drop-original {
+  position: absolute; box-sizing: border-box; border: 1px dashed var(--accent);
+  border-radius: var(--radius-xs);
+}
+.loop-drop-region.is-tempo-matched:not(.is-length-unknown) .loop-drop-region-body { border-style: solid; }

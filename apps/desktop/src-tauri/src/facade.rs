@@ -850,6 +850,9 @@ pub enum DesktopError {
     /// Imported WAV length did not fit the Phase 0 sample domain.
     #[error("selected media has too many frames for the Phase 0 clip model")]
     MediaTooLong,
+    /// Stretch would exceed the import path's duration expansion limit.
+    #[error("loop import stretch factor exceeds 20")]
+    ImportStretchTooLarge,
     /// The destructive-only façade received a safe batch.
     #[error("the batch does not contain a destructive command")]
     NotDestructive,
@@ -3126,7 +3129,7 @@ impl DesktopFacade {
         }
     }
 
-    /// Imports one WAV and commits media, and clip creation to an existing track as one batch.
+    /// Imports one WAV into an existing track as one batch, preserving source duration.
     pub fn import_media_to_track<S: EventSink>(
         &self,
         app: S,
@@ -3135,17 +3138,30 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
-        self.import_media_to_track_with_context(
+        self.import_media_at(app, source, Some(track_id), start_sample, job_id, None)
+    }
+
+    /// Imports audio at the given position, optionally stretching its duration without changing pitch.
+    pub fn import_media_at<S: EventSink>(
+        &self,
+        app: S,
+        source: &Path,
+        track: Option<TrackId>,
+        start_sample: i64,
+        job_id: String,
+        stretch_factor: Option<f64>,
+    ) -> Result<String, DesktopError> {
+        self.spawn_audio_clip_import(
             app,
             source,
-            track_id,
-            start_sample,
+            (track, SampleTime::new(start_sample)?),
             job_id,
             ImportCommitFence {
                 context: user_context(PermissionLevel::ExecuteSafe, false)
                     .with_source(ActionSource::Ui),
                 expected_revision: None,
             },
+            stretch_factor,
         )
     }
 
@@ -3159,56 +3175,13 @@ impl DesktopFacade {
         job_id: String,
         fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
-        let track_name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
-            let clip_id = ClipId::from_uuid(Uuid::new_v4());
-            Ok(Batch::new(
-                format!("Import {track_name}"),
-                vec![
-                    Command::AddMediaAsset(AddMediaAsset {
-                        asset: imported.asset().clone(),
-                    }),
-                    Command::AddClip(AddClip {
-                        track: track_id,
-                        clip: clip_id,
-                        placement: ClipPlacement::Absolute {
-                            start: SampleTime::new(start_sample)?,
-                        },
-                        extent: ClipExtent::Samples { len: frames },
-                        content: ClipContent::Audio(AudioClipContent::new(
-                            imported.asset().id(),
-                            SampleTime::ZERO,
-                            frames,
-                            StretchMode::None,
-                        )?),
-                    }),
-                ],
-            ))
-        })
-    }
-
-    /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
-    pub fn import_media_new_track<S: EventSink>(
-        &self,
-        app: S,
-        source: &Path,
-        start_sample: i64,
-        job_id: String,
-    ) -> Result<String, DesktopError> {
-        self.import_media_new_track_with_context(
+        self.spawn_audio_clip_import(
             app,
             source,
-            start_sample,
+            (Some(track_id), SampleTime::new(start_sample)?),
             job_id,
-            ImportCommitFence {
-                context: user_context(PermissionLevel::ExecuteSafe, false)
-                    .with_source(ActionSource::Ui),
-                expected_revision: None,
-            },
+            fence,
+            None,
         )
     }
 
@@ -3221,41 +3194,71 @@ impl DesktopFacade {
         job_id: String,
         fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
+        self.spawn_audio_clip_import(
+            app,
+            source,
+            (None, SampleTime::new(start_sample)?),
+            job_id,
+            fence,
+            None,
+        )
+    }
+
+    fn spawn_audio_clip_import<S: EventSink>(
+        &self,
+        app: S,
+        source: &Path,
+        (track, start): (Option<TrackId>, SampleTime),
+        job_id: String,
+        fence: ImportCommitFence,
+        stretch_factor: Option<f64>,
+    ) -> Result<String, DesktopError> {
+        // 400 / 20 BPM covers the full tempo UI range without accepting unbounded expansion.
+        if stretch_factor.is_some_and(|factor| factor > 20.0) {
+            return Err(DesktopError::ImportStretchTooLarge);
+        }
+        let stretch = stretch_factor
+            .filter(|factor| *factor != 1.0)
+            .map(StretchMode::rate)
+            .transpose()?;
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
-            .to_string();
+            .into_owned();
         self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
-            let track_id = TrackId::from_uuid(Uuid::new_v4());
+            let track_id = track.unwrap_or_else(|| TrackId::from_uuid(Uuid::new_v4()));
             let clip_id = ClipId::from_uuid(Uuid::new_v4());
-            Ok(Batch::new(
-                format!("Import {track_name}"),
-                vec![
-                    Command::AddMediaAsset(AddMediaAsset {
-                        asset: imported.asset().clone(),
-                    }),
-                    Command::AddTrack(AddTrack {
-                        id: track_id,
-                        kind: TrackKind::Audio,
-                        name: track_name.clone(),
-                    }),
-                    Command::AddClip(AddClip {
-                        track: track_id,
-                        clip: clip_id,
-                        placement: ClipPlacement::Absolute {
-                            start: SampleTime::new(start_sample)?,
-                        },
-                        extent: ClipExtent::Samples { len: frames },
-                        content: ClipContent::Audio(AudioClipContent::new(
-                            imported.asset().id(),
-                            SampleTime::ZERO,
-                            frames,
-                            StretchMode::None,
-                        )?),
-                    }),
-                ],
-            ))
+            let mut commands = vec![Command::AddMediaAsset(AddMediaAsset {
+                asset: imported.asset().clone(),
+            })];
+            if track.is_none() {
+                commands.push(Command::AddTrack(AddTrack {
+                    id: track_id,
+                    kind: TrackKind::Audio,
+                    name: track_name.clone(),
+                }));
+            }
+            commands.push(Command::AddClip(AddClip {
+                track: track_id,
+                clip: clip_id,
+                placement: ClipPlacement::Absolute { start },
+                extent: ClipExtent::Samples { len: frames },
+                content: ClipContent::Audio(AudioClipContent::new(
+                    imported.asset().id(),
+                    SampleTime::ZERO,
+                    frames,
+                    StretchMode::None,
+                )?),
+            }));
+            if let Some(mode @ StretchMode::Rate(factor)) = stretch {
+                commands.push(Command::SetClipStretch(float_core::SetClipStretch {
+                    clip_id,
+                    mode,
+                    factor,
+                }));
+            }
+            Ok(Batch::new(format!("Import {track_name}"), commands))
         })
     }
 
@@ -6304,6 +6307,94 @@ mod async_agent_import_revision_tests {
 
     fn agent_context() -> ApplyContext {
         user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ai)
+    }
+
+    #[test]
+    fn loop_import_commits_stretch_and_creation_as_one_undoable_edit() {
+        for on_existing_track in [false, true] {
+            let (temp, facade, service, track) = fixture("stretch-import");
+            let wav = temp.path().join("loop.wav");
+            write_wav(&wav, 1);
+            let app = tauri::test::mock_app();
+            let events = listen(app.handle());
+            let initial = service.snapshot().unwrap();
+            let sample_rate = i64::from(initial.project().meta().sample_rate());
+            facade
+                .import_media_at(
+                    app.handle().clone(),
+                    &wav,
+                    on_existing_track.then_some(track),
+                    24_000,
+                    "stretch-loop".into(),
+                    Some(0.75),
+                )
+                .unwrap();
+            wait_for_stage(&events, "done", Duration::from_secs(30));
+            let snapshot = service.snapshot().unwrap();
+            assert_eq!(snapshot.revision().get(), initial.revision().get() + 1);
+            assert_eq!(snapshot.project().pool().len(), 1);
+            let landed = snapshot
+                .project()
+                .tracks()
+                .iter()
+                .find(|t| !t.clips().is_empty())
+                .unwrap();
+            assert_eq!(landed.id() == track, on_existing_track);
+            let clip = landed.clips().first().unwrap();
+            assert_eq!(
+                clip.placement,
+                ClipPlacement::Absolute {
+                    start: SampleTime::new(24_000).unwrap()
+                }
+            );
+            assert_eq!(
+                clip.extent,
+                ClipExtent::Samples {
+                    len: sample_rate * 3 / 4
+                }
+            );
+            let ClipContent::Audio(audio) = &clip.content else {
+                panic!("expected audio clip")
+            };
+            assert_eq!(audio.source_len, sample_rate);
+            assert_eq!(audio.stretch, StretchMode::Rate(0.75));
+            assert_eq!(audio.pitch_semitones, 0.0);
+
+            let end_sample = 24_000 + (sample_rate * 3 / 4) as u64;
+            let rendered = facade
+                .render_preview(SampleRange {
+                    start_sample: 0,
+                    end_sample: end_sample + 128,
+                })
+                .unwrap();
+            assert_eq!(rendered.audio.len(), (end_sample as usize + 128) * 2);
+            assert!(rendered.audio.iter().all(|sample| sample.is_finite()));
+            assert!(
+                rendered.audio[48_000..end_sample as usize * 2]
+                    .iter()
+                    .any(|sample| sample.abs() > 0.01)
+            );
+            assert!(
+                rendered.audio[end_sample as usize * 2..]
+                    .iter()
+                    .all(|sample| sample.abs() < 1.0e-6)
+            );
+
+            facade.undo(true).unwrap();
+            let undone = service.snapshot().unwrap();
+            assert!(undone.project().pool().is_empty());
+            assert!(
+                undone
+                    .project()
+                    .tracks()
+                    .iter()
+                    .all(|t| t.clips().is_empty())
+            );
+            assert_eq!(
+                undone.project().tracks().len(),
+                initial.project().tracks().len()
+            );
+        }
     }
 
     #[test]
