@@ -186,17 +186,6 @@
 .dock-content .mixer-strips .lufs-bar-wrapper .bar-label { font-size: 8px; line-height: 1; }
 .dock-content .mixer-strips .lufs-bar-bg { width: 8px; min-height: 0; }
 .dock-content .mixer-strips .master-extra-meters .spectrum-analyzer-wrapper.fluid { flex: 0 0 auto; height: 64px; min-height: 64px; width: 100%; }
-.dock-content .mixer-strips .mixer-routing summary {
-  display: block; list-style: none; padding: 3px 4px; cursor: pointer;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary);
-}
-.dock-content .mixer-strips .mixer-routing summary::-webkit-details-marker { display: none; }
-.dock-content .mixer-strips .mixer-routing summary::before { content: "\25B8"; display: inline-block; width: 1em; }
-.dock-content .mixer-strips .mixer-routing[open] summary::before { content: "\25BE"; }
-.dock-content .mixer-strips .mixer-routing .mixer-sends,
-.dock-content .mixer-strips .mixer-routing .mixer-send-item { min-width: 0; max-width: 100%; }
-.dock-content .mixer-strips .mixer-routing select,
-.dock-content .mixer-strips .mixer-routing input { max-width: 100%; min-width: 0; box-sizing: border-box; text-overflow: ellipsis; }
 .dock-content .mixer-strips .value-row {
   display: flex; align-items: baseline; justify-content: space-between; gap: 4px; min-width: 0; font-size: var(--font-2xs); cursor: help;
 }
@@ -238,12 +227,12 @@
 .dock-content .mixer-strips .channel-strip {
   height: max(100%, 300px);
   min-height: 300px;
-  grid-template-rows: minmax(40px, 168px) 30px 18px 48px minmax(var(--fader-row-min), 1fr) 24px 20px;
+  grid-template-rows: minmax(40px, 168px) 100px 18px 48px minmax(var(--fader-row-min), 1fr) 24px 20px;
 }
 .dock-content .mixer-strips .track-channel-controls-compact {
   grid-template-rows: 48px minmax(var(--fader-row-min), 1fr) 24px;
 }
-.dock-content .mixer-strips .mixer-routing,
+.dock-content .mixer-strips .mixer-routing { height: auto; max-height: 100px; }
 .dock-content .mixer-strips .master-detail-dock { height: 30px; max-height: 30px; }
 
 /*
@@ -297,7 +286,6 @@
     grid-template-rows: subgrid;
     row-gap: 2px;
   }
-  .dock-content .mixer-strips .mixer-routing,
   .dock-content .mixer-strips .master-detail-dock { height: auto; min-height: 20px; max-height: 150px; }
   .dock-content .mixer-strips .track-channel-controls-compact > .knob-control {
     grid-template-columns: 36px minmax(0, 1fr);

@@ -1,0 +1,29 @@
+.history-section.hist-panel { margin: 0; padding: 8px 0; min-width: 0; }
+.hist-heading, .hist-group-head, .hist-current, .hist-prior-toggle { display: flex; align-items: center; gap: 6px; }
+.hist-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 8px; }
+.hist-heading h2 { font-size: var(--font-md); margin: 0; }
+.hist-filter { display: flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.hist-panel button { min-height: 24px; padding: 2px 5px; border: 1px solid var(--line-soft); border-radius: var(--radius-xs); font-size: var(--font-2xs); color: var(--text-primary); background: var(--surface-1); cursor: pointer; }
+.hist-panel button:disabled { cursor: default; opacity: .55; }
+.hist-panel .hist-filter button:not([aria-pressed="true"]) { border-color: transparent; background: transparent; color: var(--text-secondary); }
+.hist-current { color: var(--accent); font-size: var(--font-xs); font-weight: 650; margin: 4px 0; }
+.hist-current::after { content: ''; flex: 1; height: 1px; background: currentColor; }
+.hist-row { display: grid; grid-template-columns: 21px minmax(0, 1fr) auto; align-items: center; gap: 6px; min-height: 40px; padding: 3px 5px; border-radius: var(--radius-sm); }
+.hist-row:hover, .hist-row:focus-within { background: var(--surface-2); }
+.hist-icon { display: grid; place-items: center; aspect-ratio: 1; border-radius: var(--radius-xs); color: var(--text-secondary); background: var(--surface-2); }
+.hist-text { display: grid; min-width: 0; gap: 2px; }
+.hist-text > *, .hist-group-head strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hist-text strong, .hist-group-head strong { font-size: var(--font-xs); }
+.hist-text small, .hist-time, .hist-panel .history-empty { color: var(--text-secondary); font-size: var(--font-2xs); }
+.hist-time { grid-column: 3; grid-row: 1; justify-self: end; font-variant-numeric: tabular-nums; }
+.hist-return { grid-column: 3; grid-row: 1; opacity: 0; pointer-events: none; }
+.hist-row:hover .hist-return, .hist-row:focus-within .hist-return { opacity: 1; pointer-events: auto; }
+.hist-row:has(.hist-return):is(:hover, :focus-within) .hist-time { visibility: hidden; }
+.hist-group { border: 1px solid var(--line); border-radius: var(--radius-md); background: color-mix(in srgb, var(--accent) 7%, var(--surface-1)); margin-block: 4px; }
+.hist-group-head { flex-wrap: wrap; padding: 4px 5px; }
+.hist-group-head strong { flex: 1; min-width: 0; }
+.hist-group-head .ui-icon { color: var(--accent); flex: none; }
+.hist-panel .hist-prior-toggle { width: 100%; justify-content: flex-start; text-align: start; min-height: 30px; margin-top: 8px; }
+.hist-prior-toggle small { color: var(--text-secondary); }
+.hist-prior-toggle .ui-icon { margin-inline-start: auto; rotate: -90deg; }
+.hist-prior-toggle[aria-expanded="true"] .ui-icon { rotate: 0deg; }

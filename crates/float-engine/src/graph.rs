@@ -2923,6 +2923,9 @@ impl GraphCompiler {
                             meter: Some(Arc::new(crate::metering::InstanceMeterTap::new(
                                 project.meta().sample_rate(),
                                 effect.plugin_id().id == "float.eq",
+                                effect.plugin_id().id == "float.eq"
+                                    || float_dsp::physical::registration(&effect.plugin_id().id)
+                                        .is_some(),
                             ))),
                             previewed: AtomicBool::new(false),
                         });
@@ -7257,7 +7260,15 @@ impl CompiledGraph {
         let gain_reduction_db = processor
             .take_gain_reduction(crate::metering::GainReductionReader::Editor)
             .map(crate::metering::gain_to_reduction_db);
-        Some(meter.snapshot(instance, gain_reduction_db))
+        let mut snapshot = meter.snapshot(instance, gain_reduction_db);
+        if let CompiledProcessorKind::BuiltIn(processor) = &processor.processor
+            && let RtPluginProcessor::DrumSynth(drums) = processor.as_ref()
+        {
+            snapshot.drum_peaks = Some(crate::metering::DrumPeakLevels::from_linear(
+                drums.take_peaks(),
+            ));
+        }
+        Some(snapshot)
     }
 
     /// Checks the compiled target before control-side audition is queued.

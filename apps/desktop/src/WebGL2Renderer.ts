@@ -10,6 +10,7 @@ import {
   clipStartSample,
   clipStartTick,
   clipToPixels,
+  CLIP_TITLE_HEIGHT_PX,
   beatTickToSample,
   midiNotePixelRange,
   meterPosition,
@@ -18,13 +19,42 @@ import {
   sampleToX,
 } from "./renderer";
 import { visibleWaveformColumns } from "./waveform";
-import { currentResolvedTheme } from "./theme";
-import type { ResolvedTheme } from "./theme";
+import { timelinePalette } from "./timelinePalette";
 
 // Each vertex: x, y (NDC), r, g, b, a
 const FLOATS_PER_VERTEX = 6;
 const VERTS_PER_QUAD = 6;
 const MAX_QUADS = 16_384;
+
+/** Clip body inset and corner radius in CSS px; must match `.timeline-region` (top +5, height lane-10, `--radius-sm`). */
+export const CLIP_BODY_INSET_PX = 5;
+export const CLIP_CORNER_RADIUS_PX = 6;
+
+export interface PixelRect { x: number; y: number; w: number; h: number }
+
+/**
+ * Splits a rounded rectangle into axis-aligned strips: one strip per pixel row inside the
+ * top and bottom corner bands, plus the straight middle. Drawing these with the existing
+ * flat-colour quads keeps the clip fill inside the rounded DOM border.
+ */
+export function roundedRectStrips(x: number, y: number, w: number, h: number, radius: number): PixelRect[] {
+  if (w <= 0 || h <= 0) return [];
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
+  const rows = Math.floor(r);
+  if (rows === 0) return [{ x, y, w, h }];
+  const strips: PixelRect[] = [];
+  for (let i = 0; i < rows; i++) {
+    const dy = r - (i + 0.5);
+    const inset = r - Math.sqrt(Math.max(0, r * r - dy * dy));
+    const sw = w - 2 * inset;
+    if (sw <= 0) continue;
+    strips.push({ x: x + inset, y: y + i, w: sw, h: 1 });
+    strips.push({ x: x + inset, y: y + h - i - 1, w: sw, h: 1 });
+  }
+  const middle = h - 2 * rows;
+  if (middle > 0) strips.push({ x, y: y + rows, w, h: middle });
+  return strips;
+}
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -44,58 +74,7 @@ void main() {
   out_color = v_color;
 }`;
 
-/** Theme-dependent timeline colors; WebGL quads take [r, g, b, a], the 2D overlay CSS strings. */
-export interface TimelinePalette {
-  laneBg: RGBA;
-  laneSep: RGBA;
-  clipMuted: RGBA;
-  waveform: RGBA;
-  loopBoundary: RGBA;
-  rulerBg: RGBA;
-  midiNote: RGBA;
-  /** Unselected clip body = track color * clipTint[0] + clipTint[1]. */
-  clipTint: [number, number];
-  /** Selected clip body = track color * selectedTint. */
-  selectedTint: number;
-  rulerFill: string;
-  rulerText: string;
-  tempoMarker: string;
-}
-
-const LIGHT_PALETTE: TimelinePalette = {
-  laneBg: [0.977, 0.97, 0.955, 1],
-  laneSep: [0.95, 0.94, 0.92, 1],
-  clipMuted: [0.78, 0.77, 0.74, 1],
-  waveform: [0.32, 0.27, 0.24, 0.7],
-  loopBoundary: [0.3, 0.27, 0.24, 0.28],
-  rulerBg: [0.977, 0.97, 0.955, 1],
-  midiNote: [0.26, 0.29, 0.25, 0.8],
-  clipTint: [0.65, 0.35],
-  selectedTint: 1,
-  rulerFill: "#f9f7f4",
-  rulerText: "#66625c",
-  tempoMarker: "#86513b",
-};
-
-const DARK_PALETTE: TimelinePalette = {
-  laneBg: [0.086, 0.086, 0.094, 1],
-  laneSep: [0.133, 0.133, 0.149, 1],
-  clipMuted: [0.29, 0.28, 0.26, 1],
-  waveform: [0.95, 0.93, 0.9, 0.7],
-  loopBoundary: [0.92, 0.89, 0.84, 0.22],
-  rulerBg: [0.086, 0.086, 0.094, 1],
-  midiNote: [0.95, 0.96, 0.93, 0.82],
-  clipTint: [0.5, 0.06],
-  selectedTint: 0.78,
-  rulerFill: "#161618",
-  rulerText: "#9c9ca4",
-  tempoMarker: "#d4906f",
-};
-
-/** Palette for the theme currently painted on the document. */
-export function timelinePalette(theme: ResolvedTheme = currentResolvedTheme()): TimelinePalette {
-  return theme === "dark" ? DARK_PALETTE : LIGHT_PALETTE;
-}
+export { timelinePalette, type TimelinePalette } from "./timelinePalette";
 
 const RULER_HEIGHT_PX = 48;
 const TIME_SCALE_HEIGHT_PX = 24;
@@ -136,25 +115,6 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
   }
 
-  let lastTempoLabelEnd = -Infinity;
-  for (const change of vp.tempoChanges ?? []) {
-    if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
-    const x = sampleToX(change.start_sample, vp);
-    ctx.fillStyle = palette.tempoMarker;
-    ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
-    ctx.font = `${10 * vp.dpr}px monospace`;
-    // Tempo labels sit on their own line below the bar numbers so they never collide.
-    // Skip a label that would be drawn on top of the previous one (changes packed closer than the text is wide).
-    const tempoLabel = `${change.bpm.toFixed(1)} BPM`;
-    const labelLeft = x + 4 * vp.dpr;
-    const labelRight = labelLeft + ctx.measureText(tempoLabel).width;
-    if (labelLeft >= lastTempoLabelEnd && labelRight <= vp.widthPx) {
-      ctx.fillText(tempoLabel, labelLeft, 13 * vp.dpr);
-      lastTempoLabelEnd = labelRight + 4 * vp.dpr;
-    }
-    ctx.font = `${10 * vp.dpr}px monospace`;
-    ctx.fillStyle = palette.rulerText;
-  }
 }
 
 export class WebGL2Renderer implements TimelineRenderer {
@@ -252,8 +212,9 @@ export class WebGL2Renderer implements TimelineRenderer {
         }
       }
     }
+    const bodyQuads = 2 * Math.floor(CLIP_CORNER_RADIUS_PX * vp.dpr) + 1;
     const waveformColumnLimit = visibleAudioClips === 0 ? 0 : Math.max(1,
-      Math.floor((MAX_QUADS - 1 - tracks.length - visibleClips) / visibleAudioClips));
+      Math.floor((MAX_QUADS - 1 - tracks.length - visibleClips * bodyQuads) / visibleAudioClips));
 
     // Track lane backgrounds
     if (trackLayouts) {
@@ -288,6 +249,9 @@ export class WebGL2Renderer implements TimelineRenderer {
           px.h = vp.laneHeightPx; // clip height is fixed
         }
         const cy = contentY + px.y;
+        // The body matches the rounded DOM region box exactly, so no square corner shows outside its border.
+        const bodyY = cy + CLIP_BODY_INSET_PX * vp.dpr;
+        const bodyH = Math.max(1, px.h - 2 * CLIP_BODY_INSET_PX * vp.dpr);
         const selected = selectedClipIds.has(clip.clip_id);
         const muted = track.mute;
         const hex = resolveClipColor(clip.color, track.track_id, trackColors);
@@ -303,7 +267,9 @@ export class WebGL2Renderer implements TimelineRenderer {
               1,
             ] as RGBA;
         // Clip body
-        this.pushQuad(px.x, cy + 1, px.w, px.h - 2, baseColor, vp);
+        for (const strip of roundedRectStrips(px.x, bodyY, px.w, bodyH, CLIP_CORNER_RADIUS_PX * vp.dpr)) {
+          this.pushQuad(strip.x, strip.y, strip.w, strip.h, baseColor, vp);
+        }
 
         // Waveform peaks
         if (clip.content.type === "audio") {
@@ -325,11 +291,11 @@ export class WebGL2Renderer implements TimelineRenderer {
               const repeatX = px.fullX + repeat * periodW;
               const repeatW = Math.min(periodW, px.fullX + px.fullW - repeatX);
               if (repeatW <= 0) break;
-              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, cy + 1, periodW,
-                px.h - 2, px.x, Math.min(px.x + px.w, repeatX + repeatW), columnsPerRepeat, vp,
+              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, bodyY, periodW,
+                bodyH, px.x, Math.min(px.x + px.w, repeatX + repeatW), columnsPerRepeat, vp,
                 palette.waveform);
               if (repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
-                this.pushQuad(repeatX, cy + 1, Math.max(1, vp.dpr), px.h - 2,
+                this.pushQuad(repeatX, bodyY, Math.max(1, vp.dpr), bodyH,
                   palette.loopBoundary, vp);
               }
             }
@@ -353,10 +319,10 @@ export class WebGL2Renderer implements TimelineRenderer {
               if (note.key > maxKey) maxKey = note.key;
             }
             const span = Math.max(12, maxKey - minKey + 1);
-            const lowKey = (minKey + maxKey) / 2 - span / 2;
+            const highKey = (minKey + maxKey + span - 1) / 2;
             // Reserve a title band (the HTML clip label) so notes never draw under the name.
-            const innerTop = cy + 24 * vp.dpr;
-            const innerH = Math.max(4 * vp.dpr, px.h - 30 * vp.dpr);
+            const innerTop = cy + (5 + CLIP_TITLE_HEIGHT_PX + 3) * vp.dpr;
+            const innerH = Math.max(4 * vp.dpr, px.h - (13 + CLIP_TITLE_HEIGHT_PX) * vp.dpr);
             const rowH = innerH / span;
             const clipStartX = sampleToX(clipStartSample(clip, vp), vp);
             const clipEndX = sampleToX(clipEndSample(clip, vp), vp);
@@ -370,8 +336,9 @@ export class WebGL2Renderer implements TimelineRenderer {
               const x0 = Math.max(px.x, clipStartX, nx);
               const x1 = Math.min(px.x + px.w, clipEndX, nxEnd);
               if (x1 <= x0) continue;
-              const ny = innerTop + (lowKey + span - 1 - note.key) * rowH;
-              this.pushQuad(x0, ny, x1 - x0, Math.max(vp.dpr, rowH - vp.dpr), palette.midiNote, vp);
+              const noteHeight = Math.max(vp.dpr, rowH - vp.dpr);
+              const ny = innerTop + Math.min(innerH - noteHeight, (highKey - note.key) * rowH);
+              this.pushQuad(x0, ny, x1 - x0, noteHeight, palette.midiNote, vp);
             }
           }
         }

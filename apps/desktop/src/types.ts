@@ -524,6 +524,8 @@ export interface DesktopState {
   /** Key signatures and chord track. Older backends omit it. */
   harmony?: Harmony;
   history: HistoryEntry[];
+  /** Live, unapplied operations in replay order; absent on older backends. */
+  redo_history?: HistoryEntry[];
   /** Audit entries from `history.jsonl` recorded before this session; not undoable. */
   prior_history: PriorHistoryEntry[];
   /** True when the audit log was cut short by a corrupted line. */
@@ -607,6 +609,8 @@ export interface ProjectAnalysisResult {
   truncated: boolean;
   fidelity: PreviewFidelity;
   analysis: AnalysisSummary & { sample_rate: number; channels: number; frames: number };
+  /** Frame offsets are relative to the render, and label the centers of three-second windows. */
+  short_term_series?: { first_frame: number; interval_frames: number; values: (number | null)[] };
   stereo: { correlation: number; width_db: number | null } | null;
 }
 
@@ -1079,7 +1083,15 @@ export interface PluginEditorMediaSlot {
   name: string;
 }
 
+export interface DrumEditorTrack {
+  clips: Array<Pick<ClipDetail, "placement" | "extent" | "content" | "muted"> & { id: string }>;
+  markers: MarkerDetail[];
+  tempo_changes: TempoChange[];
+  meter_segments: MeterSegment[];
+}
+
 export interface PluginEditorState {
+  drum_track?: DrumEditorTrack;
   /** Cache invalidation token; older backends omit it. */
   graph_generation?: number;
   instance_id: string;
@@ -1089,12 +1101,15 @@ export interface PluginEditorState {
   revision: number;
   sample_rate: number;
   parameters: PluginEditorParameter[];
+  note_range?: [number, number] | null;
   /** Media the instance plays, one entry per pad or zone; null where empty. */
   media_slots: (PluginEditorMediaSlot | null)[];
 }
 
 /** Live meters for one detached built-in device editor (`get_plugin_editor_meters`). */
 export interface PluginEditorMeters {
+  drum_peaks?: { pads_db: number[]; output_db: [number, number] };
+  position_sample?: number;
   instance_id: string;
   /** Frames processed so far; unchanged between reads means the display is idle. */
   processed_frames: number;

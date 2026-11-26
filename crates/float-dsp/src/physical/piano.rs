@@ -150,6 +150,9 @@ const P_LEVEL: usize = 11;
 const VOICES: usize = 48;
 /// Mode capacity of one voice.
 const VOICE_MODES: usize = 176;
+/// Inclusive range of the modelled acoustic keyboard; MIDI outside still plays.
+pub(super) const NOTE_RANGE: [u8; 2] = [21, 108];
+
 /// Highest transverse partials modelled per note.
 const MAX_PARTIALS: usize = 132;
 /// Partials that receive unison/polarisation aftersound modes.
@@ -501,7 +504,8 @@ impl Voice for PianoVoice {
             f64::from(note),
             f64::from(velocity.clamp(1, 127)) / 127.0,
         );
-        let m = f64::from(note).clamp(21.0, 108.0);
+        let [low, high] = NOTE_RANGE;
+        let m = f64::from(note).clamp(f64::from(low), f64::from(high));
         let key = (m - 64.5) / 43.5;
         let tune = 2.0_f64.powf(params[P_TUNE] / 1200.0) * self.bend;
         self.base_bend = self.bend;
@@ -1113,6 +1117,15 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn projected_keyboard_matches_piano_calibration_endpoints() {
+        assert_eq!(
+            super::super::note_range("float.piano"),
+            Some([STRIKE[0].0 as u8, STRIKE[STRIKE.len() - 1].0 as u8])
+        );
+        assert_eq!(super::super::note_range("float.winds"), None);
+    }
+
     #[test]
     fn hammer_contact_shortens_with_velocity_and_register() {
         for rate in [44_100.0, 48_000.0, 88_200.0, 96_000.0] {

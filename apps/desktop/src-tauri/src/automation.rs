@@ -239,6 +239,7 @@ pub const METHODS: &[&str] = &[
     "capture_start",
     "capture_stop",
     "capture_status",
+    "get_audio_runtime_metrics",
     "runtime_metrics",
     "wait_revision",
     "wait_transport",
@@ -260,6 +261,7 @@ pub const METHODS: &[&str] = &[
     "transport_toggle",
     "get_plugin_editor_state",
     "get_plugin_editor_meters",
+    "focus_drum_midi_clip",
     "preview_plugin_editor_parameter",
     "trigger_instrument_note",
     "load_instrument_sample",
@@ -267,6 +269,7 @@ pub const METHODS: &[&str] = &[
     "load_factory_instrument",
     "clear_instrument_sample",
     "set_plugin_editor_parameter",
+    "set_plugin_editor_enabled",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
     "start_plugin_scan",
@@ -489,8 +492,8 @@ fn method_params() -> Value {
         "apply_batch":["batch","source?","action_id?","base_revision?"],
         "transport_control":["action"], "capture_start":["path","sample_rate?"],
         "wait_revision":["min_revision","timeout_ms?"], "wait_transport":["playing","timeout_ms?"],
-        "import_media":["path"], "import_media_to_track":["path","track_id","start_sample","job_id"],
-        "import_media_new_track":["path","start_sample","job_id"], "export_audio":["config"], "cancel_export":[],
+        "import_media":["path"], "import_media_to_track":["path","track_id","start_sample","job_id","stretch_factor?","base_revision?"],
+        "import_media_new_track":["path","start_sample","job_id","stretch_factor?","base_revision?"], "export_audio":["config"], "cancel_export":[],
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
         "inject_midi":["events"],
@@ -516,6 +519,8 @@ fn method_params() -> Value {
         "get_plugin_catalog":[], "start_plugin_scan":[],
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     });
+    params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
+    params["set_plugin_editor_enabled"] = json!(["instance_id", "enabled", "base_revision"]);
     params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
     params["confirm_destructive"] = json!([
         "batch",
@@ -658,6 +663,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         | "musical_typing_state" => Err(RpcError::new(
             "the Musical Typing window is unavailable in non-interactive mode; use inject_midi",
         )),
+        "focus_drum_midi_clip" => Err(RpcError::new("clip focus is a graphical editor operation")),
         "open_plugin_editor" => {
             let app = ctx
                 .app_handle
@@ -738,6 +744,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             drop(staged);
             ok(result?)
         }
+        "set_plugin_editor_enabled" => ok(facade.set_plugin_editor_enabled(
+            param(params, "instance_id")?,
+            param(params, "enabled")?,
+            param(params, "base_revision")?,
+        )?),
         "set_plugin_editor_parameters" => ok(facade.set_plugin_editor_parameters(
             param(params, "instance_id")?,
             param(params, "parameters")?,
@@ -878,6 +889,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        "get_audio_runtime_metrics" => ok(ctx.runtime.service().runtime_metrics()?),
         "runtime_metrics" => {
             let tap = ctx.runtime.service().output_tap();
             let metrics = ctx.runtime.service().runtime_metrics()?;
@@ -1017,18 +1029,23 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             param_opt::<TrackId>(params, "track_id")?,
             param(params, "start_sample")?,
         )?),
-        "import_media_to_track" => ok(facade.import_media_to_track(
+        "import_media_to_track" => ok(facade.import_media_at(
             ctx.progress_sink(),
             Path::new(&param::<String>(params, "path")?),
-            param(params, "track_id")?,
+            Some(param(params, "track_id")?),
             param(params, "start_sample")?,
             param(params, "job_id")?,
+            param_opt(params, "stretch_factor")?,
+            param_opt(params, "base_revision")?,
         )?),
-        "import_media_new_track" => ok(facade.import_media_new_track(
+        "import_media_new_track" => ok(facade.import_media_at(
             ctx.progress_sink(),
             Path::new(&param::<String>(params, "path")?),
+            None,
             param(params, "start_sample")?,
             param(params, "job_id")?,
+            param_opt(params, "stretch_factor")?,
+            param_opt(params, "base_revision")?,
         )?),
         "cancel_import" => {
             facade.cancel_import(&param::<String>(params, "job_id")?);

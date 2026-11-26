@@ -226,10 +226,11 @@ export function DeviceScreen({ label, hint, idleText, live, children, className 
   return (
     <figure className={`device-screen ${className}`} aria-label={label} aria-describedby={hint ? hintId : undefined}>
       {children}
-      {idleText && live === false && <span className="device-screen-idle">{idleText}</span>}
-      {(hint || footer) && (
+      {(hint || footer || (idleText && live === false)) && (
         <figcaption className="device-screen-caption">
           {hint && <span id={hintId}>{hint}</span>}
+          {/* The idle note sits in the caption so it never covers handles or value tags in the plot. */}
+          {idleText && live === false && <span className="device-screen-idle">{idleText}</span>}
           {footer}
         </figcaption>
       )}

@@ -689,6 +689,7 @@ pub async fn import_midi_file(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn import_media_to_track(
     app: tauri::AppHandle,
@@ -697,13 +698,23 @@ pub async fn import_media_to_track(
     track_id: TrackId,
     start_sample: i64,
     job_id: String,
+    stretch_factor: Option<f64>,
+    base_revision: Option<u64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
     let sink = state.sink_with(app);
     run_service_call("import_media_to_track", move || {
         facade
-            .import_media_to_track(sink, &path, track_id, start_sample, job_id)
+            .import_media_at(
+                sink,
+                &path,
+                Some(track_id),
+                start_sample,
+                job_id,
+                stretch_factor,
+                base_revision,
+            )
             .map_err(error_string)
     })
     .await
@@ -716,13 +727,23 @@ pub async fn import_media_new_track(
     path: String,
     start_sample: i64,
     job_id: String,
+    stretch_factor: Option<f64>,
+    base_revision: Option<u64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
     let sink = state.sink_with(app);
     run_service_call("import_media_new_track", move || {
         facade
-            .import_media_new_track(sink, &path, start_sample, job_id)
+            .import_media_at(
+                sink,
+                &path,
+                None,
+                start_sample,
+                job_id,
+                stretch_factor,
+                base_revision,
+            )
             .map_err(error_string)
     })
     .await
@@ -1500,6 +1521,7 @@ pub async fn undo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
+    base_revision: Option<u64>,
 ) -> Result<Option<HistoryMoveView>, String> {
     let editors = editors.inner().clone();
     let editors_for_retry = editors.clone();
@@ -1508,7 +1530,12 @@ pub async fn undo(
         .map_err(|_| "undo editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("undo", move || {
-        let expected_revision = facade.revision().map_err(error_string)?;
+        // A caller that reviewed the history passes the revision it saw, so a
+        // concurrent edit is rejected instead of being undone in its place.
+        let expected_revision = match base_revision {
+            Some(revision) => revision,
+            None => facade.revision().map_err(error_string)?,
+        };
         match facade.undo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
@@ -1536,6 +1563,7 @@ pub async fn redo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
+    base_revision: Option<u64>,
 ) -> Result<Option<HistoryMoveView>, String> {
     let editors = editors.inner().clone();
     let editors_for_retry = editors.clone();
@@ -1544,7 +1572,10 @@ pub async fn redo(
         .map_err(|_| "redo editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("redo", move || {
-        let expected_revision = facade.revision().map_err(error_string)?;
+        let expected_revision = match base_revision {
+            Some(revision) => revision,
+            None => facade.revision().map_err(error_string)?,
+        };
         match facade.redo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
@@ -4076,6 +4107,7 @@ mod tests {
             markers: vec![],
             harmony: float_core::Harmony::default(),
             history: vec![],
+            redo_history: vec![],
             prior_history: Arc::new(vec![]),
             prior_history_truncated: false,
             can_undo: false,
@@ -4313,6 +4345,18 @@ pub async fn transport_toggle(
     .await
 }
 
+/// Reads callback timing and underrun counters without changing the project.
+#[tauri::command]
+pub async fn get_audio_runtime_metrics(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<float_engine::RuntimeMetrics, String> {
+    let service = Arc::clone(state.service());
+    run_service_call("get_audio_runtime_metrics", move || {
+        service.runtime_metrics().map_err(|error| error.to_string())
+    })
+    .await
+}
+
 /// Reads one coherent instance-scoped editor snapshot.
 #[tauri::command]
 pub async fn get_plugin_editor_state(
@@ -4341,6 +4385,23 @@ pub async fn get_plugin_editor_meters(
     let facade = state.facade.clone();
     run_service_call("get_plugin_editor_meters", move || {
         facade.plugin_editor_meters(instance_id)
+    })
+    .await
+}
+
+/// Focuses a MIDI clip owned by this particular drum editor, without editing the project.
+#[tauri::command]
+pub async fn focus_drum_midi_clip(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    clip_id: float_core::ClipId,
+) -> Result<(), String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let facade = state.facade.clone();
+    let app = window.app_handle().clone();
+    run_service_call("focus_drum_midi_clip", move || {
+        crate::plugin_editors::focus_drum_midi_clip(&app, &facade, instance_id, clip_id)
     })
     .await
 }
@@ -4489,6 +4550,23 @@ pub async fn set_plugin_editor_parameter(
     let facade = state.facade.clone();
     run_service_call("set_plugin_editor_parameter", move || {
         facade.set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
+    })
+    .await
+}
+
+/// Toggles the built-in processor owned by this editor using the normal edit history.
+#[tauri::command]
+pub async fn set_plugin_editor_enabled(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    enabled: bool,
+    base_revision: u64,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let facade = state.facade.clone();
+    run_service_call("set_plugin_editor_enabled", move || {
+        facade.set_plugin_editor_enabled(instance_id, enabled, base_revision)
     })
     .await
 }

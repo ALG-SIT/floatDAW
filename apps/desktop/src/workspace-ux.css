@@ -14,7 +14,6 @@
 .song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-h-lg); width: var(--control-h-lg); height: var(--control-h-lg); padding: var(--space-2); border-radius: var(--radius-md); }
 .song-map-shell .project-state { min-width: 0; font-size: var(--font-2xs); }
 .song-map-shell .bottom-dock { padding: 0 10px 8px; overflow: hidden; }
-.song-map-shell .bottom-dock.detail-empty { min-height: 40px; }
 .dock-header { display: flex; align-items: center; gap: 8px; flex: 0 0 30px; min-height: 30px; }
 .dock-header .deck-tabs { flex: 1; min-width: 0; }
 .dock-toggle { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 30px; height: 28px; padding: 4px; }
@@ -51,7 +50,6 @@
 /* Fader */
 .knob-control.fader .knob-body { position: relative; width: 100%; height: 20px; border-radius: 10px; background: var(--fader-track-bg); box-shadow: inset 0 1px 2px var(--shadow-color), inset 0 0 0 1px var(--fader-track-edge); overflow: hidden; }
 .knob-control.fader .knob-face { inset: 0; border: 0; border-radius: inherit; background: none; box-shadow: none; }
-.knob-control.fader .knob-face::after { display: none; }
 .knob-control.fader input.knob { border-radius: inherit; cursor: ew-resize; z-index: 3; }
 .knob-control.fader .knob-thumb { position: absolute; top: 2px; left: calc(2px + var(--knob-unit, 0) * (100% - 20px)); width: 16px; height: 16px; box-sizing: border-box; border-radius: 50%; border: 1.5px solid var(--fader-thumb-ring); background: radial-gradient(circle at 50% 30%, var(--fader-thumb-hi), var(--fader-thumb-lo)); box-shadow: 0 1px 2px var(--shadow-color), inset 0 0 0 .5px rgb(255 255 255 / 35%); pointer-events: none; z-index: 2; }
 /* Two 3px bars and a 2px gap (8px) centred on the 20px track, like the thumb. */
@@ -64,10 +62,6 @@
 .knob-control.fader .peak-meter.decorative.clipped::after { content: ''; position: absolute; top: -1px; right: -1px; bottom: -1px; width: 3px; border-radius: 1px; background: var(--danger); }
 .knob-control:focus-within .knob-body:has(input.knob:focus-visible) { outline: 2px solid var(--info); outline-offset: 1px; }
 /* Ring dial (pan) */
-.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-body { width: 28px; height: 28px; border-radius: 50%; background: conic-gradient(from -135deg, var(--dial-ring) 0 var(--knob-arc-from), var(--accent) var(--knob-arc-from) var(--knob-arc-to), var(--dial-ring) var(--knob-arc-to) 270deg, transparent 270deg); }
-.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face { inset: 3px; border: 1px solid var(--dial-cap-edge); background: radial-gradient(circle at 50% 30%, var(--dial-cap-hi), var(--dial-cap-lo) 75%); box-shadow: 0 1px 2px var(--shadow-color); }
-.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face::after { display: none; }
-.track-header .track-channel-controls-header > .knob-control:not(.fader) .knob-face i { left: calc(50% - 1px); width: 2px; height: 40%; }
 /* In-place numeric entry (double-click / Enter) */
 .track-header .track-channel-controls-header > .knob-control > input.knob-value-input { position: absolute; z-index: 5; box-sizing: border-box; margin: 0; border: 2px solid var(--info); border-radius: 6px; outline: none; background: var(--surface-0); color: var(--text-primary); font-size: var(--font-xs); font-weight: 600; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 3px var(--info-soft); }
 .track-header .track-channel-controls-header > .knob-control.fader > input.knob-value-input { inset: 0; width: 100%; height: 20px; min-height: 20px; padding: 0 8px; text-align: left; }
@@ -95,7 +89,6 @@
 /* Gain dial: fixed tick marks unity so 0 dB is recognisable at a glance. */
 .knob-face .knob-tick { position: absolute; left: calc(50% - 1px); bottom: 50%; width: 2px; height: 50%; transform-origin: 50% 100%; pointer-events: none; }
 .knob-face .knob-tick::before { content: ''; position: absolute; top: -3px; left: 0; width: 2px; height: 4px; background: var(--text-secondary); border-radius: 1px; }
-.knob-face i { z-index: 2; }
 
 /* ---- Mixer strip: dial + M/S in a left column, fader with its scale on the right ---- */
 .mixer-strips .channel-strip { flex-basis: 150px; grid-template-columns: 58px minmax(0, 1fr); grid-template-rows: 18px 64px minmax(60px, 1fr) auto; column-gap: 6px; padding-inline: 6px; }

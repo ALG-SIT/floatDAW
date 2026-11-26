@@ -1,3 +1,4 @@
+import { AI_PROVIDERS, withAiProvider, type AiProviderId, type CredentialSource } from "../partnerProviders";
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
 import { ChatgptPlanSettings } from "./ChatgptPlanSettings";
@@ -26,11 +27,11 @@ const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
 const TABS: SettingsTab[] = ["general", "audio", "editing", "plugins", "ai", "integrations", "library", "acp"];
 
-type CredentialSource = "missing" | "session" | "keychain" | "development_env";
+
 
 export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp";
 
-type AiProviderId = "ollama" | "lm_studio" | "gemini" | "chatgpt_plan";
+
 
 export interface SettingsModalProps {
   settings: AppSettings;
@@ -49,6 +50,7 @@ export interface SettingsModalProps {
   onChangeAi: (ai: AppSettings["ai"]) => void;
   onClose: () => void;
   initialTab?: SettingsTab;
+  initialAiProvider?: AiProviderId;
   onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
   onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
   onPluginScanStarted?: () => void;
@@ -82,6 +84,7 @@ export default function SettingsModal({
   onChangeAi,
   onClose,
   initialTab,
+  initialAiProvider,
   onInsertPlugin,
   onPluginCatalogChange,
   onPluginScanStarted,
@@ -110,7 +113,8 @@ export default function SettingsModal({
   const dialogRef = useRef<HTMLDivElement>(null);
 
   // AI related states
-  const ai = settings.ai ?? {
+  const [previewProvider, setPreviewProvider] = useState(initialAiProvider);
+  const savedAi = settings.ai ?? {
     provider: null,
     endpoint: null,
     model: null,
@@ -119,6 +123,11 @@ export default function SettingsModal({
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
     partner_reasoning: false,
+  };
+  const ai = previewProvider ? withAiProvider(savedAi, previewProvider) : savedAi;
+  const changeAi: SettingsModalProps["onChangeAi"] = (next) => {
+    setPreviewProvider(undefined);
+    onChangeAi(next);
   };
   // Per-provider endpoint/model kept for the lifetime of this modal session, so switching providers and back is lossless.
   const providerMemoryRef = useRef<Partial<Record<AiProviderId, { endpoint: string; model: string }>>>({});
@@ -236,7 +245,7 @@ export default function SettingsModal({
       const ids = list.map((m) => m.id);
       setModels(ids);
       if (ids.length > 0 && !ids.includes(ai.model ?? "")) {
-        onChangeAi({ ...ai, model: ids[0] });
+        changeAi({ ...ai, model: ids[0] });
       }
       setTestResult(t("aiSettings.modelsLoaded", { count: ids.length }));
     } catch (err) {
@@ -765,29 +774,19 @@ export default function SettingsModal({
                 id="settings-ai-provider"
                 value={ai.provider ?? ""}
                 onChange={(e) => {
-                  const val = (["ollama", "lm_studio", "gemini", "chatgpt_plan"] as const)
-                    .find((provider) => provider === e.target.value) ?? null;
+                  const val = AI_PROVIDERS.find(provider => provider.id === e.target.value)?.id ?? null;
                   const memory = providerMemoryRef.current;
                   // Remember the endpoint/model of the provider being left so switching back restores them.
                   if (ai.provider) {
                     memory[ai.provider] = { endpoint: ai.endpoint ?? "", model: ai.model ?? "" };
                   }
                   const remembered = val ? memory[val] : undefined;
-                  onChangeAi({
-                    ...ai,
-                    provider: val,
-                    endpoint: val === "chatgpt_plan" ? null : remembered
-                      ? remembered.endpoint
-                      : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : null)),
-                    model: remembered ? remembered.model : "",
-                  });
+                  const next = withAiProvider(ai, val);
+                  changeAi(remembered ? { ...next, ...remembered } : next);
                 }}
               >
                 <option value="">{t("aiSettings.disabled")}</option>
-                <option value="ollama">Ollama</option>
-                <option value="lm_studio">LM Studio</option>
-                <option value="gemini">Gemini</option>
-                <option value="chatgpt_plan">ChatGPT plan</option>
+                {AI_PROVIDERS.map(provider => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
               </select>
             </div>
 
@@ -800,7 +799,7 @@ export default function SettingsModal({
                       id="settings-ai-endpoint"
                       type="text"
                       value={ai.endpoint ?? ""}
-                      onChange={(e) => onChangeAi({ ...ai, endpoint: e.target.value })}
+                      onChange={(e) => changeAi({ ...ai, endpoint: e.target.value })}
                       placeholder={ai.provider === "ollama" ? "http://127.0.0.1:11434" : "http://127.0.0.1:1234"}
                     />
                   </div>
@@ -850,7 +849,7 @@ export default function SettingsModal({
                       type="text"
                       style={{ flex: 1 }}
                       value={ai.model ?? ""}
-                      onChange={(e) => onChangeAi({ ...ai, model: e.target.value })}
+                      onChange={(e) => changeAi({ ...ai, model: e.target.value })}
                       placeholder={t("aiSettings.modelPlaceholder")}
                     />
                     <button type="button" className="secondary" disabled={modelsLoading} onClick={handleFetchModels}>
@@ -861,7 +860,7 @@ export default function SettingsModal({
                     <select
                       style={{ marginTop: "6px" }}
                       value={ai.model ?? ""}
-                      onChange={(e) => onChangeAi({ ...ai, model: e.target.value })}
+                      onChange={(e) => changeAi({ ...ai, model: e.target.value })}
                     >
                       {models.map(m => (
                         <option key={m} value={m}>{m}</option>
@@ -875,7 +874,7 @@ export default function SettingsModal({
                   <input
                     type="checkbox"
                     checked={ai.partner_reasoning}
-                    onChange={(e) => onChangeAi({ ...ai, partner_reasoning: e.target.checked })}
+                    onChange={(e) => changeAi({ ...ai, partner_reasoning: e.target.checked })}
                   />
                   <span>
                     <strong>{t("aiSettings.partnerReasoningTitle")}</strong>
@@ -889,7 +888,7 @@ export default function SettingsModal({
                     <input
                       type="checkbox"
                       checked={ai.jev_enabled}
-                      onChange={(e) => onChangeAi({ ...ai, jev_enabled: e.target.checked })}
+                      onChange={(e) => changeAi({ ...ai, jev_enabled: e.target.checked })}
                     />
                     <span>
                       <strong>{t("aiSettings.jevRoutingTitle")}</strong>
@@ -905,7 +904,7 @@ export default function SettingsModal({
                           id="settings-jev-model"
                           type="text"
                           value={ai.jev_model}
-                          onChange={(e) => onChangeAi({ ...ai, jev_model: e.target.value })}
+                          onChange={(e) => changeAi({ ...ai, jev_model: e.target.value })}
                         />
                       </div>
                       <div className="export-field">

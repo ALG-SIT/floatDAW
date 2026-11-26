@@ -7,7 +7,7 @@ import type { ProjectAnalysisResult } from "./types";
  * so the result, scope, error and in-flight request live here instead of
  * in component state. A request started before unmount still lands here when it resolves.
  */
-export type AnalysisScope = "project" | "loop";
+export type AnalysisScope = "project" | "loop" | "section";
 export type AnalysisStatus = "idle" | "loading" | "done" | "error";
 
 export interface AnalysisState {
@@ -15,9 +15,10 @@ export interface AnalysisState {
   status: AnalysisStatus;
   result: ProjectAnalysisResult | null;
   error: string | null;
+  measuredAt: number | null;
 }
 
-const INITIAL: AnalysisState = { scope: "project", status: "idle", result: null, error: null };
+const INITIAL: AnalysisState = { scope: "project", status: "idle", result: null, error: null, measuredAt: null };
 
 let state: AnalysisState = INITIAL;
 let requestId = 0;
@@ -55,7 +56,7 @@ export async function runAnalysis(range: { start_sample: number; end_sample: num
   try {
     const next = await invoke<ProjectAnalysisResult>("analyze_project", { range });
     if (id !== requestId) return;
-    set({ result: next, status: "done" });
+    set({ result: next, status: "done", measuredAt: Date.now() });
   } catch (err) {
     if (id !== requestId) return;
     set({ error: String(err), status: "error" });

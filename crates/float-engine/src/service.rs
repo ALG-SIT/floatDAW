@@ -1948,6 +1948,11 @@ impl EngineSnapshot {
         &self.history[..self.history_cursor]
     }
 
+    /// Returns the retained redo tail in replay order, starting at the current cursor.
+    pub fn redo_history(&self) -> &[HistoryEntry] {
+        &self.history[self.history_cursor..]
+    }
+
     /// Returns whether one applied history entry can be undone.
     pub const fn can_undo(&self) -> bool {
         self.history_cursor > 0
@@ -9415,6 +9420,25 @@ mod offline_graph_cache_tests {
             .unwrap();
         let undone = service.snapshot().unwrap();
         assert_eq!(undone.revision().get(), revision + 1);
+        assert!(undone.history().is_empty());
+        assert_eq!(
+            undone
+                .redo_history()
+                .iter()
+                .map(HistoryEntry::id)
+                .collect::<Vec<_>>(),
+            committed
+                .history()
+                .iter()
+                .map(HistoryEntry::id)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            undone
+                .redo_history()
+                .iter()
+                .all(|entry| entry.undo_group() == Some(&group))
+        );
         assert_eq!(undone.project().tracks()[0].volume(), float_core::Db::UNITY);
         assert!(!undone.project().tracks()[0].mute());
 

@@ -506,6 +506,9 @@ pub struct DesktopStateView {
     pub harmony: float_core::Harmony,
     /// Newest-first applied User/AI history for this session (undoable).
     pub history: Vec<HistoryEntryView>,
+    /// Unapplied session history in replay order (next redo first).
+    #[serde(default)]
+    pub redo_history: Vec<HistoryEntryView>,
     /// Newest-first audit entries recorded before this session (not undoable).
     pub prior_history: Arc<Vec<PriorHistoryEntryView>>,
     /// True when the audit log was cut short by a corrupted line.
@@ -847,6 +850,9 @@ pub enum DesktopError {
     /// Imported WAV length did not fit the Phase 0 sample domain.
     #[error("selected media has too many frames for the Phase 0 clip model")]
     MediaTooLong,
+    /// Stretch would exceed the import path's duration expansion limit.
+    #[error("loop import stretch factor exceeds 20")]
+    ImportStretchTooLarge,
     /// The destructive-only façade received a safe batch.
     #[error("the batch does not contain a destructive command")]
     NotDestructive,
@@ -1398,6 +1404,7 @@ impl DesktopFacade {
             markers: snapshot.project().markers().to_vec(),
             harmony: snapshot.project().harmony().clone(),
             history,
+            redo_history: ToolApi::redo_history_from(&snapshot),
             prior_history: Arc::clone(&self.prior_history),
             prior_history_truncated: self.prior_history_truncated,
             can_undo: snapshot.can_undo(),
@@ -3122,7 +3129,7 @@ impl DesktopFacade {
         }
     }
 
-    /// Imports one WAV and commits media, and clip creation to an existing track as one batch.
+    /// Imports one WAV into an existing track as one batch, preserving source duration.
     pub fn import_media_to_track<S: EventSink>(
         &self,
         app: S,
@@ -3131,17 +3138,43 @@ impl DesktopFacade {
         start_sample: i64,
         job_id: String,
     ) -> Result<String, DesktopError> {
-        self.import_media_to_track_with_context(
+        self.import_media_at(
             app,
             source,
-            track_id,
+            Some(track_id),
             start_sample,
+            job_id,
+            None,
+            None,
+        )
+    }
+
+    /// Imports audio at the given position, optionally stretching its duration without changing pitch.
+    ///
+    /// `base_revision` binds the commit to the project the caller measured (for example the
+    /// tempo a loop was stretched to); the import fails if the project changed meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_media_at<S: EventSink>(
+        &self,
+        app: S,
+        source: &Path,
+        track: Option<TrackId>,
+        start_sample: i64,
+        job_id: String,
+        stretch_factor: Option<f64>,
+        base_revision: Option<u64>,
+    ) -> Result<String, DesktopError> {
+        self.spawn_audio_clip_import(
+            app,
+            source,
+            (track, SampleTime::new(start_sample)?),
             job_id,
             ImportCommitFence {
                 context: user_context(PermissionLevel::ExecuteSafe, false)
                     .with_source(ActionSource::Ui),
-                expected_revision: None,
+                expected_revision: base_revision.map(ProjectRevision::new),
             },
+            stretch_factor,
         )
     }
 
@@ -3155,56 +3188,13 @@ impl DesktopFacade {
         job_id: String,
         fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
-        let track_name = source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
-            let clip_id = ClipId::from_uuid(Uuid::new_v4());
-            Ok(Batch::new(
-                format!("Import {track_name}"),
-                vec![
-                    Command::AddMediaAsset(AddMediaAsset {
-                        asset: imported.asset().clone(),
-                    }),
-                    Command::AddClip(AddClip {
-                        track: track_id,
-                        clip: clip_id,
-                        placement: ClipPlacement::Absolute {
-                            start: SampleTime::new(start_sample)?,
-                        },
-                        extent: ClipExtent::Samples { len: frames },
-                        content: ClipContent::Audio(AudioClipContent::new(
-                            imported.asset().id(),
-                            SampleTime::ZERO,
-                            frames,
-                            StretchMode::None,
-                        )?),
-                    }),
-                ],
-            ))
-        })
-    }
-
-    /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
-    pub fn import_media_new_track<S: EventSink>(
-        &self,
-        app: S,
-        source: &Path,
-        start_sample: i64,
-        job_id: String,
-    ) -> Result<String, DesktopError> {
-        self.import_media_new_track_with_context(
+        self.spawn_audio_clip_import(
             app,
             source,
-            start_sample,
+            (Some(track_id), SampleTime::new(start_sample)?),
             job_id,
-            ImportCommitFence {
-                context: user_context(PermissionLevel::ExecuteSafe, false)
-                    .with_source(ActionSource::Ui),
-                expected_revision: None,
-            },
+            fence,
+            None,
         )
     }
 
@@ -3217,41 +3207,71 @@ impl DesktopFacade {
         job_id: String,
         fence: ImportCommitFence,
     ) -> Result<String, DesktopError> {
+        self.spawn_audio_clip_import(
+            app,
+            source,
+            (None, SampleTime::new(start_sample)?),
+            job_id,
+            fence,
+            None,
+        )
+    }
+
+    fn spawn_audio_clip_import<S: EventSink>(
+        &self,
+        app: S,
+        source: &Path,
+        (track, start): (Option<TrackId>, SampleTime),
+        job_id: String,
+        fence: ImportCommitFence,
+        stretch_factor: Option<f64>,
+    ) -> Result<String, DesktopError> {
+        // 400 / 20 BPM covers the full tempo UI range without accepting unbounded expansion.
+        if stretch_factor.is_some_and(|factor| factor > 20.0) {
+            return Err(DesktopError::ImportStretchTooLarge);
+        }
+        let stretch = stretch_factor
+            .filter(|factor| *factor != 1.0)
+            .map(StretchMode::rate)
+            .transpose()?;
         let track_name = source
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
-            .to_string();
+            .into_owned();
         self.spawn_import_job(app, source, job_id, fence, move |imported, frames| {
-            let track_id = TrackId::from_uuid(Uuid::new_v4());
+            let track_id = track.unwrap_or_else(|| TrackId::from_uuid(Uuid::new_v4()));
             let clip_id = ClipId::from_uuid(Uuid::new_v4());
-            Ok(Batch::new(
-                format!("Import {track_name}"),
-                vec![
-                    Command::AddMediaAsset(AddMediaAsset {
-                        asset: imported.asset().clone(),
-                    }),
-                    Command::AddTrack(AddTrack {
-                        id: track_id,
-                        kind: TrackKind::Audio,
-                        name: track_name.clone(),
-                    }),
-                    Command::AddClip(AddClip {
-                        track: track_id,
-                        clip: clip_id,
-                        placement: ClipPlacement::Absolute {
-                            start: SampleTime::new(start_sample)?,
-                        },
-                        extent: ClipExtent::Samples { len: frames },
-                        content: ClipContent::Audio(AudioClipContent::new(
-                            imported.asset().id(),
-                            SampleTime::ZERO,
-                            frames,
-                            StretchMode::None,
-                        )?),
-                    }),
-                ],
-            ))
+            let mut commands = vec![Command::AddMediaAsset(AddMediaAsset {
+                asset: imported.asset().clone(),
+            })];
+            if track.is_none() {
+                commands.push(Command::AddTrack(AddTrack {
+                    id: track_id,
+                    kind: TrackKind::Audio,
+                    name: track_name.clone(),
+                }));
+            }
+            commands.push(Command::AddClip(AddClip {
+                track: track_id,
+                clip: clip_id,
+                placement: ClipPlacement::Absolute { start },
+                extent: ClipExtent::Samples { len: frames },
+                content: ClipContent::Audio(AudioClipContent::new(
+                    imported.asset().id(),
+                    SampleTime::ZERO,
+                    frames,
+                    StretchMode::None,
+                )?),
+            }));
+            if let Some(mode @ StretchMode::Rate(factor)) = stretch {
+                commands.push(Command::SetClipStretch(float_core::SetClipStretch {
+                    clip_id,
+                    mode,
+                    factor,
+                }));
+            }
+            Ok(Batch::new(format!("Import {track_name}"), commands))
         })
     }
 
@@ -5630,8 +5650,26 @@ pub struct PluginEditorState {
     pub sample_rate: u32,
     /// Editable parameters for this instance only.
     pub parameters: Vec<PluginEditorParameter>,
+    /// Inclusive MIDI note bounds of the modelled instrument, when defined.
+    pub note_range: Option<[u8; 2]>,
     /// ADR-0090: media this instance plays, one entry per pad or zone.
     pub media_slots: Vec<Option<PluginEditorMediaSlot>>,
+    /// Only the owning drum track’s MIDI and the timebase needed to show it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drum_track: Option<DrumEditorTrack>,
+}
+
+/// Read-only MIDI projection scoped to the track containing Float Drums.
+#[derive(Clone, Debug, Serialize)]
+pub struct DrumEditorTrack {
+    /// MIDI clips on the owning track.
+    pub clips: Vec<float_core::Clip>,
+    /// Project markers for the section label.
+    pub markers: Vec<float_core::Marker>,
+    /// Canonical tempo segments.
+    pub tempo_changes: Vec<float_core::TempoSegment>,
+    /// Canonical meter segments.
+    pub meter_segments: Vec<float_core::MeterSegment>,
 }
 
 /// One filled media slot of a sample-playing instrument, as an editor sees it.
@@ -5699,6 +5737,11 @@ pub struct PluginEditorMeters {
     pub gain_reduction_db: Option<f32>,
     /// Pre/post analyzer data for spectral devices.
     pub spectrum: Option<PluginEditorSpectrum>,
+    /// Pad and stereo output levels, present only on live Float Drums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drum_peaks: Option<float_engine::DrumPeakLevels>,
+    /// Current transport sample, independent of plug-in activity.
+    pub position_sample: u64,
 }
 
 /// Compact pre/post spectrum, rounded to 0.1 dB and truncated at 20 kHz.
@@ -5735,6 +5778,7 @@ impl DesktopFacade {
             .service
             .query_instance_meters(instance)
             .map_err(|e| e.to_string())?;
+        let position_sample = self.service.transport().position();
         let Some(snapshot) = snapshot else {
             return Ok(PluginEditorMeters {
                 instance_id: instance,
@@ -5743,15 +5787,19 @@ impl DesktopFacade {
                 output_peak_db: None,
                 gain_reduction_db: None,
                 spectrum: None,
+                drum_peaks: None,
+                position_sample,
             });
         };
         let spectrum = snapshot
-            .input_spectrum
+            .output_spectrum
             .as_ref()
-            .zip(snapshot.output_spectrum.as_ref())
-            .map(|(input, output)| PluginEditorSpectrum {
+            .map(|output| PluginEditorSpectrum {
                 bin_hz: output.bin_hz,
-                input_db: compact_spectrum(input),
+                input_db: snapshot
+                    .input_spectrum
+                    .as_ref()
+                    .map_or_else(Vec::new, compact_spectrum),
                 output_db: compact_spectrum(output),
             });
         Ok(PluginEditorMeters {
@@ -5761,6 +5809,8 @@ impl DesktopFacade {
             output_peak_db: Some(snapshot.output_peak_db),
             gain_reduction_db: snapshot.gain_reduction_db,
             spectrum,
+            drum_peaks: snapshot.drum_peaks,
+            position_sample,
         })
     }
 
@@ -5953,9 +6003,15 @@ impl DesktopFacade {
             .project()
             .tracks()
             .iter()
-            .flat_map(|track| track.chain())
-            .find(|effect| effect.id() == instance)
+            .find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .find(|effect| effect.id() == instance)
+                    .map(|effect| (track, effect))
+            })
             .ok_or_else(|| "plugin instance not found".to_owned())?;
+        let (track, effect) = effect;
         let mut parameters = Vec::new();
         if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
             if let Some(metadata) = float_core::builtin_effect_parameters(&effect.plugin_id().id) {
@@ -6021,7 +6077,28 @@ impl DesktopFacade {
             revision: snapshot.revision().get(),
             sample_rate: snapshot.project().meta().sample_rate(),
             parameters,
+            note_range: if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
+                float_dsp::physical::note_range(&effect.plugin_id().id)
+            } else {
+                None
+            },
             media_slots,
+            drum_track: (effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
+                && effect.plugin_id().id == "float.drums")
+                .then(|| {
+                    let project = snapshot.project();
+                    DrumEditorTrack {
+                        clips: track
+                            .clips()
+                            .iter()
+                            .filter(|clip| matches!(clip.content, float_core::ClipContent::Midi(_)))
+                            .cloned()
+                            .collect(),
+                        markers: project.markers().to_vec(),
+                        tempo_changes: project.meta().tempo_map().segments().to_vec(),
+                        meter_segments: project.meta().meter_map().segments().to_vec(),
+                    }
+                }),
         })
     }
 
@@ -6038,6 +6115,37 @@ impl DesktopFacade {
             [(param_id, value)].into_iter().collect(),
             base_revision,
         )
+    }
+
+    /// Sends the same revision-fenced bypass edit as the mixer for a built-in instance.
+    pub fn set_plugin_editor_enabled(
+        &self,
+        instance: float_core::InstanceId,
+        enabled: bool,
+        base_revision: u64,
+    ) -> Result<PluginEditorState, String> {
+        let before = self.plugin_editor_state(instance)?;
+        if before.plugin_id.backend != float_core::PluginBackendKind::BuiltIn {
+            return Err("not a built-in plugin".to_owned());
+        }
+        self.apply_batch_with_metadata(
+            Batch::new(
+                if enabled {
+                    "Enable plugin"
+                } else {
+                    "Bypass plugin"
+                },
+                vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                    instance,
+                    enabled,
+                })],
+            ),
+            ActionSource::Ui,
+            None,
+            Some(base_revision),
+        )
+        .map_err(|e| e.to_string())?;
+        self.plugin_editor_state(instance)
     }
 
     /// Applies a preset as one validated, revision-fenced CommandBus transaction.
@@ -6252,6 +6360,138 @@ mod async_agent_import_revision_tests {
 
     fn agent_context() -> ApplyContext {
         user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ai)
+    }
+
+    #[test]
+    fn loop_import_rejects_a_project_changed_after_the_stretch_was_measured() {
+        let (temp, facade, service, track) = fixture("stale-stretch-import");
+        let wav = temp.path().join("loop.wav");
+        write_wav(&wav, 1);
+        let app = tauri::test::mock_app();
+        let events = listen(app.handle());
+        let measured = service.snapshot().unwrap().revision().get();
+        // The tempo (or anything else) changes after the drop computed its stretch.
+        let concurrent = facade
+            .apply_batch(Batch::new(
+                "Concurrent project edit",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(Uuid::new_v4()),
+                    kind: TrackKind::Audio,
+                    name: "Concurrent edit".into(),
+                })],
+            ))
+            .unwrap();
+        facade
+            .import_media_at(
+                app.handle().clone(),
+                &wav,
+                Some(track),
+                0,
+                "stale-stretch-loop".into(),
+                Some(0.75),
+                Some(measured),
+            )
+            .unwrap();
+        let terminal = wait_for_stage(&events, "failed", Duration::from_secs(30));
+        assert!(
+            terminal["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("revision")
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), concurrent.revision);
+        assert!(snapshot.project().pool().is_empty());
+        assert!(snapshot.project().track(track).unwrap().clips().is_empty());
+    }
+
+    #[test]
+    fn loop_import_commits_stretch_and_creation_as_one_undoable_edit() {
+        for on_existing_track in [false, true] {
+            let (temp, facade, service, track) = fixture("stretch-import");
+            let wav = temp.path().join("loop.wav");
+            write_wav(&wav, 1);
+            let app = tauri::test::mock_app();
+            let events = listen(app.handle());
+            let initial = service.snapshot().unwrap();
+            let sample_rate = i64::from(initial.project().meta().sample_rate());
+            facade
+                .import_media_at(
+                    app.handle().clone(),
+                    &wav,
+                    on_existing_track.then_some(track),
+                    24_000,
+                    "stretch-loop".into(),
+                    Some(0.75),
+                    None,
+                )
+                .unwrap();
+            wait_for_stage(&events, "done", Duration::from_secs(30));
+            let snapshot = service.snapshot().unwrap();
+            assert_eq!(snapshot.revision().get(), initial.revision().get() + 1);
+            assert_eq!(snapshot.project().pool().len(), 1);
+            let landed = snapshot
+                .project()
+                .tracks()
+                .iter()
+                .find(|t| !t.clips().is_empty())
+                .unwrap();
+            assert_eq!(landed.id() == track, on_existing_track);
+            let clip = landed.clips().first().unwrap();
+            assert_eq!(
+                clip.placement,
+                ClipPlacement::Absolute {
+                    start: SampleTime::new(24_000).unwrap()
+                }
+            );
+            assert_eq!(
+                clip.extent,
+                ClipExtent::Samples {
+                    len: sample_rate * 3 / 4
+                }
+            );
+            let ClipContent::Audio(audio) = &clip.content else {
+                panic!("expected audio clip")
+            };
+            assert_eq!(audio.source_len, sample_rate);
+            assert_eq!(audio.stretch, StretchMode::Rate(0.75));
+            assert_eq!(audio.pitch_semitones, 0.0);
+
+            let end_sample = 24_000 + (sample_rate * 3 / 4) as u64;
+            let rendered = facade
+                .render_preview(SampleRange {
+                    start_sample: 0,
+                    end_sample: end_sample + 128,
+                })
+                .unwrap();
+            assert_eq!(rendered.audio.len(), (end_sample as usize + 128) * 2);
+            assert!(rendered.audio.iter().all(|sample| sample.is_finite()));
+            assert!(
+                rendered.audio[48_000..end_sample as usize * 2]
+                    .iter()
+                    .any(|sample| sample.abs() > 0.01)
+            );
+            assert!(
+                rendered.audio[end_sample as usize * 2..]
+                    .iter()
+                    .all(|sample| sample.abs() < 1.0e-6)
+            );
+
+            facade.undo(true).unwrap();
+            let undone = service.snapshot().unwrap();
+            assert!(undone.project().pool().is_empty());
+            assert!(
+                undone
+                    .project()
+                    .tracks()
+                    .iter()
+                    .all(|t| t.clips().is_empty())
+            );
+            assert_eq!(
+                undone.project().tracks().len(),
+                initial.project().tracks().len()
+            );
+        }
     }
 
     #[test]

@@ -95,36 +95,73 @@ describe("AnalysisPanel", () => {
     await render();
     expect(container.textContent).toContain("Render the mix offline");
     const controls = container.querySelector(".analysis-controls");
-    expect(controls?.firstElementChild?.textContent).toBe("Analyze mix");
-    expect(controls?.lastElementChild?.getAttribute("aria-label")).toBe("Analysis range");
+    expect(controls?.lastElementChild?.textContent).toBe("Analyze");
+    expect(controls?.firstElementChild?.getAttribute("aria-label")).toBe("Analysis range");
     expect(mockInvoke).not.toHaveBeenCalledWith("analyze_project", expect.anything());
   });
 
   it("analyzes the whole project and renders loudness, targets, spectrum, stereo and clipping", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(mockInvoke).toHaveBeenCalledWith("analyze_project", { range: null });
-    const text = container.textContent ?? "";
-    expect(text).toContain("-9.2");
-    expect(text).toContain("above 0 dBTP");
-    expect(text).toContain("Streaming (Spotify, YouTube)");
-    expect(container.querySelector('[data-target="streaming"]')?.textContent).toContain("4.8 dB louder");
-    expect(container.querySelector('[data-target="club"]')?.textContent).toContain("On target");
-    // LUFS gauge, true-peak bar, 5 spectrum bands and correlation meter.
-    expect(container.querySelectorAll('.analysis-results [role="meter"]').length).toBe(8);
-    expect(container.querySelector('[aria-label="Integrated loudness gauge (LUFS)"]')?.getAttribute("aria-valuenow")).toBe("-9.2");
-    expect(text).toContain("0.62");
-    expect(text).toContain("1 clipped section");
-    expect(text).toContain("0:02.0");
+    expect(container.querySelector(".analysis-hero")?.textContent).toContain("−9.2LUFS (whole song average)");
+    expect(container.querySelector(".analysis-hero")?.textContent).toContain("−14");
+    expect(container.querySelector(".analysis-hero")?.textContent).toContain("+4.8 dB");
+    expect(container.querySelector(".analysis-result-meta")?.textContent).toContain("0:00–0:10");
+    expect(container.querySelectorAll('.analysis-charts [role="meter"]')).toHaveLength(6);
+    expect(container.querySelector('[data-chip="balance"] .analysis-check-value')?.textContent).toBe("Balanced");
+    expect(container.querySelector('[data-chip="stereo"] .analysis-check-value')?.textContent).toBe("Correlation 0.62");
+    expect(container.querySelector('[data-chip="clipping"] .analysis-check-value')?.textContent).toBe("1");
     expect(container.querySelector(".analysis-banner.warn")).toBeNull();
+  });
+
+  it("opens a check and locates a measured clipping interval", async () => {
+    const onLocate = vi.fn();
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render({ ...baseProps, onLocate, sections: [{ id: "a3", name: "A3", start: 48_000, end: 144_000 }] });
+    await click(button("Analyze"));
+    const row = container.querySelector<HTMLButtonElement>('[data-chip="clipping"] button');
+    expect(row?.getAttribute("aria-expanded")).toBe("false");
+    if (!row) throw new Error("Missing clipping check");
+    await click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    await click(button("Show in timeline: A3 · 0:02"));
+    expect(onLocate).toHaveBeenCalledWith(96_000, 96_010);
+  });
+
+  it("shows a disabled Section scope when the song has sections but none is selected", async () => {
+    await render({ ...baseProps, sections: [{ id: "a3", name: "A3", start: 48_000, end: 144_000 }] });
+    expect(button("Section").disabled).toBe(true);
+    await render(baseProps);
+    expect(container.querySelector(".analysis-scope")?.textContent).not.toContain("Section");
+  });
+
+  it("uses the selected section range and does not invent a peak location", async () => {
+    const onLocate = vi.fn();
+    const fixture = makeResult();
+    mockAnalyze(() => Promise.resolve({ ...fixture, analysis: { ...fixture.analysis,
+      loudness: { ...fixture.analysis.loudness!, true_peak_dbtp: -0.6 },
+      diagnostics: { silence: [], clipping: [] },
+    } }));
+    await render({ ...baseProps, section: { name: "A3", start: 48_000, end: 144_000 }, onLocate });
+    await click(button("Section"));
+    await click(button("Analyze"));
+    expect(mockInvoke).toHaveBeenCalledWith("analyze_project", { range: { start_sample: 48_000, end_sample: 144_000 } });
+    const peak = container.querySelector<HTMLButtonElement>('[data-chip="peak"] button')!;
+    await click(peak);
+    const details = container.querySelector("#analysis-check-peak");
+    expect(peak.getAttribute("aria-expanded")).toBe("true");
+    expect(details?.textContent).toContain("−1.0 dBTP");
+    expect(details?.querySelector("button, svg")).toBeNull();
+    expect(container.querySelector('[data-chip="clipping"] .analysis-check-value')?.textContent).toBe("None");
   });
 
   it("passes the loop region as the analysis range when selected", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render({ ...baseProps, loop: { enabled: true, start: 48_000, end: 96_000 } });
-    await click(button("Loop region"));
-    await click(button("Analyze mix"));
+    await click(button("Loop range"));
+    await click(button("Analyze"));
     expect(mockInvoke).toHaveBeenCalledWith("analyze_project", {
       range: { start_sample: 48_000, end_sample: 96_000 },
     });
@@ -132,28 +169,28 @@ describe("AnalysisPanel", () => {
 
   it("disables the loop scope when no loop region is active", async () => {
     await render();
-    expect(button("Loop region").disabled).toBe(true);
+    expect(button("Loop range").disabled).toBe(true);
   });
 
   it("shows a loading state while rendering", async () => {
     let resolve!: (value: ProjectAnalysisResult) => void;
     mockAnalyze(() => new Promise<ProjectAnalysisResult>((r) => { resolve = r; }));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(container.querySelector('[role="status"]')?.textContent).toContain("Rendering the mix");
     expect(button("Analyzing…").disabled).toBe(true);
     await act(async () => resolve(makeResult()));
     expect(container.textContent).not.toContain("Rendering the mix");
-    expect(button("Analyze again")).toBeTruthy();
+    expect(button("Analyze")).toBeTruthy();
   });
 
   it("shows an error and allows retry", async () => {
     mockAnalyze(() => Promise.reject("There is no audio to analyze in the requested range."));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("There is no audio to analyze");
     mockAnalyze(() => Promise.resolve(makeResult()));
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).toContain("Loudness");
   });
@@ -161,10 +198,10 @@ describe("AnalysisPanel", () => {
   it("marks the result stale when the project revision changes", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(container.textContent).not.toContain("The project changed after this analysis");
     await render({ ...baseProps, revision: 8 });
-    expect(container.textContent).toContain("The project changed after this analysis");
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.getAttribute("aria-label")).toContain("The project changed after this analysis");
   });
 
   it("explains silent renders instead of showing numbers", async () => {
@@ -182,7 +219,7 @@ describe("AnalysisPanel", () => {
       }),
     ));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(container.textContent).toContain("silent");
     expect(container.querySelector(".analysis-targets")).toBeNull();
   });
@@ -192,7 +229,7 @@ describe("AnalysisPanel", () => {
       makeResult({ truncated: true, fidelity: { status: "degraded", warnings: [] } }),
     ));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     expect(container.textContent).toContain("only the first part was measured");
     expect(container.textContent).toContain("plug-ins were unavailable");
   });
@@ -200,67 +237,68 @@ describe("AnalysisPanel", () => {
   it("keeps the result across unmount and remount", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     await act(async () => root.unmount());
     root = createRoot(container);
     await render();
-    expect(container.textContent).toContain("-9.2");
-    expect(button("Analyze again")).toBeTruthy();
+    expect(container.textContent).toContain("−9.2");
+    expect(button("Analyze")).toBeTruthy();
   });
 
   it("lands an in-flight analysis in the store after the panel unmounts", async () => {
     let resolve!: (value: ProjectAnalysisResult) => void;
     mockAnalyze(() => new Promise<ProjectAnalysisResult>((r) => { resolve = r; }));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     await act(async () => root.unmount());
     root = createRoot(container);
     await render();
     expect(button("Analyzing…").disabled).toBe(true);
     await act(async () => resolve(makeResult()));
-    expect(container.textContent).toContain("-9.2");
-    expect(button("Analyze again").disabled).toBe(false);
+    expect(container.textContent).toContain("−9.2");
+    expect(button("Analyze").disabled).toBe(false);
   });
 
   it("remembers the selected scope across remounts", async () => {
     const loopProps = { ...baseProps, loop: { enabled: true, start: 48_000, end: 96_000 } };
     await render(loopProps);
-    await click(button("Loop region"));
+    await click(button("Loop range"));
     await act(async () => root.unmount());
     root = createRoot(container);
     await render(loopProps);
-    expect(button("Loop region").getAttribute("aria-pressed")).toBe("true");
+    expect(button("Loop range").getAttribute("aria-pressed")).toBe("true");
     expect(container.querySelector(".analysis-track-peaks")).toBeNull();
   });
 
-  it("emphasises re-analysis when stale", async () => {
+  it("places the stale marker next to the measurement time without dimming the result", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
-    await click(button("Analyze mix"));
-    expect(button("Analyze again").classList.contains("prominent")).toBe(false);
+    await click(button("Analyze"));
+    expect(container.querySelector(".analysis-result-meta [role=status]")).toBeNull();
     await render({ ...baseProps, revision: 9 });
-    expect(button("Analyze again").classList.contains("prominent")).toBe(true);
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Changed");
+    await click(button("Reanalyze"));
+    expect(mockInvoke.mock.calls.filter(([command]) => command === "analyze_project")).toHaveLength(2);
   });
 
   it("renders summary verdict chips with severities", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     const sev = (id: string) => container.querySelector(`[data-chip="${id}"]`)?.getAttribute("data-severity");
     expect(sev("peak")).toBe("danger");
     expect(sev("loudness")).toBe("warn");
     expect(sev("clipping")).toBe("danger");
     expect(sev("stereo")).toBe("ok");
-    expect(container.querySelector(".analysis-verdict")?.textContent).toContain("worth checking");
+    expect(container.querySelectorAll(".analysis-check[aria-expanded=false]")).toHaveLength(5);
   });
 
-  it("flags unbalanced spectrum bands and draws clip ticks", async () => {
+  it("flags unbalanced spectrum bands", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
-    await click(button("Analyze mix"));
+    await click(button("Analyze"));
     // low_db - mid_db = 10 (ok), high_mid - mid = -6 (ok); force imbalance below.
     expect(container.querySelectorAll("[data-flagged]").length).toBe(0);
-    expect(container.querySelectorAll(".g-clip").length).toBe(1);
     mockAnalyze(() => Promise.resolve(makeResult({
       analysis: {
         ...makeResult().analysis,
@@ -271,7 +309,7 @@ describe("AnalysisPanel", () => {
         },
       },
     })));
-    await click(button("Analyze again"));
+    await click(button("Analyze"));
     expect(container.querySelectorAll("[data-flagged]").length).toBe(1);
     expect(container.querySelector('[data-chip="balance"]')?.getAttribute("data-severity")).toBe("warn");
   });

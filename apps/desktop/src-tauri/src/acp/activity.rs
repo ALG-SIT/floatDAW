@@ -295,6 +295,7 @@ mod tests {
                 48_000,
                 float_dsp::AnalysisKind::Full,
             ),
+            short_term_series: None,
             stereo: None,
         };
         for recovered in [false, true] {

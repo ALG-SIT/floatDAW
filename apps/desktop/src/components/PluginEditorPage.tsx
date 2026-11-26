@@ -318,6 +318,8 @@ export function PluginEditorPage({
   const isClosedRef = useRef(false);
   const inFlightPollRef = useRef(false);
   const inFlightCommitRef = useRef(false);
+  const powerPendingRef = useRef(false);
+  const [powerPending, setPowerPending] = useState(false);
   const currentRevisionRef = useRef<number>(0);
   const currentGenerationRef = useRef<number | undefined>(undefined);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -369,7 +371,7 @@ export function PluginEditorPage({
       setLoadError(null);
 
       // Protect in-flight commit: do not overwrite local pending updates with background poll
-      if (!inFlightCommitRef.current) {
+      if (!inFlightCommitRef.current && !powerPendingRef.current) {
         currentRevisionRef.current = res.revision;
         currentGenerationRef.current = res.graph_generation;
         setState(res);
@@ -423,9 +425,33 @@ export function PluginEditorPage({
     };
   }, [instanceId, clearTimer, pollState]);
 
+  const setDeviceEnabled = async (enabled: boolean) => {
+    if (powerPendingRef.current || inFlightCommitRef.current || isClosedRef.current) return;
+    powerPendingRef.current = true;
+    setPowerPending(true);
+    try {
+      const updated = await invoke<PluginEditorState>("set_plugin_editor_enabled", {
+        instanceId, enabled, baseRevision: currentRevisionRef.current,
+      });
+      if (isClosedRef.current) return;
+      currentRevisionRef.current = updated.revision;
+      currentGenerationRef.current = updated.graph_generation;
+      setState(updated);
+      setErrorMessage(null);
+    } catch {
+      if (!isClosedRef.current) setErrorMessage(t("pluginEditor.errorRollback"));
+    } finally {
+      powerPendingRef.current = false;
+      setPowerPending(false);
+      // Poll immediately after completion to pick up intervening main-window edits.
+      void pollStateRef.current();
+    }
+  };
+
   // Handle parameter commit with optimistic update and visible rollback on rejection
   const handleParamCommit = useCallback(
     async (paramId: string, nextValue: number): Promise<boolean> => {
+      if (powerPendingRef.current) return false;
       inFlightCommitRef.current = true;
       const baseRevision = currentRevisionRef.current;
 
@@ -465,6 +491,7 @@ export function PluginEditorPage({
   // set_plugin_editor_parameters を介して単一のIPC呼び出しでインスタンススコープの複数値をアトミックに適用
   const handleApplyValues = useCallback(
     async (values: Record<string, number>): Promise<boolean> => {
+      if (powerPendingRef.current) return false;
       inFlightCommitRef.current = true;
       const baseRevision = currentRevisionRef.current;
 
@@ -669,7 +696,7 @@ export function PluginEditorPage({
   return (
     <main className="plugin-editor-container">
       {transportError && <div role="alert" className="plugin-editor-transport-error" onClick={() => setTransportError(null)}>{transportError}</div>}
-      <header className="plugin-editor-header">
+      {!device && <header className="plugin-editor-header">
         <div className="plugin-editor-identity">
           <span className="plugin-editor-backend-badge">
             {backendLabel}
@@ -685,7 +712,7 @@ export function PluginEditorPage({
               : t("pluginEditor.bypassed")}
           </span>
         </div>
-      </header>
+      </header>}
 
       {!isExactBuiltin(state.plugin_id.backend) && (
         <div className="plugin-editor-fallback-banner" role="status">
@@ -708,14 +735,20 @@ export function PluginEditorPage({
             pluginId={state.plugin_id.id}
             instanceId={state.instance_id}
             sampleRate={state.sample_rate}
+            noteRange={state.note_range}
             device={device}
+            name={displayName}
+            onClose={handleCloseWindow}
             enabled={state.enabled}
+            powerPending={powerPending}
+            onSetEnabled={setDeviceEnabled}
             parameters={state.parameters}
             onCommit={handleDeviceCommit}
             onPreview={handleDevicePreview}
             meterIntervalMs={meterIntervalMs}
             mediaSlots={state.media_slots ?? []}
             canLoadFiles={false}
+            drumTrack={state.drum_track}
           />
         ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">

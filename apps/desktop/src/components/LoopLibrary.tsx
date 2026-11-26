@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
+import { LoopTempoSetting, LoopTempoBadge, useLoopTempoMatch } from "./LoopTempoMatch";
 import { emitLoopDrag } from "../loopDrag";
-import { type AcousticCandidates, loopFacts, type MusicalMetadata } from "../sampleMetadata";
-import { LoopWaveform } from "./LoopWaveform";
+import { type AcousticCandidates, BPM_FILTER_MIN, BPM_FILTER_MAX, loopFacts, type MusicalMetadata } from "../sampleMetadata";
+import { LoopWaveform, useLoopWaveform } from "./LoopWaveform";
 import { EMPTY_LOOP_FILTERS, LoopFilterPanel, buildSampleFilters, type LoopFilterDraft } from "./LoopFilterPanel";
 import { useI18n } from "../i18n";
-import type { LoopEntry } from "../types";
+import type { KeySignature, LoopEntry } from "../types";
 import "./loop-library-ux.css";
 
 export interface LoopLibraryProps {
@@ -15,7 +16,8 @@ export interface LoopLibraryProps {
   query: string;
   playingPreview: string | null;
   onPreview(path: string): void;
-  onImport(path: string): void;
+  projectBpm?: number;
+  projectKey?: KeySignature | null;
   semanticResults?: SemanticLoopResult[];
   onSemanticSearch?(query: string): void;
   semanticSearchBusy?: boolean;
@@ -62,7 +64,8 @@ export function LoopLibrary({
   query,
   playingPreview,
   onPreview,
-  onImport,
+  projectBpm,
+  projectKey,
   semanticResults,
   onSemanticSearch,
   semanticSearchBusy = false,
@@ -75,6 +78,16 @@ export function LoopLibrary({
   const { t } = useI18n();
   const [filterDraft, setFilterDraft] = useState<LoopFilterDraft>(EMPTY_LOOP_FILTERS);
   const { filters, bpmError } = useMemo(() => buildSampleFilters(filterDraft), [filterDraft]);
+  const [browseMetadata, setBrowseMetadata] = useState<SemanticLoopResult[]>([]);
+  const browsing = projectBpm !== undefined && entries.length > 0 && !query.trim();
+  useEffect(() => {
+    if (!browsing) return;
+    let cancelled = false;
+    invoke<{ results: SemanticLoopResult[] }>("search_loop_library", { query: "", limit: 100 })
+      .then(response => { if (!cancelled) setBrowseMetadata(response?.results ?? []); })
+      .catch(() => { if (!cancelled) setBrowseMetadata([]); });
+    return () => { cancelled = true; };
+  }, [browsing, entries, indexStatus?.indexing]);
   const hasFilters = Object.keys(filters).length > 0;
   const filterRequestKey = JSON.stringify([query.trim(), filters]);
   const [filterResponse, setFilterResponse] = useState<{ key: string; results: SemanticLoopResult[] } | null>(null);
@@ -109,10 +122,13 @@ export function LoopLibrary({
   }, [hasFilters, filterRequestKey, filters, query, indexStatus?.indexing, entries]);
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
+  const [folder, setFolder] = useState("");
+  const folders = useMemo(() => [...new Set(entries.map(entry => entry.folder).filter(Boolean))], [entries]);
+  const activeFolder = folders.includes(folder) ? folder : "";
+  useEffect(() => { if (folder !== activeFolder) setFolder(activeFolder); }, [folder, activeFolder]);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
-  const [loadGenerationVersion, setLoadGenerationVersion] = useState(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const paginationKey = hasFilters ? filterRequestKey : normalizedQuery;
+  const paginationKey = JSON.stringify([hasFilters ? filterRequestKey : normalizedQuery, activeFolder]);
   const previousQueryRef = useRef(paginationKey);
   const loadGenerationRef = useRef(0);
   const loadQueuedRef = useRef(false);
@@ -163,21 +179,14 @@ export function LoopLibrary({
   }, [onPollIndex, indexing]);
 
   const filteredEntries = useMemo(() => {
-    if (hasFilters) return filteredResults;
-    if (normalizedQuery && semanticResults) return semanticResults;
-    if (!normalizedQuery) return entries;
-    return entries.filter((loop) => {
-      const matchName = loop.name.toLowerCase().includes(normalizedQuery);
-      const matchPath = loop.path.toLowerCase().includes(normalizedQuery);
-      const matchTags = loop.tags.some((tag) =>
-        tag.toLowerCase().includes(normalizedQuery)
-      );
-      return matchName || matchPath || matchTags;
-    });
-  }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults]);
+    const results = hasFilters ? filteredResults : normalizedQuery && semanticResults ? semanticResults
+      : !normalizedQuery ? entries : entries.filter(loop => [loop.name, loop.path, ...loop.tags]
+        .some(value => value.toLowerCase().includes(normalizedQuery)));
+    return activeFolder ? results.filter(loop => loop.folder === activeFolder) : results;
+  }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults, activeFolder]);
   const hasSelectedSemanticResults = hasFilters || (normalizedQuery !== "" && semanticResults !== undefined);
   const selectedResults = hasFilters ? filteredResults : semanticResults;
-  const resultById = new Map(selectedResults?.map(result => [result.id, result]));
+  const resultById = new Map((selectedResults ?? browseMetadata).map(result => [result.id, result]));
   const progress = indexStatus?.vectorization;
   const phaseTotal = progress?.phase_total ?? progress?.total ?? 0;
   const phaseDone = Math.min(phaseTotal, progress?.phase_done ?? progress?.processed ?? 0);
@@ -202,7 +211,7 @@ export function LoopLibrary({
       if (renderGeneration !== loadGenerationRef.current) return current;
       return Math.min(filteredEntries.length, current + PAGE_SIZE);
     });
-  }, [filteredEntries.length, loadGenerationVersion, refreshIndexBusy, renderGeneration, visibleCount]);
+  }, [filteredEntries.length, refreshIndexBusy, renderGeneration, visibleCount]);
 
   useEffect(() => {
     loadQueuedRef.current = false;
@@ -237,6 +246,7 @@ export function LoopLibrary({
   }, [loadMore, refreshIndexBusy]);
 
   const drag = useLoopDragSource();
+  const tempoMatch = useLoopTempoMatch();
 
   return (
     <div className="loop-library-shell">
@@ -244,7 +254,9 @@ export function LoopLibrary({
         <span>{indexProgressText}</span>
         <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />
       </div>}
-      <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError} />
+      <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError}>
+        <LoopQuickFilters draft={filterDraft} onChange={setFilterDraft} bpm={projectBpm} projectKey={projectKey} />
+      </LoopFilterPanel>
       {filterError && <small className="loop-library-filter-error" role="alert">{filterError}</small>}
       <div
         ref={scrollContainerRef}
@@ -255,6 +267,10 @@ export function LoopLibrary({
         tabIndex={0}
       >
         {(hasSelectedSemanticResults || trimmedQuery || entries.length > 0) && <div className="loop-library-summary" role="status" aria-live="polite">
+          {folders.length > 1 && <div className="loop-folder-tabs" role="group" aria-label={t("loopE.folders")}>
+            {["", ...folders].map(path => <button key={path} type="button" aria-pressed={path === activeFolder}
+              title={path || undefined} onClick={() => setFolder(path)}>{path ? path.split(/[\\/]/).filter(Boolean).at(-1) ?? path : t("loopE.allFolders")}</button>)}
+          </div>}
           {searching
             ? <span className="loop-library-searching"><span className="loop-library-spinner" aria-hidden="true" />{t("browser.searchingLoops")}</span>
             : <span>{t("browser.loopResultCount", { count: filteredEntries.length })}</span>}
@@ -272,52 +288,32 @@ export function LoopLibrary({
           <div className={`loop-library-results${searching ? " is-stale" : ""}`}>
             {filteredEntries.slice(0, shownCount).map((loop) => {
               const result = resultById.get(loop.id);
-              const facts = loopFacts(t, result?.analysis?.musical, result?.analysis?.acoustic_candidates);
+               const bpm = result?.analysis?.musical?.tempo_candidates[0]?.bpm;
               const playing = playingPreview === loop.path;
               return (
                 <article
                   key={loop.id}
                   className={`loop-entry${playing ? " is-playing" : ""}${drag.draggingPath === loop.path ? " is-dragging" : ""}`}
-                  {...drag.handlers(loop)}
+                  {...drag.handlers(loop, tempoMatch.enabled ? bpm : undefined)}
+                  onPointerEnter={() => tempoMatch.setBpm(bpm)}
+                  onFocus={() => tempoMatch.setBpm(bpm)}
                 >
-                  <button
-                    type="button"
-                    className="loop-entry-play"
-                    aria-label={t("browser.previewLoop", { name: loop.name })}
-                    aria-pressed={playing}
-                    onClick={() => onPreview(loop.path)}
-                  >
-                    <Icon name={playing ? "stop" : "play"} />
-                  </button>
-                  <div className="loop-entry-body">
-                    <strong className="loop-entry-name" title={loop.path}>{loop.name}</strong>
-                    <LoopWaveform path={loop.path} playing={playing} label={t("browser.loopWaveform", { name: loop.name })} onActivate={() => onPreview(loop.path)} />
-                    {result?.analysis?.description && <small className="loop-entry-description">{result.analysis.description}</small>}
-                    {facts.length > 0
-                      ? <div className="loop-entry-facts">
-                        {facts.map(fact => <span key={fact.kind} className={`loop-entry-fact is-${fact.kind}${fact.stated ? " is-stated" : ""}`} title={fact.title}>{fact.text}</span>)}
-                      </div>
-                      : loop.tags.length > 0 && <small className="loop-entry-tags">{loop.tags.slice(0, 4).join(" · ")}</small>}
-                  </div>
-                  <button
-                    type="button"
-                    className="loop-entry-add"
-                    aria-label={t("browser.addLoop", { name: loop.name })}
-                    onClick={() => onImport(loop.path)}
-                  >
-                    <Icon name="plus" />
-                  </button>
+                  <LoopResultContent loop={loop} analysis={result?.analysis} playing={playing} onPreview={onPreview}
+                    badge={<LoopTempoBadge from={bpm} to={tempoMatch.enabled ? projectBpm : undefined} />} />
                 </article>
               );
             })}
             <p className="loop-library-load-status" role="status" aria-live="polite">
               {hasMore
                 ? t("browser.loopShowingCount", { shown: shownCount, total: filteredEntries.length })
-                : t("browser.loopAllLoaded", { count: filteredEntries.length })}
+                : indexStatus && indexStatus.total > 0 && indexStatus.embedded === indexStatus.total
+                  ? t("loopE.allAnalyzed", { count: indexStatus.total })
+                  : t("browser.loopAllLoaded", { count: filteredEntries.length })}
             </p>
           </div>
         )}
       </div>
+      {projectBpm !== undefined && entries.length > 0 && <LoopTempoSetting {...tempoMatch} targetBpm={projectBpm} />}
       {drag.ghost && createPortal(
         <div className="loop-drag-ghost" style={{ left: drag.ghost.x + 14, top: drag.ghost.y + 10 }} aria-hidden="true">
           <Icon name="plus" />{drag.ghost.name}
@@ -328,14 +324,84 @@ export function LoopLibrary({
   );
 }
 
+function LoopQuickFilters({ draft, onChange, bpm, projectKey }: {
+  draft: LoopFilterDraft; onChange(draft: LoopFilterDraft): void; bpm?: number; projectKey?: KeySignature | null;
+}) {
+  const { t } = useI18n();
+  const update = (patch: Partial<LoopFilterDraft>) => onChange({ ...draft, ...patch });
+  const nearBpm = bpm !== undefined && bpm >= BPM_FILTER_MIN && bpm <= BPM_FILTER_MAX;
+  const min = nearBpm ? String(Math.max(BPM_FILTER_MIN, Math.floor(bpm * .9))) : "";
+  const max = nearBpm ? String(Math.min(BPM_FILTER_MAX, Math.ceil(bpm * 1.1))) : "";
+  const tempoActive = draft.bpmMin === min && draft.bpmMax === max;
+  const keyMode = projectKey?.mode === "major" ? "major"
+    : projectKey?.mode.endsWith("_minor") ? "minor" : "";
+  const keyTonic = projectKey ? String(projectKey.tonic) : "";
+  const keyActive = draft.keyTonic === keyTonic && draft.keyMode === keyMode;
+  return <>
+    {(["loop", "oneshot"] as const).map(kind => <button key={kind} type="button" aria-pressed={draft.kind === kind}
+      onClick={() => update({ kind: draft.kind === kind ? "" : kind })}>{t(kind === "loop" ? "loopFilter.kindLoop" : "loopFilter.kindOneshot")}</button>)}
+    {nearBpm && <button type="button" aria-pressed={tempoActive} onClick={() => update({ bpmMin: tempoActive ? "" : min, bpmMax: tempoActive ? "" : max })}
+      title={t("loopE.nearBpm")}>{t("loopFilter.chipTempoRange", { min, max })}</button>}
+    {keyTonic && <button type="button" aria-pressed={keyActive} onClick={() => update({ keyTonic: keyActive ? "" : keyTonic, keyMode: keyActive ? "" : keyMode })}>{t("loopE.songKey")}</button>}
+  </>;
+}
+
+function LoopResultContent({ loop, analysis, playing, onPreview, badge }: {
+  loop: LoopEntry; analysis: SemanticLoopResult["analysis"] | undefined; playing: boolean; onPreview(path: string): void;
+  /** Tempo-match badge shown beside the name. */
+  badge?: ReactNode;
+}) {
+  const { t, language } = useI18n();
+  const [element, setElement] = useState<HTMLElement | null>(null);
+  const data = useLoopWaveform(loop.path, element);
+  const duration = data?.duration_seconds ?? 0;
+  const musical = analysis?.musical;
+  const kind = musical?.sample_kind.value;
+  const facts = loopFacts(t, musical, analysis?.acoustic_candidates);
+  const sound = facts.find(fact => fact.kind === "sound");
+  const activate = () => onPreview(loop.path);
+  // Source meter is not indexed. Only show an approximate 4/4 bar count when
+  // a loop's measured length and candidate tempo actually fit whole bars.
+  const bars = duration * (musical?.tempo_candidates[0]?.bpm ?? 0) / 240;
+  const length = duration <= 0 ? "—" : kind === "loop" && Math.round(bars) >= 1 && Math.abs(bars - Math.round(bars)) < 0.04
+    ? `≈${t("loopE.bars", { count: Math.round(bars) })}`
+    : t("loopE.seconds", { seconds: new Intl.NumberFormat(language, { maximumFractionDigits: 2 }).format(duration) });
+  const tone = kind === "oneshot" || (!musical?.key_candidates.length && kind === "loop") ? "rhythmic"
+    : musical?.key_candidates.length ? "tonal" : "neutral";
+  return <>
+    <button type="button" className="loop-entry-play" aria-label={t("browser.previewLoop", { name: loop.name })} aria-pressed={playing} onClick={activate}>
+      <Icon name={playing ? "stop" : "play"} size={14} />
+    </button>
+    <div ref={setElement} className="loop-entry-body">
+      <div className="loop-tempo-entry-title">
+        <strong className="loop-entry-name" title={[loop.path, analysis?.description].filter(Boolean).join("\n")}>{loop.name}</strong>
+        {badge}
+      </div>
+      <div className="loop-entry-facts" title={[...facts.filter(fact => fact.kind !== "sound").map(fact => fact.text.replace(/[?？]$/, "")), length].join(" · ")}>
+        {(["bpm", "key", "type"] as const).map(kind => {
+          const fact = facts.find(item => item.kind === kind);
+          const text = fact?.text.replace(/[?？]$/, "") ?? "—";
+          return <span key={kind} className={`loop-entry-fact is-${kind}${fact?.stated ? " is-stated" : ""}`} title={fact?.title}>{text}</span>;
+        })}
+        <span className="loop-entry-fact is-length" title={length}>{length}</span>
+      </div>
+    </div>
+    <LoopWaveform data={data} playing={playing} tone={tone} label={t("browser.loopWaveform", { name: loop.name })} onActivate={activate} />
+    {playing && sound && <div className="loop-entry-fact is-sound" title={sound.title}>
+      {sound.text.split(" · ").map(tag => <span key={tag} className="loop-sound-tag">{tag}</span>)}
+    </div>}
+    {analysis?.description && <small className="loop-entry-description">{analysis.description}</small>}
+  </>;
+}
+
 const DRAG_THRESHOLD_PX = 5;
 
 /**
  * Drags a loop row onto the timeline with pointer events (see loopDrag.ts). A press that
- * moves less than the threshold stays an ordinary click, so preview and add buttons keep working.
+ * moves less than the threshold stays an ordinary click, so audition keeps working.
  */
 function useLoopDragSource() {
-  const stateRef = useRef<{ path: string; name: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLElement } | null>(null);
+  const stateRef = useRef<{ path: string; name: string; bpm?: number; pointerId: number; x: number; y: number; active: boolean; element: HTMLElement } | null>(null);
   const suppressClickRef = useRef(false);
   const [ghost, setGhost] = useState<{ path: string; name: string; x: number; y: number } | null>(null);
 
@@ -353,7 +419,7 @@ function useLoopDragSource() {
 
   useEffect(() => {
     if (!ghost) return;
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); finish("leave"); } };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopImmediatePropagation(); finish("leave"); } };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [ghost !== null, finish]);
@@ -361,11 +427,11 @@ function useLoopDragSource() {
   // Unmounting mid-drag must not leave the timeline highlighted.
   useEffect(() => () => { if (stateRef.current?.active) emitLoopDrag({ type: "leave" }); }, []);
 
-  const handlers = (loop: LoopEntry) => ({
+  const handlers = (loop: LoopEntry, bpm?: number) => ({
     onPointerDown(event: ReactPointerEvent<HTMLElement>) {
       if (event.button !== 0 || !event.isPrimary) return;
-      if ((event.target as HTMLElement).closest(".loop-entry-play, .loop-entry-add")) return;
-      stateRef.current = { path: loop.path, name: loop.name, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, element: event.currentTarget };
+      if ((event.target as HTMLElement).closest(".loop-entry-play")) return;
+      stateRef.current = { path: loop.path, name: loop.name, bpm, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false, element: event.currentTarget };
     },
     onPointerMove(event: ReactPointerEvent<HTMLElement>) {
       const state = stateRef.current;
@@ -374,7 +440,7 @@ function useLoopDragSource() {
         if (Math.hypot(event.clientX - state.x, event.clientY - state.y) < DRAG_THRESHOLD_PX) return;
         state.active = true;
         state.element.setPointerCapture?.(event.pointerId);
-        emitLoopDrag({ type: "enter", paths: [state.path], x: event.clientX, y: event.clientY });
+        emitLoopDrag({ type: "enter", paths: [state.path], name: state.name, bpm: state.bpm, x: event.clientX, y: event.clientY });
       } else {
         emitLoopDrag({ type: "over", x: event.clientX, y: event.clientY });
       }
@@ -385,6 +451,9 @@ function useLoopDragSource() {
       if (stateRef.current?.pointerId !== event.pointerId) return;
       if (stateRef.current.active) finish("drop", event.clientX, event.clientY);
       else stateRef.current = null;
+    },
+    onPointerLeave(event: ReactPointerEvent<HTMLElement>) {
+      if (!stateRef.current?.active && stateRef.current?.pointerId === event.pointerId) stateRef.current = null;
     },
     onPointerCancel(event: ReactPointerEvent<HTMLElement>) {
       if (stateRef.current?.pointerId === event.pointerId) finish("leave");

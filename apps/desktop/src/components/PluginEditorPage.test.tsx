@@ -120,6 +120,30 @@ describe("PluginEditorPage", () => {
     });
   };
 
+  it("switches built-in power through a revision-fenced instance edit and follows external undo", async () => {
+    let state = { ...defaultState, name: "Float Synth", plugin_id: { ...defaultState.plugin_id, id: "float.synth" } };
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_plugin_editor_state") return state;
+      if (cmd === "set_plugin_editor_enabled") {
+        state = { ...state, enabled: args.enabled, revision: state.revision + 1 };
+        return state;
+      }
+      return null;
+    });
+    await renderPage();
+    const power = container.querySelector<HTMLButtonElement>("button.device-frame-power");
+    expect(power?.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => { power!.click(); });
+    expect(mockInvoke).toHaveBeenCalledWith("set_plugin_editor_enabled", {
+      instanceId: "inst-123", enabled: false, baseRevision: 1,
+    });
+    expect(power?.getAttribute("aria-pressed")).toBe("false");
+    expect(container.querySelector(".device-frame-bypass-badge")?.textContent).toBe("Bypassed");
+    state = { ...state, enabled: true, revision: 3 };
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(power?.getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("retains loaded controls when conditional polling returns unchanged", async () => {
     let calls = 0;
     mockInvoke.mockImplementation(async (cmd) => {

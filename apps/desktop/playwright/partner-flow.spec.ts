@@ -504,15 +504,14 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   });
   await page.setViewportSize({ width: 960, height: 800 });
   await page.goto("/");
-  const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
-  if (await emptyProjectButton.count()) await emptyProjectButton.click();
-  if (!(await page.locator(".ai-pane").isVisible())) await openContextPanel(page);
-  const pane = page.locator(".ai-pane");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  const pane = await openContextPanel(page);
 
   await pane.getByRole("tab", { name: "History", exact: true }).click();
   const historyPanel = page.locator("#context-panel-history");
   await expect(historyPanel).toBeVisible();
   await expect(historyPanel).toHaveCSS("overflow-y", "auto");
+  await historyPanel.getByRole("button", { name: /^Earlier sessions/ }).click();
   await historyPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
   await expect(historyPanel.getByText("Earlier edit 31")).toBeInViewport();
 
@@ -520,10 +519,10 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   const analysisPanel = page.locator("#context-panel-analysis");
   await expect(analysisPanel).toBeVisible();
   await analysisPanel.locator(".analysis-run").click();
-  await expect(analysisPanel.locator(".analysis-card").first()).toBeVisible();
+  await expect(analysisPanel.locator(".analysis-charts > section").first()).toBeVisible();
   await expect(analysisPanel).toHaveCSS("overflow-y", "auto");
   await analysisPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(analysisPanel.locator(".analysis-card").last()).toBeInViewport();
+  await expect(analysisPanel.locator(".analysis-charts > section").last()).toBeInViewport();
 });
 
 test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {
@@ -567,7 +566,8 @@ test("lists external proposals compactly with no production forms and keeps the 
   const pane = page.locator(".partner-panel");
   const composer = pane.locator(".ai-chat-composer");
   await expect(composer).toBeVisible();
-  await expect(pane.locator(".ai-not-configured p")).toHaveText("AI Partner is not configured.");
+  await expect(pane.getByText("Choose how to connect your AI Partner.")).toBeVisible();
+  await expect(pane.locator(".partner-setup-card")).toHaveCount(3);
   await expect(composer.getByRole("button", { name: "Send" })).toBeDisabled();
   // The conversation is the only surface: no production/skills sections or goal/constraint forms.
   await expect(pane.getByTestId("partner-production-details")).toHaveCount(0);
@@ -726,4 +726,66 @@ test("shows a Japanese UI fallback message when the classifier has no response l
   const answer = page.locator(".role-model").last();
   await expect(answer).toContainText("会話が長くなりました。新しいチャットで依頼してください。");
   await expect(answer).not.toContainText("Check the model connection");
+});
+
+
+test("switches model from the composer without clearing the dialogue or sending selection context", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let model = "qwen3:30b";
+    window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
+      if (command === "get_app_settings") {
+        const settings = await original(command, args) as import("../src/types").AppSettings;
+        return { ...settings, ai: { ...settings.ai, provider: "ollama", model, endpoint: "http://127.0.0.1:11434" } };
+      }
+      if (command === "list_ai_models") return [{ id: "qwen3:30b" }, { id: "qwen3:8b" }];
+      if (command === "set_app_settings") {
+        const settings = (args as { settings: import("../src/types").AppSettings }).settings;
+        model = settings.ai?.model ?? "";
+        return;
+      }
+      if (command === "chat_ai") return {
+        response: { text: "Using " + model, proposed_batch: null },
+        route: { source: "llm", mode: "answer_only" }, validation_errors: [], plan_artifacts: [],
+      };
+      if (command === "ai_secret_source") return "missing";
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await openContextPanel(page);
+  const composer = page.locator(".ai-chat-composer");
+  const input = composer.locator("textarea");
+  await input.fill("First question");
+  await composer.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Using qwen3:30b")).toBeVisible();
+  const trigger = composer.getByRole("button", { name: "Switch model" });
+  await trigger.click();
+  await expect(composer.getByRole("checkbox", { name: /Let the Partner think/ })).toBeVisible();
+  await composer.getByRole("button", { name: "qwen3:8b", exact: true }).click();
+  await expect(trigger).toHaveText("qwen3:8b");
+  await expect(page.getByText("Using qwen3:30b")).toBeVisible();
+  await input.fill("Second question");
+  const sent = page.evaluate(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    return new Promise<Record<string, unknown>>(resolve => {
+      window.__TAURI_INTERNALS__!.invoke = (command, args = {}) => {
+        if (command === "chat_ai") resolve(args);
+        return original(command, args);
+      };
+    });
+  });
+  await composer.getByRole("button", { name: "Send" }).click();
+  expect(await sent).toMatchObject({ provider: "ollama", model: "qwen3:8b", messages: [
+    { role: "user", content: "First question" }, { role: "model", content: "Using qwen3:30b" }, { role: "user", content: "Second question" },
+  ] });
+  expect(await sent).not.toHaveProperty("scopeTrackId");
+  expect(await sent).not.toHaveProperty("scopeClipId");
+  await expect(page.getByText("Using qwen3:8b")).toBeVisible();
+  await trigger.click();
+  await composer.getByRole("button", { name: "Gemini", exact: true }).click();
+  await composer.getByRole("button", { name: "Connect to use" }).click();
+  await expect(page.locator("#settings-ai-provider")).toHaveValue("gemini");
 });

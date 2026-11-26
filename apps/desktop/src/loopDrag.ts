@@ -7,7 +7,9 @@
  */
 import type { FileDragEvent } from "./fileDrop";
 
-type Handler = (event: FileDragEvent) => void;
+export type LoopDragEvent = Exclude<FileDragEvent, { type: "enter" }>
+  | (Extract<FileDragEvent, { type: "enter" }> & { name: string; bpm?: number });
+type Handler = (event: LoopDragEvent) => void;
 const handlers = new Set<Handler>();
 
 /** Subscribes to loop drags; returns the unsubscribe function. */
@@ -16,6 +18,6 @@ export function subscribeLoopDrag(handler: Handler): () => void {
   return () => { handlers.delete(handler); };
 }
 
-export function emitLoopDrag(event: FileDragEvent) {
+export function emitLoopDrag(event: LoopDragEvent) {
   handlers.forEach(handler => handler(event));
 }

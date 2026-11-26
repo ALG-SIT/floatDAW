@@ -1,6 +1,8 @@
 import type { Batch } from "./types";
 import type { SongSection } from "./songMap";
 
+type SectionRange = Pick<SongSection, "id" | "name" | "start" | "end">;
+
 export interface SectionSelectionDeps {
   /** Sends a Command batch through CommandBus (App's `applyBatch`); resolves false on failure. */
   applyBatch: (batch: Batch) => Promise<boolean> | boolean | void;
@@ -9,7 +11,8 @@ export interface SectionSelectionDeps {
   /** Zoom the timeline viewport (view state only). */
   focusRange: (start: number, end: number) => void;
   fit: () => void;
-  label: (section: SongSection) => string;
+  play?: () => Promise<unknown>;
+  label: (section: SectionRange) => string;
   /** False while recording: the playhead must not jump, and the loop is left untouched. */
   canMove: boolean;
 }
@@ -21,7 +24,7 @@ export interface SectionSelectionDeps {
  *   The seek runs only after the command was accepted so a rejected batch never moves the playhead.
  * - Whole song (null): zoom to fit only. The loop region/enabled state is deliberately kept.
  */
-export async function applySectionSelection(section: SongSection | null, deps: SectionSelectionDeps): Promise<void> {
+export async function applySectionSelection(section: SectionRange | null, deps: SectionSelectionDeps): Promise<void> {
   if (!section) { deps.fit(); return; }
   deps.focusRange(section.start, section.end);
   if (!deps.canMove || section.end <= section.start) return;
@@ -31,4 +34,5 @@ export async function applySectionSelection(section: SongSection | null, deps: S
   });
   if (ok === false) return;
   await deps.seek(section.start);
+  await deps.play?.();
 }

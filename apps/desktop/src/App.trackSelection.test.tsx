@@ -142,6 +142,7 @@ it("inserts independent effects into selected tracks from the mixer and limits i
 
 it("uses the same bulk insertion policy from the inspector and global catalog", async () => {
   await select("B"); await select("C", { ctrlKey: true });
+  await click(Array.from(host.querySelectorAll('.ci-tabs [role="tab"]')).find(tab => tab.textContent === "Inserts")!);
   await click(host.querySelector(".ci-panel .plugin-insert-add")!);
   const picker = document.querySelector('[role="dialog"][aria-label="Effect browser"]')!;
   await click(Array.from(picker.querySelectorAll("button")).find(el => el.textContent?.includes("Chorus"))!);
@@ -167,6 +168,7 @@ it("refreshes the open effect picker for a same-count catalog revision without e
   } : original(command, args));
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart pluginCatalogVersion="revision-2" /></I18nProvider>));
   await select("B");
+  await click(Array.from(host.querySelectorAll('.ci-tabs [role="tab"]')).find(tab => tab.textContent === "Inserts")!);
   await click(host.querySelector(".ci-panel .plugin-insert-add")!);
   const picker = document.querySelector('[role="dialog"][aria-label="Effect browser"]')!;
   expect(picker.textContent).toContain("Old scanned effect");

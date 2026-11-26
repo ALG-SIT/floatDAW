@@ -9,7 +9,7 @@
 
 use float_core::InstanceId;
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// Window transport selected for the editor.
 #[derive(Clone, Debug, Serialize)]
@@ -78,6 +78,37 @@ fn editor_owner((process_id, executable): (u32, std::path::PathBuf)) -> EditorOw
 
 pub(crate) fn label(instance: InstanceId) -> String {
     format!("plugin-editor-{}", instance.as_uuid())
+}
+
+/// Resolves a MIDI clip within the drum instance scope before notifying the main editor.
+pub(crate) fn focus_drum_midi_clip(
+    app: &tauri::AppHandle,
+    facade: &crate::facade::DesktopFacade,
+    instance: InstanceId,
+    clip_id: float_core::ClipId,
+) -> Result<(), String> {
+    let (project, _) = facade.project_snapshot().map_err(|e| e.to_string())?;
+    let exists = project.tracks().iter().any(|track| {
+        track.chain().iter().any(|effect| {
+            effect.id() == instance
+                && effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
+                && effect.plugin_id().id == "float.drums"
+        }) && track.clips().iter().any(|clip| {
+            clip.id == clip_id && matches!(clip.content, float_core::ClipContent::Midi(_))
+        })
+    });
+    if !exists {
+        return Err("MIDI clip does not belong to this drum editor".to_owned());
+    }
+    let main = app
+        .get_webview_window("main")
+        .ok_or("main window not found")?;
+    main.emit_to("main", "float://focus-drum-midi-clip", clip_id)
+        .map_err(|e| e.to_string())?;
+    if let Some(editor) = app.get_webview_window(&label(instance)) {
+        editor.hide().map_err(|e| e.to_string())?;
+    }
+    main.set_focus().map_err(|e| e.to_string())
 }
 
 /// Main may select an instance; detached windows can access only their own instance.

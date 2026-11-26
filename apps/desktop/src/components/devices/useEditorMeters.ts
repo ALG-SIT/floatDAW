@@ -20,6 +20,8 @@ export interface DeviceMeters {
   /** Recent input level, oldest first, one entry per poll. */
   inputHistory: number[];
   spectrum: PluginEditorMeters["spectrum"];
+  drum?: { levels: number[]; holds: number[] };
+  positionSample?: number;
 }
 
 const PEAK_HOLD_MS = 1500;
@@ -56,6 +58,7 @@ export function useEditorMeters(instanceId: string, enabled: boolean, intervalMs
     lastTickAt: 0,
     inputHoldAt: 0,
     outputHoldAt: 0,
+    drumHoldAt: Array<number>(10).fill(0),
   });
 
   useEffect(() => {
@@ -114,7 +117,19 @@ export function useEditorMeters(instanceId: string, enabled: boolean, intervalMs
         next.push(value);
         return next;
       };
+      const raw = reading?.drum_peaks;
+      const levels = raw && [...raw.pads_db, ...raw.output_db].map((peak, i) => fall(prev.drum?.levels[i] ?? METER_FLOOR_DB, peak));
+      const holds = levels?.map((level, i) => {
+        const prior = prev.drum?.holds[i] ?? METER_FLOOR_DB;
+        if (level >= prior || now - s.drumHoldAt[i] > PEAK_HOLD_MS) {
+          s.drumHoldAt[i] = now;
+          return level;
+        }
+        return prior;
+      });
       const next: DeviceMeters = {
+        drum: levels && holds ? { levels, holds } : undefined,
+        positionSample: reading?.position_sample ?? prev.positionSample,
         live,
         inputDb,
         outputDb,

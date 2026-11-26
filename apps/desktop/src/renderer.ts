@@ -173,6 +173,9 @@ export function meterPosition(tick: number, segments?: MeterSegment[]): { bar: n
   };
 }
 
+/** Shared height of the DOM clip title; the canvas note preview starts below it. */
+export const CLIP_TITLE_HEIGHT_PX = 16;
+
 export interface PeakData {
   /** Interleaved [min, max] f32 pairs; length == bins * 2. */
   data: Float32Array;
@@ -365,7 +368,7 @@ export function durationFromSamples(
   return { type: "musical", value: Math.max(1, Math.round(endTick - startTick)) };
 }
 
-function normalizedTempoChanges(vp: Viewport): TempoChange[] {
+function normalizedTempoChanges(vp: Pick<Viewport, "tempoBpm" | "tempoChanges">): TempoChange[] {
   return vp.tempoChanges?.length
     ? vp.tempoChanges
     : [{ id: "origin", start_beat: 0, start_sample: 0, bpm: vp.tempoBpm, curve: "constant" }];
@@ -386,7 +389,7 @@ export function beatTickToSample(tick: number, vp: Viewport): number {
 }
 
 /** Canonical-anchors piecewise sample-to-musical conversion used for UI edits and labels. */
-export function sampleToBeatTick(sample: number, vp: Viewport): number {
+export function sampleToBeatTick(sample: number, vp: Pick<Viewport, "sampleRate" | "tempoBpm" | "tempoChanges">): number {
   const changes = normalizedTempoChanges(vp);
   let segment = changes[0];
   for (const candidate of changes) {

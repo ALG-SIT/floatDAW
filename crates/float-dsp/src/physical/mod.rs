@@ -74,6 +74,11 @@ instruments! {
 pub fn registration(id: &str) -> Option<&'static PhysicalRegistration> {
     REGISTRY.iter().find(|r| r.id == id)
 }
+/// Returns the MIDI note bounds of the modelled acoustic keyboard, when defined.
+pub fn note_range(id: &str) -> Option<[u8; 2]> {
+    (id == "float.piano").then_some(piano::NOTE_RANGE)
+}
+
 /// Runtime dispatch for any registered physical instrument.
 pub struct PhysicalInstrument {
     registration: &'static PhysicalRegistration,

@@ -1,0 +1,2164 @@
+{
+  "float.piano": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "hammer_hardness",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Hammer hardness",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.65,
+      "id": "brightness",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Lid / brightness",
+      "unit": "",
+      "value": 0.65
+    },
+    {
+      "default_value": 0.8,
+      "id": "detune",
+      "maximum": 3.0,
+      "minimum": 0.0,
+      "name": "Unison detune",
+      "unit": "cent",
+      "value": 0.8
+    },
+    {
+      "default_value": 0.35,
+      "id": "sympathetic",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Sympathetic resonance",
+      "unit": "",
+      "value": 0.35
+    },
+    {
+      "default_value": 1.0,
+      "id": "soundboard_size",
+      "maximum": 1.4,
+      "minimum": 0.7,
+      "name": "Soundboard size",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.65,
+      "id": "stereo_width",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Stereo width",
+      "unit": "",
+      "value": 0.65
+    },
+    {
+      "default_value": 1.0,
+      "id": "dynamics",
+      "maximum": 2.0,
+      "minimum": 0.3,
+      "name": "Dynamics",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "release",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Damper release",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.15,
+      "id": "mechanical_noise",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Key / pedal noise",
+      "unit": "",
+      "value": 0.15
+    },
+    {
+      "default_value": 0.0,
+      "id": "tune",
+      "maximum": 100.0,
+      "minimum": -100.0,
+      "name": "Tune",
+      "unit": "cent",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.epiano": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "hammer_hardness",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Hammer hardness",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.4,
+      "id": "tonebar",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Tonebar",
+      "unit": "",
+      "value": 0.4
+    },
+    {
+      "default_value": 1.0,
+      "id": "decay",
+      "maximum": 2.0,
+      "minimum": 0.25,
+      "name": "Decay",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "pickup_symmetry",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Pickup symmetry",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.55,
+      "id": "pickup_distance",
+      "maximum": 1.0,
+      "minimum": 0.2,
+      "name": "Pickup distance",
+      "unit": "",
+      "value": 0.55
+    },
+    {
+      "default_value": 4.5,
+      "id": "tremolo_rate",
+      "maximum": 12.0,
+      "minimum": 0.1,
+      "name": "Tremolo rate",
+      "unit": "Hz",
+      "value": 4.5
+    },
+    {
+      "default_value": 0.0,
+      "id": "tremolo_depth",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Tremolo depth",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 1.0,
+      "id": "stereo_width",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Stereo width",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "drive",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Drive",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.14,
+      "id": "release",
+      "maximum": 0.6,
+      "minimum": 0.03,
+      "name": "Release",
+      "unit": "s",
+      "value": 0.14
+    },
+    {
+      "default_value": 1.0,
+      "id": "dynamics",
+      "maximum": 2.0,
+      "minimum": 0.5,
+      "name": "Dynamics",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "tune",
+      "maximum": 100.0,
+      "minimum": -100.0,
+      "name": "Tune",
+      "unit": "cent",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.pluck": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 3.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "palm_mute",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Palm mute",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.strings": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 3.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "bow_pressure",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Bow pressure",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.5,
+      "id": "bow_speed",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Bow speed",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.12,
+      "id": "bow_position",
+      "maximum": 0.3,
+      "minimum": 0.04,
+      "name": "Bow position",
+      "unit": "",
+      "value": 0.12
+    },
+    {
+      "default_value": 3.0,
+      "id": "vibrato",
+      "maximum": 60.0,
+      "minimum": 0.0,
+      "name": "Vibrato",
+      "unit": "cent",
+      "value": 3.0
+    },
+    {
+      "default_value": 5.5,
+      "id": "vibrato_rate",
+      "maximum": 9.0,
+      "minimum": 3.0,
+      "name": "Vibrato rate",
+      "unit": "Hz",
+      "value": 5.5
+    },
+    {
+      "default_value": 0.35,
+      "id": "vibrato_delay",
+      "maximum": 2.0,
+      "minimum": 0.0,
+      "name": "Vibrato delay",
+      "unit": "s",
+      "value": 0.35
+    },
+    {
+      "default_value": 0.035,
+      "id": "attack",
+      "maximum": 0.4,
+      "minimum": 0.005,
+      "name": "Attack",
+      "unit": "s",
+      "value": 0.035
+    },
+    {
+      "default_value": 0.12,
+      "id": "release",
+      "maximum": 0.8,
+      "minimum": 0.02,
+      "name": "Release",
+      "unit": "s",
+      "value": 0.12
+    },
+    {
+      "default_value": 1.0,
+      "id": "body_size",
+      "maximum": 1.4,
+      "minimum": 0.7,
+      "name": "Body size",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "body_amount",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Body amount",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.0,
+      "id": "ensemble",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Ensemble",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "mono_legato",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mono legato",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.winds": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 2.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.65,
+      "id": "breath",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Breath",
+      "unit": "",
+      "value": 0.65
+    },
+    {
+      "default_value": 0.5,
+      "id": "embouchure",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Embouchure",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.5,
+      "id": "brightness",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Brightness",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.12,
+      "id": "breath_noise",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Breath noise",
+      "unit": "",
+      "value": 0.12
+    },
+    {
+      "default_value": 0.0,
+      "id": "vibrato",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Vibrato",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 5.2,
+      "id": "vibrato_rate",
+      "maximum": 8.0,
+      "minimum": 3.0,
+      "name": "Vibrato rate",
+      "unit": "Hz",
+      "value": 5.2
+    },
+    {
+      "default_value": 0.0,
+      "id": "growl",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Growl",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.025,
+      "id": "attack",
+      "maximum": 0.15,
+      "minimum": 0.005,
+      "name": "Attack",
+      "unit": "s",
+      "value": 0.025
+    },
+    {
+      "default_value": 0.12,
+      "id": "release",
+      "maximum": 0.4,
+      "minimum": 0.02,
+      "name": "Release",
+      "unit": "s",
+      "value": 0.12
+    },
+    {
+      "default_value": 0.015,
+      "id": "glide",
+      "maximum": 0.2,
+      "minimum": 0.0,
+      "name": "Glide",
+      "unit": "s",
+      "value": 0.015
+    },
+    {
+      "default_value": 1.0,
+      "id": "poly",
+      "maximum": 4.0,
+      "minimum": 1.0,
+      "name": "Polyphony",
+      "unit": "voices",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "tune",
+      "maximum": 100.0,
+      "minimum": -100.0,
+      "name": "Tune",
+      "unit": "cent",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.brass": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 2.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "mouth_pressure",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mouth pressure",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.5,
+      "id": "lip_tension",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Lip tension",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.5,
+      "id": "bell_size",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Bell size",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.0,
+      "id": "mute",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mute",
+      "unit": "",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.015,
+      "id": "breath_noise",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Breath noise",
+      "unit": "",
+      "value": 0.015
+    },
+    {
+      "default_value": 0.0,
+      "id": "vibrato",
+      "maximum": 40.0,
+      "minimum": 0.0,
+      "name": "Vibrato",
+      "unit": "cent",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.025,
+      "id": "glide",
+      "maximum": 0.3,
+      "minimum": 0.0,
+      "name": "Valve / slide glide",
+      "unit": "s",
+      "value": 0.025
+    },
+    {
+      "default_value": 0.012,
+      "id": "attack",
+      "maximum": 0.15,
+      "minimum": 0.002,
+      "name": "Tongue attack",
+      "unit": "s",
+      "value": 0.012
+    },
+    {
+      "default_value": 0.08,
+      "id": "release",
+      "maximum": 0.5,
+      "minimum": 0.01,
+      "name": "Release",
+      "unit": "s",
+      "value": 0.08
+    },
+    {
+      "default_value": 0.0,
+      "id": "tune",
+      "maximum": 100.0,
+      "minimum": -100.0,
+      "name": "Tune",
+      "unit": "cent",
+      "value": 0.0
+    },
+    {
+      "default_value": 1.0,
+      "id": "poly",
+      "maximum": 4.0,
+      "minimum": 1.0,
+      "name": "Polyphony",
+      "unit": "voices",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.mallets": [
+    {
+      "default_value": 0.0,
+      "id": "model",
+      "maximum": 4.0,
+      "minimum": 0.0,
+      "name": "Model",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "hardness",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mallet hardness",
+      "unit": "",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.38,
+      "id": "strike_position",
+      "maximum": 0.95,
+      "minimum": 0.05,
+      "name": "Strike position",
+      "unit": "",
+      "value": 0.38
+    },
+    {
+      "default_value": 1.0,
+      "id": "decay",
+      "maximum": 2.0,
+      "minimum": 0.25,
+      "name": "Decay",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.6,
+      "id": "resonator",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Resonator tubes",
+      "unit": "",
+      "value": 0.6
+    },
+    {
+      "default_value": 5.0,
+      "id": "motor_rate",
+      "maximum": 12.0,
+      "minimum": 0.2,
+      "name": "Motor rate",
+      "unit": "Hz",
+      "value": 5.0
+    },
+    {
+      "default_value": 0.2,
+      "id": "motor_depth",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Motor depth",
+      "unit": "",
+      "value": 0.2
+    },
+    {
+      "default_value": 0.18,
+      "id": "release",
+      "maximum": 1.0,
+      "minimum": 0.03,
+      "name": "Damper release",
+      "unit": "s",
+      "value": 0.18
+    },
+    {
+      "default_value": 0.2,
+      "id": "stereo_width",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Stereo width",
+      "unit": "",
+      "value": 0.2
+    },
+    {
+      "default_value": 1.0,
+      "id": "dynamics",
+      "maximum": 2.0,
+      "minimum": 0.3,
+      "name": "Dynamics",
+      "unit": "",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "tune",
+      "maximum": 100.0,
+      "minimum": -100.0,
+      "name": "Tune",
+      "unit": "cent",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.8,
+      "id": "level",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Level",
+      "unit": "",
+      "value": 0.8
+    }
+  ],
+  "float.synth": [
+    {
+      "default_value": 2.0,
+      "id": "waveform",
+      "maximum": 3.0,
+      "minimum": 0.0,
+      "name": "Waveform",
+      "unit": "choice",
+      "value": 2.0
+    },
+    {
+      "default_value": 10.0,
+      "id": "attack_ms",
+      "maximum": 5000.0,
+      "minimum": 0.1,
+      "name": "Attack",
+      "unit": "ms",
+      "value": 10.0
+    },
+    {
+      "default_value": 180.0,
+      "id": "decay_ms",
+      "maximum": 5000.0,
+      "minimum": 1.0,
+      "name": "Decay",
+      "unit": "ms",
+      "value": 180.0
+    },
+    {
+      "default_value": 0.7,
+      "id": "sustain",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Sustain",
+      "unit": "normalized",
+      "value": 0.7
+    },
+    {
+      "default_value": 350.0,
+      "id": "release_ms",
+      "maximum": 10000.0,
+      "minimum": 1.0,
+      "name": "Release",
+      "unit": "ms",
+      "value": 350.0
+    },
+    {
+      "default_value": 8000.0,
+      "id": "filter_cutoff_hz",
+      "maximum": 20000.0,
+      "minimum": 20.0,
+      "name": "Filter Cutoff",
+      "unit": "Hz",
+      "value": 8000.0
+    },
+    {
+      "default_value": 0.1,
+      "id": "filter_resonance",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Filter Resonance",
+      "unit": "normalized",
+      "value": 0.1
+    },
+    {
+      "default_value": 0.25,
+      "id": "filter_env_amount",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Filter Envelope",
+      "unit": "normalized",
+      "value": 0.25
+    },
+    {
+      "default_value": 0.8,
+      "id": "velocity_sensitivity",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Velocity Sensitivity",
+      "unit": "normalized",
+      "value": 0.8
+    },
+    {
+      "default_value": -12.0,
+      "id": "gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Master Gain",
+      "unit": "dB",
+      "value": -12.0
+    }
+  ],
+  "float.drums": [
+    {
+      "default_value": -6.0,
+      "id": "gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Master Gain",
+      "unit": "dB",
+      "value": -6.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "kick_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Kick Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 420.0,
+      "id": "kick_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Kick Decay",
+      "unit": "ms",
+      "value": 420.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "kick_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Kick Tone",
+      "unit": "normalized",
+      "value": 0.5
+    },
+    {
+      "default_value": 0.0,
+      "id": "kick_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Kick Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "kick_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Kick Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "snare_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Snare Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 260.0,
+      "id": "snare_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Snare Decay",
+      "unit": "ms",
+      "value": 260.0
+    },
+    {
+      "default_value": 0.6,
+      "id": "snare_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Snare Tone",
+      "unit": "normalized",
+      "value": 0.6
+    },
+    {
+      "default_value": -1.0,
+      "id": "snare_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Snare Gain",
+      "unit": "dB",
+      "value": -1.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "snare_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Snare Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "clap_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Clap Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 320.0,
+      "id": "clap_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Clap Decay",
+      "unit": "ms",
+      "value": 320.0
+    },
+    {
+      "default_value": 0.5,
+      "id": "clap_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Clap Tone",
+      "unit": "normalized",
+      "value": 0.5
+    },
+    {
+      "default_value": -4.0,
+      "id": "clap_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Clap Gain",
+      "unit": "dB",
+      "value": -4.0
+    },
+    {
+      "default_value": -0.15,
+      "id": "clap_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Clap Pan",
+      "unit": "normalized",
+      "value": -0.15
+    },
+    {
+      "default_value": 0.0,
+      "id": "closed_hat_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Closed Hat Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 70.0,
+      "id": "closed_hat_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Closed Hat Decay",
+      "unit": "ms",
+      "value": 70.0
+    },
+    {
+      "default_value": 0.6,
+      "id": "closed_hat_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Closed Hat Tone",
+      "unit": "normalized",
+      "value": 0.6
+    },
+    {
+      "default_value": -8.0,
+      "id": "closed_hat_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Closed Hat Gain",
+      "unit": "dB",
+      "value": -8.0
+    },
+    {
+      "default_value": 0.2,
+      "id": "closed_hat_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Closed Hat Pan",
+      "unit": "normalized",
+      "value": 0.2
+    },
+    {
+      "default_value": 0.0,
+      "id": "open_hat_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Open Hat Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 420.0,
+      "id": "open_hat_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Open Hat Decay",
+      "unit": "ms",
+      "value": 420.0
+    },
+    {
+      "default_value": 0.6,
+      "id": "open_hat_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Open Hat Tone",
+      "unit": "normalized",
+      "value": 0.6
+    },
+    {
+      "default_value": -9.0,
+      "id": "open_hat_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Open Hat Gain",
+      "unit": "dB",
+      "value": -9.0
+    },
+    {
+      "default_value": 0.2,
+      "id": "open_hat_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Open Hat Pan",
+      "unit": "normalized",
+      "value": 0.2
+    },
+    {
+      "default_value": 0.0,
+      "id": "low_tom_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Low Tom Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 420.0,
+      "id": "low_tom_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Low Tom Decay",
+      "unit": "ms",
+      "value": 420.0
+    },
+    {
+      "default_value": 0.2,
+      "id": "low_tom_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Low Tom Tone",
+      "unit": "normalized",
+      "value": 0.2
+    },
+    {
+      "default_value": -3.0,
+      "id": "low_tom_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Low Tom Gain",
+      "unit": "dB",
+      "value": -3.0
+    },
+    {
+      "default_value": -0.3,
+      "id": "low_tom_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Low Tom Pan",
+      "unit": "normalized",
+      "value": -0.3
+    },
+    {
+      "default_value": 0.0,
+      "id": "mid_tom_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Mid Tom Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 380.0,
+      "id": "mid_tom_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "Mid Tom Decay",
+      "unit": "ms",
+      "value": 380.0
+    },
+    {
+      "default_value": 0.2,
+      "id": "mid_tom_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mid Tom Tone",
+      "unit": "normalized",
+      "value": 0.2
+    },
+    {
+      "default_value": -3.0,
+      "id": "mid_tom_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Mid Tom Gain",
+      "unit": "dB",
+      "value": -3.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "mid_tom_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Mid Tom Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "high_tom_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "High Tom Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 340.0,
+      "id": "high_tom_decay_ms",
+      "maximum": 2000.0,
+      "minimum": 10.0,
+      "name": "High Tom Decay",
+      "unit": "ms",
+      "value": 340.0
+    },
+    {
+      "default_value": 0.2,
+      "id": "high_tom_tone",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "High Tom Tone",
+      "unit": "normalized",
+      "value": 0.2
+    },
+    {
+      "default_value": -3.0,
+      "id": "high_tom_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "High Tom Gain",
+      "unit": "dB",
+      "value": -3.0
+    },
+    {
+      "default_value": 0.3,
+      "id": "high_tom_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "High Tom Pan",
+      "unit": "normalized",
+      "value": 0.3
+    }
+  ],
+  "float.sampler": [
+    {
+      "default_value": -6.0,
+      "id": "gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Master Gain",
+      "unit": "dB",
+      "value": -6.0
+    },
+    {
+      "default_value": 1.0,
+      "id": "attack_ms",
+      "maximum": 5000.0,
+      "minimum": 0.1,
+      "name": "Attack",
+      "unit": "ms",
+      "value": 1.0
+    },
+    {
+      "default_value": 1000.0,
+      "id": "decay_ms",
+      "maximum": 5000.0,
+      "minimum": 1.0,
+      "name": "Decay",
+      "unit": "ms",
+      "value": 1000.0
+    },
+    {
+      "default_value": 1.0,
+      "id": "sustain",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Sustain",
+      "unit": "normalized",
+      "value": 1.0
+    },
+    {
+      "default_value": 80.0,
+      "id": "release_ms",
+      "maximum": 10000.0,
+      "minimum": 1.0,
+      "name": "Release",
+      "unit": "ms",
+      "value": 80.0
+    },
+    {
+      "default_value": 20000.0,
+      "id": "filter_cutoff_hz",
+      "maximum": 20000.0,
+      "minimum": 20.0,
+      "name": "Filter Cutoff",
+      "unit": "Hz",
+      "value": 20000.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "filter_resonance",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Filter Resonance",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.7,
+      "id": "velocity_sensitivity",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Velocity Sensitivity",
+      "unit": "normalized",
+      "value": 0.7
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone1_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 1 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone1_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 1 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone1_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 1 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone1_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 1 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone1_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 1 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone1_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 1 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone1_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 1 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone2_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 2 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone2_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 2 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone2_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 2 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone2_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 2 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone2_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 2 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone2_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 2 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone2_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 2 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone3_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 3 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone3_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 3 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone3_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 3 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone3_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 3 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone3_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 3 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone3_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 3 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone3_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 3 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone4_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 4 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone4_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 4 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone4_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 4 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone4_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 4 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone4_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 4 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone4_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 4 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone4_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 4 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone5_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 5 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone5_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 5 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone5_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 5 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone5_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 5 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone5_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 5 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone5_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 5 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone5_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 5 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone6_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 6 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone6_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 6 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone6_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 6 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone6_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 6 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone6_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 6 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone6_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 6 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone6_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 6 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone7_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 7 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone7_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 7 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone7_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 7 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone7_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 7 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone7_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 7 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone7_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 7 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone7_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 7 Loop",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 60.0,
+      "id": "zone8_root_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 8 Root Note",
+      "unit": "note",
+      "value": 60.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone8_low_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 8 Low Key",
+      "unit": "note",
+      "value": 0.0
+    },
+    {
+      "default_value": 127.0,
+      "id": "zone8_high_note",
+      "maximum": 127.0,
+      "minimum": 0.0,
+      "name": "Zone 8 High Key",
+      "unit": "note",
+      "value": 127.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone8_tune",
+      "maximum": 24.0,
+      "minimum": -24.0,
+      "name": "Zone 8 Tune",
+      "unit": "semitones",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone8_gain_db",
+      "maximum": 12.0,
+      "minimum": -60.0,
+      "name": "Zone 8 Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone8_pan",
+      "maximum": 1.0,
+      "minimum": -1.0,
+      "name": "Zone 8 Pan",
+      "unit": "normalized",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "zone8_loop",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Zone 8 Loop",
+      "unit": "choice",
+      "value": 0.0
+    }
+  ],
+  "float.preamp": [
+    {
+      "default_value": 0.0,
+      "id": "mode",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mode",
+      "unit": "choice",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "input_gain_db",
+      "maximum": 24.0,
+      "minimum": -60.0,
+      "name": "Input Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "drive_db",
+      "maximum": 24.0,
+      "minimum": 0.0,
+      "name": "Drive",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "output_gain_db",
+      "maximum": 24.0,
+      "minimum": -60.0,
+      "name": "Output Gain",
+      "unit": "dB",
+      "value": 0.0
+    }
+  ],
+  "float.eq": [
+    {
+      "default_value": 0.0,
+      "id": "low_gain_db",
+      "maximum": 18.0,
+      "minimum": -18.0,
+      "name": "Low Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "mid_gain_db",
+      "maximum": 18.0,
+      "minimum": -18.0,
+      "name": "Mid Gain",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 1000.0,
+      "id": "mid_frequency_hz",
+      "maximum": 8000.0,
+      "minimum": 120.0,
+      "name": "Mid Frequency",
+      "unit": "Hz",
+      "value": 1000.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "high_gain_db",
+      "maximum": 18.0,
+      "minimum": -18.0,
+      "name": "High Gain",
+      "unit": "dB",
+      "value": 0.0
+    }
+  ],
+  "float.comp": [
+    {
+      "default_value": -18.0,
+      "id": "threshold_db",
+      "maximum": 0.0,
+      "minimum": -60.0,
+      "name": "Threshold",
+      "unit": "dB",
+      "value": -18.0
+    },
+    {
+      "default_value": 4.0,
+      "id": "ratio",
+      "maximum": 20.0,
+      "minimum": 1.0,
+      "name": "Ratio",
+      "unit": ":1",
+      "value": 4.0
+    },
+    {
+      "default_value": 10.0,
+      "id": "attack_ms",
+      "maximum": 200.0,
+      "minimum": 0.1,
+      "name": "Attack",
+      "unit": "ms",
+      "value": 10.0
+    },
+    {
+      "default_value": 100.0,
+      "id": "release_ms",
+      "maximum": 2000.0,
+      "minimum": 5.0,
+      "name": "Release",
+      "unit": "ms",
+      "value": 100.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "makeup_gain_db",
+      "maximum": 24.0,
+      "minimum": -12.0,
+      "name": "Makeup Gain",
+      "unit": "dB",
+      "value": 0.0
+    }
+  ],
+  "float.limiter": [
+    {
+      "default_value": -1.0,
+      "id": "ceiling_db",
+      "maximum": 0.0,
+      "minimum": -24.0,
+      "name": "Ceiling",
+      "unit": "dBTP",
+      "value": -1.0
+    },
+    {
+      "default_value": 100.0,
+      "id": "release_ms",
+      "maximum": 1000.0,
+      "minimum": 10.0,
+      "name": "Release",
+      "unit": "ms",
+      "value": 100.0
+    },
+    {
+      "default_value": 5.0,
+      "id": "lookahead_ms",
+      "maximum": 10.0,
+      "minimum": 1.0,
+      "name": "Lookahead",
+      "unit": "ms",
+      "value": 5.0
+    }
+  ],
+  "float.gate": [
+    {
+      "default_value": -45.0,
+      "id": "threshold_db",
+      "maximum": 0.0,
+      "minimum": -80.0,
+      "name": "Threshold",
+      "unit": "dB",
+      "value": -45.0
+    },
+    {
+      "default_value": 2.0,
+      "id": "attack_ms",
+      "maximum": 100.0,
+      "minimum": 0.1,
+      "name": "Attack",
+      "unit": "ms",
+      "value": 2.0
+    },
+    {
+      "default_value": 50.0,
+      "id": "hold_ms",
+      "maximum": 1000.0,
+      "minimum": 0.0,
+      "name": "Hold",
+      "unit": "ms",
+      "value": 50.0
+    },
+    {
+      "default_value": 150.0,
+      "id": "release_ms",
+      "maximum": 2000.0,
+      "minimum": 5.0,
+      "name": "Release",
+      "unit": "ms",
+      "value": 150.0
+    }
+  ],
+  "float.saturator": [
+    {
+      "default_value": 0.0,
+      "id": "drive_db",
+      "maximum": 36.0,
+      "minimum": 0.0,
+      "name": "Drive",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "output_trim_db",
+      "maximum": 12.0,
+      "minimum": -36.0,
+      "name": "Output Trim",
+      "unit": "dB",
+      "value": 0.0
+    },
+    {
+      "default_value": 1.0,
+      "id": "mix",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mix",
+      "unit": "normalized",
+      "value": 1.0
+    }
+  ],
+  "float.chorus": [
+    {
+      "default_value": 0.8,
+      "id": "rate_hz",
+      "maximum": 8.0,
+      "minimum": 0.05,
+      "name": "Rate",
+      "unit": "Hz",
+      "value": 0.8
+    },
+    {
+      "default_value": 6.0,
+      "id": "depth_ms",
+      "maximum": 20.0,
+      "minimum": 0.1,
+      "name": "Depth",
+      "unit": "ms",
+      "value": 6.0
+    },
+    {
+      "default_value": 3.0,
+      "id": "voices",
+      "maximum": 3.0,
+      "minimum": 2.0,
+      "name": "Voices",
+      "unit": "choice",
+      "value": 3.0
+    },
+    {
+      "default_value": 0.35,
+      "id": "mix",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mix",
+      "unit": "normalized",
+      "value": 0.35
+    }
+  ],
+  "float.delay": [
+    {
+      "default_value": 375.0,
+      "id": "time_ms",
+      "maximum": 2000.0,
+      "minimum": 1.0,
+      "name": "Time",
+      "unit": "ms",
+      "value": 375.0
+    },
+    {
+      "default_value": 0.0,
+      "id": "sync",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Tempo Sync",
+      "unit": "boolean",
+      "value": 0.0
+    },
+    {
+      "default_value": 6.0,
+      "id": "division",
+      "maximum": 11.0,
+      "minimum": 0.0,
+      "name": "Division",
+      "unit": "choice",
+      "value": 6.0
+    },
+    {
+      "default_value": 0.35,
+      "id": "feedback",
+      "maximum": 0.95,
+      "minimum": 0.0,
+      "name": "Feedback",
+      "unit": "normalized",
+      "value": 0.35
+    },
+    {
+      "default_value": 1.0,
+      "id": "ping_pong",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Ping Pong",
+      "unit": "boolean",
+      "value": 1.0
+    },
+    {
+      "default_value": 8000.0,
+      "id": "damping_hz",
+      "maximum": 20000.0,
+      "minimum": 500.0,
+      "name": "Damping",
+      "unit": "Hz",
+      "value": 8000.0
+    },
+    {
+      "default_value": 0.3,
+      "id": "mix",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mix",
+      "unit": "normalized",
+      "value": 0.3
+    }
+  ],
+  "float.reverb": [
+    {
+      "default_value": 20.0,
+      "id": "predelay_ms",
+      "maximum": 200.0,
+      "minimum": 0.0,
+      "name": "Predelay",
+      "unit": "ms",
+      "value": 20.0
+    },
+    {
+      "default_value": 0.65,
+      "id": "room_size",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Room Size",
+      "unit": "normalized",
+      "value": 0.65
+    },
+    {
+      "default_value": 0.35,
+      "id": "damping",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Damping",
+      "unit": "normalized",
+      "value": 0.35
+    },
+    {
+      "default_value": 1.0,
+      "id": "width",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Width",
+      "unit": "normalized",
+      "value": 1.0
+    },
+    {
+      "default_value": 0.25,
+      "id": "mix",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "name": "Mix",
+      "unit": "normalized",
+      "value": 0.25
+    }
+  ]
+}

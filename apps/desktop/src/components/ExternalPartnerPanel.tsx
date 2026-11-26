@@ -357,7 +357,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">
         {view.model ? <label className="acp-model"><span>{t("acp.model")}</span><select aria-label={t("acp.model")} value={view.model.current} disabled={!ready || busy} onChange={event => setModel(event.target.value)}>{view.model.options.map(option => <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>)}</select></label>
-          : <span className="acp-model-unavailable">{t("acp.modelUnavailable")}</span>}
+          : <span className="acp-model-unavailable">{label}</span>}
         {view.configs.length > 0 && <details className="acp-config-menu" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}><summary aria-label={t("acp.configuration")} title={t("acp.configuration")}><Icon name="settings" size={16} /></summary>
           <div className="acp-config-popover">{view.configs.map(config => <label key={config.id} className="acp-model"><span>{config.name}</span><select aria-label={config.name} value={config.current} disabled={busy || !ready} onChange={event => setConfig(config.id, event.target.value)}>{config.options.map(option => <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>)}</select></label>)}</div>
         </details>}

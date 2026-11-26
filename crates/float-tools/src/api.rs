@@ -948,7 +948,7 @@ impl ToolApi {
             tracks,
             plugin_health,
             length_samples: project_length_samples(project),
-            recent_history: history_views(snapshot.history(), 10),
+            recent_history: history_views(snapshot.history().iter().rev().take(10)),
         }
     }
 
@@ -1016,8 +1016,13 @@ impl ToolApi {
     pub fn history_from(snapshot: &float_engine::EngineSnapshot, n: usize) -> HistoryResult {
         HistoryResult {
             revision: snapshot.revision().get(),
-            entries: history_views(snapshot.history(), n.min(100)),
+            entries: history_views(snapshot.history().iter().rev().take(n.min(100))),
         }
+    }
+
+    /// Projects the session's retained redo tail without truncating an undo group.
+    pub fn redo_history_from(snapshot: &float_engine::EngineSnapshot) -> Vec<HistoryEntryView> {
+        history_views(snapshot.redo_history().iter())
     }
 
     /// Returns a structured DSP analysis for a clip, track, or explicit sample range.
@@ -1281,18 +1286,19 @@ impl ToolApi {
             .map_err(map_service_thread_error)?;
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
         let stereo = stereo_summary(&render.samples);
+        let (analysis, short_term_series) = float_dsp::analyze_interleaved_with_short_term_series(
+            &render.samples,
+            2,
+            render.sample_rate,
+        );
         Ok(ProjectAnalysisResult {
             revision: snapshot.revision().get(),
             range,
             project_end_sample: project_end,
             truncated,
             fidelity,
-            analysis: float_dsp::analyze_interleaved(
-                &render.samples,
-                2,
-                render.sample_rate,
-                AnalysisKind::Full,
-            ),
+            analysis,
+            short_term_series,
             stereo,
         })
     }
@@ -4537,6 +4543,9 @@ pub struct ProjectAnalysisResult {
     pub fidelity: PreviewFidelity,
     /// Numeric DSP summary.
     pub analysis: AnalysisSummary,
+    /// Bounded short-term LUFS trace, absent in old results and renders shorter than three seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_term_series: Option<float_dsp::ShortTermLoudnessSeries>,
     /// Stereo correlation and width; `None` for silence.
     pub stereo: Option<StereoSummary>,
 }
@@ -4700,11 +4709,8 @@ pub struct CommandSchemaResult {
     pub schema: Value,
 }
 
-fn history_views(history: &[HistoryEntry], n: usize) -> Vec<HistoryEntryView> {
+fn history_views<'a>(history: impl Iterator<Item = &'a HistoryEntry>) -> Vec<HistoryEntryView> {
     history
-        .iter()
-        .rev()
-        .take(n)
         .map(|entry| {
             let diff = entry.structured_diff();
             HistoryEntryView {

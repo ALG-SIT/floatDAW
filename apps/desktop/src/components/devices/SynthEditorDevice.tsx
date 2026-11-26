@@ -1,8 +1,8 @@
+import { DeviceHeaderControls } from "./DeviceFrame";
 import { useI18n } from "../../i18n";
 import { SYNTH_DEFAULTS, SYNTH_PRESETS, SYNTH_WAVEFORMS } from "../SynthDevice";
-import { DeviceKnob, DeviceScreen, LevelMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
+import { DeviceKnob, DeviceScreen, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
-import type { DeviceMeters } from "./useEditorMeters";
 import {
   ANALYZER_MAX_HZ,
   ANALYZER_MIN_HZ,
@@ -100,7 +100,7 @@ function EnvelopeEditor({ ctl }: { ctl: DeviceController }) {
   };
   return (
     <DeviceScreen label={t("device.synth.envelope")} hint={t("device.synth.envelopeHint")}>
-      <svg viewBox={`0 0 ${EW} ${EH}`} className="device-svg" data-testid="synth-envelope" {...drag}>
+      <svg preserveAspectRatio="none" viewBox={`0 0 ${EW} ${EH}`} className="device-svg" data-testid="synth-envelope" {...drag}>
         <rect x={EP.left} y={top} width={EW - EP.left - EP.right} height={bottom - top} className="device-plot-bg" />
         <line x1={x3} x2={x3} y1={top} y2={bottom} className="device-grid" />
         <path d={`${path}Z`} className="device-envelope-fill" />
@@ -166,7 +166,7 @@ function FilterEditor({ ctl }: { ctl: DeviceController }) {
   });
   return (
     <DeviceScreen label={t("device.synth.filter")} hint={t("device.synth.filterHint")}>
-      <svg viewBox={`0 0 ${FW} ${FH}`} className="device-svg" data-testid="synth-filter" {...drag}>
+      <svg preserveAspectRatio="none" viewBox={`0 0 ${FW} ${FH}`} className="device-svg" data-testid="synth-filter" {...drag}>
         <rect x={FP.left} y={FP.top} width={FW - FP.left - FP.right} height={F_SPAN_Y} className="device-plot-bg" />
         {[100, 1000, 10000].map((hz) => (
           <g key={hz}>
@@ -198,7 +198,7 @@ function FilterEditor({ ctl }: { ctl: DeviceController }) {
 
 // ---------------------------------------------------------------------------
 
-export function SynthEditorDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
+export function SynthEditorDevice({ ctl }: { ctl: DeviceController }) {
   const { t } = useI18n();
   const waveform = Math.round(v(ctl, "waveform"));
   return (
@@ -216,7 +216,7 @@ export function SynthEditorDevice({ ctl, meters }: { ctl: DeviceController; mete
                 className={waveform === index ? "active" : ""}
                 onClick={() => void ctl.commit({ waveform: index })}
               >
-                <svg viewBox="0 0 28 24" aria-hidden="true" className="device-wave-icon">
+                <svg preserveAspectRatio="none" viewBox="0 0 28 24" aria-hidden="true" className="device-wave-icon">
                   <path d={WAVE_ICONS[name]} />
                 </svg>
                 {t(`synth.waveform.${name}`)}
@@ -224,19 +224,18 @@ export function SynthEditorDevice({ ctl, meters }: { ctl: DeviceController; mete
             ))}
           </div>
         </div>
-        <div className="synth-presets">
+        <DeviceHeaderControls><div className="synth-presets">
           <span className="device-knob-label">{t("synth.presets")}</span>
           {SYNTH_PRESETS.map((preset) => (
             <button key={preset.id} type="button" onClick={() => void ctl.commit({ ...preset.values })}>
               {t(`synth.preset.${preset.id}`)}
             </button>
           ))}
-        </div>
+        </div></DeviceHeaderControls>
       </div>
       <div className="device-stage synth-stage">
         <EnvelopeEditor ctl={ctl} />
         <FilterEditor ctl={ctl} />
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">

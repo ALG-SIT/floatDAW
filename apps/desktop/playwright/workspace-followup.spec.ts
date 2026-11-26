@@ -78,7 +78,8 @@ test("loop and return-to-start stay directly accessible and use the backend cont
   await expect(loop).toHaveAttribute("aria-pressed", "false");
   const home = page.getByRole("button", { name: "Return to start", exact: true });
   await home.click();
-  await expect(page.locator(".transport-position strong")).toHaveText("0:00");
+  const elapsed = page.locator(".transport-display .transport-readout").filter({ has: page.getByText("Time", { exact: true }) });
+  await expect(elapsed.locator("strong")).toHaveText("0:00.0");
   const calls = await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_calls"));
   expect(calls).toContainEqual({ command: "transport_control", args: { action: { action: "seek", sample: 0 } } });
 });

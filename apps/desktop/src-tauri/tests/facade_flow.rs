@@ -615,6 +615,69 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
 }
 
 #[test]
+fn drum_editor_projects_only_own_midi_and_commits_undoable_pad_switches() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let drums = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let other = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add drum kit and other track",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Midi,
+                    name: "Drums".into(),
+                }),
+                Command::AddTrack(AddTrack {
+                    id: other,
+                    kind: TrackKind::Midi,
+                    name: "Other".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: drums,
+                    plugin_id: "builtin:float.drums".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let own = float_core::ClipId::from_uuid(Uuid::new_v4());
+    facade.create_midi_clip(track, own, 0, 4).unwrap();
+    facade
+        .create_midi_clip(other, float_core::ClipId::from_uuid(Uuid::new_v4()), 0, 4)
+        .unwrap();
+    let value = || {
+        facade
+            .plugin_editor_state(drums)
+            .unwrap()
+            .parameters
+            .into_iter()
+            .find(|p| p.id == "kick_mute")
+            .unwrap()
+            .value
+    };
+    let before = facade.plugin_editor_state(drums).unwrap();
+    assert_eq!(value(), 0.0);
+    let projected = before.drum_track.as_ref().unwrap();
+    assert_eq!(projected.clips.len(), 1);
+    assert_eq!(projected.clips[0].id, own);
+    facade
+        .set_plugin_editor_parameter(drums, "kick_mute".into(), 1.0, before.revision)
+        .unwrap();
+    assert_eq!(value(), 1.0);
+    facade.undo(false).unwrap();
+    assert_eq!(value(), 0.0);
+    let peaks = facade
+        .plugin_editor_meters(drums)
+        .unwrap()
+        .drum_peaks
+        .unwrap();
+    assert!(peaks.pads_db.iter().all(|peak| *peak <= -60.0));
+}
+
+#[test]
 fn detached_device_editor_reads_meters_and_previews_without_committing() {
     let (_fixture, _temp, _service, facade, _drafts) = setup();
     let track = TrackId::from_uuid(Uuid::new_v4());

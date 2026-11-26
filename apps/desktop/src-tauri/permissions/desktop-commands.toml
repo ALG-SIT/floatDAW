@@ -501,6 +501,11 @@ description = "Allow get_plugin_editor_meters within its validated instance scop
 commands.allow = ["get_plugin_editor_meters"]
 
 [[permission]]
+identifier = "allow-focus-drum-midi-clip"
+description = "Focus one MIDI clip on the authorized drum instance’s track."
+commands.allow = ["focus_drum_midi_clip"]
+
+[[permission]]
 identifier = "allow-preview-plugin-editor-parameter"
 description = "Allow preview_plugin_editor_parameter within its validated instance scope."
 commands.allow = ["preview_plugin_editor_parameter"]
@@ -554,6 +559,11 @@ commands.allow = ["get_plugin_scan_status"]
 identifier = "allow-set-plugin-preferences"
 description = "Allows the trusted main window to persist projectless plugin preferences."
 commands.allow = ["set_plugin_preferences"]
+
+[[permission]]
+identifier = "allow-set-plugin-editor-enabled"
+description = "Allow setting built-in plugin power within the validated instance scope."
+commands.allow = ["set_plugin_editor_enabled"]
 
 [[permission]]
 identifier = "allow-set-plugin-editor-parameters"
@@ -684,3 +694,8 @@ commands.allow = ["chatgpt_plan_acknowledge_welcome"]
 identifier = "allow-open-chatgpt-usage"
 description = "Opens the fixed ChatGPT usage settings page."
 commands.allow = ["open_chatgpt_usage"]
+
+[[permission]]
+identifier = "allow-get-audio-runtime-metrics"
+description = "Read audio callback timings and underrun counts."
+commands.allow = ["get_audio_runtime_metrics"]

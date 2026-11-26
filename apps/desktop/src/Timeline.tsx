@@ -6,7 +6,9 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { draggedKinds, subscribeFileDrag, type FileDragEvent } from "./fileDrop";
-import { subscribeLoopDrag } from "./loopDrag";
+import { ClipStretchBadge } from "./components/LoopTempoMatch";
+import { useLoopDrop, LoopDropPreview } from "./components/LoopDropPreview";
+import type { SongSection } from "./songMap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
@@ -23,7 +25,7 @@ import {
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
-import { TRACK_COLORS, resolveClipColor, type TrackColors } from "./components/trackColors";
+import { TRACK_COLORS, resolveClipColor, resolveTrackColor, type TrackColors } from "./components/trackColors";
 import {
   beatTickToSample,
   clipEndSample,
@@ -38,7 +40,10 @@ import {
   type Viewport,
 } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
+import { CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
+import { timelinePalette } from "./timelinePalette";
+import { clipBodyColor, clipTitleColors } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
@@ -106,6 +111,8 @@ interface Props {
   expandedTrackIds: Set<string>;
   automationLaneHeights?: Record<string, number>;
   parameterMetadata: ParameterMetadata[];
+  loopSections?: SongSection[];
+  onDroppedLoop?: (paths: string[], trackId: string | null, sample: number, options: { stretchFactor?: number }) => void;
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   onToggleTempoLane?: () => void;
   renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
@@ -292,6 +299,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
+  // Title bands are composited over the WebGL clip body, so they follow the same theme palette.
+  const titlePalette = useMemo(() => timelinePalette(), [themeVersion]);
   useEffect(() => {
     const onThemeChange = () => setThemeVersion((version) => version + 1);
     window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
@@ -328,9 +337,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
-    // OS files dropped anywhere on the window import at the playhead; a loop dragged out of
-    // the browser only lands when released over the timeline, so releasing it elsewhere cancels.
-    const handleDrag = (event: FileDragEvent, source: "os" | "loop") => {
+    // OS files dropped outside the timeline still import at the playhead.
+    const handleDrag = (event: FileDragEvent) => {
       if (event.type === "leave") {
         fileDragRef.current = null;
         setDropTarget(null);
@@ -341,22 +349,20 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (event.type === "drop") {
         fileDragRef.current = null;
         setDropTarget(null);
-        if (event.paths.length > 0 && (source === "os" || drop.inside)) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
+        if (event.paths.length > 0) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
         return;
       }
       setDropTarget(drop.inside
         ? { top: drop.layout?.top ?? RULER_HEIGHT_PX, height: drop.layout?.height ?? Math.max(0, (containerRef.current?.clientHeight ?? 0) - RULER_HEIGHT_PX), trackId: drop.trackId, count: fileDragRef.current?.count ?? 1 }
         : null);
     };
-    const unsubscribeLoop = subscribeLoopDrag(event => handleDrag(event, "loop"));
-    void subscribeFileDrag(event => handleDrag(event, "os")).then((fn) => {
+    void subscribeFileDrag(handleDrag).then((fn) => {
       if (disposed) fn();
       else unsubscribe = fn;
     });
     return () => {
       disposed = true;
       unsubscribe?.();
-      unsubscribeLoop();
     };
   }, []);
 
@@ -1184,6 +1190,25 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return { inside: true, trackId: accepts && track ? track.track_id : null, sample, layout: accepts && layout ? layout : null };
   };
 
+  const loopDrop = useLoopDrop((x, y) => {
+    const container = containerRef.current;
+    const target = document.elementFromPoint(x, y);
+    const rect = container?.getBoundingClientRect();
+    if (!container || !rect || !container.contains(target) || !rect.width || !rect.height) return null;
+    const scale = rect.width / container.offsetWidth;
+    const localY = (y - rect.top) / scale;
+    const layout = target?.closest(".timeline-marker-lane") ? undefined
+      : trackLayouts.find(item => localY >= item.top && localY < item.top + item.height);
+    const track = tracks.find(item => item.track_id === layout?.trackId && item.kind === "audio");
+    const sample = quantize(view.startSample + (x - rect.left) / scale * view.samplesPerPixel);
+    // When the real bottom is scrolled off-screen, expose the provisional lane at the
+    // bottom of the visible arrangement without changing the track layout or scroll position.
+    const viewportBottom = Math.min(rect.bottom, container.closest(".timeline-viewport")?.getBoundingClientRect().bottom ?? rect.bottom);
+    const newTrackTop = Math.max(RULER_HEIGHT_PX, Math.min(tracksHeight, (viewportBottom - rect.top) / scale - LANE_HEIGHT_PX));
+    const targetBpm = props.tempoChanges?.reduce((bpm, change) => change.start_sample <= sample ? change.bpm : bpm, tempoBpm) ?? tempoBpm;
+    return { sample, track, targetBpm, top: track && layout ? layout.top : newTrackTop };
+  }, props.onDroppedLoop);
+
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
       <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
@@ -1215,6 +1240,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       {peakError && <button className="timeline-peak-error" type="button" onClick={() => { setPeakError(null); setPeakVersion((version) => version + 1); }}>
         {t("timeline.waveformUnavailableRetry")}
       </button>}
+      {loopDrop && <LoopDropPreview drop={loopDrop} view={view} timebase={timebase} meterSegments={meterSegments}
+        laneHeight={LANE_HEIGHT_PX} width={visibleWidth} sections={props.loopSections} />}
       {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{
         dropTarget.trackId
           ? (dropTarget.count > 1 ? t("timeline.dropOnTrackAndNew", { count: dropTarget.count }) : t("timeline.dropOnTrack"))
@@ -1338,16 +1365,22 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const left = (clipStartSample(clip, timebase) - view.startSample) / view.samplesPerPixel;
         const width = clipLengthSamples(clip, timebase) / view.samplesPerPixel;
         if (left + width < 0) return null;
-        const isClipMuted = clip.muted ?? false;
+        const muted = track.mute || (clip.muted ?? false);
         const isClipReversed = clip.reversed ?? false;
         const baseColor = resolveClipColor(clip.color, track.track_id, props.trackColors);
+        const trackColor = resolveTrackColor(track.track_id, props.trackColors);
         const layout = trackLayouts[trackIndex];
         const magicDelay = magicArrival.get(clip.clip_id);
-        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
+        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${muted ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
-            borderColor: baseColor, backgroundColor: "transparent", ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
-            <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
-            <span>{clip.content.type.toUpperCase()}</span>
+            "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
+            ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
+            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>
+              <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
+              {clip.content.type === "audio" && clip.content.value.stretch?.type === "rate"
+                ? <ClipStretchBadge factor={clip.content.value.stretch.value} />
+                : <span>{clip.content.type.toUpperCase()}</span>}
+            </div>
           </div>;
       }))}</div>
 

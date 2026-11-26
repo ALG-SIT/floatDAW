@@ -106,8 +106,8 @@ export function loopFacts(t: Translate, metadata?: MusicalMetadata, acoustic?: A
   if (key) {
     const stated = key.source === "filename";
     const tonic = SHORT_KEY_NAMES[key.tonic] ?? "?";
-    const text = key.mode === "major" ? t("loopMeta.keyMajor", { tonic }) : key.mode === "minor" ? t("loopMeta.keyMinor", { tonic }) : `${tonic} ${key.mode}`;
-    facts.push({ kind: "key", text: stated ? text : `${text}?`, stated, title: metadata!.key_basis });
+    const text = key.mode === "major" ? tonic : key.mode === "minor" ? `${tonic}m` : `${tonic} ${key.mode}`;
+    facts.push({ kind: "key", text: stated ? text : `${text}?`, stated, title: `${key.mode === "major" ? t("loopMeta.keyMajor", { tonic }) : key.mode === "minor" ? t("loopMeta.keyMinor", { tonic }) : text} · ${metadata!.key_basis}` });
   }
   const kind = metadata?.sample_kind;
   if (kind && kind.value !== "unknown") {
@@ -120,7 +120,7 @@ export function loopFacts(t: Translate, metadata?: MusicalMetadata, acoustic?: A
       ...acoustic.genre.slice(0, 1).map(c => candidateLabel(t, "genre", c.label)),
       ...acoustic.mood.slice(0, 1).map(c => candidateLabel(t, "mood", c.label)),
     ];
-    if (best.length) facts.push({ kind: "sound", text: best.join(" · "), stated: false, title: acousticDetail(t, acoustic) });
+    if (best.length) facts.push({ kind: "sound", text: best.map(genre => t("loopE.candidate", { genre })).join(" · "), stated: false, title: acousticDetail(t, acoustic) });
   }
   return facts;
 }

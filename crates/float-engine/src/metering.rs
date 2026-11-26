@@ -435,7 +435,7 @@ impl MasterMeter {
         atomic_max_f32(&self.true_peak_hold_bits, peak);
     }
 
-    fn latest_samples(&self) -> Vec<(f32, f32)> {
+    fn latest_samples(&self) -> Vec<StereoFrame> {
         read_sample_ring(&self.sample_ring, &self.sample_write_sequence)
     }
 }
@@ -461,6 +461,29 @@ pub struct InstanceMeterSnapshot {
     pub input_spectrum: Option<MasterSpectrumSnapshot>,
     /// Spectrum leaving the processor, captured only for spectral devices.
     pub output_spectrum: Option<MasterSpectrumSnapshot>,
+    /// Post-fader drum pad and stereo kit peaks, absent on other processors.
+    pub drum_peaks: Option<DrumPeakLevels>,
+}
+
+/// Drained drum peak amplitudes in dBFS, in kit and left/right order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrumPeakLevels {
+    /// One maximum of the two channels per pad, before kit gain.
+    pub pads_db: [f32; float_dsp::DRUM_PAD_COUNT],
+    /// Stereo kit output after master gain.
+    pub output_db: [f32; 2],
+}
+
+impl DrumPeakLevels {
+    pub(crate) fn from_linear(
+        (pads, output): ([f32; float_dsp::DRUM_PAD_COUNT], [f32; 2]),
+    ) -> Self {
+        let db = |peak| amplitude_to_db(f64::from(peak)) as f32;
+        Self {
+            pads_db: pads.map(db),
+            output_db: output.map(db),
+        }
+    }
 }
 
 /// Service-side reader of the gain-reduction peaks drained from a processor.
@@ -484,13 +507,14 @@ pub(crate) struct InstanceMeterTap {
     input_peak_bits: AtomicU32,
     output_peak_bits: AtomicU32,
     gain_reduction_holds: [AtomicU32; 2],
-    spectrum_rings: Option<[Box<[AtomicU64]>; 2]>,
+    input_ring: Option<Box<[AtomicU64]>>,
+    output_ring: Option<Box<[AtomicU64]>>,
     analyzer: Mutex<Option<SpectrumFft>>,
 }
 
 impl InstanceMeterTap {
-    /// Allocates a tap; `spectral` additionally retains input and output sample rings.
-    pub(crate) fn new(sample_rate: u32, spectral: bool) -> Self {
+    /// Allocates the requested analyzer rings outside the callback.
+    pub(crate) fn new(sample_rate: u32, input_spectrum: bool, output_spectrum: bool) -> Self {
         let ring = || -> Box<[AtomicU64]> {
             (0..MASTER_SPECTRUM_FFT_SIZE)
                 .map(|_| AtomicU64::new(0))
@@ -502,7 +526,8 @@ impl InstanceMeterTap {
             input_peak_bits: AtomicU32::new(0),
             output_peak_bits: AtomicU32::new(0),
             gain_reduction_holds: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
-            spectrum_rings: spectral.then(|| [ring(), ring()]),
+            input_ring: input_spectrum.then(ring),
+            output_ring: output_spectrum.then(ring),
             analyzer: Mutex::new(None),
         }
     }
@@ -510,7 +535,7 @@ impl InstanceMeterTap {
     /// Records one frame before the processor runs. RT-safe.
     pub(crate) fn capture_input(&self, left: f32, right: f32) {
         atomic_max_f32(&self.input_peak_bits, finite_peak(left, right));
-        if let Some([input, _]) = &self.spectrum_rings {
+        if let Some(input) = &self.input_ring {
             let sequence = self.processed_frames.load(Ordering::Relaxed);
             input[sequence as usize & (input.len() - 1)]
                 .store(pack(left, right), Ordering::Relaxed);
@@ -521,7 +546,7 @@ impl InstanceMeterTap {
     pub(crate) fn capture_output(&self, left: f32, right: f32) {
         atomic_max_f32(&self.output_peak_bits, finite_peak(left, right));
         let sequence = self.processed_frames.load(Ordering::Relaxed);
-        if let Some([_, output]) = &self.spectrum_rings {
+        if let Some(output) = &self.output_ring {
             output[sequence as usize & (output.len() - 1)]
                 .store(pack(left, right), Ordering::Relaxed);
         }
@@ -565,20 +590,31 @@ impl InstanceMeterTap {
         instance_id: InstanceId,
         gain_reduction_db: Option<f32>,
     ) -> InstanceMeterSnapshot {
-        let (input_spectrum, output_spectrum) = match &self.spectrum_rings {
-            Some([input, output]) => {
-                let (input_samples, output_samples) = self.latest_ring_pair(input, output);
-                let mut analyzer = self
-                    .analyzer
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let analyzer = analyzer.get_or_insert_with(SpectrumFft::new);
-                (
-                    Some(analyzer.analyze(&input_samples, self.sample_rate)),
-                    Some(analyzer.analyze(&output_samples, self.sample_rate)),
-                )
-            }
-            None => (None, None),
+        let (input_spectrum, output_spectrum) = if let Some(output) = &self.output_ring {
+            let (input, output) = (0..3)
+                .find_map(|_| {
+                    let end = self.processed_frames.load(Ordering::Acquire);
+                    let input = self
+                        .input_ring
+                        .as_ref()
+                        .map(|ring| read_ring_until(ring, end));
+                    let output = read_ring_until(output, end);
+                    (self.processed_frames.load(Ordering::Acquire) == end)
+                        .then_some((input, output))
+                })
+                .unwrap_or_else(|| (self.input_ring.as_ref().map(|_| Vec::new()), Vec::new()));
+            let mut analyzer = self
+                .analyzer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let analyzer = analyzer.get_or_insert_with(SpectrumFft::new);
+            (
+                input.map(|samples| analyzer.analyze(&samples, self.sample_rate)),
+                (self.input_ring.is_some() || !output.is_empty())
+                    .then(|| analyzer.analyze(&output, self.sample_rate)),
+            )
+        } else {
+            (None, None)
         };
         InstanceMeterSnapshot {
             instance_id,
@@ -592,23 +628,8 @@ impl InstanceMeterTap {
             gain_reduction_db,
             input_spectrum,
             output_spectrum,
+            drum_peaks: None,
         }
-    }
-
-    fn latest_ring_pair(
-        &self,
-        input: &[AtomicU64],
-        output: &[AtomicU64],
-    ) -> (Vec<StereoFrame>, Vec<StereoFrame>) {
-        for _ in 0..3 {
-            let end = self.processed_frames.load(Ordering::Acquire);
-            let input_samples = read_ring_until(input, end);
-            let output_samples = read_ring_until(output, end);
-            if self.processed_frames.load(Ordering::Acquire) == end {
-                return (input_samples, output_samples);
-            }
-        }
-        (Vec::new(), Vec::new())
     }
 }
 
@@ -808,7 +829,7 @@ mod tests {
 
     #[test]
     fn instance_tap_reports_input_and_output_spectra_independently() {
-        let tap = InstanceMeterTap::new(48_000, true);
+        let tap = InstanceMeterTap::new(48_000, true, true);
         for (left, right) in sine_frames(1_000.0, 0.5, MASTER_SPECTRUM_FFT_SIZE) {
             tap.capture_input(left, right);
             tap.capture_output(left * 0.25, right * 0.25);
@@ -838,8 +859,28 @@ mod tests {
     }
 
     #[test]
+    fn output_only_tap_uses_instrument_samples_without_an_input_fft() {
+        let tap = InstanceMeterTap::new(48_000, false, true);
+        for (left, right) in sine_frames(440.0, 0.5, MASTER_SPECTRUM_FFT_SIZE) {
+            tap.capture_input(0.0, 0.0);
+            tap.capture_output(left, right);
+        }
+        let snapshot = tap.snapshot(InstanceId::from_uuid(uuid::Uuid::from_u128(1)), None);
+        assert!(snapshot.input_spectrum.is_none());
+        let output = snapshot.output_spectrum.unwrap();
+        let (bin, db) = output
+            .magnitudes_db
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert!((bin as f32 * output.bin_hz - 440.0).abs() < output.bin_hz);
+        assert!((-7.0..-5.0).contains(db));
+    }
+
+    #[test]
     fn instance_tap_peaks_drain_and_non_spectral_taps_skip_fft() {
-        let tap = InstanceMeterTap::new(48_000, false);
+        let tap = InstanceMeterTap::new(48_000, false, false);
         tap.capture_input(0.5, -1.0);
         tap.capture_output(f32::NAN, 0.25);
         let first = tap.snapshot(InstanceId::from_uuid(uuid::Uuid::from_u128(1)), Some(3.0));
@@ -854,7 +895,7 @@ mod tests {
 
     #[test]
     fn gain_reduction_readers_do_not_steal_each_others_peaks() {
-        let tap = InstanceMeterTap::new(48_000, false);
+        let tap = InstanceMeterTap::new(48_000, false, false);
         tap.fold_gain_reduction(0.5);
         assert_eq!(tap.take_gain_reduction(GainReductionReader::Mixer), 0.5);
         assert_eq!(tap.take_gain_reduction(GainReductionReader::Mixer), 1.0);

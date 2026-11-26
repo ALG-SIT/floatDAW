@@ -41,9 +41,21 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   await tabs.getByRole("tab", { name: "Analysis", exact: true }).click();
   const panel = page.locator("#context-panel-analysis");
   await panel.locator(".analysis-run").click();
-  await expect(panel.locator("[role=meter]").first()).toBeVisible();
-  const meters = await panel.locator("[role=meter]").count();
+  await expect(panel.locator("[role=meter]:visible").first()).toBeVisible();
+  const controls = panel.locator(".analysis-controls");
+  const range = await controls.locator(".analysis-scope").boundingBox();
+  const run = await controls.locator(".analysis-run").boundingBox();
+  expect(range?.y).toBe(run?.y);
+  expect(range && run && run.x - range.x - range.width).toBeGreaterThanOrEqual(8);
+  const meters = await panel.locator("[role=meter]:visible").count();
   expect(meters).toBeGreaterThan(3);
+  const bars = panel.locator(".analysis-band-plot");
+  await expect(bars).toHaveCount(5);
+  const bandPaint = await bars.evaluateAll(plots => plots.map(plot => {
+    const [guide, bar] = [...plot.querySelectorAll("i")];
+    return { height: bar.getBoundingClientRect().height, matchesGuide: getComputedStyle(bar).backgroundColor === getComputedStyle(guide).backgroundColor };
+  }));
+  expect(bandPaint.every(bar => bar.height > 12 && !bar.matchesGuide)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("analysis-visual.png") });
   const box = await panel.boundingBox();
   const scrollWidth = await panel.evaluate((node) => node.scrollWidth - node.clientWidth);
@@ -52,6 +64,64 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
 
   await tabs.getByRole("tab", { name: "History", exact: true }).click();
   await tabs.getByRole("tab", { name: "Analysis", exact: true }).click();
-  await expect(panel.locator("[role=meter]")).toHaveCount(meters);
+  await expect(panel.locator("[role=meter]:visible")).toHaveCount(meters);
   expect(await page.evaluate(() => (window as unknown as { __ANALYSES__: () => number }).__ANALYSES__())).toBe(1);
+});
+
+
+test("short-term LUFS highlights the measured section and loops that range on click", async ({ page }, testInfo) => {
+  await installTauriFixture(page, {
+    markers: [
+      { id: "intro", name: "Intro", position: { type: "absolute", start: 0 } },
+      { id: "bridge", name: "Bridge", position: { type: "absolute", start: 240_000 } },
+      { id: "ending", name: "Ending", position: { type: "absolute", start: 480_000 } },
+    ],
+  });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    const requests: { command: string; args: unknown }[] = [];
+    Object.assign(window, { loudnessRequests: requests });
+    window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
+      if (command === "apply_batch" || command === "transport_control") requests.push({ command, args });
+      if (command === "analyze_project") return {
+        revision: 0,
+        range: { start_sample: 0, end_sample: 456_000 },
+        project_end_sample: 456_000,
+        truncated: false,
+        fidelity: { status: "full" },
+        analysis: {
+          sample_rate: 48_000, channels: 2, frames: 456_000,
+          loudness: { integrated_lufs: -15, max_short_term_lufs: -12, true_peak_dbtp: -2 },
+          spectrum: null,
+        },
+        short_term_series: { first_frame: 72_000, interval_frames: 24_000,
+          values: [-20, -20, -20, -20, -20, -18, null, -14, -12, -12, -12, -12, -12, -12] },
+        stereo: null,
+      };
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await openContextPanel(page);
+  await page.locator(".context-tabs").getByRole("tab", { name: "Analysis", exact: true }).click();
+  await page.locator(".analysis-run").click();
+  const chart = page.getByRole("img", { name: "Loudness trend" });
+  await expect(chart).toBeVisible();
+  await expect(chart.locator(".loudness-trend-section")).toHaveText(["Intro", "Bridge"]);
+  await expect(chart.locator(".highlighted")).toHaveText("Bridge");
+  await expect(chart.getByText("Target -14")).toBeVisible();
+  expect((await chart.locator("path").getAttribute("d"))?.match(/M/g)).toHaveLength(2);
+  const plot = await chart.boundingBox();
+  const highlight = await chart.locator(".highlighted").boundingBox();
+  expect(plot && highlight && (highlight.x - plot.x) / plot.width).toBeCloseTo(240_000 / 456_000, 2);
+  await page.locator(".loudness-trend").screenshot({ path: testInfo.outputPath("fixture-highlight.png") });
+  await page.getByRole("button", { name: /Bridge is 8.0 LU louder/ }).click();
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "loudnessRequests"))).toEqual([
+    { command: "apply_batch", args: expect.objectContaining({ batch: expect.objectContaining({ commands: [
+      { kind: "set_loop_region", payload: { enabled: true, start_sample: 240_000, end_sample: 456_000 } },
+    ] }) }) },
+    { command: "transport_control", args: { action: { action: "seek", sample: 240_000 } } },
+    { command: "transport_control", args: { action: { action: "play" } } },
+  ]);
 });

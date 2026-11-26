@@ -126,12 +126,14 @@ async function selectClip(page: import("@playwright/test").Page) {
 test("lower editor preserves its saved height, collapses from its own keyboard focus and restores its size", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
+  const mixerDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
   const savedDockHeight = (await page.locator(".bottom-dock").boundingBox())!.height;
-  expect(savedDockHeight).toBeGreaterThanOrEqual(520);
+  // Switching to the piano roll keeps the shared dock height.
+  expect(savedDockHeight).toBe(mixerDockHeight);
   expect((await page.locator(".timeline-section").boundingBox())!.height).toBeGreaterThanOrEqual(80);
-  expect((await page.locator(".piano-roll-workspace").boundingBox())!.height).toBeGreaterThanOrEqual(200);
+  expect((await page.locator(".piano-roll-workspace").boundingBox())!.height).toBeGreaterThanOrEqual(150);
   await page.locator(".piano-roll-workspace").focus();
   await page.keyboard.press("ControlOrMeta+j");
   await expect(page.locator(".dock-content")).toBeHidden();
@@ -184,6 +186,8 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
 
 test("expression lanes start visible, restore horizontal alignment and return space to notes when collapsed", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
+  // The dock height is shared by every tab; start from a tall saved height instead of a piano-only resize.
+  await page.addInitScript(() => localStorage.setItem("float-bottom-height", "560"));
   await page.goto("/");
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
@@ -329,7 +333,7 @@ test("timeline context menu stays inside the window at the lower right and dismi
   await expect(menu).toBeHidden();
 });
 
-test("mixer controls remain reachable in the short dock and routing stays optional", async ({ page }) => {
+test("mixer controls remain reachable in the short dock with sends always listed", async ({ page }) => {
   const effects = Array.from({ length: 6 }, (_, index) => ({ id: `mix-fx-${index}`, stable_slot_id: `mix-fx-${index}`, plugin_id: { backend: "built_in" as const, id: "float.chorus" }, enabled: true, params: {}, state_ref: null, latency_samples: 0 }));
   await installTauriFixture(page, { tracks: [{ ...track, effects }, { ...track, track_id: "master", name: "Master", kind: "master", clips: [] }] });
   // Exercise a genuinely short dock, independent of the default dock height.
@@ -341,11 +345,9 @@ test("mixer controls remain reachable in the short dock and routing stays option
   await strips.evaluate(node => { node.scrollTop = node.scrollHeight; });
   await expect(strips.locator(".channel-buttons").last()).toBeInViewport();
   await expect(strips.locator(".strip-name").last()).toBeInViewport();
-  await expect(page.locator(".mixer-routing")).not.toHaveAttribute("open", "");
-  expect(await page.locator(".mixer-routing .mixer-sends").boundingBox()).toBeNull();
+  // Sends are always listed one per row; there is no disclosure triangle to open them.
+  await expect(page.locator(".mixer-routing summary")).toHaveCount(0);
+  await expect(page.locator(".mixer-routing .mixer-sends").first()).toBeVisible();
   await page.screenshot({ path: "../../tmp/ux-review/after-mixer.png" });
-  await page.locator(".mixer-routing summary").click();
-  await expect(page.locator(".mixer-routing .mixer-sends")).toBeVisible();
-  await page.locator(".mixer-routing summary").click();
-  await expect(page.locator(".mixer-routing .mixer-sends")).toBeHidden();
 });
+

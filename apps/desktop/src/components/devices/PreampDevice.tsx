@@ -1,3 +1,4 @@
+import { DeviceHeaderControls } from "./DeviceFrame";
 import { useI18n } from "../../i18n";
 import { DeviceKnob, DeviceSegmented } from "./DeviceControls";
 import type { DeviceController } from "./useDeviceController";
@@ -29,10 +30,10 @@ export function PreampDevice({ ctl }: { ctl: DeviceController }) {
     <div className="device-layout device-preamp" data-mode={analog ? "analog" : "clean"}>
       <header className="preamp-header">
         <div><span className="preamp-eyebrow">FLOAT / PREAMP</span><p>{t("effect.preamp.description")}</p></div>
-        <DeviceSegmented ctl={ctl} id="mode" label={t("effect.preamp.name")} options={[
+        <DeviceHeaderControls><DeviceSegmented ctl={ctl} id="mode" label={t("effect.preamp.name")} options={[
           { value: 0, label: t("effect.preamp.mode.clean") },
           { value: 1, label: t("effect.preamp.mode.analog") },
-        ]} />
+        ]} /></DeviceHeaderControls>
       </header>
       <div className="preamp-stages">
         <section className="preamp-section" aria-label={t("device.input")}>

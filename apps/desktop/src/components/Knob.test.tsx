@@ -96,6 +96,22 @@ it('places unity gain right of centre with a dB taper and marks it with a tick',
   expect(node.querySelector('.knob-tick')).not.toBeNull();
 });
 
+it.each([
+  { min: 0, max: 1, value: .25, from: '0deg', to: '67.5deg' },
+  { min: -1, max: 1, value: -.5, from: '67.5deg', to: '135deg' },
+  { min: -1, max: 1, value: .5, from: '135deg', to: '202.5deg' },
+])('keeps the value arc from $from to $to when the dial is disabled', async ({ min, max, value, from, to }) => {
+  await act(async () => root.render(<Knob min={min} max={max} value={value} defaultValue={0}
+    label="Dial" disabled onChange={vi.fn()} onCommit={committed} />));
+  const dial = input().parentElement!;
+  expect(dial.style.getPropertyValue('--knob-arc-from')).toBe(from);
+  expect(dial.style.getPropertyValue('--knob-arc-to')).toBe(to);
+  expect(input().disabled).toBe(true);
+  await act(async () => { input().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+  expect(node.querySelector('.knob-value-input')).toBeNull();
+  expect(committed).not.toHaveBeenCalled();
+});
+
 it('hides the readout but still edits in place, and drags a fader horizontally', async () => {
   await act(async () => root.unmount());
   root = createRoot(node);

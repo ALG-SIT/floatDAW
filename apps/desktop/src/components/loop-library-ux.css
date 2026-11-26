@@ -1,5 +1,6 @@
 .loop-library {
   align-content: start;
+  container-type: inline-size;
   overscroll-behavior: contain;
   scroll-padding-block: 12px;
 }
@@ -39,7 +40,7 @@
   color: var(--text-secondary);
   font-size: var(--font-2xs);
   line-height: 1.4;
-  text-align: center;
+  text-align: start;
 }
 
 /* Status appears only while work is active, so idle search results gain no blank rows. */
@@ -50,37 +51,6 @@
 
 /* Filters: a compact bar that stays visible, chips while collapsed, a stacked panel when open. */
 .loop-filter { flex: 0 0 auto; min-width: 0; margin: 0 5px 6px; }
-.loop-filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-.loop-filter-toggle {
-  display: inline-flex; align-items: center; gap: 5px; min-width: 0; min-height: 26px;
-  padding: 3px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm);
-  color: var(--text-primary); background: var(--surface-1); font-size: var(--font-xs); font-weight: 600; cursor: pointer;
-  transition: background-color var(--motion-press) var(--ease-ui-out), border-color var(--motion-press) var(--ease-ui-out);
-}
-.loop-filter-toggle:hover { background: var(--surface-2); }
-.loop-filter.is-open .loop-filter-toggle { border-color: var(--selected-border); background: var(--tab-active-bg); }
-.loop-filter-toggle > .ui-icon { flex: none; color: var(--text-secondary); }
-.loop-filter-chevron { flex: none; color: var(--text-secondary); transition: transform var(--motion-popover) var(--ease-ui-out); }
-.loop-filter.is-open .loop-filter-chevron { transform: rotate(180deg); }
-.loop-filter-count {
-  display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box;
-  border-radius: var(--radius-md); color: var(--on-accent); background: var(--accent); font-size: var(--font-2xs); font-weight: 700; line-height: 1;
-}
-.loop-filter-clear {
-  flex: none; min-height: 24px; padding: 2px 6px; border: 0; border-radius: var(--radius-sm);
-  color: var(--accent); background: transparent; font-size: 10.5px; cursor: pointer;
-}
-.loop-filter-clear:hover { background: var(--accent-soft); }
-.loop-filter-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 0; padding: 0; list-style: none; }
-.loop-filter-chips button {
-  display: inline-flex; align-items: center; gap: 3px; max-width: 100%; min-height: 20px;
-  padding: 1px 4px 1px 7px; border: 1px solid var(--selected-border); border-radius: var(--radius-lg);
-  color: var(--selected-fg); background: var(--accent-soft); font-size: var(--font-2xs); cursor: pointer;
-}
-.loop-filter-chips button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.loop-filter-chips button > .ui-icon { flex: none; opacity: .7; }
-.loop-filter-chips button:hover > .ui-icon { opacity: 1; }
-
 .loop-filter-panel {
   display: grid; gap: 9px; margin-top: 6px; padding: 9px; min-width: 0;
   border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface-1);
@@ -100,7 +70,7 @@
   border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-primary); background: var(--surface-0); font-size: var(--font-xs);
 }
 .loop-filter-panel input:focus-visible, .loop-filter-panel select:focus-visible, .loop-filter-segmented button:focus-visible,
-.loop-filter-toggle:focus-visible, .loop-filter-clear:focus-visible, .loop-filter-chips button:focus-visible {
+.loop-quick-filters button:focus-visible, .loop-candidate-options button:focus-visible {
   outline: 2px solid var(--focus); outline-offset: 1px;
 }
 .loop-filter-panel input[aria-invalid="true"] { border-color: var(--danger); }
@@ -108,47 +78,42 @@
 .loop-filter-range > span { color: var(--text-secondary); font-size: var(--font-2xs); }
 .loop-filter-range input { width: 100%; font-variant-numeric: tabular-nums; }
 .loop-filter-key { display: grid; grid-template-columns: minmax(64px, 0.8fr) minmax(0, 1.6fr); gap: 4px; align-items: center; }
-.loop-filter-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.loop-filter-columns select { width: 100%; }
 .loop-filter-error { color: var(--danger); font-size: var(--font-2xs); line-height: 1.35; }
 .loop-filter-hint { display: flex; align-items: flex-start; gap: 4px; margin: 0; color: var(--text-secondary); font-size: var(--font-2xs); line-height: 1.4; cursor: help; }
 .loop-filter-hint > .ui-icon { flex: none; margin-top: 1px; }
 .loop-library-filter-error { display: block; margin: 0 5px 6px; padding: 5px 7px; border-radius: var(--radius-sm); color: var(--error-fg); background: var(--error-bg); font-size: var(--font-2xs); line-height: 1.35; }
 
-/* Result rows: name, a waveform to judge the material at a glance, then only the known facts. */
+/* Keep the compact header aligned when one result expands during audition. */
 .loop-library-results { display: grid; gap: 2px; transition: opacity var(--motion-press) var(--ease-ui-out); }
 .loop-library-results.is-stale { opacity: .55; }
-/* Play and add sit beside the waveform; name and facts align with it. */
 .loop-library .loop-entry {
-  display: grid; grid-template-columns: 26px minmax(0, 1fr) 26px; grid-auto-rows: auto; column-gap: 6px; row-gap: 3px; align-items: center;
-  min-width: 0; padding: 5px 4px 6px; border: 1px solid transparent; border-radius: var(--radius-sm);
+  display: grid; grid-template-columns: 26px minmax(0, 1fr) 64px; grid-template-rows: 34px; gap: 4px 8px; align-items: center;
+  min-width: 0; min-height: 50px; box-sizing: border-box; padding: 7px 8px;
+  border: 1px solid transparent; border-radius: 10px; background: transparent;
 }
-.loop-library .loop-entry:hover { background: var(--surface-2); }
-.loop-library .loop-entry.is-playing { border-color: var(--selected-border); background: var(--accent-soft); }
-.loop-entry > .loop-entry-body { display: contents; }
-.loop-entry > .loop-entry-body > * { grid-column: 2; min-width: 0; }
-.loop-entry > .loop-entry-body > .loop-entry-name { grid-row: 1; }
-.loop-entry > .loop-entry-body > .loop-waveform { grid-row: 2; }
-.loop-entry > .loop-entry-play, .loop-entry > .loop-entry-add {
-  grid-row: 2; display: grid; place-items: center; align-self: center; width: 26px; height: 26px; min-width: 26px; min-height: 26px;
-  padding: 0; border: 0; border-radius: var(--radius-xl); color: var(--mint); background: transparent; line-height: 1;
+.loop-library .loop-entry:hover, .loop-library .loop-entry.is-playing { background: var(--surface-2); }
+.loop-library .loop-entry.is-playing { border-color: var(--line); }
+.loop-entry > .loop-entry-body { display: grid; grid-column: 2; grid-row: 1; gap: 3px; min-width: 0; }
+.loop-entry.is-playing > .loop-entry-body { grid-column: 2 / -1; }
+.loop-entry > button.loop-entry-play {
+  grid-row: 1; grid-column: 1; display: grid; place-items: center; width: 26px; height: 26px; min-width: 26px; min-height: 26px;
+  padding: 0; border: 1px solid var(--line); border-radius: 50%; color: var(--text-primary); background: transparent; line-height: 1;
 }
-.loop-entry > .loop-entry-play { grid-column: 1; }
-.loop-entry > .loop-entry-add { grid-column: 3; }
-.loop-entry > .loop-entry-play:hover, .loop-entry > .loop-entry-add:hover { background: var(--surface-1); }
-.loop-entry.is-playing > .loop-entry-play { color: var(--on-accent); background: var(--accent); }
+.loop-entry > button.loop-entry-play:hover { background: var(--surface-1); }
+.loop-entry.is-playing > button.loop-entry-play { border-color: var(--accent); color: var(--on-accent); background: var(--accent); }
 .loop-entry > button > .ui-icon { display: block; flex: none; }
-.loop-entry .loop-entry-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-xs); font-weight: 600; line-height: 15px; }
+.loop-entry .loop-entry-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 700; line-height: 16px; }
 
-.loop-entry .loop-waveform {
-  position: relative; display: block; width: 100%; height: 26px; min-height: 26px; margin: 0; padding: 0; overflow: hidden;
-  border: 0; border-radius: var(--radius-xs); color: var(--text-secondary); background: var(--surface-0); cursor: pointer;
+.loop-entry button.loop-waveform {
+  grid-column: 3; grid-row: 1; position: relative; display: block; width: 100%; height: 26px; min-height: 0; margin: 0; padding: 0; overflow: hidden;
+  border: 0; border-radius: 5px; color: var(--text-secondary); background: transparent; cursor: grab;
 }
+.loop-entry button.loop-waveform.is-tonal { color: var(--mint); }
+.loop-entry button.loop-waveform.is-rhythmic { color: var(--accent); }
+.loop-entry.is-playing button.loop-waveform { grid-column: 1 / -1; grid-row: 2; height: 40px; background: var(--surface-0); }
 .loop-waveform > svg { position: absolute; inset: 2px 0; width: 100%; height: calc(100% - 4px); }
 .loop-waveform-peak { fill: currentColor; opacity: .35; }
 .loop-waveform-rms { fill: currentColor; opacity: .85; }
-.loop-entry:hover .loop-waveform { color: var(--text-primary); }
-.loop-entry .loop-waveform.is-playing, .loop-entry:hover .loop-waveform.is-playing { color: var(--accent); }
 .loop-waveform.is-loading::before, .loop-waveform.is-unavailable::before {
   content: ""; position: absolute; left: 4px; right: 4px; top: 50%; border-top: 1px dashed var(--line);
 }
@@ -162,17 +127,22 @@
 @keyframes loop-waveform-sweep { from { left: 0; } to { left: calc(100% - 2px); } }
 @keyframes loop-waveform-wait { from { opacity: .3; } to { opacity: 1; } }
 
-.loop-entry .loop-entry-facts { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
-.loop-entry .loop-entry-fact {
-  display: inline-block; max-width: 100%; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  border: 1px dashed var(--line); border-radius: var(--radius-xs); color: var(--text-secondary);
-  font-size: 9.5px; line-height: 14px; font-variant-numeric: tabular-nums;
+.loop-entry .loop-entry-facts {
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  line-height: 14px; color: var(--text-secondary); font-size: 10.5px; font-variant-numeric: tabular-nums;
 }
-/* Values stated in the file name are facts; estimates keep a dashed border and a "?". */
-.loop-entry .loop-entry-fact.is-stated { border-style: solid; color: var(--text-primary); background: var(--surface-2); }
-.loop-entry .loop-entry-fact.is-sound { border-color: transparent; padding-left: 2px; }
-.loop-entry .loop-entry-description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 9.5px; line-height: 14px; }
-.loop-entry .loop-entry-tags { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 9.5px; line-height: 14px; }
+.loop-entry .loop-entry-fact { display: inline; }
+.loop-entry-facts > span + span::before { content: " · "; color: var(--text-secondary); font-weight: 400; }
+.loop-entry-facts > :is(.is-bpm, .is-key) { color: var(--text-primary); font-weight: 650; }
+.loop-entry .loop-entry-fact.is-sound { display: flex; gap: 5px; grid-column: 1 / -1; min-width: 0; }
+.loop-entry .loop-sound-tag {
+  display: block; min-width: 0; padding: 2px 6px; border-radius: 5px; background: var(--surface-1); color: var(--text-secondary);
+  font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.loop-entry .loop-entry-description {
+  grid-column: 1 / -1; display: none;
+}
+.loop-entry.is-playing .loop-entry-description { display: block; }
 
 .loop-library-summary {
   position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px;
@@ -196,6 +166,7 @@
 @keyframes loop-search-running { to { background-position: 140% 100%; } }
 
 @media (prefers-reduced-motion: reduce) {
+  .loop-waveform-playhead { animation: none; }
   .loop-library-spinner, .loop-waveform.is-loading::before, .browser-pane:has(.loop-library[aria-busy="true"]) .browser-search-row .search-field { animation-duration: 3s; }
 }
 
@@ -210,3 +181,23 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, .18); font-size: var(--font-xs);
 }
 .loop-drag-ghost svg { width: 12px; height: 12px; color: var(--accent); flex: none; }
+
+.loop-quick-filters, .loop-folder-tabs, .loop-candidate-options { display: flex; gap: 5px; min-width: 0; padding: 2px; }
+.loop-quick-filters, .loop-folder-tabs { overflow-x: auto; scrollbar-width: none; }
+.loop-candidate-options { flex-wrap: wrap; }
+.loop-quick-filters > button, .loop-candidate-options > button, .loop-folder-tabs > button {
+  flex: none; min-height: 24px; width: auto; border: 1px solid var(--line); border-radius: 999px;
+  padding: 2px 8px; background: var(--surface-1); color: var(--text-primary); font-size: var(--font-xs); white-space: nowrap;
+}
+.loop-quick-filters > button:is([aria-pressed="true"], [aria-expanded="true"], .is-active), .loop-candidate-options > button[aria-pressed="true"] {
+  background: var(--accent-soft); border-color: var(--selected-border); color: var(--selected-fg);
+}
+.loop-folder-tabs { flex: 1 1 0; }
+.loop-folder-tabs > button { max-width: 140px; overflow: hidden; text-overflow: ellipsis; min-height: 22px; border: 0; border-radius: 5px; color: var(--text-secondary); }
+.loop-folder-tabs > button[aria-pressed="true"] { background: var(--surface-2); color: var(--text-primary); }
+.browser-pane:has(.browser-content-loops) .browser-search-row { padding-bottom: 5px; }
+.browser-pane:has(.browser-content-loops) .search-field { min-height: 32px; border-radius: 9px; background: var(--surface-0); }
+
+@container (max-width: 235px) {
+  .loop-library .loop-entry { grid-template-columns: 26px minmax(0, 1fr) clamp(24px, 16cqw, 40px); column-gap: 6px; padding-inline: 5px; }
+}

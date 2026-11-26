@@ -298,6 +298,7 @@ test("Inspector drag reorders only its selected channel and one Undo restores th
   await expect(page.locator(".project-start")).toBeHidden();
   await page.locator(".track-header-title").getByText("Inspector Target", { exact: true }).click();
 
+  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
   const inspector = page.locator(".browser-pane .real-device-chain");
   const cards = inspector.locator(".rack-device");
   await expect(cards).toHaveCount(3);
@@ -338,6 +339,7 @@ test("Mixer and Inspector keep instrument and effect inserts in separate groups"
   await expect(mixerEffects.locator(".insert-name")).toHaveText(["Beta", "Alpha"]);
   await expect(mixerInstruments.locator(".insert-name")).toHaveText(["Float Synth"]);
 
+  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
   const inspectorChain = page.locator(".browser-pane .real-device-chain");
   const inspectorInstruments = inspectorChain.locator(".device-chain-instruments");
   const inspectorEffects = inspectorChain.locator(".device-chain-effects");
@@ -377,6 +379,7 @@ test("unknown MIDI insert stays unconfirmed and cannot be treated as a second in
   await expect(unknownRow.locator(".plugin-insert-name")).not.toHaveAttribute("aria-keyshortcuts", /.+/);
   await expect(strip.getByRole("button", { name: "Instrument browser", exact: true })).toHaveCount(0);
 
+  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
   const inspectorChain = page.locator(".browser-pane .real-device-chain");
   const inspectorUnknown = inspectorChain.locator(".device-chain-unknown");
   await expect(inspectorUnknown).toBeVisible();

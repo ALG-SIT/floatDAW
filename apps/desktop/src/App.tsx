@@ -5,9 +5,12 @@ import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPlugi
 import "./track-selection.css";
 import { TempoLane } from "./components/TempoLane";
 import { ChordLane } from "./components/ChordLane";
-import { voicingPitchClasses, chordBassPitchClass, emptyHarmony } from "./harmony";
+import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from "./harmony";
 import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
+import { TransportDisplay } from "./components/TransportDisplay";
+import { DspLoadStatus } from "./components/DspLoadStatus";
+import { AudioStatusReadout } from "./components/WorkspaceStatus";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
 import { PartnerComposer } from "./components/PartnerComposer";
@@ -56,6 +59,9 @@ import TrackHeader from "./components/TrackHeader";
 import { resolveTrackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
+import { PartnerModelPicker } from "./components/PartnerModelPicker";
+import { PartnerSetup, PartnerSuggestions } from "./components/PartnerSetup";
+import type { AiProviderId, PartnerAiSettings } from "./partnerProviders";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
@@ -86,7 +92,6 @@ export interface ChatMessage {
   role: "user" | "model";
   content: string;
   provider?: string;
-  scope?: string;
   draftId?: string;
   route?: AiRouteSummary;
   streaming?: boolean;
@@ -95,6 +100,7 @@ export interface ChatMessage {
   proposalStatus?: "not_requested" | "ready" | "needs_repair";
   validationErrors?: { code: string; message: string }[];
   planArtifacts?: { stage: string; status: string; content: unknown }[];
+  plan?: AiProgressPlanStep[];
   /** What the Partner said and did while answering; absent on messages saved before this existed. */
   activity?: PartnerActivity;
 }
@@ -137,18 +143,6 @@ export interface AiRouteSummary {
   plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
   reason: string;
   confidence: number | null;
-}
-
-export type AiScopeMode = "project" | "selection";
-
-export function resolveAiScope(
-  mode: AiScopeMode,
-  selection: { trackId?: string | null; clipId?: string | null },
-): { trackId: string | null; clipId: string | null } {
-  if (mode === "selection" && selection.trackId) {
-    return { trackId: selection.trackId, clipId: selection.clipId ?? null };
-  }
-  return { trackId: null, clipId: null };
 }
 
 type AiPlanStep = Draft["plan"][number];
@@ -282,7 +276,7 @@ import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
-import { groupHistory } from "./historyGroups";
+import { HistoryList, historyClock, type HistoryMovePlan } from "./components/HistoryList";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -353,29 +347,12 @@ const TRACK_KIND_KEYS = {
   master: "track.kindMaster",
 } as const satisfies Record<TrackDetail["kind"], MessageKey>;
 
-function actorLabel(entry: DesktopState["history"][number], t: TranslateFn): string {
-  if (entry.actor.type === "user") return t("history.actorYou");
-  return entry.source === "mcp" ? t("history.actorExternal") : t("history.actorAi");
-}
-
-/** Wall-clock time of a history entry; timestamps are epoch milliseconds. */
-function historyClock(timestamp: number): string | null {
-  if (!Number.isFinite(timestamp) || timestamp < 1e11) return null;
-  return new Date(timestamp).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
-
 /** Elapsed recording time as mm:ss.s. */
 function formatRecordingElapsed(frames: number, sampleRate: number): string {
   const seconds = sampleRate > 0 ? Math.max(0, frames) / sampleRate : 0;
   const minutes = Math.floor(seconds / 60);
   const rest = seconds - minutes * 60;
   return `${String(minutes).padStart(2, "0")}:${rest.toFixed(1).padStart(4, "0")}`;
-}
-
-/** Human label for a clip, which has no name: where it starts, in bars. */
-function clipBarLabel(clip: ClipDetail, timebase: Viewport, t: TranslateFn): string {
-  const position = meterPosition(sampleToBeatTick(clipStartSample(clip, timebase), timebase), timebase.meterSegments ?? []);
-  return t("clip.atBar", { bar: position.bar });
 }
 
 function objectValue(value: unknown): Record<string, unknown> | null {
@@ -444,12 +421,6 @@ function formatSignedDb(value: number | null | undefined, fallback: string): str
   return `${value > 0 ? "+" : ""}${value.toFixed(1)} dB`;
 }
 
-const PARTNER_SUGGESTION_KEYS = [
-  "partner.suggestion.chorus",
-  "partner.suggestion.mixCheck",
-  "partner.suggestion.drums",
-] as const satisfies readonly MessageKey[];
-
 function executionStatusLabel(status: Draft["execution_status"], t: (key: MessageKey) => string): string {
   const keys: Record<Draft["execution_status"], MessageKey> = {
     queued: "partner.statusQueued",
@@ -488,8 +459,8 @@ function LivePartnerPlan({ plan, t }: {
     done: "partner.planDone",
     blocked: "partner.planBlocked",
   };
-  return <div className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading">
-    <div className="partner-live-plan-heading" id="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
+  return <div className="partner-live-plan" role="group" aria-label={t("partner.planProgress", { complete, total: plan.length })}>
+    <div className="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
     <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
       <span className="partner-plan-mark" aria-hidden="true">{step.status === "done" ? "✓" : step.status === "in_progress" ? "•" : "○"}</span>
       <span>{step.text}</span>
@@ -551,6 +522,18 @@ export function constrainContextWidth(
 
 /** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
 export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
+
+/**
+ * The mixer and the piano roll share one dock height: switching tabs never resizes the dock.
+ * Only a drag, a keyboard resize, the splitter double-click or a smaller window changes it.
+ */
+export const DOCK_MIN_TIMELINE_HEIGHT = 80;
+export const DOCK_MIN_HEIGHT = 200;
+
+/** Clamps the shared dock height with the same limits for every bottom tab. */
+export function clampDockHeight(value: unknown, editorHeight: number): number {
+  return clampBottomHeight(value, editorHeight, DOCK_MIN_TIMELINE_HEIGHT, DOCK_MIN_HEIGHT);
+}
 
 /**
  * Vertical chrome inside `.editor-pane` that the dock may never cover (arrangement
@@ -1467,7 +1450,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       });
       if (!aiRequestGateRef.current.isCurrent(requestId)) return;
       if (stage === "partner_plan_updated") {
-        if (plan) setAiProgressPlan(plan);
+        if (plan) {
+          setAiProgressPlan(plan);
+          setChatMessages(messages => messages.map(message => message.id === `assistant-${requestId}` ? { ...message, plan } : message));
+        }
         setAiProgressSummary(summary ?? "");
         return;
       }
@@ -1501,7 +1487,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return () => { current = false; };
   }, [chatgptPlanSelected, showSettings, aiError]);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
-  const setSettingsOpen = setShowSettings;
+  const [settingsAiProvider, setSettingsAiProvider] = useState<AiProviderId>();
+  const savingPartnerModel = useRef(false);
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   useEffect(() => {
     if (!showShortcutsHelp) return;
@@ -1543,20 +1530,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }));
   const currentTracks = useRef(tracks);
   currentTracks.current = tracks;
-  const history = ui.project?.history ?? [];
-  const renderHistoryEntry = (entry: DesktopState["history"][number]) => {
-    const clock = historyClock(entry.timestamp);
-    return (
-      <article key={entry.history_entry_id} title={`${entry.source} · ${entry.diff_summary.operations.join(", ")} · ${t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })}`}>
-        <div>
-          <strong>{entry.label}</strong>
-          <span title={entry.actor.type === "ai" ? entry.actor.session_id : undefined}>{actorLabel(entry, t)}{clock ? ` · ${clock}` : ""}</span>
-        </div>
-        <details className="history-entry-details"><summary>{t("history.changesCount", { count: entry.diff_summary.change_count })}</summary><p>{t("history.revertsLabel", { label: entry.undo_label })}</p><small>{entry.diff_summary.operations.join(", ")}</small></details>
-      </article>
-    );
-  };
-  const priorHistory = ui.project?.prior_history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
@@ -1695,18 +1668,18 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
     // Give the vertical channel layout room while retaining a usable timeline on short windows.
     const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.4)));
-    return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
+    return clampDockHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
   useEffect(() => {
     const editorPane = document.querySelector(".editor-pane");
     const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
-    const clamped = clampBottomHeight(bottomHeight, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+    const clamped = clampDockHeight(bottomHeight, editorHeight);
     if (clamped !== bottomHeight) {
       setBottomHeight(clamped);
       localStorage.setItem("float-bottom-height", String(clamped));
     }
-  }, [windowHeight, bottomHeight, bottomTab]);
+  }, [windowHeight, bottomHeight]);
 
   const isNarrow = windowWidth <= 1366;
 
@@ -1747,16 +1720,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
     let nextHeight = bottomHeight;
     if (e.key === "ArrowUp") {
-      nextHeight = clampBottomHeight(bottomHeight + 10, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+      nextHeight = clampDockHeight(bottomHeight + 10, editorHeight);
     } else if (e.key === "ArrowDown") {
-      nextHeight = clampBottomHeight(bottomHeight - 10, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
+      nextHeight = clampDockHeight(bottomHeight - 10, editorHeight);
     } else {
       return;
     }
     e.preventDefault();
     setBottomHeight(nextHeight);
     localStorage.setItem("float-bottom-height", String(nextHeight));
-  }, [bottomHeight, bottomTab]);
+  }, [bottomHeight]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [browserQuery, setBrowserQuery] = useState("");
@@ -1807,11 +1780,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const openBottomTab = useCallback((tab: BottomTab) => {
     setBottomTab(tab === "device" ? "mixer" : tab);
     setBottomOpen(true);
-    if (tab === "piano") {
-      const height = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
-      setBottomHeight(previous => clampBottomHeight(Math.max(previous, 640), height, 80, 520));
-    }
-  }, [windowHeight]);
+  }, []);
 
   const pluginHealthAttentionRef = useRef<HTMLDetailsElement | null>(null);
   const pendingPluginHealthTargetRef = useRef<{ trackId: string; effectId: string } | null>(null);
@@ -2135,6 +2104,34 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     [refresh],
   );
 
+  const historyMoveActive = useRef(false);
+  const moveHistory = (direction: "undo" | "redo", plan: HistoryMovePlan) => {
+    const project = ui.project;
+    const canMove = direction === "redo" ? "can_redo" : "can_undo";
+    if (ui.busy || historyMoveActive.current || !project?.[canMove] || plan.length === 0) return;
+    historyMoveActive.current = true;
+    void run(async () => {
+      let revision = project.revision;
+      for (const step of plan) {
+        const state = await invoke<DesktopState>("query_state");
+        const history = direction === "redo" ? state.redo_history : state.history;
+        if (state.project_path !== project.project_path || state.revision !== revision || !state[canMove]
+          || !step.every((entry, index) => history?.[index]?.history_entry_id === entry.history_entry_id
+            && history[index]?.resulting_snapshot_id === entry.resulting_snapshot_id)) {
+          throw new Error(t("inspC.historyChanged"));
+        }
+        // The existing history command remains responsible for permission and confirmation.
+        // A rejected confirmation returns null; never proceed to the next step.
+        const result = await invoke<{ revision: number } | null>(direction, { baseRevision: revision });
+        if (result === null) break;
+        if (result.revision !== revision + 1) throw new Error(t("inspC.historyChanged"));
+        revision = result.revision;
+      }
+    }, false).finally(async () => {
+      try { await refresh(); } finally { historyMoveActive.current = false; }
+    });
+  };
+
   const askImportTempo = useCallback((choices: TempoChoice[]) =>
     new Promise<ImportTempoDecision>((resolve) => setTempoPrompt({ choices, resolve })), []);
 
@@ -2143,7 +2140,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
    * one batch per file. When a file declares a tempo the project does not have, the user
    * decides first whether the project adopts it.
    */
-  const importFiles = useCallback(async (paths: string[], dropTrackId: string | null, sample: number) => {
+  const importFiles = useCallback(async (paths: string[], dropTrackId: string | null, sample: number, loop?: { stretchFactor?: number; baseRevision?: number }) => {
     if (paths.length === 0 || importActivity) return;
     // Import deliberately does NOT go through `run()`: that sets the global busy flag, which
     // disables the whole UI. An import can take tens of seconds, and the task requires the app
@@ -2159,7 +2156,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       }
 
       let startSample = sample;
-      if (plan.steps.length > 0 && plan.tempoChoices.length > 0) {
+      if (!loop && plan.steps.length > 0 && plan.tempoChoices.length > 0) {
         const decision = await askImportTempo(plan.tempoChoices);
         if (decision.kind === "cancel") return;
         if (decision.kind === "adopt") {
@@ -2199,7 +2196,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     stage: payload.stage,
                   }),
               },
-              { path: step.path, trackId: step.trackId, startSample, jobId },
+              { path: step.path, trackId: step.trackId, startSample, jobId, stretchFactor: loop?.stretchFactor, baseRevision: loop?.baseRevision },
             );
           }
           // Publish each file as it lands rather than after the whole batch, so a long
@@ -2254,6 +2251,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const [isSaving, setIsSaving] = useState(false);
+  const [lastSave, setLastSave] = useState<{ path: string; time: number } | null>(null);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
@@ -2270,6 +2268,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       await run(async () => {
         await invoke("save_project");
         const project = await invoke<DesktopStateType>("query_state");
+        setLastSave({ path: project.project_path, time: Date.now() });
         if (resyncRef.current) {
           resyncRef.current.applySnapshot(
             { revision: project.revision, project },
@@ -2409,6 +2408,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       openBottomTab("piano");
     }
   }, [run]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("float://focus-drum-midi-clip", ({ payload: clipId }) => {
+      if (disposed) return;
+      const owner = tracks.find(track => track.clips.some(clip => clip.clip_id === clipId && clip.content.type === "midi"));
+      if (!owner) return;
+      setSelectedTrackId(owner.track_id);
+      setSelectedClipIds(new Set([clipId]));
+      setLastSelectedClipId(clipId);
+      openBottomTab("piano");
+    }).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
+  }, [tracks, openBottomTab, setSelectedTrackId]);
 
   const harmony = ui.project?.harmony ?? emptyHarmony();
   useEffect(() => {
@@ -2637,7 +2651,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, [run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
-  const openSettings = useCallback(async () => {
+  const openSettings = useCallback(async (tab: SettingsTab = "general", provider?: AiProviderId) => {
+    setSettingsInitialTab(tab);
+    setSettingsAiProvider(provider);
     setSettingsError(null);
     setSettingsNotice(null);
     try {
@@ -2656,20 +2672,28 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, []);
 
   const persistSettings = useCallback(
-    async (next: AppSettings, applyAudio: boolean) => {
-      appSettingsRef.current = next;
-      setAppSettings(next);
+    async (next: AppSettings, applyAudio: boolean, waitForSave = false) => {
+      if (!waitForSave) {
+        appSettingsRef.current = next;
+        setAppSettings(next);
+      }
       setSettingsBusy(true);
       setSettingsError(null);
       setSettingsNotice(null);
       try {
         await invoke("set_app_settings", { settings: next, applyAudio });
+        if (waitForSave) {
+          appSettingsRef.current = next;
+          setAppSettings(next);
+        }
         if (applyAudio) {
           setSettingsNotice(t("settings.applied"));
           await refresh();
         }
+        return true;
       } catch (error) {
         setSettingsError(t("settings.applyFailed", { message: String(error) }));
+        return false;
       } finally {
         setSettingsBusy(false);
       }
@@ -3075,13 +3099,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "z") {
         event.preventDefault();
-        void run(() => invoke(event.shiftKey ? "redo" : "undo"));
+        if (!historyMoveActive.current) void run(() => invoke(event.shiftKey ? "redo" : "undo"));
         return;
       }
 
       if (isCmdOrCtrl && !event.shiftKey && event.key.toLowerCase() === "y") {
         event.preventDefault();
-        void run(() => invoke("redo"));
+        if (!historyMoveActive.current) void run(() => invoke("redo"));
         return;
       }
 
@@ -3792,12 +3816,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
   }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
-  const aiScope = resolveAiScope("project", {
-    trackId: selectedClip?.track.track_id ?? selectedTrack?.track_id,
-    clipId: selectedClip?.clip.clip_id,
+  const undoPartnerChanges = (group: string) => void run(async () => {
+    const current = await invoke<DesktopState>("query_state");
+    if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
+    await invoke("undo", { baseRevision: current.revision });
   });
-  const aiTargetTrack = aiScope.trackId ? tracks.find((track) => track.track_id === aiScope.trackId) ?? null : null;
-
+  const openPartnerSettings = (provider?: AiProviderId) => void openSettings("ai", provider);
+  const choosePartnerPrompt = (key: MessageKey) => {
+    setAiPrompt(t(key));
+    aiPromptRef.current?.focus();
+  };
+  const savePartnerModel = async (ai: PartnerAiSettings) => {
+    const latest = appSettingsRef.current;
+    if (!latest || savingPartnerModel.current || aiRequestGateRef.current.hasActive()) return false;
+    savingPartnerModel.current = true;
+    try { return await persistSettings({ ...latest, ai }, false, true); }
+    finally { savingPartnerModel.current = false; }
+  };
 
   const startBeatProject = async () => {
     setShowProjectStart(false);
@@ -3864,7 +3899,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         role: "model",
         content: t("partner.refineCreated"),
         provider: ai.provider ?? undefined,
-        scope: t("ai.scopeProject"),
         draftId: result.draft_id,
       }]);
       setRefineFeedback((current) => ({ ...current, [draft.draft_id]: "" }));
@@ -3910,28 +3944,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const submitAiPrompt = async (overridePrompt?: string, retry = false) => {
     const prompt = (overridePrompt ?? aiPrompt).trim();
-    if (!prompt || aiRequestGateRef.current.hasActive()) return;
+    if (!prompt || savingPartnerModel.current || aiRequestGateRef.current.hasActive()) return;
 
-    if (!appSettings?.ai?.provider) {
+    const ai = appSettingsRef.current?.ai;
+    if (!ai?.provider) {
       setAiError(t("ai.errorNotConfigured"));
       return;
     }
 
-    const provider = appSettings.ai.provider;
-    const endpoint = appSettings.ai.endpoint;
-    const model = appSettings.ai.model;
+    const provider = ai.provider;
+    const endpoint = ai.endpoint;
+    const model = ai.model;
 
     if (!model || model.trim() === "") {
       setAiError(t("ai.errorModelRequired"));
       return;
     }
 
-    // Determine target scope string for frontend logs
-    const scopeStr = aiScope.clipId && selectedClip && ui.project
-      ? clipBarLabel(selectedClip.clip, songMap(ui.project).timebase, t)
-      : aiTargetTrack
-      ? t("ai.scopeTrack", { name: aiTargetTrack.name })
-      : t("ai.scopeProject");
 
     const userMsgId = crypto.randomUUID();
     const newUserMsg: ChatMessage = {
@@ -3939,7 +3968,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       role: "user",
       content: prompt,
       provider,
-      scope: scopeStr,
     };
 
     // A failed attempt leaves its activity log as a reply with no text after
@@ -3971,7 +3999,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       role: "model",
       content: "",
       provider,
-      scope: scopeStr,
       streaming: true,
       activity: emptyActivity(reqId),
     }]);
@@ -4001,8 +4028,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         endpoint,
         model,
         messages: apiMessages,
-        scopeTrackId: aiScope.trackId,
-        scopeClipId: aiScope.clipId,
       });
 
       if (!aiRequestGateRef.current.isCurrent(reqId)) return;
@@ -4012,7 +4037,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         role: "model",
         content: localizedRouterFallback(res.route, t) ?? res.response.text,
         provider,
-        scope: scopeStr,
         draftId: res.draft_id,
         route: res.route,
         streaming: false,
@@ -4030,7 +4054,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       }
 
       setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id
-        ? { ...modelMsg, activity: finalizeActivity(message.activity) }
+        ? { ...modelMsg, plan: message.plan, activity: finalizeActivity(message.activity) }
         : message));
       if (res.draft_id) {
         await refreshDraftProjection();
@@ -4209,6 +4233,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     );
   }
 
+  const savePending = ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred;
+  const saveLabel = isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved");
+  const saveStatus = <span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${savePending ? " project-state-unsaved" : ""}`}>{saveLabel}</span>;
+
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
   const displayedContextWidth = constrainContextWidth(contextWidth, contextAvailableWidth);
@@ -4218,16 +4246,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const showRightResizer = contextDockVisible;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
-  const selectSection = (section: SongSection | null) => {
+  const selectSection = (section: Pick<SongSection, "id" | "name" | "start" | "end"> | null, play = false) => {
     setSelectedSectionId(section?.id ?? null);
     void applySectionSelection(section, {
       applyBatch: batch => applyBatch(batch, "ui", "command.set_loop_region", ui.project?.revision),
-      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }).catch(error => dispatch({ type: "error", error: errorMessage(error) })),
+      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }),
+      play: play ? () => invoke("transport_control", { action: { action: "play" } }) : undefined,
       focusRange: (start, end) => timelineRef.current?.focusRange(start, end),
       fit: () => timelineRef.current?.fit(),
       label: target => t("cmd.loopSection", { name: target.name }),
       canMove: !isCaptureActive && !ui.project?.recording.recording,
-    });
+    }).catch(error => dispatch({ type: "error", error: errorMessage(error) }));
   };
   const detailVisible = bottomOpen && activeBottomTab !== null;
 
@@ -4250,7 +4279,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+            <div className="brand-row"><AppIcon /><h1>Float</h1>{saveStatus}</div>
           </div>
           <div className="topbar-actions">
             <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
@@ -4318,12 +4347,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </span>
             )}
           </div>
-          <div className="transport-group transport-position">
-            <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
-            <span title={t("transport.musicalPosition")}>
-              {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
-            </span>
-          </div>
+          <TransportDisplay project={ui.project} transport={transport} onRevealKeyLane={() => setChordLaneOpen(true)} tempoInput={
+            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
+              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
+              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
+              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
+          } />
           <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
             disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
             aria-pressed={transport?.loop_enabled ?? false}
@@ -4345,13 +4374,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
 
           </div></TransportOptions>
-          <label className="tempo-control">
-            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
-              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
-              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
-              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
-            {t("transport.tempo")}
-          </label>
           <span className="spacer" />
           <div className="transport-group transport-actions">
             <button
@@ -4412,7 +4434,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               value={browserQuery} onChange={event => {
                 updateBrowserQuery(event.target.value);
                 if (browserTab !== "loops" && event.target.value) setBrowserTab("loops");
-              }} placeholder={t("browser.searchPlaceholder")} />
+              }} placeholder={t(browserTab === "loops" ? "loopE.search" : "browser.searchPlaceholder")} />
             {browserQuery ? <button type="button" className="browser-search-clear" aria-label={t("plugins.clearSearch")} onClick={() => { updateBrowserQuery(""); browserSearchRef.current?.focus(); }}><Icon name="close" size={14} /></button> : <kbd>{primaryShortcutLabel("F")}</kbd>}
           </label>
         </div>
@@ -4423,11 +4445,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <div id="browser-panel-inspector" role="tabpanel" aria-labelledby="browser-tab-inspector"><ContextInspector
             selection={(
               selectedTrack
-                ? { kind: "track", track: selectedTrack }
+                ? selectedClip?.track.track_id === selectedTrack.track_id
+                  ? { kind: "clip", ...selectedClip }
+                  : { kind: "track", track: selectedTrack }
                 : { kind: "none" }
             ) satisfies InspectorSelection}
             sampleRate={ui.project.sample_rate}
+            meterSegments={ui.project.meter_segments}
             outputLabel={selectedTrack ? outputLabel(selectedTrack) : undefined}
+            trackColor={selectedTrack ? resolveTrackColor(selectedTrack.track_id, trackColors) : undefined}
+            recording={selectedTrack && (selectedTrack.kind === "audio" || selectedTrack.kind === "midi") ? {
+              armed: ui.project.recording.armed_track === selectedTrack.track_id,
+              disabled: ui.project.recording.recording || recordingTakePending || isCaptureActive,
+              inputSource: ui.project.recording.input_source,
+              inputDevices: inputDevices.filter(device => device.id.startsWith("midir:") === (selectedTrack.kind === "midi")),
+              onArm: () => void run(() => armTrack(selectedTrack), false),
+              onInput: source => void run(() => armTrack(selectedTrack, source), false),
+            } : undefined}
             busy={ui.busy}
             onApplyBatch={(batch) => {
               const command = batch.commands.length === 1 ? batch.commands[0] : undefined;
@@ -4483,10 +4517,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           /></div>
         )}
 
-          {browserTab === "loops" && <>
-            <p className="tree-label">{t("browser.loopLibrary")}</p>
+          {browserTab === "loops" && (
             <LoopLibrary
               entries={loopEntries}
+              projectBpm={ui.project.tempo_bpm}
+              projectKey={keyAt(ui.project.harmony, 0)}
               semanticResults={loopSearch?.query === browserQuery.trim() ? loopSearch.results : undefined}
               onSemanticSearch={searchLoops}
               semanticSearchNotice={loopSearch?.query === browserQuery.trim()
@@ -4512,9 +4547,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               query={browserQuery}
               playingPreview={playingPreview}
               onPreview={togglePreview}
-              onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
             />
-          </>}
+          )}
         </div>
       </aside>
 
@@ -4643,6 +4677,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
+              loopSections={sections}
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}
@@ -4654,6 +4689,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               automationLaneHeights={automationLaneHeights}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
+              onDroppedLoop={(paths, trackId, sample, options) =>
+                // Bind the stretch to the project it was measured against.
+                importFiles(paths, trackId, sample, { ...options, baseRevision: ui.project?.revision })}
               onCreateMidiClip={(trackId, sample) => void createMidiClip(trackId, sample)}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
@@ -4696,20 +4734,20 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
 
         <PanelSplitter orientation="horizontal" label={t("layout.resizerMixerEditor")} value={bottomHeight}
-          min={bottomTab === "piano" ? clampBottomHeight(520, windowHeight - 38, 80, 520) : 200} max={Math.max(200, windowHeight - (bottomTab === "piano" ? 200 : 300))} className="resizer-bottom" hidden={!detailVisible}
+          min={DOCK_MIN_HEIGHT} max={Math.max(DOCK_MIN_HEIGHT, windowHeight - 200)} className="resizer-bottom" hidden={!detailVisible}
           onKeyDown={handleBottomKeyDown}
-          onResize={value => { const height = clampBottomHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
+          onResize={value => { const height = clampDockHeight(value, document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight); setBottomHeight(height); localStorage.setItem("float-bottom-height", String(height)); }}
           onDoubleClick={() => {
             // Toggle between a compact dock and a tall editing dock.
             const editorHeight = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
-            const tall = clampBottomHeight(Math.round(editorHeight * (bottomTab === "piano" ? 0.82 : 0.6)), editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200);
-            const next = bottomHeight >= tall - 8 ? clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight, bottomTab === "piano" ? 80 : 180, bottomTab === "piano" ? 520 : 200) : tall;
+            const tall = clampDockHeight(Math.round(editorHeight * 0.72), editorHeight);
+            const next = bottomHeight >= tall - 8 ? clampDockHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight) : tall;
             setBottomHeight(next);
             localStorage.setItem("float-bottom-height", String(next));
           }}
           title={t("layout.resizerHint")} />
 
-        {availableBottomTabs.length > 0 && <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
+        {availableBottomTabs.length > 0 && <section className="bottom-dock" hidden={!detailVisible} style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
           <div className="dock-header">
             <PanelTabs<BottomTab> className="deck-tabs" label={t("layout.editorDetailPanels")} idPrefix="bottom"
               active={bottomOpen ? activeBottomTab : null} onSelect={openBottomTab} controls="bottom-editor-content"
@@ -4794,8 +4832,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   </div>
                 </details>
               ) : (
-                <details className="mixer-routing" onClick={event => event.stopPropagation()}>
-                  <summary>{t("track.sends")}</summary>
+                <div className="mixer-routing">
                   <TrackSends
                     track={track}
                     tracks={tracks}
@@ -4817,7 +4854,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     disabled={ui.busy}
                     onUpdateSendRoute={updateSendRoute}
                   />
-                </details>
+                </div>
               )}
               <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${outputLabel(track)}`}>
                 <span>{t("device.output")}</span>
@@ -4908,6 +4945,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>
 {contextTab === "analysis" && <AnalysisPanel
           revision={ui.project?.revision ?? 0}
+          onLocate={!isCaptureActive && !ui.project?.recording.recording ? (start, end) => {
+            timelineRef.current?.focusRange(start, end);
+            void invoke("transport_control", { action: { action: "seek", sample: start } })
+              .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
+          } : undefined}
+          onPlaySection={!ui.busy && !isCaptureActive && !ui.project.recording.recording ? section => selectSection(section, true) : undefined}
+          section={sections.find(section => section.id === visibleSectionId)}
+          sections={sections}
           loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
         />}
 
@@ -4931,9 +4976,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </div>
           {partnerBackend === "builtin" && (
             <div className="acp-session-bar">
-              {appSettings?.ai?.provider && <span className="acp-session-status" data-connected="true" role="status">
-                {appSettings.ai.provider} ({appSettings.ai.model || t("ai.noModel")})
-              </span>}
               <div className="acp-session-controls">
                 <button
                   type="button"
@@ -4962,27 +5004,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <ExternalPartnerPanel agent={"opencode" as AcpAgent} active={partnerBackend === "opencode"} onBusy={setExternalBusy} onSettingsControllerChange={updateOpenCodeSettings} />
           {partnerBackend === "builtin" && <>
           <div className="partner-content-scroll">
-            {!appSettings?.ai?.provider && <div className="acp-onboarding ai-not-configured" role="status">
-              <Icon name="audio" size={28} />
-              <p>{t("partner.notConfigured")}</p>
-            </div>}
+            {appSettings && (!appSettings.ai?.provider || !appSettings.ai.model) && <PartnerSetup
+              onSettings={openPartnerSettings} onExternal={() => void openSettings("acp")} onPrompt={choosePartnerPrompt}
+            />}
             <>
               <div className="chat-messages-list" hidden={!appSettings?.ai?.provider && chatMessages.length === 0 && !aiGenerating && !aiError && orphanPendingDrafts.length === 0 && inactiveDrafts.length === 0} ref={attachChatViewport} tabIndex={0} onScroll={(event) => {
                 const node = event.currentTarget;
                 chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
               }}>
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
-                appSettings?.ai?.provider ? (
+                appSettings?.ai?.model ? (
                   <div className="chat-empty-note">
                     <p>{t("partner.noHistory")}</p>
-                    <div className="partner-suggestions" role="group" aria-label={t("partner.suggestionsLabel")}>
-                      {PARTNER_SUGGESTION_KEYS.map((key) => (
-                        <button key={key} type="button" className="partner-suggestion" onClick={() => {
-                          setAiPrompt(t(key));
-                          aiPromptRef.current?.focus();
-                        }}>{t(key)}</button>
-                      ))}
-                    </div>
+                    <PartnerSuggestions onPrompt={choosePartnerPrompt} />
                   </div>
                 ) : null
               ) : (
@@ -5029,6 +5063,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                                 </div>}
                                 {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
                                 {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
+                                {!msg.streaming && msg.plan?.length ? <LivePartnerPlan plan={msg.plan} t={t} /> : null}
                                 <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
                               </>
                             )}
@@ -5052,7 +5087,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                             )}
                             {(() => {
                               const run = partnerRun(msg.planArtifacts);
-                              return run ? <PartnerRunSummary run={run} /> : null;
+                              return run ? <PartnerRunSummary run={run} history={ui.project?.history ?? []} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
                             })()}
                             {(() => {
                               const candidate = preferenceCandidate(msg.planArtifacts);
@@ -5120,31 +5155,15 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 value={aiPrompt}
                 placeholder={t("aiDock.placeholder")}
                 autoResize
-                canEnter={!aiGenerating}
+                canEnter={!aiGenerating && !settingsBusy && Boolean(appSettings?.ai?.model)}
                 textareaRef={element => { aiPromptRef.current = element; }}
                 onChange={setAiPrompt}
                 onSubmit={() => void submitAiPrompt()}
               >
                 <div className="acp-composer-toolbar">
                   {chatgptPlanSelected && chatgptPlanAllowed && <><span>{t("chatgptPlan.using")}</span><button type="button" className="secondary" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button></>}
-                  {appSettings?.ai?.provider ? (
-                    <span className="acp-model-unavailable">{`${appSettings.ai.provider} · ${appSettings.ai.model || t("ai.noModel")}`}</span>
-                  ) : (
-                    <span className="acp-model-unavailable">{t("acp.modelUnavailable")}</span>
-                  )}
-                  <button
-                    type="button"
-                    className="acp-config-trigger"
-                    aria-label={t("partner.settings")}
-                    title={t("partner.settings")}
-                    disabled={aiGenerating}
-                    onClick={() => {
-                      setSettingsInitialTab("ai");
-                      setSettingsOpen(true);
-                    }}
-                  >
-                    <Icon name="settings" size={16} />
-                  </button>
+                  <PartnerModelPicker ai={appSettings?.ai} disabled={aiGenerating || settingsBusy || !appSettings}
+                    onSave={savePartnerModel} onSettings={openPartnerSettings} />
                   {aiGenerating ? (
                     <button
                       className="acp-send ai-send-button"
@@ -5161,7 +5180,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                       type="submit"
                       aria-label={t("partner.send")}
                       title={t("partner.send")}
-                      disabled={ui.busy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider}
+                      disabled={ui.busy || settingsBusy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider || !appSettings.ai.model}
                     >
                       <Icon name="send" />
                     </button>
@@ -5172,57 +5191,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </>}
         </section>
 
-        {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
-          <div className="section-heading">
-            <div>
-              <h2>{t("history.title")}</h2>
-              <span>{t("history.subtitle")}</span>
-            </div>
-          </div>
-          <div className="history-list" data-testid="history-session-list">
-            {history.length === 0 && priorHistory.length === 0 && (
-              <p className="history-empty">{t("history.empty")}</p>
-            )}
-            {groupHistory(history).map((row) => row.kind === "single" ? renderHistoryEntry(row.entry) : (
-              <details key={`group-${row.id}-${row.entries[0].history_entry_id}`} className="history-group" data-testid="history-group">
-                <summary>
-                  <strong>{row.label}</strong>
-                  <small>{t("history.groupSummary", { count: row.entries.length })}</small>
-                </summary>
-                {row.entries.map(renderHistoryEntry)}
-              </details>
-            ))}
-          </div>
-          {priorHistory.length > 0 && <>
-            {/* history.jsonl stores labels and command kinds only, so entries from
-                earlier sessions are shown for audit but cannot be undone. */}
-            <div className="section-heading">
-              <div>
-                <h2>{t("history.priorTitle")}</h2>
-                <span>{t("history.priorSubtitle")}</span>
-              </div>
-            </div>
-            <div className="history-list prior" data-testid="history-prior-list">
-              {ui.project?.prior_history_truncated && (
-                <p className="history-empty">{t("history.priorTruncated")}</p>
-              )}
-              {/* `history_entry_id` restarts at 1 in every session, so the log can
-                  hold several entries with the same id; the append order is the
-                  only stable key. */}
-              {priorHistory.map((entry, index) => (
-                <article key={`prior-${index}-${entry.history_entry_id}`} title={`${t("history.revisionLabel", { revision: entry.revision })} · ${entry.command_kinds.join(", ")}`}>
-                  <div>
-                    <strong>{entry.label}</strong>
-                    <span>{entry.actor === "ai" ? t("history.actorAi") : t("history.actorUser")}</span>
-                  </div>
-                  <small title={entry.command_kinds.join(", ")}>
-                    {historyClock(entry.timestamp) ?? t("history.revisionLabel", { revision: entry.revision })}
-                  </small>
-                </article>
-              ))}
-            </div>
-          </>}
-        </section>}
+        {contextTab === "history" && <HistoryList key={ui.project.project_path} project={ui.project} busy={ui.busy} onUndo={plan => moveHistory("undo", plan)} onRedo={plan => moveHistory("redo", plan)} />}
       </aside>
       <footer className="status-bar">
         <div className="session-notices">
@@ -5258,7 +5227,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>
         {backend?.state !== "running" && <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
           {t(backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button>}<span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span>
+        </button>}
+        <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
+        <DspLoadStatus key={ui.project.project_path} backend={backend} playing={isPlaying} onBufferSettings={() => void openSettings("audio")} />
+        <div className="status-save"><span className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5331,7 +5303,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
           </details>
         )}
-        <button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
+        <button className="status-commands" aria-keyshortcuts="Meta+K Control+K" onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}<span className="status-command-hint" aria-hidden="true" data-shortcut={navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"} /></button>
       </footer>
       {paletteOpen && <CommandPalette
         commands={paletteCommands.map(({ group, ...item }) => ({
@@ -5524,6 +5496,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       {showSettings && appSettings && (
         <SettingsModal
           initialTab={settingsInitialTab}
+          initialAiProvider={settingsAiProvider}
           settings={appSettings}
           partnerBackend={partnerBackend as PartnerBackend}
           acpSettingsController={partnerBackend === "builtin" ? null : acpControllers[partnerBackend as keyof typeof acpControllers] ?? null}

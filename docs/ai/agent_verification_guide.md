@@ -109,6 +109,8 @@ floatctl --project P duplicate_tracks '{"track_ids":["<track UUID>"],"base_revis
 ブラウザー側のrevisionはJavaScriptで正確に表せる非負の整数に限る。
 `duplicate_tracks`と`confirm_destructive`では呼び出し元のrevisionを必須とし、欠落時に現在値を補わない。
 
+履歴パネルでは「現在」の上に、やり直せる操作が表示されます。行を選ぶと、そこまで順にやり直します。途中で承認を取り消すと、すでにやり直した操作は残ります。新しく編集すると残りの行は消えます。
+`query_state` の `redo_history` は同じセッションの未適用履歴を次にやり直す順で返します。従来の `history` は適用済みの新しい順のままです。
 リモートのUndo／Redoは、まず状態からrevisionを取得し、`base_revision`と`approve:false`で実行する。
 承認要求エラーのときだけ、操作名と対象revisionを表示して確認する。承認後も同じrevisionで一度だけ再送し、
 古いrevisionのエラーを再取得や再試行で回避しない。呼び出し側が`base_revision`を渡した場合はその値を使う。

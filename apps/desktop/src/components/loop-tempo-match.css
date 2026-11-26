@@ -1,0 +1,27 @@
+.loop-tempo-setting {
+  flex: 0 0 auto; display: grid; gap: 5px; padding: 8px 10px;
+  border-top: 1px solid var(--line); background: var(--surface-2);
+  color: var(--text-primary); font-size: var(--font-xs);
+}
+.loop-tempo-setting label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; cursor: pointer; }
+.loop-tempo-setting small { color: var(--text-secondary); margin-inline-start: auto; }
+.loop-tempo-setting input {
+  appearance: none; box-sizing: border-box; flex: 0 0 24px; width: 24px; height: 14px;
+  margin: 0; border: 1px solid var(--text-secondary); border-radius: 999px;
+  background: var(--surface-1); cursor: pointer;
+}
+.loop-tempo-setting input::before {
+  content: ""; display: block; width: 10px; height: 10px; margin: 1px;
+  background: var(--text-secondary); border-radius: 50%;
+}
+.loop-tempo-setting input:checked { background: var(--accent); border-color: var(--accent); }
+.loop-tempo-setting input:checked::before { margin-inline-start: 11px; background: var(--surface-1); }
+.loop-tempo-setting input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.loop-tempo-badge, .timeline-region-title .clip-stretch-badge {
+  border-radius: var(--radius-xs); padding-inline: 4px; color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 28%, var(--surface-1));
+  flex: 0 0 auto; font-size: var(--font-2xs); font-variant-numeric: tabular-nums;
+}
+.loop-tempo-entry-title { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; min-width: 0; }
+.loop-tempo-entry-title .loop-entry-name { min-width: 0; }
+.loop-tempo-badge.is-original { background: transparent; color: var(--text-secondary); }

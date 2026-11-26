@@ -3457,6 +3457,28 @@ mod tests {
     }
 
     #[test]
+    fn drum_switches_default_off_in_old_state_and_roundtrip() {
+        let id = PluginId {
+            backend: BackendKind::BuiltIn,
+            id: "float.drums".to_owned(),
+        };
+        let mut drums = BuiltInBackend.instantiate(&id, 48_000).unwrap();
+        drums
+            .load_state(br#"{"kind":"float.drums","parameters":{"kick_gain_db":-3.0}}"#)
+            .unwrap();
+        assert_eq!(drums.parameter("kick_mute"), Some(0.0));
+        assert_eq!(drums.parameter("snare_solo"), Some(0.0));
+        assert_eq!(drums.parameter("kick_gain_db"), Some(-3.0));
+        drums.set_parameter("kick_mute", 1.0).unwrap();
+        drums.set_parameter("snare_solo", 1.0).unwrap();
+        let saved = drums.save_state().unwrap();
+        let mut restored = BuiltInBackend.instantiate(&id, 48_000).unwrap();
+        restored.load_state(&saved).unwrap();
+        assert_eq!(restored.parameter("kick_mute"), Some(1.0));
+        assert_eq!(restored.parameter("snare_solo"), Some(1.0));
+    }
+
+    #[test]
     fn builtin_sampler_is_an_instrument_that_plays_the_media_it_is_given() {
         let backend = BuiltInBackend;
         let descriptor = backend
