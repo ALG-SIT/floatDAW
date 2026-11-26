@@ -186,6 +186,64 @@ test("Inspector keeps identity above the tabs and separates the fader from its m
   await expect(inspector.getByRole("tab", { name: "Sends" })).toHaveCount(0);
 });
 
+test("Inspector shows one segmented tab control", async ({ page }) => {
+  await installTauriFixture(page, { tracks: layoutTracks });
+  await page.goto("/");
+  await page.locator(".track-header-title").getByText("Six effects", { exact: true }).click();
+  const group = page.getByTestId("ci-track-panel").getByRole("tablist");
+  const tabs = group.getByRole("tab");
+  await expect(tabs).toHaveCount(4);
+  const selected = group.getByRole("tab", { selected: true });
+  const inactive = group.getByRole("tab", { selected: false });
+  await expect(selected).not.toHaveCSS("background-color", await group.evaluate(node => getComputedStyle(node).backgroundColor));
+  for (const tab of await tabs.all()) await expect(tab).toHaveCSS("border-width", "0px");
+  for (const tab of await inactive.all()) await expect(tab).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  expect(await group.evaluate(node => node.scrollWidth)).toBe(await group.evaluate(node => node.clientWidth));
+  const tops = await tabs.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
+  expect(new Set(tops).size).toBe(1);
+  await selected.press("ArrowRight");
+  await expect(group.getByRole("tab", { name: "Inserts", selected: true })).toBeFocused();
+});
+
+test("Inspector fields and rows have open sides instead of individual boxes", async ({ page }) => {
+  const midi = makeTrack("keys", "Keys", 2, "midi");
+  const bus = makeTrack("room", "Room", 0, "bus");
+  await installTauriFixture(page, {
+    tracks: [midi, bus],
+    sends: [{ source: midi.track_id, destination: bus.track_id, gain: 0.5, enabled: true, pre_fader: false }],
+  });
+  await page.goto("/");
+  await page.locator(".track-header-title").getByText("Keys", { exact: true }).click();
+  const inspector = page.getByTestId("ci-track-panel");
+  const name = inspector.getByTestId("ci-track-name");
+  const unframed = "rgba(0, 0, 0, 0)";
+  await expect.soft(name).toHaveCSS("border-color", unframed, { timeout: 750 });
+  await expect.soft(name).toHaveCSS("background-color", unframed, { timeout: 750 });
+  await name.click();
+  await expect(name).toBeFocused();
+  await expect(name).not.toHaveCSS("border-color", unframed);
+  await name.press("Escape");
+  await expect.soft(inspector.locator(".ci-bend-range select")).toHaveCSS("border-width", "0px", { timeout: 750 });
+  await expect.soft(inspector.locator(".ci-bend-range")).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
+
+  await inspector.getByRole("tab", { name: "Inserts" }).click();
+  const inserts = inspector.locator(".plugin-insert-row");
+  await expect(inserts).toHaveCount(2);
+  for (const row of await inserts.all()) await expect.soft(row).toHaveCSS("border-width", "0px", { timeout: 750 });
+
+  await inspector.getByRole("tab", { name: "Sends" }).click();
+  await expect.soft(inspector.locator(".device-sends-panel")).toHaveCSS("border-width", "0px", { timeout: 750 });
+  const send = inspector.locator(".device-send-item");
+  await expect(send).toContainText("Room");
+  await expect.soft(send).toHaveCSS("border-width", "0px", { timeout: 750 });
+
+  await inspector.getByRole("tab", { name: "I/O" }).click();
+  const routes = inspector.locator(".ci-output-route");
+  await expect(routes).toHaveCount(2);
+  await expect.soft(routes.first()).toHaveCSS("border-width", "0px", { timeout: 750 });
+  await expect.soft(routes.last()).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
+});
+
 test("Mixer fader extends when the dock is resized taller than its short-dock baseline", async ({ page }) => {
   await installTauriFixture(page, { tracks: [layoutTracks[0]] });
   await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));

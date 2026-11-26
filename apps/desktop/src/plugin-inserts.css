@@ -24,9 +24,14 @@
   user-select: none;
   cursor: grab;
 }
+.ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row {
+  border: 0;
+}
 .dock-content .mixer-strips .channel-strip .plugin-insert-row:hover,
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row:hover {
   background: var(--surface-3, #3a3e47);
+}
+.dock-content .mixer-strips .channel-strip .plugin-insert-row:hover {
   border-color: var(--accent);
 }
 .dock-content .mixer-strips .channel-strip .plugin-insert-row.bypassed,
