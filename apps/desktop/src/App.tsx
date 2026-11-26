@@ -4927,6 +4927,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>
 {contextTab === "analysis" && <AnalysisPanel
           revision={ui.project?.revision ?? 0}
+          onLocate={!isCaptureActive && !ui.project?.recording.recording ? (start, end) => {
+            timelineRef.current?.focusRange(start, end);
+            void invoke("transport_control", { action: { action: "seek", sample: start } })
+              .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
+          } : undefined}
+          section={sections.find(section => section.id === visibleSectionId)}
           loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
         />}
 
