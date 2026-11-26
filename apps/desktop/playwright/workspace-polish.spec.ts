@@ -32,7 +32,8 @@ for (const width of [1280, 1920]) {
       const left = page.locator(".browser-pane");
       const right = page.locator(".ai-pane");
       await expect(left).toBeVisible();
-      await expect(page.locator(".browser-search-row")).toBeVisible();
+      // The search row belongs to the Loops tab only; the default Inspector tab has none.
+      await expect(page.locator(".browser-search-row")).toHaveCount(0);
       const leftHeaderBox = await page.locator(".browser-tabs").boundingBox();
       expect(leftHeaderBox).not.toBeNull();
       for (const island of [left, page.locator(".timeline-viewport")]) {
