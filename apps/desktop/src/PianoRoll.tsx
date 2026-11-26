@@ -318,7 +318,6 @@ function PianoPlayheadLayer({ absolute = false, clip, sampleRate, tempoBpm, temp
   const sample = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const ref = useRef<HTMLDivElement>(null);
   const tick = clipRelativePlayheadTick(sample, absolute ? { placement: { type: "musical", start: 0 } } : clip, {
-    startSample: 0, endSample: 0, widthPx: 0, heightPx: 0, laneHeightPx: 0, trackCount: 0, dpr: 1,
     sampleRate, tempoBpm, tempoChanges,
   });
   useLayoutEffect(() => {
@@ -388,10 +387,7 @@ const PianoRollBody = memo(function PianoRollBody({
   const clipLen = clipBounds.end - clipBounds.start;
   const clipProjectStartTick = useMemo(() => {
     if (clip.placement.type === "musical") return clip.placement.start;
-    return sampleToBeatTick(clip.placement.start, {
-      startSample: 0, endSample: 0, widthPx: 0, heightPx: 0, laneHeightPx: 0,
-      trackCount: 0, dpr: 1, sampleRate, tempoBpm, tempoChanges,
-    });
+    return sampleToBeatTick(clip.placement.start, { sampleRate, tempoBpm, tempoChanges });
   }, [clip.placement, sampleRate, tempoBpm, tempoChanges]);
   const activeOffset = multiRegion ? clipProjectStartTick : 0;
   const timelineOrigin = multiRegion ? 0 : clipProjectStartTick;
@@ -1827,15 +1823,10 @@ const PianoRollBody = memo(function PianoRollBody({
               {region.trackName} · {meterPosition(region.start, meterSegments).bar}
             </option>)}
           </select>}
-          <span className="notes-counter">
-            {t("piano.notesCount", { count: notes.length })}
-            {selectedNotes.length > 0 && ` ${t("piano.selectedCount", { count: selectedNotes.length })}`}
-          </span>
         </div>
 
         <div className="toolbar-middle">
           <div className="control-group piano-tool-selector" role="group" aria-label={t("piano.toolMode")}>
-            <span className="group-label" aria-hidden="true">{t("piano.groupTool")}</span>
             <button
               className={`tool-btn ${toolMode === "select" ? "active" : ""}`}
               onClick={() => setToolMode("select")}
@@ -1862,7 +1853,7 @@ const PianoRollBody = memo(function PianoRollBody({
               title={`${t("timeline.snap")}: ${snapMode !== "off" ? t("piano.snapOn") : t("piano.snapOffState")} (${t("piano.snapAltHint")})`}
               aria-label={t("timeline.snap")} aria-pressed={snapMode !== "off"}
             >
-              <Icon name="snap" /> {t("timeline.snap")}
+              <Icon name="snap" />
             </button>
             <select
               value={snapMode}
@@ -1884,47 +1875,38 @@ const PianoRollBody = memo(function PianoRollBody({
             </select>
           </div>
 
-          {/* Follow Playhead */}
-          <button
-            className={`tool-btn ${followPlayhead ? "active" : ""}`}
-            onClick={() => setFollowPlayhead((prev) => !prev)}
-            title={t("timeline.follow")} aria-label={t("timeline.follow")} aria-pressed={followPlayhead}
-          >
-            <Icon name="target" /> {t("timeline.follow")}
-          </button>
-
           {/* Zoom controls */}
           <div className="control-group" role="group" aria-label={t("piano.zoomH")} title={t("piano.wheelHint")}>
-            <span className="group-label" aria-hidden="true">{t("piano.zoomH")}</span>
+            <span className="piano-zoom-axis" title={t("piano.zoomH")}><Icon name="resizeHorizontal" /></span>
             <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomX((z) => clampZoom(z - 25, PIANO_ZOOM_X_RANGE))}><Icon name="minus" /></button>
             <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomX((z) => clampZoom(z + 25, PIANO_ZOOM_X_RANGE))}><Icon name="plus" /></button>
           </div>
 
           <div className="control-group" role="group" aria-label={t("piano.zoomV")} title={t("piano.wheelHint")}>
-            <span className="group-label" aria-hidden="true">{t("piano.zoomV")}</span>
+            <span className="piano-zoom-axis" title={t("piano.zoomV")}><Icon name="resizeVertical" /></span>
             <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setManualZoomY(clampZoom(zoomY - 4, PIANO_ZOOM_Y_RANGE))}><Icon name="minus" /></button>
             <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setManualZoomY(clampZoom(zoomY + 4, PIANO_ZOOM_Y_RANGE))}><Icon name="plus" /></button>
           </div>
-        </div>
+          <div className="piano-lane-toggles" role="group" aria-label={t("piano.expressionLanes")}>
+            <button type="button" className={`tool-btn${velocityOpen ? " active" : ""}`} aria-expanded={velocityOpen}
+              aria-controls={`${laneId}-velocity`} title={t("piano.velocity")}
+              onClick={() => {
+                setVelocityOpen(open => !open);
+                if (editMode === "velocity") { setEditMode("idle"); setVelocityDragVal(null); }
+              }}>
+              <Icon name="audio" /> {t("piano.velocity")}
+            </button>
+            <button type="button" className={`tool-btn${controllersOpen ? " active" : ""}`} aria-expanded={controllersOpen}
+              aria-controls={`${laneId}-controllers`} aria-label={t("piano.controllerLane")} title={t("piano.controllerLane")}
+              onClick={() => {
+                setControllersOpen(open => !open);
+                setSelectedEventIndices([]);
+                if (editMode === "cc_move") { setEditMode("idle"); setDraggedEvents(null); setCcDragStartIndex(null); }
+              }}>
+              <Icon name="mix" /> <span aria-hidden="true">CC/PB</span>
+            </button>
+          </div>
 
-        <div className="piano-lane-toggles" role="group" aria-label={t("piano.expressionLanes")}>
-          <button type="button" className={`tool-btn${velocityOpen ? " active" : ""}`} aria-expanded={velocityOpen}
-            aria-controls={`${laneId}-velocity`} title={t("piano.velocity")}
-            onClick={() => {
-              setVelocityOpen(open => !open);
-              if (editMode === "velocity") { setEditMode("idle"); setVelocityDragVal(null); }
-            }}>
-            <Icon name="audio" /> {t("piano.velocity")}
-          </button>
-          <button type="button" className={`tool-btn${controllersOpen ? " active" : ""}`} aria-expanded={controllersOpen}
-            aria-controls={`${laneId}-controllers`} aria-label={t("piano.controllerLane")} title={t("piano.controllerLane")}
-            onClick={() => {
-              setControllersOpen(open => !open);
-              setSelectedEventIndices([]);
-              if (editMode === "cc_move") { setEditMode("idle"); setDraggedEvents(null); setCcDragStartIndex(null); }
-            }}>
-            <Icon name="mix" /> <span aria-hidden="true">CC/PB</span>
-          </button>
         </div>
 
         {/* Selected note tools */}
@@ -2000,6 +1982,21 @@ const PianoRollBody = memo(function PianoRollBody({
           </button>
         </div>
         </details>
+        <div className="piano-toolbar-status">
+          <span className="notes-counter">
+            {t("piano.notesCount", { count: notes.length })}
+            {selectedNotes.length > 0 && ` ${t("piano.selectedCount", { count: selectedNotes.length })}`}
+          </span>
+          {/* Follow Playhead */}
+          <button
+            className={`tool-btn ${followPlayhead ? "active" : ""}`}
+            onClick={() => setFollowPlayhead((prev) => !prev)}
+            title={t("timeline.follow")} aria-label={t("timeline.follow")} aria-pressed={followPlayhead}
+          >
+            <Icon name="target" />
+          </button>
+
+        </div>
       </div>
       {pasteFeedback && <div className="piano-paste-feedback" role="status" aria-live="polite">{pasteFeedback}</div>}
 

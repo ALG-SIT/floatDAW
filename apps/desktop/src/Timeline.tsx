@@ -39,6 +39,7 @@ import {
   type Viewport,
 } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
+import { CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
@@ -1365,8 +1366,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
             borderColor: baseColor, backgroundColor: "transparent", ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
-            <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
-            <span>{clip.content.type.toUpperCase()}</span>
+            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX }}>
+              <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
+              <span>{clip.content.type.toUpperCase()}</span>
+            </div>
           </div>;
       }))}</div>
 

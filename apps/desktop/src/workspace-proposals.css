@@ -1,0 +1,56 @@
+.transport-display {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: stretch;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+}
+.transport-display .transport-readout {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 0;
+  padding: 2px 9px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.transport-display .transport-readout + .transport-readout { border-inline-start: 1px solid var(--line); }
+.transport-display .transport-readout strong,
+.transport-display .transport-bpm input {
+  font-size: var(--font-lg);
+  font-weight: 600;
+  line-height: 20px;
+}
+.transport-display .transport-readout span { color: var(--text-secondary); font-size: var(--font-2xs); }
+.transport-display .transport-bpm input {
+  width: 6ch;
+  min-height: 0;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-variant-numeric: inherit;
+}
+.transport-display .transport-bpm input:hover,
+.transport-display .transport-bpm input:focus-visible { background: var(--surface-1); }
+.transport-display .transport-key { border: 0; background: transparent; }
+.transport-display .transport-key:hover { background: var(--surface-1); }
+
+.status-bar { gap: 12px; }
+.status-audio-readout, .status-save { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.status-audio-readout span + span::before { content: "·"; margin-inline-end: 5px; }
+.status-save { white-space: nowrap; }
+.status-bar .status-commands { flex: none; white-space: nowrap; }
+.status-command-hint::after { content: attr(data-shortcut); margin-inline-start: 5px; }
+
+.piano-ux-toolbar .piano-toolbar-status { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.piano-ux-toolbar .piano-zoom-axis { display: inline-flex; color: var(--text-secondary); }
+.piano-ux-toolbar .piano-zoom-axis svg { width: 14px; height: 14px; }
+.piano-roll-container .piano-ux-toolbar .piano-note-actions { margin-left: 0; }
+.piano-roll-container .piano-ux-toolbar .piano-lane-toggles { align-items: center; }
+
+.status-save-pending { color: var(--text-unsaved); }

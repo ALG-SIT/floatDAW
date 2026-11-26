@@ -1,5 +1,5 @@
 import {
-  UserRound, AlertCircle, ChevronDown, ChevronUp, Gauge, ArrowDown, ArrowRight, ArrowUp, AudioLines,
+  UserRound, AlertCircle, ArrowLeftRight, ArrowUpDown, ChevronDown, ChevronUp, Gauge, ArrowDown, ArrowRight, ArrowUp, AudioLines,
   Circle, Clock, Copy, Disc, Download, FileInput, Keyboard, Scissors, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
   Loader2, Magnet, Maximize2, MessageSquare, Metronome, Minimize2, Minus, MousePointer2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, PanelBottom,
   Pencil, Play, Plus, Power, Redo2, RefreshCw, Repeat2, Save, Search, Settings,
@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 
 const icons = {
+  resizeHorizontal: ArrowLeftRight, resizeVertical: ArrowUpDown,
   user: UserRound, alert: AlertCircle, chevronDown: ChevronDown, chevronUp: ChevronUp, tempo: Gauge, arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
   record: Circle, recent: Clock, sample: Disc, more: Ellipsis,
   fileAudio: FileAudio, folderOpen: FolderOpen, home: Home, info: Info, instrument: KeyboardMusic, template: LayoutTemplate,

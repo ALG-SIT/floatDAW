@@ -8,6 +8,8 @@ import { ChordLane } from "./components/ChordLane";
 import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from "./harmony";
 import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
+import { TransportDisplay } from "./components/TransportDisplay";
+import { AudioStatusReadout } from "./components/WorkspaceStatus";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
 import { PartnerComposer } from "./components/PartnerComposer";
@@ -265,14 +267,14 @@ import type {
   SendRoute,
   TransportView,
 } from "./types";
-import { formatMusicalTick, barPositionToTick, nearestBarTick, tickToBarPosition } from "./renderer";
+import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, barPositionToTick, nearestBarTick, tickToBarPosition, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
-import { HistoryList, type HistoryUndoPlan } from "./components/HistoryList";
+import { HistoryList, historyClock, type HistoryUndoPlan } from "./components/HistoryList";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -2234,6 +2236,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const [isSaving, setIsSaving] = useState(false);
+  const [lastSave, setLastSave] = useState<{ path: string; time: number } | null>(null);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
@@ -2250,6 +2253,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       await run(async () => {
         await invoke("save_project");
         const project = await invoke<DesktopStateType>("query_state");
+        setLastSave({ path: project.project_path, time: Date.now() });
         if (resyncRef.current) {
           resyncRef.current.applySnapshot(
             { revision: project.revision, project },
@@ -4229,6 +4233,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     );
   }
 
+  const savePending = ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred;
+  const saveLabel = isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved");
+  const saveStatus = <span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${savePending ? " project-state-unsaved" : ""}`}>{saveLabel}</span>;
+
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
   const displayedContextWidth = constrainContextWidth(contextWidth, contextAvailableWidth);
@@ -4270,7 +4278,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><AppIcon /><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+            <div className="brand-row"><AppIcon /><h1>Float</h1>{saveStatus}</div>
           </div>
           <div className="topbar-actions">
             <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
@@ -4338,12 +4346,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </span>
             )}
           </div>
-          <div className="transport-group transport-position">
-            <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
-            <span title={t("transport.musicalPosition")}>
-              {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
-            </span>
-          </div>
+          <TransportDisplay project={ui.project} transport={transport} onRevealKeyLane={() => setChordLaneOpen(true)} tempoInput={
+            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
+              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
+              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
+              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
+          } />
           <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
             disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
             aria-pressed={transport?.loop_enabled ?? false}
@@ -4365,13 +4373,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
 
           </div></TransportOptions>
-          <label className="tempo-control">
-            <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
-              tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
-              onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
-              onCommit={command => applyBatch({ label: t("cmd.setTempoBpm", { bpm: command.payload.bpm }), commands: [command] })} />
-            {t("transport.tempo")}
-          </label>
           <span className="spacer" />
           <div className="transport-group transport-actions">
             <button
@@ -5081,7 +5082,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                             )}
                             {(() => {
                               const run = partnerRun(msg.planArtifacts);
-                              return run ? <PartnerRunSummary run={run} history={history} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
+                              return run ? <PartnerRunSummary run={run} history={ui.project?.history ?? []} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
                             })()}
                             {(() => {
                               const candidate = preferenceCandidate(msg.planArtifacts);
@@ -5219,7 +5220,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>
         {backend?.state !== "running" && <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
           {t(backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button>}<span title={t("statusbar.sampleRate")}>{ui.project.sample_rate / 1000} kHz</span>
+        </button>}
+        <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
+        <div className="status-save"><span className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5292,7 +5295,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
           </details>
         )}
-        <button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
+        <button className="status-commands" aria-keyshortcuts="Meta+K Control+K" onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}<span className="status-command-hint" aria-hidden="true" data-shortcut={navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"} /></button>
       </footer>
       {paletteOpen && <CommandPalette
         commands={paletteCommands.map(({ group, ...item }) => ({

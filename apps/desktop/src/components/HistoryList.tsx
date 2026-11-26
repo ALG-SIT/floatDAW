@@ -43,7 +43,8 @@ function projectRows(history: HistoryEntry[]) {
 }
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-function historyClock(timestamp: number) {
+/** Formats a history or save timestamp as a 24-hour clock, or null for a missing/invalid time. */
+export function historyClock(timestamp: number) {
   return Number.isFinite(timestamp) && timestamp >= 1e11 && timestamp <= 8.64e15 ? clock.format(timestamp) : null;
 }
 
