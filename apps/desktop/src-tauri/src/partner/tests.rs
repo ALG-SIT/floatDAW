@@ -2413,6 +2413,220 @@ fn scripted_read(index: usize) -> (&'static str, Value) {
 }
 
 #[test]
+fn review_partner_stops_repeated_successful_plan_search_cycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let plan = json!({"steps": [{"text":"Write drums", "status":"in_progress"}]});
+    let mut responses = (0..5)
+        .flat_map(|_| {
+            [
+                call("update_plan", plan.clone()),
+                call("find_tools", json!({"query":"zznomatch"})),
+            ]
+        })
+        .collect::<Vec<_>>();
+    responses.push(call(
+        "ask_user",
+        json!({"question":"The loop was not stopped."}),
+    ));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(&booted.facade, &provider, "Write drums", edit_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(
+        result.response.text.contains("repeating"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("The loop was not stopped."));
+    assert_eq!(provider.requests.lock().unwrap().len(), 8);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review_partner_cycle_with_adjacent_duplicates_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let plan = json!({"steps": [{"text":"Write drums", "status":"in_progress"}]});
+    let mut responses = (0..5)
+        .flat_map(|_| {
+            [
+                call("update_plan", plan.clone()),
+                call("update_plan", plan.clone()),
+                call("find_tools", json!({"query":"zznomatch"})),
+            ]
+        })
+        .collect::<Vec<_>>();
+    responses.push(call(
+        "ask_user",
+        json!({"question":"The loop was not stopped."}),
+    ));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(&booted.facade, &provider, "Write drums", edit_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert!(
+        result.response.text.contains("repeating"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("The loop was not stopped."));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review_partner_card_undo_uses_full_retained_history() {
+    for interleaved in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY}),
+            )
+            .unwrap();
+        let before = booted.facade.query_state().unwrap();
+        let track = before
+            .tracks
+            .iter()
+            .find(|track| track.name == "Keys")
+            .unwrap();
+        let before_gain = track.gain_db;
+        let original_track = track.track_id;
+        let mut responses = (0..101)
+            .collect::<Vec<_>>()
+            .chunks(10)
+            .map(|batch| {
+                calls(
+                    batch
+                        .iter()
+                        .map(|i| {
+                            (
+                                "set_track_mix",
+                                json!({"track":"Keys", "gain_db": f64::from(*i) * 0.125 - 30.0}),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        responses.push(finish("Applied the track changes."));
+        let facade = booted.facade.clone();
+        let provider = ScriptedProvider::new(responses).before_request(5, move || {
+            if interleaved {
+                facade
+                    .apply_batch(float_core::Batch::new(
+                        "Human edit",
+                        vec![float_core::Command::AddTrack(float_core::AddTrack {
+                            id: float_core::TrackId::from_uuid(uuid::Uuid::new_v4()),
+                            kind: float_core::TrackKind::Audio,
+                            name: "Unrelated".into(),
+                        })],
+                    ))
+                    .unwrap();
+            }
+        });
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Adjust the Keys level",
+            edit_route(),
+        );
+        let artifact = run_artifact(&result);
+        assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 101);
+        if interleaved {
+            assert_eq!(artifact.content["undo_steps"], 3);
+            assert!(artifact.content["undo_group"].is_null());
+        } else {
+            assert_eq!(artifact.status, "completed", "{}", result.response.text);
+            assert_eq!(artifact.content["undo_steps"], 1);
+            let id = artifact.content["undo_group"]
+                .as_str()
+                .expect("card has an Undo group");
+            let history = booted
+                .facade
+                .agent_call("get_history".into(), json!({"n": 100}))
+                .unwrap();
+            assert_eq!(history["entries"][0]["undo_group"]["id"], id);
+            booted.facade.undo(false).unwrap();
+            let after = booted.facade.query_state().unwrap();
+            assert_eq!(
+                after
+                    .tracks
+                    .iter()
+                    .find(|track| track.track_id == original_track)
+                    .unwrap()
+                    .gain_db,
+                before_gain
+            );
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+
+#[test]
+fn review_partner_plan_repair_ignores_skipped_sibling_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let part = json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY});
+    let mut early = vec![("create_midi_part", part.clone()); 8];
+    early.push((
+        "update_plan",
+        json!({"steps":[{"text":"Write Keys", "status":"in_progress"}]}),
+    ));
+    let provider = ScriptedProvider::new(vec![
+        calls(early),
+        call("create_midi_part", part),
+        finish("Wrote Keys."),
+    ]);
+    let before = booted.facade.revision().unwrap();
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Tell me your plan, then write keys",
+        edit_route_with_plan(),
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before + 1);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn review_partner_draft_handoff_does_not_claim_applied_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY}),
+        ),
+        call(
+            "ask_user",
+            json!({"question":"Which reference should I use?"}),
+        ),
+    ]);
+    let before = booted.facade.revision().unwrap();
+    let result = run_scripted_with_route(&booted.facade, &provider, "Draft keys", draft_route());
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    assert!(result.draft_id.is_some());
+    assert!(
+        result
+            .response
+            .text
+            .contains("Proposed changes (project unchanged)"),
+        "{}",
+        result.response.text
+    );
+    assert!(!result.response.text.contains("Edits applied"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn partner_run_finishes_after_more_than_forty_model_and_eighty_tool_calls() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -3219,27 +3433,17 @@ fn replacing_an_existing_instrument_commits_in_the_runs_undo_group() {
 #[test]
 fn undo_steps_count_presses_and_other_edits_in_between() {
     let run = "run";
-    let entry = |group: Option<&str>| match group {
-        Some(id) => json!({"undo_group": {"id": id, "label": "x"}}),
-        None => json!({"undo_group": null}),
-    };
     // Newest first: run, run, GUI edit, run, older user edit.
-    let entries = [
-        entry(Some(run)),
-        entry(Some(run)),
-        entry(None),
-        entry(Some(run)),
-        entry(None),
-    ];
+    let entries = [Some(run), Some(run), None, Some(run), None];
     assert_eq!(
-        count_undo_steps(&entries, run),
+        count_undo_steps(entries.into_iter(), run),
         UndoSteps {
             steps: 3,
             others: 1
         }
     );
     assert_eq!(
-        count_undo_steps(&[entry(Some(run)), entry(None)], run),
+        count_undo_steps([Some(run), None].into_iter(), run),
         UndoSteps {
             steps: 1,
             others: 0
@@ -3247,13 +3451,13 @@ fn undo_steps_count_presses_and_other_edits_in_between() {
     );
     // A GUI edit after the run must be undone first.
     assert_eq!(
-        count_undo_steps(&[entry(None), entry(Some(run))], run),
+        count_undo_steps([None, Some(run)].into_iter(), run),
         UndoSteps {
             steps: 2,
             others: 1
         }
     );
-    assert_eq!(count_undo_steps(&[entry(None)], run).steps, 0);
+    assert_eq!(count_undo_steps([None].into_iter(), run).steps, 0);
 }
 
 #[test]

@@ -23,7 +23,7 @@ use crate::jev_router::{GuardExpr, GuardOperator, NoChangeGuard, RoutePlan};
 use crate::secrets::RedactedSecret;
 use context::{ContextBudget, ObservationStore};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -237,6 +237,9 @@ struct Run<'a> {
     consecutive_tool_failures: usize,
     /// The previous call and how many times in a row it was repeated unchanged.
     last_call: Option<(String, String, usize, u32)>,
+    success_cycle: VecDeque<(String, blake3::Hash, blake3::Hash)>,
+    seen_results: HashSet<blake3::Hash>,
+    cycle_revision: Option<u64>,
     /// Every call ID used in this run.
     call_ids: HashSet<String>,
     warnings: Vec<String>,
@@ -410,6 +413,9 @@ pub(crate) async fn run(
         failures: HashMap::new(),
         consecutive_tool_failures: 0,
         last_call: None,
+        success_cycle: VecDeque::new(),
+        seen_results: HashSet::new(),
+        cycle_revision: None,
         call_ids: HashSet::new(),
         warnings: Vec::new(),
         edits: Vec::new(),
@@ -1758,7 +1764,7 @@ Context used: about {used}%.",
                     if call.name == "ask_user" && terminal.is_none() {
                         terminal = self.dispatch_visible(call).await;
                     } else {
-                        self.push_result(
+                        self.record_result(
                             call,
                             "Not run: the requested plan was not recorded after the repair attempt; no project change was made.".into(),
                             true,
@@ -1771,7 +1777,7 @@ Context used: about {used}%.",
                     && call.name != "update_plan"
                     && requires_recorded_plan(&call.name)
                 {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: an earlier edit in this tool batch was skipped because the plan had not yet been recorded. No later edit or finish call in this batch ran; retry all requested edits in a new turn now that the plan is available.".into(),
                         true,
@@ -1801,7 +1807,7 @@ Context used: about {used}%.",
                 if audio_analysis_blocked_in_batch
                     && (call.name == "finish" || project_changing_tool(&call.name))
                 {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: an earlier project edit in this batch was skipped pending audio analysis. No later edit or finish ran; retry every skipped edit in a new turn after the required measurement.".into(),
                         true,
@@ -2095,7 +2101,15 @@ Context used: about {used}%.",
     /// Runs one call. Returns a terminal when the call ends the run.
     async fn dispatch(&mut self, call: &ToolCall) -> Option<Terminal> {
         let started = Instant::now();
-        let key = (call.name.clone(), call.arguments.to_string());
+        let mut arguments = call.arguments.clone();
+        arguments.sort_all_objects();
+        let key = (call.name.clone(), arguments.to_string());
+        let revision_before_dispatch = self.facade.revision().ok();
+        if self.cycle_revision != revision_before_dispatch {
+            self.success_cycle.clear();
+            self.last_call = None;
+            self.cycle_revision = revision_before_dispatch;
+        }
         if !matches!(call.name.as_str(), "finish" | "ask_user" | "measure_mix")
             && let Some((name, arguments, observation, repeats)) = self.last_call.as_mut()
             && *name == key.0
@@ -2132,10 +2146,10 @@ Context used: about {used}%.",
         let inspected_revision_before = project_state_inspection_tool(&call.name)
             .then(|| self.facade.revision().ok())
             .flatten();
-        let revision_before_dispatch = self.facade.revision().ok();
         let analysis_revision_before = self.audio_analysis_revision;
         let guard_revision_before = self.no_change_guard_revision;
         let previous_edits = self.edits.len();
+        let plan_before = (call.name == "update_plan").then(|| self.plan.clone());
         let outcome = self.execute(call).await;
         if matches!(
             call.name.as_str(),
@@ -2216,6 +2230,7 @@ Context used: about {used}%.",
             return Some(terminal);
         }
         if is_error {
+            self.success_cycle.clear();
             self.last_call = None;
             let entry = self
                 .failures
@@ -2248,9 +2263,43 @@ Context used: about {used}%.",
             }
             return None;
         }
+        // Compare the full observation, not its truncated display.
+        let revision_after = self.facade.revision().ok();
+        let result_hash = blake3::hash(text.as_bytes());
+        let novel_result = self.seen_results.insert(result_hash);
+        let progressed = novel_result
+            || revision_before_dispatch != revision_after
+            || plan_before.is_some_and(|before| before != self.plan)
+            || self.edits.len() != previous_edits;
+        self.cycle_revision = revision_after;
+        if progressed {
+            self.success_cycle.clear();
+        } else {
+            if self.success_cycle.len() == 12 {
+                self.success_cycle.pop_front();
+            }
+            self.success_cycle.push_back((
+                key.0.clone(),
+                blake3::hash(key.1.as_bytes()),
+                result_hash,
+            ));
+        }
         self.push_result(call, text, false, protect);
         let observation = self.observations.len();
         self.last_call = Some((key.0, key.1, observation, 1));
+        let len = self.success_cycle.len();
+        if let Some(period) = (1..=4).find(|&period| {
+            len >= 3 * period
+                && (len - 3 * period..len - period)
+                    .all(|i| self.success_cycle[i] == self.success_cycle[i + period])
+        }) {
+            self.trace.event("repeat_cycle", json!({"period": period}));
+            self.note((
+                "進展のない操作を繰り返したため、作業を止めました。続け方を指示してください。",
+                "The Partner kept repeating a sequence without progress, so the work stopped. Please advise how to continue.",
+            ));
+            return Some(Terminal::NeedsInput);
+        }
         None
     }
 
@@ -4437,15 +4486,22 @@ Context used: about {used}%.",
             } else {
                 String::new()
             };
-            if self.japanese {
-                self.text.push_str(&format!(
-                    "\n\nここまでに適用した編集（{count}件）{progress_line}:\n{items}{more}"
-                ));
-            } else {
-                self.text.push_str(&format!(
-                    "\n\nEdits applied before stopping ({count}){progress_line}:\n{items}{more}"
-                ));
-            }
+            let title = match (self.mode, self.japanese, self.draft.draft_id.is_some()) {
+                (Mode::Direct, true, _) => format!("ここまでに適用した編集（{count}件）"),
+                (Mode::Direct, false, _) => format!("Edits applied before stopping ({count})"),
+                (Mode::Draft, true, true) => format!("提案に含めた変更（本体は未変更、{count}件）"),
+                (Mode::Draft, false, true) => {
+                    format!("Proposed changes (project unchanged) ({count})")
+                }
+                (Mode::Draft, true, false) => {
+                    format!("提案に保存できなかった変更（本体は未変更、{count}件）")
+                }
+                (Mode::Draft, false, false) => {
+                    format!("Changes not saved to a proposal (project unchanged) ({count})")
+                }
+            };
+            self.text
+                .push_str(&format!("\n\n{title}{progress_line}:\n{items}{more}"));
         } else if total_steps > 0 {
             self.note((
                 &format!("計画 {done_steps}/{total_steps} ステップ完了。"),
@@ -4465,27 +4521,30 @@ Context used: about {used}%.",
     /// Undo steps needed to return to the state before this run, and how
     /// many other edits those steps would also revert. One Undo reverts one
     /// group (or one ungrouped entry), newest first.
-    async fn undo_steps(&self) -> Option<UndoSteps> {
-        let history = self.call_api("get_history", json!({"n": 100})).await.ok()?;
-        let entries = history
-            .get("entries")
-            .and_then(Value::as_array)
-            .or_else(|| history.as_array())?;
-        // The first entry this run committed must be within the listed
-        // history; otherwise the count is unknown and nothing is promised.
-        // A commit without a known history entry (an import, a save failure)
-        // makes the first commit of the run unknowable: promise nothing.
-        if self.edits.iter().any(|edit| edit.entry_id.is_none()) {
+    fn undo_steps(&self) -> Option<UndoSteps> {
+        let snapshot = self.facade.retained_history_snapshot().ok()?;
+        let mut expected = self
+            .edits
+            .iter()
+            .map(|edit| edit.entry_id)
+            .collect::<Option<HashSet<_>>>()?;
+        let history = snapshot.history().iter().rev();
+        for entry in history.clone() {
+            if entry
+                .undo_group()
+                .is_some_and(|group| group.id == self.run_id)
+            {
+                expected.remove(&entry.id().get());
+            }
+        }
+        if !expected.is_empty() {
             return None;
         }
-        if let Some(first) = self.edits.iter().filter_map(|edit| edit.entry_id).min()
-            && !entries
-                .iter()
-                .any(|entry| entry.get("history_entry_id").and_then(Value::as_u64) == Some(first))
-        {
-            return None;
-        }
-        Some(count_undo_steps(entries, &self.run_id.to_string())).filter(|steps| steps.steps > 0)
+        let steps = count_undo_steps(
+            history.map(|entry| entry.undo_group().map(|group| group.id)),
+            self.run_id,
+        );
+        (steps.steps > 0).then_some(steps)
     }
 
     async fn finish(
@@ -4507,7 +4566,7 @@ Context used: about {used}%.",
             ));
         }
         let undo = if self.mode == Mode::Direct && !self.edits.is_empty() {
-            self.undo_steps().await
+            self.undo_steps()
         } else {
             None
         };
@@ -4583,7 +4642,9 @@ Context used: about {used}%.",
                 });
             }
         }
-        let undo_group = undo.map(|_| self.run_id);
+        let undo_group = undo
+            .filter(|undo| undo.steps == 1 && undo.others == 0)
+            .map(|_| self.run_id);
         self.artifacts.push(AiPlanArtifact {
             stage: "partner_run".into(),
             status: format!("{terminal:?}").to_lowercase(),
@@ -4726,37 +4787,29 @@ struct UndoSteps {
 }
 
 /// Counts Undo steps over history entries listed newest first.
-fn count_undo_steps(entries: &[Value], run_id: &str) -> UndoSteps {
-    let group = |entry: &Value| {
-        entry
-            .pointer("/undo_group/id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let Some(oldest) = entries
-        .iter()
-        .rposition(|entry| group(entry).as_deref() == Some(run_id))
-    else {
-        return UndoSteps {
-            steps: 0,
-            others: 0,
-        };
-    };
+fn count_undo_steps<T: Copy + Eq>(
+    entries: impl Iterator<Item = Option<T>>,
+    run_id: T,
+) -> UndoSteps {
     let mut steps = 0;
     let mut others = 0;
-    let mut previous: Option<Option<String>> = None;
-    for entry in &entries[..=oldest] {
-        let current = group(entry);
-        let same_group = current.is_some() && previous.as_ref() == Some(&current);
-        if !same_group {
+    let mut previous = None;
+    let mut result = UndoSteps {
+        steps: 0,
+        others: 0,
+    };
+    for current in entries {
+        if current.is_none() || current != previous {
             steps += 1;
         }
-        if current.as_deref() != Some(run_id) {
+        if current == Some(run_id) {
+            result = UndoSteps { steps, others };
+        } else {
             others += 1;
         }
-        previous = Some(current);
+        previous = current;
     }
-    UndoSteps { steps, others }
+    result
 }
 
 /// Whether a failed call had already committed (only saving failed).

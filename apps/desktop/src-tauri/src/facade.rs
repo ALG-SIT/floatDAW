@@ -2570,6 +2570,13 @@ impl DesktopFacade {
         self.tool_api.draft_store().subscribe()
     }
 
+    /// Gives the internal harness the untruncated session history; public tools retain their cap.
+    pub(crate) fn retained_history_snapshot(
+        &self,
+    ) -> Result<float_engine::EngineSnapshot, DesktopError> {
+        Ok(self.service.snapshot()?)
+    }
+
     /// Returns the committed project and its revision from one atomic snapshot.
     pub(crate) fn project_snapshot(&self) -> Result<(Project, ProjectRevision), DesktopError> {
         let snapshot = self.service.snapshot()?;
