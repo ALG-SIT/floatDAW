@@ -281,7 +281,7 @@ import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
-import { groupHistory } from "./historyGroups";
+import { HistoryList, type HistoryUndoPlan } from "./components/HistoryList";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -351,17 +351,6 @@ const TRACK_KIND_KEYS = {
   bus: "track.kindBus",
   master: "track.kindMaster",
 } as const satisfies Record<TrackDetail["kind"], MessageKey>;
-
-function actorLabel(entry: DesktopState["history"][number], t: TranslateFn): string {
-  if (entry.actor.type === "user") return t("history.actorYou");
-  return entry.source === "mcp" ? t("history.actorExternal") : t("history.actorAi");
-}
-
-/** Wall-clock time of a history entry; timestamps are epoch milliseconds. */
-function historyClock(timestamp: number): string | null {
-  if (!Number.isFinite(timestamp) || timestamp < 1e11) return null;
-  return new Date(timestamp).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
 
 /** Elapsed recording time as mm:ss.s. */
 function formatRecordingElapsed(frames: number, sampleRate: number): string {
@@ -1531,20 +1520,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }));
   const currentTracks = useRef(tracks);
   currentTracks.current = tracks;
-  const history = ui.project?.history ?? [];
-  const renderHistoryEntry = (entry: DesktopState["history"][number]) => {
-    const clock = historyClock(entry.timestamp);
-    return (
-      <article key={entry.history_entry_id} title={`${entry.source} · ${entry.diff_summary.operations.join(", ")} · ${t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })}`}>
-        <div>
-          <strong>{entry.label}</strong>
-          <span title={entry.actor.type === "ai" ? entry.actor.session_id : undefined}>{actorLabel(entry, t)}{clock ? ` · ${clock}` : ""}</span>
-        </div>
-        <details className="history-entry-details"><summary>{t("history.changesCount", { count: entry.diff_summary.change_count })}</summary><p>{t("history.revertsLabel", { label: entry.undo_label })}</p><small>{entry.diff_summary.operations.join(", ")}</small></details>
-      </article>
-    );
-  };
-  const priorHistory = ui.project?.prior_history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
@@ -2122,6 +2097,32 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     },
     [refresh],
   );
+
+  const historyUndoActive = useRef(false);
+  const undoHistory = (plan: HistoryUndoPlan) => {
+    const project = ui.project;
+    if (ui.busy || historyUndoActive.current || !project?.can_undo || plan.length === 0) return;
+    historyUndoActive.current = true;
+    void run(async () => {
+      let revision = project.revision;
+      for (const step of plan) {
+        const state = await invoke<DesktopState>("query_state");
+        if (state.project_path !== project.project_path || state.revision !== revision || !state.can_undo
+          || !step.every((entry, index) => state.history[index]?.history_entry_id === entry.history_entry_id
+            && state.history[index]?.resulting_snapshot_id === entry.resulting_snapshot_id)) {
+          throw new Error(t("inspC.historyChanged"));
+        }
+        // The existing Undo command remains responsible for permission and confirmation.
+        // A rejected confirmation returns null; never proceed to the next step.
+        const result = await invoke<{ revision: number } | null>("undo", { baseRevision: revision });
+        if (result === null) break;
+        if (result.revision !== revision + 1) throw new Error(t("inspC.historyChanged"));
+        revision = result.revision;
+      }
+    }, false).finally(async () => {
+      try { await refresh(); } finally { historyUndoActive.current = false; }
+    });
+  };
 
   const askImportTempo = useCallback((choices: TempoChoice[]) =>
     new Promise<ImportTempoDecision>((resolve) => setTempoPrompt({ choices, resolve })), []);
@@ -3063,13 +3064,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "z") {
         event.preventDefault();
-        void run(() => invoke(event.shiftKey ? "redo" : "undo"));
+        if (!historyUndoActive.current) void run(() => invoke(event.shiftKey ? "redo" : "undo"));
         return;
       }
 
       if (isCmdOrCtrl && !event.shiftKey && event.key.toLowerCase() === "y") {
         event.preventDefault();
-        void run(() => invoke("redo"));
+        if (!historyUndoActive.current) void run(() => invoke("redo"));
         return;
       }
 
@@ -5200,57 +5201,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </>}
         </section>
 
-        {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
-          <div className="section-heading">
-            <div>
-              <h2>{t("history.title")}</h2>
-              <span>{t("history.subtitle")}</span>
-            </div>
-          </div>
-          <div className="history-list" data-testid="history-session-list">
-            {history.length === 0 && priorHistory.length === 0 && (
-              <p className="history-empty">{t("history.empty")}</p>
-            )}
-            {groupHistory(history).map((row) => row.kind === "single" ? renderHistoryEntry(row.entry) : (
-              <details key={`group-${row.id}-${row.entries[0].history_entry_id}`} className="history-group" data-testid="history-group">
-                <summary>
-                  <strong>{row.label}</strong>
-                  <small>{t("history.groupSummary", { count: row.entries.length })}</small>
-                </summary>
-                {row.entries.map(renderHistoryEntry)}
-              </details>
-            ))}
-          </div>
-          {priorHistory.length > 0 && <>
-            {/* history.jsonl stores labels and command kinds only, so entries from
-                earlier sessions are shown for audit but cannot be undone. */}
-            <div className="section-heading">
-              <div>
-                <h2>{t("history.priorTitle")}</h2>
-                <span>{t("history.priorSubtitle")}</span>
-              </div>
-            </div>
-            <div className="history-list prior" data-testid="history-prior-list">
-              {ui.project?.prior_history_truncated && (
-                <p className="history-empty">{t("history.priorTruncated")}</p>
-              )}
-              {/* `history_entry_id` restarts at 1 in every session, so the log can
-                  hold several entries with the same id; the append order is the
-                  only stable key. */}
-              {priorHistory.map((entry, index) => (
-                <article key={`prior-${index}-${entry.history_entry_id}`} title={`${t("history.revisionLabel", { revision: entry.revision })} · ${entry.command_kinds.join(", ")}`}>
-                  <div>
-                    <strong>{entry.label}</strong>
-                    <span>{entry.actor === "ai" ? t("history.actorAi") : t("history.actorUser")}</span>
-                  </div>
-                  <small title={entry.command_kinds.join(", ")}>
-                    {historyClock(entry.timestamp) ?? t("history.revisionLabel", { revision: entry.revision })}
-                  </small>
-                </article>
-              ))}
-            </div>
-          </>}
-        </section>}
+        {contextTab === "history" && <HistoryList key={ui.project.project_path} project={ui.project} busy={ui.busy} onUndo={undoHistory} />}
       </aside>
       <footer className="status-bar">
         <div className="session-notices">

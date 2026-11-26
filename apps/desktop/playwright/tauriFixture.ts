@@ -4,8 +4,9 @@ import type { Page } from "@playwright/test";
 /** Install a small, stateful implementation of the Tauri boundary before Vite
  * loads application modules. It intentionally models only test-owned backend
  * responses; production IPC and the native WDIO suite are unaffected. */
-export async function installTauriFixture(page: Page, initial: Partial<DesktopState> = {}): Promise<void> {
-  await page.addInitScript((initial: Partial<DesktopState>) => {
+export async function installTauriFixture(page: Page, initial: Partial<DesktopState> = {}, options: { cancelHistoryUndoAt?: number } = {}): Promise<void> {
+  await page.addInitScript(({ initial, options }) => {
+    let historyUndoCalls = 0;
     type Track = TrackDetail;
 
     const emptyProject = () => ({
@@ -143,6 +144,15 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
           }
           return { revision: project.revision };
         }
+        if (command === "undo" && initial.history?.length) {
+          if (++historyUndoCalls === options.cancelHistoryUndoAt) return null;
+          const group = project.history[0]?.undo_group?.id;
+          project.history.shift();
+          if (group) while (project.history[0]?.undo_group?.id === group) project.history.shift();
+          project.can_undo = project.history.length > 0;
+          project.can_redo = true;
+          return { revision: ++project.revision };
+        }
         if (command === "undo") {
           redoTrack = project.tracks.pop() ?? null;
           project.revision += 1;
@@ -172,5 +182,5 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
       },
     };
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
-  }, initial);
+  }, { initial, options });
 }
