@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
-import { DeviceKnob, DeviceScreen, LevelMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
+import { DeviceKnob, DeviceScreen, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import type { DeviceMeters } from "./useEditorMeters";
 import {
@@ -152,7 +152,7 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
         }
       >
         <svg
-          viewBox={`0 0 ${W} ${H}`}
+          preserveAspectRatio="none" viewBox={`0 0 ${W} ${H}`}
           className="device-svg eq-svg"
           data-testid="eq-display"
           {...drag}
@@ -266,10 +266,6 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
           <DeviceKnob ctl={ctl} id="mid_gain_db" label={bandLabels.mid} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.mid} step={0.1} />
           <DeviceKnob ctl={ctl} id="mid_frequency_hz" label={t("device.mid")} format={formatHz} logarithmic fallback={1000} tone={BAND_TONES.mid} step={1} />
           <DeviceKnob ctl={ctl} id="high_gain_db" label={bandLabels.high} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.high} step={0.1} />
-        </div>
-        <div className="device-meter-pair">
-          <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />
-          <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
         </div>
       </div>
     </div>

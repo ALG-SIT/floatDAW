@@ -1,5 +1,5 @@
 import { useI18n } from "../../i18n";
-import { DeviceKnob, DeviceScreen, DeviceSegmented, LevelMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
+import { DeviceKnob, DeviceScreen, DeviceSegmented, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import type { DeviceMeters } from "./useEditorMeters";
 import { clamp, dbToGain, formatDb, formatMs, formatPercent, logPosition, logValue, saturatorTransfer } from "./deviceMath";
@@ -65,9 +65,8 @@ export function SaturatorDevice({ ctl, meters }: { ctl: DeviceController; meters
   return (
     <div className="device-layout device-tone" style={{ ["--device-heat" as string]: tone }}>
       <div className="device-stage">
-        <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />
         <DeviceScreen label={t("device.sat.display")} hint={t("device.sat.hint")}>
-          <svg viewBox={`0 0 ${SW} ${SH}`} className="device-svg" data-testid="saturator-display" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${SW} ${SH}`} className="device-svg" data-testid="saturator-display" {...drag}>
             <rect x={box.x} y={box.y} width={box.size} height={box.size} className="device-plot-bg" />
             <line x1={tx(-1.25)} y1={ty(-1.25)} x2={tx(1.25)} y2={ty(1.25)} className="device-unity" />
             <line x1={box.x} x2={box.x + box.size} y1={ty(0)} y2={ty(0)} className="device-grid" />
@@ -100,7 +99,6 @@ export function SaturatorDevice({ ctl, meters }: { ctl: DeviceController; meters
             </g>
           </svg>
         </DeviceScreen>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">
@@ -165,9 +163,8 @@ export function ChorusDevice({ ctl, meters }: { ctl: DeviceController; meters: D
   return (
     <div className="device-layout device-tone">
       <div className="device-stage">
-        <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />
         <DeviceScreen label={t("device.chorus.display")} hint={t("device.chorus.hint")}>
-          <svg viewBox={`0 0 ${CW} ${CH}`} className="device-svg" data-testid="chorus-display" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${CW} ${CH}`} className="device-svg" data-testid="chorus-display" {...drag}>
             <rect x={CP.left} y={CP.top} width={plotW} height={plotH} className="device-plot-bg" />
             {[0, 1, 2, 3, 4].map((second) => (
               <g key={second}>
@@ -201,7 +198,6 @@ export function ChorusDevice({ ctl, meters }: { ctl: DeviceController; meters: D
             </g>
           </svg>
         </DeviceScreen>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">

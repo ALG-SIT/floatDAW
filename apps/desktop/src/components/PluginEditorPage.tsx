@@ -669,7 +669,7 @@ export function PluginEditorPage({
   return (
     <main className="plugin-editor-container">
       {transportError && <div role="alert" className="plugin-editor-transport-error" onClick={() => setTransportError(null)}>{transportError}</div>}
-      <header className="plugin-editor-header">
+      {!device && <header className="plugin-editor-header">
         <div className="plugin-editor-identity">
           <span className="plugin-editor-backend-badge">
             {backendLabel}
@@ -685,7 +685,7 @@ export function PluginEditorPage({
               : t("pluginEditor.bypassed")}
           </span>
         </div>
-      </header>
+      </header>}
 
       {!isExactBuiltin(state.plugin_id.backend) && (
         <div className="plugin-editor-fallback-banner" role="status">
@@ -709,6 +709,8 @@ export function PluginEditorPage({
             instanceId={state.instance_id}
             sampleRate={state.sample_rate}
             device={device}
+            name={displayName}
+            onClose={handleCloseWindow}
             enabled={state.enabled}
             parameters={state.parameters}
             onCommit={handleDeviceCommit}

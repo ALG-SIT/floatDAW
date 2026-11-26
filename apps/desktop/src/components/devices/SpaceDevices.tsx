@@ -1,5 +1,5 @@
 import { useI18n } from "../../i18n";
-import { DeviceKnob, DeviceScreen, DeviceSegmented, DeviceSwitch, LevelMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
+import { DeviceKnob, DeviceScreen, DeviceSegmented, DeviceSwitch, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import type { DeviceMeters } from "./useEditorMeters";
 import { DELAY_DIVISIONS, clamp, delayTaps, formatHz, formatMs, formatPercent, reverbDecaySeconds } from "./deviceMath";
@@ -74,9 +74,8 @@ export function DelayDevice({ ctl, meters }: { ctl: DeviceController; meters: De
   return (
     <div className="device-layout device-space">
       <div className="device-stage">
-        <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />
         <DeviceScreen label={t("device.delay.display")} hint={t("device.delay.hint")}>
-          <svg viewBox={`0 0 ${DW} ${DH}`} className="device-svg" data-testid="delay-display" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${DW} ${DH}`} className="device-svg" data-testid="delay-display" {...drag}>
             <rect x={DP.left} y={DP.top} width={plotW} height={DH - DP.top - DP.bottom} className="device-plot-bg" />
             {Array.from({ length: gridCount + 1 }, (_, index) => {
               const x = DP.left + (index / gridCount) * plotW;
@@ -125,7 +124,6 @@ export function DelayDevice({ ctl, meters }: { ctl: DeviceController; meters: De
             </g>
           </svg>
         </DeviceScreen>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group column">
@@ -221,13 +219,12 @@ export function ReverbDevice({ ctl, meters }: { ctl: DeviceController; meters: D
   return (
     <div className="device-layout device-space">
       <div className="device-stage">
-        <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />
         <DeviceScreen
           label={t("device.reverb.display")}
           hint={t("device.reverb.hint")}
           footer={<span className="device-readout-chip">{t("device.reverb.decay", { seconds: decay.low.toFixed(1) })}</span>}
         >
-          <svg viewBox={`0 0 ${RW} ${RH}`} className="device-svg" data-testid="reverb-display" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${RW} ${RH}`} className="device-svg" data-testid="reverb-display" {...drag}>
             <rect x={RP.left} y={RP.top} width={RW - RP.left - RP.right} height={floor - RP.top} className="device-plot-bg" />
             {[0.05, 0.2, 0.5, 1, 2, 4, 8].map((seconds) => (
               <g key={seconds}>
@@ -274,7 +271,6 @@ export function ReverbDevice({ ctl, meters }: { ctl: DeviceController; meters: D
             </g>
           </svg>
         </DeviceScreen>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">

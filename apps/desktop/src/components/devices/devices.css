@@ -28,10 +28,6 @@
   filter: saturate(0.25) brightness(0.9);
 }
 
-.plugin-editor-body.has-device {
-  padding: 14px 16px 16px;
-}
-
 .device-layout {
   display: flex;
   flex-direction: column;

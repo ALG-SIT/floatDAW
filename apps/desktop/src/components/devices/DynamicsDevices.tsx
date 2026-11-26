@@ -1,5 +1,5 @@
 import { useI18n } from "../../i18n";
-import { DeviceKnob, DeviceScreen, LevelMeter, NeedleMeter, ReductionMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
+import { DeviceKnob, DeviceScreen, NeedleMeter, ReductionMeter, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import type { DeviceMeters } from "./useEditorMeters";
 import {
@@ -79,9 +79,8 @@ export function CompressorDevice({ ctl, meters }: { ctl: DeviceController; meter
   return (
     <div className="device-layout device-dynamics">
       <div className="device-stage">
-        <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} markerDb={threshold} />
         <DeviceScreen label={t("device.comp.display")} hint={t("device.comp.hint")} className="square" idleText={t("device.idle")} live={meters.live}>
-          <svg viewBox={`0 0 ${TC} ${TC}`} className="device-svg" data-testid="comp-display" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${TC} ${TC}`} className="device-svg" data-testid="comp-display" {...drag}>
             <rect x={TC_PAD.left} y={TC_PAD.top} width={TC_SPAN} height={TC - TC_PAD.top - TC_PAD.bottom} className="device-plot-bg" />
             {[-48, -36, -24, -12, 0].map((db) => (
               <g key={db}>
@@ -123,7 +122,6 @@ export function CompressorDevice({ ctl, meters }: { ctl: DeviceController; meter
           <NeedleMeter label={t("device.gainReduction")} db={meters.gainReductionDb} />
           <GainHistory label={t("device.gainReduction")} values={meters.reductionHistory} />
         </div>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">
@@ -147,7 +145,7 @@ function GainHistory({ label, values, maxDb = 24 }: { label: string; values: rea
   const height = 56;
   const d = historyPath(values, 120, 0, width, (value) => (clamp(value, 0, maxDb) / maxDb) * height, 0);
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="device-history" role="img" aria-label={label} preserveAspectRatio="none">
+    <svg preserveAspectRatio="none" viewBox={`0 0 ${width} ${height}`} className="device-history" role="img" aria-label={label}>
       <rect width={width} height={height} className="device-plot-bg" />
       {[3, 6, 12].map((db) => (
         <line key={db} x1={0} x2={width} y1={(db / maxDb) * height} y2={(db / maxDb) * height} className="device-grid" />
@@ -186,9 +184,8 @@ export function LimiterDevice({ ctl, meters }: { ctl: DeviceController; meters: 
   return (
     <div className="device-layout device-dynamics">
       <div className="device-stage">
-        <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />
         <DeviceScreen label={t("device.limiter.display")} hint={t("device.limiter.hint")} idleText={t("device.idle")} live={meters.live}>
-          <svg viewBox={`0 0 ${LW} ${LH}`} className="device-svg" data-testid="limiter-display" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${LW} ${LH}`} className="device-svg" data-testid="limiter-display" {...drag}>
             <rect x={LP.left} y={LP.top} width={plotW} height={L_SPAN_Y} className="device-plot-bg" />
             {[-30, -24, -18, -12, -6, 0].map((db) => (
               <g key={db}>
@@ -219,7 +216,6 @@ export function LimiterDevice({ ctl, meters }: { ctl: DeviceController; meters: 
           </svg>
         </DeviceScreen>
         <ReductionMeter label={t("device.gainReduction")} shortLabel="GR" db={meters.gainReductionDb} />
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} markerDb={ceiling} />
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">
@@ -305,7 +301,7 @@ export function GateDevice({ ctl, meters }: { ctl: DeviceController; meters: Dev
     <div className="device-layout device-dynamics">
       <div className="device-stage">
         <DeviceScreen label={t("device.gate.display")} hint={t("device.gate.hint")} idleText={t("device.idle")} live={meters.live}>
-          <svg viewBox={`0 0 ${GW} ${GH}`} className="device-svg" data-testid="gate-display" {...levelDrag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${GW} ${GH}`} className="device-svg" data-testid="gate-display" {...levelDrag}>
             <rect x={GP.left} y={GP.top} width={plotW} height={G_SPAN_Y} className="device-plot-bg" />
             {[-72, -60, -48, -36, -24, -12].map((db) => (
               <g key={db}>
@@ -340,7 +336,7 @@ export function GateDevice({ ctl, meters }: { ctl: DeviceController; meters: Dev
             <span className="device-led" aria-hidden="true" />
             {open ? t("device.gate.open") : t("device.gate.closed")}
           </div>
-          <svg viewBox={`0 0 ${EW} ${EH}`} className="device-svg device-envelope" data-testid="gate-envelope" {...envelopeDrag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${EW} ${EH}`} className="device-svg device-envelope" data-testid="gate-envelope" {...envelopeDrag}>
             <rect width={EW} height={EH} className="device-plot-bg" />
             <path d={`M${EP.left} ${bottom}L${x1} ${top}L${x2} ${top}L${x3} ${bottom}Z`} className="device-envelope-fill" />
             <path d={`M${EP.left} ${bottom}L${x1} ${top}L${x2} ${top}L${x3} ${bottom}`} className="device-curve" />

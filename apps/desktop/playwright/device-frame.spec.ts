@@ -1,0 +1,45 @@
+import { expect, test } from "@playwright/test";
+import { installTauriFixture } from "./tauriFixture";
+import parameters from "./deviceEditorParameters.json" with { type: "json" };
+
+for (const [id, params] of Object.entries(parameters)) {
+  test(`${id} fits the 780×600 editor`, async ({ page }) => {
+    await page.setViewportSize({ width: 780, height: 600 });
+    await installTauriFixture(page);
+    await page.addInitScript(({ id, params }) => {
+      const tauri = Reflect.get(window, "__TAURI_INTERNALS__");
+      const original = tauri.invoke;
+      tauri.invoke = (command: string, args: unknown) => {
+        if (command === "get_plugin_editor_state") return Promise.resolve({ instance_id: "device-frame", plugin_id: { backend: "built_in", id }, name: id, enabled: true, revision: 1, sample_rate: 48000, parameters: params });
+        if (command === "get_plugin_editor_meters") return Promise.resolve(null);
+        return original(command, args);
+      };
+    }, { id, params });
+    await page.goto("/?plugin-editor=device-frame");
+    const host = page.getByTestId("builtin-device");
+    await expect(host).toBeVisible();
+    const geometry = await host.evaluate((element) => ({
+      outside: [...element.querySelectorAll("button,input,select,[tabindex='0']")].flatMap(e => {
+        const r = e.getBoundingClientRect();
+        return r.width && (r.left < -1 || r.top < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1) ? [e.getAttribute("aria-label") ?? e.textContent] : [];
+      }),
+      verticalScroll: [...document.querySelectorAll(".plugin-editor-container, .plugin-editor-container *")].filter(e => ["auto", "scroll"].includes(getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1).map(e => e.className),
+    }));
+    expect(geometry).toEqual({ outside: [], verticalScroll: [] });
+    await expect(host.locator(".device-frame-header h1")).toBeVisible();
+    const stage = host.locator(".device-layout > .device-stage, .device-layout > .device-screen").first();
+    if (await stage.count()) {
+      const bounds = await stage.boundingBox();
+      expect(bounds?.height).toBeGreaterThan(45);
+    }
+    await page.setViewportSize({ width: 360, height: 280 });
+    const narrow = await host.evaluate(element => ({
+      pageWidth: document.documentElement.scrollWidth,
+      below: [...element.querySelectorAll("button,input,select,[tabindex='0']")].flatMap(e => {
+        const r = e.getBoundingClientRect();
+        return r.height && r.bottom > innerHeight + 1 ? [e.getAttribute("aria-label") ?? e.textContent] : [];
+      }),
+    }));
+    expect(narrow).toEqual({ pageWidth: 360, below: [] });
+  });
+}

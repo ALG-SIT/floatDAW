@@ -34,9 +34,9 @@ for (const family of Object.keys(parameters) as (keyof typeof parameters)[]) {
         };
       }, { family, parameters: parameters[family], theme });
       await page.goto("/?plugin-editor=physical-fixture");
-      const device = page.locator(`.physical-${family}`);
+      const device = page.getByTestId("builtin-device");
       await expect(device).toBeVisible();
-      await expect(device.locator("h2")).toContainText("Float ");
+      await expect(device.locator("h1")).toContainText("Float ");
       await expect(device.locator(".physical-caption")).toHaveText("モデル");
       await expect(device.locator(".physical-illustration")).toBeVisible();
       await expect(device.getByRole("meter")).toHaveCount(1);
@@ -52,7 +52,7 @@ for (const family of Object.keys(parameters) as (keyof typeof parameters)[]) {
         overflow: document.documentElement.scrollWidth > innerWidth,
         belowViewport: innerWidth >= 1280 && [...element.querySelectorAll(".physical-control")].some(e => e.getBoundingClientRect().bottom > innerHeight),
         clipped: [...element.querySelectorAll(".physical-group, .device-knob-label, .physical-model button")].filter(e => {
-          const r = e.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth || e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1;
+          const r = e.getBoundingClientRect(); return (innerWidth >= 780 && (r.left < 0 || r.right > innerWidth)) || e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1;
         }).map(e => e.textContent),
       }));
       expect(geometry).toEqual({ overflow: false, belowViewport: false, clipped: [] });

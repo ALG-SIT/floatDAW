@@ -33,15 +33,16 @@ for (const width of [390, 1100]) {
       localStorage.setItem("float-daw-language", "en");
     });
     await page.goto("/?plugin-editor=preamp-fixture");
-    const device = page.locator(".device-preamp");
+    const frame = page.getByTestId("builtin-device");
+    const device = frame.locator(".device-preamp");
     await expect(device).toBeVisible();
     await expect(device.locator(".preamp-section")).toHaveCount(3);
-    await expect(device.getByRole("meter")).toHaveCount(0);
-    await expect(device.getByRole("radio", { name: "Analog", exact: true })).toHaveAttribute("aria-checked", "true");
+    await expect(frame.getByRole("meter")).toHaveCount(2);
+    await expect(frame.getByRole("radio", { name: "Analog", exact: true })).toHaveAttribute("aria-checked", "true");
     const drive = device.locator("[data-param='drive_db'] input.knob");
     await drive.focus(); await drive.press("ArrowUp");
     await expect(drive).toHaveValue("9.1");
-    await device.getByRole("radio", { name: "Clean", exact: true }).click();
+    await frame.getByRole("radio", { name: "Clean", exact: true }).click();
     await expect(device).toHaveAttribute("data-mode", "clean");
     await expect(drive).toHaveValue("9.1");
     // Each stage remains within the editor, with readable values rather than
@@ -54,12 +55,11 @@ for (const width of [390, 1100]) {
     }));
     expect(geometry.overflow).toBe(false);
     for (const box of geometry.boxes) { expect(box.x).toBeGreaterThanOrEqual(0); expect(box.right).toBeLessThanOrEqual(width); }
-    if (width === 390) expect(geometry.boxes[1].top).toBeGreaterThanOrEqual(geometry.boxes[0].bottom);
-    else expect(geometry.boxes[1].x).toBeGreaterThanOrEqual(geometry.boxes[0].right);
+    expect(geometry.boxes[1].x).toBeGreaterThanOrEqual(geometry.boxes[0].right);
     const directory = process.env.FLOAT_PREAMP_EVIDENCE ?? testInfo.outputDir;
     await mkdir(directory, { recursive: true });
     await page.screenshot({ path: path.join(directory, `preamp-${width}-clean.png`), fullPage: true });
-    await device.getByRole("radio", { name: "Analog", exact: true }).click();
+    await frame.getByRole("radio", { name: "Analog", exact: true }).click();
     await expect(device).toHaveAttribute("data-mode", "analog");
     await page.screenshot({ path: path.join(directory, `preamp-${width}-analog.png`), fullPage: true });
   });

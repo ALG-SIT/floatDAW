@@ -8,7 +8,6 @@ import {
   DeviceKnob,
   DeviceScreen,
   DeviceSwitch,
-  LevelMeter,
   useKeyGesture,
   useSvgDrag,
 } from "./DeviceControls";
@@ -161,7 +160,7 @@ export function velocityFromKey(offsetY: number, height: number): number {
 
 type Handle = "low" | "root" | "high";
 
-export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
+export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
   const { t } = useI18n();
   const [selected, setSelected] = useState(0);
   const [hovered, setHovered] = useState<{ note: number; velocity: number } | null>(null);
@@ -308,7 +307,7 @@ export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFile
           hint={t("device.sampler.mapHint")}
           footer={<span className="device-readout-chip">{readout}</span>}
         >
-          <svg viewBox={`0 0 ${W} ${BAR_H}`} className="device-svg sampler-range" data-testid="sampler-range" {...drag}>
+          <svg preserveAspectRatio="none" viewBox={`0 0 ${W} ${BAR_H}`} className="device-svg sampler-range" data-testid="sampler-range" {...drag}>
             {zones.map((zone, index) =>
               zone.hasSample && index !== selected ? (
                 <line
@@ -364,7 +363,7 @@ export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFile
           </svg>
 
           <svg
-            viewBox={`0 0 ${W} ${KB_H}`}
+            preserveAspectRatio="none" viewBox={`0 0 ${W} ${KB_H}`}
             className="device-svg sampler-keys"
             data-testid="sampler-keyboard"
             onPointerLeave={() => {
@@ -421,9 +420,9 @@ export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFile
           </svg>
           {!loaded && <p className="sampler-empty">{t("sampler.emptyInstrument")}</p>}
         </DeviceScreen>
-        <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
       </div>
 
+      <div className="sampler-deck"><div className="sampler-deck-content">
       <div className={`sampler-factory ${loaded ? "" : "inviting"}`}>
         <span className="device-sample-label">{t("sampler.factory")}</span>
         {FACTORY_INSTRUMENTS.map((instrument) => (
@@ -500,6 +499,7 @@ export function SamplerDevice({ ctl, meters, instanceId, mediaSlots, canLoadFile
           <DeviceKnob ctl={ctl} id="gain_db" label={t("device.output")} format={(v) => formatDb(v)} size="large" step={0.1} fallback={DEFAULTS.gain_db} />
         </div>
       </div>
+      </div></div>
     </div>
   );
 }
