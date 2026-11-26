@@ -1123,7 +1123,7 @@ test("removing a loop folder from Settings refreshes the current query", async (
   await search.fill("pads");
   await expect(page.getByText("Remaining loop folder result", { exact: true })).toBeVisible();
   await openLoopFolderSettings(page);
-  const folderRows = page.locator(".settings-library-folders .loop-library-folder-row");
+  const folderRows = page.locator("#settings-library-panel .settings-row").filter({ has: page.getByRole("button", { name: "Remove folder", exact: true }) });
   await expect(folderRows).toHaveCount(2);
   await folderRows.filter({ hasText: "remove-me" }).getByRole("button").click();
   await closeSettings(page);

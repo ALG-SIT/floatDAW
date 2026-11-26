@@ -1,3 +1,6 @@
+import { ChevronRight } from "lucide-react";
+import { useContext } from "react";
+import { SettingsFilter, SettingsGroup, SettingsRow, matchesSettings } from "./settings/SettingsRow";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
@@ -280,9 +283,11 @@ export function PluginsSettingsSection({
   }, [catalog?.plugins, searchQuery, formatFilter, roleFilter]);
 
   const scanStatus = catalog?.status;
+  const query = useContext(SettingsFilter);
+  const pathsMatch = matchesSettings(query, t("plugins.vst3Paths"), t("plugins.clapPaths"));
 
   return (
-    <div className="settings-section plugins-settings-section" role="tabpanel" id="settings-plugins-panel">
+    <div className="settings-section plugins-settings-section" role="tabpanel" id="settings-plugins-panel" aria-labelledby="settings-tab-plugins">
       {actionError && (
         <div className="plugins-banner danger" role="alert">
           <Icon name="alert" />
@@ -293,18 +298,13 @@ export function PluginsSettingsSection({
 
       <PluginScanNotice status={scanStatus ?? null} />
       {/* Top action / scan status bar */}
-      <div className="plugins-top-bar">
-        <div className="plugins-scan-info">
+      <SettingsGroup>
+        <SettingsRow label={t("plugins.scan")} description={scanStatus?.phase === "ready" ? t("plugins.statusReady", { count: scanStatus.discovered }) : undefined}>
           {scanStatus && isPluginScanRunning(scanStatus) && (
             <div className="plugins-scanning-indicator">
               <span className="plugins-spinner" />
               <span>{t("plugins.scanning", { count: scanStatus.discovered })}</span>
             </div>
-          )}
-          {scanStatus?.phase === "ready" && (
-            <span className="plugins-status-ready">
-              {t("plugins.statusReady", { count: scanStatus.discovered })}
-            </span>
           )}
           {scanStatus?.phase === "failed" && (
             <div className="plugins-status-failed">
@@ -318,8 +318,6 @@ export function PluginsSettingsSection({
               <span>{t("plugins.statusTimedOut")}</span>
             </div>
           )}
-        </div>
-
         <button
           type="button"
           className="btn-scan-plugins"
@@ -337,8 +335,10 @@ export function PluginsSettingsSection({
             t("plugins.scan")
           )}
         </button>
-      </div>
+        </SettingsRow>
+      </SettingsGroup>
 
+      {!query && <>
       {onInsertPlugin && <p className="track-bulk-hint">{t("trackBulk.instrumentFocus")} {t("trackBulk.effectsSelection")}</p>}
       {/* Search and Filters */}
       <div className="plugins-filters-row">
@@ -503,13 +503,13 @@ export function PluginsSettingsSection({
         )}
       </div>
 
-      {/* Extra Search Paths Section */}
-      <div className="plugins-paths-collapsible">
-        <details className="plugins-paths-details">
-          <summary className="plugins-paths-summary">
-            <strong>{t("plugins.vst3Paths")} &amp; {t("plugins.clapPaths")}</strong>
+      </>}
+      {pathsMatch && <SettingsGroup>
+        <details className="plugins-paths-details" open={query ? true : undefined}>
+          <summary className="plugins-paths-summary settings-row">
+            <strong className="settings-row-copy">{t("plugins.vst3Paths")} &amp; {t("plugins.clapPaths")}</strong>
+            <ChevronRight size={16} aria-hidden="true" />
           </summary>
-
           {/* VST3 Paths */}
           <div className="plugins-path-group">
             <label className="plugins-group-label">{t("plugins.vst3Paths")}</label>
@@ -596,7 +596,7 @@ export function PluginsSettingsSection({
             </div>
           </div>
         </details>
-      </div>
+      </SettingsGroup>}
     </div>
   );
 }

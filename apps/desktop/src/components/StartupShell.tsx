@@ -461,6 +461,7 @@ export function StartupShell({
     <PluginScanNotice status={pluginScanStatus} />
     <StartupHub
       startupState={startupState}
+      pluginScanStatus={pluginScanStatus}
       lastError={lastError}
       recentProjects={recentProjects}
       templates={templates}

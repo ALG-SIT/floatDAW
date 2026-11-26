@@ -67,8 +67,8 @@ describe("StartupHub", () => {
     const onChoose = vi.fn();
     await renderHub({ onChooseProject: onChoose }, "en");
 
-    expect(container.textContent).toContain("Welcome to Float");
-    expect(container.textContent).toContain("New Project");
+    expect(container.textContent).toContain("Start something new");
+    expect(container.textContent).toContain("Empty project");
     expect(container.textContent).toContain("Open Project…");
     expect(container.querySelectorAll(".startup-hub-brand")).toHaveLength(1);
     expect(container.querySelector(".startup-hub-home-brand")).toBeNull();
@@ -95,12 +95,10 @@ describe("StartupHub", () => {
   it("renders in Japanese with localized titles and labels", async () => {
     await renderHub({}, "ja");
 
-    expect(container.textContent).toContain("Float へようこそ");
-    expect(container.textContent).toContain("新規プロジェクト");
+    expect(container.textContent).toContain("新しく始める");
+    expect(container.textContent).toContain("空のプロジェクト");
     expect(container.textContent).toContain("プロジェクトを開く…");
-    expect(container.textContent).toContain("ホーム");
-    expect(container.textContent).toContain("最近の項目");
-    expect(container.textContent).toContain("テンプレート");
+    expect(container.textContent).toContain("最近のプロジェクト");
     expect(container.textContent).toContain("サンプル");
     expect(container.textContent).toContain("設定");
   });
@@ -132,9 +130,8 @@ describe("StartupHub", () => {
     expect(container.textContent).toContain("My Song");
     expect(container.textContent).toContain("Missing Project");
     expect(container.textContent).toContain("Unavailable");
-    expect(container.querySelector(".startup-hub-home-recents-table")).not.toBeNull();
-    expect(container.querySelector(".startup-hub-home-recents-table thead")?.textContent).toContain("Name");
-    expect(container.querySelector(".startup-hub-home-recents-table thead")?.textContent).toContain("Last opened");
+    expect(container.textContent).toContain("/music/my-song.floatproj");
+    expect(container.textContent).toContain("Locate…");
 
     // Click available project to open
     const openRecentBtn = container.querySelector<HTMLButtonElement>(
@@ -200,22 +197,9 @@ describe("StartupHub", () => {
     expect(container.textContent).not.toContain("Beta Beats");
   });
 
-  it("shows useful empty state for Templates with real actions", async () => {
-    const onChoose = vi.fn();
-    await renderHub({ onChooseProject: onChoose, initialTab: "templates" });
-
-    expect(container.textContent).toContain("Project Templates");
-    expect(container.textContent).toContain("No templates configured yet");
-
-    const startBlankBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(".startup-hub-btn-primary"),
-    ).find((b) => b.textContent?.includes("Start Blank Project"));
-
-    expect(startBlankBtn).toBeDefined();
-    await act(async () => {
-      startBlankBtn?.click();
-    });
-    expect(onChoose).toHaveBeenCalledWith({ kind: "new" });
+  it("does not invent templates when the catalog is empty", async () => {
+    await renderHub();
+    expect(container.querySelectorAll(".hub-tile")).toHaveLength(3);
   });
 
   it("renders template items when provided", async () => {
@@ -233,7 +217,7 @@ describe("StartupHub", () => {
     await renderHub({ templates, initialTab: "templates" });
     expect(container.textContent).toContain("Electronic 128 BPM");
     expect(container.textContent).toContain("128 BPM");
-    expect(container.textContent).toContain("4 tracks");
+    expect(container.textContent).toContain("Tracks: 4");
     expect(container.textContent).toContain("Popular");
   });
 
@@ -341,29 +325,9 @@ describe("StartupHub", () => {
     expect(onChoose).toHaveBeenCalledWith({ kind: "open" });
   });
 
-  it("uses ordinary navigation buttons with aria-current without role=tablist", async () => {
-    await renderHub({ initialTab: "home" });
-
-    const nav = container.querySelector(".startup-hub-nav");
-    expect(nav?.getAttribute("role")).toBeNull();
-
-    const homeBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
-    ).find((b) => b.textContent?.includes("Home"));
-    const recentBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
-    ).find((b) => b.textContent?.includes("Recent"));
-
-    expect(homeBtn?.getAttribute("role")).toBeNull();
-    expect(homeBtn?.getAttribute("aria-current")).toBe("page");
-    expect(recentBtn?.getAttribute("aria-current")).toBeNull();
-
-    await act(async () => {
-      recentBtn?.click();
-    });
-
-    expect(homeBtn?.getAttribute("aria-current")).toBeNull();
-    expect(recentBtn?.getAttribute("aria-current")).toBe("page");
+  it("has no sidebar navigation", async () => {
+    await renderHub();
+    expect(container.querySelector("aside, nav")).toBeNull();
   });
 
   it("surfaces visible retryable error when get_app_settings fails", async () => {
@@ -601,7 +565,7 @@ describe("StartupHub", () => {
 
     // In Samples tab in Japanese
     const sampleNavBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
+      container.querySelectorAll<HTMLButtonElement>(".hub-tile"),
     ).find((b) => b.textContent?.includes("サンプル"));
     await act(async () => {
       sampleNavBtn?.click();
@@ -633,10 +597,8 @@ describe("StartupHub", () => {
       initialTab: "templates",
     });
 
-    const createBtn = container.querySelector<HTMLButtonElement>(
-      ".startup-hub-item-card .startup-hub-btn",
-    );
-    expect(createBtn).not.toBeNull();
+    const createBtn = Array.from(container.querySelectorAll<HTMLButtonElement>(".hub-tile")).find(button => button.textContent?.includes("Mixing"));
+    expect(createBtn).toBeDefined();
     await act(async () => {
       createBtn?.click();
     });
@@ -699,7 +661,7 @@ describe("StartupHub", () => {
       initialTab: "templates",
     });
 
-    const cards = container.querySelectorAll(".startup-hub-item-card");
+    const cards = Array.from(container.querySelectorAll(".hub-tile")).slice(1, -2);
     expect(cards.length).toBe(2);
 
     // First card: built-in only -> Built-in included, NOT "1 plugin(s) required"

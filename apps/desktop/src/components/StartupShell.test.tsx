@@ -409,19 +409,9 @@ describe("StartupShell", () => {
 
     await renderShell({ initialTemplates: templates });
 
-    // Navigate to templates tab
-    const navBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
-    ).find((b) => b.textContent?.includes("Templates"));
-    await act(async () => {
-      navBtn?.click();
-    });
-
-    // Find and click create button for template
-    const createBtn = container.querySelector<HTMLButtonElement>(
-      '.startup-hub-item-card .startup-hub-btn',
-    );
-    expect(createBtn).not.toBeNull();
+    const createBtn = Array.from(container.querySelectorAll<HTMLButtonElement>(".hub-tile"))
+      .find(button => button.textContent?.includes("Beat"));
+    expect(createBtn).toBeDefined();
     await act(async () => {
       createBtn?.click();
     });
