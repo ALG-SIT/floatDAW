@@ -1928,4 +1928,10 @@ export const vi: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (gợi ý)",
   "loopE.seconds": "{seconds} giây",
 
+  "drumV5.mute": "Tắt tiếng {pad}",
+  "drumV5.solo": "Phát riêng {pad}",
+  "drumV5.pattern": "Mẫu của rãnh này",
+  "drumV5.bars": "Ô nhịp {first}–{last}",
+  "drumV5.openClip": "Mở đoạn",
+  "drumV5.openFailed": "Không thể mở đoạn MIDI.",
 };

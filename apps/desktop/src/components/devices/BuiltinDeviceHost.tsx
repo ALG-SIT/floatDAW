@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import type { PluginEditorMediaSlot, PluginEditorParameter } from "../../types";
+import type { DrumEditorTrack, PluginEditorMediaSlot, PluginEditorParameter } from "../../types";
 import { EQ_PARAMS, EqDevice } from "./EqDevice";
 import { COMPRESSOR_PARAMS, CompressorDevice, GATE_PARAMS, GateDevice, LIMITER_PARAMS, LimiterDevice } from "./DynamicsDevices";
 import { CHORUS_PARAMS, ChorusDevice, SATURATOR_PARAMS, SaturatorDevice } from "./ToneDevices";
@@ -30,6 +30,7 @@ export interface DeviceProps {
   mediaSlots: readonly (PluginEditorMediaSlot | null)[];
   /** Whether this host may open a file dialog and load an arbitrary path. */
   canLoadFiles: boolean;
+  drumTrack?: DrumEditorTrack;
 }
 
 type DeviceComponent = ComponentType<DeviceProps>;
@@ -98,15 +99,16 @@ export interface BuiltinDeviceHostProps {
    * arbitrary filesystem access; the bundled kit stays available there.
    */
   canLoadFiles?: boolean;
+  drumTrack?: DrumEditorTrack;
 }
 
-export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, device: Device, enabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
+export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, device: Device, enabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false, drumTrack }: BuiltinDeviceHostProps) {
   const ctl = useDeviceController({ parameters, onCommit, onPreview });
   const meters = useEditorMeters(instanceId, meterIntervalMs > 0, meterIntervalMs);
   const instrument = Device === PhysicalDevice || Device === DrumDevice || Device === SamplerDevice || Device === SynthEditorDevice;
   return (
-    <DeviceFrame name={name} enabled={enabled} onClose={onClose} instrument={instrument} meters={meters}>
-      <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} />
+    <DeviceFrame name={name} enabled={enabled} onClose={onClose} instrument={instrument} meters={meters} hasOwnOutputMeter={Device === DrumDevice}>
+      <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} drumTrack={drumTrack} />
     </DeviceFrame>
   );
 }

@@ -1928,4 +1928,10 @@ export const zhHant: Record<MessageKey, string> = {
   "loopE.candidate": "{genre}（候選）",
   "loopE.seconds": "{seconds} 秒",
 
+  "drumV5.mute": "將{pad}靜音",
+  "drumV5.solo": "獨奏{pad}",
+  "drumV5.pattern": "此軌道的節奏型",
+  "drumV5.bars": "第{first}–{last}小節",
+  "drumV5.openClip": "開啟片段",
+  "drumV5.openFailed": "無法開啟 MIDI 片段。",
 };

@@ -1929,4 +1929,10 @@ export const tr: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (aday)",
   "loopE.seconds": "{seconds} sn.",
 
+  "drumV5.mute": "{pad} sesini kapat",
+  "drumV5.solo": "{pad} tek başına çal",
+  "drumV5.pattern": "Bu kanalın deseni",
+  "drumV5.bars": "{first}–{last}. ölçüler",
+  "drumV5.openClip": "Klibi aç",
+  "drumV5.openFailed": "MIDI klibi açılamadı.",
 };

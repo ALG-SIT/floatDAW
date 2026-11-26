@@ -501,6 +501,11 @@ description = "Allow get_plugin_editor_meters within its validated instance scop
 commands.allow = ["get_plugin_editor_meters"]
 
 [[permission]]
+identifier = "allow-focus-drum-midi-clip"
+description = "Focus one MIDI clip on the authorized drum instance’s track."
+commands.allow = ["focus_drum_midi_clip"]
+
+[[permission]]
 identifier = "allow-preview-plugin-editor-parameter"
 description = "Allow preview_plugin_editor_parameter within its validated instance scope."
 commands.allow = ["preview_plugin_editor_parameter"]

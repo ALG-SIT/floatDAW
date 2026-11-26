@@ -1929,4 +1929,10 @@ export const pt: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (candidato)",
   "loopE.seconds": "{seconds} seg.",
 
+  "drumV5.mute": "Silenciar {pad}",
+  "drumV5.solo": "Isolar {pad}",
+  "drumV5.pattern": "Padrão desta faixa",
+  "drumV5.bars": "Compassos {first}–{last}",
+  "drumV5.openClip": "Abrir clipe",
+  "drumV5.openFailed": "Não foi possível abrir o clipe MIDI.",
 };

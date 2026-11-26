@@ -127,6 +127,7 @@
     "allow-close-plugin-editor",
     "allow-get-plugin-editor-state",
     "allow-get-plugin-editor-meters",
+    "allow-focus-drum-midi-clip",
     "allow-transport-register",
     "allow-transport-release",
     "allow-transport-toggle",

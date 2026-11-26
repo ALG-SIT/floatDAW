@@ -1928,4 +1928,10 @@ export const nl: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (kandidaat)",
   "loopE.seconds": "{seconds} sec.",
 
+  "drumV5.mute": "Demp {pad}",
+  "drumV5.solo": "Speel {pad} solo",
+  "drumV5.pattern": "Patroon van dit spoor",
+  "drumV5.bars": "Maten {first}–{last}",
+  "drumV5.openClip": "Clip openen",
+  "drumV5.openFailed": "De MIDI-clip kon niet worden geopend.",
 };

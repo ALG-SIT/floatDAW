@@ -1928,4 +1928,10 @@ export const sv: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (förslag)",
   "loopE.seconds": "{seconds} sek.",
 
+  "drumV5.mute": "Tysta {pad}",
+  "drumV5.solo": "Spela {pad} solo",
+  "drumV5.pattern": "Det här spårets mönster",
+  "drumV5.bars": "Takt {first}–{last}",
+  "drumV5.openClip": "Öppna klipp",
+  "drumV5.openFailed": "MIDI-klippet kunde inte öppnas.",
 };

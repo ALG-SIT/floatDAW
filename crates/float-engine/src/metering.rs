@@ -461,6 +461,29 @@ pub struct InstanceMeterSnapshot {
     pub input_spectrum: Option<MasterSpectrumSnapshot>,
     /// Spectrum leaving the processor, captured only for spectral devices.
     pub output_spectrum: Option<MasterSpectrumSnapshot>,
+    /// Post-fader drum pad and stereo kit peaks, absent on other processors.
+    pub drum_peaks: Option<DrumPeakLevels>,
+}
+
+/// Drained drum peak amplitudes in dBFS, in kit and left/right order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrumPeakLevels {
+    /// One maximum of the two channels per pad, before kit gain.
+    pub pads_db: [f32; float_dsp::DRUM_PAD_COUNT],
+    /// Stereo kit output after master gain.
+    pub output_db: [f32; 2],
+}
+
+impl DrumPeakLevels {
+    pub(crate) fn from_linear(
+        (pads, output): ([f32; float_dsp::DRUM_PAD_COUNT], [f32; 2]),
+    ) -> Self {
+        let db = |peak| amplitude_to_db(f64::from(peak)) as f32;
+        Self {
+            pads_db: pads.map(db),
+            output_db: output.map(db),
+        }
+    }
 }
 
 /// Service-side reader of the gain-reduction peaks drained from a processor.
@@ -592,6 +615,7 @@ impl InstanceMeterTap {
             gain_reduction_db,
             input_spectrum,
             output_spectrum,
+            drum_peaks: None,
         }
     }
 

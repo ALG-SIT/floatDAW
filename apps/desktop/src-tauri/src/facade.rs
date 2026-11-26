@@ -5632,6 +5632,22 @@ pub struct PluginEditorState {
     pub parameters: Vec<PluginEditorParameter>,
     /// ADR-0090: media this instance plays, one entry per pad or zone.
     pub media_slots: Vec<Option<PluginEditorMediaSlot>>,
+    /// Only the owning drum track’s MIDI and the timebase needed to show it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drum_track: Option<DrumEditorTrack>,
+}
+
+/// Read-only MIDI projection scoped to the track containing Float Drums.
+#[derive(Clone, Debug, Serialize)]
+pub struct DrumEditorTrack {
+    /// MIDI clips on the owning track.
+    pub clips: Vec<float_core::Clip>,
+    /// Project markers for the section label.
+    pub markers: Vec<float_core::Marker>,
+    /// Canonical tempo segments.
+    pub tempo_changes: Vec<float_core::TempoSegment>,
+    /// Canonical meter segments.
+    pub meter_segments: Vec<float_core::MeterSegment>,
 }
 
 /// One filled media slot of a sample-playing instrument, as an editor sees it.
@@ -5699,6 +5715,11 @@ pub struct PluginEditorMeters {
     pub gain_reduction_db: Option<f32>,
     /// Pre/post analyzer data for spectral devices.
     pub spectrum: Option<PluginEditorSpectrum>,
+    /// Pad and stereo output levels, present only on live Float Drums.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drum_peaks: Option<float_engine::DrumPeakLevels>,
+    /// Current transport sample, independent of plug-in activity.
+    pub position_sample: u64,
 }
 
 /// Compact pre/post spectrum, rounded to 0.1 dB and truncated at 20 kHz.
@@ -5735,6 +5756,7 @@ impl DesktopFacade {
             .service
             .query_instance_meters(instance)
             .map_err(|e| e.to_string())?;
+        let position_sample = self.service.transport().position();
         let Some(snapshot) = snapshot else {
             return Ok(PluginEditorMeters {
                 instance_id: instance,
@@ -5743,6 +5765,8 @@ impl DesktopFacade {
                 output_peak_db: None,
                 gain_reduction_db: None,
                 spectrum: None,
+                drum_peaks: None,
+                position_sample,
             });
         };
         let spectrum = snapshot
@@ -5761,6 +5785,8 @@ impl DesktopFacade {
             output_peak_db: Some(snapshot.output_peak_db),
             gain_reduction_db: snapshot.gain_reduction_db,
             spectrum,
+            drum_peaks: snapshot.drum_peaks,
+            position_sample,
         })
     }
 
@@ -5953,9 +5979,15 @@ impl DesktopFacade {
             .project()
             .tracks()
             .iter()
-            .flat_map(|track| track.chain())
-            .find(|effect| effect.id() == instance)
+            .find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .find(|effect| effect.id() == instance)
+                    .map(|effect| (track, effect))
+            })
             .ok_or_else(|| "plugin instance not found".to_owned())?;
+        let (track, effect) = effect;
         let mut parameters = Vec::new();
         if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
             if let Some(metadata) = float_core::builtin_effect_parameters(&effect.plugin_id().id) {
@@ -6022,6 +6054,22 @@ impl DesktopFacade {
             sample_rate: snapshot.project().meta().sample_rate(),
             parameters,
             media_slots,
+            drum_track: (effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn
+                && effect.plugin_id().id == "float.drums")
+                .then(|| {
+                    let project = snapshot.project();
+                    DrumEditorTrack {
+                        clips: track
+                            .clips()
+                            .iter()
+                            .filter(|clip| matches!(clip.content, float_core::ClipContent::Midi(_)))
+                            .cloned()
+                            .collect(),
+                        markers: project.markers().to_vec(),
+                        tempo_changes: project.meta().tempo_map().segments().to_vec(),
+                        meter_segments: project.meta().meter_map().segments().to_vec(),
+                    }
+                }),
         })
     }
 

@@ -1581,6 +1581,7 @@ mod tests {
             revision: 7,
             sample_rate: 48_000,
             media_slots: Vec::new(),
+            drum_track: None,
             parameters: vec![PluginEditorParameter {
                 id: if backend == PluginBackendKind::Au {
                     "3".into()

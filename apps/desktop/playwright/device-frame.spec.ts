@@ -26,6 +26,14 @@ for (const [id, params] of Object.entries(parameters)) {
       verticalScroll: [...document.querySelectorAll(".plugin-editor-container, .plugin-editor-container *")].filter(e => ["auto", "scroll"].includes(getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1).map(e => e.className),
     }));
     expect(geometry).toEqual({ outside: [], verticalScroll: [] });
+    if (id === "float.drums") {
+      const gaps = await host.locator(".drum-fader-lane").evaluateAll(lanes => lanes.map(lane => {
+        const fader = lane.querySelector("input")!.getBoundingClientRect();
+        const meter = lane.querySelector(".drum-level-meter")!.getBoundingClientRect();
+        return meter.left - fader.right;
+      }));
+      expect(gaps).toEqual(Array(9).fill(4));
+    }
     // Stretched displays keep round handles round and never cover the plot with the idle note.
     await page.waitForTimeout(100);
     const shapes = await host.evaluate(element => {

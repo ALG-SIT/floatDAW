@@ -1918,4 +1918,10 @@ export const ko: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (후보)",
   "loopE.seconds": "{seconds}초",
 
+  "drumV5.mute": "{pad} 음소거",
+  "drumV5.solo": "{pad} 솔로",
+  "drumV5.pattern": "이 트랙의 패턴",
+  "drumV5.bars": "{first}–{last}마디",
+  "drumV5.openClip": "클립 열기",
+  "drumV5.openFailed": "MIDI 클립을 열 수 없습니다.",
 };

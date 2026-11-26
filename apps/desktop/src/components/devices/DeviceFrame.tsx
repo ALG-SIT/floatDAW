@@ -14,13 +14,14 @@ export function DeviceHeaderControls({ children }: { children: ReactNode }) {
   return slot ? createPortal(children, slot) : children;
 }
 
-export function DeviceFrame({ name, instrument, enabled, meters, onClose, children }: {
+export function DeviceFrame({ name, instrument, enabled, meters, onClose, children, hasOwnOutputMeter = false }: {
   name: string;
   instrument: boolean;
   enabled: boolean;
   meters: DeviceMeters;
   onClose: () => void;
   children: ReactNode;
+  hasOwnOutputMeter?: boolean;
 }) {
   const { t } = useI18n();
   const [slot, setSlot] = useState<HTMLDivElement | null>(null);
@@ -41,10 +42,10 @@ export function DeviceFrame({ name, instrument, enabled, meters, onClose, childr
     </header>
     <div className="device-frame-content" ref={content}>
       <HeaderSlot.Provider value={slot}>{children}</HeaderSlot.Provider>
-      <aside className="device-frame-meters">
+      {!hasOwnOutputMeter && <aside className="device-frame-meters">
         {!instrument && <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />}
         <LevelMeter label={t("device.output")} db={meters.outputDb} holdDb={meters.outputHoldDb} />
-      </aside>
+      </aside>}
     </div>
   </div>;
 }
