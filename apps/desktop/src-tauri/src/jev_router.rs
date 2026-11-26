@@ -781,39 +781,84 @@ fn guard_schema() -> Value {
     })
 }
 
-/// Keep classification bounded without dropping user instructions or
-/// rejecting a request merely because older assistant replies are verbose.
+/// Keep all user instructions and a contiguous suffix of assistant context.
 /// The caller still gives the full conversation to the Partner harness.
 fn routing_history(messages: &[AiChatRole]) -> Option<std::borrow::Cow<'_, [AiChatRole]>> {
+    // Reserve room for Jev's JSON state wrapper (three flags and the conversation key).
+    const HISTORY_BYTES: usize = MAX_ROUTE_CONTEXT_BYTES - 128;
     let sizes = messages
         .iter()
-        .map(|message| {
-            // One byte for the comma (or the final array bracket).
-            serde_json::to_vec(message)
-                .ok()
-                .map(|bytes| bytes.len() + 1)
-        })
+        .map(route_message_bytes)
         .collect::<Option<Vec<_>>>()?;
-    if sizes.iter().sum::<usize>() < MAX_ROUTE_CONTEXT_BYTES {
+    if sizes.iter().sum::<usize>() < HISTORY_BYTES {
         return Some(std::borrow::Cow::Borrowed(messages));
     }
-    let mut remaining = MAX_ROUTE_CONTEXT_BYTES - 1;
+    let mut remaining = HISTORY_BYTES - 1;
     for (message, &size) in messages.iter().zip(&sizes) {
         if message.role == "user" {
             remaining = remaining.checked_sub(size)?;
         }
     }
+    let latest_user = messages
+        .iter()
+        .rposition(|message| message.role == "user")?;
     let mut trimmed = Vec::new();
-    for (message, size) in messages.iter().zip(sizes).rev() {
+    let mut keep_older = true;
+    for (index, (message, size)) in messages.iter().zip(sizes).enumerate().rev() {
         if message.role == "user" {
             trimmed.push(message.clone());
-        } else if size <= remaining {
-            remaining -= size;
-            trimmed.push(message.clone());
+        } else if index < latest_user && keep_older {
+            if size <= remaining {
+                remaining -= size;
+                trimmed.push(message.clone());
+            } else {
+                // A short acceptance ("let's do that") refers to the latest reply.
+                // Never present an older proposal in place of the missing reply.
+                if index + 1 == latest_user
+                    && matches!(message.role.as_str(), "assistant" | "model")
+                {
+                    trimmed.push(truncated_route_reply(message, remaining)?);
+                }
+                keep_older = false;
+            }
         }
     }
     trimmed.reverse();
     Some(std::borrow::Cow::Owned(trimmed))
+}
+
+fn route_message_bytes(message: &AiChatRole) -> Option<usize> {
+    // Count the comma (or closing bracket) and JSON escaping, not just raw text.
+    serde_json::to_vec(message)
+        .ok()
+        .map(|bytes| bytes.len() + 1)
+}
+
+fn truncated_route_reply(message: &AiChatRole, budget: usize) -> Option<AiChatRole> {
+    const MARKER: &str = "\n[Truncated for routing]";
+    let with_prefix = |end| AiChatRole {
+        role: message.role.clone(),
+        content: format!("{}{MARKER}", &message.content[..end]),
+    };
+    let floor_boundary = |mut end| {
+        while !message.content.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    };
+    let mut low = 0;
+    let mut high = message.content.len().min(budget);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if route_message_bytes(&with_prefix(floor_boundary(mid)))? <= budget {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let end = floor_boundary(low);
+    // If not even a prefix fits, ask for clarification rather than routing an orphaned acceptance.
+    (end > 0).then(|| with_prefix(end))
 }
 
 fn conversation_for_provider(messages: &[AiChatRole]) -> Vec<HarnessMessage> {
@@ -1518,21 +1563,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_assistant_history_does_not_block_routing_the_latest_request() {
+    async fn oversized_latest_proposal_is_kept_instead_of_an_older_proposal() {
         let provider = MockRouteProvider::new(Ok(valid_route_args("propose_project_edit")));
-        let mut messages = history();
-        messages[1].content = "old answer ".repeat(16_000);
+        let messages = [
+            ("user", "案を出してください。".into()),
+            ("assistant", "A案にしますか？".into()),
+            ("user", "別案を。".into()),
+            (
+                "assistant",
+                format!("B案：{}", "\"ベース🎸\n".repeat(20_000)),
+            ),
+            ("user", "それでお願いします。".into()),
+        ]
+        .into_iter()
+        .map(|(role, content)| AiChatRole {
+            role: role.into(),
+            content,
+        })
+        .collect::<Vec<_>>();
         let result = route(&provider, &messages, true, None).await;
         assert_eq!(result.mode, ResponseMode::ProposeProjectEdit);
         let captured = provider.captured.lock().unwrap();
-        assert_eq!(
-            captured[0],
-            vec![
-                ("user".into(), messages[0].content.clone()),
-                ("user".into(), messages[2].content.clone()),
-            ]
-        );
-        assert!(messages[1].content.len() > MAX_ROUTE_CONTEXT_BYTES);
+        let routed = &captured[0];
+        assert_eq!(routed.len(), 4);
+        assert_eq!(routed[0], ("user".into(), messages[0].content.clone()));
+        assert_eq!(routed[1], ("user".into(), messages[2].content.clone()));
+        assert!(routed[2].1.contains("B案："));
+        assert!(routed[2].1.contains("[Truncated"));
+        assert_eq!(routed[3], ("user".into(), messages[4].content.clone()));
+        let packed = routing_history(&messages).unwrap();
+        assert!(serde_json::to_vec(packed.as_ref()).unwrap().len() <= MAX_ROUTE_CONTEXT_BYTES);
     }
 
     #[tokio::test]

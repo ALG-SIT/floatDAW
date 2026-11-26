@@ -1504,19 +1504,20 @@ async fn chat_tools_gemini(
     let mut body = json!({
         "systemInstruction":{"parts":[{"text":request.system}]},
         "contents":contents,
-        "tools":[{"functionDeclarations":tools}],
-        "toolConfig":{"functionCallingConfig":{"mode":if request.require_tool {"ANY"} else {"AUTO"}}},
         "generationConfig":{"maxOutputTokens":8192}
     });
+    if !tools.is_empty() {
+        // Unlike ANY, VALIDATED lets streamed turns explain their next action.
+        let mode = match (request.require_tool, streaming) {
+            (true, true) => "VALIDATED",
+            (true, false) => "ANY",
+            (false, _) => "AUTO",
+        };
+        body["tools"] = json!([{"functionDeclarations":tools}]);
+        body["toolConfig"] = json!({"functionCallingConfig":{"mode":mode}});
+    }
     if streaming {
         body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts":true});
-        // ANY constrains Gemini to function calls only, so it cannot say what
-        // it is about to do. VALIDATED keeps calls schema-checked and lets the
-        // response carry that sentence; the harness already handles a reply
-        // without calls (a repair turn before any call, the answer after).
-        if request.require_tool {
-            body["toolConfig"]["functionCallingConfig"]["mode"] = json!("VALIDATED");
-        }
     }
     let started = std::time::Instant::now();
     let mut builder = client.post(url).json(&body);
@@ -2330,6 +2331,13 @@ async fn chat_tools_ollama(
             Some("Ollama response did not complete (done was not true)".to_owned())
         } else if value.get("done_reason").and_then(serde_json::Value::as_str) == Some("length") {
             Some("Ollama stopped at the output length limit".to_owned())
+        } else if request.tools.is_empty()
+            && value
+                .get("done_reason")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|reason| reason != "stop")
+        {
+            Some("Ollama did not stop normally".to_owned())
         } else {
             None
         }

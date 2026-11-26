@@ -513,6 +513,7 @@ struct ScriptedProvider {
     reasoning_requests: Mutex<Vec<bool>>,
     summary_requests: Mutex<Vec<String>>,
     summary_error: bool,
+    summary_incomplete_reason: Option<String>,
     side_effect: Mutex<Option<SideEffect>>,
 }
 
@@ -525,6 +526,7 @@ impl ScriptedProvider {
             reasoning_requests: Mutex::new(Vec::new()),
             summary_requests: Mutex::new(Vec::new()),
             summary_error: false,
+            summary_incomplete_reason: None,
             side_effect: Mutex::new(None),
         }
     }
@@ -553,28 +555,14 @@ impl AiProvider for ScriptedProvider {
         _endpoint: &'a str,
         _model: &'a str,
         _secret: Option<&'a RedactedSecret>,
-        messages: &'a [AiChatRole],
+        _messages: &'a [AiChatRole],
         _system_instruction: Option<&'a str>,
         _schema: Option<Value>,
         _on_text_delta: Option<crate::ai_provider::TextDeltaCallback>,
         _timeout: Duration,
         _allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<crate::ai_provider::AiResponse, String>> {
-        assert!(_schema.is_none() && _on_text_delta.is_none());
-        self.summary_requests
-            .lock()
-            .unwrap()
-            .push(messages[0].content.clone());
-        Box::pin(async {
-            if self.summary_error {
-                return Err("summary failed".into());
-            }
-            Ok(crate::ai_provider::AiResponse {
-                text: "Keep the drums dry".into(),
-                proposed_batch: None,
-                telemetry: None,
-            })
-        })
+        Box::pin(async { Err("plain chat is not used by the Partner harness".into()) })
     }
 
     fn chat_tools<'a>(
@@ -591,6 +579,27 @@ impl AiProvider for ScriptedProvider {
             !allow_loopback_http_for_https,
             "production must not enable mock endpoints"
         );
+        if request.tools.is_empty() {
+            assert!(!request.require_tool && request.on_stream.is_none());
+            assert_eq!(request.system, context::SUMMARY_SYSTEM);
+            let [HarnessMessage::User { content }] = request.messages else {
+                panic!("Expected a single summary prompt");
+            };
+            self.summary_requests.lock().unwrap().push(content.clone());
+            return Box::pin(async {
+                if self.summary_error {
+                    return Err("summary failed".into());
+                }
+                Ok(ToolChatResponse {
+                    text: "Keep the drums dry".into(),
+                    tool_calls: Vec::new(),
+                    provider_echo: None,
+                    telemetry: None,
+                    recovered_from_text: false,
+                    incomplete_reason: self.summary_incomplete_reason.clone(),
+                })
+            });
+        }
         self.system_instructions
             .lock()
             .unwrap()
@@ -1165,6 +1174,71 @@ fn compacts_old_history_and_continues_with_latest_request() {
                 .any(|m| matches!(m, HarnessMessage::User { content } if content == expected))
         );
     }
+}
+
+#[test]
+fn incomplete_summary_with_text_does_not_replace_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut provider = ScriptedProvider::new(vec![finish("unexpected")]);
+    provider.summary_incomplete_reason = Some("Gemini stopped with MAX_TOKENS".into());
+    let messages = [
+        ("user", "Original goal".to_owned()),
+        ("assistant", "old discussion ".repeat(4_000)),
+        ("user", "Continue the mix".to_owned()),
+    ]
+    .into_iter()
+    .map(|(role, content)| AiChatRole {
+        role: role.into(),
+        content,
+    })
+    .collect();
+    let result =
+        run_scripted_messages_with_route(&booted.facade, &provider, messages, read_only_route());
+    assert_eq!(provider.summary_requests.lock().unwrap().len(), 1);
+    assert!(
+        provider.requests.lock().unwrap().is_empty(),
+        "a partial handoff reached the main model"
+    );
+    assert!(result.response.text.contains("context limit was reached"));
+}
+
+#[test]
+fn compaction_retains_measured_input_correction_before_sending() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let first = ToolChatResponse {
+        text: "First answer without a tool call".into(),
+        tool_calls: Vec::new(),
+        provider_echo: None,
+        telemetry: Some(crate::ai_provider::AiGenerationTelemetry {
+            input_tokens: Some(26_000),
+            ..Default::default()
+        }),
+        recovered_from_text: false,
+        incomplete_reason: None,
+    };
+    let provider = ScriptedProvider::new(vec![Ok(first), finish("unexpected second call")]);
+    let messages = [
+        ("user", "Original goal".to_owned()),
+        ("assistant", "old discussion ".repeat(400)),
+        ("user", "Continue the mix".to_owned()),
+    ]
+    .into_iter()
+    .map(|(role, content)| AiChatRole {
+        role: role.into(),
+        content,
+    })
+    .collect();
+    let result =
+        run_scripted_messages_with_route(&booted.facade, &provider, messages, read_only_route());
+    assert_eq!(provider.summary_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        provider.requests.lock().unwrap().len(),
+        1,
+        "the corrected compacted input is still over the limit"
+    );
+    assert!(result.response.text.contains("context limit was reached"));
 }
 
 #[test]

@@ -1112,6 +1112,18 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 .sum::<usize>()
     }
 
+    fn corrected_input_estimate(&self, full_estimate: usize) -> usize {
+        // Apply the net change from the last measured main request, including
+        // elided observations and compacted history, without counting work state twice.
+        self.measured_input
+            .map_or(full_estimate, |(measured, previous)| {
+                measured
+                    .saturating_add(full_estimate)
+                    .saturating_sub(previous)
+                    .max(full_estimate)
+            })
+    }
+
     fn live(&self) -> Result<(), Terminal> {
         if self.cancellation.is_cancelled() {
             return Err(Terminal::Cancelled);
@@ -1201,20 +1213,29 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             }
             let (chunk, remaining) = rest.split_at(end);
             rest = remaining;
-            let request = [context::summary_prompt(&summary, chunk)];
+            let messages = [context::summary_prompt(&summary, chunk)];
+            let request = ToolChatRequest {
+                system: context::SUMMARY_SYSTEM,
+                messages: &messages,
+                tools: &[],
+                require_tool: false,
+                on_stream: None,
+                reasoning: false,
+            };
             self.summary_calls += 1;
             let timeout = (model_request_budget(self.deadline) / 2).min(Duration::from_secs(45));
             let response = tokio::select! {
                 biased;
                 _ = self.cancellation.cancelled() => return Err(Terminal::Cancelled),
-                result = tokio::time::timeout(timeout, self.provider_boundary.chat(
+                result = tokio::time::timeout(timeout, self.provider_boundary.chat_tools(
                     &self.provider, &self.endpoint, &self.model, self.secret.as_ref(),
-                    &request, Some(context::SUMMARY_SYSTEM), None, None, timeout, false,
+                    request, timeout, false,
                 )) => result,
             };
             match response {
                 Ok(Ok(response))
-                    if response.proposed_batch.is_none()
+                    if response.incomplete_reason.is_none()
+                        && response.tool_calls.is_empty()
                         && !response.text.trim().is_empty()
                         && context::estimate_tokens(response.text.trim())
                             <= context::SUMMARY_TOKEN_LIMIT =>
@@ -1257,7 +1278,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             !remove
         });
         self.messages.insert(first, handoff);
-        self.measured_input = None;
         self.trace.event(
             "compact",
             json!({
@@ -1330,22 +1350,13 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             };
             let overhead = fixed + context::conversation_tokens(std::slice::from_ref(&work_state));
             let mut full_estimate = overhead + context::conversation_tokens(&self.messages);
-            // Apply the net change since the measured request, including any
-            // elided observations, rather than counting the work state twice.
-            let mut estimate = self
-                .measured_input
-                .map_or(full_estimate, |(measured, previous)| {
-                    measured
-                        .saturating_add(full_estimate)
-                        .saturating_sub(previous)
-                        .max(full_estimate)
-                });
+            let mut estimate = self.corrected_input_estimate(full_estimate);
             let mut compaction_failed = false;
             if estimate >= self.budget.compact_threshold() {
                 match self.compact_context().await {
                     Ok(true) => {
                         full_estimate = overhead + context::conversation_tokens(&self.messages);
-                        estimate = full_estimate;
+                        estimate = self.corrected_input_estimate(full_estimate);
                     }
                     Ok(false) => {}
                     Err(Terminal::Cancelled) => {

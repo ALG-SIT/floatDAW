@@ -6,7 +6,7 @@
 //! budget pressure the oldest unprotected ones are replaced by a one-line
 //! digest that `read_observation` can expand again.
 
-use crate::ai_provider::{AiChatRole, AiProviderKind};
+use crate::ai_provider::AiProviderKind;
 use crate::ai_tools::HarnessMessage;
 use serde_json::Value;
 
@@ -526,9 +526,8 @@ pub(crate) fn summary_transcript(messages: &[HarnessMessage], old: &[usize]) -> 
     transcript
 }
 
-pub(crate) fn summary_prompt(previous: &str, transcript: &str) -> AiChatRole {
-    AiChatRole {
-        role: "user".into(),
+pub(crate) fn summary_prompt(previous: &str, transcript: &str) -> HarnessMessage {
+    HarnessMessage::User {
         content: format!(
             "Prior handoff (if any):\n{previous}\n\nOlder conversation to summarize:\n{transcript}"
         ),
