@@ -1,7 +1,6 @@
 import type { ClipDetail, TrackDetail } from "./types";
-import { sampleToBeatTick, clipEndSample } from "./renderer";
+import { sampleToBeatTick, clipEndSample, type Viewport } from "./renderer";
 
-type Timebase = Parameters<typeof sampleToBeatTick>[1];
 export interface PianoRegion { clip: ClipDetail; trackName: string; pitchBendRange?: number }
 
 /** Keeps arrangement order across tracks and excludes non-MIDI selections. */
@@ -12,7 +11,7 @@ export function selectedPianoRegions(tracks: (Pick<TrackDetail, "name" | "clips"
 }
 
 /** Song bounds and source offset share the renderer's tempo-map conversion. */
-export function pianoRegionBounds(clip: ClipDetail, timebase: Timebase) {
+export function pianoRegionBounds(clip: ClipDetail, timebase: Viewport) {
   const start = clip.placement.type === "musical" ? clip.placement.start : sampleToBeatTick(clip.placement.start, timebase);
   const end = clip.extent.type === "musical" ? start + clip.extent.len
     : sampleToBeatTick(clipEndSample(clip, timebase), timebase);

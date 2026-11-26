@@ -18,6 +18,7 @@ import "./piano-ux.css";
 import "./plugin-ux.css";
 import "./browser-inspector-ux.css";
 import "./workspace-ux.css";
+import "./workspace-proposals.css";
 import "./scroll-ux.css";
 import "./analysis-panel.css";
 import "./partner-activity.css";

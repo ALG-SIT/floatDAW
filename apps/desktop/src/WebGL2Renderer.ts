@@ -10,6 +10,7 @@ import {
   clipStartSample,
   clipStartTick,
   clipToPixels,
+  CLIP_TITLE_HEIGHT_PX,
   beatTickToSample,
   midiNotePixelRange,
   meterPosition,
@@ -59,7 +60,6 @@ export interface TimelinePalette {
   selectedTint: number;
   rulerFill: string;
   rulerText: string;
-  tempoMarker: string;
 }
 
 const LIGHT_PALETTE: TimelinePalette = {
@@ -74,7 +74,6 @@ const LIGHT_PALETTE: TimelinePalette = {
   selectedTint: 1,
   rulerFill: "#f9f7f4",
   rulerText: "#66625c",
-  tempoMarker: "#86513b",
 };
 
 const DARK_PALETTE: TimelinePalette = {
@@ -89,7 +88,6 @@ const DARK_PALETTE: TimelinePalette = {
   selectedTint: 0.78,
   rulerFill: "#161618",
   rulerText: "#9c9ca4",
-  tempoMarker: "#d4906f",
 };
 
 /** Palette for the theme currently painted on the document. */
@@ -136,25 +134,6 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
   }
 
-  let lastTempoLabelEnd = -Infinity;
-  for (const change of vp.tempoChanges ?? []) {
-    if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
-    const x = sampleToX(change.start_sample, vp);
-    ctx.fillStyle = palette.tempoMarker;
-    ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
-    ctx.font = `${10 * vp.dpr}px monospace`;
-    // Tempo labels sit on their own line below the bar numbers so they never collide.
-    // Skip a label that would be drawn on top of the previous one (changes packed closer than the text is wide).
-    const tempoLabel = `${change.bpm.toFixed(1)} BPM`;
-    const labelLeft = x + 4 * vp.dpr;
-    const labelRight = labelLeft + ctx.measureText(tempoLabel).width;
-    if (labelLeft >= lastTempoLabelEnd && labelRight <= vp.widthPx) {
-      ctx.fillText(tempoLabel, labelLeft, 13 * vp.dpr);
-      lastTempoLabelEnd = labelRight + 4 * vp.dpr;
-    }
-    ctx.font = `${10 * vp.dpr}px monospace`;
-    ctx.fillStyle = palette.rulerText;
-  }
 }
 
 export class WebGL2Renderer implements TimelineRenderer {
@@ -353,10 +332,10 @@ export class WebGL2Renderer implements TimelineRenderer {
               if (note.key > maxKey) maxKey = note.key;
             }
             const span = Math.max(12, maxKey - minKey + 1);
-            const lowKey = (minKey + maxKey) / 2 - span / 2;
+            const highKey = (minKey + maxKey + span - 1) / 2;
             // Reserve a title band (the HTML clip label) so notes never draw under the name.
-            const innerTop = cy + 24 * vp.dpr;
-            const innerH = Math.max(4 * vp.dpr, px.h - 30 * vp.dpr);
+            const innerTop = cy + (5 + CLIP_TITLE_HEIGHT_PX + 3) * vp.dpr;
+            const innerH = Math.max(4 * vp.dpr, px.h - (13 + CLIP_TITLE_HEIGHT_PX) * vp.dpr);
             const rowH = innerH / span;
             const clipStartX = sampleToX(clipStartSample(clip, vp), vp);
             const clipEndX = sampleToX(clipEndSample(clip, vp), vp);
@@ -370,8 +349,9 @@ export class WebGL2Renderer implements TimelineRenderer {
               const x0 = Math.max(px.x, clipStartX, nx);
               const x1 = Math.min(px.x + px.w, clipEndX, nxEnd);
               if (x1 <= x0) continue;
-              const ny = innerTop + (lowKey + span - 1 - note.key) * rowH;
-              this.pushQuad(x0, ny, x1 - x0, Math.max(vp.dpr, rowH - vp.dpr), palette.midiNote, vp);
+              const noteHeight = Math.max(vp.dpr, rowH - vp.dpr);
+              const ny = innerTop + Math.min(innerH - noteHeight, (highKey - note.key) * rowH);
+              this.pushQuad(x0, ny, x1 - x0, noteHeight, palette.midiNote, vp);
             }
           }
         }
