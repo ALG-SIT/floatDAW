@@ -1,7 +1,7 @@
 .dsp-load { position: relative; flex: 0 0 auto; --dsp-tone: #409969; }
 .dsp-load-warn { --dsp-tone: #b58019; }
 .dsp-load-danger { --dsp-tone: var(--danger, #d65854); }
-.status-bar button.dsp-load-trigger { display: flex; align-items: center; gap: 6px; min-height: 0; height: 21px; border: 0; padding: 0 7px; background: var(--surface-3); color: var(--text); font-variant-numeric: tabular-nums; }
+.status-bar button.dsp-load-trigger { display: flex; align-items: center; gap: 6px; min-height: 0; height: 21px; border: 0; padding: 0 7px; background: var(--surface-3); color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .dsp-load-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .dsp-load-value { min-width: 4ch; text-align: right; }
 .dsp-load-mini, .dsp-load-band { position: relative; display: block; overflow: hidden; background: var(--line); border-radius: 5px; }
@@ -11,12 +11,12 @@
 .dsp-load-band i:first-child { opacity: .45; }
 .dsp-load-band b { position: absolute; height: 100%; width: 2px; background: #c98c26; transform: translateX(-1px); }
 .dsp-load-danger .dsp-load-xruns { color: var(--dsp-tone); font-weight: 700; }
-.dsp-load-panel { position: absolute; z-index: 1; inset: auto auto calc(100% + 9px) 0; width: min(320px, 60vw); box-sizing: border-box; padding: 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); color: var(--text); box-shadow: 0 8px 26px #0004; }
+.dsp-load-panel { position: absolute; z-index: 1; inset: auto auto calc(100% + 9px) 0; width: min(320px, 60vw); box-sizing: border-box; padding: 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); color: var(--text-primary); box-shadow: 0 8px 26px #0004; }
 .dsp-load-budget, .dsp-load-times { color: var(--text-secondary); margin-top: 6px; }
 .dsp-load-band { height: 9px; margin-bottom: 3px; }
 .dsp-load-panel dl { margin: 8px 0; }
 .dsp-load-panel dl div { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
 .dsp-load-panel dd { margin: 0; text-align: right; }
 .dsp-load-actions { display: flex; flex-wrap: wrap; gap: 5px; }
-.dsp-load-actions button { min-height: 24px; padding: 2px 7px; font-size: inherit; }
+.dsp-load-actions button { min-height: 24px; padding: 2px 7px; font-size: inherit; border: 1px solid var(--line); border-radius: 5px; }
 @media (max-width: 900px) { .dsp-load-mini { display: none; } }
