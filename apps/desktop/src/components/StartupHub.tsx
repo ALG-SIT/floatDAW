@@ -138,8 +138,7 @@ export function StartupHub({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const prevSettingsRef = useRef<AppSettings | null>(null);
+  const saveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const settingsRequestRef = useRef(0);
 
   // Surface retryable visible error when reading settings fails
@@ -216,7 +215,6 @@ export function StartupHub({
       settingsRequestRef.current += 1;
       setSettingsLoading(false);
       const prev = appSettings;
-      prevSettingsRef.current = prev;
       setAppSettings(next);
       setSettingsBusy(true);
       setSettingsError(null);
@@ -229,6 +227,7 @@ export function StartupHub({
             // Projectless state: audio settings are saved to disk and will be applied upon project open
             setSettingsNotice(t("settings.savedPending"));
           }
+          return true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           setSettingsError(t("settings.applyFailed", { message: msg }));
@@ -240,6 +239,7 @@ export function StartupHub({
               .then((reloaded) => setAppSettings(reloaded))
               .catch(() => {});
           }
+          return false;
         } finally {
           setSettingsBusy(false);
         }
@@ -588,9 +588,7 @@ export function StartupHub({
           onApplyAudio={() => {
             void persistSettings(appSettings, true);
           }}
-          onChangeAi={(ai) => {
-            void persistSettings({ ...appSettings, ai }, false);
-          }}
+          onChangeAi={(ai) => persistSettings({ ...appSettings, ai }, false)}
           onClose={closeSettings}
         />
       )}

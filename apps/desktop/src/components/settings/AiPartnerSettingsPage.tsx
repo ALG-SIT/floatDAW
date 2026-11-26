@@ -138,7 +138,7 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
   </div>;
 }
 
-export function AiPartnerSettingsPage({ ai, initial, onSave, agents, onConnectAgent }: { ai: PartnerAiSettings; initial?: SetupTarget; onSave: (next: PartnerAiSettings) => Promise<boolean> | void; agents?: Partial<Record<AcpAgent, boolean>>; onConnectAgent?: (agent: AcpAgent) => void }) {
+export function AiPartnerSettingsPage({ ai, initial, onSave, agents, onConnectAgent }: { ai: PartnerAiSettings; initial?: SetupTarget; onSave: (next: PartnerAiSettings) => Promise<boolean>; agents?: Partial<Record<AcpAgent, boolean>>; onConnectAgent?: (agent: AcpAgent) => void }) {
   const { t } = useI18n();
   const [editor, setEditor] = useState<NamedAiConnection | null | undefined>(initial === "compatible" ? null : undefined);
   const services = aiServices(ai);

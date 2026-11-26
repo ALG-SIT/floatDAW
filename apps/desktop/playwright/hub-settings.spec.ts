@@ -3,12 +3,18 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { installTauriFixture } from "./tauriFixture";
 
-async function startHub(page: Page) {
+async function startHub(page: Page, providerFixture = false) {
   await installTauriFixture(page);
-  await page.addInitScript(() => {
+  await page.addInitScript(providerFixture => {
     const ipc = (window as Window & { __TAURI_INTERNALS__?: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__!;
     const original = ipc.invoke.bind(ipc);
     ipc.invoke = async (command, args) => {
+      if (providerFixture) {
+        const data = document.documentElement.dataset;
+        if (command === "list_ai_models") return [{ id: "fixture-chat" }];
+        if (command === "save_ai_secret") { data.fixtureKey = "present"; return; }
+        if (command === "delete_ai_secret") { data.fixtureKey = "removed"; return; }
+      }
       const scanStatus = { phase: "ready", scan_id: 1, pass_index: 0, remaining_bundles: null,
         stop_reason: null, catalog_revision: 1, discovered: 0, stage: null, error: null };
       if (command === "get_plugin_scan_status") return scanStatus;
@@ -27,7 +33,7 @@ async function startHub(page: Page) {
       }
       return original(command, args);
     };
-  });
+  }, providerFixture);
   await page.goto("/");
 }
 
@@ -80,3 +86,20 @@ if (evidence) {
     });
   }
 }
+
+
+test("startup saves a tested compatible connection without removing its key", async ({ page }) => {
+  await startHub(page, true);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "AI Partner", exact: true }).click();
+  await page.getByRole("button", { name: /Add compatible endpoint/ }).click();
+  const form = page.getByRole("dialog", { name: "Add compatible endpoint…" });
+  await form.getByRole("textbox", { name: "Name", exact: true }).fill("Studio fixture");
+  await form.getByRole("textbox", { name: /Base URL/ }).fill("https://studio.example/v1");
+  await form.getByLabel("API key (optional)").fill("fixture-only");
+  await form.getByRole("button", { name: "Test connection" }).click();
+  await form.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(form).toBeHidden({ timeout: 3000 });
+  await expect(page.locator("html")).toHaveAttribute("data-fixture-key", "present");
+  await expect(page.getByText("Studio fixture", { exact: true })).toBeVisible();
+});

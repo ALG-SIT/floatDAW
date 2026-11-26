@@ -61,7 +61,7 @@ export interface SettingsModalProps {
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
-  onChangeAi: (ai: AppSettings["ai"]) => Promise<boolean> | void;
+  onChangeAi: (ai: AppSettings["ai"]) => Promise<boolean>;
   onClose: () => void;
   initialTab?: SettingsTab;
   initialAiProvider?: SetupTarget;

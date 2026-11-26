@@ -60,7 +60,7 @@ function renderServerString(language: "en" | "ja", extra?: Partial<React.Compone
         onChangeTheme={() => undefined}
         onChangeAudio={() => undefined}
         onApplyAudio={() => undefined}
-        onChangeAi={() => undefined}
+        onChangeAi={async () => true}
         onClose={() => undefined}
         {...extra}
       />
@@ -227,7 +227,7 @@ describe("SettingsModal", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
@@ -282,7 +282,7 @@ describe("SettingsModal", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
@@ -325,7 +325,7 @@ describe("SettingsModal", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={onChangeAudio}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
@@ -399,7 +399,7 @@ describe("SettingsModal", () => {
             onChangeTheme={onChangeTheme}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
@@ -442,7 +442,7 @@ describe("SettingsModal", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
@@ -473,7 +473,7 @@ describe("SettingsModal", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
@@ -571,7 +571,7 @@ describe("SettingsModal", () => {
             onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
+            onChangeAi={async () => true}
             onClose={() => undefined}
           />
         </I18nProvider>,
