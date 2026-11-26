@@ -269,6 +269,7 @@ pub const METHODS: &[&str] = &[
     "load_factory_instrument",
     "clear_instrument_sample",
     "set_plugin_editor_parameter",
+    "set_plugin_editor_enabled",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
     "start_plugin_scan",
@@ -519,6 +520,7 @@ fn method_params() -> Value {
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     });
     params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
+    params["set_plugin_editor_enabled"] = json!(["instance_id", "enabled", "base_revision"]);
     params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
     params["confirm_destructive"] = json!([
         "batch",
@@ -742,6 +744,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             drop(staged);
             ok(result?)
         }
+        "set_plugin_editor_enabled" => ok(facade.set_plugin_editor_enabled(
+            param(params, "instance_id")?,
+            param(params, "enabled")?,
+            param(params, "base_revision")?,
+        )?),
         "set_plugin_editor_parameters" => ok(facade.set_plugin_editor_parameters(
             param(params, "instance_id")?,
             param(params, "parameters")?,

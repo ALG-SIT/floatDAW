@@ -265,7 +265,9 @@ it("SEND removal dismiss remains quiet through the actual TrackSends action hand
   const strip = Array.from(host.querySelectorAll(".channel-strip")).find(el => el.querySelector(".strip-name")?.textContent === "A")!;
   const before = structuredClone(project), requestsBefore = operationRequests().length;
   vi.mocked(window.confirm).mockReturnValue(false);
-  await click(strip.querySelector(".send-remove-btn")!);
+  const row = strip.querySelector(".mixer-send-row")!;
+  await act(async () => row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  await click(document.body.querySelector(".send-dialog .send-remove-btn")!);
   expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("Target revision: 42"));
   expect(operationRequests().slice(requestsBefore)).toEqual([]);
   expect(project).toEqual(before); expect(history).toHaveLength(0); noErrors();
@@ -332,7 +334,9 @@ it("SEND actual mutation failure keeps the App error while cancellation remains 
   const strip = Array.from(host.querySelectorAll(".channel-strip")).find(el => el.querySelector(".strip-name")?.textContent === "A")!;
   const before = structuredClone(project);
   rejectNext = true;
-  await click(strip.querySelector(".send-remove-btn")!);
+  const row = strip.querySelector(".mixer-send-row")!;
+  await act(async () => row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  await click(document.body.querySelector(".send-dialog .send-remove-btn")!);
   expect(project).toEqual(before); expect(history).toHaveLength(0);
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("Atomic edit refused");
 });

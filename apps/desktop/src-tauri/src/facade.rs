@@ -6104,6 +6104,37 @@ impl DesktopFacade {
         )
     }
 
+    /// Sends the same revision-fenced bypass edit as the mixer for a built-in instance.
+    pub fn set_plugin_editor_enabled(
+        &self,
+        instance: float_core::InstanceId,
+        enabled: bool,
+        base_revision: u64,
+    ) -> Result<PluginEditorState, String> {
+        let before = self.plugin_editor_state(instance)?;
+        if before.plugin_id.backend != float_core::PluginBackendKind::BuiltIn {
+            return Err("not a built-in plugin".to_owned());
+        }
+        self.apply_batch_with_metadata(
+            Batch::new(
+                if enabled {
+                    "Enable plugin"
+                } else {
+                    "Bypass plugin"
+                },
+                vec![Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                    instance,
+                    enabled,
+                })],
+            ),
+            ActionSource::Ui,
+            None,
+            Some(base_revision),
+        )
+        .map_err(|e| e.to_string())?;
+        self.plugin_editor_state(instance)
+    }
+
     /// Applies a preset as one validated, revision-fenced CommandBus transaction.
     pub fn set_plugin_editor_parameters(
         &self,

@@ -2,8 +2,11 @@
 .plugin-editor-body.has-device { min-height: 0; padding: 0; overflow: visible; }
 .device-host.device-frame { flex: 1; min-height: 0; }
 .device-frame-header { display: flex; align-items: center; gap: 8px; min-height: 44px; flex: none; padding: 6px 12px; background: var(--surface-1); border-bottom: 1px solid var(--line); }
-.device-frame-power { display: grid; place-items: center; flex: 0 0 24px; height: 24px; color: var(--accent); border: 1px solid currentColor; border-radius: 50%; }
-.device-frame.bypassed .device-frame-power { color: var(--text-secondary); }
+.device-frame-power { display: grid; place-items: center; flex: 0 0 28px; height: 28px; min-height: 0; padding: 0; background: color-mix(in srgb, var(--accent) 14%, var(--surface-1)); color: var(--accent); border: 1px solid currentColor; border-radius: 50%; }
+.device-frame.bypassed .device-frame-power { color: var(--text-secondary); background: var(--surface-2); border-color: var(--line); }
+.device-frame-power[aria-disabled="true"] { cursor: wait; }
+.device-frame-bypass-badge { white-space: nowrap; font-size: var(--font-2xs); color: var(--warning); border: 1px solid currentColor; border-radius: var(--radius-xs); padding: 2px 6px; }
+.device-frame.bypassed :is(.device-screen, .device-frame-meters, .physical-bench) { opacity: .55; }
 .device-frame-kind { white-space: nowrap; padding: 2px 6px; border: 1px solid var(--line); border-radius: 10px; color: var(--text-secondary); font-size: var(--font-2xs); }
 .device-frame-actions { display: flex; min-width: 0; align-items: center; justify-content: flex-end; margin-left: auto; }
 .device-frame-actions button, .device-frame-more, .device-frame-close { border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--text-primary); min-height: 26px; padding: 2px 8px; }
