@@ -105,17 +105,28 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
       setTested(models.length);
     } catch { setError(true); } finally { setBusy(false); }
   };
+  const [cleanupFailed, setCleanupFailed] = useState(false);
+  const deleteOldKey = async (connection: NamedAiConnection) => {
+    setCleanupFailed(false);
+    try {
+      await invoke("delete_ai_secret", { provider: connection.provider });
+      return true;
+    } catch {
+      setCleanupFailed(true);
+      return false;
+    }
+  };
   const save = async () => {
     setBusy(true); setError(false);
     const changedKey = Boolean(secret.trim());
     const same = sameProvider(provider, editing?.provider);
     try {
+      if (editing && !same && !await deleteOldKey(editing)) return;
       if (changedKey) await invoke("save_ai_secret", { provider, secret: secret.trim(), sessionOnly: false });
       if (!await onSave({ name: name.trim(), provider })) {
         if (changedKey && !same) await invoke("delete_ai_secret", { provider });
         setError(true); return;
       }
-      if (editing && !same) await invoke("delete_ai_secret", { provider: editing.provider }).catch(() => {});
       onClose();
     } catch { setError(true); } finally { setBusy(false); }
   };
@@ -128,8 +139,9 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
       <label>{t("aiP.optionalKey")}<input type="password" autoComplete="off" disabled={busy} value={secret} onChange={event => { setSecret(event.target.value); reset(); }} /></label>
       {tested !== undefined && <small role="status">{t("aiSettings.modelsLoaded", { count: tested })}</small>}
       {error && <small role="alert">{t("aiP.connectionFailed")}</small>}
+      {cleanupFailed && editing && <small role="alert">{t("settings.applyFailed", { message: `${t("aiSettings.deleteSecret")} · ${editing.name}` })}</small>}
       <div className="aiP-actions">
-        {editing && <button type="button" className="secondary" disabled={busy} onClick={async () => { setBusy(true); try { if (await onDelete(editing)) onClose(); else setError(true); } catch { setError(true); } finally { setBusy(false); } }}>{t("aiP.remove")}</button>}
+        {editing && <button type="button" className="secondary" disabled={busy} onClick={async () => { setBusy(true); setError(false); try { if (!await deleteOldKey(editing)) return; if (await onDelete(editing)) onClose(); else setError(true); } catch { setError(true); } finally { setBusy(false); } }}>{t("aiP.remove")}</button>}
         <button type="button" className="secondary" disabled={busy || !valid} onClick={() => void test()}>{t("aiSettings.testConnection")}</button>
         <button type="button" className="secondary" disabled={busy} onClick={onClose}>{t("partner.cancel")}</button>
         <button type="submit" disabled={busy || !valid || !tested}>{t(editing ? "aiP.save" : "aiP.add")}</button>
@@ -175,7 +187,6 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, agents, onConnectAg
       return Boolean(await onSave({ ...ai, connections }));
     }} onDelete={async connection => {
       if (!await onSave({ ...ai, connections: ai.connections?.filter(c => !sameProvider(c.provider, connection.provider)) })) return false;
-      await invoke("delete_ai_secret", { provider: connection.provider });
       return true;
     }} />}
   </div>;
