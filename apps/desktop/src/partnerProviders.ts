@@ -51,7 +51,7 @@ export function withAiProvider(ai: PartnerAiSettings, provider: AiProviderId | n
   if ((ai.provider === "ollama" || ai.provider === "lm_studio") && ai.endpoint && !local_endpoints[ai.provider]) local_endpoints[ai.provider] = ai.endpoint;
   return { ...ai, local_endpoints, provider, endpoint: aiServices(ai).find(item => sameProvider(item.id, provider))?.endpoint ?? null, model: "", partner_reasoning: false };
 }
-export const listModels = (service: AiService, testSecret?: string) => invoke<AiModelInfo[]>("list_ai_models", { provider: service.id, endpoint: service.endpoint, timeoutSeconds: 8, testSecret });
+export const listModels = (service: AiService, options?: { testSecret?: string; retryCredential?: boolean }) => invoke<AiModelInfo[]>("list_ai_models", { provider: service.id, endpoint: service.endpoint, timeoutSeconds: 8, ...options });
 export async function serviceConnected(service: AiService): Promise<boolean> {
   try {
     if (service.id === "chatgpt_plan") {

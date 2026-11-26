@@ -435,6 +435,62 @@ async fn invalid_grant_does_not_delete_a_replaced_refresh_token() {
     );
 }
 
+impl SecretStore for std::sync::Arc<crate::secrets::SessionSecretStore> {
+    fn save_secret(&self, key: &str, value: &str) -> Result<(), String> {
+        self.as_ref().save_secret(key, value)
+    }
+    fn read_secret(&self, key: &str) -> Result<Option<String>, String> {
+        self.as_ref().read_secret(key)
+    }
+    fn delete_secret(&self, key: &str) -> Result<(), String> {
+        self.as_ref().delete_secret(key)
+    }
+}
+
+#[tokio::test]
+async fn invalid_grant_preserves_a_legacy_login_after_bundle_migration() {
+    let config = tempfile::tempdir().unwrap();
+    let raw = std::sync::Arc::new(crate::secrets::SessionSecretStore::new());
+    let store = crate::secrets::bundled_store_for_test(raw.clone(), config.path().into());
+    save_credentials(raw.as_ref(), &credentials()).unwrap();
+    assert_eq!(
+        load_credentials(&store)
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("refresh")
+    );
+    assert!(raw.read_secret(KEY).unwrap().is_none());
+
+    let old_app = raw.clone();
+    let (url, server) = mock_server_before_response(
+        "400 Bad Request",
+        r#"{"error":"invalid_grant"}"#,
+        move || {
+            let mut next = credentials();
+            next.refresh_token = Some("replacement".into());
+            next.access_token = "replacement-access".into();
+            next.expiry = now() + 3600;
+            // Old app publishes a generation without the bundle or cache revision.
+            save_credentials(old_app.as_ref(), &next).unwrap();
+        },
+    )
+    .await;
+    let result = access_token_with(&store, &url, config.path()).await;
+    assert!(server.await.unwrap().contains("refresh_token=refresh"));
+    assert_eq!(result.unwrap().0, "replacement-access");
+    let reopened = crate::secrets::bundled_store_for_test(raw.clone(), config.path().into());
+    assert_eq!(
+        load_credentials(&reopened)
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("replacement")
+    );
+}
+
 #[tokio::test]
 async fn session_lock_excludes_a_separate_process() {
     const CHILD_DIR: &str = "FLOAT_TEST_CHATGPT_SESSION_LOCK_CHILD";

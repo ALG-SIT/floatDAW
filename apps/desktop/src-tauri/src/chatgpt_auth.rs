@@ -50,7 +50,7 @@ struct Registration {
     sub: Option<String>,
     welcome_shown: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Credentials {
     email: Option<String>,
     sub: String,
@@ -621,8 +621,12 @@ async fn sign_in_inner(
         r.host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         save_registration(&r)?;
     }
-    store().retry_failed_reads()?;
-    let old = load_credentials(store())?;
+    let s = store();
+    let old = decode_credentials(
+        s,
+        s.retry_read_secret(KEY)
+            .map_err(|_| "Could not read ChatGPT credentials")?,
+    )?;
     let started_epoch = sign_out_epoch(&config_dir)?;
     drop(guard);
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:1455").await {
@@ -753,8 +757,10 @@ pub async fn sign_out() -> Result<SignOutResult, String> {
     // cannot save credentials after they are erased here.
     bump_sign_out_epoch(&config_dir)?;
     let s = store();
-    s.retry_failed_reads()?;
-    let loaded = load_credentials(s);
+    let loaded = s
+        .retry_read_secret(KEY)
+        .map_err(|_| "Could not read ChatGPT credentials".to_owned())
+        .and_then(|value| decode_credentials(s, value));
     let mut confirmed = matches!(&loaded, Ok(None));
     // A partial local record can still be erased; it cannot be revoked.
     let c = loaded.ok().flatten();
@@ -872,7 +878,7 @@ async fn access_token_with(
                     // Recheck before deleting in case an older process that
                     // does not take the file lock has since replaced the grant.
                     if let Some(latest) = load_credentials_fresh(s)? {
-                        if latest.refresh_token != c.refresh_token {
+                        if latest != c {
                             if plan_allowed(&latest) && latest.expiry > now() {
                                 return Ok(RedactedSecret(latest.access_token));
                             }

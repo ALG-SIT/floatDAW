@@ -3817,7 +3817,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       const latest = appSettingsRef.current;
       if (!latest) return;
       const current = latest.ai ?? DEFAULT_AI;
-      const models = await listModels(service);
+      const models = await listModels(service, { retryCredential: true });
       const model = models.find(model => sameProvider(current.provider, service.id) && model.id === current.model) ?? models[0];
       if (!model) { setAiError(t("partF.noModels")); return; }
       if (!await persistSettings({ ...latest, ai: { ...withAiProvider(current, service.id), endpoint: service.endpoint, model: model.id } }, false, true)) { setAiError(t("aiP.connectionFailed")); return; }

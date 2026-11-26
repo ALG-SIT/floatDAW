@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{LazyLock, Mutex};
 
+#[cfg(any(target_os = "macos", test))]
 #[path = "credential_cache.rs"]
 mod credential_cache;
+#[cfg(any(target_os = "macos", test))]
 use credential_cache::CredentialCache;
 
 /// Where an available credential was resolved from, without exposing its value.
@@ -53,9 +55,9 @@ pub trait SecretStore: Send + Sync {
     fn read_secret_fresh(&self, key: &str) -> Result<Option<String>, String> {
         self.read_secret(key)
     }
-    /// Allows an explicit reconnect or sign-out to retry a declined read.
-    fn retry_failed_reads(&self) -> Result<(), String> {
-        Ok(())
+    /// Reads a credential for an explicit user action.
+    fn retry_read_secret(&self, key: &str) -> Result<Option<String>, String> {
+        self.read_secret(key)
     }
     /// Whether an OAuth session can be stored without Windows-sized chunks.
     fn supports_large_values(&self) -> bool {
@@ -151,13 +153,16 @@ impl SecretStore for KeychainSecretStore {
 
 /// Shared by status, inference and OAuth, including headless entry points.
 pub(crate) fn keychain_store() -> &'static dyn SecretStore {
+    #[cfg(target_os = "macos")]
     static STORE: LazyLock<CredentialCache<KeychainSecretStore>> = LazyLock::new(|| {
         CredentialCache::new(
             KeychainSecretStore::new("floatAIDAW"),
             crate::headless::default_config_dir(),
-            cfg!(target_os = "macos"),
         )
     });
+    #[cfg(not(target_os = "macos"))]
+    static STORE: LazyLock<KeychainSecretStore> =
+        LazyLock::new(|| KeychainSecretStore::new("floatAIDAW"));
     &*STORE
 }
 
@@ -265,6 +270,22 @@ impl AiSecretManager {
         &self,
         provider: &crate::ai_provider::AiProviderKind,
     ) -> Result<Option<String>, String> {
+        self.read_provider_secret(provider, false)
+    }
+
+    /// Retry a declined Keychain read for an explicit connection action.
+    pub(crate) fn retry_provider_secret(
+        &self,
+        provider: &crate::ai_provider::AiProviderKind,
+    ) -> Result<Option<String>, String> {
+        self.read_provider_secret(provider, true)
+    }
+
+    fn read_provider_secret(
+        &self,
+        provider: &crate::ai_provider::AiProviderKind,
+        retry: bool,
+    ) -> Result<Option<String>, String> {
         if *provider == crate::ai_provider::AiProviderKind::ChatgptPlan {
             return Ok(None);
         }
@@ -272,10 +293,12 @@ impl AiSecretManager {
         if let Some(sec) = self.session_store.read_secret(&key)? {
             return Ok(Some(sec));
         }
-        if let Some(secret) = self.keychain_store.read_secret(&key)? {
-            return Ok(Some(secret));
-        }
-        Ok(Self::provider_env(provider))
+        let credential = if retry {
+            self.keychain_store.retry_read_secret(&key)?
+        } else {
+            self.keychain_store.read_secret(&key)?
+        };
+        Ok(credential.or_else(|| Self::provider_env(provider)))
     }
 
     /// Deletes a secret from both stores.
@@ -336,12 +359,12 @@ impl AiSecretManager {
         }
     }
 
-    /// Reads the TypeSafe/Jev credential with the same precedence as answer providers.
+    /// Reads the TypeSafe/Jev credential for an explicit Partner send (not status).
     pub fn read_jev_secret(&self) -> Result<Option<String>, String> {
         if let Some(secret) = self.session_store.read_secret("jev")? {
             return Ok(Some(secret));
         }
-        if let Some(secret) = self.keychain_store.read_secret("jev")? {
+        if let Some(secret) = self.keychain_store.retry_read_secret("jev")? {
             return Ok(Some(secret));
         }
         Ok(Self::development_env("FLOAT_JEV_API_KEY"))
@@ -378,4 +401,12 @@ impl AiSecretManager {
         }
         CredentialSource::Missing
     }
+}
+
+#[cfg(test)]
+pub(crate) fn bundled_store_for_test(
+    raw: impl SecretStore,
+    dir: std::path::PathBuf,
+) -> impl SecretStore {
+    CredentialCache::new(raw, dir)
 }

@@ -11,7 +11,6 @@ type Bundle = HashMap<String, String>;
 pub(super) struct CredentialCache<S> {
     raw: S,
     dir: PathBuf,
-    bundled: bool,
     cache: Mutex<Snapshot>,
 }
 
@@ -19,15 +18,15 @@ pub(super) struct CredentialCache<S> {
 struct Snapshot {
     revision: Option<String>,
     bundle: Option<Result<Bundle, String>>,
-    reads: HashMap<String, Read>,
+    reads: HashMap<String, Option<String>>,
+    legacy_read_error: Option<(String, String)>,
 }
 
 impl<S: SecretStore> CredentialCache<S> {
-    pub(super) fn new(raw: S, dir: PathBuf, bundled: bool) -> Self {
+    pub(super) fn new(raw: S, dir: PathBuf) -> Self {
         Self {
             raw,
             dir,
-            bundled,
             cache: Mutex::default(),
         }
     }
@@ -59,10 +58,12 @@ impl<S: SecretStore> CredentialCache<S> {
             Err(_) => return Err("Could not read credential revision".into()),
         };
         if cache.revision != revision {
-            *cache = Snapshot {
-                revision,
-                ..Snapshot::default()
-            };
+            cache.revision = revision;
+            cache.reads.clear();
+            // Another process writing a credential is not consent to retry a denied read.
+            if cache.bundle.as_ref().is_some_and(Result::is_ok) {
+                cache.bundle = None;
+            }
         }
         f(&mut cache, &revision_path)
     }
@@ -102,111 +103,143 @@ impl<S: SecretStore> CredentialCache<S> {
         Ok(())
     }
 
-    fn read(&self, key: &str, fresh: bool) -> Read {
+    fn read(&self, key: &str, mode: ReadMode) -> Read {
         self.with_snapshot(|cache, path| {
-            // Fresh OAuth reads must not reuse an old value, but must not
-            // repeatedly prompt after a failed read, either.
-            if fresh {
-                if cache.bundle.as_ref().is_some_and(Result::is_ok) {
-                    cache.bundle = None;
+            match mode {
+                ReadMode::Cached => {}
+                ReadMode::Retry => {
+                    if cache.bundle.as_ref().is_some_and(Result::is_err) {
+                        cache.bundle = None;
+                    }
                 }
-                if cache.reads.get(key).is_some_and(Result::is_ok) {
+                ReadMode::Fresh => {
+                    // Preserve refusals on automatic OAuth refresh, but re-read successes.
+                    if let Some((_, error)) = &cache.legacy_read_error {
+                        return Err(error.clone());
+                    }
+                    if cache.bundle.as_ref().is_some_and(Result::is_ok) {
+                        cache.bundle = None;
+                    }
                     cache.reads.remove(key);
                 }
             }
-            if self.bundled
-                && let Some(secret) = self.bundle(cache)?.get(key)
-            {
-                return Ok(Some(secret.clone()));
+            let bundled = self.bundle(cache)?.get(key).cloned();
+            let fresh = mode == ReadMode::Fresh;
+            let retry_denied = mode == ReadMode::Retry
+                && cache
+                    .legacy_read_error
+                    .as_ref()
+                    .is_some_and(|(denied, _)| denied == key);
+            if !fresh && !retry_denied && bundled.is_some() {
+                return Ok(bundled);
             }
             if let Some(result) = cache.reads.get(key) {
-                return result.clone();
+                return Ok(result.clone());
             }
-            let result = self.raw.read_secret(key);
-            cache.reads.insert(key.to_owned(), result.clone());
-            if self.bundled
-                && let Ok(Some(secret)) = &result
+            // A legacy item was refused. Don't walk the remaining old items
+            // during a status sweep, even if a sibling process updates the bundle.
+            if mode != ReadMode::Retry
+                && let Some((_, error)) = &cache.legacy_read_error
             {
-                let mut bundle = self.bundle(cache)?.clone();
-                bundle.insert(key.to_owned(), secret.clone());
-                // The original is still usable if the migration write fails.
-                // Keep the read result in memory and retry on the next launch.
-                if self.save_bundle(cache, path, bundle).is_ok() {
-                    let _ = self.raw.delete_secret(key);
+                return Err(error.clone());
+            }
+            let legacy = match self.raw.read_secret(key) {
+                Ok(legacy) => legacy,
+                Err(error) => {
+                    cache.legacy_read_error = Some((key.to_owned(), error.clone()));
+                    return Err(error);
+                }
+            };
+            if mode == ReadMode::Retry {
+                cache.legacy_read_error = None;
+            }
+            let Some(secret) = legacy else {
+                if bundled.is_none() {
+                    cache.reads.insert(key.to_owned(), None);
+                }
+                return Ok(bundled);
+            };
+
+            // An older app can publish a new OAuth manifest without touching our
+            // bundle or revision. A fresh read must consider it before returning
+            // a bundled session (including the recheck after invalid_grant).
+            let mut bundle = self.bundle(cache)?.clone();
+            bundle.insert(key.to_owned(), secret.clone());
+            match self.save_bundle(cache, path, bundle) {
+                Ok(()) => {
                     cache.reads.remove(key);
+                    let cleanup = self.raw.delete_secret(key);
+                    if fresh {
+                        // Do not rotate or revoke while a stale legacy copy can
+                        // still take precedence over the next bundled session.
+                        cleanup?;
+                    }
+                }
+                Err(error) if fresh => return Err(error),
+                Err(_) => {
+                    // Original item is still usable; don't keep attempting
+                    // migration on passive reads until the next launch.
+                    cache.reads.insert(key.to_owned(), Some(secret.clone()));
                 }
             }
-            result
+            Ok(Some(secret))
         })
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Cached,
+    Retry,
+    Fresh,
+}
+
 impl<S: SecretStore> SecretStore for CredentialCache<S> {
     fn read_secret(&self, key: &str) -> Read {
-        self.read(key, false)
+        self.read(key, ReadMode::Cached)
     }
 
     fn read_secret_fresh(&self, key: &str) -> Read {
-        self.read(key, true)
+        self.read(key, ReadMode::Fresh)
     }
 
-    fn retry_failed_reads(&self) -> Result<(), String> {
-        self.with_snapshot(|cache, _| {
-            if cache.bundle.as_ref().is_some_and(Result::is_err) {
-                cache.bundle = None;
-            }
-            cache.reads.retain(|_, result| result.is_ok());
-            Ok(())
-        })
+    fn retry_read_secret(&self, key: &str) -> Read {
+        self.read(key, ReadMode::Retry)
     }
 
     fn supports_large_values(&self) -> bool {
-        self.bundled
+        true
     }
 
     fn save_secret(&self, key: &str, secret: &str) -> Result<(), String> {
         self.with_snapshot(|cache, path| {
-            if self.bundled {
-                if cache.bundle.as_ref().is_some_and(Result::is_err) {
-                    cache.bundle = None;
-                }
-                let mut bundle = self.bundle(cache)?.clone();
-                bundle.insert(key.to_owned(), secret.to_owned());
-                self.save_bundle(cache, path, bundle)?;
-                cache.reads.remove(key);
-            } else {
-                self.publish_revision(cache, path)?;
-                self.raw.save_secret(key, secret)?;
-                cache
-                    .reads
-                    .insert(key.to_owned(), Ok(Some(secret.to_owned())));
+            if cache.bundle.as_ref().is_some_and(Result::is_err) {
+                cache.bundle = None;
             }
+            let mut bundle = self.bundle(cache)?.clone();
+            bundle.insert(key.to_owned(), secret.to_owned());
+            self.save_bundle(cache, path, bundle)?;
+            cache.reads.remove(key);
             Ok(())
         })
     }
 
     fn delete_secret(&self, key: &str) -> Result<(), String> {
         self.with_snapshot(|cache, path| {
-            if self.bundled {
-                if cache.bundle.as_ref().is_some_and(Result::is_err) {
-                    cache.bundle = None;
-                }
-                let mut bundle = self.bundle(cache)?.clone();
-                // Clear a legacy copy first, or it could be rediscovered
-                // after a successful deletion from the bundle.
-                self.publish_revision(cache, path)?;
-                self.raw.delete_secret(key)?;
-                cache.reads.insert(key.to_owned(), Ok(None));
-                if bundle.remove(key).is_some() {
-                    let json = serde_json::to_string(&bundle)
-                        .map_err(|_| "Could not encode credential bundle")?;
-                    self.raw.save_secret(BUNDLE, &json)?;
-                    cache.bundle = Some(Ok(bundle));
-                }
-            } else {
-                self.publish_revision(cache, path)?;
-                self.raw.delete_secret(key)?;
-                cache.reads.insert(key.to_owned(), Ok(None));
+            if cache.bundle.as_ref().is_some_and(Result::is_err) {
+                cache.bundle = None;
+            }
+            let mut bundle = self.bundle(cache)?.clone();
+            // Clear a legacy copy first, or it could be rediscovered
+            // after a successful deletion from the bundle.
+            self.publish_revision(cache, path)?;
+            self.raw.delete_secret(key)?;
+            cache.reads.insert(key.to_owned(), None);
+            if bundle.remove(key).is_some() {
+                let json = serde_json::to_string(&bundle)
+                    .map_err(|_| "Could not encode credential bundle")?;
+                self.raw.save_secret(BUNDLE, &json)?;
+                cache.bundle = Some(Ok(bundle));
             }
             Ok(())
         })

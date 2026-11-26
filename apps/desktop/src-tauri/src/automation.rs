@@ -579,6 +579,16 @@ fn method_params() -> Value {
     object.insert("download_embedding_model".to_owned(), json!([]));
     object.insert("add_loop_folder".to_owned(), json!(["folder"]));
     object.insert("remove_loop_folder".to_owned(), json!(["folder"]));
+    object.insert(
+        "list_ai_models".to_owned(),
+        json!([
+            "provider",
+            "endpoint?",
+            "timeout_seconds?",
+            "test_secret?",
+            "retry_credential?"
+        ]),
+    );
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
     object.insert(
         "save_jev_secret".to_owned(),
@@ -1368,9 +1378,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let endpoint: Option<String> = param_opt(params, "endpoint")?;
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
             let test_secret: Option<String> = param_opt(params, "test_secret")?;
+            let retry_credential: bool = param_opt(params, "retry_credential")?.unwrap_or(false);
             let redacted = match test_secret {
                 Some(secret) if matches!(provider, crate::ai_provider::AiProviderKind::OpenAiCompatible(_) | crate::ai_provider::AiProviderKind::AnthropicCompatible(_)) => Some(secret),
                 Some(_) => return Err(RpcError::new("Temporary credentials are only allowed for compatible connections")),
+                None if retry_credential => ctx.secrets.retry_provider_secret(&provider)?,
                 None => ctx.secrets.read_secret(&provider)?,
             }.map(crate::secrets::RedactedSecret);
             let boundary = Arc::clone(&ctx.ai_provider);
@@ -1394,7 +1406,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
             let redacted = ctx
                 .secrets
-                .read_secret(&provider)?
+                .retry_provider_secret(&provider)?
                 .map(crate::secrets::RedactedSecret);
             let boundary = Arc::clone(&ctx.ai_provider);
             let models = ctx.block_on_ai(async move {
