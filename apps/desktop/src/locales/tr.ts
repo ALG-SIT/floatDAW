@@ -1695,6 +1695,8 @@ export const tr: Record<MessageKey, string> = {
   "partF.changes": "Değişiklik: {count}",
   "partF.undo": "Birlikte geri al",
   "analysis.stale": "Bu analizden sonra proje değişti. Değerleri güncellemek için yeniden analiz edin.",
+  "anz.unmeasured": "Bu aralık henüz analiz edilmedi.",
+  "anz.analyzeRange": "Bu aralığı analiz et",
   "analysis.empty": "Dışa aktarmadan önce ses yüksekliğini, gerçek tepeyi, ton dengesini, stereo alanını ve kırpmayı kontrol etmek için miksi çevrimdışı işleyin.",
   "analysis.measured": "{from} konumundan itibaren {length} boyunca ölçüldü",
   "analysis.silent": "İşlenen aralık sessiz, bu yüzden ölçülecek bir şey yok. Klip ekleyin veya kanalların sesini açıp yeniden analiz edin.",

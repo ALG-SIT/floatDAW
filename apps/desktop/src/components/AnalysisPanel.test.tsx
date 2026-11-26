@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnalysisPanel, type AnalysisPanelProps } from "./AnalysisPanel";
 import { I18nProvider } from "../i18n";
-import { resetAnalysisForTest } from "../analysisStore";
+import { createAnalysisStore } from "../analysisStore";
 import type { ProjectAnalysisResult } from "../types";
 
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
@@ -41,6 +41,7 @@ function makeResult(overrides: Partial<ProjectAnalysisResult> = {}): ProjectAnal
 }
 
 const baseProps: AnalysisPanelProps = {
+  store: createAnalysisStore(),
   revision: 7,
   loop: { enabled: false, start: 0, end: 0 },
 };
@@ -82,7 +83,7 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   mockInvoke.mockReset();
-  resetAnalysisForTest();
+  baseProps.store = createAnalysisStore();
 });
 
 afterEach(() => {
@@ -93,7 +94,7 @@ afterEach(() => {
 describe("AnalysisPanel", () => {
   it("shows an empty prompt before any analysis and does not call the backend", async () => {
     await render();
-    expect(container.textContent).toContain("Render the mix offline");
+    expect(container.textContent).toContain("This range has not been analyzed yet");
     const controls = container.querySelector(".analysis-controls");
     expect(controls?.lastElementChild?.textContent).toBe("Analyze");
     expect(controls?.firstElementChild?.getAttribute("aria-label")).toBe("Analysis range");
@@ -144,7 +145,7 @@ describe("AnalysisPanel", () => {
       loudness: { ...fixture.analysis.loudness!, true_peak_dbtp: -0.6 },
       diagnostics: { silence: [], clipping: [] },
     } }));
-    await render({ ...baseProps, section: { name: "A3", start: 48_000, end: 144_000 }, onLocate });
+    await render({ ...baseProps, section: { id: "a3", name: "A3", start: 48_000, end: 144_000 }, onLocate });
     await click(button("Section"));
     await click(button("Analyze"));
     expect(mockInvoke).toHaveBeenCalledWith("analyze_project", { range: { start_sample: 48_000, end_sample: 144_000 } });

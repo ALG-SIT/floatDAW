@@ -1329,6 +1329,8 @@ export const it: Record<MessageKey, string> = {
   "partF.changes": "Modifiche: {count}",
   "partF.undo": "Annulla insieme",
   "analysis.stale": "Il progetto è cambiato dopo questa analisi. Analizza di nuovo per aggiornare i valori.",
+  "anz.unmeasured": "Questo intervallo non è ancora stato analizzato.",
+  "anz.analyzeRange": "Analizza questo intervallo",
   "analysis.empty": "Esegui il rendering offline del mix per controllare loudness, true peak, bilanciamento tonale, immagine stereo e clipping prima di esportare.",
   "analysis.measured": "Misurato da {from} per {length}",
   "analysis.silent": "L'intervallo renderizzato è silenzioso, non c'è nulla da misurare. Aggiungi clip o riattiva le tracce e analizza di nuovo.",

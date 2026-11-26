@@ -5,7 +5,10 @@ import { openContextPanel } from "./workspaceHelpers";
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
 test("mix analysis is visual and survives leaving and returning to the tab", async ({ page }, testInfo) => {
-  await installTauriFixture(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installTauriFixture(page, { transport: { playing: false, position_sample: 0,
+    musical: { bar: 1, beat: 1, tick: 0 }, loop_enabled: true, loop_start: 48_000, loop_end: 96_000,
+    metronome_enabled: false, metronome_volume: 0.7 } });
   await page.addInitScript(() => {
     const original = window.__TAURI_INTERNALS__!.invoke;
     let analyses = 0;
@@ -16,7 +19,7 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
         const state = await original("query_state", {}) as { revision: number };
         return {
           revision: state.revision,
-          range: { start_sample: 0, end_sample: 480_000 },
+          range: Reflect.get(args, "range") ?? { start_sample: 0, end_sample: 480_000 },
           project_end_sample: 480_000,
           truncated: false,
           fidelity: { status: "full" },
@@ -46,6 +49,8 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   const range = await controls.locator(".analysis-scope").boundingBox();
   const run = await controls.locator(".analysis-run").boundingBox();
   expect(range?.y).toBe(run?.y);
+  const tabsBox = (await tabs.boundingBox())!;
+  expect(range!.y - tabsBox.y - tabsBox.height).toBe(12);
   expect(range && run && run.x - range.x - range.width).toBeGreaterThanOrEqual(8);
   const meters = await panel.locator("[role=meter]:visible").count();
   expect(meters).toBeGreaterThan(3);
@@ -56,7 +61,21 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
     return { height: bar.getBoundingClientRect().height, matchesGuide: getComputedStyle(bar).backgroundColor === getComputedStyle(guide).backgroundColor };
   }));
   expect(bandPaint.every(bar => bar.height > 12 && !bar.matchesGuide)).toBe(true);
-  await page.screenshot({ path: testInfo.outputPath("analysis-visual.png") });
+  const loop = panel.getByRole("button", { name: "Loop range", exact: true });
+  await loop.click();
+  await expect(loop).toHaveAttribute("aria-pressed", "true");
+  await expect(panel.locator(".analysis-results")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Analyze this range" }).click();
+  await expect(panel.locator(".analysis-result-meta")).toContainText("0:01–0:02");
+  await panel.getByRole("button", { name: "Whole song", exact: true }).click();
+  await expect(panel.locator(".analysis-result-meta")).toContainText("0:00–0:10");
+  await loop.click();
+  await expect(panel.locator(".analysis-result-meta")).toContainText("0:01–0:02");
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await page.screenshot({ path: testInfo.outputPath(`analysis-${theme}.png`) });
+  }
   const box = await panel.boundingBox();
   const scrollWidth = await panel.evaluate((node) => node.scrollWidth - node.clientWidth);
   expect(box).not.toBeNull();
@@ -65,7 +84,7 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   await tabs.getByRole("tab", { name: "History", exact: true }).click();
   await tabs.getByRole("tab", { name: "Analysis", exact: true }).click();
   await expect(panel.locator("[role=meter]:visible")).toHaveCount(meters);
-  expect(await page.evaluate(() => (window as unknown as { __ANALYSES__: () => number }).__ANALYSES__())).toBe(1);
+  expect(await page.evaluate(() => (window as unknown as { __ANALYSES__: () => number }).__ANALYSES__())).toBe(2);
 });
 
 

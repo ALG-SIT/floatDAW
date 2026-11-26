@@ -28,6 +28,7 @@ import { songMap, type SongSection } from "./songMap";
 import { applySectionSelection } from "./sectionSelection";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
+import { createAnalysisStore } from "./analysisStore";
 import { AnalysisPanel } from "./components/AnalysisPanel";
 import { PartnerWorkCandidates } from "./components/PartnerWorkCandidates";
 import EffectParamSlider from "./components/EffectParamSlider";
@@ -3015,6 +3016,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   // One client per project session: a project switch or unmount cancels unsent presses (they never reach the
   // new project and never touch state) and retires the ticket; the next project registers its own.
   const projectSessionKey = ui.project?.project_path ?? "";
+  const analysisStore = useMemo(createAnalysisStore, [projectSessionKey]);
   const transportClient = useRef<TransportToggleClient<TransportAck> | null>(null);
   useEffect(() => {
     const client = new TransportToggleClient<TransportAck>({
@@ -4943,7 +4945,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               { id: "history", label: t("context.tabHistory") }, { id: "analysis", label: t("context.tabAnalysis") },
             ]} />
         </div>
-{contextTab === "analysis" && <AnalysisPanel
+{contextTab === "analysis" && <AnalysisPanel store={analysisStore}
           revision={ui.project?.revision ?? 0}
           onLocate={!isCaptureActive && !ui.project?.recording.recording ? (start, end) => {
             timelineRef.current?.focusRange(start, end);

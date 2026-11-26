@@ -1208,6 +1208,8 @@ export const en = {
   "partF.changes": "Changes: {count}",
   "partF.undo": "Undo together",
   "analysis.stale": "The project changed after this analysis. Analyze again to update the numbers.",
+  "anz.unmeasured": "This range has not been analyzed yet.",
+  "anz.analyzeRange": "Analyze this range",
   "analysis.empty": "Render the mix offline to check loudness, true peak, tonal balance, stereo image and clipping before you export.",
   "analysis.measured": "Measured from {from} for {length}",
   "analysis.silent": "The rendered range is silent, so there is nothing to measure. Add clips or unmute tracks and analyze again.",

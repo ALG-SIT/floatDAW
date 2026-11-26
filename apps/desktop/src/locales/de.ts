@@ -1325,6 +1325,8 @@ export const de: Record<MessageKey, string> = {
   "partF.changes": "Änderungen: {count}",
   "partF.undo": "Gemeinsam rückgängig machen",
   "analysis.stale": "Das Projekt hat sich seit dieser Analyse geändert. Analysiere erneut, um die Werte zu aktualisieren.",
+  "anz.unmeasured": "Dieser Bereich wurde noch nicht analysiert.",
+  "anz.analyzeRange": "Diesen Bereich analysieren",
   "analysis.empty": "Rendere den Mix offline, um vor dem Export Lautheit, True Peak, Klangbalance, Stereobild und Clipping zu prüfen.",
   "analysis.measured": "Gemessen ab {from} über {length}",
   "analysis.silent": "Der gerenderte Bereich ist stumm, es gibt nichts zu messen. Füge Clips hinzu oder hebe Stummschaltungen auf und analysiere erneut.",

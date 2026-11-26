@@ -1325,6 +1325,8 @@ export const fr: Record<MessageKey, string> = {
   "partF.changes": "Modifications : {count}",
   "partF.undo": "Tout annuler ensemble",
   "analysis.stale": "Le projet a changé depuis cette analyse. Analysez à nouveau pour actualiser les valeurs.",
+  "anz.unmeasured": "Cette plage n’a pas encore été analysée.",
+  "anz.analyzeRange": "Analyser cette plage",
   "analysis.empty": "Faites un rendu hors ligne du mix pour vérifier le volume, le true peak, l'équilibre tonal, l'image stéréo et l'écrêtage avant l'export.",
   "analysis.measured": "Mesuré à partir de {from} sur {length}",
   "analysis.silent": "La plage rendue est silencieuse, il n'y a rien à mesurer. Ajoutez des clips ou réactivez des pistes, puis analysez à nouveau.",

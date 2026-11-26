@@ -1350,6 +1350,8 @@ export const nb: Record<MessageKey, string> = {
   "partF.changes": "Endringer: {count}",
   "partF.undo": "Angre samlet",
   "analysis.stale": "Prosjektet er endret etter denne analysen. Analyser på nytt for å oppdatere tallene.",
+  "anz.unmeasured": "Dette området er ikke analysert ennå.",
+  "anz.analyzeRange": "Analyser dette området",
   "analysis.empty": "Render miksen offline for å sjekke lydstyrke, true peak, tonebalanse, stereobilde og clipping før eksport.",
   "analysis.measured": "Målt fra {from} i {length}",
   "analysis.silent": "Det rendrede området er stille, så det er ingenting å måle. Legg til klipp eller slå på sporene igjen, og analyser på nytt.",

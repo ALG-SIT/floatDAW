@@ -1643,6 +1643,8 @@ export const ko: Record<MessageKey, string> = {
   "partF.changes": "변경 {count}건",
   "partF.undo": "함께 실행 취소",
   "analysis.stale": "분석 후 프로젝트가 변경되었습니다. 수치를 갱신하려면 다시 분석하세요.",
+  "anz.unmeasured": "이 범위는 아직 분석하지 않았습니다.",
+  "anz.analyzeRange": "이 범위 분석",
   "analysis.empty": "내보내기 전에 믹스를 오프라인으로 렌더링하여 라우드니스, 트루 피크, 음역 균형, 스테레오 이미지 및 클리핑을 확인합니다.",
   "analysis.measured": "{from}부터 {length} 동안 측정",
   "analysis.silent": "렌더링된 범위에 소리가 없어 측정할 수 없습니다. 클립을 추가하거나 트랙 음소거를 해제한 후 다시 분석하세요.",
