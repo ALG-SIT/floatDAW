@@ -1941,4 +1941,8 @@ export const nb: Record<MessageKey, string> = {
   "loadV5.processing": "Behandlingstid",
   "loadV5.reset": "Nullstill teller",
   "loadV5.buffer": "Endre buffer…",
+  "loadV5.range": "Toneomfang",
+  "loadV5.breath": "Pustekurve",
+  "loadV5.harmonics": "Aktuelle overtoner",
+  "loadV5.estimated": "Anslått tonehøyde",
 };

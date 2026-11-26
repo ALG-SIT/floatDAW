@@ -1979,4 +1979,8 @@ export const ja: Record<MessageKey, string> = {
   "loadV5.processing": "処理時間",
   "loadV5.reset": "回数をリセット",
   "loadV5.buffer": "バッファを変える…",
+  "loadV5.range": "音域",
+  "loadV5.breath": "息のエンベロープ",
+  "loadV5.harmonics": "いまの倍音",
+  "loadV5.estimated": "推定音高",
 };

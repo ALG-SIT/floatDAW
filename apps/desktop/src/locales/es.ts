@@ -1942,4 +1942,8 @@ export const es: Record<MessageKey, string> = {
   "loadV5.processing": "Tiempo de procesamiento",
   "loadV5.reset": "Reiniciar contador",
   "loadV5.buffer": "Cambiar búfer…",
+  "loadV5.range": "Tesitura",
+  "loadV5.breath": "Envolvente de soplo",
+  "loadV5.harmonics": "Armónicos actuales",
+  "loadV5.estimated": "Altura estimada",
 };

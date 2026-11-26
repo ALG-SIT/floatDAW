@@ -708,6 +708,7 @@ export function PluginEditorPage({
             pluginId={state.plugin_id.id}
             instanceId={state.instance_id}
             sampleRate={state.sample_rate}
+            noteRange={state.note_range}
             device={device}
             name={displayName}
             onClose={handleCloseWindow}

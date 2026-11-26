@@ -1941,4 +1941,8 @@ export const fr: Record<MessageKey, string> = {
   "loadV5.processing": "Temps de traitement",
   "loadV5.reset": "Réinitialiser le compteur",
   "loadV5.buffer": "Modifier le tampon…",
+  "loadV5.range": "Étendue",
+  "loadV5.breath": "Enveloppe du souffle",
+  "loadV5.harmonics": "Harmoniques actuelles",
+  "loadV5.estimated": "Hauteur estimée",
 };

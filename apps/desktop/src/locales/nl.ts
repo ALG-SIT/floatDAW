@@ -1940,4 +1940,8 @@ export const nl: Record<MessageKey, string> = {
   "loadV5.processing": "Verwerkingstijd",
   "loadV5.reset": "Teller resetten",
   "loadV5.buffer": "Buffer wijzigen…",
+  "loadV5.range": "Toonbereik",
+  "loadV5.breath": "Ademenvelop",
+  "loadV5.harmonics": "Huidige boventonen",
+  "loadV5.estimated": "Geschatte toonhoogte",
 };

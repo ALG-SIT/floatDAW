@@ -38,7 +38,7 @@ for (const family of Object.keys(parameters) as (keyof typeof parameters)[]) {
       await expect(device).toBeVisible();
       await expect(device.locator("h1")).toContainText("Float ");
       await expect(device.locator(".physical-caption")).toHaveText("モデル");
-      await expect(device.locator(".physical-illustration")).toBeVisible();
+      await expect(device.locator(".physical-insight")).toBeVisible();
       await expect(device.getByRole("meter")).toHaveCount(1);
       for (const p of parameters[family]) await expect(device.locator(`[data-param='${p.id}']`)).toBeVisible();
       const knob = device.locator(`[data-param='${parameters[family][1].id}'] input.knob`);
@@ -46,7 +46,7 @@ for (const family of Object.keys(parameters) as (keyof typeof parameters)[]) {
       await knob.press("ArrowUp");
       await expect.poll(() => page.evaluate(() => (window as unknown as { physicalEdits: unknown[] }).physicalEdits.length)).toBe(1);
       await device.getByRole("radio").nth(1).click();
-      await expect(device.locator(".physical-illustration")).toHaveAttribute("data-model", "1");
+      await expect(device.getByRole("radio").nth(1)).toHaveAttribute("aria-checked", "true");
       await expect.poll(() => page.evaluate(() => (window as unknown as { physicalEdits: unknown[] }).physicalEdits.length)).toBe(2);
       const geometry = await device.evaluate(element => ({
         overflow: document.documentElement.scrollWidth > innerWidth,

@@ -1940,4 +1940,8 @@ export const zhHant: Record<MessageKey, string> = {
   "loadV5.processing": "處理時間",
   "loadV5.reset": "重設計數",
   "loadV5.buffer": "變更緩衝區…",
+  "loadV5.range": "音域",
+  "loadV5.breath": "氣息包絡",
+  "loadV5.harmonics": "目前諧波",
+  "loadV5.estimated": "估計音高",
 };

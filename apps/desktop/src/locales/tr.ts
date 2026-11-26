@@ -1941,4 +1941,8 @@ export const tr: Record<MessageKey, string> = {
   "loadV5.processing": "İşleme süresi",
   "loadV5.reset": "Sayacı sıfırla",
   "loadV5.buffer": "Arabelleği değiştir…",
+  "loadV5.range": "Ses aralığı",
+  "loadV5.breath": "Nefes zarfı",
+  "loadV5.harmonics": "Anlık harmonikler",
+  "loadV5.estimated": "Tahmini perde",
 };

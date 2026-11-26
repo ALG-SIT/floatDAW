@@ -1940,4 +1940,8 @@ export const sv: Record<MessageKey, string> = {
   "loadV5.processing": "Bearbetningstid",
   "loadV5.reset": "Nollställ räknaren",
   "loadV5.buffer": "Ändra buffert…",
+  "loadV5.range": "Tonomfång",
+  "loadV5.breath": "Andningskurva",
+  "loadV5.harmonics": "Aktuella övertoner",
+  "loadV5.estimated": "Uppskattad tonhöjd",
 };

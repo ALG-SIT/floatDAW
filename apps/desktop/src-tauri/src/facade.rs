@@ -5630,6 +5630,8 @@ pub struct PluginEditorState {
     pub sample_rate: u32,
     /// Editable parameters for this instance only.
     pub parameters: Vec<PluginEditorParameter>,
+    /// Inclusive MIDI note bounds of the modelled instrument, when defined.
+    pub note_range: Option<[u8; 2]>,
     /// ADR-0090: media this instance plays, one entry per pad or zone.
     pub media_slots: Vec<Option<PluginEditorMediaSlot>>,
 }
@@ -5746,12 +5748,14 @@ impl DesktopFacade {
             });
         };
         let spectrum = snapshot
-            .input_spectrum
+            .output_spectrum
             .as_ref()
-            .zip(snapshot.output_spectrum.as_ref())
-            .map(|(input, output)| PluginEditorSpectrum {
+            .map(|output| PluginEditorSpectrum {
                 bin_hz: output.bin_hz,
-                input_db: compact_spectrum(input),
+                input_db: snapshot
+                    .input_spectrum
+                    .as_ref()
+                    .map_or_else(Vec::new, compact_spectrum),
                 output_db: compact_spectrum(output),
             });
         Ok(PluginEditorMeters {
@@ -6021,6 +6025,11 @@ impl DesktopFacade {
             revision: snapshot.revision().get(),
             sample_rate: snapshot.project().meta().sample_rate(),
             parameters,
+            note_range: if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
+                float_dsp::physical::note_range(&effect.plugin_id().id)
+            } else {
+                None
+            },
             media_slots,
         })
     }

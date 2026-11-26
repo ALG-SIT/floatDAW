@@ -1,0 +1,32 @@
+.physical-insight { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; padding: 8px; border: 1px solid var(--device-screen-edge); border-radius: 8px; background: var(--device-screen); }
+.physical-insight-cell { display: flex; flex-direction: column; justify-content: space-between; min-width: 0; min-height: 112px; padding: 8px; margin: 0; border: 1px solid var(--device-screen-edge); border-radius: 6px; background: var(--surface-1); }
+.physical-insight-cell figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 5px; font-weight: 650; font-size: var(--font-xs); }
+.physical-insight-cell figcaption span, .physical-insight-partials span { color: var(--text-secondary); font-weight: 400; font-size: var(--font-2xs); }
+.physical-insight-keys { display: flex; gap: 1px; height: 44px; }
+.physical-insight-keys i { flex: 1; background: var(--text-secondary); }
+.physical-insight-keys i[data-outside="true"] { opacity: .28; }
+.physical-insight-keys i[data-active="true"] { background: #d98b52; opacity: 1; box-shadow: 0 0 0 2px #d98b52; z-index: 1; }
+.physical-insight .physical-envelope { margin: 0; width: 100%; color: var(--text-secondary); }
+.physical-insight .physical-envelope svg { height: 64px; width: 100%; }
+.physical-insight-partials { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; text-align: center; }
+.physical-insight-partials > div > div { height: 65px; display: flex; align-items: end; border-bottom: 1px solid var(--line); }
+.physical-insight-partials i { width: 100%; border-radius: 2px 2px 0 0; background: linear-gradient(#e7c35d, #e09a5e); }
+.physical-insight-harmonics[data-live="false"] i { opacity: .3; }
+@media (max-height: 440px) {
+  .device-frame-content:has(.physical-insight) { padding-block: 5px; }
+  .physical-insight { gap: 4px; padding: 4px; }
+  .device-frame .device-physical { gap: 4px; }
+  .physical-insight-cell { min-height: 0; padding: 2px 4px; }
+  .physical-insight-cell figcaption { gap: 0 4px; }
+  .physical-insight .physical-envelope svg { height: 18px; }
+  .physical-insight-partials > div > div, .physical-insight-keys { height: 16px; }
+  .device-frame .physical-controls { flex: 0 0 auto; }
+  .device-frame .physical-group { padding-block: 4px; }
+  .device-frame .physical-control .knob-control .knob-body { width: 30px; height: 30px; }
+  .device-frame .physical-control .device-knob-label { font-size: 10px; }
+}
+@container (max-width: 430px) {
+  .physical-insight { gap: 4px; padding: 4px; }
+  .physical-insight-cell { padding: 5px; }
+  .physical-insight-keys { gap: 0; }
+}

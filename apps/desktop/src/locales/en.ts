@@ -1982,6 +1982,10 @@ export const en = {
   "loadV5.processing": "Processing time",
   "loadV5.reset": "Reset count",
   "loadV5.buffer": "Change buffer…",
+  "loadV5.range": "Note range",
+  "loadV5.breath": "Breath envelope",
+  "loadV5.harmonics": "Current harmonics",
+  "loadV5.estimated": "Estimated pitch",
 } as const;
 
 export type MessageKey = keyof typeof en;

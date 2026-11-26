@@ -1940,4 +1940,8 @@ export const da: Record<MessageKey, string> = {
   "loadV5.processing": "Behandlingstid",
   "loadV5.reset": "Nulstil tæller",
   "loadV5.buffer": "Skift buffer…",
+  "loadV5.range": "Toneomfang",
+  "loadV5.breath": "Åndedrætskurve",
+  "loadV5.harmonics": "Aktuelle overtoner",
+  "loadV5.estimated": "Anslået tonehøjde",
 };

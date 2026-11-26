@@ -1940,4 +1940,8 @@ export const vi: Record<MessageKey, string> = {
   "loadV5.processing": "Thời gian xử lý",
   "loadV5.reset": "Đặt lại bộ đếm",
   "loadV5.buffer": "Đổi bộ đệm…",
+  "loadV5.range": "Âm vực",
+  "loadV5.breath": "Đường bao hơi thở",
+  "loadV5.harmonics": "Họa âm hiện tại",
+  "loadV5.estimated": "Cao độ ước tính",
 };

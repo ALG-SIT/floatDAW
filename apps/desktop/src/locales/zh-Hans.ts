@@ -1941,4 +1941,8 @@ export const zhHans: Record<MessageKey, string> = {
   "loadV5.processing": "处理时间",
   "loadV5.reset": "重置计数",
   "loadV5.buffer": "更改缓冲区…",
+  "loadV5.range": "音域",
+  "loadV5.breath": "气息包络",
+  "loadV5.harmonics": "当前谐波",
+  "loadV5.estimated": "估计音高",
 };

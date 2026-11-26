@@ -1930,4 +1930,8 @@ export const ko: Record<MessageKey, string> = {
   "loadV5.processing": "처리 시간",
   "loadV5.reset": "횟수 초기화",
   "loadV5.buffer": "버퍼 변경…",
+  "loadV5.range": "음역",
+  "loadV5.breath": "호흡 엔벌로프",
+  "loadV5.harmonics": "현재 배음",
+  "loadV5.estimated": "추정 음높이",
 };

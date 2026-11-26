@@ -1931,4 +1931,8 @@ export const de: Record<MessageKey, string> = {
   "loadV5.processing": "Verarbeitungszeit",
   "loadV5.reset": "Zähler zurücksetzen",
   "loadV5.buffer": "Puffer ändern…",
+  "loadV5.range": "Tonumfang",
+  "loadV5.breath": "Atemhüllkurve",
+  "loadV5.harmonics": "Aktuelle Obertöne",
+  "loadV5.estimated": "Geschätzte Tonhöhe",
 };

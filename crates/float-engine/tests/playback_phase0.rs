@@ -6568,6 +6568,14 @@ fn physical_registry_renders_midi_after_project_roundtrip_without_rt_allocations
         assert_eq!(assert_no_alloc::violation_count(), 0);
         assert!(output.iter().all(|sample| sample.is_finite()));
         assert!(peak_of(&output) > 1.0e-6, "{} is silent", registration.id);
+        let meters = graph
+            .instance_meters(InstanceId::from_uuid(Uuid::from_u128(98_002)))
+            .expect("physical instrument has an instance meter");
+        assert!(meters.input_spectrum.is_none());
+        let spectrum = meters
+            .output_spectrum
+            .expect("physical instrument has an output FFT");
+        assert!(spectrum.magnitudes_db.iter().any(|db| *db > -100.0));
         let render_control = |project: &Project| {
             let graph = GraphCompiler::new()
                 .compile(project, &HashMap::new(), 256)
