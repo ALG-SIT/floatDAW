@@ -26,6 +26,22 @@ for (const [id, params] of Object.entries(parameters)) {
       verticalScroll: [...document.querySelectorAll(".plugin-editor-container, .plugin-editor-container *")].filter(e => ["auto", "scroll"].includes(getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1).map(e => e.className),
     }));
     expect(geometry).toEqual({ outside: [], verticalScroll: [] });
+    // Stretched displays keep round handles round and never cover the plot with the idle note.
+    await page.waitForTimeout(100);
+    const shapes = await host.evaluate(element => {
+      const stretched = [...element.querySelectorAll('svg[preserveAspectRatio="none"]')];
+      const ovals = stretched.flatMap(svg => [...svg.querySelectorAll("circle")].flatMap(circle => {
+        const r = circle.getBoundingClientRect();
+        return r.width > 4 && Math.abs(r.width - r.height) > 1.5 ? [`${r.width.toFixed(1)}x${r.height.toFixed(1)}`] : [];
+      }));
+      const idle = element.querySelector(".device-screen-idle")?.getBoundingClientRect();
+      const covered = idle ? stretched.some(svg => {
+        const r = svg.getBoundingClientRect();
+        return idle.left < r.right && idle.right > r.left && idle.top < r.bottom && idle.bottom > r.top;
+      }) : false;
+      return { ovals, covered };
+    });
+    expect(shapes).toEqual({ ovals: [], covered: false });
     await expect(host.locator(".device-frame-header h1")).toBeVisible();
     const stage = host.locator(".device-layout > .device-stage, .device-layout > .device-screen").first();
     if (await stage.count()) {
