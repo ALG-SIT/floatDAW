@@ -190,7 +190,6 @@ fn stale_panel_save_preserves_sections_owned_by_other_writers() {
     let mut requested = AppSettings::default();
     requested.general.language = "ja".into();
     requested.audio.sample_rate = Some(96000);
-    requested.ai.cloud_consent = true;
     update_settings(&path, |current| {
         current.library.loop_folders.push("/loop/library".into());
         current.plugins.disabled.push("vst3:disabled-plugin".into());

@@ -40,9 +40,9 @@ Partnerの対象ピッカーは表示しない。内蔵Partnerと外部エージ
 `floatctl`からも同じ`acp_request`を呼べる。接続IDは応答の`connection`を使う。イベントの取得は`poll`、認証方法は初期化応答の`authMethods`に従う。モデル変更は`set_model`に`config_id`と`value`を渡す。いずれもセッションの`configOptions`にあるモデルの値を使う。権限モードの変更には使えない。
 
 ```bash
-floatctl --project P acp_request '{"request":{"action":"connect","agent":"antigravity","cloud_consent":true}}'
-floatctl --project P acp_request '{"request":{"action":"connect","agent":"opencode","cloud_consent":true}}'
-floatctl --project P acp_request '{"request":{"action":"connect","agent":"codex","cloud_consent":true}}'
+floatctl --project P acp_request '{"request":{"action":"connect","agent":"antigravity"}}'
+floatctl --project P acp_request '{"request":{"action":"connect","agent":"opencode"}}'
+floatctl --project P acp_request '{"request":{"action":"connect","agent":"codex"}}'
 floatctl --project P acp_request '{"request":{"action":"poll","connection":"CONNECTION_ID"}}'
 floatctl --project P acp_request '{"request":{"action":"prompt","connection":"CONNECTION_ID","text":"曲の状態を調べて"}}'
 floatctl --project P acp_request '{"request":{"action":"disconnect","connection":"CONNECTION_ID"}}'

@@ -32,11 +32,9 @@ const settings: AppSettings = {
     endpoint: null,
     model: null,
     timeout_seconds: null,
-    cloud_consent: false,
     jev_enabled: false,
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
-    jev_cloud_consent: false,
     partner_reasoning: false,
   },
 };
@@ -498,7 +496,7 @@ describe("SettingsModal", () => {
     // Gemini always talks to Google's official endpoint, so there is no address to configure.
     expect(html).not.toContain("settings-ai-endpoint");
     expect(html).toContain("settings-ai-secret");
-    expect(html).toContain("Audio, files, and project contents are not sent.");
+    expect(html).not.toContain("Cloud consent");
   });
 
   it("saves the Partner reasoning toggle through onChangeAi", async () => {
@@ -531,6 +529,17 @@ describe("SettingsModal", () => {
     const box = row!.querySelector("input") as HTMLInputElement;
     await act(async () => box.click());
     expect(onChangeAi).toHaveBeenCalledWith(expect.objectContaining({ partner_reasoning: true }));
+  });
+
+  it("shows ChatGPT plan without an endpoint or API secret and does not ask for cloud consent", () => {
+    const html = renderServerString("en", {
+      initialTab: "ai",
+      settings: { ...settings, ai: { ...settings.ai!, provider: "chatgpt_plan" } },
+    });
+    expect(html).toContain("ChatGPT plan");
+    expect(html).not.toContain("Cloud consent");
+    expect(html).not.toContain("settings-ai-endpoint");
+    expect(html).not.toContain("settings-ai-secret");
   });
 
   it("shows an endpoint but no credential for a local Ollama server", () => {

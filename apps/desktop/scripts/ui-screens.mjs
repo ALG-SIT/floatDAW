@@ -55,7 +55,7 @@ const editorState = { instance_id: "syn-k", name: "Float Synth", plugin_id: { ba
 const initScript = ({ project, editorState }) => {
   const cbs = new Map(); let cid = 0;
   const settings = { general: { language: "en", terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] },
-    ai: { provider: "ollama", endpoint: "http://127.0.0.1:11434", model: "llama3", timeout_seconds: null, cloud_consent: false, jev_enabled: false, jev_endpoint: "", jev_model: "", jev_cloud_consent: false } };
+    ai: { provider: "ollama", endpoint: "http://127.0.0.1:11434", model: "llama3", timeout_seconds: null, jev_enabled: false, jev_endpoint: "", jev_model: "" } };
   window.__TAURI_INTERNALS__ = {
     transformCallback(cb) { const id = ++cid; cbs.set(id, cb); return id; }, unregisterCallback(id) { cbs.delete(id); }, convertFileSrc: (p) => `asset://localhost/${p}`,
     async invoke(cmd) {

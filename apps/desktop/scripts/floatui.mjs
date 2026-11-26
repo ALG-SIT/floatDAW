@@ -71,7 +71,7 @@ const MOCK_FIXTURE_SCRIPT = `
     general: { language: "en", terminology_mode: "friendly" },
     audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 },
     library: { loop_folders: [] },
-    ai: { provider: null, endpoint: null, model: null, timeout_seconds: null, cloud_consent: false },
+    ai: { provider: null, endpoint: null, model: null, timeout_seconds: null },
   };
 
   window.__TAURI_INTERNALS__ = {

@@ -9,6 +9,7 @@ export const AI_PROVIDERS = [
   { id: "ollama", name: "Ollama", endpoint: "http://127.0.0.1:11434" },
   { id: "lm_studio", name: "LM Studio", endpoint: "http://127.0.0.1:1234" },
   { id: "gemini", name: "Gemini", endpoint: null },
+  { id: "chatgpt_plan", name: "ChatGPT plan", endpoint: null },
 ] as const satisfies readonly { id: AiProviderId; name: string; endpoint: string | null }[];
 
 export function withAiProvider(ai: PartnerAiSettings, provider: AiProviderId | null): PartnerAiSettings {

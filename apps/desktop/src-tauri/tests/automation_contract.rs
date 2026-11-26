@@ -84,6 +84,21 @@ fn headless_rpc_with_config(
     runtime.shutdown().unwrap();
 }
 
+#[test]
+fn automated_chat_validates_cloud_models_without_saved_consent() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+
+    headless_rpc(|_, ctx| {
+        for provider in ["gemini", "chatgpt_plan"] {
+            // An empty model makes the check deterministic without sending anything.
+            let params = json!({"provider": provider, "model": ""});
+            let error = dispatch(ctx, "chat_ai", &params).unwrap_err();
+            assert_eq!(error.message, "Model ID must be provided", "{provider}");
+        }
+    });
+}
+
 fn headless_single_file_rpc(
     test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
 ) {

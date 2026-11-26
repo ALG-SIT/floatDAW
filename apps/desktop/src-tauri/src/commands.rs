@@ -1209,7 +1209,6 @@ pub async fn refine_ai_draft(
         provider_boundary,
         secrets,
         registry,
-        config_dir,
         parent_draft_id,
         routing,
         feedback.to_owned(),
@@ -1230,7 +1229,6 @@ async fn refine_ai_draft_request(
     provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
     secrets: State<'_, crate::secrets::AiSecretManager>,
     registry: State<'_, crate::ai_provider::AiRequestRegistry>,
-    config_dir: std::path::PathBuf,
     parent_draft_id: Uuid,
     routing: float_core::RefineRouting,
     feedback: String,
@@ -1239,10 +1237,6 @@ async fn refine_ai_draft_request(
     endpoint: Option<String>,
     model: String,
 ) -> Result<RefineAiResult, String> {
-    let settings_path = config_dir.join("settings.json");
-    if provider == crate::ai_provider::AiProviderKind::Gemini {
-        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
-    }
     let secret = secrets
         .read_secret(&provider)?
         .map(crate::secrets::RedactedSecret);
@@ -2245,6 +2239,67 @@ pub async fn report_ui_health(
     // Atomic replace so a reader never sees a half-written file.
     std::fs::rename(&tmp, dir.join("ui-health.json")).map_err(error_string)?;
     Ok(())
+}
+
+/// Opens the fixed ChatGPT usage page in the system browser.
+#[tauri::command]
+pub async fn open_chatgpt_usage() -> Result<(), String> {
+    const URL: &str = "https://chatgpt.com/settings/usage";
+    #[cfg(target_os = "macos")]
+    let mut command = tokio::process::Command::new("/usr/bin/open");
+    #[cfg(target_os = "windows")]
+    let mut command = tokio::process::Command::new("explorer.exe");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = tokio::process::Command::new("xdg-open");
+
+    let status = command
+        .arg(URL)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map_err(|_| "Could not open ChatGPT usage settings".to_owned())?;
+    if cfg!(target_os = "windows") || status.success() {
+        Ok(())
+    } else {
+        Err("Could not open ChatGPT usage settings".into())
+    }
+}
+
+/// Sign in with ChatGPT using the system browser.
+#[tauri::command]
+pub async fn chatgpt_plan_sign_in(
+    reconsent: bool,
+) -> Result<crate::chatgpt_auth::ChatgptPlanStatus, String> {
+    crate::chatgpt_auth::sign_in(reconsent).await
+}
+
+/// Cancel a pending ChatGPT authorization.
+#[tauri::command]
+pub async fn chatgpt_plan_cancel_sign_in() -> Result<(), String> {
+    {
+        crate::chatgpt_auth::cancel_sign_in();
+        Ok(())
+    }
+}
+
+/// Read ChatGPT sign-in and plan permission status.
+#[tauri::command]
+pub async fn chatgpt_plan_status() -> Result<crate::chatgpt_auth::ChatgptPlanStatus, String> {
+    crate::chatgpt_auth::status().await
+}
+
+/// Sign out of ChatGPT plan usage.
+#[tauri::command]
+pub async fn chatgpt_plan_sign_out() -> Result<crate::chatgpt_auth::SignOutResult, String> {
+    crate::chatgpt_auth::sign_out().await
+}
+
+/// Acknowledge the first-use ChatGPT plan notice.
+#[tauri::command]
+pub async fn chatgpt_plan_acknowledge_welcome() -> Result<(), String> {
+    crate::chatgpt_auth::acknowledge_welcome().await
 }
 
 #[tauri::command]
@@ -3526,9 +3581,6 @@ async fn chat_ai_request(
 ) -> Result<ChatAiResult, String> {
     let settings_path = config_dir.join("settings.json");
     let settings = crate::settings::load_settings(&settings_path)?;
-    if provider == crate::ai_provider::AiProviderKind::Gemini {
-        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
-    }
 
     if model.trim().is_empty() {
         return Err("Model ID must be provided".to_string());
@@ -3536,13 +3588,8 @@ async fn chat_ai_request(
 
     let raw_secret = secrets.read_secret(&provider)?;
     let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
-    let jev_secret = if settings.ai.jev_enabled && settings.ai.jev_cloud_consent {
-        secrets
-            .read_jev_secret()?
-            .map(crate::secrets::RedactedSecret)
-    } else {
-        None
-    };
+    let jev_secret =
+        crate::jev_router::resolve_jev_secret(&settings.ai, || secrets.read_jev_secret())?;
     let project = {
         let facade = state.facade.clone();
         run_service_call("chat_ai query_state", move || Ok(facade.query_state().ok())).await?
@@ -3649,7 +3696,6 @@ async fn chat_ai_request(
 
 #[tauri::command]
 pub async fn test_ai_provider(
-    app: tauri::AppHandle,
     provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
     secrets: State<'_, crate::secrets::AiSecretManager>,
     provider: crate::ai_provider::AiProviderKind,
@@ -3657,12 +3703,6 @@ pub async fn test_ai_provider(
     model: Option<String>,
     timeout_seconds: Option<u32>,
 ) -> Result<String, String> {
-    if provider == crate::ai_provider::AiProviderKind::Gemini {
-        let config_dir = crate::config_dir_for_app(&app)?;
-        let settings_path = config_dir.join("settings.json");
-        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
-    }
-
     let raw_secret = secrets.read_secret(&provider)?;
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();

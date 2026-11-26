@@ -166,6 +166,7 @@ impl AiSecretManager {
             crate::ai_provider::AiProviderKind::Ollama => "ollama",
             crate::ai_provider::AiProviderKind::LmStudio => "lm_studio",
             crate::ai_provider::AiProviderKind::Gemini => "gemini",
+            crate::ai_provider::AiProviderKind::ChatgptPlan => "chatgpt_plan",
         }
     }
 
@@ -187,7 +188,8 @@ impl AiSecretManager {
                 Self::development_env("FLOAT_GEMINI_API_KEY")
             }
             crate::ai_provider::AiProviderKind::Ollama
-            | crate::ai_provider::AiProviderKind::LmStudio => None,
+            | crate::ai_provider::AiProviderKind::LmStudio
+            | crate::ai_provider::AiProviderKind::ChatgptPlan => None,
         }
     }
 
@@ -198,6 +200,9 @@ impl AiSecretManager {
         secret: &str,
         session_only: bool,
     ) -> Result<(), String> {
+        if *provider == crate::ai_provider::AiProviderKind::ChatgptPlan {
+            return Err("ChatGPT plan uses Sign in with ChatGPT, not an API key".into());
+        }
         let key = self.provider_key(provider);
         if session_only {
             // Do not report a session-only transition while a durable credential
@@ -216,6 +221,9 @@ impl AiSecretManager {
         &self,
         provider: &crate::ai_provider::AiProviderKind,
     ) -> Result<Option<String>, String> {
+        if *provider == crate::ai_provider::AiProviderKind::ChatgptPlan {
+            return Ok(None);
+        }
         let key = self.provider_key(provider);
         if let Some(sec) = self.session_store.read_secret(key)? {
             return Ok(Some(sec));
@@ -231,6 +239,9 @@ impl AiSecretManager {
         &self,
         provider: &crate::ai_provider::AiProviderKind,
     ) -> Result<(), String> {
+        if *provider == crate::ai_provider::AiProviderKind::ChatgptPlan {
+            return Err("Use ChatGPT plan sign out".into());
+        }
         let key = self.provider_key(provider);
         self.keychain_store.delete_secret(key)?;
         self.session_store.delete_secret(key)?;
@@ -244,6 +255,9 @@ impl AiSecretManager {
 
     /// Reports a provider credential's source without exposing the credential.
     pub fn secret_source(&self, provider: &crate::ai_provider::AiProviderKind) -> CredentialSource {
+        if *provider == crate::ai_provider::AiProviderKind::ChatgptPlan {
+            return CredentialSource::Missing;
+        }
         let key = self.provider_key(provider);
         if self
             .session_store

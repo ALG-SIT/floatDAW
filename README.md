@@ -52,7 +52,7 @@ AI Partnerは、依頼された通常の編集をプロジェクトへ反映し�
 
 Partner画面では、内蔵Partnerと、自分のアカウントのCodex・Claude Agentを切り替えて使える。外部エージェントはACPで接続し、認証と課金をエージェント側で管理する。接続の手順は[ACP Partnerガイド](docs/ai/acp_partner_guide.md)を参照する。
 
-AI Providerはローカルモデルとクラウドモデルに対応し、クラウドへ情報を送る経路では利用者の同意を確認する。制作APIはMCP stdio、認証付きHTTP、`floatctl`から利用できる。操作方法は[共通制作Agentガイド](docs/ai/shared_production_guide.md)と[インストール済みアプリの操作ガイド](docs/installed_agent_guide.md)を参照する。
+AIパートナーはローカルモデルとクラウドモデルに対応する。クラウドのプロバイダを選んで送信すると、依頼と処理に必要な情報がそのプロバイダに送られる。別の送信同意は不要。制作APIはMCP stdio、認証付きHTTP、`floatctl`から利用できる。操作方法は[共通制作Agentガイド](docs/ai/shared_production_guide.md)と[インストール済みアプリの操作ガイド](docs/installed_agent_guide.md)を参照する。
 
 ## 保存と再生
 

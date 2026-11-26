@@ -60,6 +60,7 @@ rubato.workspace = true
 serde.workspace = true
 blake3.workspace = true
 base64 = "0.22"
+ring = "0.17"
 serde_json.workspace = true
 serde_path_to_error = "0.1.20"
 plist = "1.9"
@@ -76,7 +77,7 @@ portable-pty = "0.9"
 rmcp = { version = "1.7.0", features = ["transport-streamable-http-server"] }
 tokio-stream = "0.1"
 uuid.workspace = true
-reqwest = { version = "0.13.4", features = ["json"] }
+reqwest = { version = "0.13.4", features = ["json", "form"] }
 # Private Node.js runtime for ACP adapters when npm is not installed.
 sha2.workspace = true
 flate2 = "1.1"

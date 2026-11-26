@@ -1056,7 +1056,7 @@ test("removing a loop folder from Settings refreshes the current query", async (
       general: { language: "en", terminology_mode: "friendly" },
       audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 },
       library: { loop_folders: ["/audio/loops/remove-me", "/audio/loops/keep"] },
-      ai: { provider: null, endpoint: null, model: null, timeout_seconds: null, cloud_consent: false, jev_enabled: false, jev_endpoint: "https://api.typesafe.ai/v1/systemone", jev_model: "jev-latest", jev_cloud_consent: false },
+      ai: { provider: null, endpoint: null, model: null, timeout_seconds: null, jev_enabled: false, jev_endpoint: "https://api.typesafe.ai/v1/systemone", jev_model: "jev-latest" },
     };
     const removeCalls: string[] = [];
     let refreshCalls = 0;

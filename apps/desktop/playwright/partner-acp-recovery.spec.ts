@@ -109,7 +109,7 @@ test("keeps the ACP composer compact and resumes a conversation after a disconne
 test("keeps the ACP composer compact when the slash command menu is open and supports Antigravity and OpenCode backends", async ({ page }, testInfo) => {
   await installTauriFixture(page, {
     appSettings: {
-      ai: { provider: "ollama", endpoint: "http://127.0.0.1:11434", model: "qwen2.5-coder:14b", timeout_seconds: 120, cloud_consent: false },
+      ai: { provider: "ollama", endpoint: "http://127.0.0.1:11434", model: "qwen2.5-coder:14b", timeout_seconds: 120 },
     },
   });
   await page.addInitScript(() => {

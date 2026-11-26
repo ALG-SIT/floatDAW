@@ -1,6 +1,7 @@
 import { AI_PROVIDERS, withAiProvider, type AiProviderId, type CredentialSource } from "../partnerProviders";
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
+import { ChatgptPlanSettings } from "./ChatgptPlanSettings";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry, PluginCatalogSnapshot } from "../types";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
@@ -118,11 +119,9 @@ export default function SettingsModal({
     endpoint: null,
     model: null,
     timeout_seconds: null,
-    cloud_consent: false,
     jev_enabled: false,
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
-    jev_cloud_consent: false,
     partner_reasoning: false,
   };
   const ai = previewProvider ? withAiProvider(savedAi, previewProvider) : savedAi;
@@ -156,7 +155,7 @@ export default function SettingsModal({
   };
 
   const checkSecret = async (provider: string | null) => {
-    if (!provider) {
+    if (!provider || provider === "chatgpt_plan") {
       setSecretSource("missing");
       return;
     }
@@ -806,8 +805,10 @@ export default function SettingsModal({
                   </div>
                 )}
 
+                {ai.provider === "chatgpt_plan" && <ChatgptPlanSettings />}
+
                 {/* A local Ollama server has no API authentication, so it needs no credential. */}
-                {ai.provider !== "ollama" && (
+                {ai.provider !== "ollama" && ai.provider !== "chatgpt_plan" && (
                 <div className="export-field">
                   <label htmlFor="settings-ai-secret">
                     {ai.provider === "gemini" ? t("aiSettings.apiKey") : t("aiSettings.bearerToken")}
@@ -868,21 +869,6 @@ export default function SettingsModal({
                   )}
                   <small>{t("aiSettings.modelCapabilityCaveat")}</small>
                 </div>
-
-                {ai.provider === "gemini" && (
-                  <div className="export-field">
-                    <label style={{ display: "flex", alignItems: "start", gap: "6px", fontWeight: "normal" }}>
-                      <input
-                        type="checkbox"
-                        checked={ai.cloud_consent}
-                        onChange={(e) => changeAi({ ...ai, cloud_consent: e.target.checked })}
-                      />
-                      <span>
-                        <strong>{t("aiSettings.cloudConsentTitle")}</strong> {t("aiSettings.cloudConsentBody")}
-                      </span>
-                    </label>
-                  </div>
-                )}
 
                 <label className="settings-check-row">
                   <input
@@ -948,17 +934,6 @@ export default function SettingsModal({
                           )}
                         </div>
                       </div>
-                      <label className="settings-check-row">
-                        <input
-                          type="checkbox"
-                          checked={ai.jev_cloud_consent}
-                          onChange={(e) => changeAi({ ...ai, jev_cloud_consent: e.target.checked })}
-                        />
-                        <span>
-                          <strong>{t("aiSettings.cloudConsentTitle")}</strong>
-                          <small>{t("aiSettings.jevCloudConsentBody")}</small>
-                        </span>
-                      </label>
                     </>
                   )}
                 </fieldset>

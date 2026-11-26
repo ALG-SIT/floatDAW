@@ -57,7 +57,7 @@ pub enum RoutePlanKind {
 pub enum RouteSource {
     /// The selected answer provider classified the conversation.
     Llm,
-    /// Jev classified the conversation after explicit cloud consent.
+    /// Jev classified the conversation when enabled and configured.
     Jev,
     /// Classification failed and the app asks for clarification.
     #[default]
@@ -411,7 +411,19 @@ impl RoutePlan {
     }
 }
 
-/// Optional Jev configuration resolved only after explicit cloud consent.
+/// Only look up the Jev credential when the optional router is enabled.
+pub(crate) fn resolve_jev_secret(
+    settings: &crate::settings::AiSettings,
+    read_secret: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<RedactedSecret>, String> {
+    if settings.jev_enabled {
+        read_secret().map(|secret| secret.map(RedactedSecret))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Optional Jev configuration resolved only when enabled and configured.
 pub struct JevConfig<'a> {
     /// System One endpoint.
     pub endpoint: &'a str,
@@ -421,7 +433,7 @@ pub struct JevConfig<'a> {
     pub secret: &'a RedactedSecret,
 }
 
-/// Classifies the complete conversation with consented Jev, then the selected answer provider.
+/// Classifies the complete conversation with optional Jev, then the selected answer provider.
 #[allow(clippy::too_many_arguments)]
 pub async fn route_prompt(
     messages: &[AiChatRole],
@@ -987,7 +999,7 @@ fn validate_jev_endpoint(endpoint: &str) -> Result<(), String> {
 }
 
 /// Selects a child production Skill using the full workflow document and prompt.
-/// Callers must gate this on the user's explicit Jev cloud consent.
+/// Callers must gate this on the Jev enable setting.
 pub(crate) async fn select_production_skill(
     prompt: &str,
     root_skill: &str,
@@ -1314,6 +1326,27 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn jev_enable_setting_alone_controls_credential_lookup() {
+        let mut settings = crate::settings::AiSettings::default();
+        assert!(
+            resolve_jev_secret(&settings, || panic!("Jev is disabled"))
+                .unwrap()
+                .is_none()
+        );
+        settings.jev_enabled = true;
+        assert!(
+            resolve_jev_secret(&settings, || Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_jev_secret(&settings, || Ok(Some("fixture".into())))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -1865,7 +1898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_consent_gated_jev_classification_falls_back_to_selected_provider() {
+    async fn failed_jev_classification_falls_back_to_selected_provider() {
         let provider = MockRouteProvider::new(Ok(valid_route_args("answer_with_project_context")));
         let secret = RedactedSecret("test-only-secret".into());
         let jev = JevConfig {
