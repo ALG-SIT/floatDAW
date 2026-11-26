@@ -1930,6 +1930,10 @@ export const en = {
   "loopE.songKey": "Song key",
   "loopE.candidate": "{genre} (candidate)",
   "loopE.seconds": "{seconds} s",
+  "loopE.search": "Search by words or feel",
+  "loopE.folders": "Loop folders",
+  "loopE.allFolders": "All",
+  "loopE.allAnalyzed": "All {count} analyzed",
 } as const;
 
 export type MessageKey = keyof typeof en;

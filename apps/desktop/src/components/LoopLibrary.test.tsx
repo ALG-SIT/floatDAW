@@ -67,14 +67,31 @@ describe("LoopLibrary", () => {
     expect(container.querySelector(".loop-entry-add")).toBeNull();
   });
 
-  async function openFilters() {
-    const toggle = container.querySelector(".loop-filter-toggle") as HTMLButtonElement;
-    await act(async () => { toggle.click(); });
+  it("switches the visible results by registered folder", async () => {
+    const [first, second] = makeEntries(2);
+    await renderLibrary({ entries: [{ ...first, folder: "/packs/Jazz Kit" }, { ...second, folder: "/packs/Misc" }] });
+    const misc = [...container.querySelectorAll("button")].find(button => button.textContent === "Misc");
+    expect(misc).toBeDefined();
+    await act(async () => { misc!.click(); });
+    expect(misc?.getAttribute("aria-pressed")).toBe("true");
+    expect([...container.querySelectorAll(".loop-entry-name")].map(row => row.textContent)).toEqual([second.name]);
+  });
+
+  async function openFilters(label = "Tempo") {
+    const toggle = container.querySelector<HTMLButtonElement>(`.loop-quick-filters button[aria-label="${label}"]`);
+    expect(toggle).not.toBeNull();
+    await act(async () => { toggle!.click(); });
+  }
+
+  function pressKind(label: string) {
+    const chip = [...container.querySelectorAll<HTMLButtonElement>(".loop-quick-filters button")].find(button => button.textContent === label);
+    expect(chip).toBeDefined();
+    chip!.click();
   }
 
   function pressSegment(groupLabel: string, label: string) {
     const group = container.querySelector(`[role="group"][aria-label="${groupLabel}"]`);
-    const button = [...(group?.querySelectorAll("button") ?? [])].find(item => item.textContent === label) as HTMLButtonElement | undefined;
+    const button = [...(group?.querySelectorAll("button") ?? [])].find(item => item.textContent === label);
     expect(button, `${groupLabel}/${label}`).toBeDefined();
     button!.click();
   }
@@ -151,10 +168,10 @@ describe("LoopLibrary", () => {
 
   it("provides localized structured musical filters without changing the App callback", async () => {
     await renderLibrary({ entries: makeEntries(2) });
-    expect(container.querySelector(".loop-filter-toggle")?.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector('.loop-quick-filters button[aria-label="Tempo"]')?.getAttribute("aria-expanded")).toBe("false");
     await openFilters();
-    expect(container.querySelector('[role="group"][aria-label="Type"]')).not.toBeNull();
     expect(container.querySelector('input[aria-label="Minimum BPM"]')).not.toBeNull();
+    await openFilters("Key");
     expect(container.querySelector('select[aria-label="Key tonic"]')).not.toBeNull();
     expect(container.textContent).not.toMatch(/Musical filters|candidates \(audio embedding\)/);
   });
@@ -163,11 +180,9 @@ describe("LoopLibrary", () => {
     await act(async () => {
       root.render(<I18nProvider initialLanguage="ja"><LoopLibrary entries={makeEntries(1)} query="" playingPreview={null} onPreview={vi.fn()} /></I18nProvider>);
     });
-    await openFilters();
-    expect(container.textContent).toContain("絞り込み");
+    await openFilters("ジャンル");
     expect(container.textContent).toContain("ワンショット");
-    expect(container.textContent).toContain("エレクトロニック");
-    expect(container.querySelector('input[aria-label="最小BPM"]')).not.toBeNull();
+    expect(container.textContent).toContain("エレクトロニック（候補）");
   });
 
   it("validates the BPM range locally and never sends a reversed range", async () => {
@@ -188,24 +203,18 @@ describe("LoopLibrary", () => {
     } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
   });
 
-  it("shows removable chips for active filters while the panel is closed", async () => {
-    vi.useFakeTimers();
-    vi.mocked(invoke).mockResolvedValue({ results: [] });
-    try {
-      await renderLibrary({ entries: makeEntries(2) });
-      await openFilters();
-      await act(async () => { pressSegment("Type", "Loop"); });
-      await act(async () => { pressSegment("Key mode", "Minor"); });
-      await openFilters();
-      const chips = [...container.querySelectorAll(".loop-filter-chips button")].map(chip => chip.textContent);
-      expect(chips).toEqual(["Loop", "Minor"]);
-      expect(container.querySelector(".loop-filter-count")?.textContent).toBe("2");
-      await act(async () => { (container.querySelector('.loop-filter-chips button[aria-label="Remove filter: Loop"]') as HTMLButtonElement).click(); });
-      expect([...container.querySelectorAll(".loop-filter-chips button")].map(chip => chip.textContent)).toEqual(["Minor"]);
-      await act(async () => { (container.querySelector(".loop-filter-clear") as HTMLButtonElement).click(); });
-      expect(container.querySelector(".loop-filter-chips")).toBeNull();
-      expect(container.querySelector(".loop-filter-clear")).toBeNull();
-    } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
+  it("toggles type chips directly and clears structured filters", async () => {
+    await renderLibrary({ entries: makeEntries(2) });
+    await act(async () => { pressKind("Loop"); });
+    expect(container.querySelector('.loop-quick-filters button[aria-pressed="true"]')?.textContent).toBe("Loop");
+    await act(async () => { pressKind("One-shot"); });
+    expect(container.querySelector('.loop-quick-filters button[aria-pressed="true"]')?.textContent).toBe("One-shot");
+    await act(async () => { pressKind("One-shot"); });
+    expect(container.querySelector('.loop-quick-filters button[aria-pressed="true"]')).toBeNull();
+    await openFilters("Key");
+    await act(async () => { pressSegment("Key mode", "Minor"); });
+    await act(async () => { container.querySelector<HTMLButtonElement>(".loop-filter-clear")!.click(); });
+    expect(container.querySelector(".loop-filter-clear")).toBeNull();
   });
 
   it("sends empty-text kind constraints to the backend and renders uncertain metadata", async () => {
@@ -219,15 +228,14 @@ describe("LoopLibrary", () => {
     try {
       const legacySearch = vi.fn();
       await renderLibrary({ entries: makeEntries(2), onSemanticSearch: legacySearch });
-      await openFilters();
-      await act(async () => { pressSegment("Type", "Loop"); });
+      await act(async () => { pressKind("Loop"); });
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
       expect(invoke).toHaveBeenCalledWith("search_loop_library", { query: "", limit: 300, filters: { sample_kind: "loop" } });
       expect(legacySearch).not.toHaveBeenCalled();
       expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
-      // Only known facts are listed; estimates keep their "?" and unknown key is omitted.
+      // Missing values occupy their own slot, and estimates keep their analysis provenance.
       const tokens = [...container.querySelectorAll(".loop-entry-fact")].map(token => token.textContent);
-      expect(tokens).toEqual(["120 BPM?", "Loop?"]);
+      expect(tokens).toEqual(["120 BPM", "—", "Loop", "—"]);
       expect(container.querySelector(".loop-entry-fact.is-type")?.getAttribute("title")).toContain("regular_onsets");
       expect(container.querySelector(".loop-entry-fact.is-stated")).toBeNull();
     } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
@@ -619,10 +627,10 @@ describe("LoopLibrary", () => {
     });
     try {
       await renderLibrary({ entries: makeEntries(2) });
-      await openFilters();
-      await act(async () => { pressSegment("Type", "Loop"); });
+      await act(async () => { pressKind("Loop"); });
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
       expect(container.querySelectorAll(".loop-entry")).toHaveLength(1);
+      await openFilters("Key");
       await act(async () => { pressSegment("Key mode", "Minor"); });
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
       expect(container.querySelector(".loop-library-no-match")).toBeNull();
@@ -644,11 +652,10 @@ describe("LoopLibrary", () => {
     vi.mocked(invoke).mockResolvedValue({ results: [result] });
     try {
       await renderLibrary({ entries: makeEntries(2) });
-      await openFilters();
-      await act(async () => { pressSegment("Type", "Loop"); });
+      await act(async () => { pressKind("Loop"); });
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
       const stated = [...container.querySelectorAll(".loop-entry-fact.is-stated")].map(token => token.textContent);
-      expect(stated).toEqual(["138 BPM", "D minor", "Loop"]);
+      expect(stated).toEqual(["138 BPM", "Dm", "Loop"]);
     } finally { vi.useRealTimers(); vi.mocked(invoke).mockReset(); }
   });
 

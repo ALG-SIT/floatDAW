@@ -1887,5 +1887,9 @@ export const sv: Record<MessageKey, string> = {
   "loopE.songKey": "Låtens tonart",
   "loopE.candidate": "{genre} (förslag)",
   "loopE.seconds": "{seconds} sek.",
+  "loopE.search": "Sök med ord eller känsla",
+  "loopE.folders": "Loopmappar",
+  "loopE.allFolders": "Alla",
+  "loopE.allAnalyzed": "Alla {count} analyserade",
 
 };

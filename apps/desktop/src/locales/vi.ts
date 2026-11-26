@@ -1887,5 +1887,9 @@ export const vi: Record<MessageKey, string> = {
   "loopE.songKey": "Giọng của bài hát",
   "loopE.candidate": "{genre} (gợi ý)",
   "loopE.seconds": "{seconds} giây",
+  "loopE.search": "Tìm theo từ hoặc cảm giác",
+  "loopE.folders": "Thư mục vòng lặp",
+  "loopE.allFolders": "Tất cả",
+  "loopE.allAnalyzed": "Đã phân tích cả {count} mục",
 
 };

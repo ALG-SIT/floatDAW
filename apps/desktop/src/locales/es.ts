@@ -1889,5 +1889,9 @@ export const es: Record<MessageKey, string> = {
   "loopE.songKey": "Tonalidad de la canción",
   "loopE.candidate": "{genre} (candidato)",
   "loopE.seconds": "{seconds} seg.",
+  "loopE.search": "Buscar por palabras o ambiente",
+  "loopE.folders": "Carpetas de bucles",
+  "loopE.allFolders": "Todos",
+  "loopE.allAnalyzed": "{count} analizados en total",
 
 };

@@ -106,8 +106,8 @@ export function loopFacts(t: Translate, metadata?: MusicalMetadata, acoustic?: A
   if (key) {
     const stated = key.source === "filename";
     const tonic = SHORT_KEY_NAMES[key.tonic] ?? "?";
-    const text = key.mode === "major" ? t("loopMeta.keyMajor", { tonic }) : key.mode === "minor" ? t("loopMeta.keyMinor", { tonic }) : `${tonic} ${key.mode}`;
-    facts.push({ kind: "key", text: stated ? text : `${text}?`, stated, title: metadata!.key_basis });
+    const text = key.mode === "major" ? tonic : key.mode === "minor" ? `${tonic}m` : `${tonic} ${key.mode}`;
+    facts.push({ kind: "key", text: stated ? text : `${text}?`, stated, title: `${key.mode === "major" ? t("loopMeta.keyMajor", { tonic }) : key.mode === "minor" ? t("loopMeta.keyMinor", { tonic }) : text} · ${metadata!.key_basis}` });
   }
   const kind = metadata?.sample_kind;
   if (kind && kind.value !== "unknown") {

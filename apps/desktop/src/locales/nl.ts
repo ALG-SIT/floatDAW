@@ -1887,5 +1887,9 @@ export const nl: Record<MessageKey, string> = {
   "loopE.songKey": "Toonsoort van het nummer",
   "loopE.candidate": "{genre} (kandidaat)",
   "loopE.seconds": "{seconds} sec.",
+  "loopE.search": "Zoek op woorden of sfeer",
+  "loopE.folders": "Loopmappen",
+  "loopE.allFolders": "Alles",
+  "loopE.allAnalyzed": "Alle {count} geanalyseerd",
 
 };

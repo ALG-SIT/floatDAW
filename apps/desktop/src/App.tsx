@@ -4431,7 +4431,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               value={browserQuery} onChange={event => {
                 updateBrowserQuery(event.target.value);
                 if (browserTab !== "loops" && event.target.value) setBrowserTab("loops");
-              }} placeholder={t("browser.searchPlaceholder")} />
+              }} placeholder={t(browserTab === "loops" ? "loopE.search" : "browser.searchPlaceholder")} />
             {browserQuery ? <button type="button" className="browser-search-clear" aria-label={t("plugins.clearSearch")} onClick={() => { updateBrowserQuery(""); browserSearchRef.current?.focus(); }}><Icon name="close" size={14} /></button> : <kbd>{primaryShortcutLabel("F")}</kbd>}
           </label>
         </div>
@@ -4502,8 +4502,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           /></div>
         )}
 
-          {browserTab === "loops" && <>
-            <p className="tree-label">{t("browser.loopLibrary")}</p>
+          {browserTab === "loops" && (
             <LoopLibrary
               entries={loopEntries}
               projectBpm={ui.project.tempo_bpm}
@@ -4534,7 +4533,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               playingPreview={playingPreview}
               onPreview={togglePreview}
             />
-          </>}
+          )}
         </div>
       </aside>
 

@@ -1888,5 +1888,9 @@ export const nb: Record<MessageKey, string> = {
   "loopE.songKey": "Sangens toneart",
   "loopE.candidate": "{genre} (kandidat)",
   "loopE.seconds": "{seconds} sek.",
+  "loopE.search": "Søk etter ord eller stemning",
+  "loopE.folders": "Loopmapper",
+  "loopE.allFolders": "Alle",
+  "loopE.allAnalyzed": "Alle {count} analysert",
 
 };

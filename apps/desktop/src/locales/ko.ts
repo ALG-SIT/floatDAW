@@ -1877,5 +1877,9 @@ export const ko: Record<MessageKey, string> = {
   "loopE.songKey": "곡의 조성",
   "loopE.candidate": "{genre} (후보)",
   "loopE.seconds": "{seconds}초",
+  "loopE.search": "단어나 분위기로 검색",
+  "loopE.folders": "루프 폴더",
+  "loopE.allFolders": "모두",
+  "loopE.allAnalyzed": "{count}개 모두 분석 완료",
 
 };

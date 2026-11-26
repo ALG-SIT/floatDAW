@@ -1926,5 +1926,9 @@ export const ja: Record<MessageKey, string> = {
   "loopE.songKey": "曲のキー",
   "loopE.candidate": "{genre}（候補）",
   "loopE.seconds": "{seconds}秒",
+  "loopE.search": "言葉や雰囲気で探す",
+  "loopE.folders": "ループフォルダー",
+  "loopE.allFolders": "すべて",
+  "loopE.allAnalyzed": "{count}件すべて解析済み",
 
 };

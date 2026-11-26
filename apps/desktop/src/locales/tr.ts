@@ -1888,5 +1888,9 @@ export const tr: Record<MessageKey, string> = {
   "loopE.songKey": "Şarkının tonalitesi",
   "loopE.candidate": "{genre} (aday)",
   "loopE.seconds": "{seconds} sn.",
+  "loopE.search": "Sözcük veya hisle ara",
+  "loopE.folders": "Döngü klasörleri",
+  "loopE.allFolders": "Tümü",
+  "loopE.allAnalyzed": "{count} döngünün tümü analiz edildi",
 
 };

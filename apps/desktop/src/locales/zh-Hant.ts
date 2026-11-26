@@ -1887,5 +1887,9 @@ export const zhHant: Record<MessageKey, string> = {
   "loopE.songKey": "歌曲調性",
   "loopE.candidate": "{genre}（候選）",
   "loopE.seconds": "{seconds} 秒",
+  "loopE.search": "按詞語或氛圍搜尋",
+  "loopE.folders": "循環素材資料夾",
+  "loopE.allFolders": "全部",
+  "loopE.allAnalyzed": "全部 {count} 項已分析",
 
 };

@@ -3,8 +3,8 @@ import { Icon } from "./Icon";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { emitLoopDrag } from "../loopDrag";
-import { type AcousticCandidates, candidateLabel, GENRE_CANDIDATES, BPM_FILTER_MIN, BPM_FILTER_MAX, loopFacts, type MusicalMetadata } from "../sampleMetadata";
-import { LoopWaveform } from "./LoopWaveform";
+import { type AcousticCandidates, BPM_FILTER_MIN, BPM_FILTER_MAX, loopFacts, type MusicalMetadata } from "../sampleMetadata";
+import { LoopWaveform, useLoopWaveform } from "./LoopWaveform";
 import { EMPTY_LOOP_FILTERS, LoopFilterPanel, buildSampleFilters, type LoopFilterDraft } from "./LoopFilterPanel";
 import { useI18n } from "../i18n";
 import type { KeySignature, LoopEntry } from "../types";
@@ -121,10 +121,13 @@ export function LoopLibrary({
   }, [hasFilters, filterRequestKey, filters, query, indexStatus?.indexing, entries]);
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
+  const [folder, setFolder] = useState("");
+  const folders = useMemo(() => [...new Set(entries.map(entry => entry.folder).filter(Boolean))], [entries]);
+  const activeFolder = folders.includes(folder) ? folder : "";
+  useEffect(() => { if (folder !== activeFolder) setFolder(activeFolder); }, [folder, activeFolder]);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
-  const [loadGenerationVersion, setLoadGenerationVersion] = useState(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const paginationKey = hasFilters ? filterRequestKey : normalizedQuery;
+  const paginationKey = JSON.stringify([hasFilters ? filterRequestKey : normalizedQuery, activeFolder]);
   const previousQueryRef = useRef(paginationKey);
   const loadGenerationRef = useRef(0);
   const loadQueuedRef = useRef(false);
@@ -175,18 +178,11 @@ export function LoopLibrary({
   }, [onPollIndex, indexing]);
 
   const filteredEntries = useMemo(() => {
-    if (hasFilters) return filteredResults;
-    if (normalizedQuery && semanticResults) return semanticResults;
-    if (!normalizedQuery) return entries;
-    return entries.filter((loop) => {
-      const matchName = loop.name.toLowerCase().includes(normalizedQuery);
-      const matchPath = loop.path.toLowerCase().includes(normalizedQuery);
-      const matchTags = loop.tags.some((tag) =>
-        tag.toLowerCase().includes(normalizedQuery)
-      );
-      return matchName || matchPath || matchTags;
-    });
-  }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults]);
+    const results = hasFilters ? filteredResults : normalizedQuery && semanticResults ? semanticResults
+      : !normalizedQuery ? entries : entries.filter(loop => [loop.name, loop.path, ...loop.tags]
+        .some(value => value.toLowerCase().includes(normalizedQuery)));
+    return activeFolder ? results.filter(loop => loop.folder === activeFolder) : results;
+  }, [entries, normalizedQuery, semanticResults, hasFilters, filteredResults, activeFolder]);
   const hasSelectedSemanticResults = hasFilters || (normalizedQuery !== "" && semanticResults !== undefined);
   const selectedResults = hasFilters ? filteredResults : semanticResults;
   const resultById = new Map((selectedResults ?? browseMetadata).map(result => [result.id, result]));
@@ -214,7 +210,7 @@ export function LoopLibrary({
       if (renderGeneration !== loadGenerationRef.current) return current;
       return Math.min(filteredEntries.length, current + PAGE_SIZE);
     });
-  }, [filteredEntries.length, loadGenerationVersion, refreshIndexBusy, renderGeneration, visibleCount]);
+  }, [filteredEntries.length, refreshIndexBusy, renderGeneration, visibleCount]);
 
   useEffect(() => {
     loadQueuedRef.current = false;
@@ -256,8 +252,9 @@ export function LoopLibrary({
         <span>{indexProgressText}</span>
         <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />
       </div>}
-      <LoopQuickFilters draft={filterDraft} onChange={setFilterDraft} bpm={projectBpm} projectKey={projectKey} />
-      <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError} />
+      <LoopFilterPanel draft={filterDraft} onChange={setFilterDraft} bpmError={bpmError}>
+        <LoopQuickFilters draft={filterDraft} onChange={setFilterDraft} bpm={projectBpm} projectKey={projectKey} />
+      </LoopFilterPanel>
       {filterError && <small className="loop-library-filter-error" role="alert">{filterError}</small>}
       <div
         ref={scrollContainerRef}
@@ -268,6 +265,10 @@ export function LoopLibrary({
         tabIndex={0}
       >
         {(hasSelectedSemanticResults || trimmedQuery || entries.length > 0) && <div className="loop-library-summary" role="status" aria-live="polite">
+          {folders.length > 1 && <div className="loop-folder-tabs" role="group" aria-label={t("loopE.folders")}>
+            {["", ...folders].map(path => <button key={path} type="button" aria-pressed={path === activeFolder}
+              title={path || undefined} onClick={() => setFolder(path)}>{path ? path.split(/[\\/]/).filter(Boolean).at(-1) ?? path : t("loopE.allFolders")}</button>)}
+          </div>}
           {searching
             ? <span className="loop-library-searching"><span className="loop-library-spinner" aria-hidden="true" />{t("browser.searchingLoops")}</span>
             : <span>{t("browser.loopResultCount", { count: filteredEntries.length })}</span>}
@@ -285,7 +286,6 @@ export function LoopLibrary({
           <div className={`loop-library-results${searching ? " is-stale" : ""}`}>
             {filteredEntries.slice(0, shownCount).map((loop) => {
               const result = resultById.get(loop.id);
-              const facts = loopFacts(t, result?.analysis?.musical, result?.analysis?.acoustic_candidates);
               const playing = playingPreview === loop.path;
               return (
                 <article
@@ -293,32 +293,16 @@ export function LoopLibrary({
                   className={`loop-entry${playing ? " is-playing" : ""}${drag.draggingPath === loop.path ? " is-dragging" : ""}`}
                   {...drag.handlers(loop)}
                 >
-                  <button
-                    type="button"
-                    className="loop-entry-play"
-                    aria-label={t("browser.previewLoop", { name: loop.name })}
-                    aria-pressed={playing}
-                    onClick={() => onPreview(loop.path)}
-                  >
-                    <Icon name={playing ? "stop" : "play"} />
-                  </button>
-                  <div className="loop-entry-body">
-                    <strong className="loop-entry-name" title={loop.path}>{loop.name}</strong>
-                    <LoopWaveform showDuration path={loop.path} playing={playing} label={t("browser.loopWaveform", { name: loop.name })} onActivate={() => onPreview(loop.path)} />
-                    {result?.analysis?.description && <small className="loop-entry-description">{result.analysis.description}</small>}
-                    {facts.length > 0
-                      ? <div className="loop-entry-facts">
-                        {facts.map(fact => <span key={fact.kind} className={`loop-entry-fact is-${fact.kind}${fact.stated ? " is-stated" : ""}`} title={fact.title}>{fact.text}</span>)}
-                      </div>
-                      : loop.tags.length > 0 && <small className="loop-entry-tags">{loop.tags.slice(0, 4).join(" · ")}</small>}
-                  </div>
+                  <LoopResultContent loop={loop} analysis={result?.analysis} playing={playing} onPreview={onPreview} />
                 </article>
               );
             })}
             <p className="loop-library-load-status" role="status" aria-live="polite">
               {hasMore
                 ? t("browser.loopShowingCount", { shown: shownCount, total: filteredEntries.length })
-                : t("browser.loopAllLoaded", { count: filteredEntries.length })}
+                : indexStatus && indexStatus.total > 0 && indexStatus.embedded === indexStatus.total
+                  ? t("loopE.allAnalyzed", { count: indexStatus.total })
+                  : t("browser.loopAllLoaded", { count: filteredEntries.length })}
             </p>
           </div>
         )}
@@ -346,24 +330,56 @@ function LoopQuickFilters({ draft, onChange, bpm, projectKey }: {
     : projectKey?.mode.endsWith("_minor") ? "minor" : "";
   const keyTonic = projectKey ? String(projectKey.tonic) : "";
   const keyActive = draft.keyTonic === keyTonic && draft.keyMode === keyMode;
-  return <div className="loop-quick-filters">
-    <select aria-label={t("loopFilter.kind")} className={draft.kind ? "is-active" : undefined} value={draft.kind} onChange={event => {
-      const kind = event.target.value;
-      if (kind === "" || kind === "loop" || kind === "oneshot" || kind === "unknown") update({ kind });
-    }}>
-      <option value="">{t("loopFilter.kind")}</option>
-      <option value="loop">{t("loopFilter.kindLoop")}</option>
-      <option value="oneshot">{t("loopFilter.kindOneshot")}</option>
-      <option value="unknown">{t("loopFilter.unknown")}</option>
-    </select>
-    {nearBpm && <button type="button" title={`${min}–${max} BPM`} aria-pressed={tempoActive} onClick={() => update({ bpmMin: tempoActive ? "" : min, bpmMax: tempoActive ? "" : max })}>{t("loopE.nearBpm")}</button>}
+  return <>
+    {(["loop", "oneshot"] as const).map(kind => <button key={kind} type="button" aria-pressed={draft.kind === kind}
+      onClick={() => update({ kind: draft.kind === kind ? "" : kind })}>{t(kind === "loop" ? "loopFilter.kindLoop" : "loopFilter.kindOneshot")}</button>)}
+    {nearBpm && <button type="button" aria-pressed={tempoActive} onClick={() => update({ bpmMin: tempoActive ? "" : min, bpmMax: tempoActive ? "" : max })}
+      title={t("loopE.nearBpm")}>{t("loopFilter.chipTempoRange", { min, max })}</button>}
     {keyTonic && <button type="button" aria-pressed={keyActive} onClick={() => update({ keyTonic: keyActive ? "" : keyTonic, keyMode: keyActive ? "" : keyMode })}>{t("loopE.songKey")}</button>}
-    <select aria-label={t("loopE.candidate", { genre: t("loopFilter.genre") })} className={draft.genre ? "is-active" : undefined} value={draft.genre} onChange={event => update({ genre: event.target.value })}>
-      <option value="">{t("loopE.candidate", { genre: t("loopFilter.genre") })}</option>
-      {GENRE_CANDIDATES.map(label => <option key={label} value={label}>{candidateLabel(t, "genre", label)}</option>)}
-      <option value="unknown">{t("loopFilter.unknown")}</option>
-    </select>
-  </div>;
+  </>;
+}
+
+function LoopResultContent({ loop, analysis, playing, onPreview }: {
+  loop: LoopEntry; analysis: SemanticLoopResult["analysis"] | undefined; playing: boolean; onPreview(path: string): void;
+}) {
+  const { t, language } = useI18n();
+  const [element, setElement] = useState<HTMLElement | null>(null);
+  const data = useLoopWaveform(loop.path, element);
+  const duration = data?.duration_seconds ?? 0;
+  const musical = analysis?.musical;
+  const kind = musical?.sample_kind.value;
+  const facts = loopFacts(t, musical, analysis?.acoustic_candidates);
+  const sound = facts.find(fact => fact.kind === "sound");
+  const activate = () => onPreview(loop.path);
+  // Source meter is not indexed. Only show an approximate 4/4 bar count when
+  // a loop's measured length and candidate tempo actually fit whole bars.
+  const bars = duration * (musical?.tempo_candidates[0]?.bpm ?? 0) / 240;
+  const length = duration <= 0 ? "—" : kind === "loop" && Math.round(bars) >= 1 && Math.abs(bars - Math.round(bars)) < 0.04
+    ? `≈${t("loopE.bars", { count: Math.round(bars) })}`
+    : t("loopE.seconds", { seconds: new Intl.NumberFormat(language, { maximumFractionDigits: 2 }).format(duration) });
+  const tone = kind === "oneshot" || (!musical?.key_candidates.length && kind === "loop") ? "rhythmic"
+    : musical?.key_candidates.length ? "tonal" : "neutral";
+  return <>
+    <button type="button" className="loop-entry-play" aria-label={t("browser.previewLoop", { name: loop.name })} aria-pressed={playing} onClick={activate}>
+      <Icon name={playing ? "stop" : "play"} size={14} />
+    </button>
+    <div ref={setElement} className="loop-entry-body">
+      <strong className="loop-entry-name" title={[loop.path, analysis?.description].filter(Boolean).join("\n")}>{loop.name}</strong>
+      <div className="loop-entry-facts" title={[...facts.filter(fact => fact.kind !== "sound").map(fact => fact.text.replace(/[?？]$/, "")), length].join(" · ")}>
+        {(["bpm", "key", "type"] as const).map(kind => {
+          const fact = facts.find(item => item.kind === kind);
+          const text = fact?.text.replace(/[?？]$/, "") ?? "—";
+          return <span key={kind} className={`loop-entry-fact is-${kind}${fact?.stated ? " is-stated" : ""}`} title={fact?.title}>{text}</span>;
+        })}
+        <span className="loop-entry-fact is-length" title={length}>{length}</span>
+      </div>
+    </div>
+    <LoopWaveform data={data} playing={playing} tone={tone} label={t("browser.loopWaveform", { name: loop.name })} onActivate={activate} />
+    {playing && sound && <div className="loop-entry-fact is-sound" title={sound.title}>
+      {sound.text.split(" · ").map(tag => <span key={tag} className="loop-sound-tag">{tag}</span>)}
+    </div>}
+    {analysis?.description && <small className="loop-entry-description">{analysis.description}</small>}
+  </>;
 }
 
 const DRAG_THRESHOLD_PX = 5;
