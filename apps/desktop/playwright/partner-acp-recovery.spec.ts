@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
-import { openContextPanel } from "./workspaceHelpers";
+import { openAgentSetup, openContextPanel } from "./workspaceHelpers";
 
 test.use({ viewport: { width: 1280, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
@@ -24,7 +24,7 @@ test("streams Codex text once across polls under React StrictMode", async ({ pag
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
   await openContextPanel(page);
-  await page.locator('[name="partner-backend"]').selectOption("codex");
+  await openAgentSetup(page, "Codex");
   const panel = page.locator(".acp-panel:visible");
   await expect(panel.getByRole("checkbox")).toHaveCount(0);
   await panel.getByRole("button", { name: "Connect Codex" }).click();
@@ -46,7 +46,7 @@ test("keeps the ACP composer compact and resumes a conversation after a disconne
     let prompts = 0;
     const configOptions = [
       { id: "model", category: "model", name: "Model", type: "select", currentValue: "sol", options: [{ value: "sol", name: "6.1 Sol" }] },
-      ...["Mode", "Collaboration mode", "Reasoning effort", "Fast mode"].map(name => ({ id: name, name, type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] })),
+      ...["Mode", "Collaboration mode", "Reasoning effort", "Fast mode"].map(name => ({ id: name, name, category: name === "Reasoning effort" ? "thought_level" : "other", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] })),
     ];
     internals.invoke = async (command, args = {}) => {
       if (command !== "acp_request") return original(command, args);
@@ -68,7 +68,7 @@ test("keeps the ACP composer compact and resumes a conversation after a disconne
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
   await openContextPanel(page);
-  await page.locator('[name="partner-backend"]').selectOption("codex");
+  await openAgentSetup(page, "Codex");
   const panel = page.locator(".acp-panel:visible");
   await expect(panel.getByRole("checkbox")).toHaveCount(0);
   await panel.getByRole("button", { name: "Connect Codex" }).click();
@@ -178,17 +178,17 @@ test("keeps the ACP composer compact when the slash command menu is open and sup
   await expect(partnerSection.locator(".role-model")).toContainText("ドラムとベースの4小節パターンを作成しました。");
   await partnerSection.screenshot({ path: testInfo.outputPath("builtin-partner-after.png") });
 
-  await page.locator('[name="partner-backend"]').selectOption("antigravity");
+  await openAgentSetup(page, "Antigravity");
   const panel = page.locator(".acp-panel:visible");
   await expect(panel.getByRole("heading", { name: "Connect Antigravity" })).toBeVisible();
-  await page.locator('[name="partner-backend"]').selectOption("opencode");
+  await openAgentSetup(page, "OpenCode");
   await expect(page.locator(".acp-panel:visible").getByRole("heading", { name: "Connect OpenCode" })).toBeVisible();
-  await page.locator('[name="partner-backend"]').selectOption("antigravity");
+  await openAgentSetup(page, "Antigravity");
   await expect(panel.getByRole("checkbox")).toHaveCount(0);
   await panel.getByRole("button", { name: "Connect Antigravity" }).click();
   const composer = panel.locator(".acp-composer");
   const input = composer.locator("textarea");
-  await expect(panel.getByText("ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？")).toBeVisible();
+  await expect(panel.getByText("ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？")).toHaveCount(0);
   const beforeSlashBox = await composer.boundingBox();
   expect(beforeSlashBox!.height).toBeLessThan(150);
   await input.fill("/");

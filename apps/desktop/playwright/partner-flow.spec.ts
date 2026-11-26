@@ -590,9 +590,10 @@ test("lists external proposals compactly with no production forms and keeps setu
 
   const scroll = pane.locator(".partner-content-scroll");
   await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(composer).toBeInViewport();
-  const [composerBox, paneBox] = await Promise.all([composer.boundingBox(), pane.boundingBox()]);
-  expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
+  const setup = pane.locator(".aiP-chooser");
+  await expect(setup).toBeInViewport();
+  const [setupBox, paneBox] = await Promise.all([setup.boundingBox(), pane.boundingBox()]);
+  expect(setupBox!.y + setupBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
   await page.screenshot({ path: testInfo.outputPath("partner-proposal-expanded.png") });
 });
 
