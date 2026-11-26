@@ -1177,6 +1177,86 @@ fn compacts_old_history_and_continues_with_latest_request() {
 }
 
 #[test]
+fn partner_compaction_keeps_working_after_four_summaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut responses = (0..30)
+        .map(|index| {
+            let mut response = calls(vec![scripted_read(index)]).unwrap();
+            response.text = "A detailed analysis observation. ".repeat(350);
+            Ok(response)
+        })
+        .collect::<Vec<_>>();
+    responses.push(finish("The full analysis is finished."));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        "completed",
+        "{}",
+        result.response.text
+    );
+    assert!(
+        result
+            .response
+            .text
+            .contains("The full analysis is finished.")
+    );
+    assert!(provider.summary_requests.lock().unwrap().len() >= 5);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_compaction_stops_after_two_insufficient_summaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let measured_turn = |index| {
+        let mut response = calls(vec![scripted_read(index)]).unwrap();
+        response.text = "Detailed observation. ".repeat(375);
+        // Each summary removes old observations but the measured estimate
+        // remains in the band between the compaction trigger and hard limit.
+        response.telemetry = Some(crate::ai_provider::AiGenerationTelemetry {
+            input_tokens: Some(19_000),
+            ..Default::default()
+        });
+        Ok(response)
+    };
+    let provider = ScriptedProvider::new(vec![
+        measured_turn(0),
+        measured_turn(1),
+        finish("unexpected"),
+    ]);
+    let messages = [
+        ("user", "Original goal".into()),
+        ("assistant", "Previous observation. ".repeat(150)),
+        ("user", "Inspect the project".into()),
+    ]
+    .into_iter()
+    .map(|(role, content)| AiChatRole {
+        role: role.into(),
+        content,
+    })
+    .collect();
+    let result =
+        run_scripted_messages_with_route(&booted.facade, &provider, messages, read_only_route());
+    assert_eq!(
+        run_artifact(&result).status,
+        "failed",
+        "{}",
+        result.response.text
+    );
+    assert!(result.response.text.contains("Summarizing twice"));
+    assert_eq!(provider.summary_requests.lock().unwrap().len(), 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn incomplete_summary_with_text_does_not_replace_history() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -2326,6 +2406,143 @@ fn public_verification_preserves_preexisting_clipping_and_stale_measurements() {
     let english = verification_summary(&verification, false);
     assert!(english.contains("Clipping was already present"));
     assert!(english.contains("superseded by another edit"));
+}
+
+fn scripted_read(index: usize) -> (&'static str, Value) {
+    ("find_tools", json!({"query": format!("zznomatch{index}")}))
+}
+
+#[test]
+fn partner_run_finishes_after_more_than_forty_model_and_eighty_tool_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut responses = (0..41)
+        .map(|turn| calls(vec![scripted_read(turn * 2), scripted_read(turn * 2 + 1)]))
+        .collect::<Vec<_>>();
+    responses.push(finish("Finished the long read-only analysis."));
+    let provider = ScriptedProvider::new(responses);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["model_calls"], 42);
+    assert_eq!(artifact.content["tool_calls"], 83);
+    assert!(
+        result
+            .response
+            .text
+            .contains("Finished the long read-only analysis.")
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(
+        requests.last().unwrap().1.last(),
+        Some(HarnessMessage::User { content })
+            if content.contains("Context used: about ") && !content.contains("model calls left")
+    ));
+    assert!(requests.iter().all(|(_, messages)| {
+        !messages
+            .iter()
+            .any(|message| matches!(message, HarnessMessage::ToolResult { is_error: true, .. }))
+    }));
+    drop(requests);
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_executes_calls_in_a_batch_past_the_old_tool_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let mut batch = (0..81).map(scripted_read).collect::<Vec<_>>();
+    batch.push(("finish", json!({"message": "The whole batch ran."})));
+    let provider = ScriptedProvider::new(vec![calls(batch)]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["model_calls"], 1);
+    assert_eq!(artifact.content["tool_calls"], 82);
+    assert!(result.response.text.contains("The whole batch ran."));
+    booted.runtime.close_session().unwrap();
+}
+
+fn scripted_failure(index: usize) -> (&'static str, Value) {
+    ("read_observation", json!({"id": 1000 + index}))
+}
+
+#[test]
+fn partner_run_stops_at_eight_consecutive_distinct_tool_failures() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    for tail in [vec![], vec![scripted_read(0)]] {
+        let mut last_batch = vec![("ask_user", json!({"question": ""}))];
+        last_batch.extend(tail);
+        let provider = ScriptedProvider::new(vec![
+            calls((0..7).map(scripted_failure).collect()),
+            calls(last_batch),
+            finish("Should not reach this model turn."),
+        ]);
+        let result = run_scripted_with_route(
+            &booted.facade,
+            &provider,
+            "Inspect the project",
+            read_only_route(),
+        );
+        let artifact = run_artifact(&result);
+        assert_eq!(artifact.status, "needsinput", "{}", result.response.text);
+        assert_eq!(artifact.content["model_calls"], 2);
+        assert_eq!(artifact.content["tool_calls"], 8);
+        assert!(
+            result
+                .response
+                .text
+                .contains("eight consecutive tool calls failed")
+        );
+        assert!(
+            result
+                .response
+                .text
+                .contains("Please advise how to continue.")
+        );
+        let requests = provider.requests.lock().unwrap();
+        for id in 1000..1007 {
+            assert!(requests[1].1.iter().any(|message| matches!(
+                message, HarnessMessage::ToolResult { content, is_error: true, .. }
+                    if content.contains(&format!("No observation obs#{id}."))
+            )));
+        }
+    }
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_resets_consecutive_failures_on_one_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        calls((0..7).map(scripted_failure).collect()),
+        calls(vec![scripted_read(0)]),
+        calls((7..14).map(scripted_failure).collect()),
+        finish("Recovered after the errors."),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Inspect the project",
+        read_only_route(),
+    );
+    let artifact = run_artifact(&result);
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["tool_calls"], 16);
+    assert!(result.response.text.contains("Recovered after the errors."));
+    booted.runtime.close_session().unwrap();
 }
 
 #[test]
@@ -5714,6 +5931,53 @@ fn partial_runs_report_applied_edits_and_plan_progress_in_reply() {
         "{}",
         result.response.text
     );
+    assert!(
+        result
+            .response
+            .text
+            .contains("未完了の計画ステップ:\n- マスタリングを行う")
+    );
+    assert!(!result.response.text.contains("ドラムを作成する"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn partner_run_needing_input_reports_remaining_plan_without_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "update_plan",
+            json!({"steps": [
+                {"text": "Inspect the arrangement", "status": "done"},
+                {"text": "Review the bridge", "status": "in_progress"},
+                {"text": "Check the ending", "status": "pending"},
+                {"text": "Compare the references", "status": "blocked"}
+            ]}),
+        ),
+        call(
+            "ask_user",
+            json!({"question": "Which reference should I use?"}),
+        ),
+    ]);
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Review the arrangement",
+        RoutePlan {
+            response_language: "en".into(),
+            ..read_only_route()
+        },
+    );
+    assert_eq!(run_artifact(&result).status, "needsinput");
+    let text = result.response.text;
+    assert!(text.contains("Which reference should I use?"));
+    assert!(text.contains("1/4 plan steps completed"));
+    assert!(text.contains(
+        "Remaining plan steps:\n- Review the bridge\n- Check the ending\n- Compare the references"
+    ));
+    assert!(!text.contains("Inspect the arrangement"));
+    assert!(!text.contains("Edits applied before stopping"));
     booted.runtime.close_session().unwrap();
 }
 

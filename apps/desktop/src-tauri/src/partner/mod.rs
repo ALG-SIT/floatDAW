@@ -29,11 +29,10 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use verify::{Levels, Verification};
 
-/// Model requests allowed in one run.
-const MAX_MODEL_CALLS: usize = 40;
-const MAX_SUMMARY_CALLS: usize = 4;
-/// Tool calls allowed in one run (a response may carry several).
-const MAX_TOOL_CALLS: usize = 80;
+/// Stop when alternate tool calls also fail to make progress.
+const MAX_CONSECUTIVE_TOOL_FAILURES: usize = 8;
+/// Stop when consecutive compactions cannot bring input below the trigger.
+const MAX_INSUFFICIENT_COMPACTIONS: usize = 2;
 /// Malformed or text-only responses tolerated before giving up.
 const MAX_FORMAT_REPAIRS: usize = 2;
 const MAX_EDIT_REPAIRS: usize = 1;
@@ -227,7 +226,6 @@ struct Run<'a> {
     last_input_tokens: Option<usize>,
     /// Measured and estimated input tokens for the last request.
     measured_input: Option<(usize, usize)>,
-    summary_calls: usize,
 
     plan: Vec<(String, String)>,
     plan_summary: Option<String>,
@@ -236,6 +234,7 @@ struct Run<'a> {
     format_repairs: usize,
     edit_repairs: usize,
     failures: HashMap<(String, String), (String, u32)>,
+    consecutive_tool_failures: usize,
     /// The previous call and how many times in a row it was repeated unchanged.
     last_call: Option<(String, String, usize, u32)>,
     /// Every call ID used in this run.
@@ -402,7 +401,6 @@ pub(crate) async fn run(
         budget,
         last_input_tokens: None,
         measured_input: None,
-        summary_calls: 0,
         plan: Vec::new(),
         plan_summary: None,
         model_calls: 0,
@@ -410,6 +408,7 @@ pub(crate) async fn run(
         format_repairs: 0,
         edit_repairs: 0,
         failures: HashMap::new(),
+        consecutive_tool_failures: 0,
         last_call: None,
         call_ids: HashSet::new(),
         warnings: Vec::new(),
@@ -1002,7 +1001,6 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
                     .join("; ")
             )
         };
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
         let mut state = format!(
             "[Work state from the harness — not a user message]\n\
 Request: {}\n\
@@ -1011,15 +1009,13 @@ Edit scope: {scope}{approvals}\n\
 Plan:\n{plan}\n\
 Plan summary: {}\n\
 Edits so far: {edits}\n\
-Budget: {} model calls left, about {used}% of context used, {} s left.",
+Context used: about {used}%.",
             self.prompt.chars().take(400).collect::<String>(),
             match self.mode {
                 Mode::Direct => "direct (edits apply now; the request undoes as one step)",
                 Mode::Draft => "draft (edits build one Draft; the project does not change)",
             },
             self.plan_summary.as_deref().unwrap_or("(none)"),
-            MAX_MODEL_CALLS.saturating_sub(self.model_calls),
-            remaining.as_secs()
         );
         let revision = self
             .current_revision
@@ -1201,11 +1197,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         let mut summary = String::new();
         let mut rest = transcript.as_str();
         while !rest.is_empty() {
-            if self.summary_calls >= MAX_SUMMARY_CALLS {
-                self.trace
-                    .event("compact_failed", json!({"reason": "call_limit"}));
-                return Err(Terminal::Partial);
-            }
             self.live()?;
             let mut end = chunk_bytes.min(rest.len());
             while !rest.is_char_boundary(end) {
@@ -1222,7 +1213,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 on_stream: None,
                 reasoning: false,
             };
-            self.summary_calls += 1;
             let timeout = (model_request_budget(self.deadline) / 2).min(Duration::from_secs(45));
             let response = tokio::select! {
                 biased;
@@ -1304,6 +1294,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             ));
             return Terminal::NeedsInput;
         }
+        let mut insufficient_compactions = 0;
         loop {
             if let Err(terminal) = self.live() {
                 self.note(match terminal {
@@ -1320,13 +1311,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 } else {
                     self.stopped_terminal()
                 };
-            }
-            if self.model_calls >= MAX_MODEL_CALLS || self.tool_calls >= MAX_TOOL_CALLS {
-                self.note((
-                    "ステップ数の上限に達したため、作業を途中で止めました。",
-                    "Stopped at the step limit before the work was finished.",
-                ));
-                return Terminal::Partial;
             }
             self.current_revision = self.current_project().await.map(|(_, revision)| revision);
             self.reconcile_stale_audio_analysis().await;
@@ -1352,11 +1336,14 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let mut full_estimate = overhead + context::conversation_tokens(&self.messages);
             let mut estimate = self.corrected_input_estimate(full_estimate);
             let mut compaction_failed = false;
-            if estimate >= self.budget.compact_threshold() {
+            let compact_threshold = self.budget.compact_threshold();
+            let mut compacted = false;
+            if estimate >= compact_threshold {
                 match self.compact_context().await {
                     Ok(true) => {
                         full_estimate = overhead + context::conversation_tokens(&self.messages);
                         estimate = self.corrected_input_estimate(full_estimate);
+                        compacted = true;
                     }
                     Ok(false) => {}
                     Err(Terminal::Cancelled) => {
@@ -1376,6 +1363,22 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     json!({"estimate": estimate, "limit": self.budget.input_limit()}),
                 );
                 return self.stopped_terminal();
+            }
+            if estimate < compact_threshold {
+                insufficient_compactions = 0;
+            } else if compacted {
+                insufficient_compactions += 1;
+                if insufficient_compactions >= MAX_INSUFFICIENT_COMPACTIONS {
+                    self.note((
+                        "履歴を2回続けて要約しても文脈を十分に減らせなかったため、作業を止めました。",
+                        "Summarizing twice in a row did not free enough context, so the work stopped.",
+                    ));
+                    self.trace.event(
+                        "compact_stalled",
+                        json!({"estimate": estimate, "threshold": compact_threshold}),
+                    );
+                    return self.stopped_terminal();
+                }
             }
             let mut request_messages = self.messages.clone();
             request_messages.push(work_state);
@@ -1689,7 +1692,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             let mut audio_analysis_blocked_in_batch = false;
             for call in &calls {
                 if edit_repair_requested {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: the harness requested one edit repair.".into(),
                         true,
@@ -1697,9 +1700,10 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     );
                     continue;
                 }
+                terminal = terminal.or_else(|| self.tool_failure_terminal());
                 if terminal.is_some() {
                     // The turn already ended; every call still gets a result.
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: the request already ended.".into(),
                         true,
@@ -1708,7 +1712,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     continue;
                 }
                 if let Err(stop) = self.live() {
-                    self.push_result(
+                    self.record_result(
                         call,
                         "Not run: the request was stopped.".into(),
                         true,
@@ -1775,20 +1779,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     );
                     continue;
                 }
-                if self.tool_calls >= MAX_TOOL_CALLS {
-                    self.push_result(
-                        call,
-                        "Not run: the tool call limit was reached.".into(),
-                        true,
-                        false,
-                    );
-                    self.note((
-                        "ステップ数の上限に達したため、作業を途中で止めました。",
-                        "Stopped at the step limit before the work was finished.",
-                    ));
-                    terminal = Some(Terminal::Partial);
-                    continue;
-                }
                 self.tool_calls += 1;
                 if self.no_change_guard_initial != Some(true)
                     && self.plan_required
@@ -1850,7 +1840,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 {
                     if !self.preference_repair_sent {
                         self.preference_repair_sent = true;
-                        self.push_result(
+                        self.record_result(
                             call,
                             "A preference-capture request is not complete until remember_preference creates a candidate from the user's exact words. Record the candidate if possible; otherwise ask_user. Do not edit the project.".into(),
                             false,
@@ -1911,7 +1901,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     && call.arguments.get("outcome").and_then(Value::as_str) != Some("no_change")
                 {
                     self.edit_repairs += 1;
-                    self.push_result(
+                    self.record_result(
                         call,
                         "No edit or Draft exists yet. Use an edit tool before finishing, or ask the user only if a required detail is genuinely missing.".into(),
                         false,
@@ -1922,6 +1912,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 }
                 terminal = self.dispatch_visible(call).await;
             }
+            let terminal = terminal.or_else(|| self.tool_failure_terminal());
             if audio_analysis_blocked_in_batch && terminal.is_none() {
                 if self.audio_analysis_satisfied {
                     self.audio_analysis_repair_sent = true;
@@ -2063,7 +2054,33 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             .push_str(if self.japanese { japanese } else { english });
     }
 
+    fn tool_failure_terminal(&mut self) -> Option<Terminal> {
+        if self.consecutive_tool_failures < MAX_CONSECUTIVE_TOOL_FAILURES {
+            return None;
+        }
+        self.note((
+            "ツールの呼び出しが8回続けて失敗したため、作業を止めました。続け方を指示してください。",
+            "I stopped after eight consecutive tool calls failed. Please advise how to continue.",
+        ));
+        self.trace.event(
+            "tool_failure_streak",
+            json!({"count": self.consecutive_tool_failures}),
+        );
+        Some(Terminal::NeedsInput)
+    }
+
     fn push_result(&mut self, call: &ToolCall, text: String, is_error: bool, protect: bool) {
+        self.consecutive_tool_failures = if is_error {
+            self.consecutive_tool_failures + 1
+        } else {
+            0
+        };
+        self.record_result(call, text, is_error, protect);
+    }
+
+    // Protocol results for calls skipped after stopping or awaiting a repair
+    // do not constitute tool failures or successes.
+    fn record_result(&mut self, call: &ToolCall, text: String, is_error: bool, protect: bool) {
         let (_, shown) = self
             .observations
             .record(&call.name, text, is_error || protect);
@@ -4384,6 +4401,67 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         self.settle.export_pending = false;
     }
 
+    fn append_handoff(&mut self) {
+        let total_steps = self.plan.len();
+        let remaining = self
+            .plan
+            .iter()
+            .filter(|(_, status)| status != "done")
+            .map(|(text, _)| format!("- {text}"))
+            .collect::<Vec<_>>();
+        let done_steps = total_steps - remaining.len();
+        let count = self.edits.len();
+        if count > 0 {
+            let items = self
+                .edits
+                .iter()
+                .take(8)
+                .map(|edit| format!("- {}", edit.summary))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = if count > 8 {
+                if self.japanese {
+                    format!("\n- ほか{}件の編集", count - 8)
+                } else {
+                    format!("\n- and {} more edit(s)", count - 8)
+                }
+            } else {
+                String::new()
+            };
+            let progress_line = if total_steps > 0 {
+                if self.japanese {
+                    format!("（計画 {done_steps}/{total_steps} ステップ完了）")
+                } else {
+                    format!(" ({done_steps}/{total_steps} plan steps completed)")
+                }
+            } else {
+                String::new()
+            };
+            if self.japanese {
+                self.text.push_str(&format!(
+                    "\n\nここまでに適用した編集（{count}件）{progress_line}:\n{items}{more}"
+                ));
+            } else {
+                self.text.push_str(&format!(
+                    "\n\nEdits applied before stopping ({count}){progress_line}:\n{items}{more}"
+                ));
+            }
+        } else if total_steps > 0 {
+            self.note((
+                &format!("計画 {done_steps}/{total_steps} ステップ完了。"),
+                &format!("{done_steps}/{total_steps} plan steps completed."),
+            ));
+        }
+        if !remaining.is_empty() {
+            self.text.push_str(if self.japanese {
+                "\n\n未完了の計画ステップ:\n"
+            } else {
+                "\n\nRemaining plan steps:\n"
+            });
+            self.text.push_str(&remaining.join("\n"));
+        }
+    }
+
     /// Undo steps needed to return to the state before this run, and how
     /// many other edits those steps would also revert. One Undo reverts one
     /// group (or one ungrouped entry), newest first.
@@ -4452,48 +4530,8 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             }
             None => {}
         }
-        if terminal == Terminal::Partial && !self.edits.is_empty() {
-            let count = self.edits.len();
-            let done_steps = self
-                .plan
-                .iter()
-                .filter(|(_, status)| status == "done")
-                .count();
-            let total_steps = self.plan.len();
-            let items = self
-                .edits
-                .iter()
-                .take(8)
-                .map(|edit| format!("- {}", edit.summary))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let more = if count > 8 {
-                if self.japanese {
-                    format!("\n- ほか{}件の編集", count - 8)
-                } else {
-                    format!("\n- and {} more edit(s)", count - 8)
-                }
-            } else {
-                String::new()
-            };
-            let progress_line = if total_steps > 0 {
-                if self.japanese {
-                    format!("（計画 {done_steps}/{total_steps} ステップ完了）")
-                } else {
-                    format!(" ({done_steps}/{total_steps} plan steps completed)")
-                }
-            } else {
-                String::new()
-            };
-            if self.japanese {
-                self.text.push_str(&format!(
-                    "\n\nここまでに適用した編集（{count}件）{progress_line}:\n{items}{more}"
-                ));
-            } else {
-                self.text.push_str(&format!(
-                    "\n\nEdits applied before stopping ({count}){progress_line}:\n{items}{more}"
-                ));
-            }
+        if matches!(terminal, Terminal::Partial | Terminal::NeedsInput) {
+            self.append_handoff();
         }
         if let Some(verification) = &self.verification {
             let summary = verification_summary(verification, self.japanese);
