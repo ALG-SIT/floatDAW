@@ -375,11 +375,9 @@ export interface AppSettings {
     endpoint: string | null;
     model: string | null;
     timeout_seconds: number | null;
-    cloud_consent: boolean;
     jev_enabled: boolean;
     jev_endpoint: string;
     jev_model: string;
-    jev_cloud_consent: boolean;
     /** Let reasoning-capable models think before answering and stream that thinking into the Partner panel. */
     partner_reasoning: boolean;
   };

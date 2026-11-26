@@ -85,26 +85,17 @@ fn headless_rpc_with_config(
 }
 
 #[test]
-fn automated_chat_requires_consent_for_the_requested_cloud_provider() {
+fn automated_chat_validates_cloud_models_without_saved_consent() {
     use float_desktop::automation::dispatch;
-    use float_desktop::settings::{AppSettings, save_settings};
     use serde_json::json;
 
-    headless_rpc_with_config(|_, ctx, config_dir| {
-        let path = config_dir.join("settings.json");
-        let mut settings = AppSettings::default();
-        settings.ai.provider = Some(serde_json::from_value(json!("gemini")).unwrap());
-        settings.ai.cloud_consent = true;
-        save_settings(&path, &settings).unwrap();
-        // An empty model keeps both paths local. Check which gate rejects it.
-        let params = json!({"provider":"chatgpt_plan", "model":""});
-        let error = dispatch(ctx, "chat_ai", &params).unwrap_err();
-        assert!(error.message.contains("Cloud AI consent not granted"));
-
-        settings.ai.provider = Some(serde_json::from_value(json!("chatgpt_plan")).unwrap());
-        save_settings(&path, &settings).unwrap();
-        let error = dispatch(ctx, "chat_ai", &params).unwrap_err();
-        assert_eq!(error.message, "Model ID must be provided");
+    headless_rpc(|_, ctx| {
+        for provider in ["gemini", "chatgpt_plan"] {
+            // An empty model makes the check deterministic without sending anything.
+            let params = json!({"provider": provider, "model": ""});
+            let error = dispatch(ctx, "chat_ai", &params).unwrap_err();
+            assert_eq!(error.message, "Model ID must be provided", "{provider}");
+        }
     });
 }
 

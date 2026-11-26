@@ -11,6 +11,42 @@ async function runPaletteAction(page: import("@playwright/test").Page, command: 
   await palette.getByRole("option", { name: new RegExp(command) }).click();
 }
 
+for (const provider of ["gemini", "chatgpt_plan"] as const) {
+  test(`sends the first ${provider} message without a second confirmation`, async ({ page }) => {
+    await installTauriFixture(page);
+    await page.addInitScript((provider) => {
+      const internals = window.__TAURI_INTERNALS__!;
+      const original = internals.invoke.bind(internals);
+      internals.invoke = ((command, args, options) => {
+        if (command === "get_app_settings") {
+          return original<object>(command, args, options).then(settings => ({
+            ...settings,
+            ai: { provider, model: "fixture" },
+          }));
+        }
+        if (command === "chat_ai") {
+          window.dispatchEvent(new CustomEvent("test-chat-ai", { detail: args }));
+          return Promise.reject(new Error("Test transport stopped before network"));
+        }
+        return original(command, args, options);
+      }) as typeof internals.invoke;
+      window.addEventListener("test-chat-ai", event => {
+        document.documentElement.dataset.chatAi = JSON.stringify((event as CustomEvent).detail);
+      });
+    }, provider);
+    await page.goto("/");
+    await page.getByRole("button", { name: /^Empty project/ }).click();
+    await openContextPanel(page);
+    const input = page.locator(".ai-chat-composer textarea");
+    await input.fill("First message");
+    await input.press("Enter");
+    await expect(page.locator("html")).toHaveAttribute("data-chat-ai", /First message/);
+    const payload = JSON.parse((await page.locator("html").getAttribute("data-chat-ai"))!);
+    expect(payload).toMatchObject({ provider, model: "fixture" });
+    await expect(page.getByRole("dialog", { name: "Cloud context consent" })).toHaveCount(0);
+  });
+}
+
 test("keeps the one-screen conversation and composer reachable through waiting, retry, and long replies", async ({ page }, testInfo) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
@@ -32,7 +68,7 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     };
     let attempt = 0;
     internals.invoke = async (command, args = {}) => {
-      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", cloud_consent: false, jev_enabled: false } };
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", jev_enabled: false } };
       if (command === "plugin:event|listen") {
         const event = String(args.event);
         const handler = Number(args.handler);
@@ -515,7 +551,7 @@ test("lists external proposals compactly with no production forms and keeps the 
     (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__ = {};
     window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
       if (command === "list_drafts") return [draft];
-      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: null, model: null, cloud_consent: false, jev_enabled: false } };
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: null, model: null, jev_enabled: false } };
       if (command === "agent_call") throw new Error(`Unexpected agent_call: ${(args as { method: string }).method}`);
       if (command === "edit_draft_plan") {
         (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__.editDraftPlan = args;
@@ -583,7 +619,7 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
     });
     const capture = (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__ = {};
     window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
-      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", cloud_consent: false, jev_enabled: false } };
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", jev_enabled: false } };
       if (command === "chat_ai") {
         const messages = (args as { messages: Array<{ role: string; content: string }> }).messages;
         const prompt = messages.at(-1)?.content ?? "";

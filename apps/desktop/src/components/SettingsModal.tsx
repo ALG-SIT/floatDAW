@@ -115,11 +115,9 @@ export default function SettingsModal({
     endpoint: null,
     model: null,
     timeout_seconds: null,
-    cloud_consent: false,
     jev_enabled: false,
     jev_endpoint: "https://api.typesafe.ai/v1/systemone",
     jev_model: "jev-latest",
-    jev_cloud_consent: false,
     partner_reasoning: false,
   };
   // Per-provider endpoint/model kept for the lifetime of this modal session, so switching providers and back is lossless.
@@ -778,7 +776,6 @@ export default function SettingsModal({
                   onChangeAi({
                     ...ai,
                     provider: val,
-                    cloud_consent: val === ai.provider ? ai.cloud_consent : false,
                     endpoint: val === "chatgpt_plan" ? null : remembered
                       ? remembered.endpoint
                       : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : null)),
@@ -874,21 +871,6 @@ export default function SettingsModal({
                   <small>{t("aiSettings.modelCapabilityCaveat")}</small>
                 </div>
 
-                {(ai.provider === "gemini" || ai.provider === "chatgpt_plan") && (
-                  <div className="export-field">
-                    <label style={{ display: "flex", alignItems: "start", gap: "6px", fontWeight: "normal" }}>
-                      <input
-                        type="checkbox"
-                        checked={ai.cloud_consent}
-                        onChange={(e) => onChangeAi({ ...ai, cloud_consent: e.target.checked })}
-                      />
-                      <span>
-                        <strong>{t("aiSettings.cloudConsentTitle")}</strong> {ai.provider === "chatgpt_plan" ? t("chatgptPlan.consent") : t("aiSettings.cloudConsentBody")}
-                      </span>
-                    </label>
-                  </div>
-                )}
-
                 <label className="settings-check-row">
                   <input
                     type="checkbox"
@@ -953,17 +935,6 @@ export default function SettingsModal({
                           )}
                         </div>
                       </div>
-                      <label className="settings-check-row">
-                        <input
-                          type="checkbox"
-                          checked={ai.jev_cloud_consent}
-                          onChange={(e) => onChangeAi({ ...ai, jev_cloud_consent: e.target.checked })}
-                        />
-                        <span>
-                          <strong>{t("aiSettings.cloudConsentTitle")}</strong>
-                          <small>{t("aiSettings.jevCloudConsentBody")}</small>
-                        </span>
-                      </label>
                     </>
                   )}
                 </fieldset>

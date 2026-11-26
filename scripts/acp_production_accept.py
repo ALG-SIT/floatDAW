@@ -54,7 +54,7 @@ def main() -> None:
                                  ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner')}}
     connection = None
     try:
-        connected = acp('connect', agent=args.agent, cloud_consent=True)
+        connected = acp('connect', agent=args.agent)
         connection = connected['connection']
         if connected.get('session_error'):
             raise RuntimeError('Agent authentication required; authenticate in Float before this run.')

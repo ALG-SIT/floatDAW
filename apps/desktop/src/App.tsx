@@ -1435,9 +1435,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return () => window.clearInterval(timer);
   }, [aiGenerating]);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [showCloudConsentWarning, setShowCloudConsentWarning] = useState(false);
-  const [pendingPromptForConsent, setPendingPromptForConsent] = useState<string | null>(null);
-  const [pendingRefineForConsent, setPendingRefineForConsent] = useState<{ draft: Draft; routing: "replace" | "extend" | "adjust"; feedback: string } | null>(null);
   const [lastPrompt, setLastPrompt] = useState("");
   const aiRequestGateRef = useRef(new AiRequestGate());
   useEffect(() => {
@@ -3844,12 +3841,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setAiError(t("ai.errorModelRequired"));
       return;
     }
-    if ((ai.provider === "gemini" || ai.provider === "chatgpt_plan") && !ai.cloud_consent) {
-      setPendingRefineForConsent({ draft, routing, feedback: instruction });
-      setShowCloudConsentWarning(true);
-      return;
-    }
-
     const requestId = crypto.randomUUID();
     setAiError(null);
     dispatch({ type: "error", error: null });
@@ -3901,23 +3892,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   };
 
-  const handleCloudConsentAgree = async () => {
-    setShowCloudConsentWarning(false);
-    if (appSettings?.ai) {
-      const updated = { ...appSettings, ai: { ...appSettings.ai, cloud_consent: true } };
-      setAppSettings(updated);
-      await persistSettings(updated, false);
-    }
-    if (pendingPromptForConsent) {
-      void submitAiPrompt(pendingPromptForConsent);
-      setPendingPromptForConsent(null);
-    }
-    if (pendingRefineForConsent) {
-      void submitAiRefine(pendingRefineForConsent.draft, pendingRefineForConsent.routing, pendingRefineForConsent.feedback);
-      setPendingRefineForConsent(null);
-    }
-  };
-
   const cancelActiveAiRequest = async () => {
     const requestId = aiRequestGateRef.current.cancel();
     setAiGenerating(false);
@@ -3946,17 +3920,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const provider = appSettings.ai.provider;
     const endpoint = appSettings.ai.endpoint;
     const model = appSettings.ai.model;
-    const consent = appSettings.ai.cloud_consent;
 
     if (!model || model.trim() === "") {
       setAiError(t("ai.errorModelRequired"));
-      return;
-    }
-
-    // Check consent before sending conversation or project context to a cloud provider.
-    if ((provider === "gemini" || provider === "chatgpt_plan") && !consent) {
-      setPendingPromptForConsent(prompt);
-      setShowCloudConsentWarning(true);
       return;
     }
 
@@ -5639,23 +5605,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             tempoPrompt.resolve(decision);
           }}
         />
-      )}
-      {showCloudConsentWarning && (
-        <div className="export-dialog-backdrop cloud-consent-backdrop" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
-          <div className="export-dialog-content cloud-consent-dialog" role="dialog" aria-modal="true" aria-labelledby="cloud-consent-title" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header export-dialog-header">
-              <h3 id="cloud-consent-title">{t("ai.consentTitle")}</h3>
-              <CloseButton label={t("common.close")} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }} />
-            </div>
-            <p className="cloud-consent-body">
-              {appSettings?.ai?.provider === "chatgpt_plan" ? t("chatgptPlan.consent") : t("ai.consentBody")}
-            </p>
-            <div className="export-actions cloud-consent-actions">
-              <button className="btn-cancel" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>{t("ai.consentCancel")}</button>
-              <button className="btn-confirm" onClick={handleCloudConsentAgree}>{t("ai.consentAgree")}</button>
-            </div>
-          </div>
-        </div>
       )}
     </main>
   );

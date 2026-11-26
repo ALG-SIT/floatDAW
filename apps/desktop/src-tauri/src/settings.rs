@@ -63,8 +63,6 @@ pub struct AiSettings {
     /// Retired: AI requests have no time limit. Older settings files may still
     /// contain a value; it is read and ignored.
     pub timeout_seconds: Option<u32>,
-    /// Consent flags for cloud API usage.
-    pub cloud_consent: bool,
     /// Prefer TypeSafe Jev for fast typed prompt routing when configured.
     #[serde(default)]
     pub jev_enabled: bool,
@@ -74,9 +72,6 @@ pub struct AiSettings {
     /// TypeSafe System One model identifier.
     #[serde(default = "default_jev_model")]
     pub jev_model: String,
-    /// Explicit permission to send the prompt and compact routing state to TypeSafe.
-    #[serde(default)]
-    pub jev_cloud_consent: bool,
     /// Let reasoning-capable models think before answering in Partner runs.
     /// The reasoning is streamed to the Partner panel as it is generated.
     #[serde(default)]
@@ -98,11 +93,9 @@ impl Default for AiSettings {
             endpoint: None,
             model: None,
             timeout_seconds: None,
-            cloud_consent: false,
             jev_enabled: false,
             jev_endpoint: default_jev_endpoint(),
             jev_model: default_jev_model(),
-            jev_cloud_consent: false,
             partner_reasoning: false,
         }
     }
@@ -377,18 +370,6 @@ pub fn load_settings(path: &Path) -> Result<AppSettings, String> {
     }
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
     serde_json::from_str(&content).map_err(|e| e.to_string())
-}
-
-/// Verifies that persisted cloud consent names the requested provider.
-pub fn verify_cloud_consent_from_path(
-    settings_path: &Path,
-    provider: &crate::ai_provider::AiProviderKind,
-) -> Result<(), String> {
-    let settings = load_settings(settings_path)?;
-    if !settings.ai.cloud_consent || settings.ai.provider.as_ref() != Some(provider) {
-        return Err("Cloud AI consent not granted in AppSettings".to_string());
-    }
-    Ok(())
 }
 
 static PATH_LOCKS: std::sync::OnceLock<
@@ -675,44 +656,28 @@ mod tests {
     }
 
     #[test]
-    fn verify_cloud_consent_helper_behavior() {
+    fn loads_legacy_ai_settings_and_drops_retired_fields_on_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy["ai"]["provider"] = serde_json::json!("gemini");
+        legacy["ai"]["model"] = serde_json::json!("gemini-test");
+        legacy["ai"]["jev_enabled"] = serde_json::json!(true);
+        legacy["ai"]["cloud_consent"] = serde_json::json!(false);
+        legacy["ai"]["jev_cloud_consent"] = serde_json::json!(false);
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
-        use crate::ai_provider::AiProviderKind::Gemini;
-
-        // 1. Missing file: default has consent false, must fail
-        assert!(verify_cloud_consent_from_path(&path, &Gemini).is_err());
-
-        // 2. Saved with consent false: must fail
-        let mut settings = AppSettings::default();
-        settings.ai.provider = Some(Gemini);
-        settings.ai.cloud_consent = false;
+        let settings = load_settings(&path).unwrap();
+        assert_eq!(
+            settings.ai.provider,
+            Some(crate::ai_provider::AiProviderKind::Gemini)
+        );
+        assert_eq!(settings.ai.model.as_deref(), Some("gemini-test"));
+        assert!(settings.ai.jev_enabled);
         save_settings(&path, &settings).unwrap();
-        assert!(verify_cloud_consent_from_path(&path, &Gemini).is_err());
-
-        // 3. Saved with consent true: must succeed
-        settings.ai.cloud_consent = true;
-        save_settings(&path, &settings).unwrap();
-        assert!(verify_cloud_consent_from_path(&path, &Gemini).is_ok());
-    }
-
-    #[test]
-    fn gemini_consent_does_not_authorize_chatgpt_plan() {
-        use crate::ai_provider::AiProviderKind::{ChatgptPlan, Gemini};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let mut settings = AppSettings::default();
-        settings.ai.provider = Some(Gemini);
-        settings.ai.cloud_consent = true;
-        save_settings(&path, &settings).unwrap();
-        let check = |requested| verify_cloud_consent_from_path(&path, &requested);
-        assert!(check(Gemini).is_ok());
-        assert!(check(ChatgptPlan).is_err());
-        settings.ai.provider = Some(ChatgptPlan);
-        save_settings(&path, &settings).unwrap();
-        assert!(check(ChatgptPlan).is_ok());
-        assert!(check(Gemini).is_err());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["ai"].get("cloud_consent").is_none());
+        assert!(saved["ai"].get("jev_cloud_consent").is_none());
     }
 
     #[test]

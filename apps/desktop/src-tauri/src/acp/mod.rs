@@ -92,7 +92,9 @@ impl Agent {
 pub(crate) enum Request {
     Connect {
         agent: Agent,
-        cloud_consent: bool,
+        // Accept the retired field from older clients; Connect itself is sufficient.
+        #[serde(default, rename = "cloud_consent")]
+        _cloud_consent: Option<bool>,
     },
     Poll {
         connection: String,
@@ -827,14 +829,7 @@ async fn dispatch(
     facade: DesktopFacade,
     connections: Arc<Mutex<HashMap<String, Arc<Connection>>>>,
 ) -> Result<Value, String> {
-    if let Request::Connect {
-        agent,
-        cloud_consent,
-    } = request
-    {
-        if !cloud_consent {
-            return Err("Consent is required before connecting a cloud agent".into());
-        }
+    if let Request::Connect { agent, .. } = request {
         if connections
             .lock()
             .map_err(|_| "ACP state unavailable")?
@@ -1483,6 +1478,18 @@ mod tests {
         assert!(connection.drain_events().unwrap().is_empty());
     }
     #[test]
+    fn connect_request_needs_only_the_agent() {
+        for agent in ["codex", "claude", "antigravity", "opencode"] {
+            assert!(
+                serde_json::from_value::<Request>(json!({
+                    "action": "connect", "agent": agent,
+                }))
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn launch_packages_are_pinned_and_requests_are_closed() {
         assert!(Agent::Codex.package().ends_with("@2.2.2"));
         assert!(Agent::Claude.package().ends_with("@0.93.0"));
@@ -1498,7 +1505,7 @@ mod tests {
         );
         assert!(
             serde_json::from_value::<Request>(
-                json!({"action":"connect","agent":"opencode","cloud_consent":true})
+                json!({"action":"connect","agent":"opencode","cloud_consent":false})
             )
             .is_ok()
         );

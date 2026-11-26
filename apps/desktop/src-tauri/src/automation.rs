@@ -1373,9 +1373,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let endpoint: Option<String> = param_opt(params, "endpoint")?;
             let model: Option<String> = param_opt(params, "model")?;
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
-            if matches!(provider, crate::ai_provider::AiProviderKind::Gemini | crate::ai_provider::AiProviderKind::ChatgptPlan) {
-                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path(), &provider)?;
-            }
             let redacted = ctx
                 .secrets
                 .read_secret(&provider)?
@@ -1420,9 +1417,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "chat_ai" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
-            if matches!(provider, crate::ai_provider::AiProviderKind::Gemini | crate::ai_provider::AiProviderKind::ChatgptPlan) {
-                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path(), &provider)?;
-            }
             let model: String = param(params, "model")?;
             if model.trim().is_empty() {
                 return Err(RpcError::new("Model ID must be provided"));
@@ -1441,13 +1435,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let registry = ctx.ai_registry.clone();
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
-            let jev_secret = if settings.ai.jev_enabled && settings.ai.jev_cloud_consent {
-                ctx.secrets
-                    .read_jev_secret()?
-                    .map(crate::secrets::RedactedSecret)
-            } else {
-                None
-            };
+            let jev_secret = crate::jev_router::resolve_jev_secret(&settings.ai, || ctx.secrets.read_jev_secret())?;
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
@@ -1563,10 +1551,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let model: String = param(params, "model")?;
             if model.trim().is_empty() {
                 return Err(RpcError::new("Model ID must be provided"));
-            }
-            let settings_path = ctx.settings_path();
-            if matches!(provider, crate::ai_provider::AiProviderKind::Gemini | crate::ai_provider::AiProviderKind::ChatgptPlan) {
-                crate::settings::verify_cloud_consent_from_path(&settings_path, &provider)?;
             }
             let secret = ctx
                 .secrets
