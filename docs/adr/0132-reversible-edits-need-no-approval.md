@@ -12,9 +12,10 @@ CommandBusの履歴には、編集前後のプロジェクト全体が保存さ�
 ## 決定
 
 - **破壊的操作**は、CommandBusのUndoで変更前の状態を完全に復元できない操作とする。現在の全`CommandKind`を`Safe`とする。トラックやクリップの削除、プラグインの差し替え、エフェクトの削除も通常の編集として扱う。
-- 標準ポリシーでは、`ExecuteSafe`と`ExecuteDestructiveRequiresConfirm`のどちらも可逆編集を承認なしで実行する。Undo／Redoにも追加承認を求めない。`ReadOnly`と`ProposeOnly`は編集の実行を引き続き拒否する。認証済み主体の権限、対象revision、Batchの検証と一括適用は従来どおり維持する。
-- 承認判定はコマンドのcapabilityを使う。互換性のため残す`destructive_effects`は、削除された項目の数を示す参考値であり、実行権限や承認を決めない。
-- 内蔵Partnerは直接モードの可逆編集をコミットする。依頼内のコミットを既存のUndoグループに入れ、結果欄の「戻す」で取り消せる。比較や提案を依頼された場合はDraftモードを使う。
+- 標準ポリシーでは、`ExecuteSafe`と`ExecuteDestructiveRequiresConfirm`のどちらも可逆編集を承認なしで実行する。可逆なUndo／Redoにも追加承認を求めない。`ReadOnly`と`ProposeOnly`は編集の実行を引き続き拒否する。認証済み主体の権限、対象revision、Batchの検証と一括適用は従来どおり維持する。
+- 編集やUndo／Redoで稼働中のAU・VST3・CLAPが外れるとき、エンジンは確定直前に非リアルタイム経路で状態を取得し、編集前の履歴に反映する。状態を取得できないときは、その操作を不可逆として扱う。画面では同じ対象revisionと内容に対して一度だけ確認し、Partnerでは採用待ちのDraftにする。外部エージェントは既存の承認証票を使用する。
+- バックエンドがコマンドのcapabilityと、実行時に復元できる状態をもとに承認の要否を決める。`destructive_effects`は一部の削除操作を数える既存の参考値であり、削除総数や承認条件を表さない。
+- 内蔵Partnerは直接モードの可逆編集をコミットする。依頼内のコミットを既存のUndoグループに入れ、保持履歴の先頭に依頼の変更が連続していれば、結果欄の「戻す」でまとめて取り消せる。比較や提案を依頼された場合はDraftモードを使う。
 - Draftカードの「採用」を利用者の明示操作として扱う。保存済みのDraftだけを、そのDraftの基点revisionで採用する。採用後のネイティブ確認は重ねない。将来、戻せない操作を追加する場合は、対象revisionと正確な内容に結びついた明示承認を一度だけ求める。`PermissionClass::Destructive`、`confirm_destructive`、外部APIの承認証票はそのために維持する。
 
 ## 適用範囲

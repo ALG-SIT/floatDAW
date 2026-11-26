@@ -3177,7 +3177,9 @@ impl ToolApi {
             )
             .with_detail("draft_id", json!(draft_id)));
         }
-        let policy_level = if draft.destructive {
+        // An explicit decision can also approve a dynamic EngineService loss
+        // even when the serialized draft contains only statically safe commands.
+        let policy_level = if confirmed {
             PermissionLevel::ExecuteDestructiveRequiresConfirm
         } else {
             PermissionLevel::ExecuteSafe
@@ -3955,7 +3957,7 @@ pub struct DiffSummary {
     pub change_count: usize,
     /// Number of materially affected entities.
     pub affected_entities: usize,
-    /// Number of removed entities; informational only, not used for approval.
+    /// Legacy count of selected removal effects; not the total removals or an approval criterion.
     pub destructive_effects: usize,
     /// Ordered semantic operations.
     pub operations: Vec<DiffOperation>,

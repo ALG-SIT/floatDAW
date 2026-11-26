@@ -107,7 +107,7 @@ captureと編集は分離したCommandBus上で検証する。capture、権限�
 
 異なるplugin typeへの`ReplacePluginChain`は新しいinstance状態を作る。同じUUIDを再利用する場合も、旧typeのvendor blobを新typeへ適用しない。保存schemaの変更はない。
 
-FXの削除と音源の置換には、対象trackとinstanceを指定する`RemoveEffect`（`remove_effect`）を使う。残る`EffectInstance`のID、stable slot、パラメーター、state blob、enabled、media、latencyはそのまま保持する。削除したinstanceを指すautomationだけを孤立状態へ移し、ポイントは残す。対象のinstanceをSENDの入出力に使っている場合は拒否する。同じBatchで先に`RemoveSend`を明示すれば削除できる。音源の置換は、旧音源の削除と新しいUUIDの挿入を一括で適用する。`ReplacePluginChain`の全置換契約は維持し、部分削除には使わない。`RemoveEffect`は構造を変える破壊的Commandとして公開し、承認とsnapshotによるUndoを適用する。IPCと保存schemaは増やさない。CLAPの構造変更は既存の停止・capture経路を通す。
+FXの削除と音源の置換には、対象trackとinstanceを指定する`RemoveEffect`（`remove_effect`）を使う。残る`EffectInstance`のID、stable slot、パラメーター、state blob、enabled、media、latencyはそのまま保持する。削除したinstanceを指すautomationだけを孤立状態へ移し、ポイントは残す。対象のinstanceをSENDの入出力に使っている場合は拒否する。同じBatchで先に`RemoveSend`を明示すれば削除できる。音源の置換は、旧音源の削除と新しいUUIDの挿入を一括で適用する。`ReplacePluginChain`の全置換契約は維持し、部分削除には使わない。削除と差し替えの承認要否は[ADR-0132](0132-reversible-edits-need-no-approval.md)に従う。外れる外部プロセッサを停止中にcaptureし、その状態を編集前のsnapshotへ反映する。IPCと保存schemaは増やさない。
 
 サンプルレート変更は全ての実行中外部processorを再生成するため、変換前の同じcapture処理でstateを保存し、変換とgraph構築が成功してから反映する。
 

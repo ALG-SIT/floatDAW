@@ -162,6 +162,7 @@ pub struct ApplyContext {
     policy: CommandPolicy,
     mode: ApplyMode,
     confirmed: bool,
+    confirmation_target_only: bool,
     /// Refinement lineage summary associated with adoption.
     pub lineage_summary: Option<crate::LineageSummary>,
     source: ActionSource,
@@ -179,6 +180,7 @@ impl ApplyContext {
             policy,
             mode: ApplyMode::Execute,
             confirmed: false,
+            confirmation_target_only: false,
             lineage_summary: None,
             source,
             action_id: None,
@@ -195,6 +197,7 @@ impl ApplyContext {
             policy,
             mode: ApplyMode::Propose,
             confirmed: false,
+            confirmation_target_only: false,
             lineage_summary: None,
             source,
             action_id: None,
@@ -206,6 +209,18 @@ impl ApplyContext {
     pub const fn with_confirmation(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
         self
+    }
+
+    /// Restricts the explicit confirmation entry point to an eligible target.
+    /// The EngineService checks dynamic external processor loss at the commit revision.
+    pub const fn with_confirmation_target_only(mut self) -> Self {
+        self.confirmation_target_only = true;
+        self
+    }
+
+    /// Whether the engine must reject a batch with no confirmation-eligible target.
+    pub const fn confirmation_target_only(&self) -> bool {
+        self.confirmation_target_only
     }
 
     /// Attaches refinement lineage summary to this execution context.
