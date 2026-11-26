@@ -75,4 +75,4 @@ peakとRMSが有限でゼロでないこと、dropped samples、xrunの増分、
 
 保存後は`has_unsaved_changes=false`、`plugin_state_capture_incomplete=false`と外部エフェクトの`state_ref`を確認する。`shutdown`は保存しない。終了とsession lockの解放を待ち、`launch --project P --no-audio`で再起動する。再起動時は`--new-project`を付けず、保存した状態と音声を再確認する。
 
-Automationは認証付きのローカルアクセスであり、trusted UIの編集ポリシーを使う。`P/.floatdaw/automation.json`は起動ごとのtokenを含むため、レポート、Git、メッセージへコピーしない。外部MCPの権限は認証principalのgrantに従う。クラウドへの送信は各経路の同意設定に従う。
+Automationは認証付きのローカルアクセスであり、trusted UIの編集ポリシーを使う。`P/.floatdaw/automation.json`は起動ごとのtokenを含むため、レポート、Git、メッセージへコピーしない。外部MCPの権限は認証principalのgrantに従う。AIパートナーのRPCは、リクエストで指定したプロバイダまたはACPエージェントを使う。各サービスの認証は引き続き必要である。

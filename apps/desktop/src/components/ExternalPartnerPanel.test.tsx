@@ -25,7 +25,7 @@ describe("external Partner connection", () => {
     expect(container.querySelector('input[type="checkbox"]')).toBeNull();
     expect(mockInvoke).not.toHaveBeenCalled();
     await act(async () => button("Claude Agentに接続").click());
-    expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "claude", cloud_consent: true } });
+    expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "claude" } });
     await act(async () => button("Claude Subscription").click());
     expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "authenticate", connection: "c", method_id: "claude-ai-login" } });
     expect(button("送信").disabled).toBe(true);
@@ -299,7 +299,7 @@ it("renders correct onboarding and connects with antigravity and opencode agents
   expect(button("Antigravityに接続").disabled).toBe(false);
 
   await act(async () => button("Antigravityに接続").click());
-  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "antigravity", cloud_consent: true } });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "antigravity" } });
 
   act(() => root.unmount());
   root = createRoot(container);
@@ -308,7 +308,7 @@ it("renders correct onboarding and connects with antigravity and opencode agents
   expect(button("OpenCodeに接続").disabled).toBe(false);
 
   await act(async () => button("OpenCodeに接続").click());
-  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode", cloud_consent: true } });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode" } });
 });
 
 it("displays safe rate limit error with reset time and does not suggest re-login", async () => {

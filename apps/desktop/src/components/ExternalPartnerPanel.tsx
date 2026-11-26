@@ -190,7 +190,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       if (connection.current) await request({ action: "disconnect", connection: connection.current }).catch(() => {});
       connection.current = null;
       setSession(null);
-      const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: true });
+      const result = await request<AcpSession>({ action: "connect", agent });
       if (!live.current) { void request({ action: "disconnect", connection: result.connection }); return; }
       connection.current = result.connection;
       setSession(result);
@@ -305,7 +305,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     }}>
       {!session && <div className="acp-onboarding"><Icon name="audio" size={28} /><h3>{t("acp.connect", { agent: label })}</h3><p>{t("acp.description", { agent: label })}</p>
         <button className="btn-confirm" type="button" disabled={busy} onClick={() => void run(async () => {
-          const result = await request<AcpSession>({ action: "connect", agent, cloud_consent: true });
+          const result = await request<AcpSession>({ action: "connect", agent });
           if (!live.current) { void request({ action: "disconnect", connection: result.connection }); return; }
           connection.current = result.connection; setSessionId(result.session_id ?? ""); setView({ ...emptyAcpView(), model: acpModel(result.session), configs: acpConfigs(result.session) }); setResumeHistoryUnavailable(false); setSession(result);
           if (result.session_error) setError(result.session_error);

@@ -195,11 +195,11 @@ runごとの記録は、アプリの設定ディレクトリの`partner-traces/`
 
 ## Jevを使う場合
 
-内部Partnerでは、必要に応じてJevによるSkill選択で処理を高速化できる。設定でJevを有効にし、クラウド送信への同意がある場合に限り、現在のprompt、production root Skill、候補Skill本文をTypeSafe/Jevへ送り、次に使うSkillを選ばせる。Skill routing APIにはproject stateや
+内部Partnerでは、必要に応じてJevによるSkill選択で処理を高速化できる。設定でJevを有効にし、認証情報を設定すると、現在のprompt、production root Skill、候補Skill本文をTypeSafe/Jevへ送り、次に使うSkillを選ばせる。Skill routing APIにはproject stateや
 production sessionを含めない。contextは120 KB以下、呼び出しtimeoutは最大8秒とする。エラー、confidence不足、候補にないIDが返った場合は、通常のLLMが同じindexを読み、Skillを選ぶ経路へ切り替える。
 
 Skills本文は製品に同梱された公開制作指針である。Jevを使う経路では、ユーザーのpromptとともにクラウドへ送信される。
-promptに個人情報・機密・未公開内容を含める場合は、既存の同意設定と送信内容を確認する。Jevが無効なら呼び出さない。
+Jevが無効なら呼び出さない。依頼をローカルモデルだけで処理するには、ローカルプロバイダを選び、Jevも無効にする。
 この説明は、すべてのAgent／operationにJev送信を適用するものではない。別のJev routing／answer経路では、それぞれの設定と実装上の
 context選択に従い、不要なproject contextを送らない。
 

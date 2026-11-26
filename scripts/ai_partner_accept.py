@@ -347,9 +347,7 @@ def provider_settings(
             "endpoint": endpoint or (DEFAULT_LM_STUDIO_ENDPOINT if provider == "lm_studio" else DEFAULT_GEMINI_ENDPOINT),
             "model": model,
             "timeout_seconds": timeout_seconds,
-            "cloud_consent": provider == "gemini",
             "jev_enabled": use_jev,
-            "jev_cloud_consent": use_jev,
         }
     )
     call_floatctl(

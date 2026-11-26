@@ -363,6 +363,12 @@ pub const METHODS: &[&str] = &[
     "save_jev_secret",
     "delete_jev_secret",
     "jev_secret_source",
+    "chatgpt_plan_sign_in",
+    "chatgpt_plan_cancel_sign_in",
+    "chatgpt_plan_status",
+    "chatgpt_plan_sign_out",
+    "chatgpt_plan_acknowledge_welcome",
+    "open_chatgpt_usage",
     "list_ai_models",
     "chat_ai",
     "acp_request",
@@ -1283,6 +1289,23 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 })
                 .collect::<Vec<_>>())
         }
+        "chatgpt_plan_sign_in" => {
+            let reconsent = param_opt(params, "reconsent")?.unwrap_or(false);
+            ok(ctx.block_on_ai(crate::chatgpt_auth::sign_in(reconsent))??)
+        }
+        "chatgpt_plan_cancel_sign_in" => {
+            crate::chatgpt_auth::cancel_sign_in();
+            ok(Value::Null)
+        }
+        "chatgpt_plan_status" => {
+            ok(ctx.block_on_ai(crate::chatgpt_auth::status())??)
+        }
+        "chatgpt_plan_sign_out" => {
+            ok(ctx.block_on_ai(crate::chatgpt_auth::sign_out())??)
+        }
+        "chatgpt_plan_acknowledge_welcome" => {
+            ok(ctx.block_on_ai(crate::chatgpt_auth::acknowledge_welcome())??)
+        }
         "has_ai_secret" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             ok(ctx.secrets.has_secret(&provider))
@@ -1320,6 +1343,9 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ctx.secrets.delete_secret(&provider)?;
             ok(Value::Null)
         }
+        "open_chatgpt_usage" => {
+            ok(ctx.block_on_ai(crate::commands::open_chatgpt_usage())??)
+        }
         "list_ai_models" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             let endpoint: Option<String> = param_opt(params, "endpoint")?;
@@ -1347,9 +1373,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let endpoint: Option<String> = param_opt(params, "endpoint")?;
             let model: Option<String> = param_opt(params, "model")?;
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
-            if provider == crate::ai_provider::AiProviderKind::Gemini {
-                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path())?;
-            }
             let redacted = ctx
                 .secrets
                 .read_secret(&provider)?
@@ -1394,9 +1417,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "chat_ai" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
-            if provider == crate::ai_provider::AiProviderKind::Gemini {
-                crate::settings::verify_cloud_consent_from_path(&ctx.settings_path())?;
-            }
             let model: String = param(params, "model")?;
             if model.trim().is_empty() {
                 return Err(RpcError::new("Model ID must be provided"));
@@ -1415,13 +1435,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let registry = ctx.ai_registry.clone();
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
-            let jev_secret = if settings.ai.jev_enabled && settings.ai.jev_cloud_consent {
-                ctx.secrets
-                    .read_jev_secret()?
-                    .map(crate::secrets::RedactedSecret)
-            } else {
-                None
-            };
+            let jev_secret = crate::jev_router::resolve_jev_secret(&settings.ai, || ctx.secrets.read_jev_secret())?;
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
@@ -1537,10 +1551,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let model: String = param(params, "model")?;
             if model.trim().is_empty() {
                 return Err(RpcError::new("Model ID must be provided"));
-            }
-            let settings_path = ctx.settings_path();
-            if provider == crate::ai_provider::AiProviderKind::Gemini {
-                crate::settings::verify_cloud_consent_from_path(&settings_path)?;
             }
             let secret = ctx
                 .secrets

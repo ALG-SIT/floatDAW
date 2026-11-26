@@ -28,6 +28,11 @@ pub fn config_dir() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("FLOAT_CONFIG_DIR") {
         return std::path::PathBuf::from(dir);
     }
+    default_config_dir()
+}
+
+/// Resolves the per-user configuration directory without test overrides.
+pub(crate) fn default_config_dir() -> std::path::PathBuf {
     let identifier = "com.floatdaw.desktop";
     #[cfg(target_os = "macos")]
     {

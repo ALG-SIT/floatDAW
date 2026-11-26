@@ -1470,10 +1470,6 @@ p {
 
 .export-dialog-content .export-dialog-header { margin-bottom: 20px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .export-dialog-content .export-dialog-header h3 { margin: 0; padding: 0; border: 0; }
-.cloud-consent-backdrop { z-index: var(--z-modal-nested); }
-.cloud-consent-dialog { max-width: 450px; }
-.cloud-consent-body { margin: 12px 0; font-size: var(--font-md); line-height: 1.4; }
-.cloud-consent-actions { display: flex; gap: 12px; justify-content: flex-end; margin-top: 16px; }
 
 .export-dialog-content h3 {
   margin-top: 0;

@@ -24,6 +24,9 @@ mod appearance;
 pub mod automation;
 /// Shell-independent runtime construction and startup policies.
 pub mod boot;
+/// ChatGPT plan Responses contracts.
+pub(crate) mod chatgpt_auth;
+pub mod chatgpt_plan;
 mod commands;
 mod conversation_log;
 pub mod engine_policy;
@@ -1852,6 +1855,12 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::save_jev_secret,
         commands::delete_jev_secret,
         commands::jev_secret_source,
+        commands::chatgpt_plan_sign_in,
+        commands::chatgpt_plan_cancel_sign_in,
+        commands::chatgpt_plan_status,
+        commands::chatgpt_plan_sign_out,
+        commands::chatgpt_plan_acknowledge_welcome,
+        commands::open_chatgpt_usage,
         commands::list_ai_models,
         commands::chat_ai,
         commands::acp_request,
@@ -1990,6 +1999,12 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::save_jev_secret,
         commands::delete_jev_secret,
         commands::jev_secret_source,
+        commands::chatgpt_plan_sign_in,
+        commands::chatgpt_plan_cancel_sign_in,
+        commands::chatgpt_plan_status,
+        commands::chatgpt_plan_sign_out,
+        commands::chatgpt_plan_acknowledge_welcome,
+        commands::open_chatgpt_usage,
         commands::list_ai_models,
         commands::chat_ai,
         commands::acp_request,

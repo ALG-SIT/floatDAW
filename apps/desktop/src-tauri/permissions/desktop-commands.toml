@@ -654,3 +654,33 @@ commands.allow = ["musical_typing_input"]
 identifier = "allow-musical-typing-state"
 description = "Allow the main window to send what the Musical Typing window draws."
 commands.allow = ["musical_typing_state"]
+
+[[permission]]
+identifier = "allow-chatgpt-plan-sign-in"
+description = "Sign in with ChatGPT using the system browser."
+commands.allow = ["chatgpt_plan_sign_in"]
+
+[[permission]]
+identifier = "allow-chatgpt-plan-cancel-sign-in"
+description = "Cancel a pending ChatGPT authorization."
+commands.allow = ["chatgpt_plan_cancel_sign_in"]
+
+[[permission]]
+identifier = "allow-chatgpt-plan-status"
+description = "Read ChatGPT sign-in and plan permission status."
+commands.allow = ["chatgpt_plan_status"]
+
+[[permission]]
+identifier = "allow-chatgpt-plan-sign-out"
+description = "Sign out of ChatGPT plan usage."
+commands.allow = ["chatgpt_plan_sign_out"]
+
+[[permission]]
+identifier = "allow-chatgpt-plan-acknowledge-welcome"
+description = "Acknowledge the first-use ChatGPT plan notice."
+commands.allow = ["chatgpt_plan_acknowledge_welcome"]
+
+[[permission]]
+identifier = "allow-open-chatgpt-usage"
+description = "Opens the fixed ChatGPT usage settings page."
+commands.allow = ["open_chatgpt_usage"]
