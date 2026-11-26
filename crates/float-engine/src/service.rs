@@ -2061,6 +2061,7 @@ pub struct OfflineSnapshotRenderer {
     media: PlaybackMedia,
     generation: u64,
     batch_active: Arc<AtomicBool>,
+    preroll_start: u64,
 }
 
 impl Drop for OfflineSnapshotRenderer {
@@ -2070,6 +2071,13 @@ impl Drop for OfflineSnapshotRenderer {
 }
 
 impl OfflineSnapshotRenderer {
+    /// Starts this detached render's DSP history at the supplied sample instead
+    /// of at the song origin. Intended for bounded, approximate visualization.
+    pub fn with_preroll_start(mut self, preroll_start: u64) -> Self {
+        self.preroll_start = preroll_start;
+        self
+    }
+
     /// Renders a caller-isolated project using the captured media and compiler.
     pub fn render_project_target(
         &self,
@@ -2078,14 +2086,13 @@ impl OfflineSnapshotRenderer {
         end_sample: u64,
         master_sum_target: Option<TrackId>,
     ) -> Result<OfflineRender, EngineServiceError> {
-        render_project_snapshot(
+        render_project_snapshot_with_preroll(
             &Mutex::new(None),
             &self.compiler,
             project,
             &self.media,
             self.generation,
-            start_sample,
-            end_sample,
+            (self.preroll_start, start_sample, end_sample),
             master_sum_target,
         )
     }
@@ -2581,12 +2588,33 @@ fn render_project_snapshot(
     end_sample: u64,
     master_sum_target: Option<TrackId>,
 ) -> Result<OfflineRender, EngineServiceError> {
+    render_project_snapshot_with_preroll(
+        offline_graph,
+        compiler,
+        project,
+        media,
+        generation,
+        (0, start_sample, end_sample),
+        master_sum_target,
+    )
+}
+
+fn render_project_snapshot_with_preroll(
+    offline_graph: &Mutex<Option<OfflineGraphCache>>,
+    compiler: &GraphCompiler,
+    project: &Project,
+    media: &PlaybackMedia,
+    generation: u64,
+    (preroll_start, start_sample, end_sample): (u64, u64, u64),
+    master_sum_target: Option<TrackId>,
+) -> Result<OfflineRender, EngineServiceError> {
     let start = i64::try_from(start_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
     let end = i64::try_from(end_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
     let request = crate::recording::RenderRequest {
         start,
         end,
-        preroll_start: 0,
+        preroll_start: i64::try_from(preroll_start)
+            .map_err(|_| GraphCompileError::InvalidTimelineRange)?,
         latency_frames: 0,
         tail: crate::recording::TailPolicy::FixedFrames(0),
     };
@@ -13222,6 +13250,7 @@ fn service_thread_loop(
                     media: service.media.clone(),
                     generation: service.next_generation,
                     batch_active: Arc::clone(&service.bulk_analysis_active),
+                    preroll_start: 0,
                 };
                 let _ = response.send(Ok((service.snapshot(), renderer)));
             }

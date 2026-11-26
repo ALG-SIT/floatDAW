@@ -23,9 +23,11 @@ revision、branch、対象track/group/マスター、処理前後のtap、サン
 
 ## 波形とスペクトログラム
 
-ビジョン対応のモデルでは、`find_tools`で`render_visual`を探す。`kind: "stems"`は単独レンダーの波形をトラックごとに並べ、`kind: "spectrogram"`はミックスの時間と周波数の分布を示す。`track_id`を指定すると対象を絞れる。`range`はプロジェクトのサンプルフレームで指定する。長い曲では比較したい区間ごとに範囲を指定する。
+ビジョン対応のモデルでは、`find_tools`で`render_visual`を探す。`kind: "stems"`は単独レンダーの波形をトラックごとに並べ、`kind: "spectrogram"`は時間と周波数の分布を示す。省略時は曲全体を描く。`track_id`は表示するトラック、`range`は時間軸を絞る。`range`はプロジェクトのサンプルフレームで指定する。
 
-画像と一緒に`summary`の`revision`、`range`、`target`、`lanes`、`scale`、`limits`を読む。波形の名前は画像の上から順に`lanes`に並び、セクション名は`markers`にある。`limits.range_truncated`と`limits.omitted_lanes`は表示を省いた範囲とトラックを示す。画像は全体像をつかむ目安として使い、レベルの評価には`peak_linear`、`rms_linear`と`fidelity`を引用する。帯域のエネルギーやラウドネスの測定には`analyze_audio`を使う。画像が添付されないモデルでも要約を使える。
+`summary`の`revision`、`range`、`target`、`lanes`、`scale`、`limits`を読む。画像のレーン番号は`lanes[].number`と対応し、`bars`と`markers`に小節番号とセクション名がある。`limits.range_truncated`がtrueの場合は`requested_range`と`range`を比較し、`limits.omitted_track_ids`で省いたトラックを確かめる。省略分や細部を読むにはトラックまたは範囲を絞る。
+
+レベルを示すときは`peak_linear`、`rms_linear`と`fidelity`を引用する。`bounded_preroll`がある抜粋は、長い余韻やプラグインの状態が曲頭からのレンダーと異なることがある。帯域エネルギーやラウドネスの測定には`analyze_audio`を使う。画像が添付されないモデルでも同じ要約を使える。
 
 ## 測定応答と活動表示のフィールド
 

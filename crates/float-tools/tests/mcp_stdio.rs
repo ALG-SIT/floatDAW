@@ -201,27 +201,17 @@ fn stdio_initialize_list_capabilities_and_authorized_adoption() {
     assert_eq!(status["scope"], "project_mix");
     assert_eq!(status["result"]["range"]["end_sample"], 512);
 
-    let visual = call_tool(
+    let outside_project = call_tool(
         &mut stdin,
         &mut stdout,
         call_id,
         "agent_call",
         json!({"method":"render_visual","params":{"kind":"spectrogram","range":{"start_sample":0,"end_sample":512}}}),
     );
-    let visual = &visual["result"];
     assert_eq!(
-        visual["structuredContent"]["summary"]["range"]["end_sample"],
-        512
+        outside_project["result"]["isError"], true,
+        "empty project has no visual range"
     );
-    assert!(visual["structuredContent"].get("image").is_none());
-    let image = visual["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|content| content["type"] == "image")
-        .unwrap();
-    assert_eq!(image["mimeType"], "image/png");
-    assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
 
     let capabilities = call_tool(&mut stdin, &mut stdout, 3, "get_capabilities", json!({}));
     assert_eq!(
@@ -307,6 +297,78 @@ fn stdio_initialize_list_capabilities_and_authorized_adoption() {
     assert_eq!(users[0]["track_id"], json!(track_id));
     assert_eq!(users[0]["kind"], "audio");
     assert_eq!(users[0]["name"], "MCP track");
+
+    // Seed an actual in-song range for the image transport check. The preceding
+    // empty-project probe intentionally exercises the rejection path.
+    use float_core::{
+        AddClip, AddTrack, BeatTick, ClipContent, ClipExtent, ClipId, ClipPlacement,
+        MidiClipContent, TICKS_PER_QUARTER, TrackId, TrackKind,
+    };
+    let midi = TrackId::from_uuid(Uuid::from_u128(101));
+    let quarter = BeatTick::new(TICKS_PER_QUARTER).unwrap();
+    let add_track = float_core::Command::AddTrack(AddTrack {
+        id: midi,
+        kind: TrackKind::Midi,
+        name: "Visual fixture".into(),
+    });
+    let add_clip = float_core::Command::AddClip(AddClip {
+        track: midi,
+        clip: ClipId::from_uuid(Uuid::from_u128(102)),
+        placement: ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        extent: ClipExtent::Musical { len: quarter },
+        content: ClipContent::Midi(MidiClipContent {
+            notes: vec![],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: quarter,
+        }),
+    });
+    let proposal = call_tool(
+        &mut stdin,
+        &mut stdout,
+        call_id + 1,
+        "propose_commands",
+        json!({"batch":{"label":"Visual fixture","commands":[add_track,add_clip]}}),
+    );
+    let draft_id = proposal["result"]["structuredContent"]["result"]["draft_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("could not seed visual material: {proposal}"));
+    let adoption = call_tool(
+        &mut stdin,
+        &mut stdout,
+        call_id + 2,
+        "adopt_draft",
+        json!({"draft_id":draft_id}),
+    );
+    assert_eq!(adoption["result"]["structuredContent"]["ok"], true);
+    let visual = call_tool(
+        &mut stdin,
+        &mut stdout,
+        call_id + 3,
+        "agent_call",
+        json!({"method":"render_visual","params":{"kind":"spectrogram","range":{"start_sample":0,"end_sample":512}}}),
+    );
+    let visual = &visual["result"];
+    assert_eq!(
+        visual["structuredContent"]["summary"]["range"]["end_sample"],
+        512
+    );
+    assert!(visual["structuredContent"].get("image").is_none());
+    let image = visual["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|content| content["type"] == "image")
+        .unwrap();
+    assert_eq!(image["mimeType"], "image/png");
+    assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+
+    assert_eq!(
+        visual["structuredContent"]["summary"]["revision"],
+        initial_revision + 2
+    );
 
     drop(stdin);
     assert!(child.wait().unwrap().success());

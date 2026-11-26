@@ -310,7 +310,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<VisualArgs>(
             "render_visual",
-            "Render a PNG of aligned isolated stem waveforms or a mix/track spectrogram. Pass kind (stems or spectrogram), optional track_id, and optional half-open range in project sample frames. The image is a guide, not a substitute for numeric measurements.",
+            "Render a PNG of aligned isolated stem waveforms or a mix/track spectrogram. Pass kind (stems or spectrogram), optional track_id, and optional half-open range in project sample frames (default: whole song). Read the actual range, omitted lanes, and fidelity in the summary. The image is a guide, not a substitute for numeric measurements.",
         ),
         entry::<ProjectAnalysisArgs>(
             "analyze_project",

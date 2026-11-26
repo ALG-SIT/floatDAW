@@ -770,6 +770,285 @@ fn clip_analysis_excludes_an_overlapping_clip_on_the_same_track() {
     assert_eq!(api.get_project_overview().unwrap().revision, revision);
 }
 
+fn late_visual_api(start: i64) -> ToolApi {
+    let media = media_id(960);
+    let mut region = clip(961, media, FRAMES);
+    region.placement = ClipPlacement::Absolute {
+        start: SampleTime::new(start).unwrap(),
+    };
+    let track = Track::with_clips(
+        TrackId::from_uuid(uid(962)),
+        TrackKind::Audio,
+        "Late tone",
+        vec![region],
+        TrackMixState::default(),
+    );
+    api(
+        project(vec![track], vec![asset(media, "late")]),
+        HashMap::from([(media, sine(1000.0, 0.5, FRAMES))]),
+    )
+}
+
+#[test]
+fn render_visual_default_stems_include_audio_past_thirty_seconds() {
+    let start = 31 * i64::from(SAMPLE_RATE);
+    let result = late_visual_api(start)
+        .agent_call("render_visual", serde_json::json!({"kind":"stems"}))
+        .unwrap();
+    let summary = &result["summary"];
+    assert_eq!(summary["range"]["end_sample"], start + FRAMES);
+    assert_eq!(summary["limits"]["range_truncated"], false);
+    assert!(summary["lanes"][0]["peak_linear"].as_f64().unwrap() > 0.2);
+}
+
+#[test]
+fn render_visual_selected_track_defaults_to_whole_song() {
+    let media = media_id(963);
+    let selected = TrackId::from_uuid(uid(964));
+    let first = Track::with_clips(
+        selected,
+        TrackKind::Audio,
+        "Selected",
+        vec![clip(965, media, FRAMES)],
+        TrackMixState::default(),
+    );
+    let mut late_clip = clip(966, media, FRAMES);
+    late_clip.placement = ClipPlacement::Absolute {
+        start: SampleTime::new(FRAMES * 2).unwrap(),
+    };
+    let later = Track::with_clips(
+        TrackId::from_uuid(uid(967)),
+        TrackKind::Audio,
+        "Late",
+        vec![late_clip],
+        TrackMixState::default(),
+    );
+    let result = api(
+        project(vec![first, later], vec![asset(media, "scope")]),
+        HashMap::from([(media, sine(1000.0, 0.5, FRAMES))]),
+    )
+    .agent_call(
+        "render_visual",
+        serde_json::json!({"kind":"stems", "track_id":selected}),
+    )
+    .unwrap();
+    assert_eq!(result["summary"]["range"]["end_sample"], FRAMES * 3);
+    assert_eq!(result["summary"]["lanes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn render_visual_late_excerpt_reports_bounded_preroll() {
+    let start = 50 * i64::from(SAMPLE_RATE);
+    let result = late_visual_api(start)
+        .agent_call(
+            "render_visual",
+            serde_json::json!({"kind":"stems", "range": {
+                "start_sample":start, "end_sample":start+FRAMES
+            }}),
+        )
+        .unwrap();
+    let summary = &result["summary"];
+    assert_eq!(
+        summary["processing_start_sample"],
+        start - 2 * i64::from(SAMPLE_RATE)
+    );
+    assert_eq!(summary["range"]["start_sample"], start);
+    assert!(summary["lanes"][0]["peak_linear"].as_f64().unwrap() > 0.2);
+}
+
+fn visual_fixture(kind: &str) -> serde_json::Value {
+    late_visual_api(FRAMES / 2)
+        .agent_call("render_visual", serde_json::json!({"kind":kind}))
+        .unwrap()
+}
+
+fn visual_png(result: &serde_json::Value) -> image::RgbImage {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(result["image"]["data"].as_str().unwrap())
+        .unwrap();
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .unwrap()
+        .to_rgb8()
+}
+
+#[test]
+fn render_visual_json_uses_base64_data() {
+    let result = visual_fixture("stems");
+    assert!(
+        result["image"]["data"]
+            .as_str()
+            .is_some_and(|data| data.starts_with("iVBORw0KGgo"))
+    );
+    assert!(result["image"].get("bytes").is_none());
+    assert_eq!(visual_png(&result).width(), 960);
+}
+
+#[test]
+fn render_visual_stems_label_lanes_and_bars() {
+    let result = visual_fixture("stems");
+    let summary = &result["summary"];
+    assert_eq!(summary["lanes"][0]["number"], 1);
+    assert_eq!(summary["lanes"][0]["name"], "Late tone");
+    assert_eq!(
+        summary["bars"][0],
+        serde_json::json!({"number":1,"x_pixel":0,"sample":0})
+    );
+    let top = summary["lanes"][0]["top_pixel"].as_u64().unwrap() as u32;
+    let img = visual_png(&result);
+    let has_label = |start, end| {
+        (start..end).any(|y| (0..16).any(|x| img.get_pixel(x, y).0.iter().all(|&c| c > 180)))
+    };
+    assert!(has_label(0, top));
+    assert!(has_label(top, top + 14));
+}
+
+#[test]
+fn render_visual_bars_keep_project_numbers_across_meter_change_and_overlap() {
+    use float_core::{BeatTick, Marker, MarkerId, MeterMap, MeterSegment, TICKS_PER_QUARTER};
+    let media = media_id(968);
+    let change = 3 * FRAMES;
+    let position = ClipPlacement::Absolute {
+        start: SampleTime::new(change).unwrap(),
+    };
+    let meter = MeterMap::new(vec![
+        MeterSegment::new(BeatTick::ZERO, TimeSignature::new(4, 4).unwrap()).unwrap(),
+        MeterSegment::new(
+            BeatTick::new(6 * TICKS_PER_QUARTER).unwrap(),
+            TimeSignature::new(3, 4).unwrap(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let meta = ProjectMeta::with_meter_map(
+        1,
+        ProjectId::from_uuid(uid(1)),
+        SAMPLE_RATE,
+        TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+        meter,
+    )
+    .unwrap();
+    let mut region = clip(969, media, 2 * FRAMES);
+    region.placement = position;
+    let track = Track::with_clips(
+        TrackId::from_uuid(uid(970)),
+        TrackKind::Audio,
+        "Meter",
+        vec![region],
+        TrackMixState::default(),
+    );
+    let project = Project::with_markers_and_creative_intents(
+        meta,
+        vec![track],
+        MixerState::default(),
+        vec![asset(media, "meter")],
+        vec![Marker {
+            id: MarkerId::from_uuid(uid(971)),
+            name: "Change".into(),
+            position,
+        }],
+        vec![],
+    )
+    .unwrap();
+    let result = api(
+        project,
+        HashMap::from([(media, sine(1000.0, 0.5, 2 * FRAMES))]),
+    )
+    .agent_call(
+        "render_visual",
+        serde_json::json!({"kind":"stems","range":{"start_sample":120000,"end_sample":240000}}),
+    )
+    .unwrap();
+    let summary = &result["summary"];
+    assert_eq!(summary["start_bar"], 2);
+    assert_eq!(
+        summary["bars"],
+        serde_json::json!([
+            {"number":3,"sample":change,"x_pixel":192},
+            {"number":4,"sample":216000,"x_pixel":768}
+        ])
+    );
+    assert_eq!(
+        summary["markers"][0],
+        serde_json::json!({"name":"Change","sample":change,"x_pixel":192})
+    );
+    let png = visual_png(&result);
+    assert_ne!(png.get_pixel(192, 22), png.get_pixel(192, 36));
+}
+
+#[test]
+fn render_visual_regions_have_a_short_bold_edge_and_tinted_background() {
+    let result = visual_fixture("stems");
+    let top = result["summary"]["lanes"][0]["top_pixel"].as_u64().unwrap() as u32;
+    let img = visual_png(&result);
+    let boundary = img.width() / 3;
+    assert_ne!(
+        img.get_pixel(boundary - 10, top + 20),
+        img.get_pixel(boundary + 10, top + 20)
+    );
+    let ink = img.get_pixel(boundary, top + 6);
+    assert_eq!(ink, img.get_pixel(boundary + 1, top + 6));
+    assert_ne!(ink, img.get_pixel(boundary, top + 20));
+}
+
+#[test]
+fn render_visual_spectrogram_has_larger_axes_and_frequency_ticks() {
+    let result = visual_fixture("spectrogram");
+    let img = visual_png(&result);
+    assert_eq!(img.dimensions(), (960, 480));
+    assert_eq!(result["summary"]["scale"]["color_map"], "magma");
+    assert_eq!(
+        result["summary"]["scale"]["frequency_ticks_hz"],
+        serde_json::json!([100, 1000, 10000])
+    );
+    for hz in [100.0_f64, 1000.0, 10000.0] {
+        let y = 16 + (463.0 * (1.0 - (hz / 20.0).log10() / 3.0)).round() as u32;
+        assert_ne!(
+            img.get_pixel(100, y),
+            img.get_pixel(100, y - 1),
+            "missing {hz} Hz grid"
+        );
+    }
+}
+
+#[test]
+fn render_visual_reports_peak_workers_with_ordered_lanes() {
+    let media = media_id(975);
+    let tracks = ["First", "Second", "Third"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let id = 976 + index as u128;
+            Track::with_clips(
+                TrackId::from_uuid(uid(id)),
+                TrackKind::Audio,
+                name,
+                vec![clip(id + 10, media, FRAMES)],
+                TrackMixState::default(),
+            )
+        })
+        .collect();
+    let result = api(
+        project(tracks, vec![asset(media, "workers")]),
+        HashMap::from([(media, sine(1000.0, 0.5, FRAMES))]),
+    )
+    .agent_call("render_visual", serde_json::json!({"kind":"stems"}))
+    .unwrap();
+    let summary = &result["summary"];
+    let lanes = summary["lanes"].as_array().unwrap();
+    assert_eq!(
+        lanes
+            .iter()
+            .map(|lane| lane["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["First", "Second", "Third"]
+    );
+    let peak = summary["limits"]["peak_concurrent_lanes"]
+        .as_u64()
+        .expect("measure admitted workers");
+    assert!((1..=2).contains(&peak));
+}
+
 #[test]
 fn render_visual_shared_operation_returns_png_and_revision() {
     let media = media_id(950);
@@ -799,35 +1078,40 @@ fn render_visual_shared_operation_returns_png_and_revision() {
         assert_eq!(result["summary"]["range"]["end_sample"], FRAMES);
         assert!(result["summary"]["target"].is_object());
         assert_eq!(result["image"]["mime_type"], "image/png");
-        let png: Vec<u8> = serde_json::from_value(result["image"]["bytes"].clone()).unwrap();
-        let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgb8();
+        let img = visual_png(&result);
         assert!(img.width() <= 1600 && img.height() <= 1200);
         if kind == "stems" {
             let summary = &result["summary"];
             let lanes = summary["lanes"].as_array().unwrap();
             assert_eq!(lanes.len(), 2);
             let h = summary["scale"]["lane_height_pixels"].as_u64().unwrap() as u32;
-            assert_eq!(img.height(), 2 * h);
+            let top = lanes[0]["top_pixel"].as_u64().unwrap() as u32;
+            assert_eq!(img.height(), top + 2 * h);
             assert!(lanes[0]["peak_linear"].as_f64().unwrap() > 0.2);
             assert_eq!(lanes[1]["rms_linear"].as_f64(), Some(0.0));
             let ink: Vec<_> = img
                 .enumerate_pixels()
                 .filter(|(_, _, p)| p.0 == [88, 220, 204])
                 .collect();
-            assert!(ink.iter().any(|(_, y, _)| *y < h && *y != h / 2));
+            assert!(
+                ink.iter()
+                    .any(|(_, y, _)| *y < top + h && *y != top + h / 2)
+            );
             assert_eq!(
-                ink.iter().filter(|(_, y, _)| *y == h + h / 2).count(),
+                ink.iter().filter(|(_, y, _)| *y == top + h + h / 2).count(),
                 img.width() as usize
             );
-            assert!(!ink.iter().any(|(_, y, _)| *y >= h && *y != h + h / 2));
+            assert!(
+                !ink.iter()
+                    .any(|(_, y, _)| *y >= top + h && *y != top + h + h / 2)
+            );
         } else {
-            let y = (0..img.height())
+            let top = result["summary"]["lanes"][0]["top_pixel"].as_u64().unwrap() as u32;
+            let y = (top..img.height())
                 .max_by_key(|&y| img.get_pixel(img.width() / 2, y).0[1])
                 .unwrap();
-            let frequency =
-                20.0 * 1000.0_f64.powf(1.0 - f64::from(y) / f64::from(img.height() - 1));
+            let frequency = 20.0
+                * 1000.0_f64.powf(1.0 - f64::from(y - top) / f64::from(img.height() - top - 1));
             assert!(
                 (frequency - 1000.0).abs() < 40.0,
                 "brightest row at {frequency} Hz"
@@ -836,7 +1120,11 @@ fn render_visual_shared_operation_returns_png_and_revision() {
         if let Some(dir) = std::env::var_os("FLOAT_VISUAL_TEST_SAMPLES") {
             std::fs::write(
                 std::path::PathBuf::from(dir).join(format!("{kind}.png")),
-                png,
+                base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    result["image"]["data"].as_str().unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap();
         }
