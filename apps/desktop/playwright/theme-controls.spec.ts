@@ -45,7 +45,7 @@ for (const tab of ['General', 'Audio', 'AI Partner']) {
     await runNativeMenuCommand(page, "view.settings");
     const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
     await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
-    await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
+    await expect(dialog.locator('#settings-dialog-title')).toHaveCSS('color', 'rgb(41, 44, 48)');
     const activeTab = dialog.getByRole('tab', { name: tab, exact: true });
     await activeTab.click();
     await expect(activeTab).toHaveAttribute('aria-selected', 'true');
