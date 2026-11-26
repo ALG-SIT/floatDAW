@@ -56,7 +56,7 @@ for (const theme of ["light", "dark"]) {
     const dial = header.locator(".knob-control:not(.fader)");
     const pan = await expectDial(dial.locator(".knob-body"), 28);
     expect(pan.ring).toContain(`${pan.needleColor} 67.5deg, ${pan.needleColor} 135deg`);
-    await expectDial(page.locator(".track-channel-controls-inspector .knob-body"), 40);
+    await expectDial(page.locator(".track-channel-controls-inspector .knob-body"), 36);
     await expectDial(page.locator(".mixer-strips .track-channel-controls-compact .knob-body").first(), 36);
     await expect(header.locator(".fader .knob-body")).toHaveCSS("background-image", "none");
 
@@ -97,7 +97,7 @@ for (const id of ["eq", "preamp"]) {
       ipc.invoke = (command, args) => command === "get_plugin_editor_state" ? Promise.resolve(fixture) : invoke(command, args);
     }, state);
     await page.goto(`/?plugin-editor=${id}`);
-    const { ring } = await expectDial(page.locator(`[data-param="${param}"] .knob-body`), id === "eq" ? 56 : 76);
+    const { ring } = await expectDial(page.locator(`[data-param="${param}"] .knob-body`), id === "eq" ? 38 : 76);
     if (id === "eq") expect(ring).toContain("rgb(95, 179, 207) 135deg, rgb(95, 179, 207) 202.5deg");
   });
 }
