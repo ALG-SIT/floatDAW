@@ -176,7 +176,7 @@ describe("SettingsModal", () => {
     expect(audioHtml).toContain("プロジェクトのサンプルレート");
   });
 
-  it("shows loop-folder and ACP controls in their settings sections", () => {
+  it("shows loop-folder controls and routes the former ACP entry to AI Partner", () => {
     const html = renderServerString("en", {
       settings: { ...settings, library: { loop_folders: ["/Volumes/Samples/Loops"] } },
       initialTab: "library",
@@ -206,65 +206,9 @@ describe("SettingsModal", () => {
     expect(idleHtml).toContain("10件中9件を解析済み");
     expect(idleHtml).toMatch(/<button type="button">ループを再解析<\/button>/);
 
-    const acpHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "claude" });
-    expect(acpHtml).toContain("settings-acp-backend");
-    expect(acpHtml).toContain('value="claude" selected');
-    expect(acpHtml).toContain('<option value="antigravity">Antigravity ACP</option>');
-    expect(acpHtml).toContain('<option value="opencode">OpenCode ACP</option>');
-
-    const antigravityHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "antigravity" });
-    expect(antigravityHtml).toContain('value="antigravity" selected');
-    expect(antigravityHtml).toContain("Antigravity");
-
-    const opencodeHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "opencode" });
-    expect(opencodeHtml).toContain('value="opencode" selected');
-    expect(opencodeHtml).toContain("OpenCode");
-  });
-
-  it("stores the preferred ACP backend when the host does not provide a controller", async () => {
-    let changedBackend: import("../acp").PartnerBackend | undefined;
-    await act(async () => {
-      root.render(
-        <I18nProvider initialLanguage="en">
-          <SettingsModal
-            settings={settings}
-            outputDevices={outputDevices}
-            inputDevices={inputDevices}
-            initialTab="acp"
-            onChangeLanguage={() => undefined}
-            onChangeTerminology={() => undefined}
-            onChangeTheme={() => undefined}
-            onChangeAudio={() => undefined}
-            onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
-            onClose={() => undefined}
-            onChangePartnerBackend={(b) => { changedBackend = b; }}
-          />
-        </I18nProvider>,
-      );
-    });
-    const backend = container.querySelector<HTMLSelectElement>("#settings-acp-backend");
-    if (!backend) throw new Error("ACP backend setting was not rendered");
-    await act(async () => {
-      backend.value = "claude";
-      backend.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("claude");
-    expect(changedBackend).toBe("claude");
-
-    await act(async () => {
-      backend.value = "antigravity";
-      backend.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("antigravity");
-    expect(changedBackend).toBe("antigravity");
-
-    await act(async () => {
-      backend.value = "opencode";
-      backend.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("opencode");
-    expect(changedBackend).toBe("opencode");
+    const acpHtml = renderServerString("en", { initialTab: "acp" });
+    expect(acpHtml).toContain('id="settings-ai-panel"');
+    expect(acpHtml).not.toContain('id="settings-acp-panel"');
   });
 
   it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {
@@ -460,15 +404,9 @@ describe("SettingsModal", () => {
       );
     });
 
-    const themeSelect = container.querySelector("#settings-theme") as HTMLSelectElement;
-    expect(themeSelect).toBeTruthy();
-    expect(themeSelect.value).toBe("system");
-    expect(Array.from(themeSelect.options).map((option) => option.value)).toEqual(["system", "light", "dark"]);
-
-    act(() => {
-      themeSelect.value = "dark";
-      themeSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const choices = Array.from(container.querySelectorAll<HTMLButtonElement>("#settings-theme button"));
+    expect(choices.map(choice => choice.getAttribute("aria-pressed"))).toEqual(["false", "false", "true"]);
+    act(() => choices[1].click());
     expect(onChangeTheme).toHaveBeenLastCalledWith("dark");
   });
 
@@ -670,7 +608,7 @@ describe("SettingsModal", () => {
     const editingTab = container.querySelector("button[data-tab='editing']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
-    const acpTab = container.querySelector("button[data-tab='acp']") as HTMLButtonElement;
+    const integrationsTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
 
     generalTab.focus();
     expect(document.activeElement).toBe(generalTab);
@@ -696,12 +634,12 @@ describe("SettingsModal", () => {
     expect(pluginsTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(pluginsTab);
 
-    // End -> ACP (last tab)
+    // End -> External Tool Integrations (last tab)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     });
-    expect(acpTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(acpTab);
+    expect(integrationsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(integrationsTab);
 
     // ArrowRight -> general (wrap around)
     act(() => {
@@ -710,20 +648,19 @@ describe("SettingsModal", () => {
     expect(generalTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(generalTab);
 
-    // ArrowLeft -> ACP (wrap around)
+    // ArrowLeft -> External Tool Integrations (wrap around)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     });
-    expect(acpTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(acpTab);
+    expect(integrationsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(integrationsTab);
 
-    // ArrowUp -> library
+    // ArrowUp -> AI Partner
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
     });
-    const libraryTab = container.querySelector("button[data-tab='library']") as HTMLButtonElement;
-    expect(libraryTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(libraryTab);
+    expect(aiTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(aiTab);
 
     // Home -> general
     act(() => {

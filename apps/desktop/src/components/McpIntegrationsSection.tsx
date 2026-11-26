@@ -1,3 +1,4 @@
+import { SettingsGroup, SettingsRow } from "./settings/SettingsRow";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
@@ -73,12 +74,9 @@ export function McpIntegrationsSection() {
   const copy = (text: string) => void navigator.clipboard?.writeText(text);
 
   return (
-    <div className="settings-section http-grants mcp-integrations" id="settings-integrations-panel" role="tabpanel">
-      <div className="section-heading">
-        <div>
-          <h2>{t("mcp.title")}</h2>
-          <span>{t("http.grantsCount", { count: grants.length })}</span>
-        </div>
+    <div className="settings-section http-grants mcp-integrations" id="settings-integrations-panel" role="tabpanel" aria-labelledby="settings-tab-integrations">
+      <SettingsGroup>
+        <SettingsRow label={t("mcp.title")} description={t("http.grantsCount", { count: grants.length })}>
         <button
           disabled={noProject}
           onClick={() =>
@@ -93,15 +91,15 @@ export function McpIntegrationsSection() {
         >
           {t("http.btnApprove")}
         </button>
-      </div>
+        </SettingsRow>
+        <SettingsRow label={t("mcp.endpoint")}>
+          <code>{mcpUrl ?? t("mcp.notBound")}</code>
+        </SettingsRow>
+      </SettingsGroup>
 
       {noProject && <div className="notice" role="note">{t("mcp.needsProject")}</div>}
 
       {error && <div className="notice error" role="alert">{error}</div>}
-
-      <div className="mcp-endpoint">
-        <strong>{t("mcp.endpoint")}</strong> <code>{mcpUrl ?? t("mcp.notBound")}</code>
-      </div>
 
       {newToken && (
         <div className="notice mcp-token">
@@ -113,29 +111,24 @@ export function McpIntegrationsSection() {
         </div>
       )}
 
-      {mcpUrl && (
-        <div className="mcp-snippets">
-          <div>
-            <strong>{t("mcp.httpDescriptor")}</strong>
-            <div className="mcp-snippet">
-              <pre>{httpDescriptor}</pre>
-              <button className="secondary" onClick={() => copy(httpDescriptor)}>{t("mcp.copy")}</button>
-            </div>
+      {mcpUrl && <SettingsGroup>
+        <SettingsRow label={t("mcp.httpDescriptor")}>
+          <div className="settings-mcp-snippet">
+            <pre>{httpDescriptor}</pre>
+            <button className="secondary" onClick={() => copy(httpDescriptor)}>{t("mcp.copy")}</button>
           </div>
-          <div>
-            <strong>{t("mcp.stdioConfig")}</strong>
-            <div className="mcp-snippet">
-              <pre>{stdioConfig}</pre>
-              <button className="secondary" onClick={() => copy(stdioConfig)}>{t("mcp.copy")}</button>
-            </div>
+        </SettingsRow>
+        <SettingsRow label={t("mcp.stdioConfig")}>
+          <div className="settings-mcp-snippet">
+            <pre>{stdioConfig}</pre>
+            <button className="secondary" onClick={() => copy(stdioConfig)}>{t("mcp.copy")}</button>
           </div>
-        </div>
-      )}
+        </SettingsRow>
+      </SettingsGroup>}
 
-      <div className="grant-list">
+      {grants.length > 0 && <SettingsGroup>
         {grants.map((grant) => (
-          <div key={grant.id}>
-            <span>{grant.label}</span>
+          <SettingsRow key={grant.id} label={grant.label}>
             <button
               className="secondary"
               disabled={noProject}
@@ -148,9 +141,9 @@ export function McpIntegrationsSection() {
             >
               {t("http.btnRevoke")}
             </button>
-          </div>
+          </SettingsRow>
         ))}
-      </div>
+      </SettingsGroup>}
     </div>
   );
 }
