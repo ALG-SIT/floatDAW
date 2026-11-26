@@ -1955,4 +1955,10 @@ export const nl: Record<MessageKey, string> = {
   "loopE.allFolders": "Alles",
   "loopE.allAnalyzed": "Alle {count} geanalyseerd",
 
+  "drumV5.mute": "Demp {pad}",
+  "drumV5.solo": "Speel {pad} solo",
+  "drumV5.pattern": "Patroon van dit spoor",
+  "drumV5.bars": "Maten {first}–{last}",
+  "drumV5.openClip": "Clip openen",
+  "drumV5.openFailed": "De MIDI-clip kon niet worden geopend.",
 };

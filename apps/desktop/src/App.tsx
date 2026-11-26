@@ -2408,6 +2408,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [run]);
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("float://focus-drum-midi-clip", ({ payload: clipId }) => {
+      if (disposed) return;
+      const owner = tracks.find(track => track.clips.some(clip => clip.clip_id === clipId && clip.content.type === "midi"));
+      if (!owner) return;
+      setSelectedTrackId(owner.track_id);
+      setSelectedClipIds(new Set([clipId]));
+      setLastSelectedClipId(clipId);
+      openBottomTab("piano");
+    }).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
+  }, [tracks, openBottomTab, setSelectedTrackId]);
+
   const harmony = ui.project?.harmony ?? emptyHarmony();
   useEffect(() => {
     if (chordLaneAutoOpenedRef.current || !ui.project) return;

@@ -4350,6 +4350,23 @@ pub async fn get_plugin_editor_meters(
     .await
 }
 
+/// Focuses a MIDI clip owned by this particular drum editor, without editing the project.
+#[tauri::command]
+pub async fn focus_drum_midi_clip(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    clip_id: float_core::ClipId,
+) -> Result<(), String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let facade = state.facade.clone();
+    let app = window.app_handle().clone();
+    run_service_call("focus_drum_midi_clip", move || {
+        crate::plugin_editors::focus_drum_midi_clip(&app, &facade, instance_id, clip_id)
+    })
+    .await
+}
+
 /// Auditions a built-in parameter mid-gesture; project state changes only on commit.
 #[tauri::command]
 pub async fn preview_plugin_editor_parameter(

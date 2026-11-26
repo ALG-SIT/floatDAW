@@ -1,0 +1,37 @@
+/* Keep the meter outside the full 20px thumb lane, not just the visible track. */
+.device-frame .device-drums { justify-content: flex-start; gap: 8px; }
+.device-frame .drum-deck { grid-template-columns: repeat(8, minmax(0, 1fr)) 60px; }
+.drum-knobs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 2px; }
+.device-frame .drum-knobs .device-knob { min-width: 0; padding: 0; }
+.device-frame .drum-knobs .device-knob .knob-control .knob-body { width: 24px; height: 24px; }
+.device-frame .drum-knobs .device-knob-label, .device-frame .drum-knobs .knob-value { font-size: 9px; overflow-wrap: anywhere; }
+.drum-fader-lane { display: flex; align-items: stretch; gap: 4px; }
+.drum-level-meter { position: relative; display: block; width: 5px; border-radius: 2px; overflow: hidden; background: var(--line-soft); }
+.drum-level-meter i, .drum-level-meter b { position: absolute; left: 0; right: 0; }
+.drum-level-meter i { bottom: 0; background: linear-gradient(to top, #50a77b 70%, #d4aa45 90%, #ed7962); }
+.drum-level-meter b { height: 1px; background: var(--text-primary); }
+.drum-stereo-meters { display: flex; gap: 3px; }
+.drum-strip[data-silent="true"] > :not(.drum-switches) { opacity: .5; }
+.drum-switches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; }
+.drum-switches button { min-width: 0; min-height: 0; height: 21px; padding: 0; font-size: 11px; line-height: 1; }
+.drum-switches button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent, #fff); }
+.device-frame .drum-deck .drum-master { display: flex; padding: 5px 3px 31px; justify-content: space-between; }
+.drum-master-title { min-height: 44px; display: grid; place-items: center; font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.drum-pattern { border: 1px solid var(--line-soft); border-radius: 8px; padding: 5px 7px; }
+.drum-pattern-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-secondary); }
+.drum-pattern-head button { min-height: 22px; padding: 0 4px; font-size: 11px; }
+.drum-pattern-row { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 6px; align-items: center; min-height: 15px; font-size: 10px; }
+.drum-pattern-row > span { color: color-mix(in srgb, var(--text-primary) 62%, var(--pad-tone)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drum-pattern-grid { display: grid; gap: 2px; }
+.drum-pattern-grid i { height: 8px; border-radius: 2px; background: var(--line-soft); }
+.drum-pattern-grid [data-hit="true"] { background: var(--pad-tone); }
+.drum-pattern-grid [data-playhead="true"] { outline: 1px solid var(--accent); }
+@media (max-width: 620px) {
+  .device-frame .drum-deck { grid-template-columns: repeat(8, 74px) 60px; }
+}
+@media (max-height: 440px) {
+  .device-frame .drum-deck { grid-template-columns: repeat(8, 322px) 70px; }
+  .device-frame .drum-strip:not(.drum-master) { grid-template-columns: 64px minmax(0, 1fr) 42px 38px; }
+  .drum-knobs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .device-frame .drum-deck .drum-master { padding-bottom: 5px; }
+}

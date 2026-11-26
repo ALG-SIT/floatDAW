@@ -8,6 +8,7 @@
   "permissions": [
     "allow-get-plugin-editor-state",
     "allow-get-plugin-editor-meters",
+    "allow-focus-drum-midi-clip",
     "allow-preview-plugin-editor-parameter",
     "allow-trigger-instrument-note",
     "allow-load-factory-drum-kit",

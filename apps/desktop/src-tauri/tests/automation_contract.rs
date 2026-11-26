@@ -721,6 +721,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
         "redo",
         "get_plugin_editor_state",
         "get_plugin_editor_meters",
+        "focus_drum_midi_clip",
         "preview_plugin_editor_parameter",
         "trigger_instrument_note",
         "set_plugin_editor_parameter",

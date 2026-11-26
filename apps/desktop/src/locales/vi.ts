@@ -1955,4 +1955,10 @@ export const vi: Record<MessageKey, string> = {
   "loopE.allFolders": "Tất cả",
   "loopE.allAnalyzed": "Đã phân tích cả {count} mục",
 
+  "drumV5.mute": "Tắt tiếng {pad}",
+  "drumV5.solo": "Phát riêng {pad}",
+  "drumV5.pattern": "Mẫu của rãnh này",
+  "drumV5.bars": "Ô nhịp {first}–{last}",
+  "drumV5.openClip": "Mở đoạn",
+  "drumV5.openFailed": "Không thể mở đoạn MIDI.",
 };

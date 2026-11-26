@@ -250,9 +250,23 @@ const DRUM_PADS: [PadSpec; DRUM_PAD_COUNT] = [
     },
 ];
 
+macro_rules! pad_switch {
+    ($id:literal, $name:literal, $description:literal) => {
+        ParameterMetadata {
+            id: $id,
+            name: $name,
+            unit: "boolean",
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            description: $description,
+        }
+    };
+}
+
 /// Stable built-in drum synthesizer parameter metadata.
 ///
-/// Every pad exposes the same five controls under its own id prefix, so
+/// Every pad exposes the same controls under its own id prefix, so
 /// `kick_tune` and `open_hat_tune` mean the same thing on their own pad.
 pub const DRUM_PARAMETERS: &[ParameterMetadata] = &[
     ParameterMetadata {
@@ -624,6 +638,54 @@ pub const DRUM_PARAMETERS: &[ParameterMetadata] = &[
         default: DRUM_PADS[7].pan,
         description: "Places the high tom in the stereo field, where -1 is left.",
     },
+    pad_switch!("kick_mute", "Kick Mute", "Silences this pad."),
+    pad_switch!(
+        "kick_solo",
+        "Kick Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("snare_mute", "Snare Mute", "Silences this pad."),
+    pad_switch!(
+        "snare_solo",
+        "Snare Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("clap_mute", "Clap Mute", "Silences this pad."),
+    pad_switch!(
+        "clap_solo",
+        "Clap Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("closed_hat_mute", "Closed Hat Mute", "Silences this pad."),
+    pad_switch!(
+        "closed_hat_solo",
+        "Closed Hat Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("open_hat_mute", "Open Hat Mute", "Silences this pad."),
+    pad_switch!(
+        "open_hat_solo",
+        "Open Hat Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("low_tom_mute", "Low Tom Mute", "Silences this pad."),
+    pad_switch!(
+        "low_tom_solo",
+        "Low Tom Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("mid_tom_mute", "Mid Tom Mute", "Silences this pad."),
+    pad_switch!(
+        "mid_tom_solo",
+        "Mid Tom Solo",
+        "Isolates this pad within the kit."
+    ),
+    pad_switch!("high_tom_mute", "High Tom Mute", "Silences this pad."),
+    pad_switch!(
+        "high_tom_solo",
+        "High Tom Solo",
+        "Isolates this pad within the kit."
+    ),
 ];
 
 /// Returns the parameter-id prefix of one pad, in slot order.
@@ -748,6 +810,9 @@ struct DrumPad {
     tone: AtomicU64,
     gain_db: AtomicU64,
     pan: AtomicU64,
+    mute: AtomicU64,
+    solo: AtomicU64,
+    peak: AtomicU32,
     /// Assigned before the graph is published and immutable afterwards.
     sample: Option<PadSample>,
     voice: DrumVoice,
@@ -762,8 +827,15 @@ impl DrumPad {
             tone: AtomicU64::new(spec.tone.to_bits()),
             gain_db: AtomicU64::new(spec.gain_db.to_bits()),
             pan: AtomicU64::new(spec.pan.to_bits()),
+            mute: AtomicU64::new(0),
+            solo: AtomicU64::new(0),
+            peak: AtomicU32::new(0),
             voice: DrumVoice::new(seed),
         }
+    }
+
+    fn audible(&self, any_solo: bool) -> bool {
+        self.load(&self.mute) < 0.5 && (!any_solo || self.load(&self.solo) >= 0.5)
     }
 
     fn load(&self, value: &AtomicU64) -> f64 {
@@ -779,6 +851,7 @@ pub struct DrumSynth {
     sample_rate: f64,
     gain_db: AtomicU64,
     pads: [DrumPad; DRUM_PAD_COUNT],
+    output_peaks: [AtomicU32; 2],
 }
 
 impl DrumSynth {
@@ -798,6 +871,7 @@ impl DrumSynth {
         Self {
             sample_rate: f64::from(sample_rate.max(1)),
             gain_db: AtomicU64::new((-6.0_f64).to_bits()),
+            output_peaks: [const { AtomicU32::new(0) }; 2],
             pads: std::array::from_fn(|index| {
                 DrumPad::new(&DRUM_PADS[index], pad_seed(index), samples.next().flatten())
             }),
@@ -831,6 +905,8 @@ impl DrumSynth {
             "tone" if (0.0..=1.0).contains(&value) => &pad.tone,
             "gain_db" if (-60.0..=12.0).contains(&value) => &pad.gain_db,
             "pan" if (-1.0..=1.0).contains(&value) => &pad.pan,
+            "mute" if (0.0..=1.0).contains(&value) => &pad.mute,
+            "solo" if (0.0..=1.0).contains(&value) => &pad.solo,
             _ => return false,
         };
         target.store(value.to_bits(), Ordering::Release);
@@ -850,9 +926,24 @@ impl DrumSynth {
             "tone" => &pad.tone,
             "gain_db" => &pad.gain_db,
             "pan" => &pad.pan,
+            "mute" => &pad.mute,
+            "solo" => &pad.solo,
             _ => return None,
         };
         Some(pad.load(value))
+    }
+
+    fn any_solo(&self) -> bool {
+        self.pads.iter().any(|pad| pad.load(&pad.solo) >= 0.5)
+    }
+
+    /// Drains post-fader pad peaks and post-master stereo peaks, as linear amplitudes.
+    pub fn take_peaks(&self) -> ([f32; DRUM_PAD_COUNT], [f32; 2]) {
+        let take = |peak: &AtomicU32| f32::from_bits(peak.swap(0, Ordering::Relaxed));
+        (
+            std::array::from_fn(|i| take(&self.pads[i].peak)),
+            self.output_peaks.each_ref().map(take),
+        )
     }
 
     /// Triggers the pad mapped to a General MIDI drum note.
@@ -866,6 +957,9 @@ impl DrumSynth {
         let Some(index) = DRUM_PADS.iter().position(|pad| pad.note == note) else {
             return;
         };
+        if !self.pads[index].audible(self.any_solo()) {
+            return;
+        }
         let group = DRUM_PADS[index].choke_group;
         if group != 0 {
             for (other, pad) in DRUM_PADS.iter().zip(self.pads.iter()) {
@@ -896,6 +990,7 @@ impl DrumSynth {
         for pad in &self.pads {
             pad.voice.silence();
         }
+        self.take_peaks();
     }
 
     /// Returns the number of pads still sounding.
@@ -911,9 +1006,14 @@ impl DrumSynth {
         let master = 10.0_f64.powf(f64::from_bits(self.gain_db.load(Ordering::Acquire)) / 20.0);
         let mut output_left = 0.0_f64;
         let mut output_right = 0.0_f64;
+        let any_solo = self.any_solo();
         for (spec, pad) in DRUM_PADS.iter().zip(self.pads.iter()) {
             let voice = &pad.voice;
             if !voice.active.load(Ordering::Acquire) {
+                continue;
+            }
+            if !pad.audible(any_solo) {
+                voice.silence();
                 continue;
             }
             let choked = voice.choked.load(Ordering::Relaxed);
@@ -977,11 +1077,21 @@ impl DrumSynth {
             // Equal-power pan keeps a centred pad at the same loudness as a
             // hard-panned one, which matters when a kit is spread across the image.
             let angle = (pad.load(&pad.pan) + 1.0) * std::f64::consts::FRAC_PI_4;
-            output_left += flush_denormal(left * gain) * angle.cos();
-            output_right += flush_denormal(right * gain) * angle.sin();
+            let pad_left = flush_denormal(left * gain) * angle.cos();
+            let pad_right = flush_denormal(right * gain) * angle.sin();
+            pad.peak.fetch_max(
+                (pad_left.abs().max(pad_right.abs()) as f32).to_bits(),
+                Ordering::Relaxed,
+            );
+            output_left += pad_left;
+            output_right += pad_right;
         }
-        *left += flush_denormal(output_left * master) as f32;
-        *right += flush_denormal(output_right * master) as f32;
+        let out_left = flush_denormal(output_left * master) as f32;
+        let out_right = flush_denormal(output_right * master) as f32;
+        self.output_peaks[0].fetch_max(out_left.abs().to_bits(), Ordering::Relaxed);
+        self.output_peaks[1].fetch_max(out_right.abs().to_bits(), Ordering::Relaxed);
+        *left += out_left;
+        *right += out_right;
     }
 }
 
@@ -1202,8 +1312,40 @@ mod tests {
     }
 
     #[test]
+    fn drum_mute_and_solo_gate_only_their_kit() {
+        let synth = DrumSynth::new(SAMPLE_RATE);
+        assert!(synth.set_parameter("kick_mute", 1.0));
+        synth.note_on(36, 127);
+        assert_eq!(peak(&render(&synth, 128)), 0.0);
+        assert!(synth.set_parameter("snare_solo", 1.0));
+        assert!(synth.set_parameter("kick_mute", 0.0));
+        synth.note_on(36, 127);
+        assert_eq!(peak(&render(&synth, 128)), 0.0);
+        synth.note_on(38, 127);
+        assert!(peak(&render(&synth, 128)) > 0.0);
+        assert!(synth.set_parameter("snare_mute", 1.0));
+        assert_eq!(peak(&render(&synth, 128)), 0.0);
+    }
+
+    #[test]
+    fn drum_peaks_match_the_rendered_pad_and_stereo_output_and_drain() {
+        let synth = DrumSynth::new(SAMPLE_RATE);
+        assert!(synth.set_parameter("gain_db", 0.0));
+        assert!(synth.set_parameter("kick_pan", -1.0));
+        synth.note_on(36, 127);
+        let frames = render(&synth, 128);
+        let expected = peak(&frames);
+        let (pads, stereo) = synth.take_peaks();
+        assert!(expected > 0.0);
+        assert_eq!(pads[0], expected);
+        assert_eq!(pads[1..], [0.0; 7]);
+        assert_eq!(stereo, [expected, 0.0]);
+        assert_eq!(synth.take_peaks(), ([0.0; DRUM_PAD_COUNT], [0.0; 2]));
+    }
+
+    #[test]
     fn drum_parameters_cover_every_pad_exactly_once() {
-        assert_eq!(DRUM_PARAMETERS.len(), 1 + DRUM_PAD_COUNT * 5);
+        assert_eq!(DRUM_PARAMETERS.len(), 1 + DRUM_PAD_COUNT * 7);
         let mut ids: Vec<&str> = DRUM_PARAMETERS.iter().map(|entry| entry.id).collect();
         ids.sort_unstable();
         let unique = ids.len();
@@ -1217,7 +1359,7 @@ mod tests {
         assert_eq!(notes.len(), unique, "two pads must not share a MIDI note");
 
         for pad in &DRUM_PADS {
-            for field in ["tune", "decay_ms", "tone", "gain_db", "pan"] {
+            for field in ["tune", "decay_ms", "tone", "gain_db", "pan", "mute", "solo"] {
                 let id = format!("{}_{field}", pad.id);
                 assert!(
                     DRUM_PARAMETERS.iter().any(|entry| entry.id == id),

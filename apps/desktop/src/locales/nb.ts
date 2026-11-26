@@ -1956,4 +1956,10 @@ export const nb: Record<MessageKey, string> = {
   "loopE.allFolders": "Alle",
   "loopE.allAnalyzed": "Alle {count} analysert",
 
+  "drumV5.mute": "Demp {pad}",
+  "drumV5.solo": "Sett {pad} i solo",
+  "drumV5.pattern": "Mønsteret til dette sporet",
+  "drumV5.bars": "Takt {first}–{last}",
+  "drumV5.openClip": "Åpne klipp",
+  "drumV5.openFailed": "Kunne ikke åpne MIDI-klippet.",
 };

@@ -718,6 +718,7 @@ export function PluginEditorPage({
             meterIntervalMs={meterIntervalMs}
             mediaSlots={state.media_slots ?? []}
             canLoadFiles={false}
+            drumTrack={state.drum_track}
           />
         ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">

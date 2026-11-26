@@ -1994,4 +1994,10 @@ export const ja: Record<MessageKey, string> = {
   "loopE.allFolders": "すべて",
   "loopE.allAnalyzed": "{count}件すべて解析済み",
 
+  "drumV5.mute": "{pad} をミュート",
+  "drumV5.solo": "{pad} をソロ",
+  "drumV5.pattern": "このトラックのパターン",
+  "drumV5.bars": "{first}〜{last}小節",
+  "drumV5.openClip": "クリップを開く",
+  "drumV5.openFailed": "MIDIクリップを開けませんでした。",
 };

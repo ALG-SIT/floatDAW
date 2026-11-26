@@ -1997,6 +1997,12 @@ export const en = {
   "loopE.folders": "Loop folders",
   "loopE.allFolders": "All",
   "loopE.allAnalyzed": "All {count} analyzed",
+  "drumV5.mute": "Mute {pad}",
+  "drumV5.solo": "Solo {pad}",
+  "drumV5.pattern": "This track’s pattern",
+  "drumV5.bars": "Bars {first}–{last}",
+  "drumV5.openClip": "Open clip",
+  "drumV5.openFailed": "Could not open the MIDI clip.",
 } as const;
 
 export type MessageKey = keyof typeof en;

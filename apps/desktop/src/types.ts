@@ -1081,7 +1081,15 @@ export interface PluginEditorMediaSlot {
   name: string;
 }
 
+export interface DrumEditorTrack {
+  clips: Array<Pick<ClipDetail, "placement" | "extent" | "content" | "muted"> & { id: string }>;
+  markers: MarkerDetail[];
+  tempo_changes: TempoChange[];
+  meter_segments: MeterSegment[];
+}
+
 export interface PluginEditorState {
+  drum_track?: DrumEditorTrack;
   /** Cache invalidation token; older backends omit it. */
   graph_generation?: number;
   instance_id: string;
@@ -1097,6 +1105,8 @@ export interface PluginEditorState {
 
 /** Live meters for one detached built-in device editor (`get_plugin_editor_meters`). */
 export interface PluginEditorMeters {
+  drum_peaks?: { pads_db: number[]; output_db: [number, number] };
+  position_sample?: number;
   instance_id: string;
   /** Frames processed so far; unchanged between reads means the display is idle. */
   processed_frames: number;

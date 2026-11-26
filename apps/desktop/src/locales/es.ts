@@ -1957,4 +1957,10 @@ export const es: Record<MessageKey, string> = {
   "loopE.allFolders": "Todos",
   "loopE.allAnalyzed": "{count} analizados en total",
 
+  "drumV5.mute": "Silenciar {pad}",
+  "drumV5.solo": "Aislar {pad}",
+  "drumV5.pattern": "Patrón de esta pista",
+  "drumV5.bars": "Compases {first}–{last}",
+  "drumV5.openClip": "Abrir clip",
+  "drumV5.openFailed": "No se pudo abrir el clip MIDI.",
 };

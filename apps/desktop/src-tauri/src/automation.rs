@@ -260,6 +260,7 @@ pub const METHODS: &[&str] = &[
     "transport_toggle",
     "get_plugin_editor_state",
     "get_plugin_editor_meters",
+    "focus_drum_midi_clip",
     "preview_plugin_editor_parameter",
     "trigger_instrument_note",
     "load_instrument_sample",
@@ -516,6 +517,7 @@ fn method_params() -> Value {
         "get_plugin_catalog":[], "start_plugin_scan":[],
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     });
+    params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
     params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
     params["confirm_destructive"] = json!([
         "batch",
@@ -658,6 +660,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         | "musical_typing_state" => Err(RpcError::new(
             "the Musical Typing window is unavailable in non-interactive mode; use inject_midi",
         )),
+        "focus_drum_midi_clip" => Err(RpcError::new("clip focus is a graphical editor operation")),
         "open_plugin_editor" => {
             let app = ctx
                 .app_handle

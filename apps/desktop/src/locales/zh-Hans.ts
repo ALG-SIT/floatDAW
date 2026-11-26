@@ -1956,4 +1956,10 @@ export const zhHans: Record<MessageKey, string> = {
   "loopE.allFolders": "全部",
   "loopE.allAnalyzed": "全部 {count} 项已分析",
 
+  "drumV5.mute": "将{pad}静音",
+  "drumV5.solo": "独奏{pad}",
+  "drumV5.pattern": "此轨道的节奏型",
+  "drumV5.bars": "第{first}–{last}小节",
+  "drumV5.openClip": "打开片段",
+  "drumV5.openFailed": "无法打开 MIDI 片段。",
 };
