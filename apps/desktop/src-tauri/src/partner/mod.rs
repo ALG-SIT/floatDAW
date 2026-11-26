@@ -2215,6 +2215,7 @@ Context used: about {used}%.",
             Outcome::Result(value) => (context::observation_text(value), false, false),
             Outcome::Protected(value) => (context::observation_text(value), false, true),
             Outcome::Error(message) => (message.clone(), true, true),
+            Outcome::ToolError(error) => (tool_error_text(error), true, true),
             Outcome::Terminal(_) => (String::new(), false, false),
         };
         let static_result = !is_error
@@ -2227,10 +2228,7 @@ Context used: about {used}%.",
         } else {
             trace::TraceWriter::event
         };
-        trace_event(
-            &mut self.trace,
-            "tool",
-            json!({
+        let mut trace_payload = json!({
                 "call_id": call.id,
                 "history_entry_id": outcome_value(&outcome).and_then(outcome_history_entry_id),
                 "revision_before": outcome_value(&outcome).and_then(outcome_revision_before),
@@ -2241,8 +2239,13 @@ Context used: about {used}%.",
                 "result_chars": text.chars().count(),
                 "result": text,
                 "latency_ms": started.elapsed().as_millis() as u64,
-            }),
-        );
+        });
+        if let Outcome::ToolError(error) = &outcome {
+            // The live observation renders recovery details; the trace only needs the summary.
+            trace_payload["result"] = json!(error.message());
+            trace_payload["error"] = trace::tool_error_diagnostics(error);
+        }
+        trace_event(&mut self.trace, "tool", trace_payload);
         if let Outcome::Terminal(terminal) = outcome {
             // The ending call gets its result too, so every call is answered.
             self.push_result(call, "The request ended here.".into(), false, false);
@@ -2451,7 +2454,7 @@ Context used: about {used}%.",
                             json!({"text": document.get("body").or_else(|| document.get("content")).and_then(Value::as_str).map_or_else(|| document.to_string(), str::to_owned)}),
                         )
                     }
-                    Err(error) => Outcome::Error(tool_error_text(&error)),
+                    Err(error) => Outcome::ToolError(error),
                 }
             }
             "read_observation" => {
@@ -2688,7 +2691,7 @@ Context used: about {used}%.",
                 if !tools::is_read_only(name) {
                     self.failed_edit_attempts += 1;
                 }
-                Outcome::Error(tool_error_text(&error))
+                Outcome::ToolError(error)
             }
         }
     }
@@ -2921,7 +2924,10 @@ Context used: about {used}%.",
 
     // ----- edits -----
 
-    async fn sound_catalog(&self) -> crate::agent_music_operations::SoundCatalog {
+    async fn sound_catalog(&self, method: &str) -> crate::agent_music_operations::SoundCatalog {
+        if !crate::agent_music_operations::uses_sound_catalog(method) {
+            return crate::agent_music_operations::SoundCatalog::default();
+        }
         let facade = self.facade.clone();
         tokio::task::spawn_blocking(move || facade.agent_sound_catalog())
             .await
@@ -2963,7 +2969,7 @@ Context used: about {used}%.",
                 requested, requested
             ));
         }
-        let catalog = self.sound_catalog().await;
+        let catalog = self.sound_catalog(name).await;
         let compiled = match crate::agent_music_operations::compile_music_edit(
             name,
             args.clone(),
@@ -2973,7 +2979,7 @@ Context used: about {used}%.",
             Ok(compiled) => compiled,
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                return Outcome::Error(tool_error_text(&error));
+                return Outcome::ToolError(error);
             }
         };
         let edit = PendingEdit {
@@ -3154,7 +3160,7 @@ Context used: about {used}%.",
             }
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                Outcome::Error(tool_error_text(&error))
+                Outcome::ToolError(error)
             }
         }
     }
@@ -3195,7 +3201,7 @@ Context used: about {used}%.",
             }
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                Outcome::Error(tool_error_text(&error))
+                Outcome::ToolError(error)
             }
         }
     }
@@ -3366,7 +3372,7 @@ Context used: about {used}%.",
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 self.failed_edit_attempts += 1;
-                return Outcome::Error(tool_error_text(&error));
+                return Outcome::ToolError(error);
             }
             Err(error) => return Outcome::Error(error),
         }
@@ -3400,17 +3406,17 @@ Context used: about {used}%.",
         if self.draft.commands.is_empty() {
             return match self.call_api(name, args).await {
                 Ok(result) => Outcome::Result(result),
-                Err(error) => Outcome::Error(tool_error_text(&error)),
+                Err(error) => Outcome::ToolError(error),
             };
         }
         let project = match self.draft_project().await {
             Ok(project) => project,
             Err(error) => return Outcome::Error(error),
         };
-        let catalog = self.sound_catalog().await;
+        let catalog = self.sound_catalog(name).await;
         match crate::agent_music_operations::read_music_state(name, args, &project, &catalog) {
             Ok(result) => Outcome::Result(result),
-            Err(error) => Outcome::Error(tool_error_text(&error)),
+            Err(error) => Outcome::ToolError(error),
         }
     }
 
@@ -3543,13 +3549,16 @@ Context used: about {used}%.",
                 .await
             {
                 Ok(result) => Outcome::Result(self.record_measurement_completion(&result)),
-                Err(error) => Outcome::Error(tool_error_text(&error)),
+                Err(error) => Outcome::ToolError(error),
             };
         }
         let result = match args.get("track").and_then(Value::as_str) {
             Some(track) => {
                 let Some(track_id) = self.resolve_track_id(track).await else {
-                    return Outcome::Error(format!("No unique track matches {track}."));
+                    return Outcome::ToolError(float_tools::ToolError::new(
+                        float_tools::ToolErrorCode::Validation,
+                        format!("No unique track matches {track}."),
+                    ));
                 };
                 let range = match range.or_else(|| self.default_range()) {
                     Some(range) => range,
@@ -3581,7 +3590,7 @@ Context used: about {used}%.",
                 ));
                 Outcome::Result(self.record_measurement_completion(&result))
             }
-            Err(error) => Outcome::Error(tool_error_text(&error)),
+            Err(error) => Outcome::ToolError(error),
         }
     }
 
@@ -4762,6 +4771,7 @@ enum Outcome {
     /// A result that must stay in context (save failure, verification feedback).
     Protected(Value),
     Error(String),
+    ToolError(float_tools::ToolError),
     Terminal(Terminal),
 }
 

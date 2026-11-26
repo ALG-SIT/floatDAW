@@ -5456,6 +5456,68 @@ fn adding_an_effect_to_an_existing_track_does_not_require_a_new_track() {
 }
 
 #[test]
+fn external_sounds_measure_mix_trace_masks_the_entire_track_echo() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "measure_mix",
+            json!({"track":"入室暗証番号 DEMO_ONLY /Users/x/take.wav"}),
+        ),
+        finish("The track could not be measured."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Measure the mix",
+        Some(directory.path()),
+        CancellationToken::new(),
+    );
+    let trace_path = run_artifact(&result).content["trace"].as_str().unwrap();
+    let trace = std::fs::read_to_string(trace_path).unwrap();
+    let event = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["kind"] == "tool" && event["data"]["name"] == "measure_mix")
+        .unwrap();
+    assert_eq!(event["data"]["is_error"], true);
+    assert_eq!(event["data"]["result"], "[redacted local path]");
+    assert_eq!(event["data"]["arguments"]["track"], "[redacted local path]");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_sounds_partner_trace_keeps_typed_tool_error_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "set_track_mix",
+            json!({"track":"/Users/x/take.wav","gain_db":-2.0}),
+        ),
+        finish("The track could not be edited."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Lower the track",
+        Some(directory.path()),
+        CancellationToken::new(),
+    );
+    let trace_path = run_artifact(&result).content["trace"].as_str().unwrap();
+    let trace = std::fs::read_to_string(trace_path).unwrap();
+    let event = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["kind"] == "tool" && event["data"]["name"] == "set_track_mix")
+        .unwrap();
+    assert_eq!(event["data"]["result"], "[redacted local path]");
+    assert_eq!(event["data"]["error"]["code"], "not_found");
+    assert_eq!(event["data"]["error"]["details"]["field"], "track");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn traces_record_tool_identity_and_revision_while_work_state_tracks_external_edits() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());

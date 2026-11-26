@@ -818,10 +818,14 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             );
         }
         if crate::agent_music_operations::requires_execution(method).is_some() {
-            let sounds = crate::agent_music_operations::SoundCatalog::from_manager(
-                &self.catalog,
-                &self.config_dir,
-            );
+            let sounds = if crate::agent_music_operations::uses_sound_catalog(method) {
+                crate::agent_music_operations::SoundCatalog::from_manager(
+                    &self.catalog,
+                    &self.config_dir,
+                )
+            } else {
+                crate::agent_music_operations::SoundCatalog::default()
+            };
             return crate::agent_music_operations::call(
                 &self.facade,
                 &sounds,

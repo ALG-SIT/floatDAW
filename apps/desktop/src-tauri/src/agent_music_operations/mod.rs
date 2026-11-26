@@ -291,6 +291,19 @@ pub(crate) fn compile_music_edit(
     edit::compile(method, params, project, catalog)
 }
 
+/// Whether this operation resolves a plug-in or reports catalog names/availability.
+pub(crate) fn uses_sound_catalog(method: &str) -> bool {
+    matches!(
+        method,
+        "create_midi_part"
+            | "set_instrument"
+            | "add_effect"
+            | "project_summary"
+            | "inspect_track"
+            | "list_sounds"
+    )
+}
+
 /// Answers one read operation from `project`.
 pub(crate) fn read_music_state(
     method: &str,

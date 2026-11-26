@@ -20,7 +20,48 @@ const MAX_TRACE_BYTES: u64 = 32 * 1024 * 1024;
 const OUTCOME_RESERVE_BYTES: u64 = 32 * 1024;
 /// Upper bound for one recorded text field.
 const MAX_FIELD_CHARS: usize = 8_000;
-const LOCAL_PATH_MASK: &str = "[redacted local path]";
+
+/// Projects typed tool diagnostics without copying free-form text into the trace.
+pub(crate) fn tool_error_diagnostics(error: &float_tools::ToolError) -> Value {
+    let details: serde_json::Map<String, Value> = error
+        .details()
+        .iter()
+        .map(|(key, value)| {
+            // Keep the detail's presence even when its value is not safe to record.
+            // A string that just looks like an identifier is not sufficient.
+            let safe = value.is_number()
+                || value.is_boolean()
+                || (key == "field"
+                    && matches!(
+                        value.as_str(),
+                        Some(
+                            "bars"
+                                | "effect"
+                                | "gain_db"
+                                | "instance_id"
+                                | "instrument"
+                                | "kind"
+                                | "limit"
+                                | "method"
+                                | "name"
+                                | "notes"
+                                | "pan"
+                                | "parameter_id"
+                                | "plugin"
+                                | "preset_id"
+                                | "range"
+                                | "sound_id"
+                                | "source_id"
+                                | "target"
+                                | "track"
+                                | "value"
+                        )
+                    ));
+            (key.clone(), if safe { value.clone() } else { Value::Null })
+        })
+        .collect();
+    json!({"code":error.code(), "details":details})
+}
 
 /// Appends events for one run. A trace that cannot be written is disabled
 /// silently: diagnostics never fail a user request.
@@ -101,26 +142,7 @@ impl TraceWriter {
             .then(|| payload.as_object_mut().and_then(|map| map.remove("result")))
             .flatten();
         redact_secrets_and_media(&mut payload);
-        // Only the two tool completion formats supply an error message here.
-        // ACP traffic, tool arguments and nested/encoded observations keep the
-        // whole-field mask, even if they happen to contain an error-like key.
-        let error_message = (kind == "tool" && payload["is_error"] == true).then(|| {
-            if payload["error"].is_object() {
-                "/error/message" // ACP's structured error
-            } else {
-                "/result" // Built-in Partner's error observation
-            }
-        });
-        let diagnostic = error_message.and_then(|pointer| {
-            let text = payload.pointer(pointer)?.as_str()?;
-            redact_delimited_posix_path(text).map(|diagnostic| (pointer, diagnostic))
-        });
         redact_paths(&mut payload);
-        if let Some((pointer, diagnostic)) = diagnostic
-            && let Some(message) = payload.pointer_mut(pointer)
-        {
-            *message = Value::String(diagnostic);
-        }
         if let (Some(result), Some(map)) = (kept, payload.as_object_mut()) {
             map.insert("result".to_owned(), result);
         }
@@ -261,8 +283,29 @@ fn redact_paths(value: &mut Value) {
                 *text = nested.to_string();
                 return;
             }
-            if has_path_like_text(text) {
-                *text = LOCAL_PATH_MASK.to_owned();
+            let chars = text.chars().collect::<Vec<_>>();
+            let has_path = text.contains("~/")
+                || text
+                    .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
+                    .any(|word| {
+                        let token = word.trim_end_matches(['.', '!', '?']).replace('\\', "/");
+                        token.contains('/')
+                            && !token.chars().all(|c| c == '/')
+                            && !is_slash_notation(&token)
+                    })
+                || chars.iter().enumerate().any(|(index, c)| {
+                    (*c == '/'
+                        && chars
+                            .get(index + 1)
+                            .is_some_and(|next| !next.is_whitespace() && *next != '/')
+                        && (index == 0
+                            || chars[index - 1].is_whitespace()
+                            || "\"'=:([]{`".contains(chars[index - 1])))
+                        || (*c == '\\'
+                            && (index == 0 || chars[index - 1] == ':' || chars[index - 1] == '\\'))
+                });
+            if has_path {
+                *text = "[redacted local path]".to_owned();
             }
         }
         Value::Array(items) => items.iter_mut().for_each(redact_paths),
@@ -271,7 +314,7 @@ fn redact_paths(value: &mut Value) {
                 if (key == "path" || key.ends_with("_path") || key == "directory")
                     && value.is_string()
                 {
-                    *value = Value::String(LOCAL_PATH_MASK.to_owned());
+                    *value = Value::String("[redacted local path]".to_owned());
                 } else {
                     redact_paths(value);
                 }
@@ -279,86 +322,6 @@ fn redact_paths(value: &mut Value) {
         }
         _ => {}
     }
-}
-
-/// Retain diagnostic prose only around one clearly delimited POSIX path.
-/// A boundary we cannot establish falls back to the whole-field mask.
-fn redact_delimited_posix_path(text: &str) -> Option<String> {
-    if text.contains("~/")
-        || text.contains(['\\', '='])
-        || text.chars().any(char::is_control)
-        || text.trim_start().starts_with(['{', '['])
-    {
-        return None;
-    }
-    let (start, _) = text.match_indices('/').find(|(index, _)| {
-        text[..*index]
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || "\"':`".contains(c))
-            && text[*index + 1..]
-                .chars()
-                .next()
-                .is_some_and(|c| c != '/' && !c.is_whitespace())
-    })?;
-    let (prefix, path) = text.split_at(start);
-    if matches!(prefix.as_bytes(), [.., letter, b':'] if letter.is_ascii_alphabetic())
-        || has_path_like_text(prefix)
-    {
-        return None;
-    }
-    let suffix = match prefix.chars().next_back() {
-        Some(quote @ ('\'' | '"' | '`')) => {
-            let (body, tail) = path.split_once(quote)?;
-            // Only preserve an explicit closing delimiter, optionally followed
-            // by a numeric error code. Never emit arbitrary filename suffixes.
-            if body.contains(['\'', '"', '`'])
-                || (!tail.is_empty()
-                    && !tail
-                        .strip_prefix(" (code ")
-                        .and_then(|code| code.strip_suffix(')'))
-                        .is_some_and(|code| {
-                            !code.is_empty() && code.bytes().all(|byte| byte.is_ascii_digit())
-                        }))
-            {
-                return None;
-            }
-            &path[body.len()..]
-        }
-        _ if !path
-            .chars()
-            .any(|c| c.is_whitespace() || "\"'`".contains(c)) =>
-        {
-            ""
-        }
-        _ => return None,
-    };
-    Some(format!("{prefix}{LOCAL_PATH_MASK}{suffix}"))
-}
-
-fn has_path_like_text(text: &str) -> bool {
-    let chars = text.chars().collect::<Vec<_>>();
-    text.contains("~/")
-        || text
-            .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
-            .any(|word| {
-                let token = word.trim_end_matches(['.', '!', '?', ')']);
-                let normalized = token.replace('\\', "/");
-                normalized.contains('/')
-                    && !normalized.chars().all(|c| c == '/')
-                    && (token.contains('\\') || !is_slash_notation(token))
-            })
-        || chars.iter().enumerate().any(|(index, c)| {
-            (*c == '/'
-                && chars
-                    .get(index + 1)
-                    .is_some_and(|next| !next.is_whitespace() && *next != '/')
-                && (index == 0
-                    || chars[index - 1].is_whitespace()
-                    || "\"'=:([]{`".contains(chars[index - 1])))
-                || (*c == '\\'
-                    && (index == 0 || chars[index - 1] == ':' || chars[index - 1] == '\\'))
-        })
 }
 
 /// Common prose and musical notation use slash without naming a local asset.
@@ -385,14 +348,10 @@ fn is_slash_notation(token: &str) -> bool {
     let Some((left, right)) = token.split_once('/') else {
         return false;
     };
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
-    let letter = |part: &str| part.len() == 1 && part.as_bytes()[0].is_ascii_lowercase();
-    if (digits(right)
-        && (digits(left)
-            || left
-                .split_once("..")
-                .is_some_and(|(a, b)| digits(a) && digits(b))))
-        || (letter(left) && letter(right))
+    if !left.is_empty()
+        && !right.is_empty()
+        && left.chars().all(|c| c.is_ascii_digit())
+        && right.chars().all(|c| c.is_ascii_digit())
     {
         return true;
     }
@@ -564,24 +523,51 @@ mod tests {
     }
 
     #[test]
-    fn tool_trace_only_preserves_diagnostics_in_error_message() {
-        let message = "Range 0..4/4 exceeds limit (ratio a/b) at /Users/x/a.wav";
-        let diagnostic = "Range 0..4/4 exceeds limit (ratio a/b) at [redacted local path]";
-        let mask = "[redacted local path]";
-        let built_in = recorded_data(
-            "tool",
-            json!({"is_error":true,"result":message,"arguments":{"message":message}}),
+    fn acp_request_wholly_masks_relative_path_a_b() {
+        let data = recorded_data(
+            "run_start",
+            json!({"request":"相対パス a/b を開く。暗証番号: DEMO_ONLY"}),
         );
-        let acp = recorded_data(
+        assert_eq!(data["request"], "[redacted local path]");
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_credentials_before_a_path() {
+        let data = recorded_data(
             "tool",
-            json!({"is_error":true,"error":{"message":message,"hint":message}}),
+            json!({"is_error":true,"result":"認証に失敗: 暗証番号 DEMO_ONLY at /Users/x/a.wav"}),
         );
-        let success = recorded_data("tool", json!({"is_error":false,"result":message}));
-        assert_eq!(built_in["result"], diagnostic);
-        assert_eq!(acp["error"]["message"], diagnostic);
-        assert_eq!(built_in["arguments"]["message"], mask);
-        assert_eq!(acp["error"]["hint"], mask);
-        assert_eq!(success["result"], mask);
+        assert_eq!(data["result"], "[redacted local path]");
+    }
+
+    #[test]
+    fn structured_tool_diagnostics_keep_only_numbers_booleans_and_allowed_identifiers() {
+        use float_tools::{ToolError, ToolErrorCode};
+
+        let error = ToolError::new(
+            ToolErrorCode::ConfirmationRequired,
+            "Cannot open '/Users/x/Artist's Private.wav'",
+        )
+        .with_detail("field", "instance_id")
+        .with_detail("actual", 7)
+        .with_detail("commit_applied", false)
+        .with_detail("reason", "DEMO_ONLY")
+        .with_detail("candidates", json!([{"name":"DEMO_ONLY","position":2}]));
+        let mut trace_error = tool_error_diagnostics(&error);
+        trace_error["message"] = json!(error.message());
+        let data = recorded_data("tool", json!({"is_error":true,"error":trace_error}));
+        assert_eq!(
+            data["error"],
+            json!({
+                "code":"confirmation_required", "message":"[redacted local path]",
+                "details":{"field":"instance_id","actual":7,"commit_applied":false,"reason":null,"candidates":null}
+            })
+        );
+        let unknown = error.with_detail("field", "DEMO_ONLY");
+        assert_eq!(
+            tool_error_diagnostics(&unknown)["details"]["field"],
+            Value::Null
+        );
     }
 
     #[test]
@@ -603,15 +589,15 @@ mod tests {
     }
 
     #[test]
-    fn retains_error_context_around_delimited_posix_paths() {
+    fn tool_errors_wholly_mask_delimited_posix_paths() {
         for (input, expected) in [
             (
                 "Range 0..4/4 exceeds limit (ratio a/b) at /Users/x/a.wav",
-                "Range 0..4/4 exceeds limit (ratio a/b) at [redacted local path]",
+                "[redacted local path]",
             ),
             (
                 "Cannot open '/Users/x/a song.wav' (code 13)",
-                "Cannot open '[redacted local path]' (code 13)",
+                "[redacted local path]",
             ),
         ] {
             let data = recorded_data("tool", json!({"is_error":true,"result":input}));
