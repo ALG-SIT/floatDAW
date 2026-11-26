@@ -241,29 +241,9 @@ fn redact_paths(value: &mut Value) {
                 *text = nested.to_string();
                 return;
             }
-            let chars = text.chars().collect::<Vec<_>>();
-            let has_path = text.contains("~/")
-                || text
-                    .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
-                    .any(|word| {
-                        let token = word.trim_end_matches(['.', '!', '?']).replace('\\', "/");
-                        token.contains('/')
-                            && !token.chars().all(|c| c == '/')
-                            && !is_slash_notation(&token)
-                    })
-                || chars.iter().enumerate().any(|(index, c)| {
-                    (*c == '/'
-                        && chars
-                            .get(index + 1)
-                            .is_some_and(|next| !next.is_whitespace() && *next != '/')
-                        && (index == 0
-                            || chars[index - 1].is_whitespace()
-                            || "\"'=:([]{`".contains(chars[index - 1])))
-                        || (*c == '\\'
-                            && (index == 0 || chars[index - 1] == ':' || chars[index - 1] == '\\'))
-                });
-            if has_path {
-                *text = "[redacted local path]".to_owned();
+            if has_path_like_text(text) {
+                const MASK: &str = "[redacted local path]";
+                *text = redact_delimited_posix_paths(text, MASK).unwrap_or_else(|| MASK.to_owned());
             }
         }
         Value::Array(items) => items.iter_mut().for_each(redact_paths),
@@ -280,6 +260,76 @@ fn redact_paths(value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Retain prose only where the path has a clear boundary. Relative, home
+/// shorthand and Windows paths retain the conservative whole-field mask.
+fn redact_delimited_posix_paths(text: &str, mask: &str) -> Option<String> {
+    if text.contains("~/") || text.contains('\\') {
+        return None;
+    }
+    let mut remaining = text;
+    let mut output = String::new();
+    let mut redacted = false;
+    while let Some((start, _)) = remaining.match_indices('/').find(|(index, _)| {
+        remaining[..*index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || "\"'=:([]{`".contains(c))
+            && remaining[*index + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c != '/' && !c.is_whitespace())
+    }) {
+        let prefix = &remaining[..start];
+        if matches!(prefix.as_bytes(), [.., letter, b':'] if letter.is_ascii_alphabetic())
+            || has_path_like_text(prefix)
+        {
+            return None;
+        }
+        let path = &remaining[start..];
+        // A quoted path can contain spaces or the quote character itself.
+        // Mask through the last matching quote rather than expose a filename
+        // fragment. Without a delimiter there is no safe trailing boundary.
+        let end = match prefix.chars().next_back() {
+            Some(quote @ ('\'' | '"' | '`')) => path.rfind(quote).unwrap_or(path.len()),
+            _ => path.len(),
+        };
+        output.push_str(prefix);
+        output.push_str(mask);
+        remaining = &path[end..];
+        redacted = true;
+    }
+    if !redacted || has_path_like_text(remaining) {
+        return None;
+    }
+    output.push_str(remaining);
+    Some(output)
+}
+
+fn has_path_like_text(text: &str) -> bool {
+    let chars = text.chars().collect::<Vec<_>>();
+    text.contains("~/")
+        || text
+            .split(|c: char| c.is_whitespace() || "\"'=:([]{`,};".contains(c))
+            .any(|word| {
+                let token = word.trim_end_matches(['.', '!', '?', ')']);
+                let normalized = token.replace('\\', "/");
+                normalized.contains('/')
+                    && !normalized.chars().all(|c| c == '/')
+                    && (token.contains('\\') || !is_slash_notation(token))
+            })
+        || chars.iter().enumerate().any(|(index, c)| {
+            (*c == '/'
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| !next.is_whitespace() && *next != '/')
+                && (index == 0
+                    || chars[index - 1].is_whitespace()
+                    || "\"'=:([]{`".contains(chars[index - 1])))
+                || (*c == '\\'
+                    && (index == 0 || chars[index - 1] == ':' || chars[index - 1] == '\\'))
+        })
 }
 
 /// Common prose and musical notation use slash without naming a local asset.
@@ -306,10 +356,14 @@ fn is_slash_notation(token: &str) -> bool {
     let Some((left, right)) = token.split_once('/') else {
         return false;
     };
-    if !left.is_empty()
-        && !right.is_empty()
-        && left.chars().all(|c| c.is_ascii_digit())
-        && right.chars().all(|c| c.is_ascii_digit())
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
+    let letter = |part: &str| part.len() == 1 && part.as_bytes()[0].is_ascii_lowercase();
+    if (digits(right)
+        && (digits(left)
+            || left
+                .split_once("..")
+                .is_some_and(|(a, b)| digits(a) && digits(b))))
+        || (letter(left) && letter(right))
     {
         return true;
     }
@@ -448,6 +502,44 @@ mod tests {
             payload["arguments"]["path"],
             "/Users/private/Music/a song.wav"
         );
+    }
+
+    #[test]
+    fn retains_error_context_around_delimited_posix_paths() {
+        for (input, expected) in [
+            (
+                "Range 0..4/4 exceeds limit (ratio a/b) at /Users/x/a.wav",
+                "Range 0..4/4 exceeds limit (ratio a/b) at [redacted local path]",
+            ),
+            (
+                "Cannot open '/Users/x/a song.wav' (code 13)",
+                "Cannot open '[redacted local path]' (code 13)",
+            ),
+        ] {
+            let mut value = json!(input);
+            redact_paths(&mut value);
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn retains_error_context_without_leaking_quote_inside_path() {
+        let mut value = json!("Cannot open '/Users/x/artist's private song.wav' (code 13)");
+        redact_paths(&mut value);
+        assert_eq!(value, "Cannot open '[redacted local path]' (code 13)");
+    }
+
+    #[test]
+    fn external_sounds_trace_keeps_windows_and_home_paths_wholly_masked() {
+        for text in [
+            r"Cannot open C:/Users/private/song.wav",
+            r"Cannot open a\b",
+            "Cannot open ~/Music/song.wav",
+        ] {
+            let mut value = json!(text);
+            redact_paths(&mut value);
+            assert_eq!(value, "[redacted local path]", "{text}");
+        }
     }
 
     #[test]
