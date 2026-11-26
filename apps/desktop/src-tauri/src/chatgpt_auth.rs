@@ -222,6 +222,44 @@ fn session_config_dir() -> PathBuf {
     crate::headless::default_config_dir()
 }
 
+// Sign-out in any process bumps this counter while holding the session lock.
+// A sign-in that started before the bump must not save credentials afterwards,
+// even though it released the lock while the browser was open.
+const SIGN_OUT_EPOCH_FILE: &str = ".chatgpt-plan-sign-out-epoch";
+
+fn sign_out_epoch(config_dir: &Path) -> Result<u64, String> {
+    match std::fs::read_to_string(config_dir.join(SIGN_OUT_EPOCH_FILE)) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid ChatGPT sign-out marker".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(_) => Err("Could not read ChatGPT sign-out marker".into()),
+    }
+}
+
+/// Call only while holding the session lock.
+fn bump_sign_out_epoch(config_dir: &Path) -> Result<(), String> {
+    let next = sign_out_epoch(config_dir)?.wrapping_add(1);
+    std::fs::create_dir_all(config_dir)
+        .map_err(|_| "Could not create ChatGPT session directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(config_dir)
+        .map_err(|_| "Could not record ChatGPT sign-out")?;
+    std::io::Write::write_all(&mut temp, next.to_string().as_bytes())
+        .map_err(|_| "Could not record ChatGPT sign-out")?;
+    temp.persist(config_dir.join(SIGN_OUT_EPOCH_FILE))
+        .map_err(|_| "Could not record ChatGPT sign-out")?;
+    Ok(())
+}
+
+/// Call only while holding the session lock.
+fn ensure_not_signed_out_since(config_dir: &Path, started: u64) -> Result<(), String> {
+    if sign_out_epoch(config_dir)? != started {
+        return Err("ChatGPT sign-in cancelled".into());
+    }
+    Ok(())
+}
+
 async fn lock_session(config_dir: &Path) -> Result<File, String> {
     std::fs::create_dir_all(config_dir)
         .map_err(|_| "Could not create ChatGPT session directory")?;
@@ -563,6 +601,7 @@ async fn sign_in_inner(
         save_registration(&r)?;
     }
     let old = load_credentials(&store())?;
+    let started_epoch = sign_out_epoch(&config_dir)?;
     drop(guard);
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:1455").await {
         Ok(l) => l,
@@ -658,6 +697,7 @@ async fn sign_in_inner(
     if cancel.is_cancelled() {
         return Err("ChatGPT sign-in cancelled".into());
     }
+    ensure_not_signed_out_since(&config_dir, started_epoch)?;
     r.welcome_shown = load_registration()?.welcome_shown;
     r.client_id = Some(client_id);
     r.sub = Some(c.sub.clone());
@@ -685,7 +725,11 @@ pub async fn acknowledge_welcome() -> Result<(), String> {
 /// Revoke the renewable session and erase local credentials.
 pub async fn sign_out() -> Result<SignOutResult, String> {
     cancel_sign_in();
-    let _guard = lock_session(&session_config_dir()).await?;
+    let config_dir = session_config_dir();
+    let _guard = lock_session(&config_dir).await?;
+    // Record the sign-out first so a sign-in still open in another process
+    // cannot save credentials after they are erased here.
+    bump_sign_out_epoch(&config_dir)?;
     let s = store();
     let loaded = load_credentials(&s);
     let mut confirmed = matches!(&loaded, Ok(None));
