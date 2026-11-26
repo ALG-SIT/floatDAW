@@ -51,9 +51,24 @@ pub struct RecentProject {
     pub last_opened_unix: i64,
 }
 
+/// A user-named compatible connection. The provider identity contains no secret.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedAiConnection {
+    /// Name displayed when starting a conversation.
+    pub name: String,
+    /// Compatible provider identity and base URL.
+    pub provider: crate::ai_provider::AiProviderKind,
+}
+
 /// Settings related to the AI assistant partner.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AiSettings {
+    /// Registered compatible services.
+    #[serde(default)]
+    pub connections: Vec<NamedAiConnection>,
+    /// Local address overrides, independently of the last chosen service.
+    #[serde(default)]
+    pub local_endpoints: std::collections::BTreeMap<String, String>,
     /// Selected provider.
     pub provider: Option<crate::ai_provider::AiProviderKind>,
     /// Provider base endpoint URL.
@@ -89,6 +104,8 @@ fn default_jev_model() -> String {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
+            connections: Vec::new(),
+            local_endpoints: Default::default(),
             provider: None,
             endpoint: None,
             model: None,
@@ -678,6 +695,45 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved["ai"].get("cloud_consent").is_none());
         assert!(saved["ai"].get("jev_cloud_consent").is_none());
+    }
+
+    #[test]
+    fn old_provider_selection_and_multiple_compatible_connections_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        let ai = legacy["ai"].as_object_mut().unwrap();
+        ai.remove("connections");
+        ai.remove("local_endpoints");
+        ai.insert("provider".into(), serde_json::json!("ollama"));
+        ai.insert(
+            "endpoint".into(),
+            serde_json::json!("http://127.0.0.1:2222"),
+        );
+        ai.insert("model".into(), serde_json::json!("music-model"));
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut saved = load_settings(&path).unwrap();
+        assert_eq!(saved.ai.endpoint.as_deref(), Some("http://127.0.0.1:2222"));
+        assert_eq!(saved.ai.model.as_deref(), Some("music-model"));
+        assert!(saved.ai.connections.is_empty());
+        use crate::ai_provider::{AiProviderKind, CompatibleConnection};
+        for (anthropic, name) in [(false, "Home"), (true, "Studio")] {
+            let connection = CompatibleConnection {
+                id: uuid::Uuid::new_v4(),
+                endpoint: format!("https://{}.example/v1", name.to_lowercase()),
+            };
+            let provider = if anthropic {
+                AiProviderKind::AnthropicCompatible(connection)
+            } else {
+                AiProviderKind::OpenAiCompatible(connection)
+            };
+            saved.ai.connections.push(NamedAiConnection {
+                name: name.into(),
+                provider,
+            });
+        }
+        save_settings(&path, &saved).unwrap();
+        assert_eq!(load_settings(&path).unwrap().ai, saved.ai);
     }
 
     #[test]

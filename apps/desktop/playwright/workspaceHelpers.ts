@@ -15,3 +15,13 @@ export async function runNativeMenuCommand(page: Page, action: string): Promise<
     await window.__TAURI_INTERNALS__!.invoke("test_emit_native_menu", { action: nativeAction });
   }, action);
 }
+
+
+/** Start an external-agent setup from the unified AI settings page. */
+export async function openAgentSetup(page: Page, agent: string): Promise<void> {
+  await runNativeMenuCommand(page, "view.settings");
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("tab", { name: "AI Partner", exact: true }).click();
+  await settings.getByRole("button", { name: `Connect ${agent}`, exact: true }).click();
+  await expect(settings).toBeHidden();
+}

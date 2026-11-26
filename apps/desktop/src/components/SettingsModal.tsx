@@ -1,9 +1,9 @@
 import { AudioLines, Braces, Pencil, Puzzle, Repeat2, Search, Settings, Sparkles } from "lucide-react";
 import { SettingsFilter, SettingsGroup, SettingsRow, matchesSettings } from "./settings/SettingsRow";
-import { AI_PROVIDERS, withAiProvider, type AiProviderId, type CredentialSource } from "../partnerProviders";
+import { DEFAULT_AI, type SetupTarget } from "../partnerProviders";
+import { AiPartnerSettingsPage } from "./settings/AiPartnerSettingsPage";
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
-import { ChatgptPlanSettings } from "./ChatgptPlanSettings";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry, PluginCatalogSnapshot } from "../types";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
@@ -11,11 +11,10 @@ import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
 import { CloseButton } from "./CloseButton";
-import PartnerMemorySettings from "./PartnerMemorySettings";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
 import { SNAP_MODES, type SnapMode } from "../arrangementEditing";
-import { isPartnerBackend, readPartnerBackendPreference, subscribePartnerBackendPreference, writePartnerBackendPreference, type AcpSettingsController, type PartnerBackend } from "../acp";
+import type { AcpAgent, PartnerBackend } from "../acp";
 import {
   readEditorPreferences,
   subscribeEditorPreferences,
@@ -62,10 +61,10 @@ export interface SettingsModalProps {
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
-  onChangeAi: (ai: AppSettings["ai"]) => void;
+  onChangeAi: (ai: AppSettings["ai"]) => Promise<boolean> | void;
   onClose: () => void;
   initialTab?: SettingsTab;
-  initialAiProvider?: AiProviderId;
+  initialAiProvider?: SetupTarget;
   onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
   onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
   onPluginScanStarted?: () => void;
@@ -78,7 +77,7 @@ export interface SettingsModalProps {
   onRescanLoops?: () => Promise<void>;
   partnerBackend?: PartnerBackend;
   onChangePartnerBackend?: (backend: PartnerBackend) => void;
-  acpSettingsController?: AcpSettingsController | null;
+  connectedAgents?: Partial<Record<AcpAgent, boolean>>;
 }
 
 /** App-level settings dialog for general, editing, audio, plugin, integration, and AI settings. */
@@ -109,9 +108,8 @@ export default function SettingsModal({
   onPollLoopIndex,
   onReanalyzeLoops,
   onRescanLoops,
-  partnerBackend,
   onChangePartnerBackend,
-  acpSettingsController,
+  connectedAgents,
 }: SettingsModalProps) {
   const { t } = useI18n();
   const [selectedTab, setTab] = useState<SettingsTab>(initialTab === "acp" ? "ai" : initialTab ?? "general");
@@ -126,7 +124,6 @@ export default function SettingsModal({
   const rowQuery = page && matchesSettings(query, t(page.label), page.lead ? t(page.lead) : undefined) ? "" : query;
   const contentRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (contentRef.current) contentRef.current.scrollTop = 0; }, [tab]);
-  const [preferredPartnerBackend, setPreferredPartnerBackend] = useState(readPartnerBackendPreference);
   const [editorPreferences, setEditorPreferences] = useState(readEditorPreferences);
   const audio = settings.audio;
   const selectedOutput = audio.output_device === null
@@ -138,165 +135,7 @@ export default function SettingsModal({
   const currentChannel = audio.master_output?.first_channel ?? 1;
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  // AI related states
-  const [previewProvider, setPreviewProvider] = useState(initialAiProvider);
-  const savedAi = settings.ai ?? {
-    provider: null,
-    endpoint: null,
-    model: null,
-    timeout_seconds: null,
-    jev_enabled: false,
-    jev_endpoint: "https://api.typesafe.ai/v1/systemone",
-    jev_model: "jev-latest",
-    partner_reasoning: false,
-  };
-  const ai = previewProvider ? withAiProvider(savedAi, previewProvider) : savedAi;
-  const changeAi: SettingsModalProps["onChangeAi"] = (next) => {
-    setPreviewProvider(undefined);
-    onChangeAi(next);
-  };
-  // Per-provider endpoint/model kept for the lifetime of this modal session, so switching providers and back is lossless.
-  const providerMemoryRef = useRef<Partial<Record<AiProviderId, { endpoint: string; model: string }>>>({});
-  const [secret, setSecret] = useState("");
-  const [sessionOnly, setSessionOnly] = useState(false);
-  const [secretSource, setSecretSource] = useState<CredentialSource>("missing");
-  const [jevSecret, setJevSecret] = useState("");
-  const [jevSessionOnly, setJevSessionOnly] = useState(false);
-  const [jevSecretSource, setJevSecretSource] = useState<CredentialSource>("missing");
-  const [models, setModels] = useState<string[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
-  const [testResult, setTestResult] = useState<string | null>(null);
-  const [testError, setTestError] = useState<string | null>(null);
-  // Only local servers have a user-chosen address; Gemini always uses Google's official endpoint.
-  const usesLocalEndpoint = ai.provider === "ollama" || ai.provider === "lm_studio";
-
   useEffect(() => subscribeEditorPreferences(setEditorPreferences), []);
-  useEffect(() => subscribePartnerBackendPreference(setPreferredPartnerBackend), []);
-  const selectedPartnerBackend = partnerBackend ?? preferredPartnerBackend;
-
-  const handleChangePartnerBackend = (backend: PartnerBackend) => {
-    writePartnerBackendPreference(backend);
-    setPreferredPartnerBackend(backend);
-    onChangePartnerBackend?.(backend);
-  };
-
-  const checkSecret = async (provider: string | null) => {
-    if (!provider || provider === "chatgpt_plan") {
-      setSecretSource("missing");
-      return;
-    }
-    try {
-      setSecretSource(await invoke<CredentialSource>("ai_secret_source", { provider }));
-    } catch {
-      setSecretSource("missing");
-    }
-  };
-
-  const checkJevSecret = async () => {
-    try {
-      setJevSecretSource(await invoke<CredentialSource>("jev_secret_source"));
-    } catch {
-      setJevSecretSource("missing");
-    }
-  };
-
-  useEffect(() => {
-    void checkSecret(ai.provider);
-    void checkJevSecret();
-  }, [ai.provider]);
-
-  const handleSaveSecret = async () => {
-    if (!ai.provider) return;
-    try {
-      await invoke("save_ai_secret", { provider: ai.provider, secret, sessionOnly });
-      setSecret("");
-      setTestResult(t("aiSettings.secretSaved"));
-      setTestError(null);
-      void checkSecret(ai.provider);
-    } catch (err) {
-      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
-      setTestResult(null);
-    }
-  };
-
-  const handleDeleteSecret = async () => {
-    if (!ai.provider) return;
-    try {
-      await invoke("delete_ai_secret", { provider: ai.provider });
-      setTestResult(t("aiSettings.secretDeleted"));
-      setTestError(null);
-      void checkSecret(ai.provider);
-    } catch (err) {
-      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
-      setTestResult(null);
-    }
-  };
-
-  const handleSaveJevSecret = async () => {
-    try {
-      await invoke("save_jev_secret", { secret: jevSecret, sessionOnly: jevSessionOnly });
-      setJevSecret("");
-      setTestResult(t("aiSettings.secretSaved"));
-      setTestError(null);
-      void checkJevSecret();
-    } catch (err) {
-      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
-      setTestResult(null);
-    }
-  };
-
-  const handleDeleteJevSecret = async () => {
-    try {
-      await invoke("delete_jev_secret");
-      setTestResult(t("aiSettings.secretDeleted"));
-      setTestError(null);
-      void checkJevSecret();
-    } catch (err) {
-      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
-      setTestResult(null);
-    }
-  };
-
-  const handleFetchModels = async () => {
-    if (!ai.provider) return;
-    setModelsLoading(true);
-    setTestResult(null);
-    setTestError(null);
-    try {
-      const list = await invoke<{ id: string }[]>("list_ai_models", {
-        provider: ai.provider,
-        endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
-        timeoutSeconds: null,
-      });
-      const ids = list.map((m) => m.id);
-      setModels(ids);
-      if (ids.length > 0 && !ids.includes(ai.model ?? "")) {
-        changeAi({ ...ai, model: ids[0] });
-      }
-      setTestResult(t("aiSettings.modelsLoaded", { count: ids.length }));
-    } catch (err) {
-      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
-    } finally {
-      setModelsLoading(false);
-    }
-  };
-
-  const handleTestConnection = async () => {
-    if (!ai.provider) return;
-    setTestResult(null);
-    setTestError(null);
-    try {
-      await invoke<string>("test_ai_provider", {
-        provider: ai.provider,
-        endpoint: usesLocalEndpoint ? ai.endpoint || null : null,
-        model: ai.model || null,
-        timeoutSeconds: null,
-      });
-      setTestResult(t("aiSettings.connectionOk"));
-    } catch (err) {
-      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
-    }
-  };
 
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -319,6 +158,7 @@ export default function SettingsModal({
     if (event.key === "Escape" && !busy) {
       event.stopPropagation();
       event.preventDefault();
+      event.stopPropagation();
       onClose();
       return;
     }
@@ -645,263 +485,13 @@ export default function SettingsModal({
           </div>
         )}
 
-        {/* Legacy ACP body is left to S3; this shell no longer selects it. */}
-        {selectedTab === "acp" && (
-          <div className="settings-section" id="settings-acp-panel" role="tabpanel">
-            <div className="export-field">
-              <label htmlFor="settings-acp-backend">{t("acp.backend")}</label>
-              <select
-                id="settings-acp-backend"
-                value={selectedPartnerBackend}
-                onChange={(event) => {
-                  const backend = event.target.value;
-                  if (isPartnerBackend(backend)) {
-                    handleChangePartnerBackend(backend);
-                  }
-                }}
-                disabled={busy}
-              >
-                <option value="builtin">{t("acp.builtin")}</option>
-                <option value="codex">Codex ACP</option>
-                <option value="claude">Claude ACP</option>
-                <option value="antigravity">Antigravity ACP</option>
-                <option value="opencode">OpenCode ACP</option>
-              </select>
-              {acpSettingsController?.agent === selectedPartnerBackend && acpSettingsController.model && (
-                <label htmlFor="settings-acp-model">
-                  <span>{t("acp.model")}</span>
-                  <select
-                    id="settings-acp-model"
-                    value={acpSettingsController.model.current}
-                    disabled={acpSettingsController.disabled}
-                    onChange={(event) => acpSettingsController.setModel(event.target.value)}
-                  >
-                    {acpSettingsController.model.options.map((option) => (
-                      <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {acpSettingsController?.agent === selectedPartnerBackend && acpSettingsController.configs.map((config) => (
-                <label key={config.id} htmlFor={`settings-acp-config-${config.id}`}>
-                  <span>{config.name}</span>
-                  <select
-                    id={`settings-acp-config-${config.id}`}
-                    value={config.current}
-                    disabled={acpSettingsController.disabled}
-                    onChange={(event) => acpSettingsController.setConfig(config.id, event.target.value)}
-                  >
-                    {config.options.map((option) => (
-                      <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>
-                    ))}
-                  </select>
-                </label>
-              ))}
-              {selectedPartnerBackend !== "builtin" && (
-                <small>
-                  {t("acp.description", {
-                    agent:
-                      selectedPartnerBackend === "claude"
-                        ? "Claude"
-                        : selectedPartnerBackend === "antigravity"
-                          ? "Antigravity"
-                          : selectedPartnerBackend === "opencode"
-                            ? "OpenCode"
-                            : "Codex",
-                  })}
-                </small>
-              )}
-            </div>
-          </div>
-        )}
-
-        {tab === "ai" && (
-          <div className="settings-section" id="settings-ai-panel" role="tabpanel">
-            <div className="export-field">
-              <label htmlFor="settings-ai-provider">{t("aiSettings.provider")}</label>
-              <select
-                id="settings-ai-provider"
-                value={ai.provider ?? ""}
-                onChange={(e) => {
-                  const val = AI_PROVIDERS.find(provider => provider.id === e.target.value)?.id ?? null;
-                  const memory = providerMemoryRef.current;
-                  // Remember the endpoint/model of the provider being left so switching back restores them.
-                  if (ai.provider) {
-                    memory[ai.provider] = { endpoint: ai.endpoint ?? "", model: ai.model ?? "" };
-                  }
-                  const remembered = val ? memory[val] : undefined;
-                  const next = withAiProvider(ai, val);
-                  changeAi(remembered ? { ...next, ...remembered } : next);
-                }}
-              >
-                <option value="">{t("aiSettings.disabled")}</option>
-                {AI_PROVIDERS.map(provider => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
-              </select>
-            </div>
-
-            {ai.provider && (
-              <>
-                {usesLocalEndpoint && (
-                  <div className="export-field">
-                    <label htmlFor="settings-ai-endpoint">{t("aiSettings.endpoint")}</label>
-                    <input
-                      id="settings-ai-endpoint"
-                      type="text"
-                      value={ai.endpoint ?? ""}
-                      onChange={(e) => changeAi({ ...ai, endpoint: e.target.value })}
-                      placeholder={ai.provider === "ollama" ? "http://127.0.0.1:11434" : "http://127.0.0.1:1234"}
-                    />
-                  </div>
-                )}
-
-                {ai.provider === "chatgpt_plan" && <ChatgptPlanSettings />}
-
-                {/* A local Ollama server has no API authentication, so it needs no credential. */}
-                {ai.provider !== "ollama" && ai.provider !== "chatgpt_plan" && (
-                <div className="export-field">
-                  <label htmlFor="settings-ai-secret">
-                    {ai.provider === "gemini" ? t("aiSettings.apiKey") : t("aiSettings.bearerToken")}
-                  </label>
-                  <input
-                    id="settings-ai-secret"
-                    type="password"
-                    value={secret}
-                    onChange={(e) => setSecret(e.target.value)}
-                    placeholder={secretSource !== "missing" ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
-                  />
-                  <div className="secret-actions">
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={sessionOnly}
-                        onChange={(e) => setSessionOnly(e.target.checked)}
-                      />
-                      {t("aiSettings.sessionOnly")}
-                    </label>
-                    <button type="button" className="secondary" onClick={handleSaveSecret}>
-                      {t("aiSettings.registerSecret")}
-                    </button>
-                    {secretSource !== "missing" && secretSource !== "development_env" && (
-                      <button type="button" className="secondary danger" onClick={handleDeleteSecret}>
-                        {t("aiSettings.deleteSecret")}
-                      </button>
-                    )}
-                  </div>
-                </div>
-                )}
-
-                <div className="export-field">
-                  <label htmlFor="settings-ai-model">{t("aiSettings.model")}</label>
-                  <div style={{ display: "flex", gap: "8px" }}>
-                    <input
-                      id="settings-ai-model"
-                      type="text"
-                      style={{ flex: 1 }}
-                      value={ai.model ?? ""}
-                      onChange={(e) => changeAi({ ...ai, model: e.target.value })}
-                      placeholder={t("aiSettings.modelPlaceholder")}
-                    />
-                    <button type="button" className="secondary" disabled={modelsLoading} onClick={handleFetchModels}>
-                      {modelsLoading ? t("aiSettings.fetching") : t("aiSettings.fetchModels")}
-                    </button>
-                  </div>
-                  {models.length > 0 && (
-                    <select
-                      style={{ marginTop: "6px" }}
-                      value={ai.model ?? ""}
-                      onChange={(e) => changeAi({ ...ai, model: e.target.value })}
-                    >
-                      {models.map(m => (
-                        <option key={m} value={m}>{m}</option>
-                      ))}
-                    </select>
-                  )}
-                  <small>{t("aiSettings.modelCapabilityCaveat")}</small>
-                </div>
-
-                <label className="settings-check-row">
-                  <input
-                    type="checkbox"
-                    checked={ai.partner_reasoning}
-                    onChange={(e) => changeAi({ ...ai, partner_reasoning: e.target.checked })}
-                  />
-                  <span>
-                    <strong>{t("aiSettings.partnerReasoningTitle")}</strong>
-                    <small>{t("aiSettings.partnerReasoningBody")}</small>
-                  </span>
-                </label>
-
-                <fieldset className="ai-routing-settings">
-                  <legend>Jev</legend>
-                  <label className="settings-check-row">
-                    <input
-                      type="checkbox"
-                      checked={ai.jev_enabled}
-                      onChange={(e) => changeAi({ ...ai, jev_enabled: e.target.checked })}
-                    />
-                    <span>
-                      <strong>{t("aiSettings.jevRoutingTitle")}</strong>
-                      <small>{t("aiSettings.jevRoutingBody")}</small>
-                    </span>
-                  </label>
-
-                  {ai.jev_enabled && (
-                    <>
-                      <div className="export-field">
-                        <label htmlFor="settings-jev-model">Jev {t("aiSettings.model")}</label>
-                        <input
-                          id="settings-jev-model"
-                          type="text"
-                          value={ai.jev_model}
-                          onChange={(e) => changeAi({ ...ai, jev_model: e.target.value })}
-                        />
-                      </div>
-                      <div className="export-field">
-                        <label htmlFor="settings-jev-secret">Jev {t("aiSettings.apiKey")}</label>
-                        <input
-                          id="settings-jev-secret"
-                          type="password"
-                          value={jevSecret}
-                          onChange={(e) => setJevSecret(e.target.value)}
-                          placeholder={jevSecretSource !== "missing" ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
-                        />
-                        {jevSecretSource === "development_env" && (
-                          <small>FLOAT_JEV_API_KEY (.env)</small>
-                        )}
-                        <div className="secret-actions">
-                          <label>
-                            <input type="checkbox" checked={jevSessionOnly} onChange={(e) => setJevSessionOnly(e.target.checked)} />
-                            {t("aiSettings.sessionOnly")}
-                          </label>
-                          <button type="button" className="secondary" onClick={handleSaveJevSecret} disabled={!jevSecret.trim()}>
-                            {t("aiSettings.registerSecret")}
-                          </button>
-                          {jevSecretSource !== "missing" && jevSecretSource !== "development_env" && (
-                            <button type="button" className="secondary danger" onClick={handleDeleteJevSecret}>
-                              {t("aiSettings.deleteSecret")}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </fieldset>
-
-                <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
-                  <button type="button" className="secondary" onClick={handleTestConnection}>
-                    {t("aiSettings.testConnection")}
-                  </button>
-                </div>
-              </>
-            )}
-            <PartnerMemorySettings />
-          </div>
-        )}
+        {tab === "ai" && <AiPartnerSettingsPage ai={settings.ai ?? DEFAULT_AI} initial={initialAiProvider ?? (initialTab === "acp" ? "acp" : undefined)}
+          onSave={onChangeAi} agents={connectedAgents} onConnectAgent={onChangePartnerBackend} />}
 
             </SettingsFilter.Provider>
         <div className="settings-feedback">
-          {testError || error ? <p className="export-error" role="alert">{testError || error}</p>
-            : <p className="settings-notice" role="status">{testResult || notice || ""}</p>}
+          {error ? <p className="export-error" role="alert">{error}</p>
+            : <p className="settings-notice" role="status">{notice || ""}</p>}
         </div>
         </div>
         </div>

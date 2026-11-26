@@ -290,7 +290,7 @@ test("docks the context sidebar beside the editor at compact and wide desktop si
     await expect(toggle).toBeVisible();
     await pane.getByRole("tab", { name: "Partner", exact: true }).click();
     const [paneBox, editorBox, timelineBox, composerBox] = await Promise.all([
-      pane.boundingBox(), editor.boundingBox(), editor.locator(".timeline-section").boundingBox(), pane.locator(".ai-chat-composer").boundingBox(),
+      pane.boundingBox(), editor.boundingBox(), editor.locator(".timeline-section").boundingBox(), pane.locator(".aiP-chooser").boundingBox(),
     ]);
     expect(paneBox).not.toBeNull();
     expect(editorBox).not.toBeNull();
@@ -525,7 +525,7 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   await expect(analysisPanel.locator(".analysis-charts > section").last()).toBeInViewport();
 });
 
-test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {
+test("lists external proposals compactly with no production forms and keeps setup reachable without an AI provider", async ({ page }, testInfo) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
     const original = window.__TAURI_INTERNALS__!.invoke;
@@ -565,10 +565,9 @@ test("lists external proposals compactly with no production forms and keeps the 
 
   const pane = page.locator(".partner-panel");
   const composer = pane.locator(".ai-chat-composer");
-  await expect(composer).toBeVisible();
+  await expect(composer).toBeHidden();
   await expect(pane.getByText("Choose how to connect your AI Partner.")).toBeVisible();
-  await expect(pane.locator(".partner-setup-card")).toHaveCount(3);
-  await expect(composer.getByRole("button", { name: "Send" })).toBeDisabled();
+  await expect(pane.locator(".aiP-setup-row")).toHaveCount(5);
   // The conversation is the only surface: no production/skills sections or goal/constraint forms.
   await expect(pane.getByTestId("partner-production-details")).toHaveCount(0);
   await expect(pane.getByTestId("partner-proposals-details")).toHaveCount(0);
@@ -591,9 +590,10 @@ test("lists external proposals compactly with no production forms and keeps the 
 
   const scroll = pane.locator(".partner-content-scroll");
   await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(composer).toBeInViewport();
-  const [composerBox, paneBox] = await Promise.all([composer.boundingBox(), pane.boundingBox()]);
-  expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
+  const setup = pane.locator(".aiP-chooser");
+  await expect(setup).toBeInViewport();
+  const [setupBox, paneBox] = await Promise.all([setup.boundingBox(), pane.boundingBox()]);
+  expect(setupBox!.y + setupBox!.height).toBeLessThanOrEqual(paneBox!.y + paneBox!.height);
   await page.screenshot({ path: testInfo.outputPath("partner-proposal-expanded.png") });
 });
 
@@ -647,11 +647,8 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
   const pane = page.locator(".partner-panel");
   const prompt = pane.locator(".ai-chat-composer textarea");
 
-  // Empty state offers example requests that fill the single chat box.
-  const suggestion = pane.locator(".partner-suggestion").first();
-  await expect(suggestion).toBeVisible();
-  await suggestion.click();
-  await expect(prompt).toHaveValue(/chorus/i);
+  await expect(pane.locator(".partner-suggestion")).toHaveCount(0);
+  await prompt.fill("Add an eight-bar chorus");
 
   await prompt.fill("Write a chorus at 130 BPM and keep the drums");
   await prompt.press("Enter");
@@ -765,7 +762,7 @@ test("switches model from the composer without clearing the dialogue or sending 
   await trigger.click();
   await expect(composer.getByRole("checkbox", { name: /Let the Partner think/ })).toBeVisible();
   await composer.getByRole("button", { name: "qwen3:8b", exact: true }).click();
-  await expect(trigger).toHaveText("qwen3:8b");
+  await expect(trigger).toContainText("qwen3:8b");
   await expect(page.getByText("Using qwen3:30b")).toBeVisible();
   await input.fill("Second question");
   const sent = page.evaluate(() => {
@@ -785,7 +782,28 @@ test("switches model from the composer without clearing the dialogue or sending 
   expect(await sent).not.toHaveProperty("scopeClipId");
   await expect(page.getByText("Using qwen3:8b")).toBeVisible();
   await trigger.click();
-  await composer.getByRole("button", { name: "Gemini", exact: true }).click();
-  await composer.getByRole("button", { name: "Connect to use" }).click();
-  await expect(page.locator("#settings-ai-provider")).toHaveValue("gemini");
+  await expect(composer.getByRole("button", { name: "Gemini", exact: true })).toHaveCount(0);
+  await composer.getByRole("button", { name: "New conversation with another AI…" }).click();
+  await expect(page.getByRole("button", { name: /Ollama/ })).toBeVisible();
+  await expect(page.locator(".aiP-services")).not.toContainText("qwen3");
+});
+
+
+test("lists models with a permitted ChatGPT sign-in even without an API key", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
+      if (command === "get_app_settings") return { ...await original<object>(command, args), ai: { provider: "chatgpt_plan", model: "account-default" } };
+      if (command === "chatgpt_plan_status") return { signedIn: true, planAllowed: true };
+      if (command === "ai_secret_source") return "missing";
+      if (command === "list_ai_models" && args.provider === "chatgpt_plan") return [{ id: "account-next", name: "Account model" }];
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await openContextPanel(page);
+  await page.getByRole("button", { name: "Switch model" }).click();
+  await expect(page.getByRole("button", { name: "Account model" })).toBeVisible();
 });

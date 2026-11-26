@@ -1,0 +1,34 @@
+.aiP-settings {display:grid;gap:14px;padding:6px 0 16px;color:var(--text-primary)}
+.aiP-settings h2,.aiP-settings h3,.aiP-settings p,.aiP-chooser h4,.aiP-chooser h5,.aiP-chooser p {margin:0}
+.aiP-settings h2 {font-size:20px}.aiP-settings p,.aiP-chooser p {color:var(--text-secondary);font-size:12px}
+.aiP-settings h3,.aiP-chooser h5 {font-size:11px;color:var(--text-secondary);font-weight:600;margin-bottom:6px}
+.aiP-group {background:var(--surface-1);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.aiP-group > * + * {border-top:1px solid var(--line)}
+.aiP-sr {display:flex;align-items:center;gap:10px;min-height:48px;padding:8px 12px}
+.aiP-sr button {white-space:normal;font-size:11px;min-height:26px;padding:3px 8px}
+.aiP-logo {flex:0 0 24px;height:24px;display:grid;place-items:center;border-radius:6px;color:white;font-size:12px}
+.aiP-tx {flex:1;min-width:0;overflow-wrap:anywhere}.aiP-tx strong {display:block;font-size:13px;font-weight:550}
+.aiP-tx small,.aiP-status,.aiP-feedback {font-size:11px;color:var(--text-secondary)}.aiP-status.ok {color:var(--success, var(--text-secondary))}
+.aiP-sub {padding-inline-start:46px}.aiP-sub input {flex:1;min-width:0}.aiP-entry.is-open {background:var(--surface-2)}
+.aiP-feedback {display:block;padding:2px 12px 8px}.aiP-feedback[role=alert] {color:var(--danger,var(--text-primary))}
+.aiP-add,.partner-panel .aiP-add {display:block;width:100%;text-align:start;background:transparent;color:var(--text-primary);padding:8px 12px;min-height:36px;border-inline:0;border-bottom:0;border-radius:0}.aiP-add:hover {background:var(--surface-2)}
+.aiP-overlay {position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:rgba(0,0,0,.44);padding:16px}
+.aiP-compatible {display:grid;gap:12px;width:min(440px,100%);max-height:100%;overflow:auto;background:var(--surface-1);padding:18px;border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px #0004}
+.aiP-compatible label {display:grid;gap:4px}.aiP-compatible small {color:var(--text-secondary)}
+.aiP-format {display:flex;gap:2px;background:var(--surface-2);padding:3px;border-radius:8px}.aiP-format button {flex:1;border:0;background:transparent}.aiP-format button[aria-pressed=true] {background:var(--surface-1)}
+.aiP-actions {display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+.partner-panel .aiP-header {display:flex;align-items:center;gap:4px;flex:0 0 auto;min-height:36px;padding:2px 9px}.aiP-header strong {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.aiP-header button.icon-button {min-height:26px;width:26px;height:26px}.aiP-header summary {list-style:none;cursor:pointer}
+.aiP-chooser {display:grid;align-content:start;gap:10px;padding:12px;overflow:auto;min-height:0}.aiP-chooser:not(.first) {margin-top:auto;border-top:1px solid var(--line);background:var(--surface-1)}.aiP-chooser section p {margin:0 0 6px}.aiP-services {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.aiP-services:empty {display:none}.aiP-services + .aiP-services {margin-top:6px}.partner-panel .aiP-services button {text-align:start;padding:6px 8px;min-height:42px;overflow-wrap:anywhere;background:var(--surface-2)}.aiP-services button.current {outline:1px solid var(--accent);outline-offset:-1px}
+.aiP-services small,.aiP-setup-row small {display:block;color:var(--text-secondary);font-size:10px}.aiP-services strong,.aiP-setup-row strong {font-size:12px;font-weight:550}.partner-panel .aiP-setup-row {display:flex;align-items:center;justify-content:space-between;text-align:start;gap:8px;width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;padding:6px}.aiP-model-label {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.aiP-model-label small,.aiP-acp-pill summary small {color:var(--text-secondary)}
+.aiP-acp-pill summary {display:flex;align-items:center;gap:5px;max-width:100%;border-radius:99px;padding:4px 8px;border:1px solid var(--line);font-size:11px;list-style:none}.aiP-acp-pill .partner-model-dot {background:#a47ac3}
+
+.settings-content .aiP-settings > section > h3 {font-size:11px;border:0;padding:0;margin:0 0 6px}
+.settings-content .aiP-compatible > h3 {font-size:16px;border:0;padding:0;margin:0}
+.aiP-compatible input,.aiP-sub input {min-height:28px;padding:4px 7px}
+
+#context-panel-partner:not([hidden]) {display:flex;flex-direction:column}
+#context-panel-partner > .partner-content-scroll,#context-panel-partner > .acp-panel {flex:1 1 0;min-height:0}
+#context-panel-partner > .aiP-chooser {flex:0 1 auto}
+
+.aiP-service-group h6 {margin:0 0 4px;font-size:10px;font-weight:550;color:var(--text-secondary)}
+.aiP-service-group + .aiP-service-group {margin-top:7px}

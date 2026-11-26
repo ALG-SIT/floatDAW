@@ -63,26 +63,15 @@ export function ChatgptPlanSettings() {
     } catch { setError(t("chatgptPlan.error")); }
     finally { setPending(false); }
   };
-  const acknowledge = async () => {
-    try { await invoke("chatgpt_plan_acknowledge_welcome"); setStatus(value => value ? { ...value, welcomeShown: true } : value); }
-    catch { setError(t("chatgptPlan.error")); }
-  };
-  return <div className="export-field">
-    <strong>{t("chatgptPlan.title")}</strong>
-    <small>{t("chatgptPlan.description")}</small>
+  return <div className="aiP-entry"><div className="aiP-sr">
+    <span className="aiP-logo" style={{ background: "#1f8f6a" }} aria-hidden="true">G</span>
+    <div className="aiP-tx"><strong>ChatGPT</strong><small>{status?.email ?? t("chatgptPlan.continue")}</small></div>
+    {status?.signedIn && status.planAllowed && <small className="aiP-status ok">{t("acp.connected")}</small>}
     {status && (status.signedIn ? <>
-      {status.email && <span>{status.email}</span>}
-      {!status.planAllowed && <><span>{t("chatgptPlan.notAllowed")}</span><button type="button" className="secondary" disabled={pending} onClick={() => void signIn(true)}>{t("chatgptPlan.reauthorize")}</button></>}
-      <button type="button" className="secondary" disabled={pending} onClick={() => void signOut()}>{t("chatgptPlan.signOut")}</button>
+      {!status.planAllowed && <button type="button" className="secondary" disabled={pending} onClick={() => void signIn(true)}>{t("chatgptPlan.reauthorize")}</button>}
       <button type="button" className="secondary" onClick={() => void manageChatgptUsage().catch(() => setError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button>
+      <button type="button" className="secondary" disabled={pending} onClick={() => void signOut()}>{t("chatgptPlan.signOut")}</button>
     </> : <button type="button" disabled={pending} onClick={() => void signIn(false)}>{t("chatgptPlan.continue")}</button>)}
     {signingIn && <button type="button" className="secondary" onClick={() => void cancel()}>{t("chatgptPlan.cancel")}</button>}
-    {error && <span role="alert">{error}</span>}
-    {status?.signedIn && status.planAllowed && !status.welcomeShown && <div className="export-dialog-backdrop">
-      <div className="export-dialog-content" role="dialog" aria-modal="true" aria-labelledby="chatgpt-plan-welcome">
-        <h3 id="chatgpt-plan-welcome">{t("chatgptPlan.welcome")}</h3><p>{t("chatgptPlan.welcomeBody")}</p>
-        <button type="button" onClick={() => void acknowledge()}>{t("chatgptPlan.gotIt")}</button>
-      </div>
-    </div>}
-  </div>;
+  </div>{error && <small className="aiP-feedback" role="alert">{error}</small>}</div>;
 }

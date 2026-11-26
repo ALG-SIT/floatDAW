@@ -14,9 +14,9 @@ import { AudioStatusReadout } from "./components/WorkspaceStatus";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
 import { PartnerComposer } from "./components/PartnerComposer";
-import { manageChatgptUsage, type ChatgptPlanStatus } from "./components/ChatgptPlanSettings";
+import { manageChatgptUsage } from "./components/ChatgptPlanSettings";
 import { PartnerMessageFrame } from "./components/PartnerMessageFrame";
-import { readPartnerBackendPreference, writePartnerBackendPreference, subscribePartnerBackendPreference, type PartnerBackend, type AcpAgent, type AcpSettingsController } from "./acp";
+import { ACP_AGENTS, acpAgentLabel, type AcpAgent, type PartnerBackend } from "./acp";
 import { handleNativeTextEdit } from "./nativeTextEdit";
 import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
 import { AddTrackModal } from "./components/AddTrackModal";
@@ -61,8 +61,8 @@ import { resolveTrackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
 import { PartnerModelPicker } from "./components/PartnerModelPicker";
-import { PartnerSetup, PartnerSuggestions } from "./components/PartnerSetup";
-import type { AiProviderId, PartnerAiSettings } from "./partnerProviders";
+import { PartnerServiceChooser } from "./components/PartnerServiceChooser";
+import { DEFAULT_AI, aiServices, listModels, providerKey, sameProvider, withAiProvider, type AiService, type PartnerAiSettings, type SetupTarget } from "./partnerProviders";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
@@ -1345,30 +1345,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const [playingPreview, setPlayingPreview] = useState<string | null>(null);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
-  type PartnerBackendChoice = "builtin" | "codex" | "claude" | "antigravity" | "opencode";
-  const [partnerBackend, setPartnerBackendState] = useState<PartnerBackendChoice>(() => readPartnerBackendPreference() as PartnerBackendChoice);
-  const setPartnerBackend = useCallback((backend: PartnerBackendChoice) => {
-    setPartnerBackendState(backend);
-    writePartnerBackendPreference(backend as PartnerBackend);
-  }, []);
-  useEffect(() => subscribePartnerBackendPreference((backend) => setPartnerBackendState(backend as PartnerBackendChoice)), []);
-  const [acpControllers, setAcpControllers] = useState<{
-    codex: AcpSettingsController | null;
-    claude: AcpSettingsController | null;
-    antigravity: AcpSettingsController | null;
-    opencode: AcpSettingsController | null;
-  }>({ codex: null, claude: null, antigravity: null, opencode: null });
-  const updateCodexSettings = useCallback((controller: AcpSettingsController | null) => {
-    setAcpControllers(previous => previous.codex === controller ? previous : { ...previous, codex: controller });
-  }, []);
-  const updateClaudeSettings = useCallback((controller: AcpSettingsController | null) => {
-    setAcpControllers(previous => previous.claude === controller ? previous : { ...previous, claude: controller });
-  }, []);
-  const updateAntigravitySettings = useCallback((controller: AcpSettingsController | null) => {
-    setAcpControllers(previous => previous.antigravity === controller ? previous : { ...previous, antigravity: controller });
-  }, []);
-  const updateOpenCodeSettings = useCallback((controller: AcpSettingsController | null) => {
-    setAcpControllers(previous => previous.opencode === controller ? previous : { ...previous, opencode: controller });
+  const [partnerBackend, setPartnerBackend] = useState<PartnerBackend>("builtin");
+  const [choosingPartner, setChoosingPartner] = useState(false);
+  const [connectedAgents, setConnectedAgents] = useState<Partial<Record<AcpAgent, boolean>>>({});
+  const [newAgentSession, setNewAgentSession] = useState<Partial<Record<AcpAgent, number>>>({});
+  const reportAgentConnection = useCallback((agent: AcpAgent, ready: boolean) => {
+    setConnectedAgents(previous => previous[agent] === ready ? previous : { ...previous, [agent]: ready });
   }, []);
   const [externalBusy, setExternalBusy] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -1473,22 +1455,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [planSelections, setPlanSelections] = useState<Record<string, number[]>>({});
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
-  const [chatgptPlanAllowed, setChatgptPlanAllowed] = useState(false);
-  const chatgptPlanSelected = appSettings?.ai?.provider === "chatgpt_plan";
-  useEffect(() => {
-    let current = true;
-    if (!chatgptPlanSelected) {
-      setChatgptPlanAllowed(false);
-    } else if (!showSettings) {
-      void invoke<ChatgptPlanStatus>("chatgpt_plan_status").then(
-        (status) => { if (current) setChatgptPlanAllowed(status.signedIn && status.planAllowed); },
-        () => { if (current) setChatgptPlanAllowed(false); },
-      );
-    }
-    return () => { current = false; };
-  }, [chatgptPlanSelected, showSettings, aiError]);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
-  const [settingsAiProvider, setSettingsAiProvider] = useState<AiProviderId>();
+  const [settingsAiProvider, setSettingsAiProvider] = useState<SetupTarget>();
   const savingPartnerModel = useRef(false);
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   useEffect(() => {
@@ -2652,7 +2620,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, [run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
-  const openSettings = useCallback(async (tab: SettingsTab = "general", provider?: AiProviderId) => {
+  const openSettings = useCallback(async (tab: SettingsTab = "general", provider?: SetupTarget) => {
     setSettingsInitialTab(tab);
     setSettingsAiProvider(provider);
     setSettingsError(null);
@@ -3823,11 +3791,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
     await invoke("undo", { baseRevision: current.revision });
   });
-  const openPartnerSettings = (provider?: AiProviderId) => void openSettings("ai", provider);
-  const choosePartnerPrompt = (key: MessageKey) => {
-    setAiPrompt(t(key));
-    aiPromptRef.current?.focus();
-  };
+  const openPartnerSettings = (provider?: SetupTarget) => void openSettings("ai", provider);
   const savePartnerModel = async (ai: PartnerAiSettings) => {
     const latest = appSettingsRef.current;
     if (!latest || savingPartnerModel.current || aiRequestGateRef.current.hasActive()) return false;
@@ -3835,6 +3799,39 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     try { return await persistSettings({ ...latest, ai }, false, true); }
     finally { savingPartnerModel.current = false; }
   };
+
+  const newPartnerConversation = () => {
+    if (aiGenerating || externalBusy || savingPartnerModel.current) return;
+    setChoosingPartner(true);
+    setAiError(null);
+  };
+  const resetPartnerDraft = () => {
+    setChatMessages([]); setAiPrompt(""); setLastPrompt(""); setAiError(null);
+  };
+  const choosePartnerService = async (service: AiService) => {
+    if (savingPartnerModel.current || aiGenerating || externalBusy || settingsBusy) return;
+    savingPartnerModel.current = true;
+    try {
+      const latest = appSettingsRef.current;
+      if (!latest) return;
+      const current = latest.ai ?? DEFAULT_AI;
+      const models = await listModels(service);
+      const model = models.find(model => sameProvider(current.provider, service.id) && model.id === current.model) ?? models[0];
+      if (!model) { setAiError(t("partF.noModels")); return; }
+      if (!await persistSettings({ ...latest, ai: { ...withAiProvider(current, service.id), endpoint: service.endpoint, model: model.id } }, false, true)) { setAiError(t("aiP.connectionFailed")); return; }
+      resetPartnerDraft(); setPartnerBackend("builtin"); setChoosingPartner(false);
+    } catch { setAiError(t("aiP.connectionFailed")); }
+    finally { savingPartnerModel.current = false; }
+  };
+  const choosePartnerAgent = (agent: AcpAgent, newSession: boolean) => {
+    if (externalBusy || aiGenerating || savingPartnerModel.current) return;
+    if (newSession && connectedAgents[agent]) setNewAgentSession(previous => ({ ...previous, [agent]: (previous[agent] ?? 0) + 1 }));
+    resetPartnerDraft(); setChoosingPartner(false); setPartnerBackend(agent); setContextOpen(true); setContextTab("partner");
+  };
+  const showPartnerChooser = choosingPartner || (partnerBackend === "builtin" && !appSettings?.ai?.model);
+  const partnerTitle = showPartnerChooser ? t("aiP.newChat") : partnerBackend === "builtin"
+    ? chatMessages.find(message => message.role === "user")?.content || aiServices(appSettings?.ai).find(service => sameProvider(service.id, appSettings?.ai?.provider))?.name
+    : acpAgentLabel(partnerBackend);
 
   const startBeatProject = async () => {
     setShowProjectStart(false);
@@ -3900,7 +3897,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         id: `refine-${result.draft_id}`,
         role: "model",
         content: t("partner.refineCreated"),
-        provider: ai.provider ?? undefined,
+        provider: ai.provider ? providerKey(ai.provider) : undefined,
         draftId: result.draft_id,
       }]);
       setRefineFeedback((current) => ({ ...current, [draft.draft_id]: "" }));
@@ -3969,7 +3966,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       id: userMsgId,
       role: "user",
       content: prompt,
-      provider,
+      provider: providerKey(provider),
     };
 
     // A failed attempt leaves its activity log as a reply with no text after
@@ -4000,7 +3997,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       id: `assistant-${reqId}`,
       role: "model",
       content: "",
-      provider,
+      provider: providerKey(provider),
       streaming: true,
       activity: emptyActivity(reqId),
     }]);
@@ -4038,7 +4035,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         id: `assistant-${reqId}`,
         role: "model",
         content: localizedRouterFallback(res.route, t) ?? res.response.text,
-        provider,
+        provider: providerKey(provider),
         draftId: res.draft_id,
         route: res.route,
         streaming: false,
@@ -4960,69 +4957,27 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         />}
 
         <section hidden={contextTab !== "partner"} id="context-panel-partner" className="partner-panel partner-panel-acp" role="tabpanel">
-          <div className="section-heading partner-heading">
-            <div>
-              <h2>{t("partner.title")}</h2>
-            </div>
-          <label className="partner-backend"><span className="sr-only">{t("acp.backend")}</span>
-            <select name="partner-backend" value={partnerBackend} disabled={aiGenerating || externalBusy} onChange={event => {
-              const value = event.target.value;
-              if (value === "builtin" || value === "codex" || value === "claude" || value === "antigravity" || value === "opencode") setPartnerBackend(value);
-            }}>
-              <option value="builtin">{t("acp.builtin")}</option>
-              <option value="codex">Codex</option>
-              <option value="claude">Claude Agent</option>
-              <option value="antigravity">Antigravity</option>
-              <option value="opencode">OpenCode</option>
-            </select>
-          </label>
+          <div className="section-heading aiP-header">
+            <strong>{partnerTitle}</strong>
+            <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="draw" size={14} /></button>
+            <details className="acp-account-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
+              <summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
+              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled ? " ✓" : ""}</button></div>
+            </details>
           </div>
-          {partnerBackend === "builtin" && (
-            <div className="acp-session-bar">
-              <div className="acp-session-controls">
-                <button
-                  type="button"
-                  className={`secondary icon-button partner-magic-sound${partnerMagicSoundEnabled ? " active" : ""}`}
-                  aria-label={t("partner.magicSound")}
-                  aria-pressed={partnerMagicSoundEnabled}
-                  title={t("partner.magicSound")}
-                  onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}
-                ><Icon name="audio" /></button>
-                <button
-                  type="button"
-                  className="acp-new-session"
-                  disabled={aiGenerating || chatMessages.length === 0}
-                  onClick={() => {
-                    setChatMessages([]);
-                    setAiError(null);
-                  }}
-                >{t("acp.newSession")}</button>
-              </div>
-            </div>
-          )}
-
-          <ExternalPartnerPanel agent="codex" active={partnerBackend === "codex"} onBusy={setExternalBusy} onSettingsControllerChange={updateCodexSettings} />
-          <ExternalPartnerPanel agent="claude" active={partnerBackend === "claude"} onBusy={setExternalBusy} onSettingsControllerChange={updateClaudeSettings} />
-          <ExternalPartnerPanel agent={"antigravity" as AcpAgent} active={partnerBackend === "antigravity"} onBusy={setExternalBusy} onSettingsControllerChange={updateAntigravitySettings} />
-          <ExternalPartnerPanel agent={"opencode" as AcpAgent} active={partnerBackend === "opencode"} onBusy={setExternalBusy} onSettingsControllerChange={updateOpenCodeSettings} />
-          {partnerBackend === "builtin" && <>
+          {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}
+            choose={service => void choosePartnerService(service)} chooseAgent={agent => choosePartnerAgent(agent, true)} setup={openPartnerSettings} />
+            {aiError && <small role="alert" className="aiP-feedback">{aiError}</small>}</>}
+          {ACP_AGENTS.map(agent => <ExternalPartnerPanel key={agent} agent={agent} active={!showPartnerChooser && partnerBackend === agent} onBusy={setExternalBusy}
+            onConnectionChange={reportAgentConnection} newSessionRequest={newAgentSession[agent] ?? 0} onNewConversation={newPartnerConversation} />)}
+          {partnerBackend === "builtin" && (!showPartnerChooser || (!choosingPartner && (orphanPendingDrafts.length > 0 || inactiveDrafts.length > 0))) && <>
           <div className="partner-content-scroll">
-            {appSettings && (!appSettings.ai?.provider || !appSettings.ai.model) && <PartnerSetup
-              onSettings={openPartnerSettings} onExternal={() => void openSettings("acp")} onPrompt={choosePartnerPrompt}
-            />}
             <>
               <div className="chat-messages-list" hidden={!appSettings?.ai?.provider && chatMessages.length === 0 && !aiGenerating && !aiError && orphanPendingDrafts.length === 0 && inactiveDrafts.length === 0} ref={attachChatViewport} tabIndex={0} onScroll={(event) => {
                 const node = event.currentTarget;
                 chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
               }}>
-              {chatMessages.length === 0 && !aiGenerating && !aiError ? (
-                appSettings?.ai?.model ? (
-                  <div className="chat-empty-note">
-                    <p>{t("partner.noHistory")}</p>
-                    <PartnerSuggestions onPrompt={choosePartnerPrompt} />
-                  </div>
-                ) : null
-              ) : (
+              {chatMessages.length > 0 && (
                 <>
                   {chatMessages.map((msg) => (
                     <PartnerMessageFrame
@@ -5151,12 +5106,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {/* Proposals live inside the conversation that produced them; only proposals without an
               originating message (external MCP agents, previous sessions) are listed here. */}
           </div>
-              <PartnerComposer
+              {!showPartnerChooser && <PartnerComposer
                 className="acp-composer ai-chat-composer"
                 fieldClassName="acp-composer-field ai-prompt-field"
                 label={t("aiDock.label")}
                 value={aiPrompt}
-                placeholder={t("aiDock.placeholder")}
+                placeholder={t("aiDock.label")}
                 autoResize
                 canEnter={!aiGenerating && !settingsBusy && Boolean(appSettings?.ai?.model)}
                 textareaRef={element => { aiPromptRef.current = element; }}
@@ -5164,9 +5119,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onSubmit={() => void submitAiPrompt()}
               >
                 <div className="acp-composer-toolbar">
-                  {chatgptPlanSelected && chatgptPlanAllowed && <><span>{t("chatgptPlan.using")}</span><button type="button" className="secondary" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button></>}
                   <PartnerModelPicker ai={appSettings?.ai} disabled={aiGenerating || settingsBusy || !appSettings}
-                    onSave={savePartnerModel} onSettings={openPartnerSettings} />
+                    onSave={savePartnerModel} onNew={newPartnerConversation} onUsage={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))} />
                   {aiGenerating ? (
                     <button
                       className="acp-send ai-send-button"
@@ -5190,7 +5144,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   )}
                 </div>
                 <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
-              </PartnerComposer>
+              </PartnerComposer>}
           </>}
         </section>
 
@@ -5501,9 +5455,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           initialTab={settingsInitialTab}
           initialAiProvider={settingsAiProvider}
           settings={appSettings}
-          partnerBackend={partnerBackend as PartnerBackend}
-          acpSettingsController={partnerBackend === "builtin" ? null : acpControllers[partnerBackend as keyof typeof acpControllers] ?? null}
-          onChangePartnerBackend={setPartnerBackend as (backend: PartnerBackend) => void}
+          connectedAgents={connectedAgents}
+          onChangePartnerBackend={backend => {
+            if (backend !== "builtin") { setShowSettings(false); choosePartnerAgent(backend, false); }
+          }}
           onAddLoopFolder={() => void addLoopFolder()}
           onRemoveLoopFolder={folder => void removeLoopFolder(folder)}
           loopIndexStatus={loopIndexStatus}
@@ -5547,11 +5502,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           onApplyAudio={() => {
             if (appSettings) void persistSettings(appSettings, true);
           }}
-          onChangeAi={(ai) => {
-            // Model lookup may complete through a callback from an older
-            // render. Keep general/audio edits made while it was waiting.
+          onChangeAi={async (ai) => {
             const latest = appSettingsRef.current;
-            if (latest) void persistSettings({ ...latest, ai }, false);
+            if (!latest || !ai) return false;
+            const active = ai.provider;
+            const removed = active && typeof active === "object" && !ai.connections?.some(connection => sameProvider(connection.provider, active));
+            if (removed && (aiRequestGateRef.current.hasActive() || savingPartnerModel.current)) return false;
+            const next = removed ? { ...ai, provider: null, model: null, endpoint: null } : ai;
+            const saved = await persistSettings({ ...latest, ai: next }, false, true);
+            if (saved && removed && partnerBackend === "builtin") resetPartnerDraft();
+            return saved;
           }}
           onClose={() => setShowSettings(false)}
           onInsertPlugin={(plugin) => {
