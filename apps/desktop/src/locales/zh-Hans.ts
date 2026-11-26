@@ -363,6 +363,7 @@ export const zhHans: Record<MessageKey, string> = {
   "transport.returnToStart": "返回开头",
   "transport.invalidTempo": "请输入 20 到 400 BPM 之间的速度。",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "小节 · 拍",
   "transport.musicalPosition": "音乐位置（小节.拍.脉冲，960 PPQ）",
   "transport.undo": "撤销",
   "transport.redo": "重做",

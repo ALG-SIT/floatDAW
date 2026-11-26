@@ -369,6 +369,7 @@ export const nl: Record<MessageKey, string> = {
   "transport.returnToStart": "Terug naar het begin",
   "transport.invalidTempo": "Voer een tempo tussen 20 en 400 BPM in.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Maat · Tel",
   "transport.musicalPosition": "Muzikale positie (maat.tel.puls, 960 PPQ)",
   "transport.undo": "Herstel",
   "transport.redo": "Opnieuw",

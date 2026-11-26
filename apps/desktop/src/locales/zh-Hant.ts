@@ -363,6 +363,7 @@ export const zhHant: Record<MessageKey, string> = {
   "transport.returnToStart": "返回開頭",
   "transport.invalidTempo": "請輸入 20 到 400 BPM 之間的速度。",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "小節 · 拍",
   "transport.musicalPosition": "音樂位置（小節.拍.脈衝，960 PPQ）",
   "transport.undo": "還原",
   "transport.redo": "重做",

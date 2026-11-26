@@ -372,6 +372,7 @@ export const ko: Record<MessageKey, string> = {
   "transport.returnToStart": "처음으로 돌아가기",
   "transport.invalidTempo": "템포를 20~400 BPM 사이로 입력하세요.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "마디 · 박",
   "transport.musicalPosition": "음악적 위치 (마디.박.펄스, 960 PPQ)",
   "transport.undo": "실행 취소",
   "transport.redo": "다시 실행",

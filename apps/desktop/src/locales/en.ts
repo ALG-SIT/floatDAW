@@ -485,6 +485,7 @@ export const en = {
   "sync.retrying": "Retrying…",
   "topbar.layoutProfile": "Layout profile",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Bar · Beat",
   "transport.musicalPosition": "Musical position (bar.beat.pulse, 960 PPQ)",
   "transport.undo": "Undo",
   "transport.redo": "Redo",

@@ -40,7 +40,7 @@ import {
   type Viewport,
 } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
-import { CLIP_TITLE_HEIGHT_PX } from "./renderer";
+import { CLIP_BODY_INSET_PX, CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
 import { timelinePalette } from "./timelinePalette";
 import { clipBodyColor, clipTitleColors } from "./clipTitle";
@@ -773,8 +773,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       for (const clip of tracks[ti].clips) {
         const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - RULER_HEIGHT_PX * vp.dpr });
         if (!px) continue;
-        px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
-        px.h = LANE_HEIGHT_PX * vp.dpr;
+        px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX + CLIP_BODY_INSET_PX) * vp.dpr;
+        px.h = (LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX) * vp.dpr;
         if (x < px.x || x > px.x + px.w || y < px.y || y > px.y + px.h) continue;
         // Keep a central move area even when the clip is shorter than both handles.
         const edge = Math.min(RESIZE_EDGE_PX * vp.dpr, px.w / 3);
@@ -876,8 +876,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     tracks.forEach((track, ti) => track.clips.forEach((clip) => {
       const px = clipToPixels(clip, ti, vp);
       if (!px) return;
-      const x = px.x / vp.dpr, y = (trackLayouts[ti]?.top ?? RULER_HEIGHT_PX) + 5;
-      if (x + px.w / vp.dpr >= left && x <= right && y + LANE_HEIGHT_PX - 10 >= top && y <= bottom) ids.add(clip.clip_id);
+      const x = px.x / vp.dpr, y = (trackLayouts[ti]?.top ?? RULER_HEIGHT_PX) + CLIP_BODY_INSET_PX;
+      if (x + px.w / vp.dpr >= left && x <= right && y + LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX >= top && y <= bottom) ids.add(clip.clip_id);
     }));
     onSelectionChange(ids, [...ids].at(-1) ?? null);
   }, [buildViewport, onSelectionChange, trackLayouts, tracks]);
@@ -1372,7 +1372,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const layout = trackLayouts[trackIndex];
         const magicDelay = magicArrival.get(clip.clip_id);
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${muted ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
-          style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
+          style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + CLIP_BODY_INSET_PX, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX,
             "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
             ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
             <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>

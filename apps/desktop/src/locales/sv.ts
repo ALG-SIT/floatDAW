@@ -365,6 +365,7 @@ export const sv: Record<MessageKey, string> = {
   "transport.returnToStart": "Gå tillbaka till början",
   "transport.invalidTempo": "Ange ett tempo mellan 20 och 400 BPM.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Takt · Slag",
   "transport.musicalPosition": "Musikalisk position (takt.taktslag.puls, 960 PPQ)",
   "transport.undo": "Ångra",
   "transport.redo": "Gör om",

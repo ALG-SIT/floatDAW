@@ -61,8 +61,8 @@ test("timeline controls and ruler stay aligned and reachable while scrolling low
   const lowerHeader = page.locator(".track-header").last();
   const lowerClip = page.locator('[data-clip-id="clip-11"]');
   const rowOffsetBefore = (await lowerClip.boundingBox())!.y - (await lowerHeader.boundingBox())!.y;
-  // The semantic region overlay is inset 5px from its track's canvas row.
-  expect(rowOffsetBefore).toBeCloseTo(5, 0);
+  // The semantic region overlay is inset 2px from its track's canvas row.
+  expect(rowOffsetBefore).toBeCloseTo(2, 0);
   await viewport.evaluate((node) => { node.scrollTop = node.scrollHeight; });
   await expect.poll(async () => {
     const box = await toolbar.boundingBox();

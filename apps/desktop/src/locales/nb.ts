@@ -369,6 +369,7 @@ export const nb: Record<MessageKey, string> = {
   "transport.returnToStart": "Gå tilbake til start",
   "transport.invalidTempo": "Skriv inn et tempo mellom 20 og 400 BPM.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Takt · Slag",
   "transport.musicalPosition": "Musikalsk posisjon (takt.slag.puls, 960 PPQ)",
   "transport.undo": "Angre",
   "transport.redo": "Gjør om",

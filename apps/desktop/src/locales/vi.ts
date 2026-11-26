@@ -363,6 +363,7 @@ export const vi: Record<MessageKey, string> = {
   "transport.returnToStart": "Quay lại đầu",
   "transport.invalidTempo": "Nhập nhịp độ từ 20 đến 400 BPM.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Ô nhịp · Phách",
   "transport.musicalPosition": "Vị trí âm nhạc (ô nhịp.phách.xung, 960 PPQ)",
   "transport.undo": "Hoàn tác",
   "transport.redo": "Làm lại",

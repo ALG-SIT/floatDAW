@@ -355,6 +355,7 @@ export const da: Record<MessageKey, string> = {
   "transport.returnToStart": "Gå tilbage til start",
   "transport.invalidTempo": "Indtast et tempo mellem 20 og 400 BPM.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Takt · Slag",
   "transport.musicalPosition": "Musikalsk position (takt.slag.puls, 960 PPQ)",
   "transport.undo": "Fortryd",
   "transport.redo": "Annuller fortryd",

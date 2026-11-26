@@ -74,9 +74,40 @@ describe("TransportTempoInput", () => {
     return { input: container!.querySelector("input")!, onCommit };
   };
 
+  it("opens direct editing by double click, not single focus", async () => {
+    const { input } = await renderInput();
+    await act(async () => input.focus());
+    expect(input.readOnly).toBe(true);
+    await act(async () => input.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    expect(input.readOnly).toBe(false);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe(3);
+  });
+
+  it("previews a vertical drag and commits once to the segment at pointer down", async () => {
+    const onCommit = vi.fn();
+    const { input } = await renderInput({ playheadSample: 30_000, onCommit });
+    input.setPointerCapture = vi.fn();
+    const pointer = (type: string, clientY: number) => act(async () => input.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, clientY }),
+    ));
+    await pointer("pointerdown", 100);
+    await renderInput({ playheadSample: 90_000, onCommit });
+    await pointer("pointermove", 90);
+    expect(input.value).toBe("95");
+    expect(onCommit).not.toHaveBeenCalled();
+    await pointer("pointerup", 90);
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith({ kind: "set_tempo_change_bpm", payload: { id: "change-1", bpm: 95 } });
+  });
+
+  const beginEdit = (input: HTMLInputElement) => act(async () => {
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "F2", bubbles: true }));
+  });
+
   it("keeps the focused draft while the playhead crosses a tempo change and emits no command when unchanged", async () => {
     const { input, onCommit } = await renderInput();
-    await act(async () => input.focus());
+    await beginEdit(input);
     expect(input.value).toBe("120");
 
     await renderInput({ playheadSample: 30_000 });
@@ -91,7 +122,7 @@ describe("TransportTempoInput", () => {
   it("commits to the segment active on focus even if focus moves after the playhead crosses another change", async () => {
     const onCommit = vi.fn();
     const { input } = await renderInput({ playheadSample: 30_000, onCommit });
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => {
       typeInput(input, "105");
     });
@@ -106,7 +137,7 @@ describe("TransportTempoInput", () => {
   it("restores the authoritative tempo when a commit is synchronously refused", async () => {
     const onCommit = vi.fn(() => false);
     const { input } = await renderInput({ onCommit });
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => typeInput(input, "130"));
     await act(async () => input.blur());
     expect(onCommit).toHaveBeenCalledWith({ kind: "set_tempo", payload: { bpm: 130, at: null } });
@@ -122,7 +153,7 @@ describe("TransportTempoInput", () => {
     });
     const onCommit = vi.fn(() => pending);
     const { input } = await renderInput({ onCommit });
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => typeInput(input, "130"));
     await act(async () => input.blur());
     await renderInput({ playheadSample: 30_000, onCommit });
@@ -140,10 +171,10 @@ describe("TransportTempoInput", () => {
     const onCommit = vi.fn<React.ComponentProps<typeof TransportTempoInput>["onCommit"]>()
       .mockReturnValueOnce(pending).mockReturnValue(true);
     const { input } = await renderInput({ onCommit });
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => typeInput(input, "130"));
     await act(async () => input.blur());
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => typeInput(input, "150"));
     if (nextEdit === "commit") await act(async () => input.blur());
     if (nextEdit === "cancel") {
@@ -157,7 +188,7 @@ describe("TransportTempoInput", () => {
   it("keeps an accepted edit visible until authoritative tempo changes", async () => {
     const onCommit = vi.fn(() => Promise.resolve(true));
     const { input } = await renderInput({ onCommit });
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => typeInput(input, "130"));
     await act(async () => input.blur());
     expect(input.value).toBe("130");
@@ -168,7 +199,7 @@ describe("TransportTempoInput", () => {
   it("cancels on Escape without committing", async () => {
     const onCommit = vi.fn();
     const { input } = await renderInput({ onCommit });
-    await act(async () => input.focus());
+    await beginEdit(input);
     await act(async () => {
       typeInput(input, "130");
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));

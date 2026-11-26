@@ -4281,28 +4281,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <div>
             <div className="brand-row"><AppIcon /><h1>Float</h1>{saveStatus}</div>
           </div>
-          <div className="topbar-actions">
-            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
-            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
-            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>
-          </div>
         </header>
-
-        <MediaIssuesBanner
-          issues={ui.project.media_issues ?? []}
-          busy={ui.busy}
-          onRelink={(mediaId) =>
-            void run(() => invoke("relink_missing_media", { mediaId }))
-          }
-          onContinueWithProxy={(mediaId) =>
-            void run(() =>
-              invoke("resolve_missing_media", {
-                mediaId,
-                action: { action: "continue_with_proxy" },
-              }),
-            )
-          }
-        />
 
         <nav className="transport">
           <div className="transport-group transport-main">
@@ -4367,15 +4346,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             >
               <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
             </button>
-          <TransportOptions label={t("song.tools")}>
-          <div className="transport-options-popover">
-            <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
-              value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
-          <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
-
-          </div></TransportOptions>
-          <span className="spacer" />
+        </nav>
+        <div className="toolbar-actions">
           <div className="transport-group transport-actions">
+            <TransportOptions label={t("song.tools")}>
+              <div className="transport-options-popover">
+                <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
+                  value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
+                <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
+              </div>
+            </TransportOptions>
             <button
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}
@@ -4393,7 +4373,28 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
             </button>
           </div>
-        </nav>
+          <div className="topbar-actions">
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-label={t("browser.title")} aria-expanded={browserOpen} aria-pressed={browserOpen} onClick={() => setLibraryOpen(!browserOpen)}><Icon name="sidebar" /></button>
+            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-pressed={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (${shortcutHint("editor") ?? "⌘J"})`} onClick={() => setBottomOpen(open => !open)}><Icon name="panelBottom" /></button>
+            <button className="context-toggle" title={t("layout.contextPanels")} aria-label={t("layout.contextPanels")} aria-expanded={contextDockVisible} aria-pressed={contextDockVisible} onClick={event => contextDockVisible ? closeContext() : revealContextPanel(contextTab, event.currentTarget)}><Icon name="sidebarRight" /></button>
+          </div>
+        </div>
+        <MediaIssuesBanner
+          issues={ui.project.media_issues ?? []}
+          busy={ui.busy}
+          onRelink={(mediaId) =>
+            void run(() => invoke("relink_missing_media", { mediaId }))
+          }
+          onContinueWithProxy={(mediaId) =>
+            void run(() =>
+              invoke("resolve_missing_media", {
+                mediaId,
+                action: { action: "continue_with_proxy" },
+              }),
+            )
+          }
+        />
+
         </div>
       {showAddTrack && <AddTrackModal masterExists={existingMasterId !== null} onClose={() => setShowAddTrack(false)} onChoose={async kind => {
         const added = kind === "audio" ? await addAudioTrack() : kind === "master" ? await addOrSelectMasterTrack() : await addMidiTrack();

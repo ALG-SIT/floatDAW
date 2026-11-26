@@ -141,7 +141,7 @@ it("moves a clip to the track under the pointer across expanded automation lanes
   container = document.querySelector<HTMLElement>(".timeline-container")!;
 
   // The source clip is on track 2. Track 1 is taller because its automation lane is expanded.
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 50, clientY: 308 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 50, clientY: 311 })));
   await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 144 })));
   await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 50, clientY: 144 })));
 
@@ -163,10 +163,10 @@ it("rubber-band selects clips at their visible position below expanded tracks", 
   /></I18nProvider>));
   container = document.querySelector<HTMLElement>(".timeline-container")!;
 
-  // Track 2 starts at y=268 after the expanded first track; its clip occupies y=273..343.
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 400, clientY: 275 })));
-  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 900, clientY: 330 })));
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 900, clientY: 330 })));
+  // Track 2 starts at y=268. The band intersects the newly visible bottom of its clip (y=270..346).
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 400, clientY: 344 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 900, clientY: 345 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 900, clientY: 345 })));
 
   expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(["clip"]), "clip");
 });

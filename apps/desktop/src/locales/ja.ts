@@ -493,6 +493,7 @@ export const ja: Record<MessageKey, string> = {
   "sync.retrying": "再試行中…",
   "topbar.layoutProfile": "レイアウトプロファイル",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "小節 · 拍",
   "transport.musicalPosition": "音楽的位置（小節.拍.パルス、960 PPQ）",
   "transport.undo": "元に戻す",
   "transport.redo": "やり直し",

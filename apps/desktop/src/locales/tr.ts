@@ -349,6 +349,7 @@ export const tr: Record<MessageKey, string> = {
   "transport.returnToStart": "Başa dön",
   "transport.invalidTempo": "20 ile 400 BPM arasında bir tempo girin.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Ölçü · Vuruş",
   "transport.musicalPosition": "Müzikal konum (ölçü.vuruş.darbe, 960 PPQ)",
   "transport.undo": "Geri al",
   "transport.redo": "Yinele",

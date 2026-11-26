@@ -359,6 +359,7 @@ export const pt: Record<MessageKey, string> = {
   "transport.returnToStart": "Voltar ao início",
   "transport.invalidTempo": "Introduza um tempo entre 20 e 400 BPM.",
   "transport.tempo": "BPM",
+  "tbar.barBeat": "Compasso · Pulso",
   "transport.musicalPosition": "Posição musical (compasso.tempo.pulso, 960 PPQ)",
   "transport.undo": "Desfazer",
   "transport.redo": "Refazer",
