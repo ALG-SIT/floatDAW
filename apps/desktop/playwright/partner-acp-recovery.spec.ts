@@ -188,7 +188,7 @@ test("keeps the ACP composer compact when the slash command menu is open and sup
   await panel.getByRole("button", { name: "Connect Antigravity" }).click();
   const composer = panel.locator(".acp-composer");
   const input = composer.locator("textarea");
-  await expect(panel.getByText("ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？")).toHaveCount(0);
+  await expect(panel.getByText("ドラムとベースの4小節パターンを作成しました。続けて調整したい箇所はありますか？")).toBeVisible();
   const beforeSlashBox = await composer.boundingBox();
   expect(beforeSlashBox!.height).toBeLessThan(150);
   await input.fill("/");
