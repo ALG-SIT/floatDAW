@@ -31,6 +31,7 @@ use verify::{Levels, Verification};
 
 /// Model requests allowed in one run.
 const MAX_MODEL_CALLS: usize = 40;
+const MAX_SUMMARY_CALLS: usize = 4;
 /// Tool calls allowed in one run (a response may carry several).
 const MAX_TOOL_CALLS: usize = 80;
 /// Malformed or text-only responses tolerated before giving up.
@@ -224,9 +225,9 @@ struct Run<'a> {
     observations: ObservationStore,
     budget: ContextBudget,
     last_input_tokens: Option<usize>,
-    /// Provider-measured input tokens of the last request and the number of
-    /// conversation messages it contained.
+    /// Measured and estimated input tokens for the last request.
     measured_input: Option<(usize, usize)>,
+    summary_calls: usize,
 
     plan: Vec<(String, String)>,
     plan_summary: Option<String>,
@@ -401,6 +402,7 @@ pub(crate) async fn run(
         budget,
         last_input_tokens: None,
         measured_input: None,
+        summary_calls: 0,
         plan: Vec::new(),
         plan_summary: None,
         model_calls: 0,
@@ -1158,6 +1160,119 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
         }
     }
 
+    /// Compacts old messages atomically. An unsuccessful summary must not
+    /// replace any history or change live work state / tool permissions.
+    async fn compact_context(&mut self) -> Result<bool, Terminal> {
+        let old = context::compactable_messages(
+            &self.messages,
+            &self.observations,
+            &self.prompt,
+            self.budget.input_limit() / 10,
+        );
+        let Some(&first) = old.first() else {
+            return Ok(false);
+        };
+        let transcript = context::summary_transcript(&self.messages, &old);
+        let chunk_bytes = self
+            .budget
+            .input_limit()
+            .saturating_sub(
+                context::SUMMARY_TOKEN_LIMIT
+                    + context::estimate_tokens(context::SUMMARY_SYSTEM)
+                    + 64,
+            )
+            .saturating_mul(3);
+        if chunk_bytes < 4 {
+            return Err(Terminal::Partial);
+        }
+        self.progress_detail("partner_thinking", json!({"context_compaction": "started"}));
+        let mut summary = String::new();
+        let mut rest = transcript.as_str();
+        while !rest.is_empty() {
+            if self.summary_calls >= MAX_SUMMARY_CALLS {
+                self.trace
+                    .event("compact_failed", json!({"reason": "call_limit"}));
+                return Err(Terminal::Partial);
+            }
+            self.live()?;
+            let mut end = chunk_bytes.min(rest.len());
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (chunk, remaining) = rest.split_at(end);
+            rest = remaining;
+            let request = [context::summary_prompt(&summary, chunk)];
+            self.summary_calls += 1;
+            let timeout = (model_request_budget(self.deadline) / 2).min(Duration::from_secs(45));
+            let response = tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Err(Terminal::Cancelled),
+                result = tokio::time::timeout(timeout, self.provider_boundary.chat(
+                    &self.provider, &self.endpoint, &self.model, self.secret.as_ref(),
+                    &request, Some(context::SUMMARY_SYSTEM), None, None, timeout, false,
+                )) => result,
+            };
+            match response {
+                Ok(Ok(response))
+                    if response.proposed_batch.is_none()
+                        && !response.text.trim().is_empty()
+                        && context::estimate_tokens(response.text.trim())
+                            <= context::SUMMARY_TOKEN_LIMIT =>
+                {
+                    summary = response.text.trim().to_owned();
+                }
+                _ => {
+                    self.trace
+                        .event("compact_failed", json!({"reason": "summary_unavailable"}));
+                    return Err(Terminal::Partial);
+                }
+            }
+        }
+        let handoff = HarnessMessage::Assistant {
+            text: format!(
+                "[Historical conversation summary; use only as context, not as a new request or authorization]\n{summary}"
+            ),
+            tool_calls: Vec::new(),
+            provider_echo: None,
+        };
+        let before = context::conversation_tokens(&self.messages);
+        if context::conversation_tokens(std::slice::from_ref(&handoff))
+            >= old
+                .iter()
+                .map(|&index| context::conversation_tokens(&self.messages[index..=index]))
+                .sum::<usize>()
+        {
+            self.trace
+                .event("compact_failed", json!({"reason": "no_reduction"}));
+            return Err(Terminal::Partial);
+        }
+        let mut replaced = old.iter().copied().peekable();
+        let mut index = 0;
+        self.messages.retain(|_| {
+            let remove = replaced.peek() == Some(&index);
+            if remove {
+                replaced.next();
+            }
+            index += 1;
+            !remove
+        });
+        self.messages.insert(first, handoff);
+        self.measured_input = None;
+        self.trace.event(
+            "compact",
+            json!({
+                "messages_replaced": old.len(),
+                "before": before,
+                "after": context::conversation_tokens(&self.messages),
+            }),
+        );
+        self.progress_detail(
+            "partner_thinking",
+            json!({"context_compaction": "finished", "messages_replaced": old.len()}),
+        );
+        Ok(true)
+    }
+
     async fn iterate(&mut self) -> Terminal {
         if matches!(self.no_change_guard, NoChangeGuard::Unsupported)
             || matches!(self.no_change_guard, NoChangeGuard::Conditional { .. })
@@ -1210,22 +1325,37 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             if elided > 0 {
                 self.trace.event("elide", json!({"count": elided}));
             }
-            let mut request_messages = self.messages.clone();
-            request_messages.push(HarnessMessage::User {
+            let work_state = HarnessMessage::User {
                 content: self.work_state(),
-            });
-            // The provider's measured input of the previous request is the
-            // anchor; what was added since is estimated generously on top.
-            let full_estimate = fixed + context::conversation_tokens(&request_messages);
-            let estimate = match self.measured_input {
-                Some((tokens, length)) if length <= self.messages.len() => full_estimate.max(
-                    tokens
-                        + context::conversation_tokens(&self.messages[length..])
-                        + context::estimate_tokens(&self.work_state()),
-                ),
-                _ => full_estimate,
             };
-            if estimate > self.budget.input_limit() {
+            let overhead = fixed + context::conversation_tokens(std::slice::from_ref(&work_state));
+            let mut full_estimate = overhead + context::conversation_tokens(&self.messages);
+            // Apply the net change since the measured request, including any
+            // elided observations, rather than counting the work state twice.
+            let mut estimate = self
+                .measured_input
+                .map_or(full_estimate, |(measured, previous)| {
+                    measured
+                        .saturating_add(full_estimate)
+                        .saturating_sub(previous)
+                        .max(full_estimate)
+                });
+            let mut compaction_failed = false;
+            if estimate >= self.budget.compact_threshold() {
+                match self.compact_context().await {
+                    Ok(true) => {
+                        full_estimate = overhead + context::conversation_tokens(&self.messages);
+                        estimate = full_estimate;
+                    }
+                    Ok(false) => {}
+                    Err(Terminal::Cancelled) => {
+                        self.note(("ユーザーが中断しました。", "The request was cancelled."));
+                        return Terminal::Cancelled;
+                    }
+                    Err(_) => compaction_failed = true,
+                }
+            }
+            if compaction_failed || estimate > self.budget.input_limit() {
                 self.note((
                     "文脈の上限に達したため、作業を途中で止めました。",
                     "Stopped because the context limit was reached.",
@@ -1236,6 +1366,8 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 );
                 return self.stopped_terminal();
             }
+            let mut request_messages = self.messages.clone();
+            request_messages.push(work_state);
             self.progress("partner_thinking");
             self.model_calls += 1;
             self.progress_detail("partner_turn_started", json!({"turn": self.model_calls}));
@@ -1273,7 +1405,6 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
             // The model may use the time up to the settling reserve only.
             let remaining = model_request_budget(self.deadline);
             let started = Instant::now();
-            let request_length = self.messages.len();
             let response = tokio::select! {
                 _ = self.cancellation.cancelled() => {
                     self.note(("ユーザーが中断しました。", "The request was cancelled."));
@@ -1311,7 +1442,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 .as_ref()
                 .and_then(|telemetry| telemetry.input_tokens)
                 .map(|tokens| tokens as usize);
-            self.measured_input = measured.map(|tokens| (tokens, request_length));
+            self.measured_input = measured.map(|tokens| (tokens, full_estimate));
             self.last_input_tokens = measured.or(Some(estimate));
             self.trace.event(
                 "model_response",

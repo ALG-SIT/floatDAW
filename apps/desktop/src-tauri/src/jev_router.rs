@@ -455,9 +455,10 @@ pub async fn route_prompt(
     if !messages.iter().any(|message| message.role == "user") {
         return clarification_route("clarification_missing_user_message");
     }
-    if serde_json::to_vec(messages).map_or(true, |bytes| bytes.len() > MAX_ROUTE_CONTEXT_BYTES) {
+    let Some(messages) = routing_history(messages) else {
         return clarification_route("clarification_router_context_limit");
-    }
+    };
+    let messages = messages.as_ref();
 
     let mut jev_route = None;
     if let Some(config) = jev {
@@ -778,6 +779,41 @@ fn guard_schema() -> Value {
             {"properties":{"kind":{"enum":["unsupported"]}}}
         ]
     })
+}
+
+/// Keep classification bounded without dropping user instructions or
+/// rejecting a request merely because older assistant replies are verbose.
+/// The caller still gives the full conversation to the Partner harness.
+fn routing_history(messages: &[AiChatRole]) -> Option<std::borrow::Cow<'_, [AiChatRole]>> {
+    let sizes = messages
+        .iter()
+        .map(|message| {
+            // One byte for the comma (or the final array bracket).
+            serde_json::to_vec(message)
+                .ok()
+                .map(|bytes| bytes.len() + 1)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if sizes.iter().sum::<usize>() < MAX_ROUTE_CONTEXT_BYTES {
+        return Some(std::borrow::Cow::Borrowed(messages));
+    }
+    let mut remaining = MAX_ROUTE_CONTEXT_BYTES - 1;
+    for (message, &size) in messages.iter().zip(&sizes) {
+        if message.role == "user" {
+            remaining = remaining.checked_sub(size)?;
+        }
+    }
+    let mut trimmed = Vec::new();
+    for (message, size) in messages.iter().zip(sizes).rev() {
+        if message.role == "user" {
+            trimmed.push(message.clone());
+        } else if size <= remaining {
+            remaining -= size;
+            trimmed.push(message.clone());
+        }
+    }
+    trimmed.reverse();
+    Some(std::borrow::Cow::Owned(trimmed))
 }
 
 fn conversation_for_provider(messages: &[AiChatRole]) -> Vec<HarnessMessage> {
@@ -1479,6 +1515,24 @@ mod tests {
             Duration::from_secs(45),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn long_assistant_history_does_not_block_routing_the_latest_request() {
+        let provider = MockRouteProvider::new(Ok(valid_route_args("propose_project_edit")));
+        let mut messages = history();
+        messages[1].content = "old answer ".repeat(16_000);
+        let result = route(&provider, &messages, true, None).await;
+        assert_eq!(result.mode, ResponseMode::ProposeProjectEdit);
+        let captured = provider.captured.lock().unwrap();
+        assert_eq!(
+            captured[0],
+            vec![
+                ("user".into(), messages[0].content.clone()),
+                ("user".into(), messages[2].content.clone()),
+            ]
+        );
+        assert!(messages[1].content.len() > MAX_ROUTE_CONTEXT_BYTES);
     }
 
     #[tokio::test]
