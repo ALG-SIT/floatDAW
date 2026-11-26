@@ -82,6 +82,8 @@ export interface BuiltinDeviceHostProps {
   sampleRate: number;
   device: DeviceComponent;
   enabled: boolean;
+  powerPending: boolean;
+  onSetEnabled: (enabled: boolean) => void;
   name: string;
   onClose: () => void;
   parameters: readonly PluginEditorParameter[];
@@ -100,12 +102,12 @@ export interface BuiltinDeviceHostProps {
   canLoadFiles?: boolean;
 }
 
-export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, device: Device, enabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
+export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, device: Device, enabled, powerPending, onSetEnabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false }: BuiltinDeviceHostProps) {
   const ctl = useDeviceController({ parameters, onCommit, onPreview });
   const meters = useEditorMeters(instanceId, meterIntervalMs > 0, meterIntervalMs);
   const instrument = Device === PhysicalDevice || Device === DrumDevice || Device === SamplerDevice || Device === SynthEditorDevice;
   return (
-    <DeviceFrame name={name} enabled={enabled} onClose={onClose} instrument={instrument} meters={meters}>
+    <DeviceFrame name={name} enabled={enabled} powerPending={powerPending} onSetEnabled={onSetEnabled} onClose={onClose} instrument={instrument} meters={meters}>
       <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} />
     </DeviceFrame>
   );

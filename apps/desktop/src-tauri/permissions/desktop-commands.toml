@@ -556,6 +556,11 @@ description = "Allows the trusted main window to persist projectless plugin pref
 commands.allow = ["set_plugin_preferences"]
 
 [[permission]]
+identifier = "allow-set-plugin-editor-enabled"
+description = "Allow setting built-in plugin power within the validated instance scope."
+commands.allow = ["set_plugin_editor_enabled"]
+
+[[permission]]
 identifier = "allow-set-plugin-editor-parameters"
 description = "Apply an atomic preset within the validated instance scope."
 commands.allow = ["set_plugin_editor_parameters"]

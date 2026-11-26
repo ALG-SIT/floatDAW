@@ -14,6 +14,7 @@
     "allow-load-factory-instrument",
     "allow-clear-instrument-sample",
     "allow-set-plugin-editor-parameter",
+    "allow-set-plugin-editor-enabled",
     "allow-set-plugin-editor-parameters",
     "allow-close-plugin-editor",
     "allow-get-app-settings",

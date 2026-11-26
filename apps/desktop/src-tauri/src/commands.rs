@@ -4493,6 +4493,23 @@ pub async fn set_plugin_editor_parameter(
     .await
 }
 
+/// Toggles the built-in processor owned by this editor using the normal edit history.
+#[tauri::command]
+pub async fn set_plugin_editor_enabled(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    enabled: bool,
+    base_revision: u64,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let facade = state.facade.clone();
+    run_service_call("set_plugin_editor_enabled", move || {
+        facade.set_plugin_editor_enabled(instance_id, enabled, base_revision)
+    })
+    .await
+}
+
 /// Applies an instance-scoped preset atomically with a revision fence.
 #[tauri::command]
 pub async fn set_plugin_editor_parameters(

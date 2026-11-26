@@ -62,6 +62,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "load_factory_instrument",
     "clear_instrument_sample",
     "set_plugin_editor_parameter",
+    "set_plugin_editor_enabled",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
     "list_partner_memory",
@@ -245,6 +246,7 @@ fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
         "allow-get-plugin-editor-meters",
         "allow-preview-plugin-editor-parameter",
         "allow-set-plugin-editor-parameter",
+        "allow-set-plugin-editor-enabled",
         "allow-set-plugin-editor-parameters",
         // Auditioning a pad writes nothing, and the bundled kit and starter
         // instruments name no path: the detached editor still cannot reach an
