@@ -16,6 +16,53 @@ const volume = (id: number, before: number, after: number, group?: string): Hist
   }] },
 });
 
+test("redoing to a filtered row reapplies hidden groups without overshooting", async ({ page }) => {
+  const redo_history = [volume(2, 1, 2, "ai"), volume(3, 2, 3, "ai"), volume(4, 3, 4), volume(5, 4, 5)];
+  await installTauriFixture(page, { tracks: [{ track_id: "bass", name: "Bass", kind: "audio", gain_db: 1, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [] }], history: [volume(1, 0, 1)], redo_history, revision: 9, can_undo: true, can_redo: true });
+  await page.goto("/");
+  await page.locator(".context-toggle").click();
+  await page.getByRole("tab", { name: "History" }).click();
+  const panel = page.locator("#context-panel-history");
+  const target = panel.getByRole("button", { name: /Redo to here · Gain 4/ });
+  const newest = panel.getByRole("button", { name: /Redo to here · Gain 5/ });
+  await expect(panel.getByText("Undone edits · 4")).toBeVisible();
+  await expect(target).toBeVisible();
+  expect((await newest.boundingBox())!.y).toBeLessThan((await target.boundingBox())!.y);
+  expect((await target.boundingBox())!.y).toBeLessThan((await panel.getByText("Current", { exact: true }).boundingBox())!.y);
+  await panel.getByRole("button", { name: "You", exact: true }).click();
+  await expect(panel.getByText("Balance mix")).toHaveCount(0);
+  await target.hover();
+  await expect(target.getByText("Redo to here")).toBeVisible();
+  await target.getByText("Gain 4").click();
+  await expect(target).toHaveCount(0);
+  await expect(newest).toBeVisible();
+  await expect(panel.getByTestId("history-session-list").getByText("Gain 4")).toBeVisible();
+  await panel.getByRole("button", { name: "All", exact: true }).click();
+  await expect(panel.getByTestId("history-session-list").getByText("Balance mix")).toBeVisible();
+  await newest.focus();
+  await page.keyboard.press("Enter");
+  await expect(newest).toHaveCount(0);
+  await expect(panel.getByText(/Undone edits ·/)).toHaveCount(0);
+  await expect(panel.getByText(/discards/)).toHaveCount(0);
+});
+
+test("a declined redo stops before later history steps", async ({ page }) => {
+  await installTauriFixture(page, {
+    tracks: [{ track_id: "bass", name: "Bass", kind: "audio", gain_db: 1, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [] }],
+    history: [volume(1, 0, 1)], redo_history: [volume(2, 1, 2), volume(3, 2, 3), volume(4, 3, 4)],
+    revision: 8, can_undo: true, can_redo: true,
+  }, { cancelHistoryRedoAt: 2 });
+  await page.goto("/");
+  await page.locator(".context-toggle").click();
+  await page.getByRole("tab", { name: "History" }).click();
+  const panel = page.locator("#context-panel-history");
+  const target = panel.getByRole("button", { name: "Redo to here · Gain 4" });
+  await target.click();
+  await expect(panel.getByText("Undone edits · 2")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Redo to here · Gain 3" })).toBeVisible();
+  await expect(target).toBeEnabled();
+});
+
 for (const cancel of [false, true]) {
   test(`history preserves undo boundaries across filters${cancel ? " and stops on cancellation" : ""}`, async ({ page }) => {
     const history = [volume(5, -2, -3), volume(4, 0, -2), volume(3, 0, 1, "ai"), volume(2, 0, 1, "ai"), volume(1, 0, 1)];
@@ -42,9 +89,10 @@ for (const cancel of [false, true]) {
       await expect(panel.getByText("Gain 4", { exact: true })).toBeVisible();
       await expect(panel.getByText("Balance mix")).toBeVisible();
     } else {
-      await expect(panel.getByText("Balance mix")).toHaveCount(0);
+      await expect(panel.getByTestId("history-session-list").getByText("Balance mix")).toHaveCount(0);
+      await expect(panel.getByTestId("history-redo-list").getByText("Balance mix")).toBeVisible();
       await expect(panel.getByText("Gain 1", { exact: true })).toBeVisible();
-      await expect(panel.getByText("Gain 4", { exact: true })).toHaveCount(0);
+      await expect(panel.getByTestId("history-session-list").getByText("Gain 4", { exact: true })).toHaveCount(0);
     }
   });
 }

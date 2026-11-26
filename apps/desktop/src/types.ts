@@ -524,6 +524,8 @@ export interface DesktopState {
   /** Key signatures and chord track. Older backends omit it. */
   harmony?: Harmony;
   history: HistoryEntry[];
+  /** Live, unapplied operations in replay order; absent on older backends. */
+  redo_history?: HistoryEntry[];
   /** Audit entries from `history.jsonl` recorded before this session; not undoable. */
   prior_history: PriorHistoryEntry[];
   /** True when the audit log was cut short by a corrupted line. */

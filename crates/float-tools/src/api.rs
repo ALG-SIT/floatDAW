@@ -948,7 +948,7 @@ impl ToolApi {
             tracks,
             plugin_health,
             length_samples: project_length_samples(project),
-            recent_history: history_views(snapshot.history(), 10),
+            recent_history: history_views(snapshot.history().iter().rev().take(10)),
         }
     }
 
@@ -1016,8 +1016,13 @@ impl ToolApi {
     pub fn history_from(snapshot: &float_engine::EngineSnapshot, n: usize) -> HistoryResult {
         HistoryResult {
             revision: snapshot.revision().get(),
-            entries: history_views(snapshot.history(), n.min(100)),
+            entries: history_views(snapshot.history().iter().rev().take(n.min(100))),
         }
+    }
+
+    /// Projects the session's retained redo tail without truncating an undo group.
+    pub fn redo_history_from(snapshot: &float_engine::EngineSnapshot) -> Vec<HistoryEntryView> {
+        history_views(snapshot.redo_history().iter())
     }
 
     /// Returns a structured DSP analysis for a clip, track, or explicit sample range.
@@ -4700,11 +4705,8 @@ pub struct CommandSchemaResult {
     pub schema: Value,
 }
 
-fn history_views(history: &[HistoryEntry], n: usize) -> Vec<HistoryEntryView> {
+fn history_views<'a>(history: impl Iterator<Item = &'a HistoryEntry>) -> Vec<HistoryEntryView> {
     history
-        .iter()
-        .rev()
-        .take(n)
         .map(|entry| {
             let diff = entry.structured_diff();
             HistoryEntryView {

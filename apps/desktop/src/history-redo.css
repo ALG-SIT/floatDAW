@@ -1,0 +1,55 @@
+.hist-redo-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 6px;
+  padding: 0 5px 3px;
+  color: var(--text-secondary);
+  font-size: var(--font-2xs);
+}
+
+.hist-panel .hist-redo-row {
+  width: 100%;
+  min-height: 40px;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: start;
+}
+
+.hist-panel .hist-redo-row:not(:disabled):is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-1));
+  color: var(--text-primary);
+}
+
+.hist-panel .hist-redo-row .hist-text strong { color: inherit; }
+
+.hist-redo-action {
+  grid-column: 3;
+  grid-row: 1;
+  max-width: 10em;
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--accent);
+  color: var(--surface-1);
+  line-height: 1.2;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: none;
+}
+
+.hist-redo-row:not(:disabled):is(:hover, :focus-visible) .hist-redo-action { display: block; }
+.hist-redo-row:not(:disabled):is(:hover, :focus-visible) .hist-time { visibility: hidden; }
+
+.hist-redo-warning {
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-1));
+  color: var(--text-primary);
+  font-size: var(--font-2xs);
+  line-height: 1.5;
+}
