@@ -4925,6 +4925,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
           } : undefined}
           section={sections.find(section => section.id === visibleSectionId)}
+          sections={sections}
           loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
         />}
 

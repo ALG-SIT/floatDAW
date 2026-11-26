@@ -49,6 +49,13 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   expect(range && run && run.x - range.x - range.width).toBeGreaterThanOrEqual(8);
   const meters = await panel.locator("[role=meter]:visible").count();
   expect(meters).toBeGreaterThan(3);
+  const bars = panel.locator(".analysis-band-plot");
+  await expect(bars).toHaveCount(5);
+  const bandPaint = await bars.evaluateAll(plots => plots.map(plot => {
+    const [guide, bar] = [...plot.querySelectorAll("i")];
+    return { height: bar.getBoundingClientRect().height, matchesGuide: getComputedStyle(bar).backgroundColor === getComputedStyle(guide).backgroundColor };
+  }));
+  expect(bandPaint.every(bar => bar.height > 12 && !bar.matchesGuide)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("analysis-visual.png") });
   const box = await panel.boundingBox();
   const scrollWidth = await panel.evaluate((node) => node.scrollWidth - node.clientWidth);
