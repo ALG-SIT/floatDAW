@@ -6,6 +6,7 @@ use crate::ai_tools::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 
 fn connection<'a>(
     kind: &'a AiProviderKind,
@@ -39,19 +40,78 @@ fn validate_compatible(base: &str) -> Result<(), String> {
     {
         return Err("Base URL cannot contain credentials, a query or a fragment".into());
     }
-    if url.scheme() == "http"
-        && url.host_str().is_some_and(|host| {
-            let host = host.trim_matches(['[', ']']).trim_end_matches('.');
-            host.ends_with(".local")
-                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-                    std::net::IpAddr::V4(v4) => v4.is_private(),
-                    std::net::IpAddr::V6(v6) => v6.is_unique_local(),
-                })
-        })
-    {
-        return Ok(());
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err("Base URL must use HTTP or HTTPS and include a host".into());
     }
-    validate_endpoint(base, false, false, false)
+    Ok(())
+}
+
+fn local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+            |ip| local_ip(IpAddr::V4(ip)),
+        ),
+    }
+}
+
+fn plain_http_error() -> String {
+    "Plain HTTP requires a local network address".into()
+}
+
+async fn compatible_http_client<F, Fut>(
+    base: &str,
+    timeout: Duration,
+    resolve: F,
+) -> Result<Option<reqwest::Client>, String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    let url = reqwest::Url::parse(base).map_err(|_| "Invalid base URL".to_owned())?;
+    if url.scheme() != "http" {
+        return Ok(None);
+    }
+    // A proxy could resolve a different address or receive credentials/body itself.
+    let builder = client_builder(timeout).no_proxy();
+    let host = url.host_str().ok_or_else(plain_http_error)?;
+    let builder = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if !local_ip(ip) {
+            return Err(plain_http_error());
+        }
+        builder
+    } else {
+        let addrs = tokio::time::timeout(
+            timeout.min(CONNECT_TIMEOUT),
+            resolve(host.to_owned(), url.port().unwrap_or(80)),
+        )
+        .await
+        .map_err(|_| "Local endpoint DNS resolution timed out".to_owned())?
+        .map_err(|_| "Could not resolve local endpoint".to_owned())?;
+        if addrs.is_empty() || addrs.iter().any(|addr| !local_ip(addr.ip())) {
+            return Err(plain_http_error());
+        }
+        builder.resolve_to_addrs(host, &addrs)
+    };
+    builder
+        .build()
+        .map(Some)
+        .map_err(|_| "Failed to build HTTP client".into())
+}
+
+async fn pinned_client(
+    base: &str,
+    official: bool,
+    timeout: Duration,
+) -> Result<Option<reqwest::Client>, String> {
+    if official {
+        return Ok(None);
+    }
+    compatible_http_client(base, timeout, |host, port| async move {
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    })
+    .await
 }
 
 fn authorize(
@@ -95,6 +155,7 @@ async fn send(
 
 pub(super) async fn models(
     client: &reqwest::Client,
+    timeout: Duration,
     kind: &AiProviderKind,
     endpoint: &str,
     secret: Option<&RedactedSecret>,
@@ -113,6 +174,8 @@ pub(super) async fn models(
         display_name: Option<String>,
     }
     let (base, anthropic, official) = connection(kind, endpoint, test_override)?;
+    let pinned = pinned_client(base, official, timeout).await?;
+    let client = pinned.as_ref().unwrap_or(client);
     let url = reqwest::Url::parse(&join_openai_path(base, "models")?)
         .map_err(|_| "Invalid model catalog URL".to_owned())?;
     let mut cursor: Option<String> = None;
@@ -470,6 +533,7 @@ impl Output {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn tools(
     client: &reqwest::Client,
+    timeout: Duration,
     kind: &AiProviderKind,
     endpoint: &str,
     model: &str,
@@ -478,6 +542,8 @@ pub(super) async fn tools(
     test_override: bool,
 ) -> Result<ToolChatResponse, String> {
     let (base, anthropic, official) = connection(kind, endpoint, test_override)?;
+    let pinned = pinned_client(base, official, timeout).await?;
+    let client = pinned.as_ref().unwrap_or(client);
     let path = if anthropic {
         "messages"
     } else {
@@ -528,6 +594,7 @@ pub(super) async fn tools(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn chat(
     client: &reqwest::Client,
+    timeout: Duration,
     kind: &AiProviderKind,
     endpoint: &str,
     model: &str,
@@ -565,6 +632,7 @@ pub(super) async fn chat(
         .unwrap_or_default();
     let response = tools(
         client,
+        timeout,
         kind,
         endpoint,
         model,
@@ -601,4 +669,49 @@ pub(super) async fn chat(
             .map(|call| call.arguments),
         telemetry: response.telemetry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn api_compatible_http_accepts_local_ip_literals() {
+        for base in [
+            "http://169.254.1.2/v1",
+            "http://[fe80::1]/v1",
+            "http://[::ffff:192.168.1.2]/v1",
+        ] {
+            assert!(
+                compatible_http_client(base, Duration::from_secs(1), |_, _| async {
+                    panic!("IP literal must not resolve")
+                })
+                .await
+                .unwrap()
+                .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_compatible_http_requires_all_resolved_addresses_to_be_local() {
+        for addresses in [
+            vec!["203.0.113.8:80"],
+            vec!["127.0.0.1:80", "[::ffff:203.0.113.8]:80"],
+            vec![],
+        ] {
+            let result = compatible_http_client(
+                "http://studio.local/v1",
+                Duration::from_secs(1),
+                |_, _| async move {
+                    Ok(addresses
+                        .into_iter()
+                        .map(|addr| addr.parse().unwrap())
+                        .collect())
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), plain_http_error());
+        }
+    }
 }

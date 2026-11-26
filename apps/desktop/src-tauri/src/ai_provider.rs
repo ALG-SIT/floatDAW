@@ -248,7 +248,7 @@ pub fn validate_endpoint(
     Ok(())
 }
 
-fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
+fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
@@ -258,6 +258,10 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
         builder = builder.timeout(timeout);
     }
     builder
+}
+
+fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    client_builder(timeout)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))
 }
@@ -568,6 +572,7 @@ impl AiProvider for RealAiProvider {
                 | AiProviderKind::AnthropicCompatible(_) => {
                     api::models(
                         &client,
+                        timeout,
                         kind,
                         endpoint,
                         secret,
@@ -717,6 +722,7 @@ impl AiProvider for RealAiProvider {
                 | AiProviderKind::AnthropicCompatible(_) => {
                     api::chat(
                         &client,
+                        timeout,
                         kind,
                         endpoint,
                         model,
@@ -1338,6 +1344,7 @@ impl AiProvider for RealAiProvider {
                 | AiProviderKind::AnthropicCompatible(_) => {
                     api::tools(
                         &client,
+                        timeout,
                         kind,
                         endpoint,
                         model,
