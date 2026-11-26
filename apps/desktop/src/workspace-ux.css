@@ -14,6 +14,8 @@
 .song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-h-lg); width: var(--control-h-lg); height: var(--control-h-lg); padding: var(--space-2); border-radius: var(--radius-md); }
 .song-map-shell .project-state { min-width: 0; font-size: var(--font-2xs); }
 .song-map-shell .bottom-dock { padding: 0 10px 8px; overflow: hidden; }
+/* With no lower dock, the timeline becomes the center column’s bottom island. */
+.song-map-shell.detail-hidden .timeline-section > .timeline-viewport { margin-bottom: 8px; }
 .dock-header { display: flex; align-items: center; gap: 8px; flex: 0 0 30px; min-height: 30px; }
 .dock-header .deck-tabs { flex: 1; min-width: 0; }
 .dock-toggle { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 30px; height: 28px; padding: 4px; }
