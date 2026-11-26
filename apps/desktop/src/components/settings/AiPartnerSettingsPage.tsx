@@ -75,6 +75,16 @@ function LocalRow({ service, initial, onSave }: { service: AiService; initial: b
   </div>;
 }
 
+function CompatibleRow({ service, onEdit }: { service: AiService; onEdit: () => void }) {
+  const { t } = useI18n();
+  const [connected, setConnected] = useState<boolean>();
+  useEffect(() => { let current = true; void serviceConnected(service).then(result => { if (current) setConnected(result); }); return () => { current = false; }; }, [service.id, service.endpoint]);
+  return <div className="aiP-entry"><AiSettingsRow name={service.name} detail={`${t(service.method)} · ${service.endpoint}`} color="#2f6b5a">
+    {connected !== undefined && <small className={`aiP-status${connected ? " ok" : ""}`}>{t(connected ? "acp.connected" : "aiP.notConnected")}</small>}
+    <button type="button" className="secondary" onClick={onEdit}>{t("aiP.change")}</button>
+  </AiSettingsRow></div>;
+}
+
 function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: NamedAiConnection | null; onClose: () => void; onSave: (connection: NamedAiConnection) => Promise<boolean>; onDelete: (connection: NamedAiConnection) => Promise<boolean> }) {
   const { t } = useI18n();
   const [id] = useState(() => editing ? compatibleDetails(editing.provider).id : crypto.randomUUID());
@@ -143,7 +153,7 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, agents, onConnectAg
         if (typeof id === "string") return <KeyRow key={id} service={service} initial={initial === id} label={service.name} />;
         const connection = ai.connections?.find(c => sameProvider(c.provider, id));
         if (!connection) return null;
-        return <div className="aiP-entry" key={providerKey(id)}><AiSettingsRow name={service.name} detail={`${t(service.method)} · ${service.endpoint}`} color="#2f6b5a"><button type="button" className="secondary" onClick={() => setEditor(connection)}>{t("aiP.change")}</button></AiSettingsRow></div>;
+        return <CompatibleRow key={providerKey(id)} service={service} onEdit={() => setEditor(connection)} />;
       })}
       <button type="button" className="aiP-add" onClick={() => setEditor(null)}>＋ {t("aiP.addCompatible")}</button>
     </div></section>

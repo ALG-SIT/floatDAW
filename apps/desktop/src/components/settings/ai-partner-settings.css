@@ -29,3 +29,6 @@
 #context-panel-partner:not([hidden]) {display:flex;flex-direction:column}
 #context-panel-partner > .partner-content-scroll,#context-panel-partner > .acp-panel {flex:1 1 0;min-height:0}
 #context-panel-partner > .aiP-chooser {flex:0 1 auto}
+
+.aiP-service-group h6 {margin:0 0 4px;font-size:10px;font-weight:550;color:var(--text-secondary)}
+.aiP-service-group + .aiP-service-group {margin-top:7px}

@@ -16,6 +16,8 @@ export function PartnerServiceChooser({ ai, agents, disabled, choose, chooseAgen
     return () => { active = false; };
   }, [ai]);
   const external = ACP_AGENTS.filter(agent => agents[agent]);
+  const accounts = connected?.filter(service => service.id === "chatgpt_plan") ?? [];
+  const apis = connected?.filter(service => service.id !== "chatgpt_plan") ?? [];
   const setupGroup = (heading: MessageKey, entries: { target: SetupTarget; label: string; detail: MessageKey }[]) => <section><h5>{t(heading)}</h5>{entries.map(({ target, label, detail }) => <button className="aiP-setup-row" type="button" key={target} onClick={() => setup(target)}><span><strong>{label}</strong><small>{t(detail)}</small></span><Icon name="arrowRight" size={13} /></button>)}</section>;
   if (!connected) return <div className="aiP-chooser" role="status">{t("aiSettings.fetching")}</div>;
   if (!connected.length && !external.length) return <div className="aiP-chooser first">
@@ -28,8 +30,8 @@ export function PartnerServiceChooser({ ai, agents, disabled, choose, chooseAgen
   return <div className="aiP-chooser">
     <h4>{t("aiP.who")}</h4>
     {!!connected.length && <section><h5>{t("aiP.models")}</h5><p>{t("aiP.modelsBody")}</p>
-      {connected.some(service => service.id === "chatgpt_plan") && <>{cards(connected.filter(service => service.id === "chatgpt_plan"))}</>}
-      {cards(connected.filter(service => service.id !== "chatgpt_plan"))}
+      {!!accounts.length && <div className="aiP-service-group"><h6>{t("aiP.account")}</h6>{cards(accounts)}</div>}
+      {!!apis.length && <div className="aiP-service-group"><h6>{t("aiP.api")}</h6>{cards(apis)}</div>}
     </section>}
     {!!external.length && <section><h5>{t("aiP.external")}</h5><p>{t("aiP.externalBody")}</p><div className="aiP-services">{external.map(agent => <button type="button" disabled={disabled} className="secondary" key={agent} onClick={() => chooseAgent(agent)}><strong>{acpAgentLabel(agent)}</strong><small>ACP</small></button>)}</div></section>}
     <button type="button" className="aiP-add" onClick={() => setup()}>＋ {t("aiP.more")}</button>

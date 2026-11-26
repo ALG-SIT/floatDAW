@@ -5499,11 +5499,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           onApplyAudio={() => {
             if (appSettings) void persistSettings(appSettings, true);
           }}
-          onChangeAi={(ai) => {
-            // Model lookup may complete through a callback from an older
-            // render. Keep general/audio edits made while it was waiting.
+          onChangeAi={async (ai) => {
             const latest = appSettingsRef.current;
-            return latest ? persistSettings({ ...latest, ai }, false, true) : undefined;
+            if (!latest || !ai) return false;
+            const active = ai.provider;
+            const removed = active && typeof active === "object" && !ai.connections?.some(connection => sameProvider(connection.provider, active));
+            if (removed && (aiRequestGateRef.current.hasActive() || savingPartnerModel.current)) return false;
+            const next = removed ? { ...ai, provider: null, model: null, endpoint: null } : ai;
+            const saved = await persistSettings({ ...latest, ai: next }, false, true);
+            if (saved && removed && partnerBackend === "builtin") resetPartnerDraft();
+            return saved;
           }}
           onClose={() => setShowSettings(false)}
           onInsertPlugin={(plugin) => {
