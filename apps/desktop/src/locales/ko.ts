@@ -1918,4 +1918,16 @@ export const ko: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (후보)",
   "loopE.seconds": "{seconds}초",
 
+  "loadV5.title": "오디오 처리 부하",
+  "loadV5.budget": "버퍼당 처리 가능 시간",
+  "loadV5.median": "중앙값",
+  "loadV5.max": "최댓값",
+  "loadV5.xruns": "오디오 끊김 횟수",
+  "loadV5.xrunShort": "끊김 {count}",
+  "loadV5.lastXrun": "마지막으로 감지한 끊김",
+  "loadV5.kind": "측정 방식",
+  "loadV5.arrival": "도착 간격",
+  "loadV5.processing": "처리 시간",
+  "loadV5.reset": "횟수 초기화",
+  "loadV5.buffer": "버퍼 변경…",
 };

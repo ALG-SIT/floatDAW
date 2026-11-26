@@ -1919,4 +1919,16 @@ export const de: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (Vorschlag)",
   "loopE.seconds": "{seconds} Sek.",
 
+  "loadV5.title": "Audiobearbeitungslast",
+  "loadV5.budget": "Zeit pro Puffer",
+  "loadV5.median": "Medianwert",
+  "loadV5.max": "Maximum",
+  "loadV5.xruns": "Audioaussetzer",
+  "loadV5.xrunShort": "Aussetzer {count}",
+  "loadV5.lastXrun": "Zuletzt erkannter Aussetzer",
+  "loadV5.kind": "Messart",
+  "loadV5.arrival": "Ankunftsintervall",
+  "loadV5.processing": "Verarbeitungszeit",
+  "loadV5.reset": "Zähler zurücksetzen",
+  "loadV5.buffer": "Puffer ändern…",
 };

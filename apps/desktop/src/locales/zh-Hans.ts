@@ -1929,4 +1929,16 @@ export const zhHans: Record<MessageKey, string> = {
   "loopE.candidate": "{genre}（候选）",
   "loopE.seconds": "{seconds} 秒",
 
+  "loadV5.title": "音频处理负载",
+  "loadV5.budget": "每个缓冲区的可用时间",
+  "loadV5.median": "中位数",
+  "loadV5.max": "最大值",
+  "loadV5.xruns": "音频中断次数",
+  "loadV5.xrunShort": "中断 {count}",
+  "loadV5.lastXrun": "最近检测到的中断",
+  "loadV5.kind": "测量类型",
+  "loadV5.arrival": "到达间隔",
+  "loadV5.processing": "处理时间",
+  "loadV5.reset": "重置计数",
+  "loadV5.buffer": "更改缓冲区…",
 };

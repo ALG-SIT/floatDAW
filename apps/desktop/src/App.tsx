@@ -9,6 +9,7 @@ import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from ".
 import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
 import { TransportDisplay } from "./components/TransportDisplay";
+import { DspLoadStatus } from "./components/DspLoadStatus";
 import { AudioStatusReadout } from "./components/WorkspaceStatus";
 import { TransportTempoInput } from "./components/TransportTempoInput";
 import ExternalPartnerPanel from "./components/ExternalPartnerPanel";
@@ -5207,6 +5208,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {t(backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
         </button>}
         <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
+        <DspLoadStatus key={ui.project.project_path} backend={backend} playing={isPlaying} onBufferSettings={() => void openSettings("audio")} />
         <div className="status-save"><span className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}

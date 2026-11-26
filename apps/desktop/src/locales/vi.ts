@@ -1928,4 +1928,16 @@ export const vi: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (gợi ý)",
   "loopE.seconds": "{seconds} giây",
 
+  "loadV5.title": "Tải xử lý âm thanh",
+  "loadV5.budget": "Thời gian mỗi bộ đệm",
+  "loadV5.median": "Trung vị",
+  "loadV5.max": "Tối đa",
+  "loadV5.xruns": "Số lần mất tiếng",
+  "loadV5.xrunShort": "Mất tiếng {count}",
+  "loadV5.lastXrun": "Lần mất tiếng phát hiện gần nhất",
+  "loadV5.kind": "Phép đo",
+  "loadV5.arrival": "Khoảng thời gian giữa các lần gọi",
+  "loadV5.processing": "Thời gian xử lý",
+  "loadV5.reset": "Đặt lại bộ đếm",
+  "loadV5.buffer": "Đổi bộ đệm…",
 };

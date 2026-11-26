@@ -720,6 +720,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
         "undo",
         "redo",
         "get_plugin_editor_state",
+        "get_audio_runtime_metrics",
         "get_plugin_editor_meters",
         "preview_plugin_editor_parameter",
         "trigger_instrument_note",

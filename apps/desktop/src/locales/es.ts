@@ -1930,4 +1930,16 @@ export const es: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (candidato)",
   "loopE.seconds": "{seconds} seg.",
 
+  "loadV5.title": "Carga de procesamiento de audio",
+  "loadV5.budget": "Tiempo por búfer",
+  "loadV5.median": "Mediana",
+  "loadV5.max": "Máx.",
+  "loadV5.xruns": "Cortes de audio",
+  "loadV5.xrunShort": "Cortes {count}",
+  "loadV5.lastXrun": "Último corte detectado",
+  "loadV5.kind": "Medición",
+  "loadV5.arrival": "Intervalo de llegada",
+  "loadV5.processing": "Tiempo de procesamiento",
+  "loadV5.reset": "Reiniciar contador",
+  "loadV5.buffer": "Cambiar búfer…",
 };

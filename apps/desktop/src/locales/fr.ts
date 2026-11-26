@@ -1929,4 +1929,16 @@ export const fr: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (hypothèse)",
   "loopE.seconds": "{seconds} s",
 
+  "loadV5.title": "Charge du traitement audio",
+  "loadV5.budget": "Temps par tampon",
+  "loadV5.median": "Médiane",
+  "loadV5.max": "Max.",
+  "loadV5.xruns": "Coupures audio",
+  "loadV5.xrunShort": "Coupures {count}",
+  "loadV5.lastXrun": "Dernière coupure détectée",
+  "loadV5.kind": "Mesure",
+  "loadV5.arrival": "Intervalle d’arrivée",
+  "loadV5.processing": "Temps de traitement",
+  "loadV5.reset": "Réinitialiser le compteur",
+  "loadV5.buffer": "Modifier le tampon…",
 };

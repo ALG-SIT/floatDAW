@@ -1967,4 +1967,16 @@ export const ja: Record<MessageKey, string> = {
   "loopE.candidate": "{genre}（候補）",
   "loopE.seconds": "{seconds}秒",
 
+  "loadV5.title": "オーディオ処理の負荷",
+  "loadV5.budget": "1回の処理に使える時間",
+  "loadV5.median": "中央値",
+  "loadV5.max": "最大",
+  "loadV5.xruns": "音切れ回数",
+  "loadV5.xrunShort": "音切れ {count}",
+  "loadV5.lastXrun": "最後に検知した音切れ",
+  "loadV5.kind": "計測の種類",
+  "loadV5.arrival": "到着間隔",
+  "loadV5.processing": "処理時間",
+  "loadV5.reset": "回数をリセット",
+  "loadV5.buffer": "バッファを変える…",
 };

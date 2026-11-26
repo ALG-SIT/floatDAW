@@ -1928,4 +1928,16 @@ export const zhHant: Record<MessageKey, string> = {
   "loopE.candidate": "{genre}（候選）",
   "loopE.seconds": "{seconds} 秒",
 
+  "loadV5.title": "音訊處理負載",
+  "loadV5.budget": "每個緩衝區的可用時間",
+  "loadV5.median": "中位數",
+  "loadV5.max": "最大值",
+  "loadV5.xruns": "音訊中斷次數",
+  "loadV5.xrunShort": "中斷 {count}",
+  "loadV5.lastXrun": "最近偵測到的中斷",
+  "loadV5.kind": "量測類型",
+  "loadV5.arrival": "到達間隔",
+  "loadV5.processing": "處理時間",
+  "loadV5.reset": "重設計數",
+  "loadV5.buffer": "變更緩衝區…",
 };

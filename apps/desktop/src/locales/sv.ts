@@ -1928,4 +1928,16 @@ export const sv: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (förslag)",
   "loopE.seconds": "{seconds} sek.",
 
+  "loadV5.title": "Ljudbearbetningsbelastning",
+  "loadV5.budget": "Tid per buffert",
+  "loadV5.median": "Medianvärde",
+  "loadV5.max": "Maxvärde",
+  "loadV5.xruns": "Ljudbortfall",
+  "loadV5.xrunShort": "Bortfall {count}",
+  "loadV5.lastXrun": "Senast upptäckta ljudbortfall",
+  "loadV5.kind": "Mätning",
+  "loadV5.arrival": "Ankomstintervall",
+  "loadV5.processing": "Bearbetningstid",
+  "loadV5.reset": "Nollställ räknaren",
+  "loadV5.buffer": "Ändra buffert…",
 };

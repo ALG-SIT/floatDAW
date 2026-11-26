@@ -1970,6 +1970,18 @@ export const en = {
   "loopE.songKey": "Song key",
   "loopE.candidate": "{genre} (candidate)",
   "loopE.seconds": "{seconds} s",
+  "loadV5.title": "Audio processing load",
+  "loadV5.budget": "Time per buffer",
+  "loadV5.median": "Median",
+  "loadV5.max": "Max",
+  "loadV5.xruns": "Audio dropouts",
+  "loadV5.xrunShort": "Dropouts {count}",
+  "loadV5.lastXrun": "Last detected dropout",
+  "loadV5.kind": "Measurement",
+  "loadV5.arrival": "Arrival interval",
+  "loadV5.processing": "Processing time",
+  "loadV5.reset": "Reset count",
+  "loadV5.buffer": "Change buffer…",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -1928,4 +1928,16 @@ export const da: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (kandidat)",
   "loopE.seconds": "{seconds} sek.",
 
+  "loadV5.title": "Lydbehandlingsbelastning",
+  "loadV5.budget": "Tid pr. buffer",
+  "loadV5.median": "Medianværdi",
+  "loadV5.max": "Maks.",
+  "loadV5.xruns": "Lydudfald",
+  "loadV5.xrunShort": "Udfald {count}",
+  "loadV5.lastXrun": "Sidst registrerede lydudfald",
+  "loadV5.kind": "Måling",
+  "loadV5.arrival": "Ankomstinterval",
+  "loadV5.processing": "Behandlingstid",
+  "loadV5.reset": "Nulstil tæller",
+  "loadV5.buffer": "Skift buffer…",
 };

@@ -684,3 +684,8 @@ commands.allow = ["chatgpt_plan_acknowledge_welcome"]
 identifier = "allow-open-chatgpt-usage"
 description = "Opens the fixed ChatGPT usage settings page."
 commands.allow = ["open_chatgpt_usage"]
+
+[[permission]]
+identifier = "allow-get-audio-runtime-metrics"
+description = "Read audio callback timings and underrun counts."
+commands.allow = ["get_audio_runtime_metrics"]

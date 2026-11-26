@@ -4313,6 +4313,18 @@ pub async fn transport_toggle(
     .await
 }
 
+/// Reads callback timing and underrun counters without changing the project.
+#[tauri::command]
+pub async fn get_audio_runtime_metrics(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<float_engine::RuntimeMetrics, String> {
+    let service = Arc::clone(state.service());
+    run_service_call("get_audio_runtime_metrics", move || {
+        service.runtime_metrics().map_err(|error| error.to_string())
+    })
+    .await
+}
+
 /// Reads one coherent instance-scoped editor snapshot.
 #[tauri::command]
 pub async fn get_plugin_editor_state(

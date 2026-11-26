@@ -1929,4 +1929,16 @@ export const pt: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (candidato)",
   "loopE.seconds": "{seconds} seg.",
 
+  "loadV5.title": "Carga de processamento de áudio",
+  "loadV5.budget": "Tempo por buffer",
+  "loadV5.median": "Mediana",
+  "loadV5.max": "Máx.",
+  "loadV5.xruns": "Falhas de áudio",
+  "loadV5.xrunShort": "Falhas {count}",
+  "loadV5.lastXrun": "Última falha detetada",
+  "loadV5.kind": "Medição",
+  "loadV5.arrival": "Intervalo de chegada",
+  "loadV5.processing": "Tempo de processamento",
+  "loadV5.reset": "Repor contador",
+  "loadV5.buffer": "Alterar buffer…",
 };

@@ -126,6 +126,7 @@
     "allow-open-plugin-editor",
     "allow-close-plugin-editor",
     "allow-get-plugin-editor-state",
+    "allow-get-audio-runtime-metrics",
     "allow-get-plugin-editor-meters",
     "allow-transport-register",
     "allow-transport-release",

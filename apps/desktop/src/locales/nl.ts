@@ -1928,4 +1928,16 @@ export const nl: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (kandidaat)",
   "loopE.seconds": "{seconds} sec.",
 
+  "loadV5.title": "Belasting van audioverwerking",
+  "loadV5.budget": "Tijd per buffer",
+  "loadV5.median": "Mediaan",
+  "loadV5.max": "Maximaal",
+  "loadV5.xruns": "Audio-uitval",
+  "loadV5.xrunShort": "Uitval {count}",
+  "loadV5.lastXrun": "Laatst gedetecteerde uitval",
+  "loadV5.kind": "Meting",
+  "loadV5.arrival": "Aankomstinterval",
+  "loadV5.processing": "Verwerkingstijd",
+  "loadV5.reset": "Teller resetten",
+  "loadV5.buffer": "Buffer wijzigen…",
 };

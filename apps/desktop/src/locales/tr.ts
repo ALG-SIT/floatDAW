@@ -1929,4 +1929,16 @@ export const tr: Record<MessageKey, string> = {
   "loopE.candidate": "{genre} (aday)",
   "loopE.seconds": "{seconds} sn.",
 
+  "loadV5.title": "Ses işleme yükü",
+  "loadV5.budget": "Arabellek başına süre",
+  "loadV5.median": "Ortanca",
+  "loadV5.max": "En yüksek",
+  "loadV5.xruns": "Ses kesilmeleri",
+  "loadV5.xrunShort": "Kesilme {count}",
+  "loadV5.lastXrun": "Son algılanan kesilme",
+  "loadV5.kind": "Ölçüm",
+  "loadV5.arrival": "Varış aralığı",
+  "loadV5.processing": "İşleme süresi",
+  "loadV5.reset": "Sayacı sıfırla",
+  "loadV5.buffer": "Arabelleği değiştir…",
 };
