@@ -1891,4 +1891,12 @@ export const nl: Record<MessageKey, string> = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "hele-toons",
   "chords.mode.chromatic": "chromatisch",
+  "loopE.position": "Maat {bar}",
+  "loopE.bars": "{count} maten",
+  "loopE.newTrack": "Nieuw audiospoor",
+  "loopE.nearBpm": "Dicht bij het songtempo",
+  "loopE.songKey": "Toonsoort van het nummer",
+  "loopE.candidate": "{genre} (kandidaat)",
+  "loopE.seconds": "{seconds} sec.",
+
 };

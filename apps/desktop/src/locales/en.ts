@@ -1934,6 +1934,13 @@ export const en = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "whole tone",
   "chords.mode.chromatic": "chromatic",
+  "loopE.position": "Bar {bar}",
+  "loopE.bars": "{count} bars",
+  "loopE.newTrack": "New audio track",
+  "loopE.nearBpm": "Near song BPM",
+  "loopE.songKey": "Song key",
+  "loopE.candidate": "{genre} (candidate)",
+  "loopE.seconds": "{seconds} s",
 } as const;
 
 export type MessageKey = keyof typeof en;

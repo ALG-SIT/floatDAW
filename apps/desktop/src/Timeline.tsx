@@ -6,7 +6,8 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { draggedKinds, subscribeFileDrag, type FileDragEvent } from "./fileDrop";
-import { subscribeLoopDrag } from "./loopDrag";
+import { useLoopDrop, LoopDropPreview } from "./components/LoopDropPreview";
+import type { SongSection } from "./songMap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
@@ -106,6 +107,7 @@ interface Props {
   expandedTrackIds: Set<string>;
   automationLaneHeights?: Record<string, number>;
   parameterMetadata: ParameterMetadata[];
+  loopSections?: SongSection[];
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   onToggleTempoLane?: () => void;
   renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
@@ -328,9 +330,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
-    // OS files dropped anywhere on the window import at the playhead; a loop dragged out of
-    // the browser only lands when released over the timeline, so releasing it elsewhere cancels.
-    const handleDrag = (event: FileDragEvent, source: "os" | "loop") => {
+    // OS files dropped outside the timeline still import at the playhead.
+    const handleDrag = (event: FileDragEvent) => {
       if (event.type === "leave") {
         fileDragRef.current = null;
         setDropTarget(null);
@@ -341,22 +342,20 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (event.type === "drop") {
         fileDragRef.current = null;
         setDropTarget(null);
-        if (event.paths.length > 0 && (source === "os" || drop.inside)) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
+        if (event.paths.length > 0) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
         return;
       }
       setDropTarget(drop.inside
         ? { top: drop.layout?.top ?? RULER_HEIGHT_PX, height: drop.layout?.height ?? Math.max(0, (containerRef.current?.clientHeight ?? 0) - RULER_HEIGHT_PX), trackId: drop.trackId, count: fileDragRef.current?.count ?? 1 }
         : null);
     };
-    const unsubscribeLoop = subscribeLoopDrag(event => handleDrag(event, "loop"));
-    void subscribeFileDrag(event => handleDrag(event, "os")).then((fn) => {
+    void subscribeFileDrag(handleDrag).then((fn) => {
       if (disposed) fn();
       else unsubscribe = fn;
     });
     return () => {
       disposed = true;
       unsubscribe?.();
-      unsubscribeLoop();
     };
   }, []);
 
@@ -1184,6 +1183,24 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return { inside: true, trackId: accepts && track ? track.track_id : null, sample, layout: accepts && layout ? layout : null };
   };
 
+  const loopDrop = useLoopDrop((x, y) => {
+    const container = containerRef.current;
+    const target = document.elementFromPoint(x, y);
+    const rect = container?.getBoundingClientRect();
+    if (!container || !rect || !container.contains(target) || !rect.width || !rect.height) return null;
+    const scale = rect.width / container.offsetWidth;
+    const localY = (y - rect.top) / scale;
+    const layout = target?.closest(".timeline-marker-lane") ? undefined
+      : trackLayouts.find(item => localY >= item.top && localY < item.top + item.height);
+    const track = tracks.find(item => item.track_id === layout?.trackId && item.kind === "audio");
+    const sample = quantize(view.startSample + (x - rect.left) / scale * view.samplesPerPixel);
+    // When the real bottom is scrolled off-screen, expose the provisional lane at the
+    // bottom of the visible arrangement without changing the track layout or scroll position.
+    const viewportBottom = Math.min(rect.bottom, container.closest(".timeline-viewport")?.getBoundingClientRect().bottom ?? rect.bottom);
+    const newTrackTop = Math.max(RULER_HEIGHT_PX, Math.min(tracksHeight, (viewportBottom - rect.top) / scale - LANE_HEIGHT_PX));
+    return { sample, track, top: track && layout ? layout.top : newTrackTop };
+  }, props.onDroppedFiles);
+
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
       <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
@@ -1215,6 +1232,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       {peakError && <button className="timeline-peak-error" type="button" onClick={() => { setPeakError(null); setPeakVersion((version) => version + 1); }}>
         {t("timeline.waveformUnavailableRetry")}
       </button>}
+      {loopDrop && <LoopDropPreview drop={loopDrop} view={view} timebase={timebase} meterSegments={meterSegments}
+        laneHeight={LANE_HEIGHT_PX} width={visibleWidth} sections={props.loopSections} />}
       {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{
         dropTarget.trackId
           ? (dropTarget.count > 1 ? t("timeline.dropOnTrackAndNew", { count: dropTarget.count }) : t("timeline.dropOnTrack"))

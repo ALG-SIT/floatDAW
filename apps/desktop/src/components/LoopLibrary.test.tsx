@@ -47,7 +47,6 @@ describe("LoopLibrary", () => {
       query: "",
       playingPreview: null,
       onPreview: vi.fn(),
-      onImport: vi.fn(),
       ...props,
     };
 
@@ -61,6 +60,12 @@ describe("LoopLibrary", () => {
 
     return defaultProps;
   }
+
+  it("offers audition but no add button on a loop row", async () => {
+    await renderLibrary({ entries: makeEntries(1) });
+    expect(container.querySelector(".loop-entry-play")).not.toBeNull();
+    expect(container.querySelector(".loop-entry-add")).toBeNull();
+  });
 
   async function openFilters() {
     const toggle = container.querySelector(".loop-filter-toggle") as HTMLButtonElement;
@@ -109,7 +114,7 @@ describe("LoopLibrary", () => {
       waveform.click();
     });
     expect(events).toEqual([
-      { type: "enter", paths: ["/audio/loops/loop-2.wav"], x: 60, y: 40 },
+      { type: "enter", paths: ["/audio/loops/loop-2.wav"], name: "Loop 2", x: 60, y: 40 },
       { type: "over", x: 400, y: 120 },
       { type: "drop", paths: ["/audio/loops/loop-2.wav"], x: 400, y: 120 },
     ]);
@@ -127,10 +132,10 @@ describe("LoopLibrary", () => {
     const unsubscribe = subscribeLoopDrag(event => events.push(event));
     const row = container.querySelector(".loop-entry") as HTMLElement;
     await act(async () => {
-      const add = row.querySelector(".loop-entry-add") as HTMLElement;
-      pointer(add, "pointerdown", 0, 0);
-      pointer(add, "pointermove", 100, 100);
-      pointer(add, "pointerup", 100, 100);
+      const play = row.querySelector(".loop-entry-play") as HTMLElement;
+      pointer(play, "pointerdown", 0, 0);
+      pointer(play, "pointermove", 100, 100);
+      pointer(play, "pointerup", 100, 100);
     });
     expect(events).toEqual([]);
     const name = row.querySelector(".loop-entry-name") as HTMLElement;
@@ -156,7 +161,7 @@ describe("LoopLibrary", () => {
 
   it("renders filter labels in Japanese", async () => {
     await act(async () => {
-      root.render(<I18nProvider initialLanguage="ja"><LoopLibrary entries={makeEntries(1)} query="" playingPreview={null} onPreview={vi.fn()} onImport={vi.fn()} /></I18nProvider>);
+      root.render(<I18nProvider initialLanguage="ja"><LoopLibrary entries={makeEntries(1)} query="" playingPreview={null} onPreview={vi.fn()} /></I18nProvider>);
     });
     await openFilters();
     expect(container.textContent).toContain("絞り込み");
@@ -254,8 +259,8 @@ describe("LoopLibrary", () => {
 
   it("automatically appends the next batch near the scroll end and keeps loop controls usable", async () => {
     const entries = makeEntries(65);
-    const onImport = vi.fn();
-    await renderLibrary({ entries, onImport });
+    const onPreview = vi.fn();
+    await renderLibrary({ entries, onPreview });
 
     const scrollRegion = container.querySelector(".loop-library") as HTMLDivElement;
     expect(scrollRegion.getAttribute("role")).toBe("region");
@@ -280,37 +285,37 @@ describe("LoopLibrary", () => {
     expect(container.querySelector(".loop-library-pages")).toBeNull();
     expect(container.textContent).toContain("All 65 loops loaded.");
 
-    // Import the 51st item (Loop 51)
+    // Audition the 51st item (Loop 51)
     const loop51Article = allEntries[50];
     expect(loop51Article.textContent).toContain("Loop 51");
-    const importBtn = loop51Article.querySelector(".loop-entry-add") as HTMLButtonElement;
-    expect(importBtn).not.toBeNull();
+    const playBtn = loop51Article.querySelector(".loop-entry-play") as HTMLButtonElement;
+    expect(playBtn).not.toBeNull();
 
     await act(async () => {
-      importBtn.click();
+      playBtn.click();
     });
 
-    expect(onImport).toHaveBeenCalledWith("/audio/loops/loop-51.wav");
+    expect(onPreview).toHaveBeenCalledWith("/audio/loops/loop-51.wav");
   });
 
   it("searches across all entries via global query and finds items from later pages", async () => {
     const entries = makeEntries(65);
-    const onImport = vi.fn();
+    const onPreview = vi.fn();
 
     // Search by name for an item that would normally be on page 2
-    await renderLibrary({ entries, query: "Loop 55", onImport });
+    await renderLibrary({ entries, query: "Loop 55", onPreview });
 
     const rendered = container.querySelectorAll(".loop-entry");
     expect(rendered.length).toBe(1);
     expect(rendered[0].textContent).toContain("Loop 55");
     expect(container.querySelector(".loop-library-pages")).toBeNull();
 
-    // Import the matched item
-    const importBtn = rendered[0].querySelector(".loop-entry-add") as HTMLButtonElement;
+    // Audition the matched item
+    const playBtn = rendered[0].querySelector(".loop-entry-play") as HTMLButtonElement;
     await act(async () => {
-      importBtn.click();
+      playBtn.click();
     });
-    expect(onImport).toHaveBeenCalledWith("/audio/loops/loop-55.wav");
+    expect(onPreview).toHaveBeenCalledWith("/audio/loops/loop-55.wav");
 
     // Search by tag
     await renderLibrary({ entries, query: "tag-58" });
@@ -450,8 +455,8 @@ describe("LoopLibrary", () => {
     expect(previewBtnPlaying.querySelector('[data-icon="play"]')).toBeNull();
   });
 
-  it("shows semantic results, imports the selected source, and reports degraded search", async () => {
-    const onImport = vi.fn();
+  it("shows semantic results, auditions the selected source, and reports degraded search", async () => {
+    const onPreview = vi.fn();
     const entry = makeEntries(1)[0];
     const semanticResult = {
       ...entry,
@@ -466,16 +471,16 @@ describe("LoopLibrary", () => {
       semanticResults: [semanticResult],
       onSemanticSearch: vi.fn(),
       semanticSearchNotice: "Semantic search is unavailable offline.",
-      onImport,
+      onPreview,
     });
     await act(async () => new Promise((resolve) => setTimeout(resolve, 350)));
 
     expect(container.textContent).toContain("Dusty break");
     expect(container.textContent).toContain("punchy low drums");
     expect(container.textContent).toContain("Semantic search is unavailable offline.");
-    const importButton = container.querySelector(".loop-entry button:last-child") as HTMLButtonElement;
-    await act(async () => importButton.click());
-    expect(onImport).toHaveBeenCalledWith(semanticResult.path);
+    const previewButton = container.querySelector(".loop-entry-play") as HTMLButtonElement;
+    await act(async () => previewButton.click());
+    expect(onPreview).toHaveBeenCalledWith(semanticResult.path);
     expect(props.onSemanticSearch).toHaveBeenCalledWith("dusty vinyl drums");
   });
 

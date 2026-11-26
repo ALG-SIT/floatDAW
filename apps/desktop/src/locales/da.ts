@@ -1891,4 +1891,12 @@ export const da: Record<MessageKey, string> = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "heltone",
   "chords.mode.chromatic": "kromatisk",
+  "loopE.position": "Takt {bar}",
+  "loopE.bars": "{count} takter",
+  "loopE.newTrack": "Nyt lydspor",
+  "loopE.nearBpm": "Nær sangens tempo",
+  "loopE.songKey": "Sangens toneart",
+  "loopE.candidate": "{genre} (kandidat)",
+  "loopE.seconds": "{seconds} sek.",
+
 };

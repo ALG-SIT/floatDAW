@@ -1891,4 +1891,12 @@ export const zhHant: Record<MessageKey, string> = {
   "chords.mode.blues": "藍調",
   "chords.mode.whole_tone": "全音音階",
   "chords.mode.chromatic": "半音音階",
+  "loopE.position": "第 {bar} 小節",
+  "loopE.bars": "{count} 小節",
+  "loopE.newTrack": "新增音訊軌道",
+  "loopE.nearBpm": "接近歌曲速度",
+  "loopE.songKey": "歌曲調性",
+  "loopE.candidate": "{genre}（候選）",
+  "loopE.seconds": "{seconds} 秒",
+
 };

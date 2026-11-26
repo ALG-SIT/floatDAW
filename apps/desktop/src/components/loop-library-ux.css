@@ -118,9 +118,9 @@
 /* Result rows: name, a waveform to judge the material at a glance, then only the known facts. */
 .loop-library-results { display: grid; gap: 2px; transition: opacity var(--motion-press) var(--ease-ui-out); }
 .loop-library-results.is-stale { opacity: .55; }
-/* Play and add sit beside the waveform; name and facts align with it. */
+/* Keep audition, names, and facts aligned across rows. */
 .loop-library .loop-entry {
-  display: grid; grid-template-columns: 26px minmax(0, 1fr) 26px; grid-auto-rows: auto; column-gap: 6px; row-gap: 3px; align-items: center;
+  display: grid; grid-template-columns: 26px minmax(0, 1fr); grid-auto-rows: auto; column-gap: 6px; row-gap: 3px; align-items: center;
   min-width: 0; padding: 5px 4px 6px; border: 1px solid transparent; border-radius: var(--radius-sm);
 }
 .loop-library .loop-entry:hover { background: var(--surface-2); }
@@ -128,20 +128,19 @@
 .loop-entry > .loop-entry-body { display: contents; }
 .loop-entry > .loop-entry-body > * { grid-column: 2; min-width: 0; }
 .loop-entry > .loop-entry-body > .loop-entry-name { grid-row: 1; }
-.loop-entry > .loop-entry-body > .loop-waveform { grid-row: 2; }
-.loop-entry > .loop-entry-play, .loop-entry > .loop-entry-add {
-  grid-row: 2; display: grid; place-items: center; align-self: center; width: 26px; height: 26px; min-width: 26px; min-height: 26px;
+.loop-entry > .loop-entry-body > .loop-waveform { grid-row: 3; }
+.loop-entry > .loop-entry-play {
+  grid-row: 1 / span 2; display: grid; place-items: center; align-self: center; width: 26px; height: 26px; min-width: 26px; min-height: 26px;
   padding: 0; border: 0; border-radius: var(--radius-xl); color: var(--mint); background: transparent; line-height: 1;
 }
 .loop-entry > .loop-entry-play { grid-column: 1; }
-.loop-entry > .loop-entry-add { grid-column: 3; }
-.loop-entry > .loop-entry-play:hover, .loop-entry > .loop-entry-add:hover { background: var(--surface-1); }
+.loop-entry > .loop-entry-play:hover { background: var(--surface-1); }
 .loop-entry.is-playing > .loop-entry-play { color: var(--on-accent); background: var(--accent); }
 .loop-entry > button > .ui-icon { display: block; flex: none; }
 .loop-entry .loop-entry-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-xs); font-weight: 600; line-height: 15px; }
 
 .loop-entry .loop-waveform {
-  position: relative; display: block; width: 100%; height: 26px; min-height: 26px; margin: 0; padding: 0; overflow: hidden;
+  position: relative; display: block; width: 100%; height: 17px; min-height: 17px; margin: 0; padding: 0; overflow: hidden;
   border: 0; border-radius: var(--radius-xs); color: var(--text-secondary); background: var(--surface-0); cursor: pointer;
 }
 .loop-waveform > svg { position: absolute; inset: 2px 0; width: 100%; height: calc(100% - 4px); }
@@ -162,7 +161,7 @@
 @keyframes loop-waveform-sweep { from { left: 0; } to { left: calc(100% - 2px); } }
 @keyframes loop-waveform-wait { from { opacity: .3; } to { opacity: 1; } }
 
-.loop-entry .loop-entry-facts { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.loop-entry .loop-entry-facts { grid-row: 2; display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
 .loop-entry .loop-entry-fact {
   display: inline-block; max-width: 100%; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   border: 1px dashed var(--line); border-radius: var(--radius-xs); color: var(--text-secondary);
@@ -210,3 +209,13 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, .18); font-size: var(--font-xs);
 }
 .loop-drag-ghost svg { width: 12px; height: 12px; color: var(--accent); flex: none; }
+
+.loop-entry .loop-waveform.is-playing { height: 25px; }
+.loop-quick-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; }
+.loop-quick-filters > :is(button, select) {
+  min-height: 22px; max-width: 100%; width: auto; border: 1px solid var(--line); border-radius: 999px;
+  padding: 2px 7px; background: var(--surface-1); color: var(--text-primary); font-size: var(--font-2xs);
+}
+.loop-quick-filters > [aria-pressed="true"], .loop-quick-filters > select.is-active { background: var(--accent-soft); border-color: var(--selected-border); }
+
+.loop-waveform-duration { position: absolute; inset: 0 0 0 auto; padding-inline: 4px; display: grid; align-items: center; background: var(--surface-0); color: var(--text-secondary); font-size: var(--font-2xs); font-variant-numeric: tabular-nums; }

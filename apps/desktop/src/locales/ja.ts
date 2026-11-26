@@ -1930,4 +1930,12 @@ export const ja: Record<MessageKey, string> = {
   "chords.mode.blues": "ブルース",
   "chords.mode.whole_tone": "全音音階",
   "chords.mode.chromatic": "クロマチック",
+  "loopE.position": "{bar}小節目",
+  "loopE.bars": "{count}小節",
+  "loopE.newTrack": "新しい音声トラック",
+  "loopE.nearBpm": "曲に近いBPM",
+  "loopE.songKey": "曲のキー",
+  "loopE.candidate": "{genre}（候補）",
+  "loopE.seconds": "{seconds}秒",
+
 };

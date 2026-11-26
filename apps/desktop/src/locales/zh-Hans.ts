@@ -1892,4 +1892,12 @@ export const zhHans: Record<MessageKey, string> = {
   "chords.mode.blues": "布鲁斯",
   "chords.mode.whole_tone": "全音阶",
   "chords.mode.chromatic": "半音阶",
+  "loopE.position": "第 {bar} 小节",
+  "loopE.bars": "{count} 小节",
+  "loopE.newTrack": "新建音频轨道",
+  "loopE.nearBpm": "接近歌曲速度",
+  "loopE.songKey": "歌曲调性",
+  "loopE.candidate": "{genre}（候选）",
+  "loopE.seconds": "{seconds} 秒",
+
 };

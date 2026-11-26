@@ -33,7 +33,7 @@ test("musical filters browse empty text and show uncertain candidates", async ({
   await page.getByRole("group", { name: "Type" }).getByRole("button", { name: "Loop", exact: true }).click();
   // Only known facts are listed; DSP estimates keep their "?" and an unknown key is omitted.
   await expect(page.locator(".loop-entry-fact")).toHaveText(["120 BPM?", "Loop?"]);
-  expect(await page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop" } });
+  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop" } });
   await page.getByLabel("Key tonic", { exact: true }).selectOption("0");
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop", key_tonic: 0 } });
   await expect(page.locator(".loop-entry-facts")).toHaveCSS("flex-wrap", "wrap");
@@ -72,7 +72,7 @@ test("acoustic candidate filters disclose source and never display probabilities
   await expect(page.locator(".loop-filter-hint")).toHaveAttribute("title", /audio-embedding/);
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { genre: "jazz" } });
   const sound = page.locator(".loop-entry-fact.is-sound");
-  await expect(sound).toHaveText("Jazz · Calm");
+  await expect(sound).toHaveText("Jazz (candidate) · Calm (candidate)");
   await expect(sound).not.toContainText("%");
   await expect(sound).not.toHaveClass(/is-stated/);
   await expect(sound).toHaveAttribute("title", /similarity 0.618.*uncalibrated/);
@@ -148,6 +148,7 @@ async function installDeferredFolderAddFixture(page: Page) {
         return { queued: true, indexing: false };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         queries.push(String(args?.query ?? ""));
         if (searchCalls === 1) {
@@ -210,6 +211,7 @@ test("semantic search shows local loop matches and a safe retry notice when embe
         return { indexing: false, total: 1, embedded: 0, last_error: "not_available: private worker detail", retry_pending: true, retry_after_seconds: 300 };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         // The backend still returns lexical (name/path/tag) matches when the embedder is down.
         return {
@@ -263,6 +265,7 @@ test("semantic Browser search keeps polling an available index until new loops a
     };
     internals.invoke = async (command, args) => {
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         Object.assign(window, { __loopSearchCalls: searchCalls });
         return searchCalls === 1
@@ -316,6 +319,7 @@ test("semantic search runs while the index is still building and reruns for loop
           : { indexing: true, total: 10, embedded: 8, last_error: null, retry_pending: false, retry_after_seconds: null };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         // Record whether the index was still building when this search was issued.
         searchIndexingFlags.push(!indexDone);
@@ -380,6 +384,7 @@ test("search response retry_pending keeps showing cached matches and reruns the 
         return { indexing: false, total: 8, embedded: 8, last_error: null, retry_pending: false, retry_after_seconds: null };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         return searchCalls === 1
           ? { results: [temporaryResult], semantic_available: true, index: { indexing: false, retry_pending: true, retry_after_seconds: 1 } }
@@ -460,6 +465,7 @@ test("adding a loop folder refreshes an already completed Browser query", async 
       if (command === "get_loop_library_index_status") return { indexing: false, total: 2, embedded: 2, last_error: null, retry_pending: false };
       if (command === "list_loop_library") return [addedEntry];
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         queries.push(String(args?.query ?? ""));
         return { results: [queries.length === 1 ? oldResult : newResult], semantic_available: true, index: { indexing: false } };
       }
@@ -519,6 +525,7 @@ test("cancelled or duplicate folder add preserves the current semantic results",
         return [entry];
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         return { results: [semanticResult], semantic_available: true, index: { indexing: false, retry_pending: false } };
       }
@@ -633,6 +640,7 @@ test("adding a folder during an in-flight semantic search queues a fresh query b
         return { queued: true, indexing: false };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         queries.push(String(args?.query ?? ""));
         if (searchCalls === 1) {
@@ -798,6 +806,7 @@ test("semantic Browser search retries after the shared embedding worker reports 
         return { indexing: false, total: 10, embedded: 8, last_error: null, retry_pending: false };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchCalls += 1;
         return searchCalls < 3
           ? { query: String(args?.query ?? ""), results: [], semantic_available: true, degrade_code: "busy", index: { indexing: false } }
@@ -850,6 +859,7 @@ test("a query typed during an in-flight search runs after it and supersedes its 
     };
     internals.invoke = async (command, args) => {
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         const query = String(args?.query ?? "");
         queries.push(query);
         if (query === "older query") {
@@ -894,6 +904,7 @@ test("reports a loop index capacity limit even when cached semantic search still
     const invoke = internals.invoke;
     internals.invoke = async (command, args) => {
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         return {
           query: String(args?.query ?? ""),
           results: [],
@@ -936,6 +947,7 @@ test("keeps retrieved semantic results visible when a background index refresh f
         };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         return {
           results: [{
             id: "cached-semantic-loop",
@@ -1007,6 +1019,7 @@ test("automatic loop index updates repeat the current Browser query as vectoriza
         };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         searchQueries.push(String(args?.query ?? ""));
         searchCount += 1;
         return {
@@ -1073,6 +1086,7 @@ test("removing a loop folder from Settings refreshes the current query", async (
         return { queued: true, indexing: true };
       }
       if (command === "search_loop_library") {
+        if (args?.query === "" && args?.filters === undefined) return { results: [] };
         queries.push(String(args?.query ?? ""));
         return { results: [result], semantic_available: true, index: { indexing: false } };
       }

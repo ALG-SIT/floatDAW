@@ -120,7 +120,7 @@ export function loopFacts(t: Translate, metadata?: MusicalMetadata, acoustic?: A
       ...acoustic.genre.slice(0, 1).map(c => candidateLabel(t, "genre", c.label)),
       ...acoustic.mood.slice(0, 1).map(c => candidateLabel(t, "mood", c.label)),
     ];
-    if (best.length) facts.push({ kind: "sound", text: best.join(" · "), stated: false, title: acousticDetail(t, acoustic) });
+    if (best.length) facts.push({ kind: "sound", text: best.map(genre => t("loopE.candidate", { genre })).join(" · "), stated: false, title: acousticDetail(t, acoustic) });
   }
   return facts;
 }

@@ -1891,4 +1891,12 @@ export const vi: Record<MessageKey, string> = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "toàn cung",
   "chords.mode.chromatic": "bán cung",
+  "loopE.position": "Ô nhịp {bar}",
+  "loopE.bars": "{count} ô nhịp",
+  "loopE.newTrack": "Rãnh âm thanh mới",
+  "loopE.nearBpm": "BPM gần với bài hát",
+  "loopE.songKey": "Giọng của bài hát",
+  "loopE.candidate": "{genre} (gợi ý)",
+  "loopE.seconds": "{seconds} giây",
+
 };

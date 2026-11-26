@@ -1892,4 +1892,12 @@ export const tr: Record<MessageKey, string> = {
   "chords.mode.blues": "blues",
   "chords.mode.whole_tone": "tam ses",
   "chords.mode.chromatic": "kromatik",
+  "loopE.position": "{bar}. ölçü",
+  "loopE.bars": "{count} ölçü",
+  "loopE.newTrack": "Yeni ses kanalı",
+  "loopE.nearBpm": "Şarkının BPM değerine yakın",
+  "loopE.songKey": "Şarkının tonalitesi",
+  "loopE.candidate": "{genre} (aday)",
+  "loopE.seconds": "{seconds} sn.",
+
 };
