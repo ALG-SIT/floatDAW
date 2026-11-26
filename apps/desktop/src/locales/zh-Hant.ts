@@ -679,6 +679,10 @@ export const zhHant: Record<MessageKey, string> = {
   "http.newTokenTitle": "新的 Bearer 權杖（只顯示一次）",
   "http.btnRevoke": "撤銷",
 
+  "inspC.channel": "通道",
+  "inspC.io": "輸入輸出",
+  "inspC.inputWhenArmed": "僅在錄音待命時可選擇輸入",
+  "inspC.velocityRange": "力度範圍",
   "history.title": "歷史記錄",
   "history.subtitle": "使用者與 AI",
   "history.changesCount": "{count} 項變更",

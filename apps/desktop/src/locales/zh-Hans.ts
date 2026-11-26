@@ -679,6 +679,10 @@ export const zhHans: Record<MessageKey, string> = {
   "http.newTokenTitle": "新的 Bearer 令牌（仅显示一次）",
   "http.btnRevoke": "撤销",
 
+  "inspC.channel": "通道",
+  "inspC.io": "输入输出",
+  "inspC.inputWhenArmed": "仅在录音待命时可选择输入",
+  "inspC.velocityRange": "力度范围",
   "history.title": "历史记录",
   "history.subtitle": "用户与 AI",
   "history.changesCount": "{count} 项更改",

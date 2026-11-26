@@ -679,6 +679,10 @@ export const vi: Record<MessageKey, string> = {
   "http.newTokenTitle": "Bearer token mới (chỉ hiển thị một lần)",
   "http.btnRevoke": "Thu hồi",
 
+  "inspC.channel": "Kênh",
+  "inspC.io": "Vào/ra",
+  "inspC.inputWhenArmed": "Chỉ chọn đầu vào khi sẵn sàng thu",
+  "inspC.velocityRange": "Dải lực nhấn",
   "history.title": "Lịch sử",
   "history.subtitle": "Người dùng và AI",
   "history.changesCount": "{count} thay đổi",

@@ -148,52 +148,42 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
   await expect(lastStrip.locator(".strip-name")).toHaveText("Master");
 });
 
-test("Inspector keeps plugin, routing, output, channel controls and identity in vertical order", async ({ page }) => {
+test("Inspector keeps identity above the tabs and separates the fader from its meter", async ({ page }) => {
   await installTauriFixture(page, { tracks: layoutTracks });
   await page.goto("/");
-  await page.getByRole("tab", { name: "Mixer", exact: true }).click();
-  await page.locator(".mixer-strips .channel-strip").nth(2).getByRole("button", { name: "Six effects", exact: true }).click();
-  await expect(page.locator(".mixer-strips .channel-strip").nth(2)).toHaveClass(/selected/);
-
-  const browser = page.locator(".browser-pane");
-  if (!(await browser.isVisible())) await page.getByRole("button", { name: "Browser", exact: true }).click();
-  await browser.getByRole("tab", { name: "Inspector", exact: true }).click();
-
-  const inspector = page.locator("#browser-panel-inspector .ci-track-panel");
-  await expect(inspector).toBeVisible();
+  await page.locator(".track-header-title").getByText("Six effects", { exact: true }).click();
+  const inspector = page.getByTestId("ci-track-panel");
+  const channel = inspector.getByRole("tab", { name: "Channel", exact: true });
+  await expect(channel).toHaveAttribute("aria-selected", "true");
+  const name = inspector.getByTestId("ci-track-name");
+  await expect(name).toHaveValue("Six effects");
+  expect((await name.boundingBox())!.y).toBeLessThan((await channel.boundingBox())!.y);
+  await page.evaluate(async (id) => {
+    // @ts-expect-error Vite root import in the actual browser.
+    const meter = await import("/src/meteringStore.ts");
+    meter.updateMetering({ tracks: { [id]: [0.5, 0.4] } });
+  }, layoutTracks[2].track_id);
+  const slider = inspector.locator(".fader-travel");
+  for (const [key, value] of [["End", "6"], ["Home", "-90"], ["0", "0"]]) {
+    if (key === "0") await slider.click({ modifiers: ["Alt"] });
+    else { await slider.focus(); await page.keyboard.down(key); }
+    await expect(slider).toHaveAttribute("aria-valuenow", value);
+    const thumb = (await slider.locator("span").boundingBox())!;
+    const meter = (await inspector.locator(".peak-meter.vertical").boundingBox())!;
+    expect(meter.x - thumb.x - thumb.width).toBeGreaterThanOrEqual(4);
+    if (key !== "0") await page.keyboard.up(key);
+  }
+  await channel.press("ArrowRight");
   await expect(inspector.locator(".ci-device-section .device-chain-item")).toHaveCount(6);
-  const selectors = [
-    ".ci-device-section",
-    ".ci-routing-controls",
-    ".ci-output-route",
-    ".ci-channel-control-wrap .knob-control",
-    ".ci-channel-control-wrap .fader-readout-above",
-    ".ci-channel-control-wrap .fader-travel",
-    ".ci-channel-control-wrap .channel-buttons",
-    ".ci-track-header",
-  ];
-  let previousBottom = -Infinity;
-  for (const selector of selectors) {
-    const box = await inspector.locator(selector).boundingBox();
-    expect(box, `${selector} should exist in the selected-track Inspector`).not.toBeNull();
-    expect(box!.y).toBeGreaterThanOrEqual(previousBottom - 1);
-    previousBottom = box!.y + box!.height;
-  }
-  await expect(inspector.locator(".ci-track-name-input")).toHaveValue("Six effects");
-
-  await page.locator(".mixer-strips .channel-strip.master-strip").getByRole("button", { name: "Master", exact: true }).click();
-  await expect(page.locator(".mixer-strips .channel-strip.master-strip")).toHaveClass(/selected/);
-  await expect(inspector.locator(".ci-track-name-input")).toHaveValue("Master");
-  await expect(inspector.locator(".ci-device-section")).toBeVisible();
-  await expect(inspector.locator(".ci-output-route")).toContainText("Stereo");
-  const masterOrder = [".ci-device-section", ".ci-output-route", ".ci-channel-control-wrap .knob-control", ".ci-channel-control-wrap .fader-travel", ".ci-channel-control-wrap .channel-buttons", ".ci-track-header"];
-  let masterBottom = -Infinity;
-  for (const selector of masterOrder) {
-    const box = await inspector.locator(selector).boundingBox();
-    expect(box, `${selector} should exist in the Master Inspector`).not.toBeNull();
-    expect(box!.y).toBeGreaterThanOrEqual(masterBottom - 1);
-    masterBottom = box!.y + box!.height;
-  }
+  await page.reload();
+  await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+  await page.locator(".mixer-strips").getByRole("button", { name: "Six effects", exact: true }).click();
+  await expect(inspector.getByRole("tab", { name: "Inserts" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+  await page.locator(".master-strip").getByRole("button", { name: "Master", exact: true }).click();
+  await expect(name).toHaveValue("Master");
+  await expect(inspector.getByTestId("ci-track-output")).toContainText("Stereo");
+  await expect(inspector.getByRole("tab", { name: "Sends" })).toHaveCount(0);
 });
 
 test("Mixer fader extends when the dock is resized taller than its short-dock baseline", async ({ page }) => {
@@ -233,6 +223,7 @@ test("Mixer power buttons stay within their insert row in both enabled and bypas
     await expect(button).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   }
   await page.locator(".track-header-title").getByText("Power bounds", { exact: true }).click();
+  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
   const inspectorRows = page.locator(".ci-device-section .plugin-insert-row");
   await expect(inspectorRows).toHaveCount(2);
   const styleOf = (element: Element) => {
@@ -260,6 +251,7 @@ test("dynamics inserts keep the same row height as other plugins", async ({ page
     await expect(row.locator(".dynamics-gr-meter")).toHaveCount(0);
   }
   await page.locator(".track-header-title").getByText("Dynamics", { exact: true }).click();
+  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
   const inspectorRows = page.locator(".ci-device-section .plugin-insert-row");
   await expect(inspectorRows).toHaveCount(4);
   for (const row of await inspectorRows.all()) expect((await row.boundingBox())!.height).toBe(20);

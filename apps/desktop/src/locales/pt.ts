@@ -675,6 +675,10 @@ export const pt: Record<MessageKey, string> = {
   "http.newTokenTitle": "Novo token bearer (exibido uma única vez)",
   "http.btnRevoke": "Revogar",
 
+  "inspC.channel": "Canal",
+  "inspC.io": "E/S",
+  "inspC.inputWhenArmed": "Entrada disponível ao armar a faixa",
+  "inspC.velocityRange": "Faixa de velocidade",
   "history.title": "Histórico",
   "history.subtitle": "Usuário e IA",
   "history.changesCount": "{count} alterações",

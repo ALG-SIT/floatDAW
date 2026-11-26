@@ -4442,11 +4442,22 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <div id="browser-panel-inspector" role="tabpanel" aria-labelledby="browser-tab-inspector"><ContextInspector
             selection={(
               selectedTrack
-                ? { kind: "track", track: selectedTrack }
+                ? selectedClip?.track.track_id === selectedTrack.track_id
+                  ? { kind: "clip", ...selectedClip }
+                  : { kind: "track", track: selectedTrack }
                 : { kind: "none" }
             ) satisfies InspectorSelection}
             sampleRate={ui.project.sample_rate}
             outputLabel={selectedTrack ? outputLabel(selectedTrack) : undefined}
+            trackColor={selectedTrack ? resolveTrackColor(selectedTrack.track_id, trackColors) : undefined}
+            recording={selectedTrack && (selectedTrack.kind === "audio" || selectedTrack.kind === "midi") ? {
+              armed: ui.project.recording.armed_track === selectedTrack.track_id,
+              disabled: ui.project.recording.recording || recordingTakePending || isCaptureActive,
+              inputSource: ui.project.recording.input_source,
+              inputDevices: inputDevices.filter(device => device.id.startsWith("midir:") === (selectedTrack.kind === "midi")),
+              onArm: () => void run(() => armTrack(selectedTrack), false),
+              onInput: source => void run(() => armTrack(selectedTrack, source), false),
+            } : undefined}
             busy={ui.busy}
             onApplyBatch={(batch) => {
               const command = batch.commands.length === 1 ? batch.commands[0] : undefined;

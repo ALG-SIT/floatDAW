@@ -665,6 +665,10 @@ export const tr: Record<MessageKey, string> = {
   "http.newTokenTitle": "Yeni bearer belirteci (yalnızca bir kez gösterilir)",
   "http.btnRevoke": "İptal et",
 
+  "inspC.channel": "Kanal",
+  "inspC.io": "G/Ç",
+  "inspC.inputWhenArmed": "Giriş yalnızca kayıt hazırken seçilir",
+  "inspC.velocityRange": "Tuş vuruşu aralığı",
   "history.title": "Geçmiş",
   "history.subtitle": "Kullanıcı ve yapay zekâ",
   "history.changesCount": "{count} değişiklik",

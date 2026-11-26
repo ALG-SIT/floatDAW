@@ -13,38 +13,37 @@
 .ci-track-name-input:hover:not(:disabled),
 .ci-track-name-input:focus { border-color: var(--line); background: var(--surface-2); outline: none; }
 .ci-track-name-input:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint) 30%, transparent); }
-.ci-track-panel > .ci-track-header { min-width: 0; padding: 8px 0 0; border-top: 1px solid var(--line-soft); border-bottom: 0; }
-.ci-device-section { min-width: 0; }
-.ci-routing-controls { min-width: 0; border-top: 1px solid var(--line-soft); padding-top: 8px; }
-.ci-output-route { display: flex; justify-content: space-between; gap: 8px; min-width: 0; padding: 7px 2px; border-bottom: 1px solid var(--line-soft); color: var(--text-secondary); font-size: var(--font-xs); }
-.ci-output-route strong { overflow: hidden; color: var(--text-primary); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.ci-channel-control-wrap { container-type: inline-size; box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--line-soft); border-radius: var(--radius-md); background: var(--surface-1); }
-.ci-channel-control-labels { display: none; }
-.ci-channel-control-wrap .track-channel-controls-inspector {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto auto;
-  gap: 8px;
-  min-width: 0;
-}
-.ci-channel-control-wrap .track-channel-controls-inspector > .knob-control { grid-column: 1; grid-row: 1; justify-self: center; }
-.ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader { grid-column: 1; grid-row: 2; display: flex; justify-content: center; gap: 10px; width: 100%; height: 160px; min-width: 0; }
-.ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader > .fader-readout-first { display: grid; grid-template-columns: 20px 24px; grid-template-rows: 20px minmax(0, 1fr); flex: 0 0 44px; width: 44px; height: 160px; min-height: 0; }
-.ci-channel-control-wrap .track-channel-controls-inspector .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
-.ci-channel-control-wrap .track-channel-controls-inspector .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
-.ci-channel-control-wrap .track-channel-controls-inspector .fader-travel { grid-column: 2; grid-row: 2; min-width: 10px; margin: 4px 7px; }
-.ci-channel-control-wrap .track-channel-controls-inspector .fader-value,
-.ci-channel-control-wrap .track-channel-controls-inspector .fader-value-input { grid-column: 1 / -1; grid-row: 1; width: 100%; height: 20px; min-height: 20px; box-sizing: border-box; padding: 0; text-align: center; font-size: var(--font-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ci-channel-control-wrap .track-channel-controls-inspector .peak-meter.vertical { flex: 0 0 16px; width: 16px; height: auto; min-height: 0; align-self: stretch; margin: 24px 0 4px; }
-.ci-channel-control-wrap .track-channel-controls-inspector > .channel-buttons { grid-column: 1; grid-row: 3; display: flex; justify-content: center; gap: 8px; min-width: 0; }
-.ci-channel-control-wrap .track-channel-controls-inspector > .channel-buttons > button { flex: 1 1 0; min-width: 0; min-height: 30px; }
-.ci-device-section,
-.ci-routing-controls { border-top: 1px solid var(--line-soft); padding-top: 8px; }
-.ci-routing-controls > summary,
+.ci-track-panel > .ci-track-header { min-width: 0; padding: 0; border: 0; }
+.ci-track-color { width: 8px; height: 31px; flex: none; border-radius: 4px; background: var(--mint); }
+.ci-track-identity { display: grid; min-width: 0; flex: 1; }
+.ci-track-identity small { padding-inline: 5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ci-clip-summary { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+.ci-tabs { display: flex; gap: 2px; flex-wrap: wrap; padding: 2px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.ci-tabs > button { flex: 1 0 auto; border: 1px solid transparent; background: transparent; color: var(--text-secondary); border-radius: var(--radius-xs); min-height: 27px; padding: 2px 4px; font-size: var(--font-2xs); cursor: pointer; }
+.ci-tabs > button[aria-selected="true"] { border-color: var(--line-soft); color: var(--text-primary); background: var(--surface-0); font-weight: 650; }
+.ci-device-section, .ci-routing-controls, .ci-tab-panel { min-width: 0; }
+.ci-output-route, .ci-bend-range { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 7px 0; color: var(--text-secondary); font-size: var(--font-xs); }
+.ci-output-route strong, .ci-output-route select { min-width: 0; overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
+.ci-bend-range { border-top: 1px solid var(--line-soft); margin-top: 8px; }
+.ci-bend-range select { margin-inline-start: auto; }
+.ci-channel-control-wrap .track-channel-controls-inspector { display: flex; align-items: center; justify-content: center; gap: clamp(3px, 2cqi, 12px); min-width: 0; }
+.ci-channel-control-wrap { container-type: inline-size; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .knob-control { min-width: 36px; flex: 0 1 auto; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader { display: flex; flex: 0 0 auto; gap: 4px; width: auto; height: 168px; }
+.ci-channel-control-wrap .knob-body { width: 36px; height: 36px; }
+.ci-channel-control-wrap .record-arm { color: var(--danger); }
+.ci-channel-control-wrap .record-arm.active { color: var(--on-strong); background: var(--record-active-bg); }
+.ci-channel-control-wrap .fader-readout-first { --ci-thumb: 24px; display: grid; grid-template-columns: 18px var(--ci-thumb); grid-template-rows: 20px minmax(0, 1fr); height: 100%; }
+.ci-channel-control-wrap .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
+.ci-channel-control-wrap .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
+.ci-channel-control-wrap .fader-travel { grid-column: 2; grid-row: 2; width: 8px; justify-self: center; margin: 4px 0; }
+.ci-channel-control-wrap .fader-travel span { box-sizing: border-box; width: var(--ci-thumb); left: 50%; translate: -50% 0; }
+.ci-channel-control-wrap .fader-value, .ci-channel-control-wrap .fader-value-input { width: 100%; height: 20px; min-height: 20px; box-sizing: border-box; padding: 0; text-align: center; font-size: var(--font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ci-channel-control-wrap .track-channel-controls-inspector .peak-meter.vertical { flex: 0 0 12px; width: 12px; height: auto; min-height: 0; align-self: stretch; margin: 24px 0 4px; }
+.ci-channel-control-wrap .track-channel-controls-inspector > .channel-buttons { display: flex; flex: 0 0 auto; flex-direction: column; gap: 4px; }
+.ci-channel-control-wrap .track-channel-controls-inspector .channel-buttons > button { width: 24px; min-width: 0; min-height: 22px; padding: 0; }
 .ci-plugin-parameters-section > summary { padding: 6px 2px; color: var(--text-secondary); font-size: var(--font-xs); font-weight: 600; cursor: pointer; }
-.ci-routing-controls[open] > summary,
 .ci-plugin-parameters-section[open] > summary { margin-bottom: 6px; border-bottom: 1px solid var(--line-soft); }
-.ci-routing-controls .device-sends-panel > .sends-header { display: none; }
 .ci-section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .ci-section-heading h4 { margin: 0; color: var(--text-primary); font-size: var(--font-sm); font-weight: 650; }
 .ci-section-heading > span { color: var(--text-secondary); font-size: var(--font-2xs); }
@@ -77,8 +76,3 @@
 .ci-plugin-parameter-details .knob-value { min-height: 17px; font-size: var(--font-2xs); }
 .ci-track-panel .device-card-top { flex-wrap: nowrap; }
 .ci-track-panel .device-card-actions { min-width: 0; }
-@container (max-width: 220px) {
-  .ci-channel-control-wrap .track-channel-controls-inspector { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; gap: 7px; }
-  .ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader { height: 150px; }
-  .ci-channel-control-wrap .track-channel-controls-inspector > .channel-fader > .fader-readout-first { height: 150px; }
-}

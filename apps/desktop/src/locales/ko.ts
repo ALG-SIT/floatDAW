@@ -699,6 +699,10 @@ export const ko: Record<MessageKey, string> = {
   "http.btnRevoke": "취소",
 
   // History
+  "inspC.channel": "채널",
+  "inspC.io": "입출력",
+  "inspC.inputWhenArmed": "녹음 대기 중에만 입력 사용 가능",
+  "inspC.velocityRange": "벨로시티 범위",
   "history.title": "기록",
   "history.subtitle": "사용자 및 AI",
   "history.changesCount": "{count}개 변경됨",

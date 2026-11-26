@@ -679,6 +679,10 @@ export const fr: Record<MessageKey, string> = {
   "http.newTokenTitle": "Nouveau jeton bearer (affiché une seule fois)",
   "http.btnRevoke": "Révoquer",
 
+  "inspC.channel": "Canal",
+  "inspC.io": "E/S",
+  "inspC.inputWhenArmed": "Entrée disponible si la piste est armée",
+  "inspC.velocityRange": "Plage de vélocité",
   "history.title": "Historique",
   "history.subtitle": "Utilisateur et IA",
   "history.changesCount": "{count} modifications",

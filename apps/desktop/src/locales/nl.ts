@@ -685,6 +685,10 @@ export const nl: Record<MessageKey, string> = {
   "http.newTokenTitle": "Nieuw bearer-token (eenmalig getoond)",
   "http.btnRevoke": "Intrekken",
 
+  "inspC.channel": "Kanaal",
+  "inspC.io": "In/uit",
+  "inspC.inputWhenArmed": "Ingang beschikbaar bij opnamegereedheid",
+  "inspC.velocityRange": "Aanslagbereik",
   "history.title": "Geschiedenis",
   "history.subtitle": "Gebruiker en AI",
   "history.changesCount": "{count} wijzigingen",

@@ -685,6 +685,10 @@ export const nb: Record<MessageKey, string> = {
   "http.newTokenTitle": "Nytt bearer-token (vises bare én gang)",
   "http.btnRevoke": "Tilbakekall",
 
+  "inspC.channel": "Kanal",
+  "inspC.io": "Inn/ut",
+  "inspC.inputWhenArmed": "Inngang tilgjengelig når sporet er opptaksklart",
+  "inspC.velocityRange": "Anslagsområde",
   "history.title": "Historikk",
   "history.subtitle": "Bruker og AI",
   "history.changesCount": "{count} endringer",

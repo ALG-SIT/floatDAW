@@ -843,6 +843,10 @@ export const en = {
   "http.btnRevoke": "Revoke",
 
   // History
+  "inspC.channel": "Channel",
+  "inspC.io": "I/O",
+  "inspC.inputWhenArmed": "Input available when armed",
+  "inspC.velocityRange": "Velocity range",
   "history.title": "History",
   "history.subtitle": "User and AI",
   "history.changesCount": "{count} changes",
