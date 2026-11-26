@@ -72,6 +72,9 @@
 
 .device-frame .device-drums > .device-stage { flex: 1 1 0; min-height: 56px; }
 .device-frame .device-drums .device-screen-caption { display: none; }
+/* The short level stage only shows the bars; names and pans live in the strips below, so the squeezed SVG text never smears. */
+.device-frame .device-drums .device-drums-label,
+.device-frame .device-drums .device-drums-pan { display: none; }
 .drum-deck { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)) 60px; gap: 4px; }
 .drum-strip { display: flex; flex-direction: column; align-items: stretch; gap: 5px; padding: 5px 3px; min-width: 0; border: 1px solid var(--line-soft); border-radius: 8px; }
 .drum-strip.selected { background: var(--surface-1); border-color: var(--line); }
