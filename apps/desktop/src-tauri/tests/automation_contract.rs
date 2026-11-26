@@ -393,8 +393,15 @@ fn sdk_instrument_rpc_rejects_second_instrument_but_allows_effect_and_product_na
         .unwrap();
         assert_eq!(editor["name"], synth.name);
         assert!(!editor["name"].as_str().unwrap().contains(['/', '\\']));
-        dispatch(ctx, "undo", &json!({"approve":true})).unwrap();
-        dispatch(ctx, "redo", &json!({"approve":true})).unwrap();
+        for method in ["undo", "redo"] {
+            let revision = facade.revision().unwrap();
+            dispatch(
+                ctx,
+                method,
+                &json!({"approve":true,"base_revision":revision}),
+            )
+            .unwrap();
+        }
         let rejected = dispatch(
             ctx,
             "apply_batch",
@@ -1355,9 +1362,9 @@ fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
         assert_eq!(commit.revision, revision + 1);
         assert_eq!(commit.action.action_id.as_str(), "command.duplicate_tracks");
         assert_eq!(facade.query_state().unwrap().tracks.len(), count + 2);
-        dispatch(ctx, "undo", &json!({"approve":true})).unwrap();
+        dispatch(ctx, "undo", &json!({})).unwrap();
         assert_eq!(facade.query_state().unwrap().tracks.len(), count);
-        dispatch(ctx, "redo", &json!({"approve":true})).unwrap();
+        dispatch(ctx, "redo", &json!({})).unwrap();
         assert_eq!(facade.query_state().unwrap().tracks.len(), count + 2);
         let description = dispatch(ctx, "describe", &json!({})).unwrap();
         assert_eq!(
