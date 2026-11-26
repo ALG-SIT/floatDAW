@@ -555,19 +555,26 @@ impl Run<'_> {
         let api = Arc::clone(&self.api);
         let bounded_read = matches!(method, "get_import_status" | "get_export_status");
         let method = method.to_owned();
-        let worker = tokio::task::spawn_blocking(move || api.agent_call(&method, params));
-        let result = if bounded_read {
-            match tokio::time::timeout(Duration::from_secs(5), worker).await {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(float_tools::ToolError::new(
-                        float_tools::ToolErrorCode::Internal,
-                        "Partner status read timed out",
-                    ));
-                }
-            }
+        let result = if method == "render_visual" {
+            crate::agent_visual::run(self.cancellation.clone(), move |flag| {
+                api.agent_call_with_visual_cancellation(&method, params, flag)
+            })
+            .await
         } else {
-            worker.await
+            let worker = tokio::task::spawn_blocking(move || api.agent_call(&method, params));
+            if bounded_read {
+                match tokio::time::timeout(Duration::from_secs(5), worker).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(float_tools::ToolError::new(
+                            float_tools::ToolErrorCode::Internal,
+                            "Partner status read timed out",
+                        ));
+                    }
+                }
+            } else {
+                worker.await
+            }
         };
         result.unwrap_or_else(|_| {
             Err(float_tools::ToolError::new(

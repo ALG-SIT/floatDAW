@@ -10,6 +10,10 @@ use image::{ImageEncoder, Rgb, RgbImage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const WIDTH: u32 = 960;
 const LANE_HEIGHT: u32 = 56;
@@ -98,6 +102,18 @@ impl ToolApi {
         track_id: Option<TrackId>,
         range: Option<SampleRange>,
     ) -> ToolResult<VisualResult> {
+        self.render_visual_with_cancellation(kind, track_id, range, Arc::default())
+    }
+
+    pub(crate) fn render_visual_with_cancellation(
+        &self,
+        kind: VisualKind,
+        track_id: Option<TrackId>,
+        range: Option<SampleRange>,
+        cancelled: Arc<AtomicBool>,
+    ) -> ToolResult<VisualResult> {
+        let check = || check_cancelled(&cancelled);
+        check()?;
         let (snapshot, renderer) = self
             .service
             .offline_snapshot()
@@ -157,7 +173,9 @@ impl ToolApi {
                 _ => *target,
             })
             .collect::<Vec<_>>();
-        let renderer = renderer.with_preroll_start(processing_start);
+        let renderer = renderer
+            .with_preroll_start(processing_start)
+            .with_cancellation(Arc::clone(&cancelled));
         let sample_count = range.end_sample - range.start_sample;
         let (width_cap, height) = match kind {
             VisualKind::Stems => (WIDTH, HEADER + shown_lanes as u32 * LANE_HEIGHT),
@@ -168,6 +186,7 @@ impl ToolApi {
         let stems = matches!(kind, VisualKind::Stems);
         let timeline_before = stems.then(|| timeline(&mut png, project, range, false));
         let render_lane = |index, &target: &AnalysisTarget| {
+            check()?;
             let stripe_y = if stems {
                 HEADER + index as u32 * LANE_HEIGHT
             } else {
@@ -176,8 +195,10 @@ impl ToolApi {
             let stripe_height = if stems { LANE_HEIGHT } else { height };
             let mut stripe =
                 image::imageops::crop_imm(&png, 0, stripe_y, width, stripe_height).to_image();
-            let (render, _, scope, mut fidelity) =
-                self.render_analysis_target(&snapshot, target, range, Some(&renderer))?;
+            let render =
+                self.render_analysis_target(&snapshot, target, range, Some(&renderer), stems);
+            check()?;
+            let (render, _, scope, mut fidelity) = render?;
             if processing_start > 0 {
                 let warning = super::PreviewWarning {
                     code: "bounded_preroll".into(),
@@ -210,20 +231,19 @@ impl ToolApi {
             };
             let (peak, rms) = match kind {
                 VisualKind::Stems => {
-                    let result = waveform(&mut stripe, 0, &render.samples);
+                    let result = waveform(&mut stripe, 0, &render.samples, &cancelled)?;
                     let prefix: String = name
                         .as_deref()
                         .unwrap_or_default()
                         .chars()
                         .take(8)
-                        .take_while(char::is_ascii)
                         .collect();
                     label(&mut stripe, 3, 3, &format!("{number} {prefix}"));
                     result
                 }
                 VisualKind::Spectrogram => {
-                    spectrogram(&mut stripe, &render.samples, render.sample_rate);
-                    levels(&render.samples)
+                    spectrogram(&mut stripe, &render.samples, render.sample_rate, &cancelled)?;
+                    levels(&render.samples, &cancelled)?
                 }
             };
             let summary = json!({"target":target,"name":name,"render_scope":scope,"fidelity":fidelity,
@@ -239,17 +259,19 @@ impl ToolApi {
             offline_batch::ordered_map(
                 &targets_shown,
                 offline_batch::worker_limit(shown_lanes),
-                &std::sync::atomic::AtomicBool::new(false),
+                &cancelled,
                 render_lane,
             )
             .map_err(|error| match error {
                 BatchError::Failed(error) => error,
-                BatchError::Cancelled | BatchError::WorkerUnavailable => ToolError::new(
+                BatchError::Cancelled => cancelled_error(),
+                BatchError::WorkerUnavailable => ToolError::new(
                     ToolErrorCode::Internal,
                     "Offline visualization worker unavailable.",
                 ),
             })?
         };
+        check()?;
         let mut lanes = Vec::with_capacity(shown_lanes);
         for (y, stripe, summary) in rendered {
             image::imageops::replace(&mut png, &stripe, 0, i64::from(y));
@@ -270,6 +292,7 @@ impl ToolApi {
                     "Could not encode the visualization.",
                 )
             })?;
+        check()?;
         let scale = match kind {
             VisualKind::Stems => {
                 json!({"amplitude_full_scale":1.0,"lane_height_pixels":LANE_HEIGHT,
@@ -303,6 +326,39 @@ impl ToolApi {
             },
         })
     }
+}
+
+/// `project` has already been soloed by the shared analysis path. Only drop
+/// unrelated sources that cannot contribute signal or change master PDC.
+pub(super) fn compact_isolated_source(project: &mut Project, selected: TrackId) {
+    if !project.mixer().sends().is_empty() || !project.track_groups().is_empty() {
+        return;
+    }
+    let retained =
+        |track: &float_core::Track| track.id() == selected || track.kind() == TrackKind::Master;
+    if project
+        .tracks()
+        .iter()
+        .filter(|track| !retained(track))
+        .all(|track| {
+            matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
+                && !track.solo()
+                && track.chain().is_empty()
+        })
+    {
+        project.tracks_mut().retain(retained);
+    }
+}
+
+fn cancelled_error() -> ToolError {
+    ToolError::new(ToolErrorCode::Internal, "Visualization cancelled.")
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> ToolResult<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(cancelled_error());
+    }
+    Ok(())
 }
 
 fn plan_render(
@@ -537,15 +593,22 @@ fn label(img: &mut RgbImage, x: u32, y: u32, text: &str) {
         [5, 5, 2, 2, 2],
         [7, 1, 2, 4, 7],
     ];
-    for (index, byte) in text.bytes().enumerate() {
+    for (index, glyph) in text.chars().enumerate() {
         let x = x + index as u32 * 8;
         if x + 6 > img.width() || y + 10 > img.height() {
             break;
         }
-        let rows = match byte.to_ascii_uppercase() {
-            b'0'..=b'9' => DIGITS[(byte - b'0') as usize],
-            upper @ b'A'..=b'Z' => UPPER[(upper - b'A') as usize],
-            _ => [0; 5],
+        let rows = match glyph.to_ascii_uppercase() {
+            n @ '0'..='9' => DIGITS[(n as u8 - b'0') as usize],
+            upper @ 'A'..='Z' => UPPER[(upper as u8 - b'A') as usize],
+            ' ' => [0; 5],
+            '&' => [2, 5, 2, 5, 3],
+            '-' => [0, 0, 7, 0, 0],
+            '_' => [0, 0, 0, 0, 7],
+            '.' => [0, 0, 0, 0, 2],
+            '(' => [1, 2, 2, 2, 1],
+            ')' => [4, 2, 2, 2, 4],
+            _ => [7, 1, 2, 0, 2], // ? fallback for unsupported glyphs
         };
         for (row, bits) in rows.into_iter().enumerate() {
             for col in 0..3 {
@@ -564,23 +627,31 @@ fn label(img: &mut RgbImage, x: u32, y: u32, text: &str) {
     }
 }
 
-fn levels(pcm: &[f32]) -> (f32, f64) {
-    let (peak, squares) = pcm
-        .iter()
-        .filter(|v| v.is_finite())
-        .fold((0.0_f32, 0.0), |(peak, squares), &v| {
-            (peak.max(v.abs()), squares + f64::from(v).powi(2))
-        });
-    (peak, (squares / pcm.len().max(1) as f64).sqrt())
+fn levels(pcm: &[f32], cancelled: &AtomicBool) -> ToolResult<(f32, f64)> {
+    let (mut peak, mut squares) = (0.0_f32, 0.0);
+    for chunk in pcm.chunks(8192) {
+        check_cancelled(cancelled)?;
+        for &v in chunk.iter().filter(|v| v.is_finite()) {
+            peak = peak.max(v.abs());
+            squares += f64::from(v).powi(2);
+        }
+    }
+    Ok((peak, (squares / pcm.len().max(1) as f64).sqrt()))
 }
 
-fn waveform(img: &mut RgbImage, top: u32, pcm: &[f32]) -> (f32, f64) {
+fn waveform(
+    img: &mut RgbImage,
+    top: u32,
+    pcm: &[f32],
+    cancelled: &AtomicBool,
+) -> ToolResult<(f32, f64)> {
     let center = top + LANE_HEIGHT / 2;
     let frames = pcm.len() / 2;
     let width = img.width() as usize;
     let mut peak = 0.0_f32;
     let mut squares = 0.0_f64;
     for x in 0..width {
+        check_cancelled(cancelled)?;
         let span = &pcm[(x * frames / width) * 2..((x + 1) * frames / width) * 2];
         let (lo, hi) = span.iter().copied().filter(|v| v.is_finite()).fold(
             (f32::INFINITY, f32::NEG_INFINITY),
@@ -603,7 +674,7 @@ fn waveform(img: &mut RgbImage, top: u32, pcm: &[f32]) -> (f32, f64) {
             img.put_pixel(x as u32, center, WAVE);
         }
     }
-    (peak, (squares / pcm.len().max(1) as f64).sqrt())
+    Ok((peak, (squares / pcm.len().max(1) as f64).sqrt()))
 }
 
 fn frequency_bounds(rate: u32) -> (f64, f64) {
@@ -611,7 +682,12 @@ fn frequency_bounds(rate: u32) -> (f64, f64) {
     (20.0_f64.min(high / 10.0), high)
 }
 
-fn spectrogram(img: &mut RgbImage, pcm: &[f32], rate: u32) {
+fn spectrogram(
+    img: &mut RgbImage,
+    pcm: &[f32],
+    rate: u32,
+    cancelled: &AtomicBool,
+) -> ToolResult<()> {
     let (width, total_height) = img.dimensions();
     let height = total_height - HEADER;
     let frames = pcm.as_chunks::<2>().0;
@@ -634,6 +710,7 @@ fn spectrogram(img: &mut RgbImage, pcm: &[f32], rate: u32) {
     let mut fft = vec![(0.0, 0.0); FFT];
     let mut power = vec![0.0_f64; FFT / 2 + 1];
     for x in 0..width {
+        check_cancelled(cancelled)?;
         let center = ((2 * x as usize + 1) * frames.len() / (2 * width as usize)) as isize;
         power.fill(0.0);
         for channel in 0..2 {
@@ -671,6 +748,7 @@ fn spectrogram(img: &mut RgbImage, pcm: &[f32], rate: u32) {
             label(img, 3, y.saturating_sub(12).max(HEADER), text);
         }
     }
+    Ok(())
 }
 
 fn magma(t: f64) -> Rgb<u8> {
@@ -735,5 +813,201 @@ mod tests {
         assert_eq!(range.end_sample, MAX_LANE_FRAMES);
         assert_eq!(lanes, 8);
         assert!((range.end_sample - preroll) * lanes as u64 <= MAX_FRAME_LANES);
+    }
+    #[test]
+    fn compact_visual_stem_is_bit_exact_and_keeps_latency_dependencies() {
+        use float_core::{
+            AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
+            CommandBus, Db, EffectInstance, InstanceId, MediaAsset, MediaId, MediaStorageMode,
+            MixerState, PluginBackendKind, PluginId, ProjectId, ProjectMeta, StretchMode, TempoMap,
+            TimeSignature, Track, TrackMixState,
+        };
+        use float_engine::{EngineService, EngineServiceThread};
+        use float_media::MediaBuffer;
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        let id = Uuid::from_u128;
+        let media = MediaId::from_uuid(id(1));
+        let selected = TrackId::from_uuid(id(2));
+        let sibling = TrackId::from_uuid(id(3));
+        let master = TrackId::from_uuid(id(4));
+        let clip = |number| {
+            Clip::new(
+                ClipId::from_uuid(id(number)),
+                ClipPlacement::Absolute {
+                    start: SampleTime::ZERO,
+                },
+                ClipExtent::samples(768).unwrap(),
+                ClipContent::Audio(
+                    AudioClipContent::new(media, SampleTime::ZERO, 768, StretchMode::None).unwrap(),
+                ),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap()
+        };
+        let limiter = |number| {
+            EffectInstance::new(
+                InstanceId::from_uuid(id(number)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.limiter".into(),
+                },
+                "Limiter",
+                0,
+            )
+        };
+        let fixture = |with_sibling_latency, with_send| {
+            let mut tracks = vec![
+                Track::with_clips(
+                    selected,
+                    TrackKind::Audio,
+                    "Selected",
+                    vec![clip(10)],
+                    TrackMixState {
+                        solo: true,
+                        ..Default::default()
+                    },
+                ),
+                Track::from_parts(
+                    sibling,
+                    TrackKind::Audio,
+                    "Sibling",
+                    vec![clip(11)],
+                    if with_sibling_latency {
+                        vec![limiter(20)]
+                    } else {
+                        vec![]
+                    },
+                    vec![],
+                    TrackMixState::default(),
+                ),
+                Track::from_parts(
+                    master,
+                    TrackKind::Master,
+                    "Master",
+                    vec![],
+                    vec![limiter(21)],
+                    vec![],
+                    TrackMixState::default(),
+                ),
+            ];
+            let mixer = if with_send {
+                let bus = TrackId::from_uuid(id(5));
+                tracks.push(Track::new(bus, TrackKind::Bus, "Return"));
+                MixerState::with_sends(
+                    Some(master),
+                    vec![float_core::SendRoute {
+                        source: sibling,
+                        destination: bus,
+                        gain: Db::UNITY,
+                        enabled: true,
+                        pre_fader: true,
+                        source_output: None,
+                        destination_input: None,
+                    }],
+                )
+            } else {
+                MixerState::new(Some(master))
+            };
+            Project::new(
+                ProjectMeta::new(
+                    1,
+                    ProjectId::from_uuid(id(30)),
+                    48_000,
+                    TempoMap::constant(48_000, 120.0).unwrap(),
+                    TimeSignature::new(4, 4).unwrap(),
+                )
+                .unwrap(),
+                tracks,
+                mixer,
+                vec![MediaAsset::new(
+                    media,
+                    None,
+                    "media/proxy/visual.wav",
+                    "visual",
+                    MediaStorageMode::CopiedOriginal,
+                )],
+            )
+            .unwrap()
+        };
+        let original = fixture(false, false);
+        let mut compact = original.clone();
+        compact_isolated_source(&mut compact, selected);
+        assert_eq!(
+            compact
+                .tracks()
+                .iter()
+                .map(|track| track.id())
+                .collect::<Vec<_>>(),
+            [selected, master]
+        );
+        let source: Vec<_> = (0..768)
+            .flat_map(|i| {
+                let sample = 0.5 * (i as f32 * 0.038).sin();
+                [sample, sample * 0.75]
+            })
+            .collect();
+        let media = HashMap::from([(
+            media,
+            MediaBuffer::new(Arc::<[f32]>::from(source), 2, 48_000).unwrap(),
+        )]);
+        let service = EngineService::new(CommandBus::new(original.clone()), media, 32).unwrap();
+        let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+        drop(runtime);
+        let (_, renderer) = service.offline_snapshot().unwrap();
+        let before = renderer
+            .render_project_target(&original, 64, 704, None)
+            .unwrap();
+        let after = renderer
+            .render_project_target(&compact, 64, 704, None)
+            .unwrap();
+        assert_eq!(before.samples.len(), 1280);
+        assert_eq!(after.samples.len(), 1280);
+        for channel in 0..2 {
+            assert!(
+                before
+                    .samples
+                    .iter()
+                    .skip(channel)
+                    .step_by(2)
+                    .any(|sample| sample.abs() > 0.05)
+            );
+        }
+        assert!(
+            before
+                .samples
+                .iter()
+                .zip(&after.samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(before.warnings, after.warnings);
+
+        let pdc = fixture(true, false);
+        let mut guarded = pdc.clone();
+        compact_isolated_source(&mut guarded, selected);
+        assert_eq!(
+            guarded, pdc,
+            "a removed insert could change master input timing"
+        );
+        let routed = fixture(false, true);
+        let mut guarded = routed.clone();
+        compact_isolated_source(&mut guarded, selected);
+        assert_eq!(
+            guarded, routed,
+            "a muted sibling still feeds a pre-fader send"
+        );
+    }
+
+    #[test]
+    fn labels_draw_common_punctuation_and_replace_unknown_glyphs_without_stopping() {
+        let text = "&-_.() 絵A";
+        let mut image = RgbImage::from_pixel(8 * text.chars().count() as u32, 10, BACKGROUND);
+        label(&mut image, 0, 0, text);
+        for (i, c) in text.chars().enumerate() {
+            let cell = image::imageops::crop_imm(&image, i as u32 * 8, 0, 6, 10).to_image();
+            assert_eq!(cell.pixels().any(|p| *p == LABEL), c != ' ', "glyph {c}");
+        }
     }
 }

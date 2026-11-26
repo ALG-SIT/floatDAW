@@ -1145,7 +1145,7 @@ impl ToolApi {
             }
         };
         let (render, isolated_track, render_scope, fidelity) =
-            self.render_analysis_target(snapshot, target, range, renderer)?;
+            self.render_analysis_target(snapshot, target, range, renderer, false)?;
         if kind == AnalysisKind::Embedding {
             let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
             return Ok(AnalyzeAudioResult {
@@ -1184,6 +1184,7 @@ impl ToolApi {
         target: AnalysisTarget,
         range: SampleRange,
         renderer: Option<&float_engine::OfflineSnapshotRenderer>,
+        compact_visual_sources: bool,
     ) -> ToolResult<(
         float_engine::OfflineRender,
         Option<TrackId>,
@@ -1230,7 +1231,7 @@ impl ToolApi {
                     let batch = track_isolation_batch(snapshot.project(), track_id)?;
                     // Isolation only proposes changes on a detached snapshot; it must
                     // not inherit (or change) the live caller's edit permission.
-                    let project = self.draft_project_from_snapshot(
+                    let mut project = self.draft_project_from_snapshot(
                         snapshot,
                         batch,
                         CommandPolicy::for_level(
@@ -1238,6 +1239,9 @@ impl ToolApi {
                             DEFAULT_MAX_BATCH_SIZE,
                         ),
                     )?;
+                    if compact_visual_sources {
+                        visual::compact_isolated_source(&mut project, track_id);
+                    }
                     let render = render_project(project, range, None)?;
                     (render, Some(track_id), AnalysisRenderScope::IsolatedTrack)
                 }

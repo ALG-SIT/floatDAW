@@ -818,6 +818,76 @@ fn vision_partner_attaches_image_once_and_traces_only_numeric_summary() {
 }
 
 #[test]
+fn vision_partner_stop_releases_the_analysis_slot_during_a_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(dir.path());
+    for lane in 0..12 {
+        let bar = if lane == 11 { 240 } else { 1 };
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({"name":format!("Lane {lane}"),"instrument":"Float Synth",
+                "bars":format!("{bar}-{bar}"),"notes":format!("{bar}:1 C4 1 96")}),
+            )
+            .unwrap();
+    }
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"render_visual"})),
+        call("render_visual", json!({"kind":"stems"})),
+        finish("Done"),
+    ]);
+    let facade = &booted.facade;
+    let cancellation = CancellationToken::new();
+    let range = json!({"start_sample":0,"end_sample":128});
+    let probe = || {
+        facade.agent_call(
+            "analyze_audio_bulk".into(),
+            json!({
+            "targets":[{"type":"range","range":range}],"kind":"diagnostics"}),
+        )
+    };
+    probe().unwrap();
+    let is_busy = |error: &crate::facade::DesktopError| {
+        matches!(error, crate::facade::DesktopError::Tool(error)
+            if error.details().get("reason") == Some(&json!("offline render is busy; retry later")))
+    };
+    let (observed_busy, released, result) = std::thread::scope(|scope| {
+        let run_cancel = cancellation.clone();
+        let worker = scope
+            .spawn(|| run_scripted(facade, &provider, "Show the arrangement", None, run_cancel));
+        let wait_for = |expected_busy| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let busy = match probe() {
+                    Ok(_) => false,
+                    Err(error) if is_busy(&error) => true,
+                    Err(error) => panic!("unexpected probe error: {error:?}"),
+                };
+                if busy == expected_busy || std::time::Instant::now() >= until {
+                    break busy == expected_busy;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let observed_busy = wait_for(true);
+        cancellation.cancel();
+        let released = wait_for(false);
+        (observed_busy, released, worker.join().unwrap())
+    });
+    assert!(
+        observed_busy,
+        "a real render must be holding the analysis slot before Stop"
+    );
+    assert!(
+        released,
+        "Stop did not release the analysis slot within two seconds"
+    );
+    assert_eq!(run_artifact(&result).status, "cancelled");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
 fn vision_partner_text_only_result_stays_below_context_limit() {
     let dir = tempfile::tempdir().unwrap();
     let booted = boot_for_test(dir.path());

@@ -2062,6 +2062,7 @@ pub struct OfflineSnapshotRenderer {
     generation: u64,
     batch_active: Arc<AtomicBool>,
     preroll_start: u64,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for OfflineSnapshotRenderer {
@@ -2075,6 +2076,14 @@ impl OfflineSnapshotRenderer {
     /// of at the song origin. Intended for bounded, approximate visualization.
     pub fn with_preroll_start(mut self, preroll_start: u64) -> Self {
         self.preroll_start = preroll_start;
+        self
+    }
+
+    /// Cooperatively stop this detached snapshot's renders when the owner sets the flag.
+    pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.compiler
+            .set_offline_cancellation(Arc::clone(&cancelled));
+        self.cancelled = Some(cancelled);
         self
     }
 
@@ -2093,7 +2102,10 @@ impl OfflineSnapshotRenderer {
             &self.media,
             self.generation,
             (self.preroll_start, start_sample, end_sample),
-            master_sum_target,
+            OfflineGraphRenderContext {
+                cancelled: self.cancelled.as_deref().unwrap_or(&AtomicBool::new(false)),
+                master_sum_target,
+            },
         )
     }
 }
@@ -2284,6 +2296,9 @@ fn reset_and_prepare_offline_processors(
     cancelled: &AtomicBool,
     master_sum_target: Option<usize>,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(EngineServiceError::ExportCancelled);
+    }
     graph.reset_for_offline_render(master_sum_target)?;
     // A processor reset may deactivate/reactivate the plug-in and restart an
     // asynchronous sample load. Cached Arcs still identify the same child, but
@@ -2595,7 +2610,10 @@ fn render_project_snapshot(
         media,
         generation,
         (0, start_sample, end_sample),
-        master_sum_target,
+        OfflineGraphRenderContext {
+            cancelled: &AtomicBool::new(false),
+            master_sum_target,
+        },
     )
 }
 
@@ -2606,8 +2624,15 @@ fn render_project_snapshot_with_preroll(
     media: &PlaybackMedia,
     generation: u64,
     (preroll_start, start_sample, end_sample): (u64, u64, u64),
-    master_sum_target: Option<TrackId>,
+    context: OfflineGraphRenderContext<'_>,
 ) -> Result<OfflineRender, EngineServiceError> {
+    let OfflineGraphRenderContext {
+        cancelled,
+        master_sum_target,
+    } = context;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(EngineServiceError::ExportCancelled);
+    }
     let start = i64::try_from(start_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
     let end = i64::try_from(end_sample).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
     let request = crate::recording::RenderRequest {
@@ -2643,10 +2668,7 @@ fn render_project_snapshot_with_preroll(
         project,
         media,
         generation,
-        OfflineGraphRenderContext {
-            cancelled: &AtomicBool::new(false),
-            master_sum_target,
-        },
+        context,
         |graph| {
             let master_sum_target = master_sum_target
                 .map(|track_id| {
@@ -2661,6 +2683,9 @@ fn render_project_snapshot_with_preroll(
                 let mut block_start = process_start;
                 let mut block_samples = vec![0.0; OFFLINE_RENDER_BLOCK_FRAMES * 2];
                 while block_start < process_end {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(EngineServiceError::ExportCancelled);
+                    }
                     let block_frames =
                         (process_end - block_start).min(OFFLINE_RENDER_BLOCK_FRAMES as u64);
                     let block_sample_count = usize::try_from(block_frames)
@@ -13251,6 +13276,7 @@ fn service_thread_loop(
                     generation: service.next_generation,
                     batch_active: Arc::clone(&service.bulk_analysis_active),
                     preroll_start: 0,
+                    cancelled: None,
                 };
                 let _ = response.send(Ok((service.snapshot(), renderer)));
             }

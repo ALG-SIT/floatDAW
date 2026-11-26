@@ -2,7 +2,10 @@
 use float_tools::ToolApi;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -10,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Gate {
     pub api: Option<Arc<ToolApi>>,
     pub run_api: Option<Arc<ToolApi>>,
+    pub visual_stop: CancellationToken,
     pub jobs: Mutex<super::jobs::Jobs>,
     pub trace: Option<Arc<Mutex<crate::agent_trace::TraceWriter>>>,
     pub activity: Option<Arc<dyn Fn(Value) + Send + Sync>>,
@@ -124,7 +128,37 @@ fn allowed(name: &str) -> bool {
 }
 
 impl Gate {
+    /// Copy only the read-only call context. Job ownership and mutation
+    /// serialization remain with the connection gate.
+    fn visual_context(&self) -> Self {
+        Self {
+            api: self.api.clone(),
+            trace: self.trace.clone(),
+            activity: self.activity.clone(),
+            visual_stop: self.visual_stop.clone(),
+            ..Self::default()
+        }
+    }
+
     fn call(&self, name: &str, params: Value) -> CallToolResult {
+        self.call_inner(name, params, None)
+    }
+
+    fn call_inner(
+        &self,
+        name: &str,
+        params: Value,
+        flag: Option<Arc<AtomicBool>>,
+    ) -> CallToolResult {
+        let stopped = || {
+            flag.as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || (name == "render_visual" && self.visual_stop.is_cancelled())
+        };
+        let cancelled = || CallToolResult::error(vec![Content::text("Visualization cancelled.")]);
+        if stopped() {
+            return cancelled();
+        }
         let Some(api) = &self.api else {
             return CallToolResult::error(vec![Content::text(
                 "This turn has stopped. No operation was executed.",
@@ -172,9 +206,14 @@ impl Gate {
                 float_tools::ToolErrorCode::PermissionDenied,
                 "Operation is not available to this agent.",
             ))
+        } else if let Some(flag) = &flag {
+            api.agent_call_with_visual_cancellation(name, params, Arc::clone(flag))
         } else {
             api.agent_call(name, params)
         };
+        if stopped() {
+            return cancelled();
+        }
         // Keep raw bytes out of trace and activity serialization.
         let visual_image = if name == "render_visual" {
             result
@@ -360,16 +399,14 @@ impl ServerHandler for Tools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let gate = self.gate.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            let guard = gate
-                .lock()
-                .map_err(|_| ErrorData::internal_error("Tool gate unavailable", None))?;
-            Ok(guard.call(
-                &request.name,
-                Value::Object(request.arguments.unwrap_or_default()),
-            ))
-        });
+        let request_stop = context.ct.child_token();
+        let _cancel_on_drop = request_stop.clone().drop_guard();
+        let worker = spawn_tool_worker(
+            self.gate.clone(),
+            request.name.into_owned(),
+            Value::Object(request.arguments.unwrap_or_default()),
+            request_stop,
+        );
         let peer = context.peer;
         wait_for_tool_worker(
             worker,
@@ -381,6 +418,43 @@ impl ServerHandler for Tools {
             },
         )
         .await
+    }
+}
+
+pub(super) fn spawn_tool_worker(
+    gate: Arc<Mutex<Gate>>,
+    name: String,
+    args: Value,
+    request_stop: CancellationToken,
+) -> tokio::task::JoinHandle<Result<CallToolResult, ErrorData>> {
+    if name == "render_visual" {
+        tokio::spawn(async move {
+            let visual = tokio::task::spawn_blocking(move || {
+                gate.lock().ok().map(|gate| gate.visual_context())
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| ErrorData::internal_error("Tool gate unavailable", None))?;
+            let turn_stop = visual.visual_stop.clone();
+            // A dropped MCP handler also cancels this request, but cannot
+            // cancel the rest of the ACP turn.
+            let render = crate::agent_visual::run(turn_stop, move |flag| {
+                visual.call_inner(&name, args, Some(flag))
+            });
+            tokio::select! {
+                biased;
+                _ = request_stop.cancelled() => Err(ErrorData::internal_error("Visualization cancelled", None)),
+                result = render => result.map_err(|_| ErrorData::internal_error("Tool worker failed", None)),
+            }
+        })
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let guard = gate
+                .lock()
+                .map_err(|_| ErrorData::internal_error("Tool gate unavailable", None))?;
+            Ok(guard.call(&name, args))
+        })
     }
 }
 
