@@ -159,3 +159,11 @@
   .device-frame .preamp-section .knob-value { font-size: var(--font-sm); }
   .device-frame .preamp-section .device-knob .knob-control .knob-body { width: 32px; height: 32px; }
 }
+
+/* Stretched displays: lines keep their pixel width, and text and round handles keep their shape. */
+.device-frame svg[preserveAspectRatio="none"] :is(path, line, polyline, polygon, rect, circle, ellipse) { vector-effect: non-scaling-stroke; }
+.device-frame svg[preserveAspectRatio="none"] :is(text, circle) {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scale(1, var(--svg-undistort-y, 1));
+}

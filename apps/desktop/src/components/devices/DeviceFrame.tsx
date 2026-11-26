@@ -1,9 +1,10 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import { Icon } from "../Icon";
 import { LevelMeter } from "./DeviceControls";
 import type { DeviceMeters } from "./useEditorMeters";
+import { useUndistortedSvgs } from "./undistortSvg";
 import "./device-frame.css";
 
 const HeaderSlot = createContext<HTMLDivElement | null>(null);
@@ -24,6 +25,8 @@ export function DeviceFrame({ name, instrument, enabled, meters, onClose, childr
   const { t } = useI18n();
   const [slot, setSlot] = useState<HTMLDivElement | null>(null);
   const [menu, setMenu] = useState(false);
+  const content = useRef<HTMLDivElement>(null);
+  useUndistortedSvgs(content);
   const status = t(enabled ? "device.enabled" : "device.bypassed");
   return <div className={`device-host device-frame ${enabled ? "" : "bypassed"}`} data-testid="builtin-device">
     <header className="device-frame-header">
@@ -36,7 +39,7 @@ export function DeviceFrame({ name, instrument, enabled, meters, onClose, childr
         {menu && <button type="button" className="device-frame-close" onClick={() => { setMenu(false); onClose(); }}>{t("common.close")}</button>}
       </div>
     </header>
-    <div className="device-frame-content">
+    <div className="device-frame-content" ref={content}>
       <HeaderSlot.Provider value={slot}>{children}</HeaderSlot.Provider>
       <aside className="device-frame-meters">
         {!instrument && <LevelMeter label={t("device.input")} db={meters.inputDb} holdDb={meters.inputHoldDb} />}
