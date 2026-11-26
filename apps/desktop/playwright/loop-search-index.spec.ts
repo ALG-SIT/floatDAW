@@ -29,16 +29,17 @@ test("musical filters browse empty text and show uncertain candidates", async ({
     };
   });
   await openLoopBrowser(page);
-  await page.locator(".loop-filter-toggle").click();
-  await page.getByRole("group", { name: "Type" }).getByRole("button", { name: "Loop", exact: true }).click();
-  // Only known facts are listed; DSP estimates keep their "?" and an unknown key is omitted.
-  await expect(page.locator(".loop-entry-fact")).toHaveText(["120 BPM?", "Loop?"]);
+  const type = page.getByRole("button", { name: "Loop", exact: true });
+  await type.click();
+  await expect(type).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".loop-entry-fact")).toHaveText(["120 BPM", "—", "Loop", "—"]);
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop" } });
+  await page.getByRole("button", { name: "Key", exact: true }).click();
   await page.getByLabel("Key tonic", { exact: true }).selectOption("0");
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { sample_kind: "loop", key_tonic: 0 } });
-  await expect(page.locator(".loop-entry-facts")).toHaveCSS("flex-wrap", "wrap");
-  await page.locator(".loop-filter-toggle").click();
-  await expect(page.getByRole("button", { name: "Remove filter: Loop" })).toBeVisible();
+  await expect(page.locator(".loop-entry-facts")).toHaveCSS("white-space", "nowrap");
+  await type.click();
+  await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { key_tonic: 0 } });
   const screenshot = testInfo.outputPath("musical-filters.png");
   await page.screenshot({ path: screenshot });
   await testInfo.attach("musical-filters", { path: screenshot, contentType: "image/png" });
@@ -53,6 +54,18 @@ test("acoustic candidate filters disclose source and never display probabilities
     Object.assign(window, { __musicalRequests: [] });
     internals.invoke = async (command, args) => {
       if (command === "list_loop_library") return [item];
+      if (command === "read_audio_preview") {
+        const wav = new ArrayBuffer(44 + 128000); // 8 seconds of mono 8 kHz PCM16.
+        const header = new DataView(wav);
+        const text = (offset: number, value: string) => [...value].forEach((c, i) => header.setUint8(offset + i, c.charCodeAt(0)));
+        text(0, "RIFF"); header.setUint32(4, wav.byteLength - 8, true);
+        text(8, "WAVEfmt "); header.setUint32(16, 16, true);
+        header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+        header.setUint32(24, 8000, true); header.setUint32(28, 16000, true);
+        header.setUint16(32, 2, true); header.setUint16(34, 16, true);
+        text(36, "data"); header.setUint32(40, wav.byteLength - 44, true);
+        return wav;
+      }
       if (command === "search_loop_library") {
         window.__musicalRequests!.push(args);
         const filters = args?.filters as { genre?: string } | undefined;
@@ -67,19 +80,23 @@ test("acoustic candidate filters disclose source and never display probabilities
     };
   });
   await openLoopBrowser(page);
-  await page.locator(".loop-filter-toggle").click();
-  await page.getByLabel("Genre", { exact: true }).selectOption("jazz");
+  await page.getByRole("button", { name: "Genre", exact: true }).click();
+  const options = page.getByRole("group", { name: "Genre", exact: true });
+  await options.getByRole("button", { name: "Jazz (candidate)", exact: true }).click();
   await expect(page.locator(".loop-filter-hint")).toHaveAttribute("title", /audio-embedding/);
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { genre: "jazz" } });
   const sound = page.locator(".loop-entry-fact.is-sound");
-  await expect(sound).toHaveText("Jazz (candidate) · Calm (candidate)");
+  await expect(sound).toHaveCount(0);
+  await page.locator(".loop-entry-play").click();
+  await expect(page.locator(".loop-entry.is-playing .loop-waveform")).toHaveCSS("height", "40px");
+  await expect(sound.locator(".loop-sound-tag")).toHaveText(["Jazz (candidate)", "Calm (candidate)"]);
   await expect(sound).not.toContainText("%");
   await expect(sound).not.toHaveClass(/is-stated/);
   await expect(sound).toHaveAttribute("title", /similarity 0.618.*uncalibrated/);
   const screenshot = testInfo.outputPath("acoustic-candidates.png");
   await page.screenshot({ path: screenshot });
   await testInfo.attach("acoustic-candidates", { path: screenshot, contentType: "image/png" });
-  await page.getByLabel("Genre", { exact: true }).selectOption("unknown");
+  await options.getByRole("button", { name: "Unknown", exact: true }).click();
   // Unknown candidates are omitted rather than repeated on every row.
   await expect(page.locator(".loop-entry-fact.is-sound")).toHaveCount(0);
   await expect(page.locator(".loop-entry")).toHaveCount(1);
@@ -287,8 +304,10 @@ test("semantic Browser search keeps polling an available index until new loops a
   await expect(page.getByText("Existing ambient bed", { exact: true })).toBeVisible();
   // The first result reports indexing, so the search repeats on the 10 s indexing interval.
   await expect.poll(() => page.evaluate(() => (window as Window & { __loopSearchCalls: number }).__loopSearchCalls), { timeout: 15_000 }).toBeGreaterThan(1);
-  await expect(page.getByText("Newly indexed glass pad", { exact: true })).toBeVisible();
-  await expect(page.getByText("Shimmering glass pad with a long tail", { exact: true })).toBeVisible();
+  const indexedLoop = page.getByText("Newly indexed glass pad", { exact: true });
+  await expect(indexedLoop).toBeVisible();
+  // Descriptions no longer occupy a line in compact results; verify the new result's tooltip.
+  await expect(indexedLoop).toHaveAttribute("title", /Shimmering glass pad with a long tail$/);
 });
 
 test("semantic search runs while the index is still building and reruns for loops that appear", async ({ page }) => {

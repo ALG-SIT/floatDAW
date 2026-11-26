@@ -24,7 +24,7 @@ import {
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
-import { TRACK_COLORS, resolveClipColor, type TrackColors } from "./components/trackColors";
+import { TRACK_COLORS, resolveClipColor, resolveTrackColor, type TrackColors } from "./components/trackColors";
 import {
   beatTickToSample,
   clipEndSample,
@@ -41,6 +41,8 @@ import {
 import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
 import { CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
+import { timelinePalette } from "./timelinePalette";
+import { clipBodyColor, clipTitleColors } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
@@ -295,6 +297,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
+  // Title bands are composited over the WebGL clip body, so they follow the same theme palette.
+  const titlePalette = useMemo(() => timelinePalette(), [themeVersion]);
   useEffect(() => {
     const onThemeChange = () => setThemeVersion((version) => version + 1);
     window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
@@ -1358,15 +1362,17 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const left = (clipStartSample(clip, timebase) - view.startSample) / view.samplesPerPixel;
         const width = clipLengthSamples(clip, timebase) / view.samplesPerPixel;
         if (left + width < 0) return null;
-        const isClipMuted = clip.muted ?? false;
+        const muted = track.mute || (clip.muted ?? false);
         const isClipReversed = clip.reversed ?? false;
         const baseColor = resolveClipColor(clip.color, track.track_id, props.trackColors);
+        const trackColor = resolveTrackColor(track.track_id, props.trackColors);
         const layout = trackLayouts[trackIndex];
         const magicDelay = magicArrival.get(clip.clip_id);
-        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
+        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${muted ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
-            borderColor: baseColor, backgroundColor: "transparent", ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
-            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX }}>
+            "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
+            ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
+            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>
               <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
               <span>{clip.content.type.toUpperCase()}</span>
             </div>

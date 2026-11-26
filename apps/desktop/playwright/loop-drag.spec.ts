@@ -49,6 +49,22 @@ async function dragRowTo(page: Page, x: number, y: number) {
   return () => page.mouse.up();
 }
 
+test("loop results have compact rows with a right-aligned waveform and no add action", async ({ page }) => {
+  await openLoops(page);
+  const row = page.locator(".loop-entry").first();
+  const waveform = row.locator(".loop-waveform");
+  const name = row.locator(".loop-entry-name");
+  await expect(waveform.locator("svg")).toBeVisible();
+  const [rowBox, waveBox, nameBox] = await Promise.all([row.boundingBox(), waveform.boundingBox(), name.boundingBox()]);
+  expect(rowBox!.height).toBeGreaterThanOrEqual(46);
+  expect(rowBox!.height).toBeLessThanOrEqual(54);
+  expect(waveBox!.width).toBeCloseTo(64);
+  expect(waveBox!.x).toBeGreaterThanOrEqual(nameBox!.x + nameBox!.width);
+  await expect(row.locator(".is-length")).toHaveText("2 s");
+  await expect(row).not.toContainText("?");
+  await expect(row.getByRole("button", { name: /add|insert/i })).toHaveCount(0);
+});
+
 test("a loop row dragged onto the timeline is imported there; released elsewhere it is not", async ({ page }, testInfo) => {
   await openLoops(page);
   // Peaks arrive through get_loop_waveform and render as bars.

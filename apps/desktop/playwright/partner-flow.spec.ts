@@ -504,10 +504,8 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   });
   await page.setViewportSize({ width: 960, height: 800 });
   await page.goto("/");
-  const emptyProjectButton = page.getByRole("button", { name: /^Empty project/ });
-  if (await emptyProjectButton.count()) await emptyProjectButton.click();
-  if (!(await page.locator(".ai-pane").isVisible())) await openContextPanel(page);
-  const pane = page.locator(".ai-pane");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  const pane = await openContextPanel(page);
 
   await pane.getByRole("tab", { name: "History", exact: true }).click();
   const historyPanel = page.locator("#context-panel-history");
@@ -521,10 +519,10 @@ test("keeps History and Analysis content scrollable inside the context dock", as
   const analysisPanel = page.locator("#context-panel-analysis");
   await expect(analysisPanel).toBeVisible();
   await analysisPanel.locator(".analysis-run").click();
-  await expect(analysisPanel.locator(".analysis-charts .analysis-card").first()).toBeVisible();
+  await expect(analysisPanel.locator(".analysis-charts > section").first()).toBeVisible();
   await expect(analysisPanel).toHaveCSS("overflow-y", "auto");
   await analysisPanel.evaluate(node => { node.scrollTop = node.scrollHeight; });
-  await expect(analysisPanel.locator(".analysis-charts .analysis-card").last()).toBeInViewport();
+  await expect(analysisPanel.locator(".analysis-charts > section").last()).toBeInViewport();
 });
 
 test("lists external proposals compactly with no production forms and keeps the composer reachable without an AI provider", async ({ page }, testInfo) => {

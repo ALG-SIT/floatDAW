@@ -119,7 +119,7 @@ input[type=range] { accent-color: var(--accent); }
 .timeline-toolbar { height: 30px; background: var(--surface-1); border-bottom: 1px solid var(--line-soft); align-items: center; }
 .timeline-toolbar button { min-height: 24px; padding: 2px 7px; font-size: var(--font-xs); }
 .timeline-region { border-radius: var(--radius-sm); box-shadow: none; background: transparent !important; color: var(--region-text); }
-.timeline-region strong { font-size: var(--font-sm); color: var(--region-text); }
+.timeline-region strong { font-size: var(--font-sm); }
 .timeline-region span { display: none; }
 .timeline-region.selected { outline: 2px solid var(--accent); outline-offset: -2px; box-shadow: inset 0 0 0 3px var(--region-inset); }
 .timeline-playhead { background: var(--playhead); }

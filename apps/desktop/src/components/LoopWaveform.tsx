@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { useI18n } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 
 /** Peaks returned by `get_loop_waveform`, normalized to the file's own loudest sample. */
@@ -87,24 +86,21 @@ export function LoopWaveformBars({ data }: { data: LoopWaveformData }) {
   </svg>;
 }
 
-export function LoopWaveform({ path, playing, label, onActivate, showDuration }: { path: string; playing: boolean; label: string; onActivate(): void; showDuration?: boolean }) {
-  const { t, language } = useI18n();
-  const [element, setElement] = useState<HTMLButtonElement | null>(null);
-  const data = useLoopWaveform(path, element);
+export function LoopWaveform({ data, playing, tone, label, onActivate }: {
+  data: LoopWaveformData | null | undefined; playing: boolean; tone: "tonal" | "rhythmic" | "neutral"; label: string; onActivate(): void;
+}) {
   const state = data === undefined ? "loading" : data === null ? "unavailable" : "ready";
   const duration = data?.duration_seconds ?? 0;
   return (
     <button
-      ref={setElement}
       type="button"
-      className={`loop-waveform is-${state}${playing ? " is-playing" : ""}`}
+      className={`loop-waveform is-${state} is-${tone}${playing ? " is-playing" : ""}`}
       aria-label={label}
       aria-pressed={playing}
       data-duration={duration > 0 ? duration.toFixed(2) : undefined}
       onClick={onActivate}
     >
       {data && <LoopWaveformBars data={data} />}
-      {showDuration && duration > 0 && <span className="loop-waveform-duration">{t("loopE.seconds", { seconds: new Intl.NumberFormat(language, { maximumFractionDigits: 2 }).format(duration) })}</span>}
       {playing && duration > 0 && <span className="loop-waveform-playhead" style={{ animationDuration: `${duration}s` }} aria-hidden="true" />}
     </button>
   );
