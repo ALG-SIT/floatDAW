@@ -244,6 +244,7 @@ fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
     let expected: BTreeSet<&str> = [
         "allow-get-plugin-editor-state",
         "allow-get-plugin-editor-meters",
+        "allow-focus-drum-midi-clip",
         "allow-preview-plugin-editor-parameter",
         "allow-set-plugin-editor-parameter",
         "allow-set-plugin-editor-parameters",
