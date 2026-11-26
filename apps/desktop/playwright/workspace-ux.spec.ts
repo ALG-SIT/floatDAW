@@ -186,6 +186,8 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
 
 test("expression lanes start visible, restore horizontal alignment and return space to notes when collapsed", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
+  // The dock height is shared by every tab; start from a tall saved height instead of a piano-only resize.
+  await page.addInitScript(() => localStorage.setItem("float-bottom-height", "560"));
   await page.goto("/");
   await selectClip(page);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
