@@ -17,9 +17,12 @@ const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 
 /**
  * Mixer channel fader.
- * - Pointer drag, wheel, keyboard, double-click reset, and typed entry all
- *   preview through onChange and commit an explicit value through onCommit.
- *   One finished gesture is one commit; gestures without movement commit nothing.
+ * - Pointer drag, wheel, keyboard, Option/Alt-click reset, and typed entry
+ *   (double-click or the readout) all preview through onChange and commit an
+ *   explicit value through onCommit. One finished gesture is one commit;
+ *   gestures without movement commit nothing. A plain click on the travel
+ *   previews the jump at once and commits it after the double-click interval,
+ *   so a double-click that opens the typed entry leaves no history entry.
  * - Wheel ticks preview immediately but commit once, trailing after the last
  *   tick, so one scroll gesture stays one CommandBus transaction (one Undo
  *   step) instead of spraying one transaction per wheel notch.
