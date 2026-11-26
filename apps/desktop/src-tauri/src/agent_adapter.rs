@@ -610,12 +610,9 @@ impl DesktopAgentAdapter {
     }
 
     fn plugin_settings(&self) -> ToolResult<crate::settings::PluginSettings> {
-        let settings = crate::settings::load_settings(&self.config_dir.join("settings.json"))
-            .map_err(desktop_error)?;
         self.catalog
-            .restore_cache(&self.config_dir, &settings.plugins.disabled)
-            .map_err(desktop_error)?;
-        Ok(settings.plugins)
+            .refresh_settings(&self.config_dir)
+            .map_err(desktop_error)
     }
 
     fn register_import(&self, job_id: &str) -> ToolResult<()> {
@@ -821,10 +818,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
             );
         }
         if crate::agent_music_operations::requires_execution(method).is_some() {
-            // A failed settings read only hides third-party plug-ins from the catalog.
-            let _ = self.plugin_settings();
-            let sounds =
-                crate::agent_music_operations::SoundCatalog::from_snapshot(self.catalog.snapshot());
+            let sounds = crate::agent_music_operations::SoundCatalog::from_manager(
+                &self.catalog,
+                &self.config_dir,
+            );
             return crate::agent_music_operations::call(
                 &self.facade,
                 &sounds,

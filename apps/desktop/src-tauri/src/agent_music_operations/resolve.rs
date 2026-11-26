@@ -5,7 +5,8 @@
 //! and refuses to guess when a name is ambiguous.
 
 use crate::plugin_catalog::{
-    PluginCatalogEntry, PluginCatalogSnapshot, PluginScanPhase, PluginScanStatus,
+    PluginCatalogEntry, PluginCatalogManager, PluginCatalogSnapshot, PluginScanPhase,
+    PluginScanStatus,
 };
 use float_core::{EffectInstance, PluginBackendKind, PluginId, Project, Track};
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend, PluginCapability};
@@ -430,7 +431,6 @@ pub(crate) struct SoundEntry {
 pub(crate) struct SoundCatalog {
     entries: Vec<SoundEntry>,
     scan: Option<PluginScanStatus>,
-    catalog_incomplete: bool,
 }
 
 fn role_of(capability: PluginCapability) -> SoundRole {
@@ -479,72 +479,18 @@ impl SoundCatalog {
         json!({
             "phase": phase,
             "remaining_bundles": self.scan.as_ref().and_then(|s| s.remaining_bundles),
-            "catalog_incomplete": self.catalog_incomplete || phase != PluginScanPhase::Ready,
+            "catalog_incomplete": phase != PluginScanPhase::Ready,
             "disabled": self.entries.iter().filter(|e| e.source == SoundSource::Plugin && e.disabled).count(),
         })
     }
 
-    /// Built from the shared `get_plugin_catalog` operation; falls back to the
-    /// built-in sounds if the catalog cannot be read.
-    pub(crate) fn from_api(api: &float_tools::ToolApi) -> Self {
-        let mut found = Vec::new();
-        let mut offset = 0_u64;
-        let mut scan = None;
-        let mut more = false;
-        for _ in 0..8 {
-            let Ok(page) = api.agent_call(
-                "get_plugin_catalog",
-                json!({"limit": 200, "offset": offset, "usable_only": false}),
-            ) else {
-                let mut catalog = Self::builtin();
-                catalog.catalog_incomplete = true;
-                return catalog;
-            };
-            if scan.is_none() {
-                scan = serde_json::from_value(page["status"].clone()).ok();
-            }
-            for plugin in page["plugins"].as_array().into_iter().flatten() {
-                let role = match plugin["role"].as_str() {
-                    Some("instrument") => SoundRole::Instrument,
-                    Some("midi_effect") => SoundRole::MidiEffect,
-                    _ => SoundRole::Effect,
-                };
-                let (Some(id), Some(name)) = (plugin["id"].as_str(), plugin["name"].as_str())
-                else {
-                    continue;
-                };
-                let backend = if id.starts_with("builtin:") {
-                    BackendKind::BuiltIn
-                } else {
-                    BackendKind::Clap
-                };
-                found.push((
-                    backend,
-                    SoundEntry {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                        role,
-                        source: SoundSource::Plugin,
-                        usable: plugin["available"] == true && plugin["enabled"] == true,
-                        disabled: plugin["enabled"] == false,
-                    },
-                ));
-            }
-            match page["next_offset"].as_u64() {
-                Some(next) => {
-                    offset = next;
-                    more = true;
-                }
-                None => {
-                    more = false;
-                    break;
-                }
-            }
-        }
-        let mut catalog = Self::assemble(found.into_iter());
-        catalog.scan = scan;
-        catalog.catalog_incomplete = more;
-        catalog
+    /// Reads a single snapshot for listings and edit compilation, without a page limit.
+    pub(crate) fn from_manager(
+        catalog: &PluginCatalogManager,
+        config_dir: &std::path::Path,
+    ) -> Self {
+        let _ = catalog.refresh_settings(config_dir);
+        Self::from_snapshot(catalog.snapshot())
     }
 
     fn assemble(plugins: impl Iterator<Item = (BackendKind, SoundEntry)>) -> Self {
@@ -560,8 +506,7 @@ impl SoundCatalog {
                 disabled: false,
             })
             .collect();
-        // Paged catalog reads can overlap when a scan updates the catalog
-        // between pages. One ID is one plug-in, never an ambiguous match.
+        // One ID is one plug-in, never an ambiguous match.
         let mut seen = HashSet::new();
         for (backend, entry) in plugins {
             if backend != BackendKind::BuiltIn && seen.insert(entry.id.to_lowercase()) {

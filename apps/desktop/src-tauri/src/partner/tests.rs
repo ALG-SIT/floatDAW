@@ -4313,6 +4313,104 @@ fn external_sounds_comparison_guidance_reaches_the_scripted_provider() {
     booted.runtime.close_session().unwrap();
 }
 
+fn create_midi_part_with_listed_instrument_after_catalog_limit(draft_only: bool) {
+    use crate::plugin_catalog::{PluginCatalogEntry, PluginCatalogManager};
+    use float_plugin::{BackendKind, PluginCapability};
+
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = PluginCatalogManager::default();
+    let instrument = "vst3:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+    let mut entries: Vec<_> = (0..1600)
+        .map(|i| PluginCatalogEntry {
+            id: format!("vst3:{i:032X}"),
+            backend: BackendKind::Vst3,
+            name: format!("Disabled plugin {i}"),
+            role: PluginCapability::Instrument,
+            available: true,
+            enabled: false,
+            availability_reason: None,
+            bundle_path: None,
+        })
+        .collect();
+    // Catalog refresh applies settings rather than trusting the cached enabled flag.
+    let mut settings = crate::settings::AppSettings::default();
+    settings.plugins.disabled = entries.iter().map(|entry| entry.id.clone()).collect();
+    crate::settings::save_settings(&directory.path().join("settings.json"), &settings).unwrap();
+    entries.push(PluginCatalogEntry {
+        id: instrument.into(),
+        backend: BackendKind::Vst3,
+        name: "External Lead".into(),
+        role: PluginCapability::Instrument,
+        available: true,
+        enabled: true,
+        availability_reason: None,
+        bundle_path: None,
+    });
+    catalog.publish_test_catalog(entries);
+    let booted = boot_for_test_with_catalog(directory.path(), Some(catalog));
+    let start_revision = booted.facade.revision().unwrap();
+    let listed = booted
+        .facade
+        .agent_call(
+            "list_sounds".into(),
+            json!({"kind":"instrument", "source":"plugin"}),
+        )
+        .unwrap();
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["sounds"][0]["id"], instrument);
+    assert_eq!(listed["plugin_scan"]["disabled"], 1600);
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Lead", "instrument":listed["sounds"][0]["id"], "bars":"1-1", "notes":"1:1 C4 1"}),
+        ),
+        finish("Done."),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a lead part",
+        RoutePlan {
+            draft_only,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    let (content, is_error) = requests[1]
+        .1
+        .iter()
+        .find_map(|message| match message {
+            HarnessMessage::ToolResult {
+                name,
+                content,
+                is_error,
+                ..
+            } if name == "create_midi_part" => Some((content, *is_error)),
+            _ => None,
+        })
+        .expect("the model receives the edit result");
+    assert!(!is_error, "{content}");
+    assert!(
+        content.contains(if draft_only { "staged" } else { "committed" }),
+        "{content}"
+    );
+    assert_eq!(
+        booted.facade.revision().unwrap(),
+        start_revision + u64::from(!draft_only)
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_sounds_direct_edit_resolves_id_past_catalog_limit() {
+    create_midi_part_with_listed_instrument_after_catalog_limit(false);
+}
+
+#[test]
+fn external_sounds_draft_edit_resolves_id_past_catalog_limit() {
+    create_midi_part_with_listed_instrument_after_catalog_limit(true);
+}
+
 #[test]
 fn external_sounds_adapter_resolves_track_uuid_for_plugin_editor_state() {
     let directory = tempfile::tempdir().unwrap();

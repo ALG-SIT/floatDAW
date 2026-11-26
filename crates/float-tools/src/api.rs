@@ -1247,8 +1247,7 @@ impl ToolApi {
                 },
             });
         }
-        let analysis = float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind);
-        let retry_hint = readiness_retry_hint(&fidelity, &analysis).map(str::to_owned);
+        let (analysis, retry_hint) = analyze_rendered_audio(&render, kind, &fidelity);
         Ok(AnalyzeAudioResult {
             target,
             revision: snapshot.revision().get(),
@@ -1257,7 +1256,7 @@ impl ToolApi {
             render_scope,
             fidelity,
             analysis,
-            retry_hint,
+            retry_hint: retry_hint.map(str::to_owned),
         })
     }
 
@@ -4699,16 +4698,17 @@ pub fn rendered_levels_are_silent(
     }
 }
 
+fn only_plugin_readiness_unverified(fidelity: &PreviewFidelity) -> bool {
+    matches!(fidelity, PreviewFidelity::Degraded { warnings } if !warnings.is_empty()
+        && warnings.iter().all(|warning| warning.code == "plugin_load_readiness_unverified"))
+}
+
 pub(crate) fn readiness_retry_hint(
     fidelity: &PreviewFidelity,
     analysis: &AnalysisSummary,
 ) -> Option<&'static str> {
-    let PreviewFidelity::Degraded { warnings } = fidelity else {
-        return None;
-    };
     let loudness = analysis.loudness.as_ref()?;
-    (analysis.frames > 0 && !warnings.is_empty()
-        && warnings.iter().all(|warning| warning.code == "plugin_load_readiness_unverified")
+    (analysis.frames > 0 && only_plugin_readiness_unverified(fidelity)
         && rendered_levels_are_silent(loudness.integrated_lufs, Some(loudness.true_peak_dbtp)))
         .then_some("External plug-ins may still be loading. Wait briefly and remeasure; if it stays silent, check the plug-in and its sound in playback.")
 }
@@ -5244,6 +5244,29 @@ pub fn resolve_preview_range_from_diff(
             end_sample: end_sample.max(start_sample + 1),
         }
     }
+}
+
+fn analyze_rendered_audio(
+    render: &float_engine::OfflineRender,
+    kind: AnalysisKind,
+    fidelity: &PreviewFidelity,
+) -> (AnalysisSummary, Option<&'static str>) {
+    let analysis = float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind);
+    // Spectrum does not expose loudness. Apply the same silence criterion to
+    // the same PCM only when there is a loading warning, without changing the output.
+    let retry_levels = (kind == AnalysisKind::Spectrum
+        && analysis.frames > 0
+        && only_plugin_readiness_unverified(fidelity))
+    .then(|| {
+        float_dsp::analyze_interleaved(
+            &render.samples,
+            2,
+            render.sample_rate,
+            AnalysisKind::Loudness,
+        )
+    });
+    let retry_hint = readiness_retry_hint(fidelity, retry_levels.as_ref().unwrap_or(&analysis));
+    (analysis, retry_hint)
 }
 
 fn preview_result(
@@ -6327,6 +6350,80 @@ mod tests {
     }
 
     #[test]
+    fn external_sounds_silent_spectrum_recommends_remeasurement() {
+        let render = float_engine::OfflineRender {
+            start_sample: 0,
+            sample_rate: 48_000,
+            samples: vec![0.0; 2 * 4096],
+            warnings: vec![float_engine::GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id: InstanceId::from_uuid(test_uuid(993)),
+            }],
+        };
+        let fidelity = preview_fidelity(&render.warnings);
+        let (analysis, hint) = analyze_rendered_audio(&render, AnalysisKind::Spectrum, &fidelity);
+        assert_eq!(analysis.frames, 4096);
+        assert!(analysis.loudness.is_none());
+        let bands = &analysis.spectrum.as_ref().unwrap().bands;
+        assert_eq!(
+            [
+                bands.low_db,
+                bands.low_mid_db,
+                bands.mid_db,
+                bands.high_mid_db,
+                bands.high_db
+            ],
+            [-120.0; 5]
+        );
+        assert!(hint.is_some_and(|message| message.contains("remeasure")));
+    }
+
+    #[test]
+    fn external_sounds_spectrum_retry_requires_silence_and_only_readiness_warning() {
+        let instance_id = InstanceId::from_uuid(test_uuid(994));
+        let mut render = float_engine::OfflineRender {
+            start_sample: 0,
+            sample_rate: 48_000,
+            samples: (0..4096)
+                .flat_map(|i| {
+                    let sample = (i as f32 * 0.2).sin() * 0.5;
+                    [sample, sample]
+                })
+                .collect(),
+            warnings: vec![float_engine::GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id,
+            }],
+        };
+        let (analysis, hint) = analyze_rendered_audio(
+            &render,
+            AnalysisKind::Spectrum,
+            &preview_fidelity(&render.warnings),
+        );
+        assert!(analysis.spectrum.unwrap().bands.mid_db > -60.0);
+        assert!(hint.is_none());
+        render.samples.fill(0.0);
+        assert!(
+            analyze_rendered_audio(&render, AnalysisKind::Spectrum, &PreviewFidelity::Full)
+                .1
+                .is_none()
+        );
+        render.warnings.push(float_engine::GraphCompileWarning {
+            code: "plugin_unavailable",
+            instance_id,
+        });
+        assert!(
+            analyze_rendered_audio(
+                &render,
+                AnalysisKind::Spectrum,
+                &preview_fidelity(&render.warnings)
+            )
+            .1
+            .is_none()
+        );
+    }
+
+    #[test]
     fn external_sounds_track_uuid_resolves_single_parameter_metadata_instance() {
         let (api, track, instance) = external_sounds_parameter_fixture();
         let metadata = api
@@ -6363,6 +6460,83 @@ mod tests {
         assert_eq!(choices[0]["position"], 1);
         assert_eq!(choices[1]["instance_id"], json!(second));
         assert_eq!(choices[1]["plugin_name"], "float.reverb");
+    }
+
+    #[test]
+    fn external_sounds_mixed_instrument_fx_track_rejects_ambiguous_write() {
+        let (_, api) = test_api_with_drafts(DraftStore::default());
+        let track = TrackId::from_uuid(test_uuid(998));
+        let instrument = InstanceId::from_uuid(test_uuid(999));
+        let effect = InstanceId::from_uuid(test_uuid(1000));
+        api.execute_commands_at_revision(
+            Batch::new(
+                "instrument and FX",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "Lead".into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: instrument,
+                        plugin_id: "builtin:float.synth".into(),
+                        at: 0,
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: effect,
+                        plugin_id: "builtin:float.eq".into(),
+                        at: 1,
+                    }),
+                ],
+            ),
+            0,
+        )
+        .unwrap();
+        let before = api.snapshot().unwrap();
+        let chain = before.project().track(track).unwrap().chain();
+        assert_eq!(
+            chain.iter().map(|plugin| plugin.id()).collect::<Vec<_>>(),
+            [instrument, effect]
+        );
+        let parameter = api
+            .get_parameter_metadata_for_instance(Some(instrument.as_uuid()))
+            .unwrap()
+            .remove(0);
+        let key = parameter.id.split_once(':').unwrap().1;
+        let current = chain[0]
+            .params()
+            .get(key)
+            .copied()
+            .unwrap_or(parameter.default_value);
+        let requested = if current == parameter.minimum {
+            parameter.maximum
+        } else {
+            parameter.minimum
+        };
+        assert_ne!(requested, current);
+        let error = api
+            .agent_call(
+                "set_plugin_parameter",
+                json!({
+                    "instance_id": track, "name": parameter.name, "value": requested,
+                    "expected_revision": before.revision().get(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::Validation);
+        assert_eq!(
+            error.details()["candidates"],
+            json!([
+                {"instance_id":instrument, "plugin_name":"float.synth", "position":1},
+                {"instance_id":effect, "plugin_name":"float.eq", "position":2},
+            ])
+        );
+        let after = api.snapshot().unwrap();
+        assert_eq!(after.revision(), before.revision());
+        let after_chain = after.project().track(track).unwrap().chain();
+        assert_eq!(after_chain, chain);
     }
 
     #[test]

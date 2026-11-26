@@ -20,6 +20,7 @@ const MAX_TRACE_BYTES: u64 = 32 * 1024 * 1024;
 const OUTCOME_RESERVE_BYTES: u64 = 32 * 1024;
 /// Upper bound for one recorded text field.
 const MAX_FIELD_CHARS: usize = 8_000;
+const LOCAL_PATH_MASK: &str = "[redacted local path]";
 
 /// Appends events for one run. A trace that cannot be written is disabled
 /// silently: diagnostics never fail a user request.
@@ -100,7 +101,26 @@ impl TraceWriter {
             .then(|| payload.as_object_mut().and_then(|map| map.remove("result")))
             .flatten();
         redact_secrets_and_media(&mut payload);
+        // Only the two tool completion formats supply an error message here.
+        // ACP traffic, tool arguments and nested/encoded observations keep the
+        // whole-field mask, even if they happen to contain an error-like key.
+        let error_message = (kind == "tool" && payload["is_error"] == true).then(|| {
+            if payload["error"].is_object() {
+                "/error/message" // ACP's structured error
+            } else {
+                "/result" // Built-in Partner's error observation
+            }
+        });
+        let diagnostic = error_message.and_then(|pointer| {
+            let text = payload.pointer(pointer)?.as_str()?;
+            redact_delimited_posix_path(text).map(|diagnostic| (pointer, diagnostic))
+        });
         redact_paths(&mut payload);
+        if let Some((pointer, diagnostic)) = diagnostic
+            && let Some(message) = payload.pointer_mut(pointer)
+        {
+            *message = Value::String(diagnostic);
+        }
         if let (Some(result), Some(map)) = (kept, payload.as_object_mut()) {
             map.insert("result".to_owned(), result);
         }
@@ -242,8 +262,7 @@ fn redact_paths(value: &mut Value) {
                 return;
             }
             if has_path_like_text(text) {
-                const MASK: &str = "[redacted local path]";
-                *text = redact_delimited_posix_paths(text, MASK).unwrap_or_else(|| MASK.to_owned());
+                *text = LOCAL_PATH_MASK.to_owned();
             }
         }
         Value::Array(items) => items.iter_mut().for_each(redact_paths),
@@ -252,7 +271,7 @@ fn redact_paths(value: &mut Value) {
                 if (key == "path" || key.ends_with("_path") || key == "directory")
                     && value.is_string()
                 {
-                    *value = Value::String("[redacted local path]".to_owned());
+                    *value = Value::String(LOCAL_PATH_MASK.to_owned());
                 } else {
                     redact_paths(value);
                 }
@@ -262,49 +281,59 @@ fn redact_paths(value: &mut Value) {
     }
 }
 
-/// Retain prose only where the path has a clear boundary. Relative, home
-/// shorthand and Windows paths retain the conservative whole-field mask.
-fn redact_delimited_posix_paths(text: &str, mask: &str) -> Option<String> {
-    if text.contains("~/") || text.contains('\\') {
+/// Retain diagnostic prose only around one clearly delimited POSIX path.
+/// A boundary we cannot establish falls back to the whole-field mask.
+fn redact_delimited_posix_path(text: &str) -> Option<String> {
+    if text.contains("~/")
+        || text.contains(['\\', '='])
+        || text.chars().any(char::is_control)
+        || text.trim_start().starts_with(['{', '['])
+    {
         return None;
     }
-    let mut remaining = text;
-    let mut output = String::new();
-    let mut redacted = false;
-    while let Some((start, _)) = remaining.match_indices('/').find(|(index, _)| {
-        remaining[..*index]
+    let (start, _) = text.match_indices('/').find(|(index, _)| {
+        text[..*index]
             .chars()
             .next_back()
-            .is_none_or(|c| c.is_whitespace() || "\"'=:([]{`".contains(c))
-            && remaining[*index + 1..]
+            .is_none_or(|c| c.is_whitespace() || "\"':`".contains(c))
+            && text[*index + 1..]
                 .chars()
                 .next()
                 .is_some_and(|c| c != '/' && !c.is_whitespace())
-    }) {
-        let prefix = &remaining[..start];
-        if matches!(prefix.as_bytes(), [.., letter, b':'] if letter.is_ascii_alphabetic())
-            || has_path_like_text(prefix)
-        {
-            return None;
-        }
-        let path = &remaining[start..];
-        // A quoted path can contain spaces or the quote character itself.
-        // Mask through the last matching quote rather than expose a filename
-        // fragment. Without a delimiter there is no safe trailing boundary.
-        let end = match prefix.chars().next_back() {
-            Some(quote @ ('\'' | '"' | '`')) => path.rfind(quote).unwrap_or(path.len()),
-            _ => path.len(),
-        };
-        output.push_str(prefix);
-        output.push_str(mask);
-        remaining = &path[end..];
-        redacted = true;
-    }
-    if !redacted || has_path_like_text(remaining) {
+    })?;
+    let (prefix, path) = text.split_at(start);
+    if matches!(prefix.as_bytes(), [.., letter, b':'] if letter.is_ascii_alphabetic())
+        || has_path_like_text(prefix)
+    {
         return None;
     }
-    output.push_str(remaining);
-    Some(output)
+    let suffix = match prefix.chars().next_back() {
+        Some(quote @ ('\'' | '"' | '`')) => {
+            let (body, tail) = path.split_once(quote)?;
+            // Only preserve an explicit closing delimiter, optionally followed
+            // by a numeric error code. Never emit arbitrary filename suffixes.
+            if body.contains(['\'', '"', '`'])
+                || (!tail.is_empty()
+                    && !tail
+                        .strip_prefix(" (code ")
+                        .and_then(|code| code.strip_suffix(')'))
+                        .is_some_and(|code| {
+                            !code.is_empty() && code.bytes().all(|byte| byte.is_ascii_digit())
+                        }))
+            {
+                return None;
+            }
+            &path[body.len()..]
+        }
+        _ if !path
+            .chars()
+            .any(|c| c.is_whitespace() || "\"'`".contains(c)) =>
+        {
+            ""
+        }
+        _ => return None,
+    };
+    Some(format!("{prefix}{LOCAL_PATH_MASK}{suffix}"))
 }
 
 fn has_path_like_text(text: &str) -> bool {
@@ -504,6 +533,75 @@ mod tests {
         );
     }
 
+    fn recorded_data(kind: &str, payload: Value) -> Value {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        writer.event(kind, payload);
+        let text = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        let event: Value = serde_json::from_str(text.trim()).unwrap();
+        event["data"].clone()
+    }
+
+    #[test]
+    fn acp_request_wholly_masks_text_with_path() {
+        let data = recorded_data(
+            "run_start",
+            json!({"request": "password=DEMO_ONLY を使い /Users/x/My Music/a.wav を開く"}),
+        );
+        assert_eq!(data["request"], "[redacted local path]");
+    }
+
+    #[test]
+    fn acp_fragment_wholly_masks_path_with_internal_quote() {
+        let data = recorded_data(
+            "acp_event",
+            json!({"params":{"update":{"content":{"text":"Cannot open '/Users/x/Artist's Private Client.wav"}}}}),
+        );
+        assert_eq!(
+            data["params"]["update"]["content"]["text"],
+            "[redacted local path]"
+        );
+    }
+
+    #[test]
+    fn tool_trace_only_preserves_diagnostics_in_error_message() {
+        let message = "Range 0..4/4 exceeds limit (ratio a/b) at /Users/x/a.wav";
+        let diagnostic = "Range 0..4/4 exceeds limit (ratio a/b) at [redacted local path]";
+        let mask = "[redacted local path]";
+        let built_in = recorded_data(
+            "tool",
+            json!({"is_error":true,"result":message,"arguments":{"message":message}}),
+        );
+        let acp = recorded_data(
+            "tool",
+            json!({"is_error":true,"error":{"message":message,"hint":message}}),
+        );
+        let success = recorded_data("tool", json!({"is_error":false,"result":message}));
+        assert_eq!(built_in["result"], diagnostic);
+        assert_eq!(acp["error"]["message"], diagnostic);
+        assert_eq!(built_in["arguments"]["message"], mask);
+        assert_eq!(acp["error"]["hint"], mask);
+        assert_eq!(success["result"], mask);
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_ambiguous_quote_boundary() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"result":"Cannot open '/Users/x/Artist's Private Client.wav"}),
+        );
+        assert_eq!(data["result"], "[redacted local path]");
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_ambiguous_whitespace_boundary() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"error":{"message":"Cannot open /Users/x/Private Client.wav (code 13)"}}),
+        );
+        assert_eq!(data["error"]["message"], "[redacted local path]");
+    }
+
     #[test]
     fn retains_error_context_around_delimited_posix_paths() {
         for (input, expected) in [
@@ -516,17 +614,18 @@ mod tests {
                 "Cannot open '[redacted local path]' (code 13)",
             ),
         ] {
-            let mut value = json!(input);
-            redact_paths(&mut value);
-            assert_eq!(value, expected);
+            let data = recorded_data("tool", json!({"is_error":true,"result":input}));
+            assert_eq!(data["result"], expected);
         }
     }
 
     #[test]
-    fn retains_error_context_without_leaking_quote_inside_path() {
-        let mut value = json!("Cannot open '/Users/x/artist's private song.wav' (code 13)");
-        redact_paths(&mut value);
-        assert_eq!(value, "Cannot open '[redacted local path]' (code 13)");
+    fn tool_error_wholly_masks_even_a_closed_path_with_internal_quotes() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"result":"Cannot open '/Users/x/artist's private song.wav' (code 13)"}),
+        );
+        assert_eq!(data["result"], "[redacted local path]");
     }
 
     #[test]

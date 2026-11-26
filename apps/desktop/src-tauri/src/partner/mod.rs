@@ -2922,12 +2922,10 @@ Context used: about {used}%.",
     // ----- edits -----
 
     async fn sound_catalog(&self) -> crate::agent_music_operations::SoundCatalog {
-        let api = Arc::clone(&self.api);
-        tokio::task::spawn_blocking(move || {
-            crate::agent_music_operations::SoundCatalog::from_api(&api)
-        })
-        .await
-        .unwrap_or_else(|_| crate::agent_music_operations::SoundCatalog::builtin())
+        let facade = self.facade.clone();
+        tokio::task::spawn_blocking(move || facade.agent_sound_catalog())
+            .await
+            .unwrap_or_else(|_| crate::agent_music_operations::SoundCatalog::builtin())
     }
 
     /// Compiles a music edit against the project the run is editing (the
