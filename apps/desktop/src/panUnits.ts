@@ -44,8 +44,8 @@ export function parsePanEntry(raw: string): number | null {
   return Number.isFinite(value) ? percentToPan(value) : null;
 }
 
-/** Knob の typed input 用: 値↔入力文字列の変換。 */
+/** Knob の typed input 用: 値↔入力文字列の変換。入力欄は表示と同じ C / L35 / R35 で始める。 */
 export const PAN_ENTRY = {
-  toEntry: (pan: number): string => String(panToPercent(pan)),
+  toEntry: (pan: number): string => formatPan(pan),
   fromEntry: (raw: string): number | null => parsePanEntry(raw),
 };

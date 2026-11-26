@@ -221,7 +221,7 @@ export const ja: Record<MessageKey, string> = {
   "automation.deletePoint": "ポイントを削除",
   "automation.cancel": "キャンセル",
   "cmd.setAutomationCurve": "オートメーションカーブを設定",
-  "knob.help": "上下にドラッグ・Shiftで微調整・ダブルクリックでリセット・数値をクリックして入力",
+  "knob.help": "ドラッグで調整・Shiftで微調整・ダブルクリックで数値を入力・Option/Altクリックでリセット",
   "song.previewLoading": "波形を読み込み中…",
   "song.previewUnavailable": "波形を取得できませんでした",
   "song.overview": "曲全体のマップ",

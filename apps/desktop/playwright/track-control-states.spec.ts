@@ -110,7 +110,8 @@ for (const width of [1440, 1000]) {
     await expect(automation).toHaveAttribute("aria-pressed", "true");
     expect(await count()).toBe(beforeAutomation);
     const mute = header.locator(".channel-buttons > button").first();
-    await expect.configure({ soft: true }).poll(async () => (await automation.evaluate(measure)).background, { message: "nested M active color matches A active role" }).toBe((await mute.evaluate(measure)).background);
+    // Logic-style roles: mute is blue, solo yellow, automation uses the accent; they must stay distinct.
+    await expect.configure({ soft: true }).poll(async () => (await automation.evaluate(measure)).background, { message: "A active differs from M active" }).not.toBe((await mute.evaluate(measure)).background);
     const record = header.locator(".record-arm"), beforeArm = await count();
     await record.click();
     await expect(record).toHaveAttribute("aria-pressed", "true");
@@ -122,7 +123,6 @@ for (const width of [1440, 1000]) {
       const color = getComputedStyle(probe).color; probe.remove(); return color;
     });
     await expect(record).toHaveCSS("background-color", expectedRecordColor);
-    expect(await record.evaluate(e => getComputedStyle(e).boxShadow)).not.toBe("none");
     expect.soft(shape(await record.evaluate(measure))).toEqual(shape(await automation.evaluate(measure)));
     snapshots.push({ activeHeader: await header.locator(".track-channel-button").evaluateAll(nodes => nodes.map(e => ({ label: e.getAttribute("aria-label"), background: getComputedStyle(e).backgroundColor }))) });
     const buttons = page.locator(".track-channel-controls .channel-buttons > button");

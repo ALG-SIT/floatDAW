@@ -173,12 +173,28 @@ it("normalizes Default Input to null when changing the track input", async () =>
   await act(async () => root.render(<I18nProvider><TrackHeader
     {...defaultProps}
     onInputSource={onInputSource}
+    armed
     inputDevices={[{ id: "mic-1", name: "Studio Mic" }]}
   /></I18nProvider>));
   const select = host.querySelector<HTMLSelectElement>(".track-input-select")!;
   select.value = "";
   await act(async () => select.dispatchEvent(new Event("change", { bubbles: true })));
   expect(onInputSource).toHaveBeenCalledExactlyOnceWith(null);
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+it("shows the input source only on the armed track, in the title row", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const render = (armed: boolean) => root.render(<I18nProvider><TrackHeader {...defaultProps} armed={armed}
+    inputDevices={[{ id: "mic-1", name: "Studio Mic" }]} /></I18nProvider>);
+  await act(async () => render(false));
+  expect(host.querySelector(".track-input-select")).toBeNull();
+  await act(async () => render(true));
+  expect(host.querySelector(".track-header-title .track-input-select")).not.toBeNull();
+  expect(host.querySelector(".track-channel-controls .track-input-select")).toBeNull();
   await act(async () => root.unmount());
   host.remove();
 });
@@ -834,7 +850,7 @@ it("forwards selection modifiers but keeps controls from selecting or starting a
   const onSelect = vi.fn();
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
-  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} onSelect={onSelect} /></I18nProvider>));
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} armed onSelect={onSelect} /></I18nProvider>));
   const header = host.querySelector<HTMLElement>(".track-header")!;
   expect(header.draggable).toBe(false);
   await act(async () => header.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true, metaKey: true })));

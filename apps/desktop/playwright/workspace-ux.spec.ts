@@ -246,7 +246,8 @@ test("meters keep reading stopped output and decay after silence", async ({ page
   await expect(meter).toBeVisible();
   await expect.poll(() => page.evaluate(async () => Number(await window.__TAURI_INTERNALS__!.invoke("test_meter_reads")))).toBeGreaterThan(4);
   await expect(meter.locator("i").first()).toHaveCSS("width", "0px");
-  await expect.poll(() => meter.locator(".peak-meter-hold").evaluate(node => (node as HTMLElement).style.left)).toBe("0%");
+  // The header meter lives behind the gain fader; its held peak disappears once it has decayed.
+  await expect(meter.locator(".peak-meter-hold")).toHaveCount(0);
 });
 
 test("plugin picker preserves card positions and stays open when its catalog scrolls", async ({ page }) => {

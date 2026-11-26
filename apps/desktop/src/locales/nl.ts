@@ -148,7 +148,7 @@ export const nl: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Plug-instatus opslaan…",
   "transport.disabledWhileSaving": "Plug-instatus wordt opgeslagen; transport niet beschikbaar",
   "track.disarmAriaLabel": "Opnamegereedheid van {name} uitschakelen",
-  "knob.help": "Sleep omhoog of omlaag · Shift: fijn afstellen · Dubbelklik: herstellen · Klik op de waarde om te typen",
+  "knob.help": "Sleep om aan te passen · Shift: fijn afstellen · Dubbelklik: waarde typen · Option/Alt-klik: herstellen",
   "song.previewLoading": "Golfvorm laden…",
   "song.previewUnavailable": "Golfvorm niet beschikbaar",
   "song.overview": "Songoverzicht",

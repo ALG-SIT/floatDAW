@@ -128,7 +128,7 @@ export const tr: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Eklenti durumu kaydediliyor…",
   "transport.disabledWhileSaving": "Eklenti durumu kaydediliyor; taşıma kullanılamıyor",
   "track.disarmAriaLabel": "{name} kayıt hazırlığını kapat",
-  "knob.help": "Yukarı veya aşağı sürükleyin · Shift: ince ayar · Çift tıklama: sıfırla · Yazmak için değere tıklayın",
+  "knob.help": "Ayarlamak için sürükleyin · Shift: hassas ayar · Çift tıklama: değer girin · Option/Alt-tıklama: sıfırla",
   "song.previewLoading": "Dalga formu yükleniyor…",
   "song.previewUnavailable": "Dalga formu kullanılamıyor",
   "song.overview": "Şarkıya genel bakış",

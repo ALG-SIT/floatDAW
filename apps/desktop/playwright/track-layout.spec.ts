@@ -52,9 +52,12 @@ for (const width of [1440, 960]) {
         }
         const collapse = header.getByRole("button", { name: "Collapse group", exact: true });
         if (await collapse.count()) expect((await collapse.boundingBox())!.height).toBeLessThanOrEqual(20);
-        const knobs = await header.locator(".knob-body").all();
-        const mute = (await header.getByRole("button", { name: /, Mute$/ }).boundingBox())!;
-        for (const knob of knobs) { const box = (await knob.boundingBox())!; expect(box.x + box.width).toBeLessThanOrEqual(mute.x); }
+        // Fader, pan dial and channel buttons never overlap each other.
+        const boxes = await header.locator(".knob-body, .track-header-controls .track-channel-button").evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+        for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i], b = boxes[j];
+          expect(a.right <= b.left + .5 || b.right <= a.left + .5 || a.bottom <= b.top + .5 || b.bottom <= a.top + .5).toBe(true);
+        }
       }
       if (evidence) await page.screenshot({ path: `${evidence}/layout-${width}.png` });
       await page.getByRole("button", { name: "Collapse group", exact: true }).click();

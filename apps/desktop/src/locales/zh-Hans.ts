@@ -142,7 +142,7 @@ export const zhHans: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "正在保存插件状态…",
   "transport.disabledWhileSaving": "正在保存插件状态；走带暂不可用",
   "track.disarmAriaLabel": "取消 {name} 的录音准备",
-  "knob.help": "上下拖动 · Shift：微调 · 双击：重置 · 点按数值可输入",
+  "knob.help": "拖动以调节 · Shift：微调 · 双击：输入数值 · Option/Alt 点击：重置",
   "song.previewLoading": "正在载入波形…",
   "song.previewUnavailable": "波形不可用",
   "song.overview": "歌曲概览",

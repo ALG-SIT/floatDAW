@@ -383,7 +383,7 @@ test("numeric gain entry replaces the previous value without select-all", async 
     };
   });
   await page.goto("/");
-  await page.getByRole("button", { name: "Voice, Gain: -4.0 dB", exact: true }).click();
+  await page.getByRole("slider", { name: "Voice, Gain", exact: true }).dblclick();
   const entry = page.locator(".knob-value-input");
   await expect(entry).toBeFocused();
   await entry.pressSequentially("-3.5");
@@ -413,11 +413,39 @@ test("Undo remains available while a track gain slider is focused", async ({ pag
   await expect.poll(() => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_slider_undos"))).toBe(1);
 });
 
-test("a dial drag keeps its value when switching between coarse and fine travel", async ({ page }) => {
+test("a header fader drags horizontally and keeps its value when switching between coarse and fine travel", async ({ page }) => {
   const voice = track("Voice"); voice.gain_db = -12;
   await installTauriFixture(page, { tracks: [voice] });
   await page.goto("/");
   const slider = page.getByRole("slider", { name: "Voice, Gain", exact: true });
+  const bounds = (await slider.boundingBox())!;
+  // The whole drawn fader is the hit area (not a 25px square at its left edge).
+  const drawn = (await slider.locator("..").boundingBox())!;
+  expect(bounds.width).toBeCloseTo(drawn.width, 0);
+  const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y - 30); // vertical travel does not move a horizontal fader
+  await expect(slider).toHaveValue("-12");
+  await page.mouse.move(x + 20, y - 30);
+  const coarse = Number(await slider.inputValue());
+  expect(coarse).toBeGreaterThan(-12);
+  await page.keyboard.down("Shift");
+  await page.mouse.move(x + 20, y - 31);
+  await expect(slider).toHaveValue(String(coarse));
+  await page.mouse.move(x + 22, y - 31);
+  const fine = Number(await slider.inputValue());
+  expect(fine - coarse).toBeGreaterThan(0);
+  expect(fine - coarse).toBeLessThan(.5);
+  await page.keyboard.up("Shift");
+  await page.mouse.up();
+});
+
+test("a dial drag keeps its value when switching between coarse and fine travel", async ({ page }) => {
+  const voice = track("Voice");
+  await installTauriFixture(page, { tracks: [voice] });
+  await page.goto("/");
+  const slider = page.getByRole("slider", { name: "Voice, Pan", exact: true });
   const bounds = await slider.boundingBox();
   expect(await slider.evaluate(element => {
     const rect = element.getBoundingClientRect();
@@ -429,7 +457,7 @@ test("a dial drag keeps its value when switching between coarse and fine travel"
   await page.mouse.down();
   await page.mouse.move(x, y - 20);
   const coarse = Number(await slider.inputValue());
-  expect(coarse).toBeGreaterThan(-12);
+  expect(coarse).toBeGreaterThan(0);
   await page.keyboard.down("Shift");
   await page.mouse.move(x + 1, y - 20);
   await expect(slider).toHaveValue(String(coarse));

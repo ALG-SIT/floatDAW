@@ -285,11 +285,20 @@ describe("Fader", () => {
     expect(onCommit.mock.calls[0][0]).toBeCloseTo(0.5, 5);
   });
 
-  it("resets to 0 with an explicit commit on double-click", async () => {
-    const { onChange, onCommit, onCancel } = await renderFader({ value: -6 });
+  it("opens the typed entry on double-click without committing", async () => {
+    const { onCommit } = await renderFader({ value: -6 });
     const el = travel();
     await act(async () => {
       el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".fader-value-input")).not.toBeNull();
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it("resets to 0 with an explicit commit on Option/Alt-click", async () => {
+    const { onChange, onCommit } = await renderFader({ value: -6 });
+    await act(async () => {
+      travel().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, altKey: true, pointerId: 1 }));
     });
     expect(onChange).toHaveBeenLastCalledWith(0);
     expect(onCommit).toHaveBeenLastCalledWith(0);

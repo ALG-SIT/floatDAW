@@ -142,7 +142,7 @@ export const fr: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Enregistrement de l’état du plug-in…",
   "transport.disabledWhileSaving": "Enregistrement de l’état du plug-in en cours ; transport indisponible",
   "track.disarmAriaLabel": "Désarmer {name}",
-  "knob.help": "Glisser vers le haut ou le bas · Maj : réglage fin · Double-clic : réinitialiser · Cliquer sur la valeur pour la saisir",
+  "knob.help": "Faites glisser pour régler · Maj : réglage fin · Double-clic : saisir une valeur · Option/Alt-clic : réinitialiser",
   "song.previewLoading": "Chargement de la forme d’onde…",
   "song.previewUnavailable": "Forme d’onde indisponible",
   "song.overview": "Vue d’ensemble du morceau",

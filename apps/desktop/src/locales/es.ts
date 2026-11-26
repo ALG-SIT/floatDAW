@@ -134,7 +134,7 @@ export const es: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "Guardando el estado del plug-in…",
   "transport.disabledWhileSaving": "Guardando el estado del plug-in; transporte no disponible",
   "track.disarmAriaLabel": "Desarmar {name}",
-  "knob.help": "Arrastra arriba o abajo · Mayús: ajuste fino · Doble clic: restablecer · Clic en el valor para escribirlo",
+  "knob.help": "Arrastra para ajustar · Mayús: ajuste fino · Doble clic: escribir un valor · Opción/Alt-clic: restablecer",
   "song.previewLoading": "Cargando forma de onda…",
   "song.previewUnavailable": "Forma de onda no disponible",
   "song.overview": "Vista general de la canción",

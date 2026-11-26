@@ -148,7 +148,7 @@ export const ko: Record<MessageKey, string> = {
   "topbar.pluginStateCapturingHelp": "플러그인 상태 저장 중…",
   "transport.disabledWhileSaving": "플러그인 상태를 저장하는 동안에는 재생/녹음을 사용할 수 없습니다",
   "track.disarmAriaLabel": "{name} 녹음 대기 해제",
-  "knob.help": "위아래로 드래그 · Shift: 미세 조정 · 두 번 클릭: 초기화 · 값 클릭: 직접 입력",
+  "knob.help": "드래그하여 조절 · Shift: 미세 조정 · 더블 클릭: 값 입력 · Option/Alt-클릭: 재설정",
   "song.previewLoading": "파형 불러오는 중…",
   "song.previewUnavailable": "파형을 불러올 수 없습니다",
   "song.overview": "곡 전체 보기",

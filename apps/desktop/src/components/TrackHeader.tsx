@@ -537,6 +537,29 @@ export default function TrackHeader({
             {track.name}
           </strong>
         )}
+        {armed && (track.kind === "audio" || track.kind === "midi") && (
+          <select
+            className="track-input-select track-input-chip"
+            aria-label={t("track.inputAriaLabel", { name: track.name })}
+            title={inputDevices.find((device) => device.id === inputSource)?.name ?? t("track.defaultInput")}
+            value={inputSource ?? ""}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => onInputSource?.(e.target.value || null)}
+          >
+            <option value="">{t("track.defaultInput")}</option>
+            {inputDevices
+              .filter((device) =>
+                track.kind === "midi"
+                  ? device.id.startsWith("midir:")
+                  : !device.id.startsWith("midir:")
+              )
+              .map((device) => (
+                <option key={device.id} value={device.id}>
+                  {device.name}
+                </option>
+              ))}
+          </select>
+        )}
         <small>{track.kind.toUpperCase()}</small>
         {menu && createPortal(
           <div
@@ -652,31 +675,7 @@ export default function TrackHeader({
             <Icon name="record" size={10} />
           </button>
         )}
-        {(track.kind === "audio" || track.kind === "midi") && (
-          <select
-            className="track-input-select"
-            aria-label={t("track.inputAriaLabel", { name: track.name })}
-            title={inputDevices.find((device) => device.id === inputSource)?.name ?? t("track.defaultInput")}
-            value={inputSource ?? ""}
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => onInputSource?.(e.target.value || null)}
-          >
-            <option value="">{t("track.defaultInput")}</option>
-            {inputDevices
-              .filter((device) =>
-                track.kind === "midi"
-                  ? device.id.startsWith("midir:")
-                  : !device.id.startsWith("midir:")
-              )
-              .map((device) => (
-                <option key={device.id} value={device.id}>
-                  {device.name}
-                </option>
-              ))}
-          </select>
-        )}
       </TrackChannelControls>
-      <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
         <div className="track-automation-headers" style={{ position: "absolute", top: 80, left: 0, right: 0, padding: "0 8px 0 12px", background: "var(--surface-2)" }}>
           {(track.automation ?? []).map((lane, index) => {

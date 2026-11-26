@@ -8,7 +8,13 @@ const CLIP_HOLD_MS = 2500;
 /** Per-update decay applied to the held peak marker (meters poll at ~10 Hz). */
 const PEAK_HOLD_DECAY = 0.94;
 
-interface Props { trackId?: string; level?: [number, number]; orientation?: "vertical" | "horizontal"; }
+interface Props {
+  trackId?: string; level?: [number, number]; orientation?: "vertical" | "horizontal";
+  /** Amplitude (linear) -> 0..1 position. Defaults to a -60..0 dBFS linear scale. */
+  scale?: (amplitude: number) => number;
+  /** Draw only the bars (no button, no focus stop), e.g. behind a slider that owns the pointer. */
+  decorative?: boolean;
+}
 
 /**
  * Track/master level meter with a held peak marker and a self-clearing clip indication.
@@ -20,7 +26,7 @@ interface Props { trackId?: string; level?: [number, number]; orientation?: "ver
  * scale, it decays after `CLIP_HOLD_MS`, and a held peak marker keeps the meter legible
  * between updates.
  */
-export default function PeakMeter({ trackId, level: propLevel, orientation = "vertical" }: Props) {
+export default function PeakMeter({ trackId, level: propLevel, orientation = "vertical", scale, decorative = false }: Props) {
   const storeLevel = useTrackMeter(trackId ?? "");
   const level = trackId ? storeLevel : propLevel;
   const { t } = useI18n();
@@ -77,7 +83,7 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
 
   if (!level) return null;
 
-  const pct = (v: number) => `${Math.max(0, Math.min(100, ((20 * Math.log10(Math.max(v, .001)) + 60) / 60) * 100))}%`;
+  const pct = (v: number) => `${Math.max(0, Math.min(100, (scale ? scale(v) : (20 * Math.log10(Math.max(v, .001)) + 60) / 60) * 100))}%`;
   const axis = orientation === "vertical" ? "height" : "width";
   const holdAxis = orientation === "vertical" ? "bottom" : "left";
   const levelChanged = lastLevel.current !== null
@@ -91,6 +97,12 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
     ? `${holdAxis} 100ms linear`
     : "none";
   const reset = () => { setClip(false); setHold(0); window.clearTimeout(clipTimer.current); };
+
+  const bars = <>
+    <i style={{ [axis]: pct(level[0]), transition: levelTransition(0) }} /><i style={{ [axis]: pct(level[1]), transition: levelTransition(1) }} />
+    {(!decorative || hold > 0.001) && <b className="peak-meter-hold" style={{ [holdAxis]: pct(hold), transition: holdTransition }} />}
+  </>;
+  if (decorative) return <span className={`peak-meter ${orientation} decorative${clip ? " clipped" : ""}`} aria-hidden="true">{bars}</span>;
 
   return <button
     className={`peak-meter ${orientation}${clip ? " clipped" : ""}`}

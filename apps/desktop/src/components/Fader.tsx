@@ -223,9 +223,9 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
-      onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); }}
+      onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); editEscapedRef.current = false; setEditing(true); }}
       onPointerDown={(event) => {
-        // Alt-click resets to unity, matching double-click.
+        // Option/Alt-click resets to unity; double-click types a value, like every knob.
         if (event.altKey) { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); return; }
         event.currentTarget.setPointerCapture(event.pointerId);
         gestureDirtyRef.current = false;

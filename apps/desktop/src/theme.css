@@ -81,6 +81,13 @@
   --meter-track: #e0dfd9;
   --scrollbar-thumb: #bab4ac;
   --knob-highlight: #ffffff;
+  --fader-track-bg: #dcd8d2; --fader-track-edge: #c4beb5;
+  --fader-thumb-hi: rgb(255 255 255 / 55%); --fader-thumb-lo: rgb(228 225 220 / 40%); --fader-thumb-ring: #7d766c;
+  --fader-meter: #4f9a5a; --fader-meter-hold: #d9a621;
+  --dial-ring: #55555b; --dial-cap-hi: #f4f3f1; --dial-cap-lo: #d6d3ce; --dial-cap-edge: #9c968d;
+  --track-button-bg: #e6e2dc; --track-button-divider: #c9c3ba;
+  --track-mute-bg: #3f6fa8; --track-solo-bg: #e2b33c; --track-solo-fg: #1d1a12;
+  --track-input-chip-bg: color-mix(in srgb, var(--danger) 10%, var(--surface-1)); --track-input-chip-edge: color-mix(in srgb, var(--danger) 55%, transparent);
   /* Notices. */
   --notice-bg: #f3e4ce;
   --notice-border: #c7a278;
@@ -162,6 +169,12 @@
   --meter-track: #29292e;
   --scrollbar-thumb: #55555e;
   --knob-highlight: #44444c;
+  --fader-track-bg: #0f0f11; --fader-track-edge: #2a2a2e;
+  --fader-thumb-hi: rgb(163 163 169 / 55%); --fader-thumb-lo: rgb(124 124 130 / 40%); --fader-thumb-ring: #b9b9c0;
+  --fader-meter: #6cc070; --fader-meter-hold: #f0c040;
+  --dial-ring: #0a0a0b; --dial-cap-hi: #7a7a80; --dial-cap-lo: #56565c; --dial-cap-edge: #2c2c30;
+  --track-button-bg: #2c2c30; --track-button-divider: #45454c;
+  --track-mute-bg: #4a7fc0; --track-solo-bg: #e2b33c; --track-solo-fg: #1d1a12;
   --notice-bg: #3a2d18;
   --notice-border: #7a5a2e;
   --notice-fg: #f1d9b0;

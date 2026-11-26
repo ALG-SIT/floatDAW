@@ -634,7 +634,7 @@ describe("EffectParamSlider", () => {
     expect(valueBtn?.textContent).toBe("1.5 kHz");
   });
 
-  it("dynamically updates defaultValue on double-click reset", async () => {
+  it("dynamically updates defaultValue on Option/Alt-click reset", async () => {
     const onCommit = vi.fn().mockResolvedValue(true);
     await act(async () => {
       root.render(
@@ -653,9 +653,9 @@ describe("EffectParamSlider", () => {
 
     const input = container.querySelector("input[type='range']") as HTMLInputElement;
 
-    // Double click resets to defaultValue (-20)
+    // Option/Alt-click resets to defaultValue (-20)
     await act(async () => {
-      input.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      input.dispatchEvent(new PointerEvent("pointerdown", { button: 0, altKey: true, bubbles: true }));
     });
 
     expect(onCommit).toHaveBeenCalledWith("thresh", -20);
@@ -678,7 +678,7 @@ describe("EffectParamSlider", () => {
     });
 
     await act(async () => {
-      input.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      input.dispatchEvent(new PointerEvent("pointerdown", { button: 0, altKey: true, bubbles: true }));
     });
 
     expect(onCommit).toHaveBeenCalledWith("thresh", -30);
