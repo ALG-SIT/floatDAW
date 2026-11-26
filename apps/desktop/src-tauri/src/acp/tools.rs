@@ -342,6 +342,40 @@ fn public_error(error: &float_tools::ToolError) -> Value {
             details.insert("candidates".into(), json!(candidates));
         }
     }
+    if error.code() == float_tools::ToolErrorCode::Validation
+        && error.details().get("field").and_then(Value::as_str) == Some("name")
+        && let Some(candidates) = error.details().get("candidates").and_then(Value::as_array)
+    {
+        // Parameter IDs are generated as "<instance UUID>:<host parameter ID>"; anything
+        // else is dropped so a candidate can never carry a free-form string.
+        let candidates: Vec<_> = candidates
+            .iter()
+            .take(32)
+            .filter_map(|candidate| {
+                let id = candidate.get("id")?.as_str()?;
+                let (instance, parameter) = id.split_once(':')?;
+                instance.parse::<uuid::Uuid>().ok()?;
+                if parameter.is_empty()
+                    || parameter.len() > 64
+                    || !parameter
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return None;
+                }
+                let name = candidate.get("name")?.as_str()?;
+                let name = if name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+                    "[redacted parameter name]".into()
+                } else {
+                    name.chars().take(160).collect::<String>()
+                };
+                Some(json!({"parameter_id":id, "name":name}))
+            })
+            .collect();
+        if !candidates.is_empty() {
+            details.insert("candidates".into(), json!(candidates));
+        }
+    }
     json!({"code":error.code(), "message":error.message(), "details":details, "hint":error.hint()})
 }
 
@@ -1206,6 +1240,35 @@ mod tests {
         );
         let text = result.to_string();
         assert!(!text.contains("/Users/x") && !text.contains("DEMO_ONLY"));
+    }
+
+    #[test]
+    fn public_parameter_candidates_expose_ids_for_ambiguous_names() {
+        let instance = uuid::Uuid::from_u128(802);
+        let error = float_tools::ToolError::new(
+            float_tools::ToolErrorCode::Validation,
+            "Multiple parameters match this name. Use an exact parameter_id from the candidates.",
+        )
+        .with_detail("field", "name")
+        .with_detail(
+            "candidates",
+            json!([
+                {"id": format!("{instance}:7"), "name": "Threshold", "min": 0.0, "max": 1.0},
+                {"id": format!("{instance}:9"), "name": "Threshold", "default": 0.5},
+                {"id": "/Users/x/secret:1", "name": "Threshold"},
+                {"id": format!("{instance}:11"), "name": "/Users/x/Private"}
+            ]),
+        );
+        let result = public_error(&error);
+        assert_eq!(
+            result["details"]["candidates"],
+            json!([
+                {"parameter_id": format!("{instance}:7"), "name": "Threshold"},
+                {"parameter_id": format!("{instance}:9"), "name": "Threshold"},
+                {"parameter_id": format!("{instance}:11"), "name": "[redacted parameter name]"}
+            ])
+        );
+        assert!(!result.to_string().contains("/Users/x"));
     }
 
     #[test]
