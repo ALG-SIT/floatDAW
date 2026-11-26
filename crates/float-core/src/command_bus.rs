@@ -95,25 +95,7 @@ impl CommandPolicy {
                 Self::new(permission_level, true, false, Vec::new(), max_batch_size)
             }
             PermissionLevel::ExecuteDestructiveRequiresConfirm => {
-                let mut policy = Self::new(
-                    permission_level,
-                    true,
-                    true,
-                    vec![
-                        CommandKind::DeleteTrack,
-                        CommandKind::DeleteClip,
-                        CommandKind::ReplacePluginChain,
-                        CommandKind::RemoveEffect,
-                        CommandKind::ClearAutomation,
-                        CommandKind::DeleteAutomationPoint,
-                    ],
-                    max_batch_size,
-                );
-                // Standard destructive confirmation is evaluated from the actual
-                // history-move diff. Keep this list for ordinary forward commands,
-                // but do not apply a forward Delete* label to its inverse operation.
-                policy.history_confirmation_for.clear();
-                policy
+                Self::new(permission_level, true, true, Vec::new(), max_batch_size)
             }
         }
     }
@@ -128,7 +110,7 @@ impl CommandPolicy {
         self.allow_execute
     }
 
-    /// Returns whether destructive commands or results are allowed.
+    /// Returns whether irreversible commands are allowed.
     pub const fn allow_destructive(&self) -> bool {
         self.allow_destructive
     }
@@ -1155,8 +1137,7 @@ fn check_permission_for_kinds(
         let capability: CommandCapability = command_capability(*kind);
         capability.permission_class() == PermissionClass::Destructive
     });
-    let destructive_result = diff.impact().destructive_effects() > 0;
-    if (destructive_command.is_some() || destructive_result) && !policy.allow_destructive {
+    if destructive_command.is_some() && !policy.allow_destructive {
         return Err(CommandError::DestructiveNotAllowed);
     }
 
@@ -1170,9 +1151,14 @@ fn check_permission_for_kinds(
                 .copied()
                 .find(|kind| policy.history_confirmation_for.contains(kind))
         });
-    let level_requires_result_confirmation = destructive_result
-        && policy.permission_level == PermissionLevel::ExecuteDestructiveRequiresConfirm;
-    if !confirmed && (required_kind.is_some() || level_requires_result_confirmation) {
+    let required_kind = required_kind.or_else(|| {
+        if policy.permission_level == PermissionLevel::ExecuteDestructiveRequiresConfirm {
+            destructive_command
+        } else {
+            None
+        }
+    });
+    if !confirmed && required_kind.is_some() {
         return Err(CommandError::ConfirmationRequired {
             kind: required_kind,
         });
@@ -1563,7 +1549,7 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
-    fn one_point_delete_requires_confirmation_and_is_undoable() {
+    fn one_point_delete_needs_no_confirmation_and_is_undoable() {
         let (project, track_id, target, original) = automation_fixture();
         let mut bus = CommandBus::new(project);
         let index = 127;
@@ -1573,34 +1559,12 @@ mod plugin_capture_history_tests {
             point_index: index,
             expected,
         });
-        let safe_rejected = bus.apply_batch(
-            Batch::new("Delete automation point", vec![command.clone()]),
-            user_context(0),
-        );
-        assert!(matches!(
-            safe_rejected,
-            Err(CommandError::DestructiveNotAllowed)
-        ));
-        let policy =
-            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 1);
-        let rejected = bus.apply_batch(
-            Batch::new("Delete automation point", vec![command.clone()]),
-            ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone()),
-        );
-        assert!(matches!(
-            rejected,
-            Err(CommandError::ConfirmationRequired { .. })
-        ));
-        assert_eq!(
-            bus.project().track(track_id).unwrap().automation()[0].points(),
-            original
-        );
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 1);
 
         let result = bus
             .apply_batch(
                 Batch::new("Delete automation point", vec![command]),
-                ApplyContext::execute(Actor::User, Timestamp::new(2), policy.clone())
-                    .with_confirmation(true),
+                ApplyContext::execute(Actor::User, Timestamp::new(2), policy.clone()),
             )
             .unwrap();
         let ApplyBatchResult::Committed(result) = result else {
@@ -1618,11 +1582,7 @@ mod plugin_capture_history_tests {
             bus.project().track(track_id).unwrap().automation()[0].points(),
             original
         );
-        assert!(matches!(
-            bus.redo(&policy, false),
-            Err(CommandError::ConfirmationRequired { .. })
-        ));
-        bus.redo(&policy, true).unwrap();
+        bus.redo(&policy, false).unwrap();
         assert_eq!(
             bus.project().track(track_id).unwrap().automation()[0].points(),
             after_delete
@@ -1630,7 +1590,7 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
-    fn undoing_an_add_requires_confirmation_for_the_actual_delete() {
+    fn undoing_an_add_removes_the_track_without_confirmation() {
         let (project, _, _) = fixture();
         let mut bus = CommandBus::new(project);
         let added_track = TrackId::from_uuid(Uuid::from_u128(0x9_704));
@@ -1649,17 +1609,10 @@ mod plugin_capture_history_tests {
 
         let policy =
             CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
-        assert!(matches!(
-            bus.undo(&policy, false),
-            Err(CommandError::ConfirmationRequired {
-                kind: Some(CommandKind::DeleteTrack)
-            })
-        ));
-        let undo = bus.undo(&policy, true).unwrap();
+        let undo = bus.undo(&policy, false).unwrap();
         assert_eq!(undo.structured_diff().impact().destructive_effects(), 1);
         assert!(bus.project().track(added_track).is_none());
 
-        // Redo recreates the track; it does not inherit the undo confirmation.
         let redo = bus.redo(&policy, false).unwrap();
         assert_eq!(redo.structured_diff().impact().destructive_effects(), 0);
         assert!(bus.project().track(added_track).is_some());
@@ -1717,7 +1670,7 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
-    fn undoing_clear_automation_restores_points_without_repeating_clear_confirmation() {
+    fn undoing_clear_automation_restores_points_and_redo_clears_them() {
         let (project, _, target, points) = automation_fixture();
         let mut bus = CommandBus::new(project);
         let policy =
@@ -1730,8 +1683,7 @@ mod plugin_capture_history_tests {
                     range: None,
                 })],
             ),
-            ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone())
-                .with_confirmation(true),
+            ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone()),
         )
         .unwrap();
         assert!(
@@ -1742,13 +1694,7 @@ mod plugin_capture_history_tests {
 
         bus.undo(&policy, false).unwrap();
         assert_eq!(bus.project().tracks()[0].automation()[0].points(), points);
-        assert!(matches!(
-            bus.redo(&policy, false),
-            Err(CommandError::ConfirmationRequired {
-                kind: Some(CommandKind::ClearAutomation)
-            })
-        ));
-        bus.redo(&policy, true).unwrap();
+        bus.redo(&policy, false).unwrap();
         assert!(
             bus.project().tracks()[0].automation()[0]
                 .points()
@@ -1815,18 +1761,14 @@ mod plugin_capture_history_tests {
         assert_eq!(after.len(), original.len() + 1);
         assert_eq!(after[3], duplicate);
 
-        let destructive =
+        let policy =
             CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
-        assert!(matches!(
-            bus.undo(&destructive, false),
-            Err(CommandError::ConfirmationRequired { .. })
-        ));
-        bus.undo(&destructive, true).unwrap();
+        bus.undo(&policy, false).unwrap();
         assert_eq!(
             bus.project().track(track_id).unwrap().automation()[0].points(),
             original
         );
-        bus.redo(&destructive, false).unwrap();
+        bus.redo(&policy, false).unwrap();
         assert_eq!(
             bus.project().track(track_id).unwrap().automation()[0].points(),
             after
@@ -1884,8 +1826,7 @@ mod plugin_capture_history_tests {
         let committed = bus
             .apply_batch(
                 batch,
-                ApplyContext::execute(Actor::User, Timestamp::new(2), policy.clone())
-                    .with_confirmation(true),
+                ApplyContext::execute(Actor::User, Timestamp::new(2), policy.clone()),
             )
             .unwrap();
         let ApplyBatchResult::Committed(committed) = committed else {
@@ -1910,13 +1851,7 @@ mod plugin_capture_history_tests {
             bus.project().track(track_id).unwrap().automation()[0].points(),
             original
         );
-        assert!(matches!(
-            bus.redo(&policy, false),
-            Err(CommandError::ConfirmationRequired {
-                kind: Some(CommandKind::ClearAutomation)
-            })
-        ));
-        bus.redo(&policy, true).unwrap();
+        bus.redo(&policy, false).unwrap();
         assert!(
             bus.project().track(track_id).unwrap().automation()[0]
                 .points()
@@ -1932,8 +1867,7 @@ mod plugin_capture_history_tests {
                         range: None,
                     })],
                 ),
-                ApplyContext::execute(Actor::User, Timestamp::new(3), policy)
-                    .with_confirmation(true),
+                ApplyContext::execute(Actor::User, Timestamp::new(3), policy),
             )
             .unwrap();
         let ApplyBatchResult::Committed(empty_clear) = empty_clear else {
@@ -1951,7 +1885,7 @@ mod plugin_capture_history_tests {
     }
 
     #[test]
-    fn upsert_send_undo_classifies_route_creation_and_update_differently() {
+    fn upsert_send_undo_restores_both_route_creation_and_update() {
         let (project, source, _) = fixture();
         let mut bus = CommandBus::new(project);
         let destination = TrackId::from_uuid(Uuid::from_u128(0x9_705));
@@ -1981,15 +1915,8 @@ mod plugin_capture_history_tests {
         let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
         bus.apply_batch(Batch::new("Create send", vec![send(-3.0)]), user_context(2))
             .unwrap();
-        assert!(matches!(
-            bus.undo(&safe, false),
-            Err(CommandError::DestructiveNotAllowed)
-        ));
         assert_eq!(bus.project().mixer().sends().len(), 1);
-
-        let confirmed =
-            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
-        bus.undo(&confirmed, false).unwrap();
+        bus.undo(&safe, false).unwrap();
         assert!(bus.project().mixer().sends().is_empty());
 
         bus.apply_batch(
@@ -2811,6 +2738,13 @@ mod plugin_capture_history_tests {
         let (project, track, _) = fixture();
         let mut bus = CommandBus::new(project);
         let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let custom = CommandPolicy::new(
+            PermissionLevel::ExecuteSafe,
+            true,
+            false,
+            vec![CommandKind::DeleteTrack],
+            8,
+        );
         let g = group(4);
         bus.apply_batch(
             Batch::new(
@@ -2829,14 +2763,17 @@ mod plugin_capture_history_tests {
         let project_before = bus.project().clone();
         let revision = bus.revision();
         let cursor = bus.history_cursor();
-        assert!(bus.undo(&safe, false).is_err());
+        assert!(matches!(
+            bus.undo(&custom, false),
+            Err(CommandError::ConfirmationRequired {
+                kind: Some(CommandKind::DeleteTrack)
+            })
+        ));
         assert_eq!(bus.project(), &project_before);
         assert_eq!(bus.revision(), revision);
         assert_eq!(bus.history_cursor(), cursor);
 
-        let confirm =
-            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
-        bus.undo(&confirm, true).unwrap();
+        bus.undo(&safe, false).unwrap();
         assert_eq!(bus.project().tracks().len(), 1);
         // Redo of the Add track entry is safe, so only the cursor and project move.
         let after_undo = bus.project().clone();

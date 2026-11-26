@@ -8,7 +8,7 @@ export interface UndoNotice {
 }
 
 /**
- * State for the "Deleted … · Undo" notice shown after a destructive edit.
+ * State for the "Deleted … · Undo" notice shown after a reversible deletion.
  *
  * The notice is bound to the revision its deletion produced. Any later
  * revision (another edit, Undo from the keyboard or toolbar, a reload) means

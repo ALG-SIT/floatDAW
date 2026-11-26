@@ -876,7 +876,7 @@ fn set_instrument_inserts_or_rebuilds_the_chain_keeping_effects() {
         "set_instrument",
         json!({"track": "Keys", "instrument": "Float Drums"}),
     );
-    assert!(edit.destructive, "rebuilding the chain needs approval");
+    assert!(!edit.destructive, "rebuilding the chain is reversible");
     assert!(Uuid::parse_str(edit.created["instrument_instance_id"].as_str().unwrap()).is_ok());
     assert_eq!(
         edit.created["instance_id"],
@@ -1311,18 +1311,32 @@ mod runtime {
         assert!(error.to_string().contains("outside bars 1"), "{error}");
         assert_eq!(facade.revision().unwrap(), revision);
 
-        // Replacing an existing instrument is destructive; the ExecuteSafe connection is refused.
-        let refused = facade
+        let replaced = facade
             .agent_call(
                 "set_instrument".into(),
-                json!({"track": track, "instrument": "Float Drums"}),
+                json!({"track":track,"instrument":"Float Drums"}),
             )
-            .unwrap_err();
-        let crate::facade::DesktopError::Tool(refused) = refused else {
-            panic!("expected a tool error")
-        };
-        assert_eq!(refused.code(), ToolErrorCode::PermissionDenied, "{refused}");
-        assert_eq!(facade.revision().unwrap(), revision);
+            .unwrap();
+        assert_eq!(replaced["revision"], revision + 1);
+        let after = facade.query_state().unwrap();
+        let effects = &after
+            .tracks
+            .iter()
+            .find(|row| row.name == "Bass")
+            .unwrap()
+            .effects;
+        assert_eq!(effects[0].plugin_id().id, "float.drums");
+        assert_eq!(effects.len(), 2);
+        facade.undo(false).unwrap();
+        let undone = facade.query_state().unwrap();
+        let old_effects = &undone
+            .tracks
+            .iter()
+            .find(|row| row.name == "Bass")
+            .unwrap()
+            .effects;
+        assert_ne!(old_effects[0].plugin_id().id, "float.drums");
+        assert_eq!(old_effects[1].params(), effects[1].params());
     }
 }
 
@@ -1605,7 +1619,10 @@ fn set_instrument_keeps_other_effect_state_and_reports_what_is_lost() {
         "set_instrument",
         json!({"track": "Keys", "instrument": "Float Drums"}),
     );
-    assert!(edit.destructive, "rebuilding the chain is destructive");
+    assert!(
+        !edit.destructive,
+        "chain rebuilding is reversible even with reported losses"
+    );
     assert_eq!(chain_ids(&next, "Keys"), vec!["float.drums", "float.eq"]);
     let kept = &next.tracks()[0].chain()[1];
     assert_eq!(kept.state_ref().map(|s| s.hash.as_str()), Some("abc123"));

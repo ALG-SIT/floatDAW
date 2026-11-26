@@ -912,7 +912,7 @@ mod tests {
         );
     }
     #[test]
-    fn stopped_turns_cannot_edit_and_stale_or_destructive_edits_are_rejected() {
+    fn stopped_turns_and_stale_edits_are_rejected_but_reversible_deletion_commits() {
         use float_core::{
             AddTrack, Batch, Command, DeleteTrack, PermissionLevel, TrackId, TrackKind,
         };
@@ -1019,7 +1019,7 @@ mod tests {
         );
         assert_eq!(gate.call("execute_commands", params).is_error, Some(true));
         let delete = Batch::new("Delete", vec![Command::DeleteTrack(DeleteTrack { track })]);
-        assert_eq!(
+        assert_ne!(
             gate.call(
                 "execute_commands",
                 json!({"batch":delete,"expected_revision":1})
@@ -1040,7 +1040,9 @@ mod tests {
             gate.call("get_project_overview", json!({})).is_error,
             Some(true)
         );
-        assert_eq!(api.current_project().unwrap().1, 1);
+        let (project, revision) = api.current_project().unwrap();
+        assert_eq!(revision, 2);
+        assert!(project.track(track).is_none());
         let path = trace.lock().unwrap().path().unwrap().to_owned();
         let records: Vec<Value> = std::fs::read_to_string(path)
             .unwrap()

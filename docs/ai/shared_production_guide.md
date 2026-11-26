@@ -74,10 +74,11 @@ command validationに従う。
 
 BatchはCoreで検証され、失敗時に一部だけ適用されることはない。直接編集とbranch mergeのどちらもbase revisionを指定し、
 競合時は状態を再取得する。
-破壊的draftでは`request_draft_confirmation`で正確な差分を示し、有効期間5分の一回限りのreceiptを取得する。
+[ADR-0132](../adr/0132-reversible-edits-need-no-approval.md)に従い、Undoで戻せる編集は承認なしで反映する。
+Undoで戻せないdraftでは`request_draft_confirmation`で正確な差分を示し、有効期間5分の一回限りのreceiptを取得する。
 必要な明示承認を経て`confirm_draft`を呼ぶ。receiptはruntime、revision、draft本文hashに束縛され、再利用や内容変更は拒否される。
 このreceiptは人間のクリックを証明しない。Agentはモデルが生成した`confirmed`値で代用せず、ユーザーの承認を必要とする
-経路ではUIなどが返したreceiptなしに確認操作を発行しない。undo／redoにもrevisionに束縛した履歴確認を使う。
+経路ではUIなどが返したreceiptなしに確認操作を発行しない。通常のUndo／Redoでは承認を求めず、対象revisionを検査する。
 保存、履歴、Undo／redoには共通APIを使い、実際の結果を確認する。`save_current_project`はGUIと同じ保存処理を呼び、
 `.floatproj`を再び単一ファイルへまとめる。session／branchだけを更新した場合も保存対象となり、再起動後に保持される。
 単一ファイル形式では制作記録だけの変更も未保存として表示する。制作パネルの操作／更新で同じrevisionの表示を再取得する。
@@ -166,7 +167,7 @@ Partner内で会話・提案・制作の画面を切り替える必要はない�
 
 依頼文が提案やDraftを求めている場合は、Draftモードになる。このモードでは本体へコミットせず、runの開始時のrevisionに対する1つのDraftに変更を積む。run中に本体が変わった場合、Draftを新しい本体へ移さずに止まる。
 
-ユーザーが選択したトラックやクリップがある場合、その範囲の外を変える編集は拒否する。既存の楽器の差し替えなど、置き換えや削除を伴う変更は反映しない。承認待ちのDraftとして保存し、ユーザーの判断を待つ。
+ユーザーが選択したトラックやクリップがある場合、その範囲の外を変える編集は拒否する。既存の楽器の差し替えやトラック・クリップの削除も、Undoで戻せるため、直接モードでは承認なしで反映する。Undoで戻せない操作は承認待ちのDraftとし、カードの「採用」で承認する。
 
 ### 終了と検証
 

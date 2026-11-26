@@ -347,13 +347,13 @@ mod tests {
         assert!(ids.contains("command.update_automation_point"));
         assert!(ids.contains("command.delete_automation_point"));
         assert!(ids.contains("command.reorder_plugin_chain"));
-        assert_eq!(
-            command_capability(CommandKind::DeleteAutomationPoint).permission_class(),
-            PermissionClass::Destructive
-        );
-        assert_eq!(
-            command_capability(CommandKind::ReorderPluginChain).permission_class(),
-            PermissionClass::Safe
-        );
+        for &kind in COMMAND_KINDS {
+            assert_eq!(
+                command_capability(kind).permission_class(),
+                PermissionClass::Safe,
+                "{kind:?}"
+            );
+        }
+        assert!(registry.iter().all(|entry| entry.risk == ActionRisk::Safe));
     }
 }

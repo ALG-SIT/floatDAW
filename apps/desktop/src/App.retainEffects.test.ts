@@ -19,8 +19,8 @@ describe("retained FX command bridge", () => {
   it("generates the actual UI deletion and instrument replacement batches for core replay", () => {
     const deletion = makeRemoveEffectsCommand(track.track_id, [uuid(11)], "Remove one EQ");
     const replacement = makeInsertOrReplaceInstrumentCommand(track, "builtin:float.synth", uuid(20), "Fresh synth", []);
-    expect(isDestructiveBatch(deletion)).toBe(true);
-    expect(isDestructiveBatch(replacement)).toBe(true);
+    expect(isDestructiveBatch(deletion)).toBe(false);
+    expect(isDestructiveBatch(replacement)).toBe(false);
     expect(replacement.commands).toHaveLength(2);
     expect(deletion.commands).toEqual([{ kind: "remove_effect", payload: { track: track.track_id, instance: uuid(11) } }]);
     expect(replacement.commands).toEqual([

@@ -393,7 +393,7 @@ fn save_project_rejects_read_only_principals_before_touching_persistence() {
 }
 
 #[test]
-fn destructive_approval_is_exact_single_use_and_not_gui_bound() {
+fn optional_draft_approval_receipt_is_exact_single_use_and_not_gui_bound() {
     let (_, external, internal) = api();
     let id = TrackId::from_uuid(Uuid::new_v4());
     external.execute_commands(track(id)).unwrap();
@@ -402,14 +402,21 @@ fn destructive_approval_is_exact_single_use_and_not_gui_bound() {
         .commands
         .push(Command::DeleteTrack(float_core::DeleteTrack { track: id }));
     let before = external.current_project().unwrap();
-    assert!(
-        external
-            .execute_commands_at_revision(batch.clone(), before.1)
-            .is_err()
-    );
-    assert_eq!(external.current_project().unwrap(), before);
+    let direct = external
+        .execute_commands_at_revision(batch.clone(), before.1)
+        .unwrap();
+    assert!(external.get_project_overview().unwrap().tracks.is_empty());
+    external.history_move(false, direct.revision).unwrap();
+    assert_eq!(external.current_project().unwrap().0, before.0);
     let proposal = external.propose_commands(batch, None).unwrap();
-    assert!(external.adopt_draft(proposal.draft_id).is_err());
+    let drafts = external.list_drafts().unwrap();
+    assert!(
+        !drafts
+            .iter()
+            .find(|draft| draft.draft_id == proposal.draft_id)
+            .unwrap()
+            .destructive
+    );
     let approval = external
         .agent_call(
             "request_draft_confirmation",

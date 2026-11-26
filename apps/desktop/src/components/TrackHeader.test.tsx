@@ -807,8 +807,8 @@ describe("inline track rename", () => {
   });
 });
 
-describe("inline automation clear confirm and menu divider", () => {
-  it("clears automation only after an inline confirm, never via window.confirm", async () => {
+describe("automation clear and menu divider", () => {
+  it("clears automation on one click without asking for confirmation", async () => {
     const confirmSpy = vi.spyOn(window, "confirm");
     const onClear = vi.fn();
     const host = document.createElement("div");
@@ -818,14 +818,6 @@ describe("inline automation clear confirm and menu divider", () => {
     await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} track={{ ...track, automation: [lane] }} expanded onClearAutomation={onClear} /></I18nProvider>));
     const clear = () => host.querySelector<HTMLButtonElement>(".automation-lane-header button")!;
     await act(async () => clear().click());
-    expect(onClear).not.toHaveBeenCalled();
-    const confirm = host.querySelector<HTMLButtonElement>(".automation-clear-confirm")!;
-    expect(confirm.textContent).toBe("Confirm");
-    await act(async () => { confirm.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-    expect(host.querySelector(".automation-clear-confirm")).toBeNull();
-    expect(onClear).not.toHaveBeenCalled();
-    await act(async () => clear().click());
-    await act(async () => host.querySelector<HTMLButtonElement>(".automation-clear-confirm")!.click());
     expect(onClear).toHaveBeenCalledOnce();
     expect(confirmSpy).not.toHaveBeenCalled();
     confirmSpy.mockRestore();
@@ -864,7 +856,7 @@ it("forwards selection modifiers but keeps controls from selecting or starting a
   await act(async () => root.unmount()); host.remove();
 });
 
-it("confirms removal of the group bus before ungrouping", async () => {
+it("ungroups with one click and closes the menu", async () => {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
@@ -875,12 +867,10 @@ it("confirms removal of the group bus before ungrouping", async () => {
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Collapse group"]')!.click());
   expect(onToggleGroup).toHaveBeenCalledOnce();
   await act(async () => host.querySelector("article")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
-  const item = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(button => button.textContent?.includes("Ungroup") || button.textContent?.includes("Confirm"))!;
-  await act(async () => item().click());
-  expect(onUngroup).not.toHaveBeenCalled();
-  expect(item().textContent).toContain("inserts and sends");
+  const item = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(button => button.textContent?.includes("Ungroup"))!;
   await act(async () => item().click());
   expect(onUngroup).toHaveBeenCalledOnce();
+  expect(item()).toBeUndefined();
   await act(async () => root.unmount());
   host.remove();
 });

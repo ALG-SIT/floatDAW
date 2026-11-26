@@ -1476,28 +1476,15 @@ pub async fn get_parameter_metadata(
 
 #[tauri::command]
 pub async fn adopt_draft(
-    app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<Option<CommitView>, String> {
-    // The confirmation dialog runs on the blocking pool (as undo/redo already do), never on the
-    // Tauri main thread, so waiting for the user cannot stall the event loop or the executor.
+    // The trusted UI's Adopt action is the explicit decision; the facade applies only
+    // this stored draft at its base revision.
     let facade = state.facade.clone();
     run_service_call("adopt_draft", move || {
-        let destructive = facade
-            .draft_requires_confirmation(draft_id)
-            .map_err(error_string)?;
-        let confirmed = !destructive
-            || native_confirmation(
-                &app,
-                "Adopt destructive AI proposal?",
-                "This proposal deletes tracks or clips. Review the proposal card before continuing.",
-            );
-        if !confirmed {
-            return Ok(None);
-        }
         facade
-            .adopt_draft(draft_id, destructive)
+            .adopt_draft(draft_id, true)
             .map(Some)
             .map_err(error_string)
     })

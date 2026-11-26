@@ -882,19 +882,8 @@ export function getEffectDisplayName(
   return formatPluginIdName(effect.plugin_id.backend, effect.plugin_id.id);
 }
 
-export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
-  "delete_track",
-  "ungroup_tracks",
-  "delete_clip",
-  "delete_marker",
-  "delete_tempo_change",
-  "delete_meter_change",
-  "replace_plugin_chain",
-  "remove_effect",
-  "clear_automation",
-  "delete_automation_point",
-  "remove_send",
-]);
+// Only edits that CommandBus Undo cannot fully reverse belong here (ADR-0132).
+export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>();
 
 /** Bind approval to an explicit target, or the project revision currently displayed. */
 export function destructiveBatchRevision(baseRevision: number | undefined, displayedRevision: number | undefined): number {
@@ -2227,7 +2216,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
   const [dismissedLoadNotice, setDismissedLoadNotice] = useState<string | null>(null);
-  // Offer Undo only after the confirmed deletion has committed.
+  // Offer Undo only after the deletion has committed.
   const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
   const { notice: undoNotice, show: showUndoNotice, dismiss: dismissUndoNotice, canUndo: undoNoticeCanUndo } = useUndoNotice(ui.project?.revision);
   const saveGateRef = useRef(false);
@@ -4647,7 +4636,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                           },
                         },
                       ],
-                    });
+                    }, "ui", undefined, ui.project?.revision);
                   }}
                 />)}
                 <div className="add-track-row"><button data-testid="add-track" aria-haspopup="dialog" onClick={() => setShowAddTrack(true)}><Icon name="plus" />{t("track.addNew")}</button>
@@ -4671,7 +4660,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onMove={(id, beat) => applyBatch({ label: t("cmd.moveTempoChange"),
                   commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
-                  commands: [{ kind: "delete_tempo_change", payload: { id } }] }).then(() => {})} /> : undefined}
+                  commands: [{ kind: "delete_tempo_change", payload: { id } }] }, "ui", undefined, ui.project?.revision).then(() => {})} /> : undefined}
               onToggleChordLane={() => setChordLaneOpen(open => !open)}
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
@@ -4707,7 +4696,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 if (owner) setSelectedTrackId(owner.track_id);
               }}
               onApplyBatch={(batch) => {
-                // Delete clip goes through confirm_destructive; others through apply_batch
                 const hasDelete = batch.commands.some((c) => c.kind === "delete_clip");
                 if (hasDelete) {
                   const source = pendingTimelineSource.current;

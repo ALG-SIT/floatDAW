@@ -737,7 +737,7 @@ describe("instrument and destructive batch helpers", () => {
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "unknown" } })).toBe(false);
   });
 
-  it("identifies destructive batches including remove_effect and delete_track", () => {
+  it("treats reversible removals and insertions as ordinary edits", () => {
     const dummyTrack = {
       track_id: "tr-1",
       effects: [],
@@ -745,25 +745,26 @@ describe("instrument and destructive batch helpers", () => {
 
     // Removal targets one explicit instance.
     const removeBatch = makeRemoveEffectsCommand(dummyTrack.track_id, ["device-id"], "Remove device");
-    expect(isDestructiveBatch(removeBatch)).toBe(true);
+    expect(DESTRUCTIVE_COMMAND_KINDS.size).toBe(0);
+    expect(isDestructiveBatch(removeBatch)).toBe(false);
 
     const deleteTrackBatch: Batch = {
       label: "Delete Track",
       commands: [{ kind: "delete_track", payload: { track: "tr-1" } }],
     };
-    expect(isDestructiveBatch(deleteTrackBatch)).toBe(true);
+    expect(isDestructiveBatch(deleteTrackBatch)).toBe(false);
 
     const deleteClipBatch: Batch = {
       label: "Delete Clip",
       commands: [{ kind: "delete_clip", payload: { clip: "cl-1" } }],
     };
-    expect(isDestructiveBatch(deleteClipBatch)).toBe(true);
+    expect(isDestructiveBatch(deleteClipBatch)).toBe(false);
 
     const removeSendBatch: Batch = {
       label: "Remove Send",
       commands: [{ kind: "remove_send", payload: { source: "a", destination: "b" } }],
     };
-    expect(isDestructiveBatch(removeSendBatch)).toBe(true);
+    expect(isDestructiveBatch(removeSendBatch)).toBe(false);
 
     // Safe operations
     const insertBatch = makeInsertBuiltinEffectCommand("tr-1", "float.eq", "inst-eq", 0);

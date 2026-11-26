@@ -2730,8 +2730,7 @@ impl DesktopFacade {
     }
 
     /// Applies the editor's atomic move/paste plus automatic overlap cleanup.
-    /// The narrow command allowlist prevents this confirmed path from becoming a
-    /// general-purpose destructive WebView capability; normal history is the audit log.
+    /// The narrow command allowlist restricts this endpoint to arrangement edits.
     pub fn apply_internal_arrangement_batch(
         &self,
         batch: Batch,
@@ -2753,10 +2752,9 @@ impl DesktopFacade {
         if !has_primary || !allowed {
             return Err(DesktopError::NotDestructive);
         }
-        let result = self.service.apply_batch(
-            batch,
-            user_context(PermissionLevel::ExecuteDestructiveRequiresConfirm, true),
-        )?;
+        let result = self
+            .service
+            .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
         Ok(CommitView::from(result))
     }
 
@@ -4280,7 +4278,7 @@ impl DesktopFacade {
         })
     }
 
-    /// Returns whether a pending draft requires native confirmation.
+    /// Returns whether a pending draft needs explicit approval for automation.
     pub fn draft_requires_confirmation(&self, draft_id: Uuid) -> Result<bool, DesktopError> {
         self.list_drafts()?
             .into_iter()

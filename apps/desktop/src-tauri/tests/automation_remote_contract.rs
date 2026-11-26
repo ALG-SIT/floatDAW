@@ -241,18 +241,22 @@ fn remote_destructive_rpc_requires_a_boolean_decision_and_false_does_not_apply()
         assert_eq!(facade.revision().unwrap(), revision);
         assert_user_tracks(facade, master, id, 1);
         params["approve"] = json!(true);
-        params["base_revision"] = json!(revision - 1);
         assert!(dispatch(ctx, "confirm_destructive", &params).is_err());
         assert_eq!(facade.revision().unwrap(), revision);
-        params["base_revision"] = json!(revision);
-        dispatch(ctx, "confirm_destructive", &params).unwrap();
+        assert_user_tracks(facade, master, id, 1);
+        let mut direct = json!({"batch":params["batch"], "base_revision": revision - 1});
+        let error = dispatch(ctx, "apply_batch", &direct).unwrap_err();
+        assert!(error.message.contains("revision"), "{error:?}");
+        assert_eq!(facade.revision().unwrap(), revision);
+        direct["base_revision"] = json!(revision);
+        dispatch(ctx, "apply_batch", &direct).unwrap();
         assert_user_tracks(facade, master, id, 0);
-        assert!(dispatch(ctx, "confirm_destructive", &params).is_err());
+        assert!(dispatch(ctx, "apply_batch", &direct).is_err());
     });
 }
 
 #[test]
-fn remote_history_approval_is_boolean_and_revision_bound() {
+fn remote_history_moves_need_no_approval_and_remain_revision_bound() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
     for method in ["undo", "redo"] {
@@ -269,22 +273,14 @@ fn remote_history_approval_is_boolean_and_revision_bound() {
             .unwrap();
             assert_eq!(facade.revision().unwrap(), initial_revision + 1);
             if method == "redo" {
-                dispatch(ctx, "confirm_destructive", &json!({"approve":true,
+                dispatch(ctx, "apply_batch", &json!({
                     "base_revision":facade.revision().unwrap(),
                     "batch":{"label":"Delete Original","commands":[{"kind":"delete_track","payload":{"track":id}}]}
                 })).unwrap();
-                dispatch(ctx, "undo", &json!({"approve":true})).unwrap();
+                dispatch(ctx, "undo", &json!({})).unwrap();
             }
             let revision = facade.revision().unwrap();
             let before = serde_json::to_value(facade.query_state().unwrap()).unwrap();
-            for params in [json!({}), json!({"approve":false,"base_revision":revision})] {
-                let error = dispatch(ctx, method, &params).unwrap_err();
-                assert!(
-                    error.message.starts_with("confirmation is required for "),
-                    "{error:?}"
-                );
-                assert_eq!(facade.revision().unwrap(), revision);
-            }
             for approve in [json!(null), json!("true"), json!(1), json!({}), json!([])] {
                 let error = dispatch(
                     ctx,
@@ -323,22 +319,10 @@ fn remote_history_approval_is_boolean_and_revision_bound() {
                 serde_json::to_value(facade.query_state().unwrap()).unwrap()["tracks"],
                 before["tracks"]
             );
-            dispatch(
-                ctx,
-                method,
-                &json!({"approve":true,"base_revision":revision}),
-            )
-            .unwrap();
+            dispatch(ctx, method, &json!({"base_revision":revision})).unwrap();
             assert_eq!(facade.revision().unwrap(), revision + 1);
             assert_user_tracks(facade, master, id, 0);
-            assert!(
-                dispatch(
-                    ctx,
-                    method,
-                    &json!({"approve":true,"base_revision":revision})
-                )
-                .is_err()
-            );
+            assert!(dispatch(ctx, method, &json!({"base_revision":revision})).is_err());
         });
     }
 }

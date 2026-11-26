@@ -469,18 +469,15 @@ fn sdk_instrument_rpc_rejects_second_instrument_but_allows_effect_and_product_na
     assert!(state.load_notice.unwrap().contains("multiple instruments"));
     booted
         .facade
-        .apply_confirmed_destructive(
-            float_core::Batch::new(
-                "Repair",
-                vec![float_core::Command::ReplacePluginChain(
-                    float_core::ReplacePluginChain {
-                        track,
-                        plugin_ids: vec![native],
-                    },
-                )],
-            ),
-            true,
-        )
+        .apply_batch(float_core::Batch::new(
+            "Repair",
+            vec![float_core::Command::ReplacePluginChain(
+                float_core::ReplacePluginChain {
+                    track,
+                    plugin_ids: vec![native],
+                },
+            )],
+        ))
         .unwrap();
     assert!(booted.facade.query_state().unwrap().load_notice.is_none());
     booted.runtime.shutdown().unwrap();

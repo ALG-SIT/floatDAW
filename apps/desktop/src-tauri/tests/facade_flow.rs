@@ -137,7 +137,7 @@ fn facade_tracks_explicit_save_state_and_creates_empty_midi_clips() {
 }
 
 #[test]
-fn destructive_batch_requires_internal_confirmation_and_rejection_is_unchanged() {
+fn track_deletion_uses_apply_batch_and_not_the_irreversible_rpc() {
     let (_fixture, _temp, _service, facade, _drafts) = setup();
     let track = TrackId::from_uuid(Uuid::new_v4());
     facade
@@ -155,7 +155,11 @@ fn destructive_batch_requires_internal_confirmation_and_rejection_is_unchanged()
     );
     assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
 
-    facade.apply_confirmed_destructive(delete, true).unwrap();
+    assert!(matches!(
+        facade.apply_confirmed_destructive(delete.clone(), true),
+        Err(float_desktop::DesktopError::NotDestructive)
+    ));
+    facade.apply_batch(delete).unwrap();
     assert!(facade.query_state().unwrap().tracks.is_empty());
 }
 

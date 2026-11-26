@@ -842,7 +842,7 @@ impl Run<'_> {
             .join("\n");
         let mode = match self.mode {
             Mode::Direct => {
-                "Edits are applied to the project as you make them. The whole request undoes as one step, so make purposeful edits; do not ask for confirmation of ordinary edits the user requested."
+                "Edits are applied to the project as you make them. The whole request undoes as one step, so make purposeful edits; do not ask for approval of requested edits that Undo can restore, including instrument replacement and track or clip removal. Only irreversible edits require the user's approval."
             }
             Mode::Draft => {
                 "The user asked for a proposal. Your edits build one Draft that the user reviews and adopts; the project itself does not change during this request. Tools that record, import, export, or load files are unavailable. Because the user reviews the Draft before anything changes, choose unspecified details yourself (placement, range, instrument) and state them in finish instead of asking."
@@ -2927,7 +2927,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
     }
 
     /// The one path every edit takes: scope check, then stage into the Draft
-    /// or commit through the run's API (its Undo group). A destructive change
+    /// or commit through the run's API (its Undo group). An irreversible change
     /// becomes a separate Draft that waits for the user's approval.
     async fn apply_edit(&mut self, batch: float_core::Batch, edit: PendingEdit) -> Outcome {
         let (created_tracks, created_clips) = created_ids(&batch);
@@ -3043,12 +3043,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                     .or(self.no_change_guard_revision);
                 Outcome::Protected(save_failed_result(&label, &error))
             }
-            Err(error)
-                if error.code() == float_tools::ToolErrorCode::PermissionDenied
-                    || error.code() == float_tools::ToolErrorCode::ConfirmationRequired =>
-            {
-                // The policy refused to commit this content directly (for
-                // example a destructive command); the user decides instead.
+            Err(error) if error.code() == float_tools::ToolErrorCode::ConfirmationRequired => {
                 self.request_approval(batch, edit).await
             }
             Err(error) => {
@@ -3096,7 +3091,7 @@ Budget: {} model calls left, about {used}% of context used, {} s left.",
                 Outcome::Protected(json!({
                     "outcome": "needs_user_approval",
                     "draft_id": id,
-                    "text": format!("{} replaces or removes existing material, so it was not applied. It is saved as a Draft for the user to review and adopt. Do not try to apply it another way; continue with other work or finish and tell the user it awaits approval.", edit.summary),
+                    "text": format!("{} cannot be fully undone, so it was not applied. It is saved as a Draft for the user to review and adopt. Do not try to apply it another way; continue with other work or finish and tell the user it awaits approval.", edit.summary),
                     "warnings": edit.warnings,
                 }))
             }

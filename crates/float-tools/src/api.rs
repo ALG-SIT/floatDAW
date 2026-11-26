@@ -2453,8 +2453,7 @@ impl ToolApi {
             None => self.service.propose_batch(batch.clone(), context),
         }
         .map_err(map_service_thread_error)?;
-        let destructive = batch_is_destructive(&batch)
-            || draft.structured_diff().impact().destructive_effects() > 0;
+        let destructive = batch_is_destructive(&batch);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
         let plan = plan_for_batch(&batch, draft.structured_diff());
@@ -2872,8 +2871,7 @@ impl ToolApi {
             )
             .map_err(map_service_thread_error)?;
 
-        let destructive = batch_is_destructive(&batch_delta)
-            || draft.structured_diff().impact().destructive_effects() > 0;
+        let destructive = batch_is_destructive(&batch_delta);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
 
@@ -3175,7 +3173,7 @@ impl ToolApi {
         if draft.destructive && !confirmed {
             return Err(ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
-                "The destructive proposal was not confirmed by the native UI.",
+                "The irreversible proposal was not explicitly approved.",
             )
             .with_detail("draft_id", json!(draft_id)));
         }
@@ -3957,7 +3955,7 @@ pub struct DiffSummary {
     pub change_count: usize,
     /// Number of materially affected entities.
     pub affected_entities: usize,
-    /// Number of destructive effects.
+    /// Number of removed entities; informational only, not used for approval.
     pub destructive_effects: usize,
     /// Ordered semantic operations.
     pub operations: Vec<DiffOperation>,
@@ -3985,7 +3983,7 @@ pub struct DraftView {
     pub label: String,
     /// Revision used to validate the proposal.
     pub base_revision: u64,
-    /// Whether native confirmation is required before adoption.
+    /// Whether this proposal cannot be fully reversed by CommandBus Undo.
     pub destructive: bool,
     /// Complete proposed structured change.
     pub diff: StructuredDiff,

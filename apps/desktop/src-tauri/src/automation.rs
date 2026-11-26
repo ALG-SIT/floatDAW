@@ -1148,7 +1148,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let approve: bool = param_opt(params, "approve")?.unwrap_or(false);
             if facade.draft_requires_confirmation(draft_id)? && !approve {
                 return Err(RpcError::new(
-                    "draft deletes tracks or clips; pass approve: true to adopt it",
+                    "draft cannot be fully undone; pass approve: true to adopt it",
                 ));
             }
             ok(facade.adopt_draft(draft_id, approve)?)

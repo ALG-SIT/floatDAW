@@ -560,11 +560,7 @@ fn snapshot_undo_redo_roundtrip_restores_project_state() {
     let after = bus.project().clone();
 
     let policy = permissive_policy(16);
-    assert!(matches!(
-        bus.undo(&policy, false),
-        Err(CommandError::ConfirmationRequired { kind: None })
-    ));
-    bus.undo(&policy, true).unwrap();
+    bus.undo(&policy, false).unwrap();
     assert_eq!(bus.project(), &before);
     bus.redo(&policy, false).unwrap();
     assert_eq!(bus.project(), &after);
@@ -613,11 +609,7 @@ fn batch_can_add_track_then_add_clip_to_that_track_and_undo_both() {
     assert_eq!(bus.history().len(), 1);
 
     let policy = permissive_policy(16);
-    assert!(matches!(
-        bus.undo(&policy, false),
-        Err(CommandError::ConfirmationRequired { kind: None })
-    ));
-    bus.undo(&policy, true).unwrap();
+    bus.undo(&policy, false).unwrap();
     assert_eq!(bus.project(), &before);
 }
 
@@ -664,43 +656,35 @@ fn dependent_batch_failure_leaves_complete_bus_state_unchanged() {
 }
 
 #[test]
-fn destructive_command_is_rejected_or_requires_confirmation() {
+fn track_deletion_does_not_grant_execution_to_restricted_policies() {
     let track = audio_track(2, Vec::new());
-    let mut safe_bus = CommandBus::new(project(vec![track.clone()]));
     let batch = Batch::new(
         "delete",
         vec![Command::DeleteTrack(DeleteTrack { track: track.id() })],
     );
-    let error = safe_bus
-        .apply_batch(
-            batch.clone(),
-            user_context(
-                1,
-                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
-            ),
-        )
-        .unwrap_err();
-    assert_eq!(error, CommandError::DestructiveNotAllowed);
-
-    let mut confirm_bus = CommandBus::new(project(vec![track]));
-    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
-    let error = confirm_bus
-        .apply_batch(batch.clone(), user_context(2, policy.clone()))
-        .unwrap_err();
-    assert_eq!(
-        error,
-        CommandError::ConfirmationRequired {
-            kind: Some(CommandKind::DeleteTrack)
-        }
-    );
-    confirm_bus
-        .apply_batch(batch, user_context(3, policy).with_confirmation(true))
-        .unwrap();
-    assert!(confirm_bus.project().tracks().is_empty());
+    for (level, expected) in [
+        (PermissionLevel::ReadOnly, CommandError::ReadOnly),
+        (
+            PermissionLevel::ProposeOnly,
+            CommandError::ExecuteNotAllowed,
+        ),
+    ] {
+        let mut bus = CommandBus::new(project(vec![track.clone()]));
+        let before = bus.clone();
+        assert_eq!(
+            bus.apply_batch(
+                batch.clone(),
+                user_context(1, CommandPolicy::for_level(level, 16))
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(bus, before);
+    }
 }
 
 #[test]
-fn midi_join_batch_enforces_delete_permission_and_restores_exact_snapshots() {
+fn midi_join_batch_needs_no_confirmation_and_restores_exact_snapshots() {
     let before = project(vec![midi_track(
         2,
         vec![
@@ -733,41 +717,19 @@ fn midi_join_batch_enforces_delete_permission_and_restores_exact_snapshots() {
         ],
     );
     let mut bus = CommandBus::new(before.clone());
-    let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
-    assert_eq!(
-        bus.apply_batch(batch.clone(), user_context(1, safe))
-            .unwrap_err(),
-        CommandError::DestructiveNotAllowed
-    );
-    assert_eq!(bus.project(), &before);
-    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
-    assert_eq!(
-        bus.apply_batch(batch.clone(), user_context(2, policy.clone()))
-            .unwrap_err(),
-        CommandError::ConfirmationRequired {
-            kind: Some(CommandKind::DeleteClip)
-        }
-    );
-    assert_eq!(bus.project(), &before);
-    bus.apply_batch(
-        batch,
-        user_context(3, policy.clone()).with_confirmation(true),
-    )
-    .unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    bus.apply_batch(batch, user_context(1, policy.clone()))
+        .unwrap();
     let after = bus.project().clone();
     assert_eq!(after.track(track_id(2)).unwrap().clips().len(), 1);
-    assert!(bus.undo(&policy, false).is_err());
-    assert_eq!(bus.project(), &after);
-    bus.undo(&policy, true).unwrap();
+    bus.undo(&policy, false).unwrap();
     assert_eq!(bus.project(), &before);
-    assert!(bus.redo(&policy, false).is_err());
-    assert_eq!(bus.project(), &before);
-    bus.redo(&policy, true).unwrap();
+    bus.redo(&policy, false).unwrap();
     assert_eq!(bus.project(), &after);
 }
 
 #[test]
-fn result_diff_can_make_a_safe_command_destructive() {
+fn trim_to_zero_reports_removal_impact_but_needs_no_confirmation() {
     let track = audio_track(2, vec![audio_clip(20, 0, 48_000)]);
     let mut bus = CommandBus::new(project(vec![track]));
     let batch = Batch::new(
@@ -779,17 +741,24 @@ fn result_diff_can_make_a_safe_command_destructive() {
         })],
     );
 
-    let error = bus
-        .apply_batch(
-            batch,
-            user_context(
-                1,
-                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
-            ),
-        )
-        .unwrap_err();
-
-    assert_eq!(error, CommandError::DestructiveNotAllowed);
+    let before = bus.project().clone();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    let ApplyBatchResult::Committed(commit) = bus
+        .apply_batch(batch, user_context(1, policy.clone()))
+        .unwrap()
+    else {
+        panic!("expected a committed trim");
+    };
+    assert_eq!(commit.structured_diff().impact().destructive_effects(), 1);
+    assert_eq!(
+        bus.project().clip(clip_id(20)).unwrap().1.extent,
+        ClipExtent::Samples { len: 0 }
+    );
+    let trimmed = bus.project().clone();
+    bus.undo(&policy, false).unwrap();
+    assert_eq!(bus.project(), &before);
+    bus.redo(&policy, false).unwrap();
+    assert_eq!(bus.project(), &trimmed);
 }
 
 #[test]

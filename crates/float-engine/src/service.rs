@@ -9282,8 +9282,13 @@ mod offline_graph_cache_tests {
         let service =
             EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
         let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
-        let policy =
-            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+        let policy = CommandPolicy::new(
+            PermissionLevel::ExecuteSafe,
+            true,
+            false,
+            vec![float_core::CommandKind::DeleteTrack],
+            16,
+        );
         let add_track = |id| {
             Batch::new(
                 "Add track",

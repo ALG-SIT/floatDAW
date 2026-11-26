@@ -32,7 +32,7 @@ CodexのChatGPTログインはエージェントが進める。Claudeの端末�
 
 ACPセッションには、接続専用の認証付きloopback MCPサーバーを渡す。公開する操作は共通Agent APIの許可リストから選び、それぞれのJSON Schemaを個別のMCPツールとして公開する。変更は既存のToolApiとCommandBusを通り、revision検査、一括反映、履歴を保つ。
 
-各依頼にrun IDとUndoグループを割り当てる。Draftの所有者はGUI側に保ち、利用者が既存のDraft画面で採用できるようにする。外部エージェントには承認証票の発行・消費、Draftの採用、Undo/Redoの操作を公開しない。破壊的な変更はDraftとして提示し、利用者がFloatで承認する。
+各依頼にrun IDとUndoグループを割り当てる。Draftの所有者はGUI側に保ち、利用者が既存のDraft画面で採用できるようにする。外部エージェントには承認証票の発行・消費、Draftの採用、Undo/Redoの操作を公開しない。[ADR-0132](0132-reversible-edits-need-no-approval.md)により、削除や差し替えなどUndoで戻せる編集を、付与された実行権限の範囲で直接反映できる。Undoで戻せない変更には、利用者がFloatで承認するDraftを使う。
 
 ACPのツール実行許可は、エージェント自身のツールを実行する許可である。DAWの破壊的変更への承認を兼ねない。モデルの返答、ツールのタイトル、終了理由も、DAWの変更や検証が成功した証明にはしない。
 

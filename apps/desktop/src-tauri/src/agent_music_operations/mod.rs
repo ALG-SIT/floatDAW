@@ -225,7 +225,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<SetInstrumentArgs>(
             "set_instrument",
-            "Change the instrument of a MIDI track. Returns full instance_id/instrument_instance_id UUIDs for follow-up plug-in sound operations. Replacing an existing instrument rebuilds the effect chain and needs destructive-action approval.",
+            "Change the instrument of a MIDI track. Returns full instance_id/instrument_instance_id UUIDs for follow-up plug-in sound operations. Replacing an existing instrument rebuilds the effect chain and is undoable.",
         ),
         description::<AddEffectArgs>(
             "add_effect",
@@ -302,11 +302,11 @@ fn commit_error(error: DesktopError) -> ToolError {
             .with_hint("Read the project again and repeat the edit."),
             float_core::CommandError::ConfirmationRequired { .. } => ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
-                "This edit replaces parts of the project and needs destructive-action approval. Nothing was changed.",
+                "This irreversible edit needs explicit approval. Nothing was changed.",
             ),
             float_core::CommandError::DestructiveNotAllowed => ToolError::new(
                 ToolErrorCode::PermissionDenied,
-                "This edit replaces parts of the project and needs destructive-action approval, which this connection does not have. Nothing was changed.",
+                "This connection cannot execute irreversible edits. Nothing was changed.",
             ),
             float_core::CommandError::ExecuteNotAllowed | float_core::CommandError::ReadOnly => {
                 ToolError::new(

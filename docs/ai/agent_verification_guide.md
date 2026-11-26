@@ -102,22 +102,29 @@ Automation RPCの`duplicate_tracks`は`track_ids`と`base_revision`を必須と�
 floatctl --project P duplicate_tracks '{"track_ids":["<track UUID>"],"base_revision":1}'
 ```
 
-ブラウザーのリモートアダプターは、`confirm_destructive`のバッチとrevisionを確認前に保存する。
+トラック・クリップの削除やプラグインの差し替えは、Undoで戻せる通常の編集である（[ADR-0132](../adr/0132-reversible-edits-need-no-approval.md)）。
+`floatctl`では`apply_batch`を使い、対象revisionが分かる場合は`base_revision`で指定する。
+
+```sh
+floatctl --project P apply_batch '{"batch":{"label":"Delete track","commands":[{"kind":"delete_track","payload":{"track":"<track UUID>"}}]},"base_revision":1}'
+```
+
+将来のUndoで戻せない操作向けに`confirm_destructive`を残す。ブラウザーのリモートアダプターは、バッチとrevisionを確認前に保存する。
 確認ダイアログにはバッチ名、全コマンドのJSON、対象revisionを表示する。取消、確認APIの欠如、
 確認APIの例外では`null`を返し、ネットワークへ送信しない。承認した場合だけ、保存した元の内容へ
 `approve:true`を付けて送信する。呼び出し側が`approve:true`を渡しても、このブラウザー確認を省略しない。
 ブラウザー側のrevisionはJavaScriptで正確に表せる非負の整数に限る。
 `duplicate_tracks`と`confirm_destructive`では呼び出し元のrevisionを必須とし、欠落時に現在値を補わない。
 
-履歴パネルでは「現在」の上に、やり直せる操作が表示されます。行を選ぶと、そこまで順にやり直します。途中で承認を取り消すと、すでにやり直した操作は残ります。新しく編集すると残りの行は消えます。
+履歴パネルでは「現在」の上に、やり直せる操作が表示されます。行を選ぶと、そこまで順にやり直します。新しく編集すると残りの行は消えます。
 `query_state` の `redo_history` は同じセッションの未適用履歴を次にやり直す順で返します。従来の `history` は適用済みの新しい順のままです。
 リモートのUndo／Redoは、まず状態からrevisionを取得し、`base_revision`と`approve:false`で実行する。
-承認要求エラーのときだけ、操作名と対象revisionを表示して確認する。承認後も同じrevisionで一度だけ再送し、
-古いrevisionのエラーを再取得や再試行で回避しない。呼び出し側が`base_revision`を渡した場合はその値を使う。
+現在のコマンドでは通常のUndo／Redoに承認は不要。古いrevisionのエラーを再取得や再試行で回避しない。
+呼び出し側が`base_revision`を渡した場合はその値を使う。
 RPCのUndo／Redoは`base_revision`を省略した既存クライアントも受け付ける。
 
 ヘッドレスRPCはダイアログを出さない。`confirm_destructive`には真偽値の`approve`を必須とし、
-`false`なら適用せず`null`を返す。Undo／Redoの`approve`省略は未承認として扱い、破壊的な履歴移動を拒否する。
+`false`なら適用せず`null`を返す。Undo／Redoでは`approve`を省略できる。
 真偽値以外の`approve`は拒否する。実ブラウザーの受け入れでは、Playwrightの`page`に明示的な
 `dialog`ハンドラーを登録し、表示したバッチとrevision、取消時の送信ゼロ、承認時の送信内容を検査する。
 

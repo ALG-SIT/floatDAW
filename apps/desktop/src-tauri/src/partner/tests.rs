@@ -2930,39 +2930,72 @@ fn live_lm_studio_partner_reads_and_finishes_without_editing() {
 }
 
 #[test]
-fn replacing_an_instrument_waits_as_a_draft_for_the_users_approval() {
+fn replacing_an_existing_instrument_commits_in_the_runs_undo_group() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({
+                "name": "Keys", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY,
+            }),
+        )
+        .unwrap();
+    let read_keys = || {
+        booted
+            .facade
+            .query_state()
+            .unwrap()
+            .tracks
+            .into_iter()
+            .find(|track| track.name == "Keys")
+            .unwrap()
+    };
+    let before = read_keys();
+    assert_eq!(before.effects[0].plugin_id().id, "float.synth");
     let provider = ScriptedProvider::new(vec![
         call(
-            "create_midi_part",
-            json!({"name": "Keys", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY}),
-        ),
-        call(
             "set_instrument",
-            json!({"track": "Keys", "instrument": "Float Sampler"}),
+            json!({"track": "Keys", "instrument": "Float Piano"}),
         ),
-        finish("Switched the instrument."),
+        call("set_track_mix", json!({"track": "Keys", "gain_db": -3.0})),
+        finish("Switched the instrument and adjusted the gain."),
     ]);
     let result = run_scripted(
         &booted.facade,
         &provider,
-        "Make a keys part and use the sampler",
+        "Change the existing Keys part to piano and set its gain to -3 dB",
         None,
         CancellationToken::new(),
     );
     let artifact = run_artifact(&result);
-    assert_eq!(artifact.status, "needsinput", "{}", result.response.text);
-    let approvals = artifact.content["approvals"].as_array().unwrap();
-    assert_eq!(approvals.len(), 1);
-    // The committed track still uses the original instrument.
-    let state = booted.facade.query_state().unwrap();
-    let keys = state
-        .tracks
-        .iter()
-        .find(|track| track.name == "Keys")
+    assert_eq!(artifact.status, "completed", "{}", result.response.text);
+    assert_eq!(artifact.content["mode"], "direct");
+    assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 2);
+    assert!(artifact.content["approvals"].as_array().unwrap().is_empty());
+    assert!(result.draft_id.is_none());
+    assert!(booted.facade.list_drafts().unwrap().is_empty());
+    assert_eq!(artifact.content["undo_steps"], 1);
+    let undo_group = &artifact.content["undo_group"];
+    assert!(undo_group.is_string());
+    let history = booted
+        .facade
+        .agent_call("get_history".into(), json!({"n": 2}))
         .unwrap();
-    assert!(serde_json::to_string(keys).unwrap().contains("float.synth"));
+    for entry in history["entries"].as_array().unwrap() {
+        assert_eq!(&entry["undo_group"]["id"], undo_group);
+    }
+    let after = read_keys();
+    assert_eq!(after.effects[0].plugin_id().id, "float.piano");
+    assert_eq!(after.gain_db, float_core::Db::new(-3.0).unwrap());
+    assert_eq!(after.clips, before.clips);
+    booted.facade.undo(false).unwrap();
+    let undone = read_keys();
+    assert_eq!(undone.effects, before.effects);
+    assert_eq!(undone.gain_db, before.gain_db);
+    booted.facade.redo(false).unwrap();
+    assert_eq!(read_keys().effects, after.effects);
     booted.runtime.close_session().unwrap();
 }
 
@@ -4281,11 +4314,28 @@ fn draft_raw_lead_note_deletion_is_measured_alone_while_bass_remains_audible() {
 }
 
 #[test]
-fn deleting_selected_bus_with_incoming_sends_waits_for_approval_without_committing() {
+fn deleting_selected_bus_with_incoming_sends_commits_and_undo_restores_routes() {
     use float_core::{Batch, Command, Db, UpsertSend};
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
-    let bass = add_midi_track(&booted.facade, "Bass");
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({
+                "name": "Bass", "instrument": "Float Synth", "bars": "1-1", "notes": MELODY,
+            }),
+        )
+        .unwrap();
+    let bass = booted
+        .facade
+        .query_state()
+        .unwrap()
+        .tracks
+        .into_iter()
+        .find(|track| track.name == "Bass")
+        .unwrap()
+        .track_id;
     let hall = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
     booted
         .facade
@@ -4321,7 +4371,7 @@ fn deleting_selected_bus_with_incoming_sends_waits_for_approval_without_committi
             "edit_commands",
             json!({"label": "Delete Hall", "commands": [{"kind": "delete_track", "payload": {"track": hall}}]}),
         ),
-        finish("The Hall bus is ready to remove."),
+        finish("Removed the Hall bus."),
     ]);
     let result = run_scoped(
         &booted.facade,
@@ -4332,18 +4382,24 @@ fn deleting_selected_bus_with_incoming_sends_waits_for_approval_without_committi
         Some(hall.as_uuid().to_string()),
     );
     let after = booted.facade.query_state().unwrap();
-    assert_eq!(after.revision, revision);
-    assert_eq!(after.tracks.len(), before.tracks.len());
+    assert_eq!(after.revision, revision + 1);
+    assert_eq!(after.tracks.len(), before.tracks.len() - 1);
+    assert!(after.sends.is_empty());
     let artifact = run_artifact(&result);
     assert_eq!(
         artifact.status,
-        "needsinput",
+        "completed",
         "response={} artifact={} requests={:?}",
         result.response.text,
         artifact.content,
         provider.requests.lock().unwrap()
     );
-    assert_eq!(artifact.content["approvals"].as_array().unwrap().len(), 1);
+    assert!(artifact.content["approvals"].as_array().unwrap().is_empty());
+    assert!(result.draft_id.is_none());
+    booted.facade.undo(false).unwrap();
+    let undone = booted.facade.query_state().unwrap();
+    assert_eq!(undone.tracks, before.tracks);
+    assert_eq!(undone.sends, before.sends);
     booted.runtime.close_session().unwrap();
 }
 
