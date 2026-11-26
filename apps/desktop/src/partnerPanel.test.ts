@@ -84,7 +84,7 @@ describe("AI partner panel layout regressions", () => {
 
   it("keeps live announcements short and excludes elapsed timers and plan changes", () => {
     expect(appSource).toContain('role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}');
-    expect(appSource).toContain('className="partner-live-plan" role="group" aria-labelledby="partner-live-plan-heading"');
+    expect(appSource).toContain('className="partner-live-plan" role="group" aria-label={t("partner.planProgress"');
     expect(appSource).toContain('<small aria-hidden="true">{t("partner.elapsed"');
     expect(appSource).not.toContain('className="ai-magic-wait" role="status" aria-live="polite"');
   });

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import {
@@ -27,6 +28,8 @@ import {
 export interface AnalysisPanelProps {
   /** Current project revision; a different revision than the analysed one marks the result stale. */
   revision: number;
+  section?: { name: string; start: number; end: number };
+  onLocate?: (start: number, end: number) => void;
   /** Loop region in samples, when the transport has one. */
   loop: { enabled: boolean; start: number; end: number } | null;
 }
@@ -80,18 +83,15 @@ function sevOfPeak(v: "danger" | "warn" | "ok"): Severity {
 }
 
 /** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance. */
-export function AnalysisPanel({ revision, loop }: AnalysisPanelProps) {
-  const { t } = useI18n();
-  const { scope, status, result, error } = useAnalysisStore();
+export function AnalysisPanel({ revision, loop, section, onLocate }: AnalysisPanelProps) {
+  const { t, language } = useI18n();
+  const { scope, status, result, error, measuredAt } = useAnalysisStore();
   const loopUsable = Boolean(loop && loop.enabled && loop.end > loop.start);
 
-  const effectiveScope: Scope = scope === "loop" && loopUsable ? "loop" : "project";
-
+  const effectiveScope: Scope = scope === "loop" && !loopUsable || scope === "section" && !section ? "project" : scope;
+  const selectedRange = effectiveScope === "section" ? section : effectiveScope === "loop" ? loop : null;
   const analyze = () => {
-    const range = effectiveScope === "loop" && loop
-      ? { start_sample: loop.start, end_sample: loop.end }
-      : null;
-    void runAnalysis(range);
+    void runAnalysis(selectedRange ? { start_sample: selectedRange.start, end_sample: selectedRange.end } : null);
   };
 
   const stale = result !== null && status !== "loading" && result.revision !== revision;
@@ -104,18 +104,6 @@ export function AnalysisPanel({ revision, loop }: AnalysisPanelProps) {
       aria-labelledby="context-tab-analysis"
     >
       <div className="analysis-controls">
-        <button
-          type="button"
-          className={`analysis-run${stale ? " prominent" : ""}`}
-          disabled={status === "loading"}
-          onClick={analyze}
-        >
-          {status === "loading"
-            ? t("analysis.analyzing")
-            : result
-              ? t("analysis.reanalyze")
-              : t("analysis.analyze")}
-        </button>
         <div className="analysis-scope" role="group" aria-label={t("analysis.scope")}>
           <button
             type="button"
@@ -135,7 +123,20 @@ export function AnalysisPanel({ revision, loop }: AnalysisPanelProps) {
           >
             {t("analysis.scopeLoop")}
           </button>
+          {section && <button type="button" className={effectiveScope === "section" ? "active" : ""} aria-pressed={effectiveScope === "section"} title={section.name} onClick={() => setAnalysisScope("section")}>{t("partF.section")}</button>}
         </div>
+        <button
+          type="button"
+          className="analysis-run"
+          disabled={status === "loading"}
+          onClick={analyze}
+        >
+          {status === "loading"
+            ? t("analysis.analyzing")
+            : result
+              ? t("analysis.reanalyze")
+              : t("analysis.analyze")}
+        </button>
       </div>
 
       {status === "loading" && (
@@ -149,18 +150,14 @@ export function AnalysisPanel({ revision, loop }: AnalysisPanelProps) {
           {t("analysis.failed", { message: error })}
         </div>
       )}
-      {stale && (
-        <div className="analysis-banner warn analysis-stale" role="status">
-          {t("analysis.stale")}
-        </div>
-      )}
       {status === "idle" && !result && <p className="analysis-empty">{t("analysis.empty")}</p>}
 
-      {result && (
-        <div className={stale ? "analysis-stale-dim" : undefined}>
-          <AnalysisResults result={result} />
-        </div>
-      )}
+      {result && <AnalysisResults
+        result={result}
+        measuredTime={measuredAt === null ? null : new Date(measuredAt).toLocaleTimeString(language, { hour: "2-digit", minute: "2-digit" })}
+        stale={stale}
+        onLocate={stale ? undefined : onLocate}
+      />}
 
     </section>
   );
@@ -175,8 +172,14 @@ interface SummaryChip {
 
 const CHIP_GLYPH: Record<Severity, string> = { ok: "✓", info: "i", warn: "!", danger: "✕" };
 
-function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
+function AnalysisResults({ result, measuredTime, stale, onLocate }: {
+  result: ProjectAnalysisResult;
+  measuredTime: string | null;
+  stale: boolean;
+  onLocate?: AnalysisPanelProps["onLocate"];
+}) {
   const { t } = useI18n();
+  const [openCheck, setOpenCheck] = useState<SummaryChip["id"] | null>(null);
   const { analysis, stereo } = result;
   const sampleRate = analysis.sample_rate || 48_000;
   const loudness = analysis.loudness;
@@ -185,13 +188,16 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
   const startSeconds = result.range.start_sample / sampleRate;
   const lengthSeconds = (result.range.end_sample - result.range.start_sample) / sampleRate;
 
+  const metadata = <p className="analysis-meta analysis-result-meta">
+    <span>{t("analysis.measured", { from: formatClock(startSeconds), length: formatClock(lengthSeconds) })}</span>
+    {measuredTime && <span>{measuredTime}</span>}
+    {stale && <span className="sev-warn" role="status" title={t("analysis.stale")} aria-label={t("analysis.stale")}>{t("partF.stale")}</span>}
+  </p>;
+
   if (!hasSignal(result) || !loudness) {
     return (
       <div className="analysis-results">
-        <p className="analysis-meta">{t("analysis.measured", {
-          from: formatClock(startSeconds),
-          length: formatClock(lengthSeconds),
-        })}</p>
+        {metadata}
         <div className="analysis-banner info" role="status">{t("analysis.silent")}</div>
       </div>
     );
@@ -237,7 +243,7 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
       message: t(`analysis.sum.stereo.${stereoKind}` as MessageKey),
     });
   }
-  chips.push({
+  if (analysis.diagnostics) chips.push({
     id: "clipping",
     label: "analysis.chip.clipping",
     severity: clipping.length === 0 ? "ok" : "danger",
@@ -245,41 +251,18 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
       ? t("analysis.sum.clipping.none")
       : t("analysis.sum.clipping.found", { count: clipping.length }),
   });
-  const problems = chips.filter((chip) => chip.severity !== "ok").length;
 
-  return (
-    <div className="analysis-results">
-      <p className="analysis-meta">{t("analysis.measured", {
-        from: formatClock(startSeconds),
-        length: formatClock(lengthSeconds),
-      })}</p>
-      {result.truncated && <div className="analysis-banner warn">{t("analysis.truncated")}</div>}
-      {result.fidelity.status !== "full" && (
-        <div className="analysis-banner warn">{t("analysis.degraded")}</div>
-      )}
-
-      <div className="analysis-card analysis-summary">
-        <h3>{t("analysis.summary")}</h3>
-        <p className={`analysis-verdict sev-${problems === 0 ? "ok" : "warn"}`}>
-          {problems === 0 ? t("analysis.summary.allGood") : t("analysis.summary.issues", { count: problems })}
-        </p>
-        <ul className="analysis-chips">
-          {chips.map((chip) => (
-            <li key={chip.id} className={`analysis-chip chip-${chip.severity}`} data-chip={chip.id} data-severity={chip.severity}>
-              <span className="analysis-chip-glyph" aria-hidden="true">{CHIP_GLYPH[chip.severity]}</span>
-              <span className="analysis-chip-body">
-                <strong>{t(chip.label)}</strong>
-                <span>{chip.message}</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      <div className="analysis-card">
+  const values: Record<SummaryChip["id"], string> = {
+    loudness: `${formatDb(integrated)} LUFS`,
+    peak: `${formatDb(loudness.true_peak_dbtp)} dBTP`,
+    balance: spectrum ? `${formatDb(Math.min(...Object.values(spectrum.bands)), 0)} / ${formatDb(Math.max(...Object.values(spectrum.bands)), 0)} dB` : "",
+    stereo: stereo ? stereo.correlation.toFixed(2) : "",
+    clipping: String(clipping.length),
+  };
+  const details = {
+    loudness: <>      <div className="analysis-card">
         <h3>{t("analysis.loudness")}</h3>
         <LufsGauge integrated={integrated} />
-        <TruePeakBar dbtp={loudness.true_peak_dbtp} verdict={peakVerdict} />
         <dl className="analysis-stats">
           <div><dt>{t("analysis.integrated")}</dt><dd>{formatDb(integrated)}<small>LUFS</small></dd></div>
           <div><dt>{t("analysis.shortTermMax")}</dt><dd>{formatDb(loudness.max_short_term_lufs)}<small>LUFS</small></dd></div>
@@ -293,7 +276,6 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
           )}
         </dl>
         <ul className="analysis-notes">
-          <li className={`sev-${peakVerdict}`}>{t(`analysis.truePeak.${peakVerdict}` as MessageKey, { ceiling: TRUE_PEAK_CEILING_DBTP })}</li>
           <li className="sev-info">{t(`analysis.dynamics.${dynamics}` as MessageKey, { plr: formatDb(plr) })}</li>
         </ul>
       </div>
@@ -317,6 +299,63 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
         </ul>
       </div>
 
+</>,
+    peak: <>
+      <TruePeakBar dbtp={loudness.true_peak_dbtp} verdict={peakVerdict} />
+      <p>{t(`analysis.truePeak.${peakVerdict}` as MessageKey, { ceiling: TRUE_PEAK_CEILING_DBTP })}</p>
+    </>,
+    balance: <ul className="analysis-notes">{findings.map(finding => <li key={finding}>{t(`analysis.balance.${finding}` as MessageKey)}</li>)}</ul>,
+    stereo: stereoKind && <p>{t(`analysis.stereo.${stereoKind}` as MessageKey)}</p>,
+    clipping: <div className="analysis-card">
+        <h3>{t("analysis.clipping")}</h3>
+        <ClipTimeline
+          clips={clipping}
+          totalFrames={analysis.frames || result.range.end_sample - result.range.start_sample}
+          startSeconds={startSeconds}
+          lengthSeconds={lengthSeconds}
+        />
+        {clipping.length === 0 ? (
+          <p className="sev-ok">{t("analysis.clipping.none")}</p>
+        ) : (
+          <>
+            <p className="sev-danger">{t("analysis.clipping.found", { count: clipping.length })}</p>
+            <ul className="analysis-clips">
+              {clipping.slice(0, MAX_CLIP_ROWS).map((range) => (
+                <li key={range.start_frame}>
+                  {formatClock(startSeconds + range.start_frame / sampleRate)}
+                  {onLocate && <button type="button" className="secondary" onClick={() => onLocate(result.range.start_sample + range.start_frame, result.range.start_sample + range.end_frame)}>{t("partF.locate")}</button>}
+              </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>,
+  };
+
+  return (
+    <div className="analysis-results">
+      <div className="analysis-hero">
+        <div><strong>{formatDb(integrated)}</strong><span>{t("analysis.integrated")} · LUFS</span></div>
+        <div><span>{t("analysis.targetShort.streaming")} {LOUDNESS_TARGETS[0].lufs} LUFS</span>
+          <span>{t("analysis.shortTermMax")} {formatDb(loudness.max_short_term_lufs)} · {t("analysis.chip.peak")} {formatDb(loudness.true_peak_dbtp)}</span></div>
+      </div>
+      {metadata}
+      {result.truncated && <div className="analysis-banner warn">{t("analysis.truncated")}</div>}
+      {result.fidelity.status !== "full" && <div className="analysis-banner warn">{t("analysis.degraded")}</div>}
+      <ul className="analysis-checks" aria-label={t("analysis.summary")}>
+        {chips.map(chip => (
+          <li key={chip.id} data-chip={chip.id} data-severity={chip.severity}>
+            <button type="button" className="analysis-check" aria-expanded={openCheck === chip.id} aria-controls={`analysis-check-${chip.id}`} onClick={() => setOpenCheck(openCheck === chip.id ? null : chip.id)}>
+              <span className={`sev-${chip.severity}`} aria-label={chip.message}>{CHIP_GLYPH[chip.severity]}</span>
+              <strong>{t(chip.label)}</strong><span className="analysis-check-value">{values[chip.id]}</span>
+            </button>
+            <div className="analysis-check-details" id={`analysis-check-${chip.id}`} hidden={openCheck !== chip.id}>
+              <p>{chip.message}</p>{details[chip.id]}
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="analysis-charts">
       {spectrum && (
         <div className="analysis-card">
           <h3>{t("analysis.spectrum")}</h3>
@@ -345,28 +384,6 @@ function AnalysisResults({ result }: { result: ProjectAnalysisResult }) {
         </div>
       )}
 
-      <div className="analysis-card">
-        <h3>{t("analysis.clipping")}</h3>
-        <ClipTimeline
-          clips={clipping}
-          totalFrames={analysis.frames || result.range.end_sample - result.range.start_sample}
-          startSeconds={startSeconds}
-          lengthSeconds={lengthSeconds}
-        />
-        {clipping.length === 0 ? (
-          <p className="sev-ok">{t("analysis.clipping.none")}</p>
-        ) : (
-          <>
-            <p className="sev-danger">{t("analysis.clipping.found", { count: clipping.length })}</p>
-            <ul className="analysis-clips">
-              {clipping.slice(0, MAX_CLIP_ROWS).map((range) => (
-                <li key={range.start_frame}>
-                  {formatClock(startSeconds + range.start_frame / sampleRate)}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
       </div>
     </div>
   );

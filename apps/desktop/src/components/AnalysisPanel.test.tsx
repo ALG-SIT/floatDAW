@@ -95,8 +95,8 @@ describe("AnalysisPanel", () => {
     await render();
     expect(container.textContent).toContain("Render the mix offline");
     const controls = container.querySelector(".analysis-controls");
-    expect(controls?.firstElementChild?.textContent).toBe("Analyze mix");
-    expect(controls?.lastElementChild?.getAttribute("aria-label")).toBe("Analysis range");
+    expect(controls?.lastElementChild?.textContent).toBe("Analyze mix");
+    expect(controls?.firstElementChild?.getAttribute("aria-label")).toBe("Analysis range");
     expect(mockInvoke).not.toHaveBeenCalledWith("analyze_project", expect.anything());
   });
 
@@ -118,6 +118,20 @@ describe("AnalysisPanel", () => {
     expect(text).toContain("1 clipped section");
     expect(text).toContain("0:02.0");
     expect(container.querySelector(".analysis-banner.warn")).toBeNull();
+  });
+
+  it("opens a check and locates a measured clipping interval", async () => {
+    const onLocate = vi.fn();
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render({ ...baseProps, onLocate });
+    await click(button("Analyze mix"));
+    const row = container.querySelector<HTMLButtonElement>('[data-chip="clipping"] button');
+    expect(row?.getAttribute("aria-expanded")).toBe("false");
+    if (!row) throw new Error("Missing clipping check");
+    await click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    await click(button("Show in timeline"));
+    expect(onLocate).toHaveBeenCalledWith(96_000, 96_010);
   });
 
   it("passes the loop region as the analysis range when selected", async () => {
@@ -164,7 +178,7 @@ describe("AnalysisPanel", () => {
     await click(button("Analyze mix"));
     expect(container.textContent).not.toContain("The project changed after this analysis");
     await render({ ...baseProps, revision: 8 });
-    expect(container.textContent).toContain("The project changed after this analysis");
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.getAttribute("aria-label")).toContain("The project changed after this analysis");
   });
 
   it("explains silent renders instead of showing numbers", async () => {
@@ -233,13 +247,14 @@ describe("AnalysisPanel", () => {
     expect(container.querySelector(".analysis-track-peaks")).toBeNull();
   });
 
-  it("emphasises re-analysis when stale", async () => {
+  it("places the stale marker next to the measurement time without dimming the result", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();
     await click(button("Analyze mix"));
-    expect(button("Analyze again").classList.contains("prominent")).toBe(false);
+    expect(container.querySelector(".analysis-result-meta [role=status]")).toBeNull();
     await render({ ...baseProps, revision: 9 });
-    expect(button("Analyze again").classList.contains("prominent")).toBe(true);
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Changed");
+    expect(button("Analyze again").disabled).toBe(false);
   });
 
   it("renders summary verdict chips with severities", async () => {
@@ -251,7 +266,7 @@ describe("AnalysisPanel", () => {
     expect(sev("loudness")).toBe("warn");
     expect(sev("clipping")).toBe("danger");
     expect(sev("stereo")).toBe("ok");
-    expect(container.querySelector(".analysis-verdict")?.textContent).toContain("worth checking");
+    expect(container.querySelectorAll(".analysis-check[aria-expanded=false]")).toHaveLength(5);
   });
 
   it("flags unbalanced spectrum bands and draws clip ticks", async () => {

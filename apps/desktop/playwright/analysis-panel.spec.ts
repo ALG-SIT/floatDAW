@@ -41,8 +41,13 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   await tabs.getByRole("tab", { name: "Analysis", exact: true }).click();
   const panel = page.locator("#context-panel-analysis");
   await panel.locator(".analysis-run").click();
-  await expect(panel.locator("[role=meter]").first()).toBeVisible();
-  const meters = await panel.locator("[role=meter]").count();
+  await expect(panel.locator("[role=meter]:visible").first()).toBeVisible();
+  const controls = panel.locator(".analysis-controls");
+  const range = await controls.locator(".analysis-scope").boundingBox();
+  const run = await controls.locator(".analysis-run").boundingBox();
+  expect(range?.y).toBe(run?.y);
+  expect(range && run && run.x - range.x - range.width).toBeGreaterThanOrEqual(8);
+  const meters = await panel.locator("[role=meter]:visible").count();
   expect(meters).toBeGreaterThan(3);
   await page.screenshot({ path: testInfo.outputPath("analysis-visual.png") });
   const box = await panel.boundingBox();
@@ -52,6 +57,6 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
 
   await tabs.getByRole("tab", { name: "History", exact: true }).click();
   await tabs.getByRole("tab", { name: "Analysis", exact: true }).click();
-  await expect(panel.locator("[role=meter]")).toHaveCount(meters);
+  await expect(panel.locator("[role=meter]:visible")).toHaveCount(meters);
   expect(await page.evaluate(() => (window as unknown as { __ANALYSES__: () => number }).__ANALYSES__())).toBe(1);
 });
