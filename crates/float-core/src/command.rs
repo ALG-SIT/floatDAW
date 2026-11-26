@@ -761,10 +761,91 @@ impl CommandCapability {
 /// Destructive means CommandBus Undo cannot fully restore the prior state.
 /// All current commands are reversible project edits, including removals.
 pub fn command_capability(kind: CommandKind) -> CommandCapability {
+    use CommandKind::*;
+    let permission_class = match kind {
+        AddMediaAsset
+        | SetMediaStorage
+        | AddTrack
+        | CreateTrackGroup
+        | UngroupTracks
+        | SetTrackGroupCollapsed
+        | DuplicateTracks
+        | ReorderTrack
+        | DeleteTrack
+        | RenameTrack
+        | SetTrackParam
+        | AddClip
+        | MoveClip
+        | SplitClip
+        | TrimClip
+        | SetFade
+        | SetCrossfade
+        | SetClipGain
+        | SetClipTimebase
+        | DeleteClip
+        | SetTempo
+        | SetLoopRegion
+        | AddTempoChange
+        | MoveTempoChange
+        | SetTempoChangeBpm
+        | DeleteTempoChange
+        | SetTimeSignature
+        | AddMeterChange
+        | MoveMeterChange
+        | SetMeterChangeValue
+        | DeleteMeterChange
+        | SetClipStretch
+        | SetClipPitch
+        | SetClipLoop
+        | AddNotes
+        | DeleteNotes
+        | MoveNotes
+        | ResizeNotes
+        | SetNoteVelocity
+        | AddMidiEvents
+        | DeleteMidiEvents
+        | MoveMidiEvents
+        | SetMidiEventValue
+        | InsertEffect
+        | RemoveEffect
+        | SetEffectParam
+        | SetEffectEnabled
+        | SetPluginMedia
+        | LoadPluginPreset
+        | ReplacePluginChain
+        | ReorderPluginChain
+        | AddAutomationPoint
+        | UpdateAutomationPoint
+        | DeleteAutomationPoint
+        | SetAutomationCurve
+        | ClearAutomation
+        | UpsertSend
+        | RemoveSend
+        | SetCreativeIntent
+        | SetCreativeIntentVector
+        | DuplicateClip
+        | SetClipMuted
+        | SetClipColor
+        | AddMarker
+        | MoveMarker
+        | RenameMarker
+        | DeleteMarker
+        | QuantizeNotes
+        | TransposeNotes
+        | HumanizeNotes
+        | LegatoNotes
+        | SetClipReversed
+        | UpsertChord
+        | DeleteChord
+        | ReplaceChords
+        | UpsertKeySignature
+        | DeleteKeySignature
+        | ConformNotes => PermissionClass::Safe,
+    };
     CommandCapability {
         kind,
         availability: CommandAvailability::Available,
-        permission_class: PermissionClass::Safe,
+        permission_class,
     }
 }
 

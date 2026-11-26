@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { writeFileSync } from "node:fs";
 import fixture from "../../../crates/float-core/tests/fixtures/retain_frontend_commands.json";
-import { makeInsertOrReplaceInstrumentCommand, makeRemoveEffectsCommand, isDestructiveBatch } from "./App";
+import { makeInsertOrReplaceInstrumentCommand, makeRemoveEffectsCommand } from "./App";
 import type { TrackDetail } from "./types";
 
 const uuid = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -19,8 +19,6 @@ describe("retained FX command bridge", () => {
   it("generates the actual UI deletion and instrument replacement batches for core replay", () => {
     const deletion = makeRemoveEffectsCommand(track.track_id, [uuid(11)], "Remove one EQ");
     const replacement = makeInsertOrReplaceInstrumentCommand(track, "builtin:float.synth", uuid(20), "Fresh synth", []);
-    expect(isDestructiveBatch(deletion)).toBe(false);
-    expect(isDestructiveBatch(replacement)).toBe(false);
     expect(replacement.commands).toHaveLength(2);
     expect(deletion.commands).toEqual([{ kind: "remove_effect", payload: { track: track.track_id, instance: uuid(11) } }]);
     expect(replacement.commands).toEqual([
@@ -45,6 +43,5 @@ describe("retained FX command bridge", () => {
   it("inserts a first instrument without deleting any FX", () => {
     const batch = makeInsertOrReplaceInstrumentCommand({ ...track, effects: track.effects.slice(1) }, "builtin:float.synth", uuid(22), "Fresh", []);
     expect(batch.commands).toEqual([{ kind: "insert_effect", payload: { track: track.track_id, instance: uuid(22), plugin_id: "builtin:float.synth", at: 0 } }]);
-    expect(isDestructiveBatch(batch)).toBe(false);
   });
 });

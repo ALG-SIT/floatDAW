@@ -882,9 +882,6 @@ export function getEffectDisplayName(
   return formatPluginIdName(effect.plugin_id.backend, effect.plugin_id.id);
 }
 
-// Only edits that CommandBus Undo cannot fully reverse belong here (ADR-0132).
-export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>();
-
 /** Bind approval to an explicit target, or the project revision currently displayed. */
 export function destructiveBatchRevision(baseRevision: number | undefined, displayedRevision: number | undefined): number {
   const revision = baseRevision ?? displayedRevision;
@@ -892,10 +889,6 @@ export function destructiveBatchRevision(baseRevision: number | undefined, displ
     throw new Error("Destructive approval requires a valid target revision");
   }
   return revision;
-}
-
-export function isDestructiveBatch(batch: Batch): boolean {
-  return batch.commands.some((c) => DESTRUCTIVE_COMMAND_KINDS.has(c.kind));
 }
 
 export function makeInsertBuiltinEffectCommand(
@@ -2198,14 +2191,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const applyBatch = useCallback(
     (batch: Batch, source: "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro" = "ui", actionId?: string, baseRevision?: number) => {
-      const destructive = isDestructiveBatch(batch);
-      const command = destructive ? "confirm_destructive" : "apply_batch";
-      // Only destructive confirmation uses null to signal cancellation. Ordinary
-      // void IPC may return null or undefined and must still refresh and succeed.
-      return run(() => {
-        const revision = destructive ? destructiveBatchRevision(baseRevision, ui.project?.revision) : baseRevision;
-        return invoke(command, { batch, source, actionId, baseRevision: revision });
-      }, true, destructive ? result => result === null : undefined);
+      return run(async () => {
+        // A safe batch can complete with a void IPC result. Only the approval
+        // endpoint uses null to mean that the user cancelled the edit.
+        const payload = { batch: structuredClone(batch), source, actionId, baseRevision };
+        try {
+          await invoke("apply_batch", payload);
+          return true;
+        } catch (error) {
+          if (!errorMessage(error).startsWith("confirmation is required for ")) throw error;
+          const revision = destructiveBatchRevision(baseRevision, ui.project?.revision);
+          return invoke("confirm_destructive", { ...payload, baseRevision: revision });
+        }
+      }, true, result => result === null);
     },
     [run, ui.project?.revision],
   );

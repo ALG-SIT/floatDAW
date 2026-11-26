@@ -70,13 +70,7 @@ fn history_decisions_and_revisions_are_strict_without_changing_legacy_omission()
     }
     assert_eq!(
         method_params()["confirm_destructive"],
-        json!([
-            "batch",
-            "approve",
-            "source?",
-            "action_id?",
-            "base_revision?"
-        ])
+        json!(["batch", "approve", "source?", "action_id?", "base_revision"])
     );
     for method in ["undo", "redo"] {
         assert!(METHODS.contains(&method));

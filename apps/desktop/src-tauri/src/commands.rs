@@ -1608,7 +1608,7 @@ pub async fn confirm_destructive(
                 true,
                 source.unwrap_or(ActionSource::Ui),
                 action_id.map(ActionId::new),
-                Some(revision),
+                revision,
             )
             .map(Some)
             .map_err(error_string)

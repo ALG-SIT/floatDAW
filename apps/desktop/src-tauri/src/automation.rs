@@ -522,13 +522,8 @@ fn method_params() -> Value {
     params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
     params["set_plugin_editor_enabled"] = json!(["instance_id", "enabled", "base_revision"]);
     params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
-    params["confirm_destructive"] = json!([
-        "batch",
-        "approve",
-        "source?",
-        "action_id?",
-        "base_revision?"
-    ]);
+    params["confirm_destructive"] =
+        json!(["batch", "approve", "source?", "action_id?", "base_revision"]);
     params["undo"] = json!(["approve?", "base_revision?"]);
     params["redo"] = json!(["approve?", "base_revision?"]);
     let object = params
@@ -940,12 +935,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             // Fail closed: the GUI shows a native confirmation here, so automation must state
             // the decision explicitly instead of inheriting an implicit "yes".
             let approve: bool = param(params, "approve")?;
+            let base_revision: u64 = param(params, "base_revision")?;
             if !approve {
                 return ok(Value::Null);
             }
             let source: Option<ActionSource> = param_opt(params, "source")?;
             let action_id: Option<String> = param_opt(params, "action_id")?;
-            let base_revision: Option<u64> = param_opt(params, "base_revision")?;
             ok(facade.apply_confirmed_destructive_with_metadata(
                 batch,
                 true,

@@ -29,6 +29,7 @@ let root: Root;
 let host: HTMLDivElement;
 let project: DesktopState;
 let rejectNext: boolean;
+let requiresApproval: boolean;
 let nativeVoid: unknown = undefined;
 let useRemote = true;
 const requests: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -39,7 +40,7 @@ const track = (name: string, kind: TrackDetail["kind"] = "midi"): TrackDetail =>
 
 beforeEach(async () => {
   edits.length = 0; requests.length = 0; history.length = 0; responses.length = 0;
-  rejectNext = false; nativeVoid = undefined; useRemote = true;
+  requiresApproval = false; rejectNext = false; nativeVoid = undefined; useRemote = true;
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -91,6 +92,7 @@ beforeEach(async () => {
     if (command === "apply_batch" || command === "confirm_destructive") {
       edits.push({ command, args: structuredClone(args) });
       if (args.base_revision !== undefined && args.base_revision !== project.revision) throw new Error("Stale revision");
+      if (requiresApproval && command === "apply_batch") throw new Error("confirmation is required for None");
       if (rejectNext) throw new Error("Atomic edit refused");
       history.push(structuredClone(project));
       const batch = args.batch as Batch;
@@ -115,7 +117,7 @@ beforeEach(async () => {
     const args = JSON.parse(String(options?.body ?? "{}"));
     requests.push({ command, args });
     try { const result = await backend(command, args); return { ok: true, json: async () => ({ result }) }; }
-    catch (error) { return { ok: true, json: async () => ({ error: String(error) }) }; }
+    catch (error) { return { ok: true, json: async () => ({ error: error instanceof Error ? error.message : String(error) }) }; }
   }));
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async (command, args = {}) => {
@@ -329,5 +331,23 @@ it("guided template preserves an omitted revision across sequential non-destruct
   expect((batches[1].args.batch as Batch).commands.map(command => command.kind)).toEqual(["add_marker", "add_marker", "add_marker"]);
   expect(responses).toHaveLength(2);
   expect(project.revision).toBe(45);
+  noErrors();
+});
+
+
+it.each([true, false])("a backend confirmation request prompts once (approve: %s)", async approve => {
+  requiresApproval = true;
+  vi.mocked(window.confirm).mockReturnValue(approve);
+  const before = structuredClone(project);
+  await click(host.querySelector('[data-testid="replace-instrument"]')!);
+  expect(window.confirm).toHaveBeenCalledTimes(1);
+  expect(edits.map(edit => edit.command)).toEqual(approve ? ["apply_batch", "confirm_destructive"] : ["apply_batch"]);
+  if (approve) {
+    expect(edits[1].args).toEqual({ ...edits[0].args, base_revision: before.revision, approve: true });
+    expect(history).toHaveLength(1);
+  } else {
+    expect(history).toHaveLength(0);
+    expect(project).toEqual(before);
+  }
   noErrors();
 });

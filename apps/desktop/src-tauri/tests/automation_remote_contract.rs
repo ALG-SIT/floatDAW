@@ -256,6 +256,23 @@ fn remote_destructive_rpc_requires_a_boolean_decision_and_false_does_not_apply()
 }
 
 #[test]
+fn remote_confirmation_requires_revision_before_classifying_batch() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|facade, ctx| {
+        let revision = facade.revision().unwrap();
+        for approve in [true, false] {
+            let params = json!({"batch":{"label":"Edit", "commands":[
+                {"kind":"delete_track", "payload":{"track":uuid::Uuid::new_v4()}}
+            ]}, "approve":approve});
+            let error = dispatch(ctx, "confirm_destructive", &params).unwrap_err();
+            assert!(error.message.contains("base_revision"), "{error:?}");
+            assert_eq!(facade.revision().unwrap(), revision);
+        }
+    });
+}
+
+#[test]
 fn remote_history_moves_need_no_approval_and_remain_revision_bound() {
     use float_desktop::automation::dispatch;
     use serde_json::json;

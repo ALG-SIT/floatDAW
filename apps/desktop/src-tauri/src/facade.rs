@@ -2784,45 +2784,44 @@ impl DesktopFacade {
         &self,
         batch: Batch,
         confirmed: bool,
+        base_revision: u64,
     ) -> Result<CommitView, DesktopError> {
         self.apply_confirmed_destructive_with_metadata(
             batch,
             confirmed,
             ActionSource::Ui,
             None,
-            None,
+            base_revision,
         )
     }
 
-    /// Applies a confirmed destructive batch with source and snapshot audit metadata.
+    /// Applies a confirmed destructive batch with source and mandatory snapshot audit metadata.
     pub fn apply_confirmed_destructive_with_metadata(
         &self,
         batch: Batch,
         confirmed: bool,
         source: ActionSource,
         action_id: Option<ActionId>,
-        base_revision: Option<u64>,
+        base_revision: u64,
     ) -> Result<CommitView, DesktopError> {
-        if !batch_is_destructive(&batch) {
-            return Err(DesktopError::NotDestructive);
-        }
         let mut context = user_context(
             PermissionLevel::ExecuteDestructiveRequiresConfirm,
             confirmed,
         )
-        .with_source(source);
+        .with_source(source)
+        .with_confirmation_target_only();
         if let Some(action_id) = action_id {
             context = context.with_action_id(action_id);
         }
-        let result = if let Some(base_revision) = base_revision {
-            self.service.apply_batch_at_revision(
-                batch,
-                ProjectRevision::new(base_revision),
-                context,
-            )?
-        } else {
-            self.service.apply_batch(batch, context)?
-        };
+        let result = self
+            .service
+            .apply_batch_at_revision(batch, ProjectRevision::new(base_revision), context)
+            .map_err(|error| match error {
+                EngineServiceThreadError::Service(
+                    float_engine::EngineServiceError::NoConfirmationTarget,
+                ) => DesktopError::NotDestructive,
+                other => other.into(),
+            })?;
         Ok(CommitView::from(result))
     }
 
