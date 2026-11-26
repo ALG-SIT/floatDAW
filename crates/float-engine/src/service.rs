@@ -67,6 +67,9 @@ struct RetirementCapture {
     instances: Vec<InstanceId>,
     blobs: Arc<HashMap<String, Vec<u8>>>,
     base_revision: ProjectRevision,
+    /// The user approved losing outgoing state that cannot be restored exactly, so a
+    /// later editor/vendor generation change does not refuse the publication again.
+    loss_approved: bool,
 }
 
 enum CaptureProjection<'a> {
@@ -4200,6 +4203,7 @@ impl EngineService {
                     .collect(),
                 blobs: Arc::new(blobs),
                 base_revision,
+                loss_approved: confirmed && allow_destructive,
             }),
         }))
     }
@@ -4281,6 +4285,12 @@ impl EngineService {
         #[cfg(all(test, target_os = "macos"))]
         plugin_state_transaction_tests::before_retirement_publication_for_test();
         let verify = || -> Result<(), EngineServiceError> {
+            if retirement.loss_approved {
+                // The user already accepted that the outgoing state may not be exact.
+                // Plug-ins that publish vendor state continuously (animators) would
+                // otherwise refuse every approved retry.
+                return Ok(());
+            }
             let unavailable = capture
                 .captured
                 .sandbox_boundaries
@@ -16725,6 +16735,35 @@ mod plugin_state_transaction_tests {
         assert!(still_live.same_processor(&editor));
         assert_eq!(still_live.read_parameter(0).unwrap(), 3600.0);
         drop((editor, still_live));
+        service.shutdown().unwrap();
+    }
+
+    /// A plug-in that keeps publishing vendor state (for example an animator) must not
+    /// make an approved removal impossible: the user's confirmation accepts that the
+    /// outgoing state may not be restorable exactly.
+    #[cfg(all(target_os = "macos", feature = "test-activation-publisher"))]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review4_approved_removal_succeeds_despite_vendor_state_during_publication() {
+        let (mut service, _dir) = reversible_au_fixture();
+        let editor = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        change_opaque_au_state(&editor, 2400.0);
+        let before = service.snapshot();
+        let edited = editor.clone();
+        BEFORE_RETIREMENT_PUBLICATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                edited.chain.publish_external_state_for_test();
+            }));
+        });
+        drop(editor);
+        let result = service.apply_batch(remove_live_effect(), context().with_confirmation(true));
+        assert!(
+            BEFORE_RETIREMENT_PUBLICATION.with(|hook| hook.borrow().is_none()),
+            "must reach the publication fence after capture"
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(service.revision() > before.revision());
+        assert!(service.runtime.native_plugin_editor(iid(10)).is_none());
         service.shutdown().unwrap();
     }
 
