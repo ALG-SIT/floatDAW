@@ -472,3 +472,21 @@ async fn session_lock_excludes_a_separate_process() {
             .is_ok()
     );
 }
+
+#[test]
+fn sign_in_started_before_a_sign_out_cannot_save() {
+    let config = tempfile::tempdir().unwrap();
+    let started = sign_out_epoch(config.path()).unwrap();
+    assert_eq!(started, 0);
+    ensure_not_signed_out_since(config.path(), started).unwrap();
+    // Another process signs out while the browser is still open.
+    bump_sign_out_epoch(config.path()).unwrap();
+    assert_eq!(
+        ensure_not_signed_out_since(config.path(), started).unwrap_err(),
+        "ChatGPT sign-in cancelled"
+    );
+    // A sign-in that starts after the sign-out may still complete.
+    let restarted = sign_out_epoch(config.path()).unwrap();
+    assert_eq!(restarted, 1);
+    ensure_not_signed_out_since(config.path(), restarted).unwrap();
+}
