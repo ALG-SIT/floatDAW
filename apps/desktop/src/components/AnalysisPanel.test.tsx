@@ -119,7 +119,7 @@ describe("AnalysisPanel", () => {
   it("opens a check and locates a measured clipping interval", async () => {
     const onLocate = vi.fn();
     mockAnalyze(() => Promise.resolve(makeResult()));
-    await render({ ...baseProps, onLocate, sections: [{ name: "A3", start: 48_000, end: 144_000 }] });
+    await render({ ...baseProps, onLocate, sections: [{ id: "a3", name: "A3", start: 48_000, end: 144_000 }] });
     await click(button("Analyze"));
     const row = container.querySelector<HTMLButtonElement>('[data-chip="clipping"] button');
     expect(row?.getAttribute("aria-expanded")).toBe("false");
@@ -131,7 +131,7 @@ describe("AnalysisPanel", () => {
   });
 
   it("shows a disabled Section scope when the song has sections but none is selected", async () => {
-    await render({ ...baseProps, sections: [{ name: "A3", start: 48_000, end: 144_000 }] });
+    await render({ ...baseProps, sections: [{ id: "a3", name: "A3", start: 48_000, end: 144_000 }] });
     expect(button("Section").disabled).toBe(true);
     await render(baseProps);
     expect(container.querySelector(".analysis-scope")?.textContent).not.toContain("Section");

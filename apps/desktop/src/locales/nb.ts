@@ -1981,4 +1981,10 @@ export const nb: Record<MessageKey, string> = {
   "loadV5.breath": "Pustekurve",
   "loadV5.harmonics": "Aktuelle overtoner",
   "loadV5.estimated": "Anslått tonehøyde",
+  "loudV5.title": "Utvikling i lydstyrke",
+  "loudV5.shortTerm": "Korttids-LUFS (3 sek.)",
+  "loudV5.target": "Mål {value}",
+  "loudV5.louder": "{name} er {distance} LU høyere enn de andre",
+  "loudV5.quieter": "{name} er {distance} LU lavere enn de andre",
+  "loudV5.play": "Velg og spill av dette området",
 };

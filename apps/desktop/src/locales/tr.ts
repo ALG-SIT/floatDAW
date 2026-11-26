@@ -1981,4 +1981,10 @@ export const tr: Record<MessageKey, string> = {
   "loadV5.breath": "Nefes zarfı",
   "loadV5.harmonics": "Anlık harmonikler",
   "loadV5.estimated": "Tahmini perde",
+  "loudV5.title": "Ses yüksekliği değişimi",
+  "loudV5.shortTerm": "Kısa dönem LUFS (3 sn.)",
+  "loudV5.target": "Hedef {value}",
+  "loudV5.louder": "{name} diğer bölümlerden {distance} LU daha yüksek",
+  "loudV5.quieter": "{name} diğer bölümlerden {distance} LU daha düşük",
+  "loudV5.play": "Bu aralığı seç ve oynat",
 };

@@ -2022,6 +2022,12 @@ export const en = {
   "loadV5.breath": "Breath envelope",
   "loadV5.harmonics": "Current harmonics",
   "loadV5.estimated": "Estimated pitch",
+  "loudV5.title": "Loudness trend",
+  "loudV5.shortTerm": "Short-term LUFS (3 s)",
+  "loudV5.target": "Target {value}",
+  "loudV5.louder": "{name} is {distance} LU louder than the others",
+  "loudV5.quieter": "{name} is {distance} LU quieter than the others",
+  "loudV5.play": "Select and play this range",
 } as const;
 
 export type MessageKey = keyof typeof en;

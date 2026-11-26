@@ -1981,4 +1981,10 @@ export const fr: Record<MessageKey, string> = {
   "loadV5.breath": "Enveloppe du souffle",
   "loadV5.harmonics": "Harmoniques actuelles",
   "loadV5.estimated": "Hauteur estimée",
+  "loudV5.title": "Évolution de la sonie",
+  "loudV5.shortTerm": "LUFS à court terme (3 s)",
+  "loudV5.target": "Cible {value}",
+  "loudV5.louder": "{name} est {distance} LU au-dessus des autres sections",
+  "loudV5.quieter": "{name} est {distance} LU en dessous des autres sections",
+  "loudV5.play": "Sélectionner et lire cette plage",
 };

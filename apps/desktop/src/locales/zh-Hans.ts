@@ -1981,4 +1981,10 @@ export const zhHans: Record<MessageKey, string> = {
   "loadV5.breath": "气息包络",
   "loadV5.harmonics": "当前谐波",
   "loadV5.estimated": "估计音高",
+  "loudV5.title": "响度变化",
+  "loudV5.shortTerm": "短时 LUFS（3 秒窗口）",
+  "loudV5.target": "目标 {value}",
+  "loudV5.louder": "{name} 比其他段落高 {distance} LU",
+  "loudV5.quieter": "{name} 比其他段落低 {distance} LU",
+  "loudV5.play": "选择并播放此范围",
 };

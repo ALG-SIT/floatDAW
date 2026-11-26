@@ -1980,4 +1980,10 @@ export const da: Record<MessageKey, string> = {
   "loadV5.breath": "Åndedrætskurve",
   "loadV5.harmonics": "Aktuelle overtoner",
   "loadV5.estimated": "Anslået tonehøjde",
+  "loudV5.title": "Udvikling i lydstyrke",
+  "loudV5.shortTerm": "Korttids-LUFS (3 sek.)",
+  "loudV5.target": "Mål {value}",
+  "loudV5.louder": "{name} er {distance} LU højere end de andre",
+  "loudV5.quieter": "{name} er {distance} LU lavere end de andre",
+  "loudV5.play": "Vælg og afspil dette område",
 };

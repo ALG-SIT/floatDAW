@@ -1980,4 +1980,10 @@ export const vi: Record<MessageKey, string> = {
   "loadV5.breath": "Đường bao hơi thở",
   "loadV5.harmonics": "Họa âm hiện tại",
   "loadV5.estimated": "Cao độ ước tính",
+  "loudV5.title": "Diễn biến độ lớn",
+  "loudV5.shortTerm": "LUFS ngắn hạn (3 giây)",
+  "loudV5.target": "Mục tiêu {value}",
+  "loudV5.louder": "{name} lớn hơn các đoạn khác {distance} LU",
+  "loudV5.quieter": "{name} nhỏ hơn các đoạn khác {distance} LU",
+  "loudV5.play": "Chọn và phát khoảng này",
 };

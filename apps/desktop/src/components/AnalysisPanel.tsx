@@ -1,3 +1,5 @@
+import { LoudnessTrend } from "./LoudnessTrend";
+import type { TrendSection } from "../loudnessTrendModel";
 import { useState } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
@@ -28,7 +30,8 @@ export interface AnalysisPanelProps {
   /** Current project revision; a different revision than the analysed one marks the result stale. */
   revision: number;
   section?: AnalysisSection;
-  sections?: readonly AnalysisSection[];
+  sections?: readonly TrendSection[];
+  onPlaySection?: (section: TrendSection) => void;
   onLocate?: (start: number, end: number) => void;
   /** Loop region in samples, when the transport has one. */
   loop: { enabled: boolean; start: number; end: number } | null;
@@ -71,7 +74,7 @@ function displayDb(value: number | null | undefined, digits = 1) {
 }
 
 /** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance. */
-export function AnalysisPanel({ revision, loop, section, sections, onLocate }: AnalysisPanelProps) {
+export function AnalysisPanel({ revision, loop, section, sections, onPlaySection, onLocate }: AnalysisPanelProps) {
   const { t, language } = useI18n();
   const { scope, status, result, error, measuredAt } = useAnalysisStore();
   const loopUsable = Boolean(loop && loop.enabled && loop.end > loop.start);
@@ -152,6 +155,7 @@ export function AnalysisPanel({ revision, loop, section, sections, onLocate }: A
         sections={sections}
         onReanalyze={status === "loading" ? undefined : analyze}
         onLocate={result.revision === revision ? onLocate : undefined}
+        onPlaySection={status === "done" && !stale ? onPlaySection : undefined}
       />}
 
     </section>
@@ -167,12 +171,13 @@ interface SummaryChip {
 
 const CHIP_GLYPH: Record<Severity, string> = { ok: "✓", info: "i", warn: "!", danger: "✕" };
 
-function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, onLocate }: {
+function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, onPlaySection, onLocate }: {
   result: ProjectAnalysisResult;
   measuredTime: string | null;
   stale: boolean;
   sections?: AnalysisPanelProps["sections"];
   onReanalyze?: () => void;
+  onPlaySection?: AnalysisPanelProps["onPlaySection"];
   onLocate?: AnalysisPanelProps["onLocate"];
 }) {
   const { t } = useI18n();
@@ -249,6 +254,7 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
           <span>{t("partF.max3")} {displayDb(loudness.max_short_term_lufs)} · {t("analysis.chip.peak")} {displayDb(peak)}</span></div>
       </div>
       {metadata}{fidelity}
+      {!stale && <LoudnessTrend result={result} sections={sections ?? []} target={LOUDNESS_TARGETS[0].lufs} onPlay={onPlaySection} />}
       <ul className="analysis-checks" aria-label={t("analysis.summary")}>
         {checks.map(check => (
           <li key={check.id} data-chip={check.id} data-severity={check.severity}>

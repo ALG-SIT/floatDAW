@@ -1981,4 +1981,10 @@ export const it: Record<MessageKey, string> = {
   "loadV5.breath": "Inviluppo del soffio",
   "loadV5.harmonics": "Armoniche attuali",
   "loadV5.estimated": "Altezza stimata",
+  "loudV5.title": "Andamento della sonorità",
+  "loudV5.shortTerm": "LUFS a breve termine (3 s)",
+  "loudV5.target": "Obiettivo {value}",
+  "loudV5.louder": "{name} è {distance} LU sopra le altre sezioni",
+  "loudV5.quieter": "{name} è {distance} LU sotto le altre sezioni",
+  "loudV5.play": "Seleziona e riproduci questo intervallo",
 };

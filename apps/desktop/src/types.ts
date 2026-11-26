@@ -609,6 +609,8 @@ export interface ProjectAnalysisResult {
   truncated: boolean;
   fidelity: PreviewFidelity;
   analysis: AnalysisSummary & { sample_rate: number; channels: number; frames: number };
+  /** Frame offsets are relative to the render, and label the centers of three-second windows. */
+  short_term_series?: { first_frame: number; interval_frames: number; values: (number | null)[] };
   stereo: { correlation: number; width_db: number | null } | null;
 }
 

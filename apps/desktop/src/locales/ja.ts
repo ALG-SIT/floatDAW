@@ -2019,4 +2019,10 @@ export const ja: Record<MessageKey, string> = {
   "loadV5.breath": "息のエンベロープ",
   "loadV5.harmonics": "いまの倍音",
   "loadV5.estimated": "推定音高",
+  "loudV5.title": "ラウドネスの推移",
+  "loudV5.shortTerm": "短期 LUFS（3秒窓）",
+  "loudV5.target": "目標 {value}",
+  "loudV5.louder": "{name} が他より {distance} LU 大きい",
+  "loudV5.quieter": "{name} が他より {distance} LU 小さい",
+  "loudV5.play": "押すとその範囲を選択して再生",
 };

@@ -1286,18 +1286,19 @@ impl ToolApi {
             .map_err(map_service_thread_error)?;
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
         let stereo = stereo_summary(&render.samples);
+        let (analysis, short_term_series) = float_dsp::analyze_interleaved_with_short_term_series(
+            &render.samples,
+            2,
+            render.sample_rate,
+        );
         Ok(ProjectAnalysisResult {
             revision: snapshot.revision().get(),
             range,
             project_end_sample: project_end,
             truncated,
             fidelity,
-            analysis: float_dsp::analyze_interleaved(
-                &render.samples,
-                2,
-                render.sample_rate,
-                AnalysisKind::Full,
-            ),
+            analysis,
+            short_term_series,
             stereo,
         })
     }
@@ -4542,6 +4543,9 @@ pub struct ProjectAnalysisResult {
     pub fidelity: PreviewFidelity,
     /// Numeric DSP summary.
     pub analysis: AnalysisSummary,
+    /// Bounded short-term LUFS trace, absent in old results and renders shorter than three seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_term_series: Option<float_dsp::ShortTermLoudnessSeries>,
     /// Stereo correlation and width; `None` for silence.
     pub stereo: Option<StereoSummary>,
 }
