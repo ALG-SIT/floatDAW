@@ -11,7 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let cleanup = () => {};
 afterEach(() => { cleanup(); invoke.mockReset(); });
-it("signs in, shows the welcome once, and signs out", async () => {
+it("signs in and out without a separate confirmation dialog", async () => {
   const signedOut = { signedIn: false, email: null, planAllowed: false, welcomeShown: false };
   const signedIn = { signedIn: true, email: "person@example.com", planAllowed: true, welcomeShown: false };
   invoke.mockImplementation(async (cmd: string) => cmd === "chatgpt_plan_status" ? signedOut : cmd === "chatgpt_plan_sign_in" ? signedIn : cmd === "chatgpt_plan_sign_out" ? { remoteRevocationConfirmed: false } : undefined);
@@ -22,10 +22,8 @@ it("signs in, shows the welcome once, and signs out", async () => {
   await click("Continue with ChatGPT");
   expect(invoke).toHaveBeenCalledWith("chatgpt_plan_sign_in", { reconsent: false });
   expect(container.textContent).toContain("person@example.com");
-  expect(container.textContent).toContain("You're using your ChatGPT plan");
-  await click("Got it");
-  expect(invoke).toHaveBeenCalledWith("chatgpt_plan_acknowledge_welcome");
-  expect(container.textContent).not.toContain("You're using your ChatGPT plan");
+  expect(container.textContent).toContain("Connected");
+  expect(container.querySelector('[role="dialog"]')).toBeNull();
   await click("Sign out");
   expect(container.textContent).toContain("Remote sign-out could not be confirmed");
 });

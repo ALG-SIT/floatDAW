@@ -206,65 +206,11 @@ describe("SettingsModal", () => {
     expect(idleHtml).toContain("10件中9件を解析済み");
     expect(idleHtml).toMatch(/<button type="button">ループを再解析<\/button>/);
 
-    const acpHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "claude" });
-    expect(acpHtml).toContain("settings-acp-backend");
-    expect(acpHtml).toContain('value="claude" selected');
-    expect(acpHtml).toContain('<option value="antigravity">Antigravity ACP</option>');
-    expect(acpHtml).toContain('<option value="opencode">OpenCode ACP</option>');
-
-    const antigravityHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "antigravity" });
-    expect(antigravityHtml).toContain('value="antigravity" selected');
-    expect(antigravityHtml).toContain("Antigravity");
-
-    const opencodeHtml = renderServerString("en", { initialTab: "acp", partnerBackend: "opencode" });
-    expect(opencodeHtml).toContain('value="opencode" selected');
-    expect(opencodeHtml).toContain("OpenCode");
-  });
-
-  it("stores the preferred ACP backend when the host does not provide a controller", async () => {
-    let changedBackend: import("../acp").PartnerBackend | undefined;
-    await act(async () => {
-      root.render(
-        <I18nProvider initialLanguage="en">
-          <SettingsModal
-            settings={settings}
-            outputDevices={outputDevices}
-            inputDevices={inputDevices}
-            initialTab="acp"
-            onChangeLanguage={() => undefined}
-            onChangeTerminology={() => undefined}
-            onChangeTheme={() => undefined}
-            onChangeAudio={() => undefined}
-            onApplyAudio={() => undefined}
-            onChangeAi={() => undefined}
-            onClose={() => undefined}
-            onChangePartnerBackend={(b) => { changedBackend = b; }}
-          />
-        </I18nProvider>,
-      );
-    });
-    const backend = container.querySelector<HTMLSelectElement>("#settings-acp-backend");
-    if (!backend) throw new Error("ACP backend setting was not rendered");
-    await act(async () => {
-      backend.value = "claude";
-      backend.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("claude");
-    expect(changedBackend).toBe("claude");
-
-    await act(async () => {
-      backend.value = "antigravity";
-      backend.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("antigravity");
-    expect(changedBackend).toBe("antigravity");
-
-    await act(async () => {
-      backend.value = "opencode";
-      backend.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(localStorage.getItem("floatdaw.partnerBackend")).toBe("opencode");
-    expect(changedBackend).toBe("opencode");
+    const aiHtml = renderServerString("en", { initialTab: "acp" });
+    expect(aiHtml).toContain("settings-ai-panel");
+    expect(aiHtml).toContain("External agents (ACP)");
+    for (const name of ["Codex", "Claude Agent", "Antigravity", "OpenCode"]) expect(aiHtml).toContain(name);
+    expect(aiHtml).not.toContain("settings-acp-backend");
   });
 
   it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {
@@ -477,135 +423,13 @@ describe("SettingsModal", () => {
     expect(html).toContain("boom");
   });
 
-  it("shows Jev routing controls after an answer provider is configured", () => {
-    const html = renderServerString("en", {
-      initialTab: "ai",
-      settings: {
-        ...settings,
-        ai: {
-          ...settings.ai!,
-          provider: "gemini",
-          model: "gemini-test",
-          jev_enabled: true,
-        },
-      },
-    });
+  it("shows all providers in one settings page without model or consent fields", () => {
+    const html = renderServerString("en", { initialTab: "ai", initialAiProvider: "open_ai" });
+    expect(html).toContain("OpenAI API key");
     expect(html).toContain("Use Jev for ambiguous requests");
-    expect(html).not.toContain("settings-jev-endpoint");
-    expect(html).toContain("settings-jev-secret");
-    // Gemini always talks to Google's official endpoint, so there is no address to configure.
-    expect(html).not.toContain("settings-ai-endpoint");
-    expect(html).toContain("settings-ai-secret");
+    for (const name of ["ChatGPT", "Anthropic", "Gemini", "Ollama", "LM Studio", "External agents (ACP)"]) expect(html).toContain(name);
+    expect(html).not.toContain("settings-ai-model");
     expect(html).not.toContain("Cloud consent");
-  });
-
-  it("saves the Partner reasoning toggle through onChangeAi", async () => {
-    const onChangeAi = vi.fn();
-    await act(async () => {
-      root.render(
-        <I18nProvider initialLanguage="en">
-          <SettingsModal
-            settings={{ ...settings, ai: { ...settings.ai!, provider: "gemini", model: "m" } }}
-            outputDevices={outputDevices}
-            inputDevices={inputDevices}
-            actualSampleRate={48000}
-            actualBufferSize={256}
-            initialTab="ai"
-            onChangeLanguage={() => undefined}
-            onChangeTerminology={() => undefined}
-            onChangeTheme={() => undefined}
-            onChangeAudio={() => undefined}
-            onApplyAudio={() => undefined}
-            onChangeAi={onChangeAi}
-            onClose={() => undefined}
-          />
-        </I18nProvider>,
-      );
-    });
-    const row = Array.from(container.querySelectorAll("label.settings-check-row")).find((l) =>
-      l.textContent?.includes("Let the Partner think"),
-    );
-    expect(row).toBeTruthy();
-    const box = row!.querySelector("input") as HTMLInputElement;
-    await act(async () => box.click());
-    expect(onChangeAi).toHaveBeenCalledWith(expect.objectContaining({ partner_reasoning: true }));
-  });
-
-  it("shows ChatGPT plan without an endpoint or API secret and does not ask for cloud consent", () => {
-    const html = renderServerString("en", {
-      initialTab: "ai",
-      settings: { ...settings, ai: { ...settings.ai!, provider: "chatgpt_plan" } },
-    });
-    expect(html).toContain("ChatGPT plan");
-    expect(html).not.toContain("Cloud consent");
-    expect(html).not.toContain("settings-ai-endpoint");
-    expect(html).not.toContain("settings-ai-secret");
-  });
-
-  it("shows an endpoint but no credential for a local Ollama server", () => {
-    const html = renderServerString("en", {
-      initialTab: "ai",
-      settings: { ...settings, ai: { ...settings.ai!, provider: "ollama", endpoint: "http://127.0.0.1:11434" } },
-    });
-    expect(html).toContain("settings-ai-endpoint");
-    expect(html).not.toContain("settings-ai-secret");
-  });
-
-  it("remembers each AI provider's endpoint and model within the session when switching providers", async () => {
-    const onChangeAi = vi.fn();
-    const render = async (ai: NonNullable<AppSettings["ai"]>) => {
-      await act(async () => {
-        root.render(
-          <I18nProvider initialLanguage="en">
-            <SettingsModal
-              settings={{ ...settings, ai }}
-              outputDevices={outputDevices}
-              inputDevices={inputDevices}
-              actualSampleRate={48000}
-              actualBufferSize={256}
-              initialTab="ai"
-              onChangeLanguage={() => undefined}
-              onChangeTerminology={() => undefined}
-              onChangeTheme={() => undefined}
-              onChangeAudio={() => undefined}
-              onApplyAudio={() => undefined}
-              onChangeAi={onChangeAi}
-              onClose={() => undefined}
-            />
-          </I18nProvider>,
-        );
-      });
-    };
-    const base = settings.ai!;
-    const selectProvider = async (value: string) => {
-      const select = container.querySelector("#settings-ai-provider") as HTMLSelectElement;
-      await act(async () => {
-        select.value = value;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-      return onChangeAi.mock.calls.at(-1)?.[0];
-    };
-
-    await render({ ...base, provider: "ollama", endpoint: "http://gpu-box:11434", model: "llama3" });
-
-    // Leaving ollama for an unseen provider uses that provider's default endpoint and an empty model.
-    expect(await selectProvider("gemini")).toMatchObject({ provider: "gemini", endpoint: null, model: "" });
-    await render({ ...base, provider: "gemini", endpoint: "", model: "gemini-test" });
-
-    // Switching back restores the ollama endpoint and model that were in use.
-    expect(await selectProvider("ollama")).toMatchObject({
-      provider: "ollama",
-      endpoint: "http://gpu-box:11434",
-      model: "llama3",
-    });
-    await render({ ...base, provider: "ollama", endpoint: "http://gpu-box:11434", model: "llama3" });
-
-    // A provider never seen in this session still gets its default endpoint.
-    expect(await selectProvider("lm_studio")).toMatchObject({
-      provider: "lm_studio",
-      endpoint: "http://127.0.0.1:1234",
-      model: "",
-    });
   });
 
   it("renders plugins tab when initialTab is plugins", async () => {
@@ -670,7 +494,7 @@ describe("SettingsModal", () => {
     const editingTab = container.querySelector("button[data-tab='editing']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
-    const acpTab = container.querySelector("button[data-tab='acp']") as HTMLButtonElement;
+    const lastTab = container.querySelector("button[data-tab='library']") as HTMLButtonElement;
 
     generalTab.focus();
     expect(document.activeElement).toBe(generalTab);
@@ -696,12 +520,12 @@ describe("SettingsModal", () => {
     expect(pluginsTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(pluginsTab);
 
-    // End -> ACP (last tab)
+    // End -> library (last tab)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     });
-    expect(acpTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(acpTab);
+    expect(lastTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(lastTab);
 
     // ArrowRight -> general (wrap around)
     act(() => {
@@ -710,18 +534,18 @@ describe("SettingsModal", () => {
     expect(generalTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(generalTab);
 
-    // ArrowLeft -> ACP (wrap around)
+    // ArrowLeft -> library (wrap around)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     });
-    expect(acpTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(acpTab);
+    expect(lastTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(lastTab);
 
-    // ArrowUp -> library
+    // ArrowUp -> integrations
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
     });
-    const libraryTab = container.querySelector("button[data-tab='library']") as HTMLButtonElement;
+    const libraryTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
     expect(libraryTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(libraryTab);
 

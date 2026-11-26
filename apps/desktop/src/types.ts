@@ -353,6 +353,9 @@ export interface BackendStatus {
   actual_buffer_size?: number | null;
 }
 
+export type CompatibleAiProvider = { open_ai_compatible: { id: string; endpoint: string } } | { anthropic_compatible: { id: string; endpoint: string } };
+export type NamedAiConnection = { name: string; provider: CompatibleAiProvider };
+
 export interface AppSettings {
   general: {
     language: string;
@@ -371,7 +374,9 @@ export interface AppSettings {
   library: { loop_folders: string[] };
   plugins?: PluginSettings;
   ai?: {
-    provider: "ollama" | "lm_studio" | "gemini" | "chatgpt_plan" | null;
+    provider: "ollama" | "lm_studio" | "gemini" | "chatgpt_plan" | "open_ai" | "anthropic" | CompatibleAiProvider | null;
+    connections?: NamedAiConnection[];
+    local_endpoints?: Partial<Record<"ollama" | "lm_studio", string>>;
     endpoint: string | null;
     model: string | null;
     timeout_seconds: number | null;

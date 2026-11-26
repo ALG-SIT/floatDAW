@@ -79,7 +79,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
   return { requestId: "acp", entries: timeline, stage: "finished" };
 }
 
-export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void }) {
+export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange, onConnectionChange, newSessionRequest = 0, onNewConversation }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void; onConnectionChange?: (agent: AcpAgent, ready: boolean) => void; newSessionRequest?: number; onNewConversation?: () => void }) {
   const { t } = useI18n();
   const [session, setSession] = useState<AcpSession | null>(null);
   const [sessionId, setSessionId] = useState("");
@@ -174,6 +174,22 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     onSettingsControllerChange?.(active ? settingsController : null);
     return () => onSettingsControllerChange?.(null);
   }, [active, onSettingsControllerChange, settingsController]);
+  useEffect(() => { onConnectionChange?.(agent, ready); }, [agent, ready, onConnectionChange]);
+  const lastNewSession = useRef(0);
+  useEffect(() => {
+    if (!active || !session || !ready || busy || lastNewSession.current === newSessionRequest) return;
+    lastNewSession.current = newSessionRequest;
+    setPrompt(""); setSwitchingSession(true);
+    void run(async () => {
+      if (sessionId) sessionHistory.current.set(sessionId, view.entries);
+      const result = await request<unknown>({ action: "new_session", connection: session.connection });
+      if (!live.current) return;
+      const id = typeof result === "object" && result !== null && "sessionId" in result && typeof result.sessionId === "string" ? result.sessionId : "";
+      setSessionId(id); setView({ ...emptyAcpView(), entries: [], model: acpModel(result), configs: acpConfigs(result) });
+      setResumeHistoryUnavailable(false);
+      setSession(previous => previous ? { ...previous, session: result, session_id: id } : previous);
+    }).finally(() => setSwitchingSession(false));
+  }, [active, busy, newSessionRequest, ready, run, session, sessionId, view.entries]);
   const disconnect = () => void run(async () => {
     if (sessionId) sessionHistory.current.set(sessionId, view.entries);
     if (session) await request({ action: "disconnect", connection: session.connection });
@@ -282,19 +298,6 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
           {sessionId && !sessions.some(item => item.sessionId === sessionId) && <option value={sessionId}>{t("acp.currentSession")}</option>}
           {sessions.map(item => <option key={item.sessionId} value={item.sessionId}>{item.title || item.sessionId}</option>)}
         </select></label>}
-        <button type="button" className="acp-new-session" disabled={!ready || busy || switchingSession} onClick={() => {
-          setSwitchingSession(true);
-          void run(async () => {
-            if (sessionId) sessionHistory.current.set(sessionId, view.entries);
-            const result = await request<unknown>({ action: "new_session", connection: session.connection });
-            if (!live.current) return;
-            const id = typeof result === "object" && result !== null && "sessionId" in result && typeof result.sessionId === "string" ? result.sessionId : "";
-            setSessionId(id);
-            setView({ ...emptyAcpView(), model: acpModel(result), configs: acpConfigs(result) });
-            setResumeHistoryUnavailable(false);
-            setSession(previous => previous ? { ...previous, session: result, session_id: id } : previous);
-          }).finally(() => setSwitchingSession(false));
-        }}>{t("acp.newSession")}</button>
       </div>
       <details className="acp-account-menu" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}><summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
         <div className="acp-account-popover"><p>{view.authLabel || label}</p>{ready && authMethods}<button type="button" disabled={busy} onClick={disconnect}>{t("acp.disconnect")}</button></div>
@@ -356,11 +359,12 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       </div>}
       {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">
-        {view.model ? <label className="acp-model"><span>{t("acp.model")}</span><select aria-label={t("acp.model")} value={view.model.current} disabled={!ready || busy} onChange={event => setModel(event.target.value)}>{view.model.options.map(option => <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>)}</select></label>
-          : <span className="acp-model-unavailable">{label}</span>}
-        {view.configs.length > 0 && <details className="acp-config-menu" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}><summary aria-label={t("acp.configuration")} title={t("acp.configuration")}><Icon name="settings" size={16} /></summary>
-          <div className="acp-config-popover">{view.configs.map(config => <label key={config.id} className="acp-model"><span>{config.name}</span><select aria-label={config.name} value={config.current} disabled={busy || !ready} onChange={event => setConfig(config.id, event.target.value)}>{config.options.map(option => <option key={option.value} value={option.value}>{option.group ? `${option.group} · ` : ""}{option.name}</option>)}</select></label>)}</div>
-        </details>}
+        <details className="acp-config-menu aiP-acp-pill" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
+          <summary aria-label={t("partF.switch")}><span className="partner-model-dot" />{label}{view.model && <small> · {view.model.options.find(option => option.value === view.model?.current)?.name ?? view.model.current}</small>} <Icon name="chevronDown" size={12} /></summary>
+          <div className="acp-config-popover">{view.model && <label className="acp-model"><span>{t("acp.model")}</span><select aria-label={t("acp.model")} value={view.model.current} disabled={!ready || busy} onChange={event => setModel(event.target.value)}>{view.model.options.map(option => <option key={option.value} value={option.value}>{option.name}</option>)}</select></label>}
+          {view.configs.filter(config => ["thought_level", "reasoning", "model"].includes(config.category)).map(config => <label key={config.id} className="acp-model"><span>{config.name}</span><select aria-label={config.name} value={config.current} disabled={busy || !ready} onChange={event => setConfig(config.id, event.target.value)}>{config.options.map(option => <option key={option.value} value={option.value}>{option.name}</option>)}</select></label>)}
+          {onNewConversation && <button type="button" className="partner-model-option" disabled={busy} onClick={onNewConversation}>{t("aiP.otherNew")}</button>}</div>
+        </details>
         {busy && session ? <button className="acp-send" type="button" aria-label={t("acp.stop")} title={t("acp.stop")} onClick={() => { stopping.current = true; void request({ action: "cancel", connection: session.connection }).catch(e => { stopping.current = false; setError(String(e)); }); }}><Icon name="stop" /></button>
           : <button className="acp-send" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={!ready || !prompt.trim()}><Icon name="send" /></button>}
       </div>
