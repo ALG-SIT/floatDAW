@@ -33,6 +33,7 @@ let requiresApproval: boolean;
 let misleadingConfirmationText: boolean;
 let nativeVoid: unknown = undefined;
 let useRemote = true;
+let settingsLanguage = "en";
 const requests: Array<{ command: string; args: Record<string, unknown> }> = [];
 const history: DesktopState[] = [];
 const responses: string[] = [];
@@ -41,7 +42,7 @@ const track = (name: string, kind: TrackDetail["kind"] = "midi"): TrackDetail =>
 
 beforeEach(async () => {
   edits.length = 0; requests.length = 0; history.length = 0; responses.length = 0;
-  requiresApproval = false; misleadingConfirmationText = false; rejectNext = false; nativeVoid = undefined; useRemote = true;
+  requiresApproval = false; misleadingConfirmationText = false; rejectNext = false; nativeVoid = undefined; useRemote = true; settingsLanguage = "en";
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -76,7 +77,7 @@ beforeEach(async () => {
     }
     if (command === "query_state") return structuredClone(project);
     if (command === "get_plugin_catalog") return { plugins: [], status: { phase: "ready", worker_running: false, scan_id: 1, discovered: 0, stage: null, error: null, pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1 } };
-    if (command === "get_app_settings") return { general: { language: "en", terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] } };
+    if (command === "get_app_settings") return { general: { language: settingsLanguage, terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] } };
     if (command === "get_loop_library_index_status") return { indexing: false, total: 0, embedded: 0, last_error: null, retry_pending: false };
     if (["list_drafts", "get_parameter_metadata", "recording_inputs", "get_plugin_bus_layouts", "list_loop_library", "output_devices"].includes(command)) return [];
     if (command === "undo") {
@@ -146,6 +147,21 @@ const clearAutomation = async () => {
   if (!header("A").querySelector(".automation-lane-header")) await click(button(header("A"), "A, Toggle Automation Lane"));
   await click(button(header("A"), "Clear Automation"));
 };
+
+it.each([false, true])("passes Japanese undo/redo confirmation text to native IPC (shift=%s)", async (shiftKey) => {
+  useRemote = false;
+  settingsLanguage = "ja";
+  await act(async () => root.render(<I18nProvider key="japanese" initialLanguage="ja"><App skipProjectStart /></I18nProvider>));
+  vi.mocked(invoke).mockClear();
+  await act(async () => host.dispatchEvent(new KeyboardEvent("keydown", { key: "z", metaKey: true, shiftKey, bubbles: true })));
+  expect(invoke).toHaveBeenCalledWith(shiftKey ? "redo" : "undo", expect.objectContaining({
+    confirmationCopy: expect.objectContaining({
+      title: shiftKey ? "やり直しますか？" : "元に戻しますか？",
+      unavailable: expect.stringContaining("{plugins}"),
+      revision: "対象リビジョン: {revision}",
+    }),
+  }));
+});
 
 it("a rejected group edit releases busy and Save gates; stale play projection cannot suppress the next toggle", async () => {
   rejectNext = true;

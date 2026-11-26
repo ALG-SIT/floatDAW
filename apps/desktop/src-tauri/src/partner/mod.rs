@@ -241,6 +241,7 @@ struct Run<'a> {
     success_cycle: VecDeque<(String, blake3::Hash, blake3::Hash)>,
     seen_results: HashSet<blake3::Hash>,
     waiting_polls: HashMap<(String, String), tokio::time::Instant>,
+    last_dispatch_was_active_poll: bool,
     cycle_revision: Option<u64>,
     /// Every call ID used in this run.
     call_ids: HashSet<String>,
@@ -419,6 +420,7 @@ pub(crate) async fn run(
         success_cycle: VecDeque::new(),
         seen_results: HashSet::new(),
         waiting_polls: HashMap::new(),
+        last_dispatch_was_active_poll: false,
         cycle_revision: None,
         call_ids: HashSet::new(),
         warnings: Vec::new(),
@@ -2108,6 +2110,8 @@ Context used: about {used}%.",
         let mut arguments = call.arguments.clone();
         arguments.sort_all_objects();
         let key = (call.name.clone(), arguments.to_string());
+        let after_active_poll = std::mem::take(&mut self.last_dispatch_was_active_poll);
+        let report_while_waiting = after_active_poll && call.name == "update_plan";
         let revision_before_dispatch = self.facade.revision().ok();
         if self.cycle_revision != revision_before_dispatch {
             self.success_cycle.clear();
@@ -2123,6 +2127,7 @@ Context used: about {used}%.",
             }
         }
         if waiting.is_none()
+            && !report_while_waiting
             && !matches!(call.name.as_str(), "finish" | "ask_user" | "measure_mix")
             && let Some((name, arguments, observation, repeats)) = self.last_call.as_mut()
             && *name == key.0
@@ -2163,6 +2168,7 @@ Context used: about {used}%.",
         let guard_revision_before = self.no_change_guard_revision;
         let previous_edits = self.edits.len();
         let plan_before = (call.name == "update_plan").then(|| self.plan.clone());
+        let summary_before = report_while_waiting.then(|| self.plan_summary.clone());
         let outcome = self.execute(call).await;
         if matches!(
             call.name.as_str(),
@@ -2283,11 +2289,22 @@ Context used: about {used}%.",
                 key,
                 tokio::time::Instant::now() + Duration::from_millis(250),
             );
+            self.last_dispatch_was_active_poll = true;
+            self.push_result(call, text, false, protect);
+            return None;
+        }
+        let revision_after = self.facade.revision().ok();
+        // A plan report immediately after a live poll is also waiting if it
+        // changed neither the steps nor the summary. Preserve the cycle window
+        // so interleaving polls cannot hide a separate non-waiting cycle.
+        if summary_before.as_ref() == Some(&self.plan_summary)
+            && plan_before.as_ref() == Some(&self.plan)
+            && revision_before_dispatch == revision_after
+        {
             self.push_result(call, text, false, protect);
             return None;
         }
         // Compare the full observation, not its truncated display.
-        let revision_after = self.facade.revision().ok();
         let result_hash = blake3::hash(text.as_bytes());
         let novel_result = self.seen_results.insert(result_hash);
         let progressed = novel_result

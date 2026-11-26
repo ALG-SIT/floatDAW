@@ -22,4 +22,6 @@ CommandBusの履歴には、編集前後のプロジェクト全体が保存さ�
 
 ## 適用範囲
 
+拒否で曲・revision・履歴は変わらない。残った未参照blobは、より新しいrevisionの保存と7日経過の後、次の起動時GCで回収される。それまでに単一ファイル形式で保存すると同梱され得る。
+
 [ADR-0004](0004-draft-adoption-is-a-trusted-ui-action.md)、[ADR-0109](0109-shared-production-skills-api.md)、[ADR-0110](0110-partner-harness.md)、[ADR-0115](0115-external-acp-partners.md)の承認方針を更新する。保存形式、履歴の保持期間、プロジェクトを閉じた後のUndoの扱いは変えない。ACPエージェント自身のファイル・シェル操作の許可は、DAWの編集承認とは別に扱う。

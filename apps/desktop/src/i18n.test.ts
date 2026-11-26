@@ -36,6 +36,17 @@ describe("locale dictionaries", () => {
         }
       });
 
+      it("translates every undo and redo confirmation message", () => {
+        expect(dictionary["history.confirmUndo"]).not.toEqual(dictionary["history.confirmRedo"]);
+        if (code === "en") return;
+        for (const key of [
+          "history.confirmUndo", "history.confirmRedo", "history.moveConfirmationRequired",
+          "history.moveStateUnavailable", "history.targetRevision",
+        ] as const) {
+          expect(dictionary[key], key).not.toEqual(en[key]);
+        }
+      });
+
       it("is translated rather than copied from English", () => {
         if (code === "en") return;
         const same = (enKeys as MessageKey[]).filter((key) => dictionary[key] === en[key]);

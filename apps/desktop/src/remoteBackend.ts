@@ -1,4 +1,5 @@
-import { editConfirmationRequired } from "./editConfirmation";
+import { editConfirmationRequired, historyConfirmationCopy, readHistoryConfirmationCopy } from "./editConfirmation";
+import { en } from "./locales/en";
 import type { FloatAutomationApi } from "./automationTypes";
 
 declare global {
@@ -363,10 +364,11 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
       // This bridge command represents the Draft card’s explicit Adopt click,
       // just like the native handler. The raw automation RPC still defaults to no.
       if (cmd === "adopt_draft") converted.approve = true;
-      let body = JSON.stringify(converted);
       if (cmd === "undo" || cmd === "redo") {
+        const { confirmation_copy, ...scope } = converted;
+        const copy = readHistoryConfirmationCopy(confirmation_copy) ?? historyConfirmationCopy(cmd, key => en[key]);
         // Snapshot caller data before the read, and never refresh the target after a decision.
-        const original: unknown = JSON.parse(body);
+        const original: unknown = JSON.parse(JSON.stringify(scope));
         if (!original || typeof original !== "object" || Array.isArray(original)) {
           throw new Error("History approval requires an object payload");
         }
@@ -384,11 +386,15 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
           const confirmation = editConfirmationRequired(error);
           if (!confirmation) throw error;
           const plugins = confirmation.unavailable_plugins;
-          const reason = plugins.length > 0 ? `\nCurrent sound could not be captured: ${plugins.join(", ")}` : "";
-          if (!browserApproval(`Apply destructive ${cmd}?${reason}\nTarget revision: ${revision}\nAction: ${cmd} the history entry at this revision`)) return null;
+          const reason = plugins.length > 0
+            ? copy.unavailable.replaceAll("{plugins}", () => plugins.join(", "))
+            : copy.generic;
+          const target = copy.revision.replaceAll("{revision}", String(revision));
+          if (!browserApproval(`${copy.title}\n${reason}\n${target}`)) return null;
           return invokeRpc(cmd, approved);
         }
       }
+      let body = JSON.stringify(converted);
       if (cmd === "confirm_destructive") {
         const revision = converted.base_revision;
         if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {

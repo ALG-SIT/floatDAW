@@ -991,6 +991,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "save_project" => ok(facade.save_project()?),
         // `approve` defaults to false: a destructive history move returns the facade's
         // "requires explicit confirmation" error until the caller passes `approve: true`.
+        // Unlike the native dialog command, automation only needs the approval scope;
+        // the browser renders its localized confirmation from the structured error.
         "undo" => {
             let (approve, base_revision) = history_move_params(params)?;
             ok(match base_revision {

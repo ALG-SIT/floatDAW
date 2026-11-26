@@ -4289,7 +4289,7 @@ impl EngineService {
                     retirement.instances.contains(&boundary.instance)
                         && !boundary
                             .chain
-                            .editor_capture_token_is_current(boundary.token)
+                            .retirement_capture_token_is_current(boundary.token)
                 })
                 .map(|boundary| boundary.instance)
                 .collect::<Vec<_>>();
@@ -16672,6 +16672,59 @@ mod plugin_state_transaction_tests {
                 .same_processor(&editor)
         );
         drop(editor);
+        service.shutdown().unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", feature = "test-activation-publisher"))]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review3_external_state_before_publication_requires_confirmation() {
+        let (mut service, dir) = reversible_au_fixture();
+        let editor = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        change_opaque_au_state(&editor, 2400.0);
+        let before = service.snapshot();
+        let files_before = recovery_blob_files(dir.path());
+        let edited = editor.clone();
+        BEFORE_RETIREMENT_PUBLICATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let token = edited.chain.editor_capture_token().unwrap();
+                let descriptor = float_au::AuDescriptor::from_stable_id("aufx:lpas:appl").unwrap();
+                let mut vendor =
+                    float_au::AuProcessor::instantiate(&descriptor, 48_000.0, 64).unwrap();
+                vendor.set_parameter(0, 3600.0, 0).unwrap();
+                edited.chain.load_state(&vendor.state().unwrap()).unwrap();
+                edited.chain.publish_external_state_for_test();
+                assert!(
+                    edited.chain.editor_capture_token_is_current(token),
+                    "the ordinary Save boundary must still accept this vendor-only change"
+                );
+            }));
+        });
+        let result = service.apply_batch(remove_live_effect(), context().with_confirmation(false));
+        assert!(
+            BEFORE_RETIREMENT_PUBLICATION.with(|hook| hook.borrow().is_none()),
+            "must reach the publication fence after capture"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(EngineServiceError::Command(
+                    CommandError::ConfirmationRequired { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        let after = service.snapshot();
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.project(), before.project());
+        assert_eq!(after.graph_generation(), before.graph_generation());
+        assert_eq!(after.history(), before.history());
+        assert_eq!(after.history_cursor, before.history_cursor);
+        assert_eq!(recovery_blob_files(dir.path()), files_before);
+        let still_live = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert!(still_live.same_processor(&editor));
+        assert_eq!(still_live.read_parameter(0).unwrap(), 3600.0);
+        drop((editor, still_live));
         service.shutdown().unwrap();
     }
 

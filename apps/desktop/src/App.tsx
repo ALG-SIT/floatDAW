@@ -1,4 +1,4 @@
-import { editConfirmationRequired } from "./editConfirmation";
+import { editConfirmationRequired, historyConfirmationCopy, type HistoryDirection } from "./editConfirmation";
 import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
@@ -2059,7 +2059,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const historyMoveActive = useRef(false);
-  const moveHistory = (direction: "undo" | "redo", plan: HistoryMovePlan) => {
+  const invokeHistoryMove = useCallback((direction: HistoryDirection, baseRevision?: number) =>
+    invoke<{ revision: number } | null>(direction, { baseRevision, confirmationCopy: historyConfirmationCopy(direction, t) }), [t]);
+  const moveHistory = (direction: HistoryDirection, plan: HistoryMovePlan) => {
     const project = ui.project;
     const canMove = direction === "redo" ? "can_redo" : "can_undo";
     if (ui.busy || historyMoveActive.current || !project?.[canMove] || plan.length === 0) return;
@@ -2076,7 +2078,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         }
         // The existing history command remains responsible for permission and confirmation.
         // A rejected confirmation returns null; never proceed to the next step.
-        const result = await invoke<{ revision: number } | null>(direction, { baseRevision: revision });
+        const result = await invokeHistoryMove(direction, revision);
         if (result === null) break;
         if (result.revision !== revision + 1) throw new Error(t("inspC.historyChanged"));
         revision = result.revision;
@@ -3064,13 +3066,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "z") {
         event.preventDefault();
-        if (!historyMoveActive.current) void run(() => invoke(event.shiftKey ? "redo" : "undo"));
+        if (!historyMoveActive.current) void run(() => invokeHistoryMove(event.shiftKey ? "redo" : "undo"));
         return;
       }
 
       if (isCmdOrCtrl && !event.shiftKey && event.key.toLowerCase() === "y") {
         event.preventDefault();
-        if (!historyMoveActive.current) void run(() => invoke("redo"));
+        if (!historyMoveActive.current) void run(() => invokeHistoryMove("redo"));
         return;
       }
 
@@ -3173,7 +3175,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
+  }, [controlTransport, run, invokeHistoryMove, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -3784,7 +3786,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const undoPartnerChanges = (group: string) => void run(async () => {
     const current = await invoke<DesktopState>("query_state");
     if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
-    await invoke("undo", { baseRevision: current.revision });
+    await invokeHistoryMove("undo", current.revision);
   });
   const openPartnerSettings = (provider?: SetupTarget) => void openSettings("ai", provider);
   const savePartnerModel = async (ai: PartnerAiSettings) => {
@@ -4154,8 +4156,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("transport", "transport.returnToStart", "start", () => void controlTransport("seek"), { shortcut: shortcutHint("home") }),
     paletteItem("transport", "transport.loop", "loop", () => void toggleLoop(), { shortcut: shortcutHint("loop") }),
     paletteItem("transport", "transport.metronome", "metronome", () => void toggleMetronome()),
-    paletteItem("edit", "transport.undo", "undo", () => void run(() => invoke("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
-    paletteItem("edit", "transport.redo", "redo", () => void run(() => invoke("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
+    paletteItem("edit", "transport.undo", "undo", () => void run(() => invokeHistoryMove("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
+    paletteItem("edit", "transport.redo", "redo", () => void run(() => invokeHistoryMove("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
     paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "trackBulk.duplicate", "copy", () => void duplicateTracks(), { shortcut: shortcutHint("duplicate"), disabled: ui.busy || !tracks.some(track => selectedTrackIds.has(track.track_id) && track.kind !== "master") }),
     paletteItem("edit", "shortcuts.duplicate", "copy", () => timelineRef.current?.duplicate(), { shortcut: shortcutHint("duplicate"), disabled: selectedClipIds.size === 0 }),
@@ -4191,8 +4193,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "project.save": () => { if (!ui.busy) void saveProject(); },
     "project.save_template": () => { if (!ui.busy && !isSaving) setShowSaveTemplate(true); },
     "transport.export": () => { if (!ui.busy) setShowExportDialog(true); },
-    "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invoke("undo")); },
-    "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invoke("redo")); },
+    "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invokeHistoryMove("undo")); },
+    "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invokeHistoryMove("redo")); },
     "transport.play": () => { if (!ui.busy) void controlTransport(transport?.playing ? "stop" : "play"); },
     "transport.stop": () => { void controlTransport("stop"); },
     "transport.record": () => { if (!ui.busy) void toggleRecording(); },
@@ -4354,7 +4356,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}
               title={`${t("transport.undo")} (${shortcutHint("undo")})`}
-              onClick={() => void run(() => invoke("undo"))}
+              onClick={() => void run(() => invokeHistoryMove("undo"))}
             >
               <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
             </button>
@@ -4362,7 +4364,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               className="transport-icon-button"
               disabled={!ui.project.can_redo || ui.busy}
               title={`${t("transport.redo")} (${shortcutHint("redo")})`}
-              onClick={() => void run(() => invoke("redo"))}
+              onClick={() => void run(() => invokeHistoryMove("redo"))}
             >
               <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
             </button>
@@ -5162,7 +5164,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <span>{undoNotice.message}</span>
             <button className="undo-notice-action" disabled={ui.busy || !ui.project.can_undo || !undoNoticeCanUndo} onClick={() => {
               dismissUndoNotice();
-              void run(() => invoke("undo"));
+              void run(() => invokeHistoryMove("undo"));
             }}>{t("transport.undo")}</button>
             <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={dismissUndoNotice} />
           </div>

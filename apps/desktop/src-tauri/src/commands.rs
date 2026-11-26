@@ -1536,6 +1536,7 @@ pub async fn undo(
     state: State<'_, Arc<DesktopRuntime>>,
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
     base_revision: Option<u64>,
+    confirmation_copy: Option<HistoryConfirmationCopy>,
 ) -> Result<Option<HistoryMoveView>, String> {
     let editors = editors.inner().clone();
     let editors_for_retry = editors.clone();
@@ -1553,8 +1554,13 @@ pub async fn undo(
         match facade.undo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
-                let reason = history_confirmation_reason(&error);
-                if !native_confirmation(&app, "Undo destructive history entry?", &reason) {
+                if !confirm_history_move(
+                    &app,
+                    &error,
+                    expected_revision,
+                    confirmation_copy.as_ref(),
+                    "Proceed with undo?",
+                ) {
                     return Ok(None);
                 }
                 editors_for_retry.flush_pending_gestures()?;
@@ -1575,6 +1581,7 @@ pub async fn redo(
     state: State<'_, Arc<DesktopRuntime>>,
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
     base_revision: Option<u64>,
+    confirmation_copy: Option<HistoryConfirmationCopy>,
 ) -> Result<Option<HistoryMoveView>, String> {
     let editors = editors.inner().clone();
     let editors_for_retry = editors.clone();
@@ -1590,8 +1597,13 @@ pub async fn redo(
         match facade.redo_at_revision(expected_revision, false) {
             Ok(result) => Ok(Some(result)),
             Err(error) if requires_confirmation(&error) => {
-                let reason = history_confirmation_reason(&error);
-                if !native_confirmation(&app, "Redo destructive history entry?", &reason) {
+                if !confirm_history_move(
+                    &app,
+                    &error,
+                    expected_revision,
+                    confirmation_copy.as_ref(),
+                    "Proceed with redo?",
+                ) {
                     return Ok(None);
                 }
                 editors_for_retry.flush_pending_gestures()?;
@@ -1705,14 +1717,50 @@ fn requires_confirmation(error: &crate::facade::DesktopError) -> bool {
     error.edit_confirmation().is_some()
 }
 
-fn history_confirmation_reason(error: &crate::facade::DesktopError) -> String {
-    match error.edit_confirmation() {
-        Some(reason) if !reason.unavailable_plugins.is_empty() => format!(
-            "The current sound could not be captured for: {}. It may not be restored when reversing this move.",
-            reason.unavailable_plugins.join(", "),
-        ),
-        _ => "This history move cannot be fully reversed.".to_owned(),
-    }
+/// Localized display templates from the UI catalog; never part of approval scope.
+#[derive(serde::Deserialize)]
+pub struct HistoryConfirmationCopy {
+    title: String,
+    unavailable: String,
+    generic: String,
+    revision: String,
+}
+
+fn confirm_history_move(
+    app: &tauri::AppHandle,
+    error: &crate::facade::DesktopError,
+    revision: u64,
+    copy: Option<&HistoryConfirmationCopy>,
+    fallback_title: &str,
+) -> bool {
+    let title = copy.map_or(fallback_title, |copy| copy.title.as_str());
+    native_confirmation(
+        app,
+        title,
+        &history_confirmation_message(error, revision, copy),
+    )
+}
+
+fn history_confirmation_message(
+    error: &crate::facade::DesktopError,
+    revision: u64,
+    copy: Option<&HistoryConfirmationCopy>,
+) -> String {
+    let reason = match error.edit_confirmation() {
+        Some(reason) if !reason.unavailable_plugins.is_empty() => copy
+            .map_or(
+                "The current state of these plug-ins could not be captured: {plugins}. Reversing this move may not restore their current sound.",
+                |copy| copy.unavailable.as_str(),
+            )
+            .replace("{plugins}", &reason.unavailable_plugins.join(", ")),
+        _ => copy
+            .map_or("This history move cannot be fully reversed.", |copy| copy.generic.as_str())
+            .to_owned(),
+    };
+    let target = copy
+        .map_or("Target revision: {revision}", |copy| copy.revision.as_str())
+        .replace("{revision}", &revision.to_string());
+    format!("{reason}\n{target}")
 }
 
 fn error_string(error: impl std::fmt::Display) -> String {
@@ -3892,6 +3940,36 @@ mod tests {
         assert!(!requires_confirmation(
             &crate::facade::DesktopError::PluginStateIncomplete
         ));
+    }
+
+    #[test]
+    fn native_history_confirmation_uses_localized_copy_and_bound_revision() {
+        let copy = serde_json::from_value(serde_json::json!({
+            "title": "元に戻しますか？",
+            "unavailable": "{plugins}の状態を取得できませんでした。",
+            "generic": "この操作は完全には取り消せません。",
+            "revision": "対象リビジョン: {revision}",
+        }))
+        .unwrap();
+        let rejected = |unavailable_plugins| {
+            crate::facade::DesktopError::Service(
+                float_engine::EngineServiceError::Command(
+                    float_core::CommandError::ConfirmationRequired {
+                        kind: None,
+                        unavailable_plugins,
+                    },
+                )
+                .into(),
+            )
+        };
+        assert_eq!(
+            history_confirmation_message(&rejected(vec!["Lowpass".into()]), 42, Some(&copy)),
+            "Lowpassの状態を取得できませんでした。\n対象リビジョン: 42"
+        );
+        assert_eq!(
+            history_confirmation_message(&rejected(Vec::new()), 42, Some(&copy)),
+            "この操作は完全には取り消せません。\n対象リビジョン: 42"
+        );
     }
 
     #[test]

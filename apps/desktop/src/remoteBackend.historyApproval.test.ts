@@ -34,6 +34,20 @@ describe.each(["undo", "redo"])("remote %s approval", (method) => {
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ base_revision: 42, approve: false });
   });
 
+  it("uses the UI's localized confirmation without sending its copy to automation", async () => {
+    const confirmationCopy = {
+      title: method === "undo" ? "元に戻しますか？" : "やり直しますか？",
+      unavailable: "{plugins}の状態を取得できませんでした。",
+      generic: "この操作は完全には取り消せません。",
+      revision: "対象リビジョン: {revision}",
+    };
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    expect(await window.__TAURI_INTERNALS__!.invoke(method, { confirmationCopy })).toEqual({ revision: 43 });
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(`${confirmationCopy.title}\nLowpassの状態を取得できませんでした。\n対象リビジョン: 42`);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ base_revision: 42, approve: false });
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ base_revision: 42, approve: true });
+  });
+
   it("binds explicit acceptance to the original target revision and payload", async () => {
     const args = { actionId: "history-action", approve: true };
     vi.spyOn(window, "confirm").mockImplementation(() => {

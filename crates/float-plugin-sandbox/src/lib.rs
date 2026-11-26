@@ -2617,6 +2617,17 @@ impl Drop for SandboxSubmissionGuard<'_> {
 }
 
 impl SandboxGainChain {
+    /// Publishes the same vendor-only editor event as a preset change in the child.
+    #[cfg(feature = "test-activation-publisher")]
+    pub fn publish_external_state_for_test(&self) {
+        self.transport.publish_editor_event(
+            SandboxEditorEventKind::ExternalState as u32,
+            0,
+            0.0,
+            0,
+        );
+    }
+
     /// Arms the bounded admission barrier; call only when no submission is in flight.
     #[cfg(feature = "test-activation-publisher")]
     pub fn arm_submission_barrier_for_test(&self) {
@@ -5066,6 +5077,17 @@ impl SandboxGainChain {
             && !self.capture_gap_latched.load(Ordering::Acquire)
             && !self.recovery_pending()
             && self.recovery_generation.load(Ordering::Acquire) == token.recovery_generation
+    }
+
+    /// Validates a capture before removing its processor. Unlike a normal Save,
+    /// a later capture cannot pick up a vendor change once the processor is gone.
+    pub fn retirement_capture_token_is_current(&self, token: SandboxEditorCaptureToken) -> bool {
+        self.editor_capture_token_is_current(token)
+            && self
+                .transport
+                .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                .load(Ordering::Acquire)
+                == token.vendor_sequence
     }
 
     /// Clears recoverable editor uncertainty only after the captured full state
