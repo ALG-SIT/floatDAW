@@ -3230,6 +3230,77 @@ mod chatgpt_plan_adapter_tests {
     }
 
     #[tokio::test]
+    async fn compatible_chat_streams_through_the_existing_provider_boundary() {
+        for (anthropic, path, frames) in [
+            (
+                false,
+                "chat/completions",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ),
+            (
+                true,
+                "messages",
+                concat!(
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ),
+            ),
+        ] {
+            let (url, handle) = server("200 OK", "text/event-stream", frames);
+            let connection = CompatibleConnection {
+                id: uuid::Uuid::new_v4(),
+                endpoint: format!("{url}/custom/v1"),
+            };
+            let kind = if anthropic {
+                AiProviderKind::AnthropicCompatible(connection)
+            } else {
+                AiProviderKind::OpenAiCompatible(connection)
+            };
+            let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+            let store = Arc::clone(&streamed);
+            let result = RealAiProvider
+                .chat(
+                    &kind,
+                    "",
+                    "music-model",
+                    None,
+                    &[AiChatRole {
+                        role: "user".into(),
+                        content: "Check the chorus".into(),
+                    }],
+                    Some("Music only"),
+                    None,
+                    Some(Arc::new(move |delta| {
+                        store.lock().unwrap().push_str(&delta)
+                    })),
+                    Duration::from_secs(3),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.text, "hi");
+            assert_eq!(*streamed.lock().unwrap(), "hi");
+            let request = handle.join().unwrap();
+            assert!(request.starts_with(&format!("POST /custom/v1/{path} ")));
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["model"], "music-model");
+            if anthropic {
+                assert_eq!(body["system"], "Music only");
+            } else {
+                assert_eq!(body["messages"][0]["role"], "system");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn models_and_responses_use_loopback_and_stateless_body() {
         let token = RedactedSecret("fake-secret".to_owned());
         let (url, handle) = server(
