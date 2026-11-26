@@ -304,8 +304,10 @@ test("semantic Browser search keeps polling an available index until new loops a
   await expect(page.getByText("Existing ambient bed", { exact: true })).toBeVisible();
   // The first result reports indexing, so the search repeats on the 10 s indexing interval.
   await expect.poll(() => page.evaluate(() => (window as Window & { __loopSearchCalls: number }).__loopSearchCalls), { timeout: 15_000 }).toBeGreaterThan(1);
-  await expect(page.getByText("Newly indexed glass pad", { exact: true })).toBeVisible();
-  await expect(page.getByText("Shimmering glass pad with a long tail", { exact: true })).toBeVisible();
+  const indexedLoop = page.getByText("Newly indexed glass pad", { exact: true });
+  await expect(indexedLoop).toBeVisible();
+  // Descriptions no longer occupy a line in compact results; verify the new result's tooltip.
+  await expect(indexedLoop).toHaveAttribute("title", /Shimmering glass pad with a long tail$/);
 });
 
 test("semantic search runs while the index is still building and reruns for loops that appear", async ({ page }) => {
