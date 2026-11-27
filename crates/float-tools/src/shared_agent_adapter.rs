@@ -12,6 +12,11 @@ pub trait SharedAgentAdapter: Send + Sync {
     /// Returns operation descriptions contributed by this adapter.
     fn descriptions(&self) -> Vec<AgentToolDescription>;
 
+    /// Display name from the host catalog, when available.
+    fn plugin_display_name(&self, _id: &float_core::PluginId) -> Option<String> {
+        None
+    }
+
     /// Whether invoking this method requires ExecuteSafe permission.
     fn requires_execution(&self, _method: &str) -> bool {
         true

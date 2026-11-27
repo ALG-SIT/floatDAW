@@ -281,6 +281,7 @@ mod tests {
             None,
         );
         let result = float_tools::ProjectAnalysisResult {
+            retry_hint: None,
             revision: 17,
             range: float_tools::SampleRange {
                 start_sample: 128,

@@ -4,7 +4,10 @@
 //! UUID (`t:3f2a`, `fx:91c0`). This module turns those into project entities
 //! and refuses to guess when a name is ambiguous.
 
-use crate::plugin_catalog::PluginCatalogEntry;
+use crate::plugin_catalog::{
+    PluginCatalogEntry, PluginCatalogManager, PluginCatalogSnapshot, PluginScanPhase,
+    PluginScanStatus,
+};
 use float_core::{EffectInstance, PluginBackendKind, PluginId, Project, Track};
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend, PluginCapability};
 use float_tools::{ToolError, ToolErrorCode, ToolResult};
@@ -420,12 +423,14 @@ pub(crate) struct SoundEntry {
     pub source: SoundSource,
     /// Whether it can be used now (available and enabled).
     pub usable: bool,
+    disabled: bool,
 }
 
 /// Read-only list of instruments, effects and presets the operations may name.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SoundCatalog {
     entries: Vec<SoundEntry>,
+    scan: Option<PluginScanStatus>,
 }
 
 fn role_of(capability: PluginCapability) -> SoundRole {
@@ -453,55 +458,39 @@ impl SoundCatalog {
                     role: role_of(plugin.role),
                     source: SoundSource::Plugin,
                     usable: plugin.available && plugin.enabled,
+                    disabled: !plugin.enabled,
                 },
             )
         }))
     }
 
-    /// Built from the shared `get_plugin_catalog` operation; falls back to the
-    /// built-in sounds if the catalog cannot be read.
-    pub(crate) fn from_api(api: &float_tools::ToolApi) -> Self {
-        let mut found = Vec::new();
-        let mut offset = 0_u64;
-        for _ in 0..8 {
-            let Ok(page) = api.agent_call(
-                "get_plugin_catalog",
-                json!({"limit": 200, "offset": offset, "usable_only": true}),
-            ) else {
-                return Self::builtin();
-            };
-            for plugin in page["plugins"].as_array().into_iter().flatten() {
-                let role = match plugin["role"].as_str() {
-                    Some("instrument") => SoundRole::Instrument,
-                    Some("midi_effect") => SoundRole::MidiEffect,
-                    _ => SoundRole::Effect,
-                };
-                let (Some(id), Some(name)) = (plugin["id"].as_str(), plugin["name"].as_str())
-                else {
-                    continue;
-                };
-                let backend = if id.starts_with("builtin:") {
-                    BackendKind::BuiltIn
-                } else {
-                    BackendKind::Clap
-                };
-                found.push((
-                    backend,
-                    SoundEntry {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                        role,
-                        source: SoundSource::Plugin,
-                        usable: true,
-                    },
-                ));
-            }
-            match page["next_offset"].as_u64() {
-                Some(next) => offset = next,
-                None => break,
-            }
-        }
-        Self::assemble(found.into_iter())
+    /// Uses one coherent desktop snapshot for both results and scan status.
+    pub(crate) fn from_snapshot(snapshot: PluginCatalogSnapshot) -> Self {
+        let mut catalog = Self::new(&snapshot.plugins);
+        catalog.scan = Some(snapshot.status);
+        catalog
+    }
+
+    pub(super) fn scan_summary(&self) -> Value {
+        let phase = self
+            .scan
+            .as_ref()
+            .map_or(PluginScanPhase::Idle, |s| s.phase.clone());
+        json!({
+            "phase": phase,
+            "remaining_bundles": self.scan.as_ref().and_then(|s| s.remaining_bundles),
+            "catalog_incomplete": phase != PluginScanPhase::Ready,
+            "disabled": self.entries.iter().filter(|e| e.source == SoundSource::Plugin && e.disabled).count(),
+        })
+    }
+
+    /// Reads a single snapshot for listings and edit compilation, without a page limit.
+    pub(crate) fn from_manager(
+        catalog: &PluginCatalogManager,
+        config_dir: &std::path::Path,
+    ) -> Self {
+        let _ = catalog.refresh_settings(config_dir);
+        Self::from_snapshot(catalog.snapshot())
     }
 
     fn assemble(plugins: impl Iterator<Item = (BackendKind, SoundEntry)>) -> Self {
@@ -514,10 +503,10 @@ impl SoundCatalog {
                 role: role_of(descriptor.capability),
                 source: SoundSource::BuiltIn,
                 usable: true,
+                disabled: false,
             })
             .collect();
-        // Paged catalog reads can overlap when a scan updates the catalog
-        // between pages. One ID is one plug-in, never an ambiguous match.
+        // One ID is one plug-in, never an ambiguous match.
         let mut seen = HashSet::new();
         for (backend, entry) in plugins {
             if backend != BackendKind::BuiltIn && seen.insert(entry.id.to_lowercase()) {
@@ -531,9 +520,13 @@ impl SoundCatalog {
                 role: SoundRole::Preset,
                 source: SoundSource::Factory,
                 usable: true,
+                disabled: false,
             });
         }
-        Self { entries }
+        Self {
+            entries,
+            ..Self::default()
+        }
     }
 
     pub(super) fn entries(&self) -> &[SoundEntry] {
@@ -765,4 +758,42 @@ pub(crate) fn resolve_track_uuid(project: &Project, track: &str) -> ToolResult<S
         .id()
         .as_uuid()
         .to_string())
+}
+
+#[cfg(test)]
+mod external_sounds_tests {
+    use super::*;
+
+    #[test]
+    fn external_sounds_appear_before_the_default_page_boundary() {
+        let mut catalog = SoundCatalog::builtin();
+        for i in 0..31 {
+            catalog.entries.push(SoundEntry {
+                id: format!("builtin:test{i}"),
+                name: format!("Test {i}"),
+                role: SoundRole::Instrument,
+                source: SoundSource::BuiltIn,
+                usable: true,
+                disabled: false,
+            });
+        }
+        catalog.entries.push(SoundEntry {
+            id: "vst3:external".into(),
+            name: "External".into(),
+            role: SoundRole::Instrument,
+            source: SoundSource::Plugin,
+            usable: true,
+            disabled: false,
+        });
+        let args = serde_json::from_value(json!({"kind":"instrument"})).unwrap();
+        let result = super::super::read::list_sounds(&catalog, args).unwrap();
+        assert_eq!(result["returned"], 30);
+        assert!(
+            result["sounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "vst3:external")
+        );
+    }
 }

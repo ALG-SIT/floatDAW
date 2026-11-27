@@ -234,6 +234,16 @@ impl PluginCatalogManager {
         state.status.discovered = state.plugins.len();
     }
 
+    /// Refreshes the catalog with the current app plug-in settings.
+    pub(crate) fn refresh_settings(
+        &self,
+        config_dir: &Path,
+    ) -> Result<crate::settings::PluginSettings, String> {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+        self.restore_cache(config_dir, &settings.plugins.disabled)?;
+        Ok(settings.plugins)
+    }
+
     /// Restores the app-owned catalog once; current preferences always win over cache.
     pub fn restore_cache(
         &self,
@@ -300,6 +310,15 @@ impl PluginCatalogManager {
             );
         }
         snapshot_of(&state)
+    }
+
+    /// Looks up a catalog display name without cloning the catalog snapshot.
+    pub(crate) fn plugin_display_name(&self, id: &str) -> Option<String> {
+        self.lock_state()
+            .plugins
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name.clone())
     }
 
     /// Subscribes to catalog changes. The initial state is signaled immediately.
