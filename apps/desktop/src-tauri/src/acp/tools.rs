@@ -240,7 +240,12 @@ impl Gate {
             trace.event(
                 "tool",
                 json!({"call_id":id, "name":name,
-                "result":result.as_ref().ok(), "error":result.as_ref().err().map(public_error),
+                "result":result.as_ref().ok(), "error":result.as_ref().err().map(|error| {
+                    let mut trace_error = crate::agent_trace::tool_error_diagnostics(error);
+                    trace_error["message"] = json!(error.message());
+                    trace_error["hint"] = json!(error.hint());
+                    trace_error
+                }),
                 "is_error":result.is_err(), "latency_ms":started.elapsed().as_millis() as u64,
                 "revision_before":before_revision,
                 "revision_after":api.current_project().ok().map(|(_, revision)| revision)}),
@@ -368,6 +373,71 @@ fn public_error(error: &float_tools::ToolError) -> Value {
                 key.into(),
                 json!(text.chars().take(300).collect::<String>()),
             );
+        }
+    }
+    if error.code() == float_tools::ToolErrorCode::Validation
+        && error.details().get("field").and_then(Value::as_str) == Some("instance_id")
+        && let Some(candidates) = error.details().get("candidates").and_then(Value::as_array)
+    {
+        let candidates: Vec<_> = candidates
+            .iter()
+            .take(32)
+            .filter_map(|candidate| {
+                let instance_id = candidate
+                    .get("instance_id")?
+                    .as_str()?
+                    .parse::<uuid::Uuid>()
+                    .ok()?;
+                let position = candidate
+                    .get("position")?
+                    .as_u64()
+                    .filter(|position| *position > 0)?;
+                let name = candidate.get("plugin_name")?.as_str()?;
+                // A vendor display name (or the fallback plug-in ID) may itself contain a path.
+                let name = if name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+                    "[redacted plugin name]".into()
+                } else {
+                    name.chars().take(160).collect::<String>()
+                };
+                Some(json!({"instance_id":instance_id, "plugin_name":name, "position":position}))
+            })
+            .collect();
+        if !candidates.is_empty() {
+            details.insert("candidates".into(), json!(candidates));
+        }
+    }
+    if error.code() == float_tools::ToolErrorCode::Validation
+        && error.details().get("field").and_then(Value::as_str) == Some("name")
+        && let Some(candidates) = error.details().get("candidates").and_then(Value::as_array)
+    {
+        // Parameter IDs are generated as "<instance UUID>:<host parameter ID>"; anything
+        // else is dropped so a candidate can never carry a free-form string.
+        let candidates: Vec<_> = candidates
+            .iter()
+            .take(32)
+            .filter_map(|candidate| {
+                let id = candidate.get("id")?.as_str()?;
+                let (instance, parameter) = id.split_once(':')?;
+                instance.parse::<uuid::Uuid>().ok()?;
+                if parameter.is_empty()
+                    || parameter.len() > 64
+                    || !parameter
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return None;
+                }
+                let name = candidate.get("name")?.as_str()?;
+                let name = if name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+                    "[redacted parameter name]".into()
+                } else {
+                    name.chars().take(160).collect::<String>()
+                };
+                Some(json!({"parameter_id":id, "name":name}))
+            })
+            .collect();
+        if !candidates.is_empty() {
+            details.insert("candidates".into(), json!(candidates));
         }
     }
     json!({"code":error.code(), "message":error.message(), "details":details, "hint":error.hint()})
@@ -524,6 +594,71 @@ pub(super) async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ambiguous_plugin_instance_exposes_candidates_in_acp_result() {
+        use float_core::{
+            AddTrack, Batch, Command, InsertEffect, InstanceId, PermissionLevel, TrackId, TrackKind,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (service, runtime, _) =
+            float_tools::open_project_service(dir.path(), "acp-candidates").unwrap();
+        drop(runtime);
+        let track = TrackId::from_uuid(uuid::Uuid::from_u128(901));
+        let first = InstanceId::from_uuid(uuid::Uuid::from_u128(902));
+        let second = InstanceId::from_uuid(uuid::Uuid::from_u128(903));
+        let writer = ToolApi::new(
+            Arc::clone(&service),
+            "setup",
+            PermissionLevel::ExecuteSafe,
+            None,
+        );
+        writer
+            .execute_commands(Batch::new(
+                "Candidate fixture",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Audio,
+                        name: "Keys".into(),
+                    }),
+                    Command::InsertEffect(InsertEffect {
+                        track,
+                        instance: first,
+                        plugin_id: "builtin:float.reverb".into(),
+                        at: 0,
+                    }),
+                    Command::InsertEffect(InsertEffect {
+                        track,
+                        instance: second,
+                        plugin_id: "builtin:float.reverb".into(),
+                        at: 1,
+                    }),
+                ],
+            ))
+            .unwrap();
+        let gate = Gate {
+            api: Some(Arc::new(ToolApi::new(
+                service,
+                "acp",
+                PermissionLevel::ReadOnly,
+                None,
+            ))),
+            ..Gate::default()
+        };
+        let result = gate.call("get_parameter_metadata", json!({"instance_id":track}));
+        assert_eq!(result.is_error, Some(true));
+        let error = result.structured_content.unwrap();
+        assert_eq!(error["code"], "validation");
+        assert_eq!(
+            error["details"]["candidates"],
+            json!([
+                {"instance_id": first, "plugin_name": "float.reverb", "position": 1},
+                {"instance_id": second, "plugin_name": "float.reverb", "position": 2}
+            ])
+        );
+    }
+
     #[test]
     fn offline_bulk_analysis_is_catalogued_and_read_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -1096,7 +1231,10 @@ mod tests {
             .map(|field| field.as_str().unwrap())
             .collect::<Vec<_>>();
         required.sort_unstable();
-        assert_eq!(required, ["expected_revision", "parameter_id", "value"]);
+        assert_eq!(required, ["expected_revision", "value"]);
+        for field in ["parameter_id", "instance_id", "name"] {
+            assert!(schema["properties"][field].is_object(), "missing {field}");
+        }
         assert_ne!(
             gate.call("execute_commands", params.clone()).is_error,
             Some(true)
@@ -1203,6 +1341,63 @@ mod tests {
         let mut unchanged = json!({"revision":3});
         annotate_revision(&mut unchanged, 3);
         assert!(unchanged.get("state_changed_since_commit").is_none());
+    }
+
+    #[test]
+    fn public_plugin_candidates_are_bounded_and_strip_paths_and_extra_fields() {
+        let id = uuid::Uuid::from_u128(801);
+        let mut candidates =
+            vec![json!({"instance_id": "not-a-uuid", "plugin_name":"Invalid", "position":1})];
+        candidates.extend((2..=40).map(|position| {
+            json!({
+                "instance_id":id, "plugin_name":"/Users/x/Private.component", "position":position,
+                "bundle_path":"/Users/x/Private.component", "reason":"DEMO_ONLY"
+            })
+        }));
+        let error = float_tools::ToolError::new(
+            float_tools::ToolErrorCode::Validation,
+            "Specify an instance.",
+        )
+        .with_detail("field", "instance_id")
+        .with_detail("candidates", json!(candidates));
+        let result = public_error(&error);
+        let public = result["details"]["candidates"].as_array().unwrap();
+        assert_eq!(public.len(), 31);
+        assert_eq!(
+            public[0],
+            json!({"instance_id":id,"plugin_name":"[redacted plugin name]","position":2})
+        );
+        let text = result.to_string();
+        assert!(!text.contains("/Users/x") && !text.contains("DEMO_ONLY"));
+    }
+
+    #[test]
+    fn public_parameter_candidates_expose_ids_for_ambiguous_names() {
+        let instance = uuid::Uuid::from_u128(802);
+        let error = float_tools::ToolError::new(
+            float_tools::ToolErrorCode::Validation,
+            "Multiple parameters match this name. Use an exact parameter_id from the candidates.",
+        )
+        .with_detail("field", "name")
+        .with_detail(
+            "candidates",
+            json!([
+                {"id": format!("{instance}:7"), "name": "Threshold", "min": 0.0, "max": 1.0},
+                {"id": format!("{instance}:9"), "name": "Threshold", "default": 0.5},
+                {"id": "/Users/x/secret:1", "name": "Threshold"},
+                {"id": format!("{instance}:11"), "name": "/Users/x/Private"}
+            ]),
+        );
+        let result = public_error(&error);
+        assert_eq!(
+            result["details"]["candidates"],
+            json!([
+                {"parameter_id": format!("{instance}:7"), "name": "Threshold"},
+                {"parameter_id": format!("{instance}:9"), "name": "Threshold"},
+                {"parameter_id": format!("{instance}:11"), "name": "[redacted parameter name]"}
+            ])
+        );
+        assert!(!result.to_string().contains("/Users/x"));
     }
 
     #[test]

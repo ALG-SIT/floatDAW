@@ -1130,6 +1130,7 @@ pub struct DesktopFacade {
     prior_history_truncated: bool,
     preview_audio_cache: Arc<Mutex<PreviewAudioCache>>,
     sound_capture: Option<Arc<crate::sound_capture::SoundCaptureWorker>>,
+    agent_sound_source: Option<(crate::plugin_catalog::PluginCatalogManager, PathBuf)>,
     /// Remembers committed request ids per client (idempotent retries; old retries are rejected).
     transport_toggles: Arc<Mutex<crate::transport_toggle::ToggleLedger<TransportStateView>>>,
     /// Unacknowledged native Space presses per editor instance; dies with this project session.
@@ -1314,6 +1315,7 @@ impl DesktopFacade {
             prior_history_truncated: audit.truncated,
             preview_audio_cache: Arc::new(Mutex::new(HashMap::new())),
             sound_capture: None,
+            agent_sound_source: None,
             transport_toggles: Arc::new(Mutex::new(Default::default())),
             native_toggle_queues: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -3645,6 +3647,7 @@ impl DesktopFacade {
         config_dir: PathBuf,
         catalog: crate::plugin_catalog::PluginCatalogManager,
     ) -> Self {
+        self.agent_sound_source = Some((catalog.clone(), config_dir.clone()));
         if std::env::var_os("FLOAT_DISABLE_SOUND_CAPTURE").as_deref()
             == Some(std::ffi::OsStr::new("1"))
         {
@@ -3674,6 +3677,16 @@ impl DesktopFacade {
             worker.enqueue(self.project_dir.clone(), &project);
         }
         self
+    }
+
+    /// Loads the same sound candidates as the shared desktop agent adapter.
+    pub(crate) fn agent_sound_catalog(&self) -> crate::agent_music_operations::SoundCatalog {
+        use crate::agent_music_operations::SoundCatalog;
+        self.agent_sound_source
+            .as_ref()
+            .map_or_else(SoundCatalog::builtin, |(catalog, dir)| {
+                SoundCatalog::from_manager(catalog, dir)
+            })
     }
 
     fn enqueue_saved_plugin_sounds(

@@ -927,7 +927,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
 - Apply numerical parameter changes exactly as requested. A warning about possible clipping does not authorize clamping a gain or making additional adjustments. Preserve the requested delta and report the warning; use actual verification results to distinguish a warning from a measured failure.\n\
 - Audio, Bus and Master tracks have no MIDI notes to read. Do not retry read_notes after it reports that a track is not MIDI. For an independent new MIDI part, compose original notes using the project tempo and meter; existing audio notes are not a prerequisite. For a counter-melody explicitly tied to an existing Lead, require readable pitch data and explain or ask when it is absent.\n\
 - Honor every condition in the request. A conditional no-change guard is evaluated by the router and harness; never invent a condition in finish. If a guard cannot be represented or verified, ask_user without editing.\n\
-- External instruments and effects (list_sounds source \"plugin\", VST3 or AU) are set by id from list_sounds; their parameters cannot be set by name. Search captured sounds with search_plugin_sounds (for example \"warm pad\"; keep limit 5-10), inspect a candidate with get_plugin_sound, and load_plugin_sound into the matching instance after creating the part. The captured library covers AU and VST3. Read the numerical analysis and measurement conditions before choosing; cosine similarity retrieves candidates and is not sound quality or confidence. A saved preview does not prove that the current runtime restored all samples or licenses: check runtime health and audition the resulting part after loading. Use include_unready=true to discover state-only sounds by metadata when their audition failed. When the user selects a sound in an external plug-in window, stop playback and save or close it to trigger automatic capture, then poll get_plugin_sound_capture_status until pending is zero and active is false before searching. For vendor preset files, use list_plugin_presets and load_plugin_preset; those load into the VST3 version, so prefer its catalog entry. If no captured sound fits, the user can choose one in the plug-in window; save_plugin_preset remains available for explicitly named VST3 sounds. Factory sampler starters (list_sounds kind \"preset\") use Float Sampler plus load_factory_instrument (find_tools first). When the user names an external plug-in, use it; do not swap it for a built-in instrument or delete it because a measurement is silent or degraded. Do not create throwaway tracks to test a plug-in.\n\
+- When choosing an instrument or creating a part, compare suitable external instruments (list_sounds source=plugin; search_plugin_sounds for captured patches) with built-ins even when none is named. If no suitable external sound is available or it cannot load or sound after checking, use a built-in and say why. Honor an explicitly named plug-in; do not silently replace it. Read the sound-selection skill for loading, audition and verification.\n\
 - Reply in the language of the user's request.\n\n\
 ## Production Skill (workflow guidance)\n{}\n\n\
 ## Other Skills (read_skill)\n{skill_index}\n",
@@ -2273,6 +2273,7 @@ Context used: about {used}%.",
             Outcome::Result(value) => (context::observation_text(value), false, false),
             Outcome::Protected(value) => (context::observation_text(value), false, true),
             Outcome::Error(message) => (message.clone(), true, true),
+            Outcome::ToolError(error) => (tool_error_text(error), true, true),
             Outcome::Terminal(_) => (String::new(), false, false),
         };
         let static_result = !is_error
@@ -2285,10 +2286,7 @@ Context used: about {used}%.",
         } else {
             trace::TraceWriter::event
         };
-        trace_event(
-            &mut self.trace,
-            "tool",
-            json!({
+        let mut trace_payload = json!({
                 "call_id": call.id,
                 "history_entry_id": outcome_value(&outcome).and_then(outcome_history_entry_id),
                 "revision_before": outcome_value(&outcome).and_then(outcome_revision_before),
@@ -2299,8 +2297,13 @@ Context used: about {used}%.",
                 "result_chars": text.chars().count(),
                 "result": text,
                 "latency_ms": started.elapsed().as_millis() as u64,
-            }),
-        );
+        });
+        if let Outcome::ToolError(error) = &outcome {
+            // The live observation renders recovery details; the trace only needs the summary.
+            trace_payload["result"] = json!(error.message());
+            trace_payload["error"] = trace::tool_error_diagnostics(error);
+        }
+        trace_event(&mut self.trace, "tool", trace_payload);
         if let Outcome::Terminal(terminal) = outcome {
             // The ending call gets its result too, so every call is answered.
             self.push_result(call, "The request ended here.".into(), false, false);
@@ -2512,7 +2515,7 @@ Context used: about {used}%.",
                             json!({"text": document.get("body").or_else(|| document.get("content")).and_then(Value::as_str).map_or_else(|| document.to_string(), str::to_owned)}),
                         )
                     }
-                    Err(error) => Outcome::Error(tool_error_text(&error)),
+                    Err(error) => Outcome::ToolError(error),
                 }
             }
             "read_observation" => {
@@ -2749,7 +2752,7 @@ Context used: about {used}%.",
                 if !tools::is_read_only(name) {
                     self.failed_edit_attempts += 1;
                 }
-                Outcome::Error(tool_error_text(&error))
+                Outcome::ToolError(error)
             }
         }
     }
@@ -2982,13 +2985,14 @@ Context used: about {used}%.",
 
     // ----- edits -----
 
-    async fn sound_catalog(&self) -> crate::agent_music_operations::SoundCatalog {
-        let api = Arc::clone(&self.api);
-        tokio::task::spawn_blocking(move || {
-            crate::agent_music_operations::SoundCatalog::from_api(&api)
-        })
-        .await
-        .unwrap_or_else(|_| crate::agent_music_operations::SoundCatalog::builtin())
+    async fn sound_catalog(&self, method: &str) -> crate::agent_music_operations::SoundCatalog {
+        if !crate::agent_music_operations::uses_sound_catalog(method) {
+            return crate::agent_music_operations::SoundCatalog::default();
+        }
+        let facade = self.facade.clone();
+        tokio::task::spawn_blocking(move || facade.agent_sound_catalog())
+            .await
+            .unwrap_or_else(|_| crate::agent_music_operations::SoundCatalog::builtin())
     }
 
     /// Compiles a music edit against the project the run is editing (the
@@ -3026,7 +3030,7 @@ Context used: about {used}%.",
                 requested, requested
             ));
         }
-        let catalog = self.sound_catalog().await;
+        let catalog = self.sound_catalog(name).await;
         let compiled = match crate::agent_music_operations::compile_music_edit(
             name,
             args.clone(),
@@ -3036,7 +3040,7 @@ Context used: about {used}%.",
             Ok(compiled) => compiled,
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                return Outcome::Error(tool_error_text(&error));
+                return Outcome::ToolError(error);
             }
         };
         let edit = PendingEdit {
@@ -3217,7 +3221,7 @@ Context used: about {used}%.",
             }
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                Outcome::Error(tool_error_text(&error))
+                Outcome::ToolError(error)
             }
         }
     }
@@ -3258,7 +3262,7 @@ Context used: about {used}%.",
             }
             Err(error) => {
                 self.failed_edit_attempts += 1;
-                Outcome::Error(tool_error_text(&error))
+                Outcome::ToolError(error)
             }
         }
     }
@@ -3429,7 +3433,7 @@ Context used: about {used}%.",
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 self.failed_edit_attempts += 1;
-                return Outcome::Error(tool_error_text(&error));
+                return Outcome::ToolError(error);
             }
             Err(error) => return Outcome::Error(error),
         }
@@ -3463,17 +3467,17 @@ Context used: about {used}%.",
         if self.draft.commands.is_empty() {
             return match self.call_api(name, args).await {
                 Ok(result) => Outcome::Result(result),
-                Err(error) => Outcome::Error(tool_error_text(&error)),
+                Err(error) => Outcome::ToolError(error),
             };
         }
         let project = match self.draft_project().await {
             Ok(project) => project,
             Err(error) => return Outcome::Error(error),
         };
-        let catalog = self.sound_catalog().await;
+        let catalog = self.sound_catalog(name).await;
         match crate::agent_music_operations::read_music_state(name, args, &project, &catalog) {
             Ok(result) => Outcome::Result(result),
-            Err(error) => Outcome::Error(tool_error_text(&error)),
+            Err(error) => Outcome::ToolError(error),
         }
     }
 
@@ -3606,13 +3610,16 @@ Context used: about {used}%.",
                 .await
             {
                 Ok(result) => Outcome::Result(self.record_measurement_completion(&result)),
-                Err(error) => Outcome::Error(tool_error_text(&error)),
+                Err(error) => Outcome::ToolError(error),
             };
         }
         let result = match args.get("track").and_then(Value::as_str) {
             Some(track) => {
                 let Some(track_id) = self.resolve_track_id(track).await else {
-                    return Outcome::Error(format!("No unique track matches {track}."));
+                    return Outcome::ToolError(float_tools::ToolError::new(
+                        float_tools::ToolErrorCode::Validation,
+                        format!("No unique track matches {track}."),
+                    ));
                 };
                 let range = match range.or_else(|| self.default_range()) {
                     Some(range) => range,
@@ -3644,7 +3651,7 @@ Context used: about {used}%.",
                 ));
                 Outcome::Result(self.record_measurement_completion(&result))
             }
-            Err(error) => Outcome::Error(tool_error_text(&error)),
+            Err(error) => Outcome::ToolError(error),
         }
     }
 
@@ -4825,6 +4832,7 @@ enum Outcome {
     /// A result that must stay in context (save failure, verification feedback).
     Protected(Value),
     Error(String),
+    ToolError(float_tools::ToolError),
     Terminal(Terminal),
 }
 
@@ -4853,12 +4861,16 @@ fn selection_track(
 
 /// The facts a check measured: revision, range, fidelity, truncation.
 fn measurement_evidence(result: &Value) -> Value {
-    json!({
+    let mut evidence = json!({
         "revision": result.get("revision").or_else(|| result.get("source_revision")),
         "range": result.get("range"),
         "fidelity": result.pointer("/fidelity/status"),
         "truncated": result.get("truncated"),
-    })
+    });
+    if let Some(hint) = result.get("retry_hint") {
+        evidence["retry_hint"] = hint.clone();
+    }
+    evidence
 }
 
 /// Smallest sample range covering all `ranges`.
@@ -5027,7 +5039,7 @@ fn tool_error_text(error: &float_tools::ToolError) -> String {
 fn compact_measurement(result: &Value) -> Value {
     fn levels(value: &Value) -> Value {
         let analysis = value.get("analysis").unwrap_or(&Value::Null);
-        json!({
+        let mut levels = json!({
             "integrated_lufs": analysis.pointer("/loudness/integrated_lufs"),
             "max_short_term_lufs": analysis.pointer("/loudness/max_short_term_lufs"),
             "true_peak_dbtp": analysis.pointer("/loudness/true_peak_dbtp"),
@@ -5040,7 +5052,11 @@ fn compact_measurement(result: &Value) -> Value {
             "range": value.get("range"),
             "revision": value.get("revision"),
             "truncated": value.get("truncated"),
-        })
+        });
+        if let Some(hint) = value.get("retry_hint") {
+            levels["retry_hint"] = hint.clone();
+        }
+        levels
     }
     if result.get("proposed").is_some() {
         json!({"current": levels(result.get("base").unwrap_or(&Value::Null)), "draft": levels(&result["proposed"]), "delta": result.get("delta")})

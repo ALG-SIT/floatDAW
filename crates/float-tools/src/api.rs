@@ -1155,6 +1155,7 @@ impl ToolApi {
                 isolated_track,
                 render_scope,
                 fidelity,
+                retry_hint: None,
                 analysis: AnalysisSummary {
                     kind,
                     sample_rate: render.sample_rate,
@@ -1167,6 +1168,7 @@ impl ToolApi {
                 },
             });
         }
+        let (analysis, retry_hint) = analyze_rendered_audio(&render, kind, &fidelity);
         Ok(AnalyzeAudioResult {
             target,
             revision: snapshot.revision().get(),
@@ -1174,7 +1176,8 @@ impl ToolApi {
             isolated_track,
             render_scope,
             fidelity,
-            analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
+            analysis,
+            retry_hint: retry_hint.map(str::to_owned),
         })
     }
 
@@ -1319,6 +1322,7 @@ impl ToolApi {
             2,
             render.sample_rate,
         );
+        let retry_hint = readiness_retry_hint(&fidelity, &analysis).map(str::to_owned);
         Ok(ProjectAnalysisResult {
             revision: snapshot.revision().get(),
             range,
@@ -1326,6 +1330,7 @@ impl ToolApi {
             truncated,
             fidelity,
             analysis,
+            retry_hint,
             short_term_series,
             stereo,
         })
@@ -1716,6 +1721,50 @@ impl ToolApi {
         })
     }
 
+    /// Resolves a track UUID mistakenly supplied as an instance UUID, without guessing a chain position.
+    pub(crate) fn resolve_agent_instance(&self, id: Uuid) -> ToolResult<Uuid> {
+        let snapshot = self.snapshot()?;
+        self.resolve_agent_instance_from_snapshot(snapshot.project(), id)
+    }
+
+    fn resolve_agent_instance_from_snapshot(
+        &self,
+        project: &Project,
+        id: Uuid,
+    ) -> ToolResult<Uuid> {
+        let Some(track) = project.track(TrackId::from_uuid(id)) else {
+            return Ok(id);
+        };
+        // An actual instance ID always takes precedence, including an ID collision.
+        if project
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .any(|effect| effect.id().as_uuid() == id)
+        {
+            return Ok(id);
+        }
+        match track.chain() {
+            [effect] => Ok(effect.id().as_uuid()),
+            [] => Err(ToolError::new(
+                ToolErrorCode::NotFound,
+                "This track has no plug-in instances.",
+            )
+            .with_detail("field", "instance_id")),
+            chain => {
+                let adapter = self.shared_agent_adapter();
+                let candidates = chain.iter().enumerate().map(|(index, effect)| {
+                    let plugin = effect.plugin_id();
+                    let name = adapter.as_ref().and_then(|host| host.plugin_display_name(plugin)).unwrap_or_else(|| plugin.id.clone());
+                    json!({"instance_id": effect.id(), "plugin_name": name, "position": index + 1})
+                }).collect::<Vec<_>>();
+                Err(ToolError::new(ToolErrorCode::Validation, "This track has multiple plug-ins. Specify a candidate's instance_id (positions are one-based).")
+                    .with_detail("field", "instance_id")
+                    .with_detail("candidates", json!(candidates)))
+            }
+        }
+    }
+
     /// Returns stable metadata for every currently editable parameter.
     pub fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
         self.get_parameter_metadata_for_instance(None)
@@ -1731,6 +1780,8 @@ impl ToolApi {
         let Some(instance_id) = instance_id else {
             return Ok(metadata);
         };
+        let instance_id =
+            self.resolve_agent_instance_from_snapshot(snapshot.project(), instance_id)?;
         let exists = snapshot
             .project()
             .tracks()
@@ -1757,6 +1808,16 @@ impl ToolApi {
         value: f64,
         expected_revision: u64,
     ) -> ToolResult<CommitView> {
+        self.set_plugin_parameter_target(Some(parameter_id), None, value, expected_revision)
+    }
+
+    pub(crate) fn set_plugin_parameter_target(
+        &self,
+        parameter_id: Option<&str>,
+        named: Option<(Uuid, &str)>,
+        value: f64,
+        expected_revision: u64,
+    ) -> ToolResult<CommitView> {
         let snapshot = self.service.snapshot().map_err(map_service_thread_error)?;
         if snapshot.revision().get() != expected_revision {
             return Err(ToolError::new(
@@ -1765,6 +1826,20 @@ impl ToolApi {
             ));
         }
         let metadata = Self::parameter_metadata_from_snapshot(&snapshot);
+        let parameter_id = match (parameter_id, named) {
+            (Some(id), None) => id,
+            (None, Some((instance, name))) => {
+                let instance =
+                    self.resolve_agent_instance_from_snapshot(snapshot.project(), instance)?;
+                resolve_parameter_name(&metadata, instance, name)?
+            }
+            _ => {
+                return Err(ToolError::new(
+                    ToolErrorCode::Validation,
+                    "Supply either parameter_id or both instance_id and name.",
+                ));
+            }
+        };
         let parameter = metadata
             .iter()
             .find(|parameter| parameter.id == parameter_id)
@@ -4565,6 +4640,9 @@ pub struct AnalyzeAudioResult {
     pub fidelity: PreviewFidelity,
     /// Numeric DSP summary.
     pub analysis: AnalysisSummary,
+    /// Advice for a silent render that could not confirm external plug-in loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_hint: Option<String>,
 }
 
 /// Ordered measurements from one immutable project revision.
@@ -4599,6 +4677,67 @@ pub struct StereoSummary {
     pub width_db: Option<f64>,
 }
 
+fn resolve_parameter_name<'a>(
+    metadata: &'a [ParameterMetadata],
+    instance: Uuid,
+    name: &str,
+) -> ToolResult<&'a str> {
+    let prefix = format!("{instance}:");
+    let suffix = format!(" ({instance})");
+    let wanted = name.to_lowercase();
+    let matches = metadata
+        .iter()
+        .filter(|param| param.id.starts_with(&prefix))
+        .filter(|param| {
+            param.name.to_lowercase() == wanted
+                || param
+                    .name
+                    .strip_suffix(&suffix)
+                    .is_some_and(|label| label.to_lowercase() == wanted)
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [parameter] => Ok(&parameter.id),
+        [] => Err(ToolError::new(
+            ToolErrorCode::NotFound,
+            "No exact parameter name matches this plug-in instance. Read get_parameter_metadata for available names.",
+        )),
+        matches => Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "Multiple parameters match this name. Use an exact parameter_id from the candidates.",
+        )
+        .with_detail("field", "name")
+        .with_detail("candidates", json!(matches))),
+    }
+}
+
+/// Classifies rendered levels for audibility verification, independently of fidelity.
+pub fn rendered_levels_are_silent(
+    integrated_lufs: Option<f64>,
+    true_peak_dbtp: Option<f64>,
+) -> bool {
+    match (integrated_lufs, true_peak_dbtp) {
+        (Some(lufs), _) => lufs < -70.0,
+        (None, Some(peak)) => peak < -60.0,
+        (None, None) => true,
+    }
+}
+
+fn only_plugin_readiness_unverified(fidelity: &PreviewFidelity) -> bool {
+    matches!(fidelity, PreviewFidelity::Degraded { warnings } if !warnings.is_empty()
+        && warnings.iter().all(|warning| warning.code == "plugin_load_readiness_unverified"))
+}
+
+pub(crate) fn readiness_retry_hint(
+    fidelity: &PreviewFidelity,
+    analysis: &AnalysisSummary,
+) -> Option<&'static str> {
+    let loudness = analysis.loudness.as_ref()?;
+    (analysis.frames > 0 && only_plugin_readiness_unverified(fidelity)
+        && rendered_levels_are_silent(loudness.integrated_lufs, Some(loudness.true_peak_dbtp)))
+        .then_some("External plug-ins may still be loading. Wait briefly and remeasure; if it stays silent, check the plug-in and its sound in playback.")
+}
+
 /// Result of `analyze_project`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectAnalysisResult {
@@ -4614,6 +4753,9 @@ pub struct ProjectAnalysisResult {
     pub fidelity: PreviewFidelity,
     /// Numeric DSP summary.
     pub analysis: AnalysisSummary,
+    /// Advice for a silent render that could not confirm external plug-in loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_hint: Option<String>,
     /// Bounded short-term LUFS trace, absent in old results and renders shorter than three seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_term_series: Option<float_dsp::ShortTermLoudnessSeries>,
@@ -5127,6 +5269,29 @@ pub fn resolve_preview_range_from_diff(
             end_sample: end_sample.max(start_sample + 1),
         }
     }
+}
+
+fn analyze_rendered_audio(
+    render: &float_engine::OfflineRender,
+    kind: AnalysisKind,
+    fidelity: &PreviewFidelity,
+) -> (AnalysisSummary, Option<&'static str>) {
+    let analysis = float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind);
+    // Spectrum does not expose loudness. Apply the same silence criterion to
+    // the same PCM only when there is a loading warning, without changing the output.
+    let retry_levels = (kind == AnalysisKind::Spectrum
+        && analysis.frames > 0
+        && only_plugin_readiness_unverified(fidelity))
+    .then(|| {
+        float_dsp::analyze_interleaved(
+            &render.samples,
+            2,
+            render.sample_rate,
+            AnalysisKind::Loudness,
+        )
+    });
+    let retry_hint = readiness_retry_hint(fidelity, retry_levels.as_ref().unwrap_or(&analysis));
+    (analysis, retry_hint)
 }
 
 fn preview_result(
@@ -6180,6 +6345,282 @@ mod tests {
             drafts,
         );
         (service, api)
+    }
+
+    fn external_sounds_parameter_fixture() -> (ToolApi, TrackId, InstanceId) {
+        let (_, api) = test_api_with_drafts(DraftStore::default());
+        let track = TrackId::from_uuid(test_uuid(990));
+        let instance = InstanceId::from_uuid(test_uuid(991));
+        api.execute_commands_at_revision(
+            Batch::new(
+                "fixture",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Audio,
+                        name: "Mix".into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: "builtin:float.eq".into(),
+                        at: 0,
+                    }),
+                ],
+            ),
+            0,
+        )
+        .unwrap();
+        (api, track, instance)
+    }
+
+    #[test]
+    fn external_sounds_silent_spectrum_recommends_remeasurement() {
+        let render = float_engine::OfflineRender {
+            start_sample: 0,
+            sample_rate: 48_000,
+            samples: vec![0.0; 2 * 4096],
+            warnings: vec![float_engine::GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id: InstanceId::from_uuid(test_uuid(993)),
+            }],
+        };
+        let fidelity = preview_fidelity(&render.warnings);
+        let (analysis, hint) = analyze_rendered_audio(&render, AnalysisKind::Spectrum, &fidelity);
+        assert_eq!(analysis.frames, 4096);
+        assert!(analysis.loudness.is_none());
+        let bands = &analysis.spectrum.as_ref().unwrap().bands;
+        assert_eq!(
+            [
+                bands.low_db,
+                bands.low_mid_db,
+                bands.mid_db,
+                bands.high_mid_db,
+                bands.high_db
+            ],
+            [-120.0; 5]
+        );
+        assert!(hint.is_some_and(|message| message.contains("remeasure")));
+    }
+
+    #[test]
+    fn external_sounds_spectrum_retry_requires_silence_and_only_readiness_warning() {
+        let instance_id = InstanceId::from_uuid(test_uuid(994));
+        let mut render = float_engine::OfflineRender {
+            start_sample: 0,
+            sample_rate: 48_000,
+            samples: (0..4096)
+                .flat_map(|i| {
+                    let sample = (i as f32 * 0.2).sin() * 0.5;
+                    [sample, sample]
+                })
+                .collect(),
+            warnings: vec![float_engine::GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id,
+            }],
+        };
+        let (analysis, hint) = analyze_rendered_audio(
+            &render,
+            AnalysisKind::Spectrum,
+            &preview_fidelity(&render.warnings),
+        );
+        assert!(analysis.spectrum.unwrap().bands.mid_db > -60.0);
+        assert!(hint.is_none());
+        render.samples.fill(0.0);
+        assert!(
+            analyze_rendered_audio(&render, AnalysisKind::Spectrum, &PreviewFidelity::Full)
+                .1
+                .is_none()
+        );
+        render.warnings.push(float_engine::GraphCompileWarning {
+            code: "plugin_unavailable",
+            instance_id,
+        });
+        assert!(
+            analyze_rendered_audio(
+                &render,
+                AnalysisKind::Spectrum,
+                &preview_fidelity(&render.warnings)
+            )
+            .1
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn external_sounds_track_uuid_resolves_single_parameter_metadata_instance() {
+        let (api, track, instance) = external_sounds_parameter_fixture();
+        let metadata = api
+            .agent_call("get_parameter_metadata", json!({"instance_id": instance}))
+            .unwrap();
+        let from_track = api
+            .agent_call("get_parameter_metadata", json!({"instance_id": track}))
+            .unwrap();
+        assert_eq!(from_track, metadata);
+    }
+
+    #[test]
+    fn external_sounds_track_uuid_reports_ambiguous_instance_candidates() {
+        let (api, track, first) = external_sounds_parameter_fixture();
+        let second = InstanceId::from_uuid(test_uuid(992));
+        api.execute_commands_at_revision(
+            Batch::new(
+                "fixture",
+                vec![Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: second,
+                    plugin_id: "builtin:float.reverb".into(),
+                    at: 1,
+                })],
+            ),
+            1,
+        )
+        .unwrap();
+        let error = api
+            .agent_call("get_parameter_metadata", json!({"instance_id": track}))
+            .unwrap_err();
+        let choices = &error.details()["candidates"];
+        assert_eq!(choices[0]["instance_id"], json!(first));
+        assert_eq!(choices[0]["position"], 1);
+        assert_eq!(choices[1]["instance_id"], json!(second));
+        assert_eq!(choices[1]["plugin_name"], "float.reverb");
+    }
+
+    #[test]
+    fn external_sounds_mixed_instrument_fx_track_rejects_ambiguous_write() {
+        let (_, api) = test_api_with_drafts(DraftStore::default());
+        let track = TrackId::from_uuid(test_uuid(998));
+        let instrument = InstanceId::from_uuid(test_uuid(999));
+        let effect = InstanceId::from_uuid(test_uuid(1000));
+        api.execute_commands_at_revision(
+            Batch::new(
+                "instrument and FX",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Midi,
+                        name: "Lead".into(),
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: instrument,
+                        plugin_id: "builtin:float.synth".into(),
+                        at: 0,
+                    }),
+                    Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: effect,
+                        plugin_id: "builtin:float.eq".into(),
+                        at: 1,
+                    }),
+                ],
+            ),
+            0,
+        )
+        .unwrap();
+        let before = api.snapshot().unwrap();
+        let chain = before.project().track(track).unwrap().chain();
+        assert_eq!(
+            chain.iter().map(|plugin| plugin.id()).collect::<Vec<_>>(),
+            [instrument, effect]
+        );
+        let parameter = api
+            .get_parameter_metadata_for_instance(Some(instrument.as_uuid()))
+            .unwrap()
+            .remove(0);
+        let key = parameter.id.split_once(':').unwrap().1;
+        let current = chain[0]
+            .params()
+            .get(key)
+            .copied()
+            .unwrap_or(parameter.default_value);
+        let requested = if current == parameter.minimum {
+            parameter.maximum
+        } else {
+            parameter.minimum
+        };
+        assert_ne!(requested, current);
+        let error = api
+            .agent_call(
+                "set_plugin_parameter",
+                json!({
+                    "instance_id": track, "name": parameter.name, "value": requested,
+                    "expected_revision": before.revision().get(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::Validation);
+        assert_eq!(
+            error.details()["candidates"],
+            json!([
+                {"instance_id":instrument, "plugin_name":"float.synth", "position":1},
+                {"instance_id":effect, "plugin_name":"float.eq", "position":2},
+            ])
+        );
+        let after = api.snapshot().unwrap();
+        assert_eq!(after.revision(), before.revision());
+        let after_chain = after.project().track(track).unwrap().chain();
+        assert_eq!(after_chain, chain);
+    }
+
+    #[test]
+    fn external_sounds_set_parameter_accepts_exact_case_insensitive_name() {
+        let (api, _, instance) = external_sounds_parameter_fixture();
+        let parameter = api
+            .get_parameter_metadata_for_instance(Some(instance.as_uuid()))
+            .unwrap()
+            .remove(0);
+        let result = api.agent_call("set_plugin_parameter", json!({"instance_id": instance, "name": parameter.name.to_uppercase(), "value":parameter.minimum, "expected_revision":1}));
+        assert!(result.is_ok(), "{result:?}");
+        let snapshot = api.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), 2);
+        let parameter_key = parameter.id.split_once(':').unwrap().1;
+        assert_eq!(
+            snapshot
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|t| t.chain())
+                .find(|e| e.id() == instance)
+                .unwrap()
+                .params()[parameter_key],
+            parameter.minimum
+        );
+    }
+
+    #[test]
+    fn external_sounds_foreign_parameter_names_are_scoped_and_not_guessed() {
+        let instance = test_uuid(996);
+        let other = test_uuid(997);
+        let param = |id: Uuid, key: usize, name: &str| ParameterMetadata {
+            id: format!("{id}:vst3:{key}"),
+            name: format!("{name} ({id})"),
+            unit: "normalized".into(),
+            minimum: 0.0,
+            maximum: 1.0,
+            default_value: 0.5,
+            description: String::new(),
+        };
+        let mut metadata = vec![
+            param(instance, 1, "Threshold"),
+            param(other, 1, "Threshold"),
+        ];
+        assert_eq!(
+            resolve_parameter_name(&metadata, instance, "THRESHOLD").unwrap(),
+            metadata[0].id
+        );
+        assert_eq!(
+            resolve_parameter_name(&metadata, instance, "thresh")
+                .unwrap_err()
+                .code(),
+            ToolErrorCode::NotFound
+        );
+        metadata.push(param(instance, 2, "Threshold"));
+        let error = resolve_parameter_name(&metadata, instance, "Threshold").unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::Validation);
+        assert_eq!(error.details()["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(error.details()["candidates"][1]["id"], metadata[2].id);
     }
 
     #[test]

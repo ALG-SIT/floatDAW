@@ -21,6 +21,48 @@ const OUTCOME_RESERVE_BYTES: u64 = 32 * 1024;
 /// Upper bound for one recorded text field.
 const MAX_FIELD_CHARS: usize = 8_000;
 
+/// Projects typed tool diagnostics without copying free-form text into the trace.
+pub(crate) fn tool_error_diagnostics(error: &float_tools::ToolError) -> Value {
+    let details: serde_json::Map<String, Value> = error
+        .details()
+        .iter()
+        .map(|(key, value)| {
+            // Keep the detail's presence even when its value is not safe to record.
+            // A string that just looks like an identifier is not sufficient.
+            let safe = value.is_number()
+                || value.is_boolean()
+                || (key == "field"
+                    && matches!(
+                        value.as_str(),
+                        Some(
+                            "bars"
+                                | "effect"
+                                | "gain_db"
+                                | "instance_id"
+                                | "instrument"
+                                | "kind"
+                                | "limit"
+                                | "method"
+                                | "name"
+                                | "notes"
+                                | "pan"
+                                | "parameter_id"
+                                | "plugin"
+                                | "preset_id"
+                                | "range"
+                                | "sound_id"
+                                | "source_id"
+                                | "target"
+                                | "track"
+                                | "value"
+                        )
+                    ));
+            (key.clone(), if safe { value.clone() } else { Value::Null })
+        })
+        .collect();
+    json!({"code":error.code(), "details":details})
+}
+
 /// Appends events for one run. A trace that cannot be written is disabled
 /// silently: diagnostics never fail a user request.
 pub(crate) struct TraceWriter {
@@ -448,6 +490,141 @@ mod tests {
             payload["arguments"]["path"],
             "/Users/private/Music/a song.wav"
         );
+    }
+
+    fn recorded_data(kind: &str, payload: Value) -> Value {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TraceWriter::open(directory.path(), uuid::Uuid::new_v4());
+        writer.event(kind, payload);
+        let text = std::fs::read_to_string(writer.path().unwrap()).unwrap();
+        let event: Value = serde_json::from_str(text.trim()).unwrap();
+        event["data"].clone()
+    }
+
+    #[test]
+    fn acp_request_wholly_masks_text_with_path() {
+        let data = recorded_data(
+            "run_start",
+            json!({"request": "password=DEMO_ONLY を使い /Users/x/My Music/a.wav を開く"}),
+        );
+        assert_eq!(data["request"], "[redacted local path]");
+    }
+
+    #[test]
+    fn acp_fragment_wholly_masks_path_with_internal_quote() {
+        let data = recorded_data(
+            "acp_event",
+            json!({"params":{"update":{"content":{"text":"Cannot open '/Users/x/Artist's Private Client.wav"}}}}),
+        );
+        assert_eq!(
+            data["params"]["update"]["content"]["text"],
+            "[redacted local path]"
+        );
+    }
+
+    #[test]
+    fn acp_request_wholly_masks_relative_path_a_b() {
+        let data = recorded_data(
+            "run_start",
+            json!({"request":"相対パス a/b を開く。暗証番号: DEMO_ONLY"}),
+        );
+        assert_eq!(data["request"], "[redacted local path]");
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_credentials_before_a_path() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"result":"認証に失敗: 暗証番号 DEMO_ONLY at /Users/x/a.wav"}),
+        );
+        assert_eq!(data["result"], "[redacted local path]");
+    }
+
+    #[test]
+    fn structured_tool_diagnostics_keep_only_numbers_booleans_and_allowed_identifiers() {
+        use float_tools::{ToolError, ToolErrorCode};
+
+        let error = ToolError::new(
+            ToolErrorCode::ConfirmationRequired,
+            "Cannot open '/Users/x/Artist's Private.wav'",
+        )
+        .with_detail("field", "instance_id")
+        .with_detail("actual", 7)
+        .with_detail("commit_applied", false)
+        .with_detail("reason", "DEMO_ONLY")
+        .with_detail("candidates", json!([{"name":"DEMO_ONLY","position":2}]));
+        let mut trace_error = tool_error_diagnostics(&error);
+        trace_error["message"] = json!(error.message());
+        let data = recorded_data("tool", json!({"is_error":true,"error":trace_error}));
+        assert_eq!(
+            data["error"],
+            json!({
+                "code":"confirmation_required", "message":"[redacted local path]",
+                "details":{"field":"instance_id","actual":7,"commit_applied":false,"reason":null,"candidates":null}
+            })
+        );
+        let unknown = error.with_detail("field", "DEMO_ONLY");
+        assert_eq!(
+            tool_error_diagnostics(&unknown)["details"]["field"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_ambiguous_quote_boundary() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"result":"Cannot open '/Users/x/Artist's Private Client.wav"}),
+        );
+        assert_eq!(data["result"], "[redacted local path]");
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_ambiguous_whitespace_boundary() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"error":{"message":"Cannot open /Users/x/Private Client.wav (code 13)"}}),
+        );
+        assert_eq!(data["error"]["message"], "[redacted local path]");
+    }
+
+    #[test]
+    fn tool_errors_wholly_mask_delimited_posix_paths() {
+        for (input, expected) in [
+            (
+                "Range 0..4/4 exceeds limit (ratio a/b) at /Users/x/a.wav",
+                "[redacted local path]",
+            ),
+            (
+                "Cannot open '/Users/x/a song.wav' (code 13)",
+                "[redacted local path]",
+            ),
+        ] {
+            let data = recorded_data("tool", json!({"is_error":true,"result":input}));
+            assert_eq!(data["result"], expected);
+        }
+    }
+
+    #[test]
+    fn tool_error_wholly_masks_even_a_closed_path_with_internal_quotes() {
+        let data = recorded_data(
+            "tool",
+            json!({"is_error":true,"result":"Cannot open '/Users/x/artist's private song.wav' (code 13)"}),
+        );
+        assert_eq!(data["result"], "[redacted local path]");
+    }
+
+    #[test]
+    fn external_sounds_trace_keeps_windows_and_home_paths_wholly_masked() {
+        for text in [
+            r"Cannot open C:/Users/private/song.wav",
+            r"Cannot open a\b",
+            "Cannot open ~/Music/song.wav",
+        ] {
+            let mut value = json!(text);
+            redact_paths(&mut value);
+            assert_eq!(value, "[redacted local path]", "{text}");
+        }
     }
 
     #[test]

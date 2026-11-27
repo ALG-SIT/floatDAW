@@ -3,9 +3,10 @@
 use super::grid::{BarGrid, MAX_SPAN_BARS, bars_label, clip_span, parse_bars};
 use super::notation::{TimelineNote, format_notes, format_pitch};
 use super::resolve::{
-    SoundCatalog, SoundRole, builtin_params, effect_short_id, resolve_track, track_short_id,
+    SoundCatalog, SoundRole, SoundSource, builtin_params, effect_short_id, resolve_track,
+    track_short_id,
 };
-use super::{ListSoundsArgs, ListSoundsKind, ReadNotesArgs, TrackArgs, decode};
+use super::{ListSoundsArgs, ListSoundsKind, ListSoundsSource, ReadNotesArgs, TrackArgs, decode};
 use float_core::{ClipContent, ClipPlacement, Project, Track, TrackKind};
 use float_tools::{ToolError, ToolErrorCode, ToolResult};
 use serde_json::{Value, json};
@@ -491,7 +492,7 @@ fn read_notes(project: &Project, args: ReadNotesArgs) -> ToolResult<Value> {
     }))
 }
 
-fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolResult<Value> {
+pub(super) fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolResult<Value> {
     let limit = args.limit.unwrap_or(DEFAULT_SOUND_LIMIT);
     if !(1..=MAX_SOUND_LIMIT).contains(&limit) {
         return Err(ToolError::new(
@@ -516,8 +517,30 @@ fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolResult<Value>
             })
         })
         .collect();
-    let items: Vec<Value> = matching
+    let sources = [
+        SoundSource::BuiltIn,
+        SoundSource::Plugin,
+        SoundSource::Factory,
+    ];
+    let groups = sources.map(|source| {
+        matching
+            .iter()
+            .copied()
+            .filter(|e| e.source == source)
+            .collect::<Vec<_>>()
+    });
+    let (builtin, plugin, preset) = (groups[0].len(), groups[1].len(), groups[2].len());
+    let ordered = match args.source {
+        Some(ListSoundsSource::Builtin) => groups[0].clone(),
+        Some(ListSoundsSource::Plugin) => groups[1].clone(),
+        Some(ListSoundsSource::Preset) => groups[2].clone(),
+        None => (0..builtin.max(plugin).max(preset))
+            .flat_map(|i| groups.iter().filter_map(move |group| group.get(i).copied()))
+            .collect(),
+    };
+    let items: Vec<Value> = ordered
         .iter()
+        .skip(args.offset)
         .take(limit)
         .map(|e| {
             json!({
@@ -528,8 +551,13 @@ fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolResult<Value>
             })
         })
         .collect();
+    let next_offset = args.offset.saturating_add(items.len());
     let mut result = json!({
-        "total": matching.len(),
+        "total": ordered.len(),
+        "source_counts": {"builtin": builtin, "plugin": plugin, "preset": preset},
+        "offset": args.offset,
+        "next_offset": (next_offset < ordered.len()).then_some(next_offset),
+        "plugin_scan": sounds.scan_summary(),
         "returned": items.len(),
         "sounds": items,
     });

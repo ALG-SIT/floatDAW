@@ -46,7 +46,9 @@ arguments!(TrackArgs { track_id: TrackId });
 arguments!(HistoryArgs { n: usize });
 arguments!(ParameterMetadataArgs { instance_id: Option<Uuid> });
 arguments!(SetPluginParameterArgs {
-    parameter_id: String,
+    parameter_id: Option<String>,
+    instance_id: Option<Uuid>,
+    name: Option<String>,
     value: f64,
     expected_revision: u64
 });
@@ -216,7 +218,11 @@ fn redact_argument_error(text: &str) -> String {
 fn encode_preview_without_pcm(mut result: PreviewResult) -> ToolResult<Value> {
     let audio_frames = (!result.audio.is_empty()).then_some(result.audio.len() / 2);
     result.audio.clear();
+    let hint = crate::api::readiness_retry_hint(&result.fidelity, &result.analysis);
     let mut value = encode(result)?;
+    if let Some(hint) = hint {
+        value["retry_hint"] = json!(hint);
+    }
     if let Some(frames) = audio_frames {
         value["audio_frames"] = json!(frames);
     }
@@ -229,7 +235,16 @@ fn encode_compare_preview_without_pcm(mut result: ComparePreviewResult) -> ToolR
         (!result.proposed.audio.is_empty()).then_some(result.proposed.audio.len() / 2);
     result.base.audio.clear();
     result.proposed.audio.clear();
+    let base_hint = crate::api::readiness_retry_hint(&result.base.fidelity, &result.base.analysis);
+    let proposed_hint =
+        crate::api::readiness_retry_hint(&result.proposed.fidelity, &result.proposed.analysis);
     let mut value = encode(result)?;
+    if let Some(hint) = base_hint {
+        value["base"]["retry_hint"] = json!(hint);
+    }
+    if let Some(hint) = proposed_hint {
+        value["proposed"]["retry_hint"] = json!(hint);
+    }
     if let Some(frames) = base_frames {
         value["base"]["audio_frames"] = json!(frames);
     }
@@ -299,7 +314,7 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
         ),
         entry::<SetPluginParameterArgs>(
             "set_plugin_parameter",
-            "Set one live parameter by exact parameter_id from get_parameter_metadata. Use its reported range and current expected_revision; stale revisions are rejected.",
+            "Set one live parameter by exact parameter_id, or by instance_id and an exact case-insensitive name from get_parameter_metadata. Use its reported range and current expected_revision.",
         ),
         entry::<AnalysisArgs>(
             "analyze_audio",
@@ -482,7 +497,7 @@ impl ToolApi {
     fn agent_call_impl(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         visual_cancelled: Option<Arc<AtomicBool>>,
     ) -> ToolResult<Value> {
         if !params.is_object()
@@ -582,7 +597,18 @@ impl ToolApi {
             }
             "set_plugin_parameter" => {
                 let p: SetPluginParameterArgs = decode(params)?;
-                encode(self.set_plugin_parameter(&p.parameter_id, p.value, p.expected_revision)?)
+                if p.name.is_some() != p.instance_id.is_some() {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Validation,
+                        "Name-based edits require both name and instance_id.",
+                    ));
+                }
+                encode(self.set_plugin_parameter_target(
+                    p.parameter_id.as_deref(),
+                    p.instance_id.zip(p.name.as_deref()),
+                    p.value,
+                    p.expected_revision,
+                )?)
             }
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;
@@ -739,10 +765,10 @@ impl ToolApi {
             }
             _ => {
                 if let Some(adapter) = self.shared_agent_adapter()
-                    && adapter
+                    && let Some(tool) = adapter
                         .descriptions()
-                        .iter()
-                        .any(|tool| tool.method == method)
+                        .into_iter()
+                        .find(|tool| tool.method == method)
                 {
                     if adapter.requires_execution(method)
                         && matches!(
@@ -755,6 +781,16 @@ impl ToolApi {
                             ToolErrorCode::PermissionDenied,
                             "This operation requires delegated execution permission.",
                         ));
+                    }
+                    if tool.parameters.pointer("/properties/instance_id").is_some()
+                        && let Some(id) = params["instance_id"]
+                            .as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                    {
+                        let instance = self.resolve_agent_instance(id)?;
+                        if instance != id {
+                            params["instance_id"] = json!(instance);
+                        }
                     }
                     adapter.call_with_context(method, params, self.agent_apply_context())
                 } else {
@@ -820,6 +856,87 @@ mod argument_error_tests {
         let mut value = encode(value).unwrap();
         omit_inline_pcm(&mut value);
         value
+    }
+
+    #[test]
+    fn external_sounds_analysis_hints_only_for_silent_readiness_degradation() {
+        let mut render = preview(vec![0.0, 0.0]);
+        render.analysis.loudness = Some(float_dsp::LoudnessSummary {
+            integrated_lufs: None,
+            max_short_term_lufs: None,
+            true_peak_dbtp: -120.0,
+        });
+        render.fidelity = crate::PreviewFidelity::Degraded {
+            warnings: vec![crate::PreviewWarning {
+                code: "plugin_load_readiness_unverified".into(),
+                instance_id: None,
+            }],
+        };
+        let result = encode_preview_without_pcm(render.clone()).unwrap();
+        assert!(
+            result["retry_hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("remeasure"))
+        );
+        assert_eq!(result["analysis"], json!(render.analysis));
+        assert_eq!(result["fidelity"], json!(render.fidelity));
+        render.analysis.loudness.as_mut().unwrap().true_peak_dbtp = -1.0;
+        assert!(
+            encode_preview_without_pcm(render.clone())
+                .unwrap()
+                .get("retry_hint")
+                .is_none()
+        );
+        render.analysis.loudness.as_mut().unwrap().true_peak_dbtp = -120.0;
+        render.fidelity = crate::PreviewFidelity::Degraded {
+            warnings: vec![crate::PreviewWarning {
+                code: "plugin_unavailable".into(),
+                instance_id: None,
+            }],
+        };
+        assert!(
+            encode_preview_without_pcm(render)
+                .unwrap()
+                .get("retry_hint")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn external_sounds_comparison_preserves_retry_hint_only_on_silent_side() {
+        let mut base = preview(vec![0.2, -0.2]);
+        let mut proposed = preview(vec![0.0, 0.0]);
+        for (render, peak) in [(&mut base, -2.0), (&mut proposed, -120.0)] {
+            render.fidelity = crate::PreviewFidelity::Degraded {
+                warnings: vec![crate::PreviewWarning {
+                    code: "plugin_load_readiness_unverified".into(),
+                    instance_id: None,
+                }],
+            };
+            render.analysis.loudness = Some(float_dsp::LoudnessSummary {
+                integrated_lufs: None,
+                max_short_term_lufs: None,
+                true_peak_dbtp: peak,
+            });
+        }
+        let comparison = ComparePreviewResult {
+            fidelity: proposed.fidelity.clone(),
+            base,
+            proposed,
+            delta: crate::AnalysisDelta {
+                integrated_lufs: None,
+                true_peak_dbtp: None,
+                band_energy_db: None,
+                centroid_hz: None,
+            },
+        };
+        let result = encode_compare_preview_without_pcm(comparison).unwrap();
+        assert!(result["base"].get("retry_hint").is_none());
+        assert!(
+            result["proposed"]["retry_hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("remeasure"))
+        );
     }
 
     #[test]

@@ -7,11 +7,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Integrated loudness below which a render counts as silent.
-const SILENT_LUFS: f64 = -70.0;
-/// True peak below which a render counts as silent when loudness is undefined.
-const SILENT_PEAK_DBTP: f64 = -60.0;
-/// True peak at or above which the mix counts as clipping.
+/// True-peak level at which a render counts as clipping.
 const CLIP_PEAK_DBTP: f64 = 0.0;
 /// Loudness change that is reported as a warning.
 const LOUDNESS_WARNING_LU: f64 = 6.0;
@@ -108,11 +104,7 @@ impl Levels {
     }
 
     fn silent(&self) -> bool {
-        match (self.integrated_lufs, self.true_peak_dbtp) {
-            (Some(lufs), _) => lufs < SILENT_LUFS,
-            (None, Some(peak)) => peak < SILENT_PEAK_DBTP,
-            (None, None) => true,
-        }
+        float_tools::rendered_levels_are_silent(self.integrated_lufs, self.true_peak_dbtp)
     }
 
     pub(crate) fn describe(&self) -> String {

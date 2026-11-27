@@ -709,6 +709,13 @@ fn prose(message: &str, provider_echo: Option<Value>) -> Result<ToolChatResponse
 }
 
 fn boot_for_test(directory: &std::path::Path) -> crate::boot::BootedRuntime {
+    boot_for_test_with_catalog(directory, None)
+}
+
+fn boot_for_test_with_catalog(
+    directory: &std::path::Path,
+    plugin_catalog: Option<crate::plugin_catalog::PluginCatalogManager>,
+) -> crate::boot::BootedRuntime {
     crate::boot::boot_runtime(
         &crate::boot::BootOptions {
             project_dir: directory.join("partner-test.floatproj"),
@@ -717,7 +724,7 @@ fn boot_for_test(directory: &std::path::Path) -> crate::boot::BootedRuntime {
             config_dir: directory.to_path_buf(),
             work_root: directory.join("work"),
             audio: crate::AudioMode::Null,
-            plugin_catalog: None,
+            plugin_catalog,
         },
         &crate::boot::NonInteractivePrompter {
             on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
@@ -4422,6 +4429,217 @@ fn no_change_is_rejected_when_the_typed_guard_is_false_or_unconditional() {
 }
 
 #[test]
+fn external_sounds_comparison_guidance_reaches_the_scripted_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+    catalog.publish_test_catalog(
+        (0..2)
+            .map(|i| crate::plugin_catalog::PluginCatalogEntry {
+                id: format!("vst3:instrument-{i}"),
+                backend: float_plugin::BackendKind::Vst3,
+                name: format!("External instrument {i}"),
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                enabled: true,
+                availability_reason: None,
+                bundle_path: None,
+            })
+            .collect(),
+    );
+    let booted = boot_for_test_with_catalog(directory.path(), Some(catalog));
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Lead", "instrument":"Float Synth", "bars":"1-1", "notes":"1:1 C4 1"}),
+        ),
+        call(
+            "list_sounds",
+            json!({"kind":"instrument", "source":"plugin", "limit":1, "offset":1}),
+        ),
+        finish("Done."),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Choose a lead instrument",
+        RoutePlan {
+            draft_only: true,
+            ..edit_route()
+        },
+    );
+    let instructions = provider.system_instructions.lock().unwrap();
+    assert!(
+        instructions
+            .iter()
+            .any(|s| s.contains("even when none is named")
+                && s.contains("source=plugin")
+                && s.contains("search_plugin_sounds")
+                && s.contains("use a built-in and say why"))
+    );
+    let requests = provider.requests.lock().unwrap();
+    let page = requests[2]
+        .1
+        .iter()
+        .find_map(|message| match message {
+            HarnessMessage::ToolResult {
+                name,
+                content,
+                is_error: false,
+                ..
+            } if name == "list_sounds" => serde_json::from_str::<Value>(
+                content.split_once("] ").expect("observation prefix").1,
+            )
+            .ok(),
+            _ => None,
+        })
+        .expect("the model receives the real catalog page");
+    assert_eq!(page["sounds"][0]["id"], "vst3:instrument-1");
+    assert_eq!(page["plugin_scan"]["phase"], "ready");
+    assert_eq!(page["total"], 2);
+    booted.runtime.close_session().unwrap();
+}
+
+fn create_midi_part_with_listed_instrument_after_catalog_limit(draft_only: bool) {
+    use crate::plugin_catalog::{PluginCatalogEntry, PluginCatalogManager};
+    use float_plugin::{BackendKind, PluginCapability};
+
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = PluginCatalogManager::default();
+    let instrument = "vst3:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+    let mut entries: Vec<_> = (0..1600)
+        .map(|i| PluginCatalogEntry {
+            id: format!("vst3:{i:032X}"),
+            backend: BackendKind::Vst3,
+            name: format!("Disabled plugin {i}"),
+            role: PluginCapability::Instrument,
+            available: true,
+            enabled: false,
+            availability_reason: None,
+            bundle_path: None,
+        })
+        .collect();
+    // Catalog refresh applies settings rather than trusting the cached enabled flag.
+    let mut settings = crate::settings::AppSettings::default();
+    settings.plugins.disabled = entries.iter().map(|entry| entry.id.clone()).collect();
+    crate::settings::save_settings(&directory.path().join("settings.json"), &settings).unwrap();
+    entries.push(PluginCatalogEntry {
+        id: instrument.into(),
+        backend: BackendKind::Vst3,
+        name: "External Lead".into(),
+        role: PluginCapability::Instrument,
+        available: true,
+        enabled: true,
+        availability_reason: None,
+        bundle_path: None,
+    });
+    catalog.publish_test_catalog(entries);
+    let booted = boot_for_test_with_catalog(directory.path(), Some(catalog));
+    let start_revision = booted.facade.revision().unwrap();
+    let listed = booted
+        .facade
+        .agent_call(
+            "list_sounds".into(),
+            json!({"kind":"instrument", "source":"plugin"}),
+        )
+        .unwrap();
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["sounds"][0]["id"], instrument);
+    assert_eq!(listed["plugin_scan"]["disabled"], 1600);
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Lead", "instrument":listed["sounds"][0]["id"], "bars":"1-1", "notes":"1:1 C4 1"}),
+        ),
+        finish("Done."),
+    ]);
+    run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Create a lead part",
+        RoutePlan {
+            draft_only,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    let (content, is_error) = requests[1]
+        .1
+        .iter()
+        .find_map(|message| match message {
+            HarnessMessage::ToolResult {
+                name,
+                content,
+                is_error,
+                ..
+            } if name == "create_midi_part" => Some((content, *is_error)),
+            _ => None,
+        })
+        .expect("the model receives the edit result");
+    assert!(!is_error, "{content}");
+    assert!(
+        content.contains(if draft_only { "staged" } else { "committed" }),
+        "{content}"
+    );
+    assert_eq!(
+        booted.facade.revision().unwrap(),
+        start_revision + u64::from(!draft_only)
+    );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_sounds_direct_edit_resolves_id_past_catalog_limit() {
+    create_midi_part_with_listed_instrument_after_catalog_limit(false);
+}
+
+#[test]
+fn external_sounds_draft_edit_resolves_id_past_catalog_limit() {
+    create_midi_part_with_listed_instrument_after_catalog_limit(true);
+}
+
+#[test]
+fn external_sounds_adapter_resolves_track_uuid_for_plugin_editor_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let created = booted.facade.agent_call("create_midi_part".into(), json!({
+        "name":"Solo instrument", "instrument":"Float Synth", "bars":"1-1", "notes":"1:1 C4 1"
+    })).unwrap();
+    let track = &created["created"]["track_id"];
+    let instance = &created["created"]["instance_id"];
+    let get = |id: &Value| {
+        booted
+            .facade
+            .agent_call("get_plugin_editor_state".into(), json!({"instance_id": id}))
+    };
+    assert_eq!(get(track).unwrap(), get(instance).unwrap());
+    booted
+        .facade
+        .agent_call(
+            "add_effect".into(),
+            json!({"track": track, "effect":"Float Reverb"}),
+        )
+        .unwrap();
+    let Err(crate::facade::DesktopError::Tool(error)) = get(track) else {
+        panic!("must not guess which plug-in to edit")
+    };
+    let candidates = &error.details()["candidates"];
+    assert_eq!(candidates[0]["plugin_name"], "Float Synth");
+    assert_eq!(candidates[1]["plugin_name"], "Float Reverb");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_sounds_silent_measure_mix_retains_retry_hint() {
+    let envelope = json!({"fidelity":{"status":"degraded", "warnings":[{"code":"plugin_load_readiness_unverified"}]},
+        "analysis":{"frames": 48000, "loudness":{"integrated_lufs":null,"true_peak_dbtp":-120.0}},
+        "retry_hint":"Plug-ins may still be loading. Wait briefly and remeasure."});
+    let compact = compact_measurement(&envelope);
+    assert_eq!(compact["retry_hint"], envelope["retry_hint"]);
+    assert_eq!(compact["fidelity"], "degraded");
+    assert_eq!(compact["true_peak_dbtp"], -120.0);
+}
+
+#[test]
 fn unsupported_no_change_guard_stops_without_editing_or_repairing() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -5420,6 +5638,68 @@ fn adding_an_effect_to_an_existing_track_does_not_require_a_new_track() {
             .iter()
             .any(|track| track.name() == "Bass")
     );
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_sounds_measure_mix_trace_masks_the_entire_track_echo() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "measure_mix",
+            json!({"track":"入室暗証番号 DEMO_ONLY /Users/x/take.wav"}),
+        ),
+        finish("The track could not be measured."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Measure the mix",
+        Some(directory.path()),
+        CancellationToken::new(),
+    );
+    let trace_path = run_artifact(&result).content["trace"].as_str().unwrap();
+    let trace = std::fs::read_to_string(trace_path).unwrap();
+    let event = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["kind"] == "tool" && event["data"]["name"] == "measure_mix")
+        .unwrap();
+    assert_eq!(event["data"]["is_error"], true);
+    assert_eq!(event["data"]["result"], "[redacted local path]");
+    assert_eq!(event["data"]["arguments"]["track"], "[redacted local path]");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn external_sounds_partner_trace_keeps_typed_tool_error_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "set_track_mix",
+            json!({"track":"/Users/x/take.wav","gain_db":-2.0}),
+        ),
+        finish("The track could not be edited."),
+    ]);
+    let result = run_scripted(
+        &booted.facade,
+        &provider,
+        "Lower the track",
+        Some(directory.path()),
+        CancellationToken::new(),
+    );
+    let trace_path = run_artifact(&result).content["trace"].as_str().unwrap();
+    let trace = std::fs::read_to_string(trace_path).unwrap();
+    let event = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["kind"] == "tool" && event["data"]["name"] == "set_track_mix")
+        .unwrap();
+    assert_eq!(event["data"]["result"], "[redacted local path]");
+    assert_eq!(event["data"]["error"]["code"], "not_found");
+    assert_eq!(event["data"]["error"]["details"]["field"], "track");
     booted.runtime.close_session().unwrap();
 }
 
