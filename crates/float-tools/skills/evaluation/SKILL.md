@@ -21,6 +21,14 @@ revision、branch、対象track/group/マスター、処理前後のtap、サン
 
 原因に応じて[編曲](../arrangement/SKILL.md)、[音色選び](../sound-selection/SKILL.md)、[ミックス](../mixing/SKILL.md)、[作曲](../composition/SKILL.md)へ戻る。全曲の最終確認は[納品](../delivery/SKILL.md)を参照する。
 
+## 波形とスペクトログラム
+
+ビジョン対応のモデルでは、`find_tools`で`render_visual`を探す。`kind: "stems"`は単独レンダーの波形をトラックごとに並べ、`kind: "spectrogram"`は時間と周波数の分布を示す。省略時は曲全体を描く。`track_id`は表示するトラック、`range`は時間軸を絞る。`range`はプロジェクトのサンプルフレームで指定する。
+
+`summary`の`revision`、`range`、`target`、`lanes`、`scale`、`limits`を読む。画像のレーン番号は`lanes[].number`と対応し、`bars`と`markers`に小節番号とセクション名がある。`limits.range_truncated`がtrueの場合は`requested_range`と`range`を比較し、`limits.omitted_track_ids`で省いたトラックを確かめる。省略分や細部を読むにはトラックまたは範囲を絞る。
+
+レベルを示すときは`peak_linear`、`rms_linear`と`fidelity`を引用する。`bounded_preroll`がある抜粋は、長い余韻やプラグインの状態が曲頭からのレンダーと異なることがある。帯域エネルギーやラウドネスの測定には`analyze_audio`を使う。画像が添付されないモデルでも同じ要約を使える。
+
 ## 測定応答と活動表示のフィールド
 
 共通APIの測定応答では、同じ応答の`revision`（または実際に返った`source_revision`）を測定元のrevisionとして使う。`measurement_revision`は活動表示用の名前であり、すべてのAPI応答に存在するとは限らない。`full_project_analysis`も返った場合だけ使い、存在しないfieldを作らない。判定する場合は同一revisionの`range.start_sample == 0`、`range.end_sample >= project_end_sample`、`truncated == false`をすべて確認する。必要な情報が欠ける場合は全曲検証済みと断定しない。範囲の完全性と`fidelity`による音の再現度は別であり、全曲を覆ってもdegradedなら完全な納品検証ではない。

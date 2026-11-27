@@ -2,7 +2,10 @@
 use float_tools::ToolApi;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -10,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Gate {
     pub api: Option<Arc<ToolApi>>,
     pub run_api: Option<Arc<ToolApi>>,
+    pub visual_stop: CancellationToken,
     pub jobs: Mutex<super::jobs::Jobs>,
     pub trace: Option<Arc<Mutex<crate::agent_trace::TraceWriter>>>,
     pub activity: Option<Arc<dyn Fn(Value) + Send + Sync>>,
@@ -71,6 +75,7 @@ fn allowed(name: &str) -> bool {
             | "set_plugin_parameter"
             | "analyze_audio"
             | "analyze_audio_bulk"
+            | "render_visual"
             | "analyze_project"
             | "start_analysis_job"
             | "get_analysis_job_status"
@@ -123,7 +128,37 @@ fn allowed(name: &str) -> bool {
 }
 
 impl Gate {
+    /// Copy only the read-only call context. Job ownership and mutation
+    /// serialization remain with the connection gate.
+    fn visual_context(&self) -> Self {
+        Self {
+            api: self.api.clone(),
+            trace: self.trace.clone(),
+            activity: self.activity.clone(),
+            visual_stop: self.visual_stop.clone(),
+            ..Self::default()
+        }
+    }
+
     fn call(&self, name: &str, params: Value) -> CallToolResult {
+        self.call_inner(name, params, None)
+    }
+
+    fn call_inner(
+        &self,
+        name: &str,
+        params: Value,
+        flag: Option<Arc<AtomicBool>>,
+    ) -> CallToolResult {
+        let stopped = || {
+            flag.as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || (name == "render_visual" && self.visual_stop.is_cancelled())
+        };
+        let cancelled = || CallToolResult::error(vec![Content::text("Visualization cancelled.")]);
+        if stopped() {
+            return cancelled();
+        }
         let Some(api) = &self.api else {
             return CallToolResult::error(vec![Content::text(
                 "This turn has stopped. No operation was executed.",
@@ -171,8 +206,23 @@ impl Gate {
                 float_tools::ToolErrorCode::PermissionDenied,
                 "Operation is not available to this agent.",
             ))
+        } else if let Some(flag) = &flag {
+            api.agent_call_with_visual_cancellation(name, params, Arc::clone(flag))
         } else {
             api.agent_call(name, params)
+        };
+        if stopped() {
+            return cancelled();
+        }
+        // Keep raw bytes out of trace and activity serialization.
+        let visual_image = if name == "render_visual" {
+            result
+                .as_mut()
+                .ok()
+                .and_then(Value::as_object_mut)
+                .and_then(|value| value.remove("image"))
+        } else {
+            None
         };
         if let Ok(value) = &mut result
             && let Ok((_, revision)) = api.current_project()
@@ -210,6 +260,12 @@ impl Gate {
             super::activity::outcome(api, result.as_ref()),
         );
         match result {
+            Ok(mut result) if name == "render_visual" => {
+                if let Some(image) = visual_image {
+                    result["image"] = image;
+                }
+                float_tools::render_visual_mcp_result(result)
+            }
             Ok(result) if name == "get_plugin_editor_snapshot" => image_result(result),
             Ok(result) if result.is_object() => CallToolResult::structured(result),
             Ok(result) => CallToolResult::success(vec![Content::text(result.to_string())]),
@@ -266,13 +322,21 @@ where
 fn annotate_revision(result: &mut Value, revision: u64) {
     if let Some(fields) = result.as_object_mut() {
         fields.insert("observed_revision".into(), json!(revision));
-        if fields
-            .get("revision")
-            .and_then(Value::as_u64)
-            .is_some_and(|committed| committed != revision)
+        let committed = fields.get("revision").and_then(Value::as_u64);
+        let measured = fields
+            .get("summary")
+            .and_then(|summary| summary.get("revision"))
+            .and_then(Value::as_u64);
+        if committed
+            .or(measured)
+            .is_some_and(|source| source != revision)
         {
             fields.insert("state_changed_since_commit".into(), json!(true));
-            fields.insert("revision_hint".into(), json!("The commit revision is retained for provenance. The current state has advanced; read get_project_overview or inspect_track before the next edit."));
+            fields.insert("revision_hint".into(), json!(if committed.is_some() {
+                "The commit revision is retained for provenance. The current state has advanced; read get_project_overview or inspect_track before the next edit."
+            } else {
+                "The measurement revision is retained for provenance. The current state has advanced; re-render before assessing the current project."
+            }));
         }
     }
 }
@@ -405,16 +469,14 @@ impl ServerHandler for Tools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let gate = self.gate.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            let guard = gate
-                .lock()
-                .map_err(|_| ErrorData::internal_error("Tool gate unavailable", None))?;
-            Ok(guard.call(
-                &request.name,
-                Value::Object(request.arguments.unwrap_or_default()),
-            ))
-        });
+        let request_stop = context.ct.child_token();
+        let _cancel_on_drop = request_stop.clone().drop_guard();
+        let worker = spawn_tool_worker(
+            self.gate.clone(),
+            request.name.into_owned(),
+            Value::Object(request.arguments.unwrap_or_default()),
+            request_stop,
+        );
         let peer = context.peer;
         wait_for_tool_worker(
             worker,
@@ -426,6 +488,43 @@ impl ServerHandler for Tools {
             },
         )
         .await
+    }
+}
+
+pub(super) fn spawn_tool_worker(
+    gate: Arc<Mutex<Gate>>,
+    name: String,
+    args: Value,
+    request_stop: CancellationToken,
+) -> tokio::task::JoinHandle<Result<CallToolResult, ErrorData>> {
+    if name == "render_visual" {
+        tokio::spawn(async move {
+            let visual = tokio::task::spawn_blocking(move || {
+                gate.lock().ok().map(|gate| gate.visual_context())
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| ErrorData::internal_error("Tool gate unavailable", None))?;
+            let turn_stop = visual.visual_stop.clone();
+            // A dropped MCP handler also cancels this request, but cannot
+            // cancel the rest of the ACP turn.
+            let render = crate::agent_visual::run(turn_stop, move |flag| {
+                visual.call_inner(&name, args, Some(flag))
+            });
+            tokio::select! {
+                biased;
+                _ = request_stop.cancelled() => Err(ErrorData::internal_error("Visualization cancelled", None)),
+                result = render => result.map_err(|_| ErrorData::internal_error("Tool worker failed", None)),
+            }
+        })
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let guard = gate
+                .lock()
+                .map_err(|_| ErrorData::internal_error("Tool gate unavailable", None))?;
+            Ok(guard.call(&name, args))
+        })
     }
 }
 
@@ -643,7 +742,10 @@ mod tests {
             PermissionLevel::ReadOnly,
             None,
         ));
+        let trace = crate::agent_trace::TraceWriter::open(dir.path(), uuid::Uuid::new_v4());
+        let trace_path = trace.path().unwrap().to_owned();
         let gate = Gate {
+            trace: Some(Arc::new(Mutex::new(trace))),
             api: Some(api),
             ..Gate::default()
         };
@@ -663,6 +765,18 @@ mod tests {
             assert_eq!(result["revision"], before.revision().get());
             assert_eq!(result["render_scope"], "isolated_track");
         }
+        let visual = gate.call("render_visual", json!({"kind":"stems", "track_id":midi}));
+        assert_ne!(visual.is_error, Some(true), "{visual:?}");
+        let payload = serde_json::to_value(visual).unwrap();
+        assert_eq!(payload["content"][1]["type"], "image");
+        assert_eq!(payload["content"][1]["mimeType"], "image/png");
+        let pixels = payload["content"][1]["data"].as_str().unwrap();
+        assert!(pixels.starts_with("iVBORw0KGgo"));
+        assert!(payload["structuredContent"].get("image").is_none());
+        let trace = std::fs::read_to_string(trace_path).unwrap();
+        assert!(trace.contains("render_visual"));
+        assert!(!trace.contains(pixels));
+        assert!(!trace.contains("\"bytes\""));
         let after = service.snapshot().unwrap();
         assert_eq!(after.project(), before.project());
         assert_eq!(after.revision(), before.revision());
@@ -1200,6 +1314,21 @@ mod tests {
             )
         );
     }
+    #[test]
+    fn vision_acp_reports_advanced_state_without_rewriting_measurement_revision() {
+        let mut result = json!({"summary":{"revision":2}});
+        annotate_revision(&mut result, 3);
+        assert_eq!(result["summary"]["revision"], 2);
+        assert_eq!(result["observed_revision"], 3);
+        assert_eq!(result["state_changed_since_commit"], true);
+        assert!(
+            result["revision_hint"]
+                .as_str()
+                .unwrap()
+                .contains("measurement")
+        );
+    }
+
     #[test]
     fn post_commit_revision_observation_preserves_commit_provenance() {
         let mut result = json!({"revision":2,"history_entry_id":7});

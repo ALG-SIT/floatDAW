@@ -266,6 +266,7 @@ impl Connection {
     }
     fn pause(&self) {
         if let Ok(mut gate) = self.gate.lock() {
+            gate.visual_stop.cancel();
             gate.api = None;
         }
     }
@@ -1043,6 +1044,7 @@ async fn dispatch(
                 }
                 gate.trace = Some(connection.trace.clone());
                 gate.jobs = Mutex::new(jobs::Jobs::default());
+                gate.visual_stop = connection.stop.child_token();
                 gate.api = Some(Arc::new(facade.agent_run_api(
                     run_id,
                     format!("ACP: {}", text.chars().take(60).collect::<String>()),
@@ -1065,6 +1067,7 @@ async fn dispatch(
             let settled = tokio::task::spawn_blocking(move || {
                 let (api, jobs) = {
                     let mut gate = gate.lock().map_err(|_| "Tool gate unavailable")?;
+                    gate.visual_stop.cancel();
                     gate.api = None;
                     let api = gate.run_api.take();
                     let jobs =
@@ -1256,6 +1259,178 @@ mod tests {
             receiver,
         )
     }
+    // A real detached renderer holds the project slot while the production MCP
+    // dispatcher handles another tool and ACP closes the turn/connection.
+    fn check_visual_lifecycle(stop: Option<Request>) {
+        let dir = tempfile::tempdir().unwrap();
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: dir.path().join("acp-vision.floatproj"),
+                force_new: true,
+                app_version: "acp-vision-test".into(),
+                config_dir: dir.path().to_path_buf(),
+                work_root: dir.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap();
+        let facade = &booted.facade;
+        for bar in [1, 2, 240] {
+            facade
+                .agent_call(
+                    "create_midi_part".into(),
+                    json!({
+                        "name":format!("Lane {bar}"),"instrument":"Float Synth",
+                        "bars":format!("{bar}-{bar}"),"notes":format!("{bar}:1 C4 1 96"),
+                    }),
+                )
+                .unwrap();
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (connection, mut outgoing) = connection();
+                let (activity_tx, activity_rx) = tokio::sync::oneshot::channel();
+                let activity_tx = Mutex::new(Some(activity_tx));
+                {
+                    let mut gate = connection.gate.lock().unwrap();
+                    gate.api = Some(Arc::new(
+                        facade.agent_run_api(uuid::Uuid::new_v4(), "MCP render".into()),
+                    ));
+                    gate.visual_stop = connection.stop.child_token();
+                    gate.activity = Some(Arc::new(move |event| {
+                        if event["method"] == "render_visual"
+                            && event["status"] == "in_progress"
+                            && let Some(tx) = activity_tx.lock().unwrap().take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    }));
+                }
+                let connections = Arc::new(Mutex::new(HashMap::from([(
+                    "test".into(),
+                    connection.clone(),
+                )])));
+                let host = AcpHost {
+                    inner: OnceLock::from(Host {
+                        runtime: None,
+                        stop: CancellationToken::new(),
+                        connections: connections.clone(),
+                    }),
+                };
+                let deadline = Duration::from_secs(2);
+                let worker = tools::spawn_tool_worker(
+                    connection.gate.clone(),
+                    "render_visual".into(),
+                    json!({"kind":"stems"}),
+                    CancellationToken::new(),
+                );
+                tokio::time::timeout(deadline, activity_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // Wait for the real lease, not just the start notification before engine admission.
+                let probe = || {
+                    facade.agent_call(
+                        "analyze_audio_bulk".into(),
+                        json!({
+                            "targets":[{"type":"range","range":{"start_sample":0,"end_sample":128}}],
+                            "kind":"diagnostics",
+                        }),
+                    )
+                };
+                tokio::time::timeout(deadline, async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        match probe() {
+                            Ok(_) => continue,
+                            Err(crate::facade::DesktopError::Tool(error)) => {
+                                assert_eq!(
+                                    error.details().get("reason"),
+                                    Some(&json!("offline render is busy; retry later"))
+                                );
+                                break;
+                            }
+                            Err(error) => panic!("unexpected probe error: {error:?}"),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+
+                let read = tools::spawn_tool_worker(
+                    connection.gate.clone(),
+                    "project_summary".into(),
+                    json!({}),
+                    CancellationToken::new(),
+                );
+                let read = tokio::time::timeout(deadline, read)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(read.is_error, Some(true), "{read:?}");
+                assert!(
+                    !worker.is_finished(),
+                    "the read must finish while visual rendering is active"
+                );
+                let is_cancel = matches!(stop, Some(Request::Cancel { .. }));
+                let control_facade = facade.clone();
+                let stopped_at = std::time::Instant::now();
+                let closer = async {
+                    match stop {
+                        Some(request) => {
+                            dispatch(request, control_facade, connections)
+                                .await
+                                .unwrap();
+                        }
+                        None => host.close(),
+                    }
+                };
+                tokio::time::timeout(deadline, closer).await.unwrap();
+                if is_cancel {
+                    assert_eq!(outgoing.try_recv().unwrap()["method"], "session/cancel");
+                }
+                assert!(connection.stop.is_cancelled());
+                let result = tokio::time::timeout(deadline, worker)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result.is_error, Some(true));
+                assert!(result.content.iter().all(|item| item.as_image().is_none()));
+                probe().unwrap();
+                assert!(stopped_at.elapsed() < deadline);
+            });
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn acp_visual_cancel_releases_the_gate_and_analysis_slot() {
+        check_visual_lifecycle(Some(Request::Cancel {
+            connection: "test".into(),
+        }));
+    }
+
+    #[test]
+    fn acp_visual_disconnect_releases_the_gate_and_analysis_slot() {
+        check_visual_lifecycle(Some(Request::Disconnect {
+            connection: "test".into(),
+        }));
+    }
+
+    #[test]
+    fn acp_visual_host_close_releases_the_gate_and_analysis_slot() {
+        check_visual_lifecycle(None);
+    }
+
     #[test]
     fn model_selection_accepts_advertised_models_only() {
         let options = json!([

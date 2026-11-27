@@ -513,6 +513,7 @@ struct ScriptedProvider {
     reasoning_requests: Mutex<Vec<bool>>,
     summary_requests: Mutex<Vec<String>>,
     summary_error: bool,
+    image_limit: usize,
     summary_incomplete_reason: Option<String>,
     side_effect: Mutex<Option<SideEffect>>,
 }
@@ -526,6 +527,7 @@ impl ScriptedProvider {
             reasoning_requests: Mutex::new(Vec::new()),
             summary_requests: Mutex::new(Vec::new()),
             summary_error: false,
+            image_limit: 0,
             summary_incomplete_reason: None,
             side_effect: Mutex::new(None),
         }
@@ -538,6 +540,18 @@ impl ScriptedProvider {
 }
 
 impl AiProvider for ScriptedProvider {
+    fn tool_image_limit<'a>(
+        &'a self,
+        _kind: &'a AiProviderKind,
+        _endpoint: &'a str,
+        _model: &'a str,
+        _secret: Option<&'a RedactedSecret>,
+        _timeout: Duration,
+        _test_override: bool,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async { self.image_limit })
+    }
+
     fn list_models<'a>(
         &'a self,
         _kind: &'a AiProviderKind,
@@ -755,6 +769,178 @@ fn track_exists_guard(name: &str, expected: bool) -> crate::jev_router::NoChange
             value: GuardValue::Bool(expected),
         },
     }
+}
+
+#[test]
+fn vision_partner_attaches_image_once_and_traces_only_numeric_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(dir.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Notes","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 96"}),
+        )
+        .unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"render_visual"})),
+        call("render_visual", json!({"kind":"stems"})),
+        call("project_summary", json!({})),
+        finish("Done"),
+    ]);
+    provider.image_limit = 3;
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Show the arrangement",
+        Some(dir.path()),
+        CancellationToken::new(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    let attached: Vec<_> = requests
+        .iter()
+        .flat_map(|(_, messages)| messages.iter())
+        .filter_map(|m| match m {
+            HarnessMessage::ToolResult {
+                name,
+                content,
+                image: Some(image),
+                ..
+            } if name == "render_visual" => Some((content, image)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attached.len(), 1);
+    assert!(attached[0].0.contains("rms_linear"));
+    assert!(attached[0].1.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let trace_dir = dir.path().join("partner-traces");
+    let trace = std::fs::read_dir(trace_dir)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(trace.contains("rms_linear"));
+    assert!(!trace.contains("iVBORw0KGgo"));
+    assert!(!trace.contains("137,80,78,71"));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn vision_partner_stop_releases_the_analysis_slot_during_a_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(dir.path());
+    for lane in 0..12 {
+        let bar = if lane == 11 { 240 } else { 1 };
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({"name":format!("Lane {lane}"),"instrument":"Float Synth",
+                "bars":format!("{bar}-{bar}"),"notes":format!("{bar}:1 C4 1 96")}),
+            )
+            .unwrap();
+    }
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"render_visual"})),
+        call("render_visual", json!({"kind":"stems"})),
+        finish("Done"),
+    ]);
+    let facade = &booted.facade;
+    let cancellation = CancellationToken::new();
+    let range = json!({"start_sample":0,"end_sample":128});
+    let probe = || {
+        facade.agent_call(
+            "analyze_audio_bulk".into(),
+            json!({
+            "targets":[{"type":"range","range":range}],"kind":"diagnostics"}),
+        )
+    };
+    probe().unwrap();
+    let is_busy = |error: &crate::facade::DesktopError| {
+        matches!(error, crate::facade::DesktopError::Tool(error)
+            if error.details().get("reason") == Some(&json!("offline render is busy; retry later")))
+    };
+    let (observed_busy, released, result) = std::thread::scope(|scope| {
+        let run_cancel = cancellation.clone();
+        let worker = scope
+            .spawn(|| run_scripted(facade, &provider, "Show the arrangement", None, run_cancel));
+        let wait_for = |expected_busy| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let busy = match probe() {
+                    Ok(_) => false,
+                    Err(error) if is_busy(&error) => true,
+                    Err(error) => panic!("unexpected probe error: {error:?}"),
+                };
+                if busy == expected_busy || std::time::Instant::now() >= until {
+                    break busy == expected_busy;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let observed_busy = wait_for(true);
+        cancellation.cancel();
+        let released = wait_for(false);
+        (observed_busy, released, worker.join().unwrap())
+    });
+    assert!(
+        observed_busy,
+        "a real render must be holding the analysis slot before Stop"
+    );
+    assert!(
+        released,
+        "Stop did not release the analysis slot within two seconds"
+    );
+    assert_eq!(run_artifact(&result).status, "cancelled");
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn vision_partner_text_only_result_stays_below_context_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(dir.path());
+    booted
+        .facade
+        .agent_call(
+            "create_midi_part".into(),
+            json!({"name":"Notes","instrument":"Float Synth","bars":"1-1","notes":"1:1 C4 1 96"}),
+        )
+        .unwrap();
+    let mut render = call("render_visual", json!({"kind":"stems"})).unwrap();
+    render.telemetry = Some(crate::ai_provider::AiGenerationTelemetry {
+        input_tokens: Some(20_600),
+        output_tokens: None,
+        reasoning_tokens: None,
+        duration_ms: None,
+        reasoning_mode: None,
+        max_output_tokens: None,
+        cap_applied: false,
+    });
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"render_visual"})),
+        Ok(render),
+        finish("Done"),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Show the arrangement",
+        Some(dir.path()),
+        CancellationToken::new(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(
+        requests.len() >= 3,
+        "numeric-only result must fit in the next model request"
+    );
+    assert!(
+        requests[2]
+            .1
+            .iter()
+            .any(|m| matches!(m, HarnessMessage::ToolResult {
+        name, content, image: None, ..
+    } if name == "render_visual" && content.contains("rms_linear")))
+    );
+    booted.runtime.close_session().unwrap();
 }
 
 #[test]

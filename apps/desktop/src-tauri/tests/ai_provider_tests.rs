@@ -1403,6 +1403,7 @@ async fn live_gemini_generates_valid_float_batch_and_streams_text() {
 
 fn tool_request<'a>(messages: &'a [HarnessMessage], tools: &'a [ToolSpec]) -> ToolChatRequest<'a> {
     ToolChatRequest {
+        image_limit: None,
         system: "system",
         messages,
         tools,
@@ -1446,6 +1447,7 @@ fn prior_messages() -> Vec<HarnessMessage> {
             call_id: "call-7".into(),
             name: "finish".into(),
             content: "done".into(),
+            image: None,
             is_error: false,
         },
     ]
@@ -1576,12 +1578,14 @@ async fn gemini_keeps_first_candidate_parts_call_ids_and_same_name_call_results(
             call_id: "same-a".into(),
             name: "ask_user".into(),
             content: "answer one".into(),
+            image: None,
             is_error: false,
         },
         HarnessMessage::ToolResult {
             call_id: "same-b".into(),
             name: "ask_user".into(),
             content: "answer two".into(),
+            image: None,
             is_error: false,
         },
     ];
@@ -1679,6 +1683,7 @@ async fn gemini_reuses_a_real_call_id_across_turns_without_losing_either_round_t
             call_id: "local-first".into(),
             name: "ask_user".into(),
             content: "first answer".into(),
+            image: None,
             is_error: false,
         },
         HarnessMessage::Assistant {
@@ -1699,6 +1704,7 @@ async fn gemini_reuses_a_real_call_id_across_turns_without_losing_either_round_t
             call_id: "local-second".into(),
             name: "ask_user".into(),
             content: "second answer".into(),
+            image: None,
             is_error: false,
         },
     ];
@@ -1913,6 +1919,7 @@ async fn lm_studio_does_not_retry_generic_500_and_retries_tool_continuation_once
             call_id: "prior-call".into(),
             name: "ask_user".into(),
             content: "yes".into(),
+            image: None,
             is_error: false,
         },
     ];
@@ -2365,6 +2372,7 @@ async fn gemini_tool_free_summary_preserves_completion_status() {
                 "gemini-test",
                 None,
                 ToolChatRequest {
+                    image_limit: None,
                     require_tool: false,
                     ..tool_request(&messages, &[])
                 },
@@ -2419,6 +2427,7 @@ fn streaming_request<'a>(
     reasoning: bool,
 ) -> ToolChatRequest<'a> {
     ToolChatRequest {
+        image_limit: None,
         on_stream: Some(callback),
         reasoning,
         ..tool_request(messages, tools)

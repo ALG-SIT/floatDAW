@@ -222,6 +222,8 @@ struct Run<'a> {
     system: String,
     messages: Vec<HarnessMessage>,
     observations: ObservationStore,
+    visual_budget: context::VisualBudget,
+    visual_image_limit: Option<usize>,
     budget: ContextBudget,
     last_input_tokens: Option<usize>,
     /// Measured and estimated input tokens for the last request.
@@ -404,6 +406,8 @@ pub(crate) async fn run(
         system: String::new(),
         messages: Vec::new(),
         observations: ObservationStore::default(),
+        visual_budget: context::VisualBudget::default(),
+        visual_image_limit: None,
         budget,
         last_input_tokens: None,
         measured_input: None,
@@ -551,19 +555,26 @@ impl Run<'_> {
         let api = Arc::clone(&self.api);
         let bounded_read = matches!(method, "get_import_status" | "get_export_status");
         let method = method.to_owned();
-        let worker = tokio::task::spawn_blocking(move || api.agent_call(&method, params));
-        let result = if bounded_read {
-            match tokio::time::timeout(Duration::from_secs(5), worker).await {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(float_tools::ToolError::new(
-                        float_tools::ToolErrorCode::Internal,
-                        "Partner status read timed out",
-                    ));
-                }
-            }
+        let result = if method == "render_visual" {
+            crate::agent_visual::run(self.cancellation.clone(), move |flag| {
+                api.agent_call_with_visual_cancellation(&method, params, flag)
+            })
+            .await
         } else {
-            worker.await
+            let worker = tokio::task::spawn_blocking(move || api.agent_call(&method, params));
+            if bounded_read {
+                match tokio::time::timeout(Duration::from_secs(5), worker).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(float_tools::ToolError::new(
+                            float_tools::ToolErrorCode::Internal,
+                            "Partner status read timed out",
+                        ));
+                    }
+                }
+            } else {
+                worker.await
+            }
         };
         result.unwrap_or_else(|_| {
             Err(float_tools::ToolError::new(
@@ -879,6 +890,7 @@ impl Run<'_> {
 2. Inspect before editing: project_summary and inspect_track; use read_notes when existing MIDI pitches are needed. Never invent track, clip, or effect IDs; use track names or short IDs (`t:xxxx`) for tracks, and effect short IDs (`fx:xxxx` from inspect_track or created results) for effects.\n\
 3. Edit with the music tools. create_midi_part makes a MIDI track with its instrument, clip, and notes in one step. Each read_notes, write_notes, or create_midi_part call covers at most 64 bars; every note must start inside `bars` (it may sustain past the last bar).\n\
 4. Use measure_mix when you need a measurement to diagnose or choose an edit. Do not survey unchanged tracks for a simple parameter adjustment: the harness automatically checks the whole mix and every changed track after finish. Measurements are facts about the rendered signal; do not claim you listened, and keep hypotheses (for example masking) separate from measured facts.\n\
+On a vision-capable model, discover render_visual with find_tools for an overview of the mix or arrangement; use the numeric summary for measurements.\n\
 5. Call finish with a short reply in the user's language. Use outcome no_change only when the router's conditional guard is true; the harness checks it against the current project. Otherwise use outcome complete. The harness verifies edits; if it reports a problem, fix it or explain it.\n\
 If information that blocks the work is missing, call ask_user. Use find_tools for anything the visible tools do not cover (automation, tempo, clips, recording, raw commands).\n\n\
 ## Edits\n{mode}\n\n\
@@ -1218,6 +1230,7 @@ Context used: about {used}%.",
             rest = remaining;
             let messages = [context::summary_prompt(&summary, chunk)];
             let request = ToolChatRequest {
+                image_limit: None,
                 system: context::SUMMARY_SYSTEM,
                 messages: &messages,
                 tools: &[],
@@ -1393,6 +1406,13 @@ Context used: about {used}%.",
                 }
             }
             let mut request_messages = self.messages.clone();
+            // The next generation gets the image. Later stateless requests keep
+            // the summary, without re-uploading the same project pixels.
+            for message in &mut self.messages {
+                if let HarnessMessage::ToolResult { image, .. } = message {
+                    *image = None;
+                }
+            }
             request_messages.push(work_state);
             self.progress("partner_thinking");
             self.model_calls += 1;
@@ -1421,6 +1441,7 @@ Context used: about {used}%.",
                 &self.active
             };
             let request = ToolChatRequest {
+                image_limit: self.visual_image_limit,
                 system: &self.system,
                 messages: &request_messages,
                 tools,
@@ -2100,6 +2121,7 @@ Context used: about {used}%.",
             call_id: call.id.clone(),
             name: call.name.clone(),
             content: shown,
+            image: None,
             is_error,
         });
     }
@@ -2169,7 +2191,43 @@ Context used: about {used}%.",
         let previous_edits = self.edits.len();
         let plan_before = (call.name == "update_plan").then(|| self.plan.clone());
         let summary_before = report_while_waiting.then(|| self.plan_summary.clone());
-        let outcome = self.execute(call).await;
+        let mut outcome = self.execute(call).await;
+        let image = if call.name == "render_visual"
+            && let Outcome::Result(value) = &mut outcome
+        {
+            let image = value
+                .as_object_mut()
+                .and_then(|value| value.remove("image"));
+            let limit = match self.visual_image_limit {
+                Some(limit) => limit,
+                None => {
+                    let limit = tokio::select! {
+                        _ = self.cancellation.cancelled() => 0,
+                        limit = self.provider_boundary.tool_image_limit(&self.provider, &self.endpoint,
+                            &self.model, self.secret.as_ref(), model_request_budget(self.deadline), false) => limit,
+                    }.min(3);
+                    self.visual_image_limit = Some(limit);
+                    limit
+                }
+            };
+            let pending = self
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, HarnessMessage::ToolResult { image: Some(_), .. })
+                })
+                .count();
+            let accepted = image
+                .filter(|_| pending < limit)
+                .and_then(|image| serde_json::from_value::<float_tools::VisualImage>(image).ok())
+                .filter(|image| self.visual_budget.admit(image));
+            if accepted.is_none() {
+                value["image_status"] = json!("not attached; use the numeric summary");
+            }
+            accepted
+        } else {
+            None
+        };
         if matches!(
             call.name.as_str(),
             "search_loop_library" | "inspect_loop_library_item" | "load_loop_into_track"
@@ -2330,6 +2388,9 @@ Context used: about {used}%.",
             ));
         }
         self.push_result(call, text, false, protect);
+        if let Some(HarnessMessage::ToolResult { image: slot, .. }) = self.messages.last_mut() {
+            *slot = image;
+        }
         let observation = self.observations.len();
         self.last_call = Some((key.0, key.1, observation, 1));
         let len = self.success_cycle.len();

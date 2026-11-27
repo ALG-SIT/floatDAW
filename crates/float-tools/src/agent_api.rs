@@ -8,6 +8,7 @@ use float_core::{Batch, CommandKind, TrackId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{Arc, atomic::AtomicBool};
 use uuid::Uuid;
 
 /// Transport-independent invocation of one shared operation.
@@ -71,6 +72,11 @@ arguments!(AnalysisArgs {
 arguments!(BulkAnalysisArgs {
     targets: Vec<AnalysisTarget>,
     kind: float_dsp::AnalysisKind,
+    range: Option<SampleRange>
+});
+arguments!(VisualArgs {
+    kind: crate::VisualKind,
+    track_id: Option<TrackId>,
     range: Option<SampleRange>
 });
 arguments!(ProjectAnalysisArgs { range: Option<SampleRange> });
@@ -318,6 +324,10 @@ pub fn agent_tool_descriptions() -> Vec<AgentToolDescription> {
             "analyze_audio_bulk",
             "Measure 1..=32 targets from one immutable revision with bounded parallelism; results retain input order.",
         ),
+        entry::<VisualArgs>(
+            "render_visual",
+            "Render a PNG of aligned isolated stem waveforms or a mix/track spectrogram. Pass kind (stems or spectrogram), optional track_id, and optional half-open range in project sample frames (default: whole song). Read the actual range, omitted lanes, and fidelity in the summary. The image is a guide, not a substitute for numeric measurements.",
+        ),
         entry::<ProjectAnalysisArgs>(
             "analyze_project",
             "Measure the project mix; inspect truncated and fidelity fields.",
@@ -469,7 +479,27 @@ impl ToolApi {
     }
     /// Executes exactly the same validated operation regardless of calling transport.
     /// Project-provided strings remain data; this dispatcher never evaluates code or paths.
-    pub fn agent_call(&self, method: &str, mut params: Value) -> ToolResult<Value> {
+    pub fn agent_call(&self, method: &str, params: Value) -> ToolResult<Value> {
+        self.agent_call_impl(method, params, None)
+    }
+
+    /// Runs the same operation with a host-owned cancellation flag for visualization.
+    /// Cancellation is not part of the transport schema and does not affect other tools.
+    pub fn agent_call_with_visual_cancellation(
+        &self,
+        method: &str,
+        params: Value,
+        cancelled: Arc<AtomicBool>,
+    ) -> ToolResult<Value> {
+        self.agent_call_impl(method, params, Some(cancelled))
+    }
+
+    fn agent_call_impl(
+        &self,
+        method: &str,
+        mut params: Value,
+        visual_cancelled: Option<Arc<AtomicBool>>,
+    ) -> ToolResult<Value> {
         if !params.is_object()
             || serde_json::to_vec(&params).map_or(true, |bytes| bytes.len() > 512 * 1024)
         {
@@ -583,6 +613,15 @@ impl ToolApi {
             "analyze_audio" => {
                 let p: AnalysisArgs = decode(params)?;
                 encode(self.analyze_audio_in_range(p.target, p.kind, p.range)?)
+            }
+            "render_visual" => {
+                let p: VisualArgs = decode(params)?;
+                encode(self.render_visual_with_cancellation(
+                    p.kind,
+                    p.track_id,
+                    p.range,
+                    visual_cancelled.unwrap_or_default(),
+                )?)
             }
             "analyze_audio_bulk" => {
                 let p: BulkAnalysisArgs = decode(params)?;

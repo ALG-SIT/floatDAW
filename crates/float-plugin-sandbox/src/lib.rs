@@ -1906,6 +1906,8 @@ pub struct SandboxGainChain {
     host_executable: Option<PathBuf>,
     cross_process: bool,
     reset_requires_control_thread: bool,
+    // Only private offline tenants get a stop flag. The RT paths never read it.
+    offline_cancelled: Option<Arc<AtomicBool>>,
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: Arc<AtomicU64>,
     submission_gate: Arc<AtomicUsize>,
@@ -1992,11 +1994,38 @@ impl SubmissionTestBarrier {
     }
 }
 
+fn stop_requested(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn recv_offline_reply<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Some(flag) = cancelled else {
+        return receiver.recv_timeout(timeout);
+    };
+    let start = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if flag.load(Ordering::Acquire) || remaining.is_zero() {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Err(RecvTimeoutError::Timeout) => continue,
+            reply => return reply,
+        }
+    }
+}
+
 fn read_ready_with_timeout(
     mut child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     timeout: Duration,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(Child, Option<ChildStdin>, BufReader<ChildStdout>, String), SandboxError> {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -2013,7 +2042,7 @@ fn read_ready_with_timeout(
             .map(|line| (reader, line));
         let _ = sender.send(result);
     });
-    let (reader, line) = match receiver.recv_timeout(timeout) {
+    let (reader, line) = match recv_offline_reply(&receiver, timeout, cancelled) {
         Ok(Ok(ready)) => ready,
         Ok(Err(error)) => match wait_for_child_exit(&mut child, SANDBOX_STARTUP_EXIT_GRACE) {
             Ok(Some(status)) => {
@@ -2047,9 +2076,11 @@ fn read_ready_with_timeout(
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(SandboxError::SharedMemory(
-                "sandbox startup timed out".to_owned(),
-            ));
+            return Err(SandboxError::SharedMemory(if stop_requested(cancelled) {
+                "offline sandbox startup cancelled".to_owned()
+            } else {
+                "sandbox startup timed out".to_owned()
+            }));
         }
     };
     if line.is_empty() {
@@ -3149,8 +3180,18 @@ impl SandboxGainChain {
         class_id: Option<&str>,
         options: SandboxPrepareOptions,
     ) -> Result<Self, SandboxError> {
+        Self::new_vst3_with_offline_stop(bundle, class_id, options, None)
+    }
+
+    /// Creates a private VST3 tenant whose startup, control replies and offline blocks can stop.
+    pub fn new_vst3_with_offline_stop(
+        bundle: impl AsRef<Path>,
+        class_id: Option<&str>,
+        options: SandboxPrepareOptions,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, SandboxError> {
         let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
-        Self::spawn_vst3_with_options(path, bundle, class_id, options)
+        Self::spawn_vst3_inner(path, bundle, class_id, options, cancelled)
     }
 
     /// Creates an AU tenant for the given stable AudioComponent id.
@@ -3165,8 +3206,17 @@ impl SandboxGainChain {
         component_id: &str,
         options: SandboxPrepareOptions,
     ) -> Result<Self, SandboxError> {
+        Self::new_au_with_offline_stop(component_id, options, None)
+    }
+
+    /// Creates a private AU tenant whose startup, control replies and offline blocks can stop.
+    pub fn new_au_with_offline_stop(
+        component_id: &str,
+        options: SandboxPrepareOptions,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, SandboxError> {
         let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
-        Self::spawn_au_with_options(path, component_id, options)
+        Self::spawn_au_inner(path, component_id, options, cancelled)
     }
 
     /// Creates an active sandbox gain tenant using an explicit child binary.
@@ -3270,7 +3320,7 @@ impl SandboxGainChain {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, reader, line) =
-            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
+            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout, None)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
             transport,
@@ -3340,6 +3390,19 @@ impl SandboxGainChain {
         class_id: Option<&str>,
         options: SandboxPrepareOptions,
     ) -> Result<Self, SandboxError> {
+        Self::spawn_vst3_inner(executable, bundle, class_id, options, None)
+    }
+
+    fn spawn_vst3_inner(
+        executable: impl AsRef<Path>,
+        bundle: impl AsRef<Path>,
+        class_id: Option<&str>,
+        options: SandboxPrepareOptions,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, SandboxError> {
+        if stop_requested(cancelled.as_deref()) {
+            return Err(SandboxError::Unhealthy);
+        }
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
         transport.set_worker_preparation(options);
@@ -3376,8 +3439,13 @@ impl SandboxGainChain {
         contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let (child, stdin, _reader, line) =
-            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
+        let (child, stdin, _reader, line) = read_ready_with_timeout(
+            child,
+            stdin,
+            stdout,
+            options.startup_timeout,
+            cancelled.as_deref(),
+        )?;
         let Some(ready) = parse_ready_json(&line) else {
             terminate_child(child);
             return Err(SandboxError::Unhealthy);
@@ -3397,6 +3465,7 @@ impl SandboxGainChain {
             true,
         );
         chain.latency_samples = chain.dynamic_latency_samples();
+        chain.offline_cancelled = cancelled;
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 
@@ -3414,6 +3483,18 @@ impl SandboxGainChain {
         component_id: &str,
         options: SandboxPrepareOptions,
     ) -> Result<Self, SandboxError> {
+        Self::spawn_au_inner(executable, component_id, options, None)
+    }
+
+    fn spawn_au_inner(
+        executable: impl AsRef<Path>,
+        component_id: &str,
+        options: SandboxPrepareOptions,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, SandboxError> {
+        if stop_requested(cancelled.as_deref()) {
+            return Err(SandboxError::Unhealthy);
+        }
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
         transport.set_worker_preparation(options);
@@ -3446,8 +3527,13 @@ impl SandboxGainChain {
         contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let (child, stdin, reader, line) =
-            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
+        let (child, stdin, reader, line) = read_ready_with_timeout(
+            child,
+            stdin,
+            stdout,
+            options.startup_timeout,
+            cancelled.as_deref(),
+        )?;
         let Some(ready) = parse_ready_json(&line) else {
             terminate_child(child);
             return Err(SandboxError::Unhealthy);
@@ -3469,6 +3555,7 @@ impl SandboxGainChain {
             false,
         );
         chain.latency_samples = chain.dynamic_latency_samples();
+        chain.offline_cancelled = cancelled;
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 
@@ -3660,6 +3747,7 @@ impl SandboxGainChain {
             host_executable: None,
             cross_process,
             reset_requires_control_thread,
+            offline_cancelled: None,
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence,
             submission_gate,
@@ -3873,6 +3961,9 @@ impl SandboxGainChain {
         cmd: &str,
         timeout: Duration,
     ) -> Result<String, SandboxError> {
+        if stop_requested(self.offline_cancelled.as_deref()) {
+            return Err(SandboxError::Unhealthy);
+        }
         let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
             self.control_request_lock
                 .try_lock()
@@ -3894,14 +3985,13 @@ impl SandboxGainChain {
             .ok_or(SandboxError::Unhealthy)?;
         tx.try_send((cmd.to_owned(), timeout))
             .map_err(|_| SandboxError::Unhealthy)?;
-        let response = self
+        let rx = self
             .control_rx
             .lock()
-            .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?
-            .as_ref()
-            .ok_or(SandboxError::Unhealthy)?
-            .recv_timeout(timeout)
-            .map_err(|_| {
+            .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?;
+        let rx = rx.as_ref().ok_or(SandboxError::Unhealthy)?;
+        let response =
+            recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()).map_err(|_| {
                 self.transport
                     .health()
                     .store(HEALTH_CRASHED, Ordering::Release);
@@ -4145,9 +4235,9 @@ impl SandboxGainChain {
         let path = temp_dir.join(format!("vst3-state-load-{}.bin", uuid::Uuid::new_v4()));
         std::fs::write(&path, state)?;
         let cmd = format!("load {}\n", path.display());
-        let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT)?;
+        let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT);
         let _ = std::fs::remove_file(&path);
-        parse_state_restore_response(&res)
+        parse_state_restore_response(&res?)
     }
 
     /// Reads one display-domain parameter value from the child, outside the RT path.
@@ -6832,7 +6922,10 @@ impl SandboxGainChain {
         }
         let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
         while self.transport.output_sequence().load(Ordering::Acquire) < expected {
-            if self.health() != PluginHealth::Available || Instant::now() >= deadline {
+            if stop_requested(self.offline_cancelled.as_deref())
+                || self.health() != PluginHealth::Available
+                || Instant::now() >= deadline
+            {
                 return false;
             }
             std::thread::yield_now();
@@ -19279,11 +19372,46 @@ mod bounded_control_tests {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let started = Instant::now();
-        let result = read_ready_with_timeout(child, stdin, stdout, Duration::from_secs(30));
+        let result = read_ready_with_timeout(child, stdin, stdout, Duration::from_secs(30), None);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("exited before ready"), "{error}");
         assert!(!error.contains("timed out"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_stop_interrupts_child_ready_wait() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read value"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                cancelled.store(true, Ordering::Release);
+            });
+            read_ready_with_timeout(
+                child,
+                stdin,
+                stdout,
+                Duration::from_secs(10),
+                Some(&cancelled),
+            )
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("startup cancelled")
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

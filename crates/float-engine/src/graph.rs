@@ -477,6 +477,9 @@ fn preload_foreign_processors(
     let mut known_failures = HashMap::new();
     for track in project.tracks() {
         for effect in track.chain() {
+            if compiler.offline_stop_requested() {
+                return known_failures;
+            }
             if compiler
                 .disabled_backends
                 .contains(effect.plugin_id().backend)
@@ -561,7 +564,7 @@ fn preload_foreign_processors(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                loop {
+                while !compiler.offline_stop_requested() {
                     let task = tasks.lock().expect("plugin preload task lock").pop_front();
                     let Some(task) = task else {
                         break;
@@ -575,10 +578,11 @@ fn preload_foreign_processors(
                                 offline_rendering: compiler.offline_rendering,
                                 ..Default::default()
                             };
-                            SandboxGainChain::new_vst3_with_options(
+                            SandboxGainChain::new_vst3_with_offline_stop(
                                 bundle,
                                 class_id.as_deref(),
                                 options,
+                                compiler.offline_cancelled.clone(),
                             )
                         }
                         PluginPreloadKind::Au(component_id) => {
@@ -588,13 +592,17 @@ fn preload_foreign_processors(
                                 offline_rendering: compiler.offline_rendering,
                                 ..Default::default()
                             };
-                            SandboxGainChain::new_au_with_options(&component_id, options)
+                            SandboxGainChain::new_au_with_offline_stop(
+                                &component_id,
+                                options,
+                                compiler.offline_cancelled.clone(),
+                            )
                         }
                     }
                     .map(Arc::new)
                     .map_err(|error| {
                         let message = error.to_string();
-                        if error.is_child_startup_exit() {
+                        if error.is_child_startup_exit() && !compiler.offline_stop_requested() {
                             compiler.remember_foreign_start_failure(
                                 task.instance,
                                 task.identity,
@@ -1204,6 +1212,9 @@ pub enum GraphCompileError {
     /// A timeline value overflowed or could not be represented.
     #[error("invalid compiled timeline range")]
     InvalidTimelineRange,
+    /// The owner cancelled a detached offline compile.
+    #[error("offline graph preparation cancelled")]
+    OfflineCancelled,
     /// A BuiltIn processor could not be instantiated from persisted project data.
     #[error("plug-in {plugin_id} could not be compiled: {message}")]
     Plugin {
@@ -1311,6 +1322,7 @@ pub struct GraphCompiler {
     vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode,
     /// Whether Audio Unit children should request the offline-render property.
     offline_rendering: bool,
+    offline_cancelled: Option<Arc<AtomicBool>>,
     profile: CompileProfile,
 }
 
@@ -1573,6 +1585,7 @@ impl GraphCompiler {
             max_block_frames: 0,
             vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
             offline_rendering: false,
+            offline_cancelled: None,
             profile: CompileProfile::LegacyCompatible,
         }
     }
@@ -1591,6 +1604,7 @@ impl GraphCompiler {
             max_block_frames: 0,
             vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
             offline_rendering: false,
+            offline_cancelled: None,
             profile: CompileProfile::LegacyCompatible,
         }
     }
@@ -1813,6 +1827,24 @@ impl GraphCompiler {
         self.vst3_process_mode = float_plugin_sandbox::Vst3ProcessMode::Offline;
         self.offline_rendering = true;
         self
+    }
+
+    /// Bind cancellation to this private offline compiler clone, not the live compiler.
+    pub(crate) fn set_offline_cancellation(&mut self, cancelled: Arc<AtomicBool>) {
+        self.offline_cancelled = Some(cancelled);
+    }
+
+    fn offline_stop_requested(&self) -> bool {
+        self.offline_cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn check_offline_cancellation(&self) -> Result<(), GraphCompileError> {
+        if self.offline_stop_requested() {
+            return Err(GraphCompileError::OfflineCancelled);
+        }
+        Ok(())
     }
 
     /// Largest block handed to a sandboxed plug-in by graphs from this compiler.
@@ -2332,6 +2364,7 @@ impl GraphCompiler {
         generation: u64,
         pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
+        self.check_offline_cancellation()?;
         self.validate_compile_profile(project)?;
         let block_frames = self.max_block_frames();
         let compiled_track_count = project
@@ -2377,6 +2410,7 @@ impl GraphCompiler {
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
         let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
+        self.check_offline_cancellation()?;
         let mut staged_payload_reserved = 0usize;
         for track in project.tracks().iter().filter(|track| {
             matches!(
@@ -2399,6 +2433,7 @@ impl GraphCompiler {
             let mut hosted_specs = Vec::new();
             let mut hosted_processors = Vec::new();
             for effect in track.chain().iter() {
+                self.check_offline_cancellation()?;
                 if !effect.enabled()
                     && (effect.plugin_id().backend == float_core::PluginBackendKind::Clap
                         || clap_only)
@@ -2569,7 +2604,7 @@ impl GraphCompiler {
                             continue;
                         };
                         let chain = preloaded.remove(&effect.id()).unwrap_or_else(|| {
-                            SandboxGainChain::new_vst3_with_options(
+                            SandboxGainChain::new_vst3_with_offline_stop(
                                 &target.bundle,
                                 target.class_id.as_deref(),
                                 float_plugin_sandbox::SandboxPrepareOptions {
@@ -2580,6 +2615,7 @@ impl GraphCompiler {
                                     offline_rendering: self.offline_rendering,
                                     ..Default::default()
                                 },
+                                self.offline_cancelled.clone(),
                             )
                             .map(Arc::new)
                             .map_err(|error| error.to_string())
@@ -2761,7 +2797,7 @@ impl GraphCompiler {
                 }
                 if effect.plugin_id().backend == float_core::PluginBackendKind::Au {
                     let chain = preloaded.remove(&effect.id()).unwrap_or_else(|| {
-                        SandboxGainChain::new_au_with_options(
+                        SandboxGainChain::new_au_with_offline_stop(
                             &effect.plugin_id().id,
                             float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate: f64::from(project.meta().sample_rate()),
@@ -2769,6 +2805,7 @@ impl GraphCompiler {
                                 offline_rendering: self.offline_rendering,
                                 ..Default::default()
                             },
+                            self.offline_cancelled.clone(),
                         )
                         .map(Arc::new)
                         .map_err(|error| error.to_string())
@@ -3504,6 +3541,7 @@ impl GraphCompiler {
                 nonfinite_samples_before_sanitization: AtomicU64::new(0),
             });
         }
+        self.check_offline_cancellation()?;
         let maximum_latency = tracks
             .iter()
             .map(|track| track.chain_latency.load(Ordering::Acquire))

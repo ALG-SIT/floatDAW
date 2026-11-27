@@ -1,5 +1,9 @@
 //! v3 §6.2 single Tool API implementation and v3 §11 permission boundary.
 
+#[path = "visual.rs"]
+mod visual;
+pub use visual::{VisualImage, VisualKind, VisualResult};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1100,17 +1104,6 @@ impl ToolApi {
         requested: Option<SampleRange>,
         renderer: Option<&float_engine::OfflineSnapshotRenderer>,
     ) -> ToolResult<AnalyzeAudioResult> {
-        let render_project = |project: Project, range: SampleRange, target: Option<TrackId>| {
-            if let Some(renderer) = renderer {
-                renderer
-                    .render_project_target(&project, range.start_sample, range.end_sample, target)
-                    .map_err(map_service_error)
-            } else {
-                self.service
-                    .render_project_target(project, range.start_sample, range.end_sample, target)
-                    .map_err(map_service_thread_error)
-            }
-        };
         let range = match requested {
             None => resolve_analysis_range(snapshot.project(), target)?,
             Some(range) => {
@@ -1151,6 +1144,67 @@ impl ToolApi {
                 range
             }
         };
+        let (render, isolated_track, render_scope, fidelity) =
+            self.render_analysis_target(snapshot, target, range, renderer, false)?;
+        if kind == AnalysisKind::Embedding {
+            let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
+            return Ok(AnalyzeAudioResult {
+                target,
+                revision: snapshot.revision().get(),
+                range,
+                isolated_track,
+                render_scope,
+                fidelity,
+                retry_hint: None,
+                analysis: AnalysisSummary {
+                    kind,
+                    sample_rate: render.sample_rate,
+                    channels: 2,
+                    frames: (render.samples.len() / 2) as u64,
+                    loudness: None,
+                    spectrum: None,
+                    diagnostics: None,
+                    embedding,
+                },
+            });
+        }
+        let (analysis, retry_hint) = analyze_rendered_audio(&render, kind, &fidelity);
+        Ok(AnalyzeAudioResult {
+            target,
+            revision: snapshot.revision().get(),
+            range,
+            isolated_track,
+            render_scope,
+            fidelity,
+            analysis,
+            retry_hint: retry_hint.map(str::to_owned),
+        })
+    }
+
+    fn render_analysis_target(
+        &self,
+        snapshot: &float_engine::EngineSnapshot,
+        target: AnalysisTarget,
+        range: SampleRange,
+        renderer: Option<&float_engine::OfflineSnapshotRenderer>,
+        compact_visual_sources: bool,
+    ) -> ToolResult<(
+        float_engine::OfflineRender,
+        Option<TrackId>,
+        AnalysisRenderScope,
+        PreviewFidelity,
+    )> {
+        let render_project = |project: Project, range: SampleRange, target: Option<TrackId>| {
+            if let Some(renderer) = renderer {
+                renderer
+                    .render_project_target(&project, range.start_sample, range.end_sample, target)
+                    .map_err(map_service_error)
+            } else {
+                self.service
+                    .render_project_target(project, range.start_sample, range.end_sample, target)
+                    .map_err(map_service_thread_error)
+            }
+        };
         let (render, isolated_track, render_scope) = match target {
             AnalysisTarget::Track { track_id } => {
                 let track = snapshot
@@ -1180,7 +1234,7 @@ impl ToolApi {
                     let batch = track_isolation_batch(snapshot.project(), track_id)?;
                     // Isolation only proposes changes on a detached snapshot; it must
                     // not inherit (or change) the live caller's edit permission.
-                    let project = self.draft_project_from_snapshot(
+                    let mut project = self.draft_project_from_snapshot(
                         snapshot,
                         batch,
                         CommandPolicy::for_level(
@@ -1188,6 +1242,9 @@ impl ToolApi {
                             DEFAULT_MAX_BATCH_SIZE,
                         ),
                     )?;
+                    if compact_visual_sources {
+                        visual::compact_isolated_source(&mut project, track_id);
+                    }
                     let render = render_project(project, range, None)?;
                     (render, Some(track_id), AnalysisRenderScope::IsolatedTrack)
                 }
@@ -1225,39 +1282,7 @@ impl ToolApi {
         {
             fidelity = scope_fidelity_to_track(fidelity, snapshot.project(), track_id);
         }
-        if kind == AnalysisKind::Embedding {
-            let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
-            return Ok(AnalyzeAudioResult {
-                target,
-                revision: snapshot.revision().get(),
-                range,
-                isolated_track,
-                render_scope,
-                fidelity,
-                retry_hint: None,
-                analysis: AnalysisSummary {
-                    kind,
-                    sample_rate: render.sample_rate,
-                    channels: 2,
-                    frames: (render.samples.len() / 2) as u64,
-                    loudness: None,
-                    spectrum: None,
-                    diagnostics: None,
-                    embedding,
-                },
-            });
-        }
-        let (analysis, retry_hint) = analyze_rendered_audio(&render, kind, &fidelity);
-        Ok(AnalyzeAudioResult {
-            target,
-            revision: snapshot.revision().get(),
-            range,
-            isolated_track,
-            render_scope,
-            fidelity,
-            analysis,
-            retry_hint: retry_hint.map(str::to_owned),
-        })
+        Ok((render, isolated_track, render_scope, fidelity))
     }
 
     /// Renders and analyzes the whole mix (or an explicit range) without mutating the

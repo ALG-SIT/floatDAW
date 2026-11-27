@@ -49,6 +49,8 @@ pub struct CompatibleConnection {
 
 #[path = "ai_http_api.rs"]
 mod api;
+#[path = "ai_vision.rs"]
+mod vision;
 
 /// Model identification details.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +59,9 @@ pub struct AiModelInfo {
     pub id: String,
     /// User-friendly model name.
     pub name: String,
+    /// Whether the documented catalog entry accepts image input.
+    #[serde(default)]
+    pub supports_vision: bool,
 }
 
 /// Single turn of chat message.
@@ -178,6 +183,20 @@ pub trait AiProvider: Send + Sync {
         timeout: Duration,
         allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<AiResponse, String>>;
+
+    /// Resolves the maximum number of tool images per model request.
+    /// Backends without a documented transport default to text-only.
+    fn tool_image_limit<'a>(
+        &'a self,
+        _kind: &'a AiProviderKind,
+        _endpoint: &'a str,
+        _model: &'a str,
+        _secret: Option<&'a RedactedSecret>,
+        _timeout: Duration,
+        _test_override: bool,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async { 0 })
+    }
 
     /// Sends a chat request with multiple native function tools.
     /// The loopback override is for injected mock callers; production always passes false.
@@ -611,6 +630,7 @@ impl AiProvider for RealAiProvider {
                         .filter(|model| is_generation_model_candidate(&model.id))
                         .map(|m| AiModelInfo {
                             name: m.id.clone(),
+                            supports_vision: vision::documented_model(kind, &m.id),
                             id: m.id,
                         })
                         .collect())
@@ -640,6 +660,10 @@ impl AiProvider for RealAiProvider {
                         })
                         .filter_map(|m| {
                             Some(AiModelInfo {
+                                supports_vision: vision::documented_model(
+                                    kind,
+                                    m.get("slug")?.as_str()?,
+                                ),
                                 id: m.get("slug")?.as_str()?.to_owned(),
                                 name: m.get("display_name")?.as_str()?.to_owned(),
                             })
@@ -689,6 +713,7 @@ impl AiProvider for RealAiProvider {
                                 .unwrap_or(&m.name)
                                 .to_string();
                             AiModelInfo {
+                                supports_vision: vision::documented_model(kind, &short_id),
                                 id: short_id,
                                 name: m.display_name.unwrap_or(m.name),
                             }
@@ -1325,6 +1350,60 @@ impl AiProvider for RealAiProvider {
         })
     }
 
+    fn tool_image_limit<'a>(
+        &'a self,
+        kind: &'a AiProviderKind,
+        endpoint: &'a str,
+        model: &'a str,
+        secret: Option<&'a RedactedSecret>,
+        timeout: Duration,
+        test_override: bool,
+    ) -> BoxFuture<'a, usize> {
+        Box::pin(async move {
+            let deadline = timeout.min(Duration::from_secs(3));
+            if deadline.is_zero() {
+                return 0;
+            }
+            let Ok(client) = build_client(deadline) else {
+                return 0;
+            };
+            tokio::time::timeout(deadline, async {
+                match kind {
+                    AiProviderKind::Anthropic => {
+                        if api::anthropic_model_vision(
+                            &client,
+                            endpoint,
+                            model,
+                            secret,
+                            test_override,
+                        )
+                        .await
+                        {
+                            3
+                        } else {
+                            0
+                        }
+                    }
+                    AiProviderKind::Ollama => {
+                        usize::from(ollama_model_vision(&client, endpoint, model, secret).await)
+                    }
+                    _ if vision::is_openrouter(kind) => usize::from(
+                        api::models(&client, deadline, kind, endpoint, secret, test_override)
+                            .await
+                            .is_ok_and(|catalog| {
+                                catalog
+                                    .iter()
+                                    .any(|entry| entry.id == model && entry.supports_vision)
+                            }),
+                    ),
+                    _ => vision::documented_image_limit(kind, model),
+                }
+            })
+            .await
+            .unwrap_or(0)
+        })
+    }
+
     fn chat_tools<'a>(
         &'a self,
         kind: &'a AiProviderKind,
@@ -1337,7 +1416,28 @@ impl AiProvider for RealAiProvider {
     ) -> BoxFuture<'a, Result<crate::ai_tools::ToolChatResponse, String>> {
         Box::pin(async move {
             let client = build_client(timeout)?;
-            match kind {
+            let mut request = request;
+            let bounded;
+            if vision::has_image(request.messages) {
+                let limit = match request.image_limit {
+                    Some(limit) => limit,
+                    None => {
+                        self.tool_image_limit(
+                            kind,
+                            endpoint,
+                            model,
+                            secret,
+                            timeout,
+                            allow_loopback_http_for_https,
+                        )
+                        .await
+                    }
+                };
+                bounded = vision::bounded_images(request.messages, limit);
+                request.messages = &bounded;
+            }
+            let includes_image = vision::has_image(request.messages);
+            let response = match kind {
                 AiProviderKind::OpenAi
                 | AiProviderKind::Anthropic
                 | AiProviderKind::OpenAiCompatible(_)
@@ -1382,6 +1482,13 @@ impl AiProvider for RealAiProvider {
                 AiProviderKind::Ollama => {
                     chat_tools_ollama(&client, endpoint, model, secret, request).await
                 }
+            };
+            if includes_image {
+                // An upstream error body may echo the rejected image. Neither the
+                // run trace nor the UI should receive that provider-supplied body.
+                response.map_err(|error| vision::safe_error(&error))
+            } else {
+                response
             }
         })
     }
@@ -1422,7 +1529,7 @@ async fn chat_tools_gemini(
     // Gemini may reuse a real ID in a later turn, while the harness must keep
     // local IDs unique to pair each ToolResult with its own call.
     let mut gemini_ids = std::collections::HashMap::new();
-    for message in request.messages {
+    for (index, message) in request.messages.iter().enumerate() {
         match message {
             HarnessMessage::User { content } => {
                 contents.push(json!({"role":"user","parts":[{"text":content}]}))
@@ -1484,11 +1591,19 @@ async fn chat_tools_gemini(
                 name,
                 content,
                 is_error,
-                ..
+                image,
             } => {
                 let mut response = json!({"functionResponse":{"name":name,"response":{"content":content,"is_error":is_error}}});
                 if let Some(gemini_id) = gemini_ids.get(call_id) {
                     response["functionResponse"]["id"] = json!(gemini_id);
+                }
+                if let Some(image) = image {
+                    let display_name = format!("float-daw-render-{index}.png");
+                    let mut part = vision::Wire::Gemini.block(image);
+                    part["inlineData"]["displayName"] = json!(display_name);
+                    response["functionResponse"]["response"]["image"] =
+                        json!({"$ref":display_name});
+                    response["functionResponse"]["parts"] = json!([part]);
                 }
                 if let Some(last) = contents.last_mut().filter(|last| last["role"] == "user") {
                     last["parts"]
@@ -2227,6 +2342,42 @@ fn finish_local_tool_calls(
     }
 }
 
+async fn ollama_model_vision(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+) -> bool {
+    if validate_endpoint(endpoint, false, false, true).is_err() {
+        return false;
+    }
+    let Ok(mut url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    url.set_path("/api/show");
+    let mut request = client
+        .post(url)
+        .json(&json!({"model": model}))
+        .timeout(Duration::from_secs(3));
+    if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
+        request = request.bearer_auth(secret.as_str());
+    }
+    let Ok(response) = request
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+    else {
+        return false;
+    };
+    read_response_json::<serde_json::Value>(response, secret)
+        .await
+        .is_ok_and(|value| {
+            value["capabilities"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == "vision"))
+        })
+}
+
 async fn chat_tools_ollama(
     client: &reqwest::Client,
     endpoint: &str,
@@ -2242,11 +2393,18 @@ async fn chat_tools_ollama(
         reqwest::Url::parse(endpoint).map_err(|_| "Invalid Ollama endpoint".to_owned())?;
     url.set_path("/api/chat");
     let mut messages = vec![json!({"role":"system","content":request.system})];
-    for message in request.messages {
+    let mut pending_images = Vec::new();
+    for (index, message) in request.messages.iter().enumerate() {
         match message {
             HarnessMessage::User { content } => messages.push(json!({"role":"user","content":content})),
             HarnessMessage::Assistant { text, tool_calls, .. } => messages.push(json!({"role":"assistant","content":text,"tool_calls":tool_calls.iter().map(|call| json!({"function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>()})),
-            HarnessMessage::ToolResult { name, content, .. } => messages.push(json!({"role":"tool","content":content,"tool_name":name})),
+            HarnessMessage::ToolResult { name, content, image, .. } => {
+                messages.push(json!({"role":"tool","content":content,"tool_name":name}));
+                if let Some(image) = image { pending_images.push(vision::Wire::Ollama.block(image)); }
+                if !pending_images.is_empty() && vision::ends_tool_group(request.messages, index) {
+                    messages.push(json!({"role":"user","content":"Images for the preceding Float DAW tool results, in result order.","images":std::mem::take(&mut pending_images)}));
+                }
+            }
         }
     }
     let tools = request.tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)}})).collect::<Vec<_>>();
@@ -3120,7 +3278,8 @@ async fn chatgpt_tools(
     use crate::ai_tools::{HarnessMessage, ToolChatResponse, normalized_tool};
     let (base, token) = chatgpt_connection(endpoint, secret, allow_loopback).await?;
     let mut input = Vec::new();
-    for message in request.messages {
+    let mut pending_images = Vec::new();
+    for (index, message) in request.messages.iter().enumerate() {
         match message {
             HarnessMessage::User { content } => {
                 input.push(json!({"role":"user","content":content}))
@@ -3136,9 +3295,23 @@ async fn chatgpt_tools(
                 }
             }
             HarnessMessage::ToolResult {
-                call_id, content, ..
-            } => input
-                .push(json!({"type":"function_call_output","call_id":call_id,"output":content})),
+                call_id,
+                content,
+                image,
+                ..
+            } => {
+                input.push(
+                    json!({"type":"function_call_output","call_id":call_id,"output":content}),
+                );
+                if let Some(image) = image {
+                    pending_images.push(json!({"type":"input_text","text":format!("Float DAW tool image for call {call_id}:")}));
+                    pending_images.push(vision::Wire::Responses.block(image));
+                }
+                if !pending_images.is_empty() && vision::ends_tool_group(request.messages, index) {
+                    input
+                        .push(json!({"role":"user","content":std::mem::take(&mut pending_images)}));
+                }
+            }
         }
     }
     let tools = request
@@ -3176,44 +3349,384 @@ mod chatgpt_plan_adapter_tests {
         content_type: &str,
         body: &str,
     ) -> (String, std::thread::JoinHandle<String>) {
+        let (url, handle) = server_sequence(&[(status, content_type, body)]);
+        (
+            url,
+            std::thread::spawn(move || handle.join().unwrap().remove(0)),
+        )
+    }
+
+    fn server_sequence(
+        responses: &[(&str, &str, &str)],
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let response = format!(
+        let responses: Vec<_> = responses.iter().map(|(status, content_type, body)| format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        );
+        )).collect();
         let thread = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut bytes = Vec::new();
-            let mut buf = [0; 4096];
-            loop {
-                let n = socket.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&buf[..n]);
-                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&bytes[..pos]);
-                    let length = head
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|s| s.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if bytes.len() >= pos + 4 + length {
-                        break;
+            responses
+                .into_iter()
+                .map(|response| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buf = [0; 4096];
+                    loop {
+                        let n = socket.read(&mut buf).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        bytes.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&bytes[..pos]);
+                            let length = head
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|s| s.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if bytes.len() >= pos + 4 + length {
+                                break;
+                            }
+                        }
                     }
-                }
-            }
-            socket.write_all(response.as_bytes()).unwrap();
-            String::from_utf8(bytes).unwrap()
+                    socket.write_all(response.as_bytes()).unwrap();
+                    String::from_utf8(bytes).unwrap()
+                })
+                .collect()
         });
         (format!("http://{address}"), thread)
+    }
+
+    #[tokio::test]
+    async fn vision_gemini_parallel_results_keep_their_own_image_parts() {
+        vision_provider_case("gemini").await;
+    }
+    #[tokio::test]
+    async fn vision_gemini_25_receives_numeric_summaries_only() {
+        vision_provider_case("gemini25").await;
+    }
+    #[tokio::test]
+    async fn vision_chatgpt_plan_recognizes_sol() {
+        vision_provider_case("chatgpt_plan").await;
+    }
+    #[tokio::test]
+    async fn vision_ollama_sends_only_the_first_of_multiple_images() {
+        vision_provider_case("ollama").await;
+    }
+    #[tokio::test]
+    async fn vision_anthropic_catalog_flag_is_authoritative() {
+        let (endpoint, server) = server(
+            "200 OK",
+            "application/json",
+            r#"{"data":[
+            {"id":"claude-opus-4-8","capabilities":{"image_input":{"supported":true}}},
+            {"id":"claude-opus-4-6","capabilities":{"image_input":{"supported":false}}}
+        ]}"#,
+        );
+        let credential = RedactedSecret("fixture-credential".into());
+        let models = RealAiProvider
+            .list_models(
+                &AiProviderKind::Anthropic,
+                &endpoint,
+                Some(&credential),
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(server.join().unwrap().starts_with("GET /v1/models "));
+        assert_eq!(
+            models.iter().map(|m| m.supports_vision).collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+    #[tokio::test]
+    async fn vision_chatgpt_errors_keep_usage_class_but_not_echoed_bytes() {
+        let (endpoint, server) = server(
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"iVBORw== private echo"}}"#,
+        );
+        let messages = [crate::ai_tools::HarnessMessage::ToolResult {
+            call_id: "one".into(),
+            name: "render_visual".into(),
+            content: "summary".into(),
+            is_error: false,
+            image: Some(float_tools::VisualImage {
+                mime_type: "image/png".into(),
+                bytes: vec![137, 80, 78, 71],
+            }),
+        }];
+        let token = RedactedSecret("fixture-credential".into());
+        let result = RealAiProvider
+            .chat_tools(
+                &AiProviderKind::ChatgptPlan,
+                &endpoint,
+                "gpt-5",
+                Some(&token),
+                crate::ai_tools::ToolChatRequest {
+                    image_limit: None,
+                    system: "",
+                    messages: &messages,
+                    tools: &[],
+                    require_tool: false,
+                    on_stream: None,
+                    reasoning: false,
+                },
+                Duration::from_secs(5),
+                true,
+            )
+            .await;
+        assert!(server.join().unwrap().contains("iVBORw=="));
+        let error = result.expect_err("request must fail");
+        assert!(
+            error.contains("429") && error.contains("subscription_sharing_usage_limit_exceeded"),
+            "{error}"
+        );
+        assert!(!error.contains("iVBORw==") && !error.contains("private echo"));
+    }
+    #[tokio::test]
+    async fn vision_openai_and_anthropic_provider_blocks() {
+        vision_provider_case("openai").await;
+        vision_provider_case("anthropic").await;
+    }
+
+    async fn vision_provider_case(case: &str) {
+        use crate::ai_tools::{HarnessMessage, ToolCall, ToolChatRequest};
+        let calls = ["a", "b"].map(|id| ToolCall {
+            id: id.into(),
+            name: "render_visual".into(),
+            arguments: json!({"kind": "stems"}),
+            provider_echo: None,
+        });
+        let messages = [
+            HarnessMessage::Assistant {
+                text: String::new(),
+                tool_calls: calls.to_vec(),
+                provider_echo: None,
+            },
+            HarnessMessage::ToolResult {
+                call_id: "a".into(),
+                name: "render_visual".into(),
+                content: "first result".into(),
+                is_error: false,
+                image: Some(float_tools::VisualImage {
+                    mime_type: "image/png".into(),
+                    bytes: vec![137, 80, 78, 71],
+                }),
+            },
+            HarnessMessage::ToolResult {
+                call_id: "b".into(),
+                name: "render_visual".into(),
+                content: "second result".into(),
+                is_error: false,
+                image: Some(float_tools::VisualImage {
+                    mime_type: "image/png".into(),
+                    bytes: vec![1, 2, 3],
+                }),
+            },
+        ];
+        let token = RedactedSecret("fixture-credential".into());
+        let comparison = [
+            (
+                "chatgpt_plan",
+                AiProviderKind::ChatgptPlan,
+                "gpt-6.2-sol",
+                "text/event-stream",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}]}}\n\n",
+                "/input/4/content/1/image_url",
+            ),
+            (
+                "openai",
+                AiProviderKind::OpenAi,
+                "gpt-4o",
+                "application/json",
+                r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}"#,
+                "/messages/4/content/1/image_url/url",
+            ),
+            (
+                "anthropic",
+                AiProviderKind::Anthropic,
+                "claude-opus-4-8",
+                "application/json",
+                r#"{"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}"#,
+                "/messages/1/content/0/content/1/source/data",
+            ),
+            (
+                "gemini",
+                AiProviderKind::Gemini,
+                "gemini-3-flash-preview",
+                "application/json",
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}"#,
+                "/contents/1/parts/0/functionResponse/parts/0/inlineData/data",
+            ),
+            (
+                "gemini25",
+                AiProviderKind::Gemini,
+                "gemini-2.5-flash",
+                "application/json",
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}"#,
+                "/contents/1/parts/0/functionResponse/parts/0/inlineData/data",
+            ),
+            (
+                "ollama",
+                AiProviderKind::Ollama,
+                "vision-mock",
+                "application/json",
+                r#"{"message":{"content":"OK"},"done":true}"#,
+                "/messages/4/images/0",
+            ),
+        ];
+        for (_, kind, model, mime, response, pointer) in
+            comparison.into_iter().filter(|row| row.0 == case)
+        {
+            let mut responses = Vec::new();
+            if matches!(kind, AiProviderKind::Ollama) {
+                responses.push((
+                    "200 OK",
+                    "application/json",
+                    r#"{"capabilities":["vision","tools"]}"#,
+                ));
+            }
+            if matches!(kind, AiProviderKind::Anthropic) {
+                responses.push((
+                    "200 OK",
+                    "application/json",
+                    r#"{"id":"claude-opus-4-8","capabilities":{"image_input":{"supported":true}}}"#,
+                ));
+            }
+            responses.push(("200 OK", mime, response));
+            let (endpoint, server) = server_sequence(&responses);
+            let result = RealAiProvider
+                .chat_tools(
+                    &kind,
+                    &endpoint,
+                    model,
+                    Some(&token),
+                    ToolChatRequest {
+                        image_limit: None,
+                        system: "rules",
+                        messages: &messages,
+                        tools: &[],
+                        require_tool: false,
+                        on_stream: None,
+                        reasoning: false,
+                    },
+                    Duration::from_secs(5),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.text, "OK", "{kind:?}");
+            let requests = server.join().unwrap();
+            if matches!(kind, AiProviderKind::Anthropic) {
+                assert!(requests[0].starts_with("GET /v1/models/claude-opus-4-8 "));
+                assert!(!requests[0].contains("iVBORw=="));
+            }
+            if matches!(kind, AiProviderKind::Ollama) {
+                assert!(requests[0].starts_with("POST /api/show "));
+                assert!(!requests[0].contains("iVBORw=="));
+            }
+            let body: serde_json::Value =
+                serde_json::from_str(requests.last().unwrap().split_once("\r\n\r\n").unwrap().1)
+                    .unwrap();
+            if case == "gemini25" {
+                assert_eq!(body["contents"][1]["parts"].as_array().unwrap().len(), 2);
+                assert!(!body.to_string().contains("inlineData"));
+                assert!(
+                    body.to_string().contains("first result")
+                        && body.to_string().contains("second result")
+                );
+                continue;
+            }
+            assert!(
+                body.pointer(pointer)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.ends_with("iVBORw==")),
+                "{kind:?} {body}"
+            );
+            assert!(body.to_string().contains("second result"));
+            if case == "gemini" {
+                assert_eq!(body["contents"][1]["parts"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    body.pointer("/contents/1/parts/1/functionResponse/parts/0/inlineData/data")
+                        .unwrap(),
+                    "AQID"
+                );
+                for function in body["contents"][1]["parts"].as_array().unwrap() {
+                    let response = &function["functionResponse"];
+                    assert_eq!(
+                        response["response"]["image"]["$ref"],
+                        response["parts"][0]["inlineData"]["displayName"]
+                    );
+                }
+            }
+            if case == "ollama" {
+                assert_eq!(body["messages"][4]["images"].as_array().unwrap().len(), 1);
+                assert!(
+                    body["messages"][3]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("not attached")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_unknown_model_keeps_text_only() {
+        use crate::ai_tools::{HarnessMessage, ToolChatRequest};
+        let token = RedactedSecret("fixture-credential".into());
+        let (endpoint, server) = server(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}"#,
+        );
+        let messages = [HarnessMessage::ToolResult {
+            call_id: "a".into(),
+            name: "render_visual".into(),
+            content: "numeric summary".into(),
+            is_error: false,
+            image: Some(float_tools::VisualImage {
+                mime_type: "image/png".into(),
+                bytes: vec![137, 80, 78, 71],
+            }),
+        }];
+        RealAiProvider
+            .chat_tools(
+                &AiProviderKind::OpenAi,
+                &endpoint,
+                "unknown-vision-model",
+                Some(&token),
+                ToolChatRequest {
+                    image_limit: None,
+                    system: "",
+                    messages: &messages,
+                    tools: &[],
+                    require_tool: false,
+                    on_stream: None,
+                    reasoning: false,
+                },
+                Duration::from_secs(5),
+                true,
+            )
+            .await
+            .unwrap();
+        let raw = server.join().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            value["messages"],
+            json!([{"role":"tool","tool_call_id":"a","content":format!("numeric summary\n{}",vision::OMITTED)}])
+        );
+        assert!(!raw.contains("iVBORw=="));
     }
 
     #[tokio::test]
@@ -3256,6 +3769,7 @@ mod chatgpt_plan_adapter_tests {
                     "fixture-model",
                     None,
                     crate::ai_tools::ToolChatRequest {
+                        image_limit: None,
                         system: "",
                         messages: &[],
                         tools: &tools,
@@ -3513,6 +4027,7 @@ mod chatgpt_plan_adapter_tests {
             "fixture-model",
             Some(&token),
             crate::ai_tools::ToolChatRequest {
+                image_limit: None,
                 system: "rules",
                 messages: &[],
                 tools: &[],

@@ -153,6 +153,43 @@ async fn send(
     Ok(response)
 }
 
+fn anthropic_image_input(capabilities: &Value) -> bool {
+    capabilities
+        .pointer("/image_input/supported")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub(super) async fn anthropic_model_vision(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    test_override: bool,
+) -> bool {
+    let result = async {
+        let (base, anthropic, official) =
+            connection(&AiProviderKind::Anthropic, endpoint, test_override)?;
+        let mut url = reqwest::Url::parse(&join_openai_path(base, "models")?)
+            .map_err(|_| "Invalid model metadata URL".to_owned())?;
+        url.path_segments_mut()
+            .map_err(|_| "Invalid model metadata path".to_owned())?
+            .push(model);
+        let value: Value = read_response_json(
+            send(
+                authorize(client.get(url), secret, anthropic, official)?,
+                secret,
+            )
+            .await?,
+            secret,
+        )
+        .await?;
+        Ok::<_, String>(value.get("capabilities").is_some_and(anthropic_image_input))
+    }
+    .await;
+    result.unwrap_or(false)
+}
+
 pub(super) async fn models(
     client: &reqwest::Client,
     timeout: Duration,
@@ -172,6 +209,8 @@ pub(super) async fn models(
     struct Model {
         id: String,
         display_name: Option<String>,
+        architecture: Option<Value>,
+        capabilities: Option<Value>,
     }
     let (base, anthropic, official) = connection(kind, endpoint, test_override)?;
     let pinned = pinned_client(base, official, timeout).await?;
@@ -204,6 +243,17 @@ pub(super) async fn models(
                         && seen.insert(m.id.clone())
                 })
                 .map(|m| AiModelInfo {
+                    supports_vision: (matches!(kind, AiProviderKind::Anthropic)
+                        && m.capabilities.as_ref().is_some_and(anthropic_image_input))
+                        || vision::documented_model(kind, &m.id)
+                        || (vision::is_openrouter(kind)
+                            && m.architecture.is_some_and(|metadata| {
+                                metadata["input_modalities"]
+                                    .as_array()
+                                    .is_some_and(|modalities| {
+                                        modalities.iter().any(|modality| modality == "image")
+                                    })
+                            })),
                     name: m.display_name.unwrap_or_else(|| m.id.clone()),
                     id: m.id,
                 }),
@@ -243,7 +293,8 @@ fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -
     if !anthropic && !system.is_empty() {
         out.push(json!({"role":"system","content":system}));
     }
-    for message in messages {
+    let mut pending_images = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
         let value = match message {
             HarnessMessage::User { content } => {
                 if anthropic {
@@ -277,11 +328,21 @@ fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -
                 call_id,
                 content,
                 is_error,
+                image,
                 ..
             } => {
                 if anthropic {
-                    json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error}]})
+                    let result = if let Some(image) = image {
+                        json!([{"type":"text","text":content}, vision::Wire::Anthropic.block(image)])
+                    } else {
+                        json!(content)
+                    };
+                    json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":result,"is_error":is_error}]})
                 } else {
+                    if let Some(image) = image {
+                        pending_images.push(json!({"type":"text","text":format!("Float DAW tool image for call {call_id}:")}));
+                        pending_images.push(vision::Wire::ChatCompletions.block(image));
+                    }
                     json!({"role":"tool","tool_call_id":call_id,"content":content})
                 }
             }
@@ -298,6 +359,9 @@ fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -
             }
         } else {
             out.push(value);
+        }
+        if !pending_images.is_empty() && vision::ends_tool_group(messages, index) {
+            out.push(json!({"role":"user","content":std::mem::take(&mut pending_images)}));
         }
     }
     out
@@ -638,6 +702,7 @@ pub(super) async fn chat(
         model,
         secret,
         ToolChatRequest {
+            image_limit: None,
             system: system.unwrap_or_default(),
             messages: &messages,
             tools: &specs,

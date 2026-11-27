@@ -167,6 +167,8 @@ fn parallel_source_send_bus_and_master_pcm_matches_serial_exactly() {
         media,
         generation: 1,
         batch_active: Arc::new(AtomicBool::new(true)),
+        preroll_start: 0,
+        cancelled: None,
     };
     let jobs = jobs(&project);
     let render = |_: usize, (project, target): &(Project, Option<TrackId>)| {

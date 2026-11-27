@@ -18,6 +18,27 @@ pub(crate) const OUTPUT_RESERVE_TOKENS: usize = 8_192;
 /// Fixed protocol margin for templates, roles, and tool wrappers.
 const PROTOCOL_MARGIN_TOKENS: usize = 2_048;
 /// Upper bound for one observation placed into the conversation.
+/// Cumulative attachments accepted for one user request, even after compaction.
+#[derive(Default)]
+pub(super) struct VisualBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl VisualBudget {
+    pub(super) fn admit(&mut self, image: &float_tools::VisualImage) -> bool {
+        const MAX_IMAGES: usize = 3;
+        const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+        let bytes = self.bytes.saturating_add(image.bytes.len());
+        if self.count >= MAX_IMAGES || bytes > MAX_TOTAL_BYTES {
+            return false;
+        }
+        self.count += 1;
+        self.bytes = bytes;
+        true
+    }
+}
+
 pub(crate) const MAX_OBSERVATION_CHARS: usize = 12_000;
 
 /// Conservative token estimate. UTF-8 bytes / 3 over-counts ASCII JSON and is
@@ -436,7 +457,9 @@ pub(crate) fn conversation_tokens(messages: &[HarnessMessage]) -> usize {
                         .map(|call| estimate_tokens(&call.arguments.to_string()) + 8)
                         .sum::<usize>()
             }
-            HarnessMessage::ToolResult { content, .. } => estimate_tokens(content) + 8,
+            HarnessMessage::ToolResult { content, image, .. } => {
+                estimate_tokens(content) + 8 + usize::from(image.is_some()) * 2048
+            }
         })
         .sum()
 }
@@ -610,18 +633,21 @@ mod tests {
                 call_id: "a".into(),
                 name: "read_notes".into(),
                 content: first,
+                image: None,
                 is_error: false,
             },
             HarnessMessage::ToolResult {
                 call_id: "b".into(),
                 name: "write_notes".into(),
                 content: error.clone(),
+                image: None,
                 is_error: true,
             },
             HarnessMessage::ToolResult {
                 call_id: "c".into(),
                 name: "project_summary".into(),
                 content: last,
+                image: None,
                 is_error: false,
             },
         ];
@@ -663,6 +689,7 @@ mod tests {
                 call_id: "old-call".into(),
                 name: "old_tool".into(),
                 content: old,
+                image: None,
                 is_error: false,
             },
             HarnessMessage::Assistant {
@@ -679,6 +706,7 @@ mod tests {
                 call_id: "latest-call".into(),
                 name: "latest_tool".into(),
                 content: latest,
+                image: None,
                 is_error: false,
             },
         ];
@@ -711,6 +739,7 @@ mod tests {
                 call_id: "old-call".into(),
                 name: "old_tool".into(),
                 content: old,
+                image: None,
                 is_error: false,
             },
             HarnessMessage::Assistant {
@@ -735,12 +764,14 @@ mod tests {
                 call_id: "parallel-a".into(),
                 name: "parallel_a".into(),
                 content: first,
+                image: None,
                 is_error: false,
             },
             HarnessMessage::ToolResult {
                 call_id: "parallel-b".into(),
                 name: "parallel_b".into(),
                 content: second,
+                image: None,
                 is_error: false,
             },
         ];
@@ -767,12 +798,14 @@ mod tests {
                 call_id: "old-call".into(),
                 name: "old_tool".into(),
                 content: old,
+                image: None,
                 is_error: false,
             },
             HarnessMessage::ToolResult {
                 call_id: "latest-call".into(),
                 name: "latest_tool".into(),
                 content: latest,
+                image: None,
                 is_error: false,
             },
         ];
@@ -909,5 +942,27 @@ mod tests {
             crate::ai_provider::validate_endpoint("https://models.example", false, false, true)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod visual_budget_tests {
+    use super::*;
+
+    #[test]
+    fn vision_budget_limits_count_and_total_binary_size_independently() {
+        let image = |bytes| float_tools::VisualImage {
+            mime_type: "image/png".into(),
+            bytes: vec![0; bytes],
+        };
+        let mut count = VisualBudget::default();
+        for _ in 0..3 {
+            assert!(count.admit(&image(4)));
+        }
+        assert!(!count.admit(&image(4)));
+        let mut bytes = VisualBudget::default();
+        assert!(bytes.admit(&image(2 * 1024 * 1024 - 1)));
+        assert!(!bytes.admit(&image(2)));
+        assert!(bytes.admit(&image(1)));
     }
 }
