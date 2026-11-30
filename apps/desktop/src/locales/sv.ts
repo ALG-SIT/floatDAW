@@ -116,6 +116,8 @@ export const sv: Record<MessageKey, string> = {
   "acp.description": "Använd ditt eget {agent}-konto. Agenten hanterar inloggning och fakturering.",
   "acp.connecting": "Ansluter…",
   "acp.connect": "Anslut {agent}",
+  "acp.setupDownloading": "Hämtar {agent} (bara första gången)… {done} / {total} MB",
+  "acp.setupExtracting": "Packar upp {agent}…",
   "acp.connected": "Ansluten",
   "acp.disconnected": "Anslutningen avslutades. Koppla från och anslut igen.",
   "acp.disconnect": "Koppla från",

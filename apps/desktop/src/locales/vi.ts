@@ -113,6 +113,8 @@ export const vi: Record<MessageKey, string> = {
   "acp.description": "Dùng tài khoản {agent} của bạn. Tác nhân quản lý xác thực và thanh toán.",
   "acp.connecting": "Đang kết nối…",
   "acp.connect": "Kết nối {agent}",
+  "acp.setupDownloading": "Đang tải {agent} (chỉ lần đầu)… {done} / {total} MB",
+  "acp.setupExtracting": "Đang giải nén {agent}…",
   "acp.connected": "Đã kết nối",
   "acp.disconnected": "Kết nối đã kết thúc. Hãy ngắt rồi kết nối lại.",
   "acp.disconnect": "Ngắt kết nối",

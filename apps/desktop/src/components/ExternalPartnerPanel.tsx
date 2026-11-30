@@ -14,6 +14,8 @@ import type { KeyboardEvent } from "react";
 import type { MessageKey } from "../locales/en";
 import "../acp.css";
 const request = <T,>(value: object): Promise<T> => invoke<T>("acp_request", { request: value });
+type AcpSetupStatus = { phase: "idle" | "downloading" | "extracting"; downloaded: number; total: number };
+const megabytes = (bytes: number) => Math.round(bytes / (1024 * 1024));
 const advertised = (value: unknown): boolean => value !== null && typeof value === "object" && !Array.isArray(value);
 
 const activityMethods: Record<string, string> = {
@@ -93,6 +95,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
   const [commandsDismissed, setCommandsDismissed] = useState(false);
   const [switchingSession, setSwitchingSession] = useState(false);
   const [error, setError] = useState("");
+  const [setup, setSetup] = useState<AcpSetupStatus | null>(null);
   const live = useRef(true);
   const connection = useRef<string | null>(null);
   const operation = useRef(false);
@@ -108,6 +111,15 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     live.current = true;
     return () => { live.current = false; if (connection.current) void request({ action: "disconnect", connection: connection.current }).catch(() => {}); };
   }, []);
+  // The first Antigravity connect downloads the server (hundreds of MB) before it starts.
+  useEffect(() => {
+    if (!busy || session || agent !== "antigravity") { setSetup(null); return; }
+    let stopped = false;
+    const tick = () => void request<AcpSetupStatus>({ action: "setup_status", agent }).then(status => { if (!stopped) setSetup(status.phase === "idle" ? null : status); }).catch(() => {});
+    tick();
+    const timer = setInterval(tick, 500);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [agent, busy, session]);
   useEffect(() => { if (messages.current && follow.current) messages.current.scrollTop = messages.current.scrollHeight; }, [view.entries]);
   useEffect(() => {
     if (!session || switchingSession) return;
@@ -313,6 +325,10 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
           connection.current = result.connection; setSessionId(result.session_id ?? ""); setView({ ...emptyAcpView(), model: acpModel(result.session), configs: acpConfigs(result.session) }); setResumeHistoryUnavailable(false); setSession(result);
           if (result.session_error) setError(result.session_error);
         })}>{busy ? t("acp.connecting") : t("acp.connect", { agent: label })}</button>
+        {setup && <div className="acp-setup-progress" role="status">
+          <p>{setup.phase === "extracting" ? t("acp.setupExtracting", { agent: label }) : t("acp.setupDownloading", { agent: label, done: String(megabytes(setup.downloaded)), total: String(megabytes(setup.total)) })}</p>
+          {setup.phase === "downloading" && setup.total > 0 ? <progress value={setup.downloaded} max={setup.total} /> : <progress />}
+        </div>}
       </div>}
       {session && !ready && view.connected && !view.loginRunning && Boolean(session.initialize.authMethods?.length) && (!error || /auth|login/i.test(error)) && <div className="acp-sign-in"><p>{t("acp.loginRequired")}</p>{authMethods}</div>}
       {resumeHistoryUnavailable && <p className="acp-history-unavailable" role="status">{t("acp.resumeHistoryUnavailable")}</p>}

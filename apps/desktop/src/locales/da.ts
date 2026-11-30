@@ -116,6 +116,8 @@ export const da: Record<MessageKey, string> = {
   "acp.description": "Brug din egen {agent}-konto. Agenten håndterer login og betaling.",
   "acp.connecting": "Opretter forbindelse…",
   "acp.connect": "Forbind {agent}",
+  "acp.setupDownloading": "Henter {agent} (kun første gang)… {done} / {total} MB",
+  "acp.setupExtracting": "Pakker {agent} ud…",
   "acp.connected": "Forbundet",
   "acp.disconnected": "Forbindelsen er afsluttet. Afbryd og forbind igen.",
   "acp.disconnect": "Afbryd",

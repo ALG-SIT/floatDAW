@@ -273,19 +273,28 @@ impl Launcher {
                 }
             }
             super::Agent::Antigravity => {
-                if let Some(binary) = Self::find_antigravity() {
-                    let mut launcher = Self::at(binary.clone());
-                    if cfg!(target_os = "linux")
-                        && binary
-                            .file_name()
-                            .is_some_and(|name| name == "agy_acp_server.par")
-                    {
-                        launcher.arguments.push("--uid=".into());
-                    }
-                    Ok(launcher)
+                // A copy the user already has (Zed, ~/.gemini, PATH) wins; otherwise Float
+                // downloads the pinned server before starting it, instead of letting an
+                // npm launcher fetch ~470 MB inside the `initialize` handshake (ADR-0135).
+                // A copy Float installed itself is re-checked so a pinned version bump
+                // replaces it.
+                let binary = if super::antigravity::is_managed() {
+                    super::antigravity::ensure().await?
                 } else {
-                    Self::resolve_npx_for(agent).await
+                    match Self::find_antigravity() {
+                        Some(binary) => binary,
+                        None => super::antigravity::ensure().await?,
+                    }
+                };
+                let mut launcher = Self::at(binary.clone());
+                if cfg!(target_os = "linux")
+                    && binary
+                        .file_name()
+                        .is_some_and(|name| name == "agy_acp_server.par")
+                {
+                    launcher.arguments.push("--uid=".into());
                 }
+                Ok(launcher)
             }
         }
     }

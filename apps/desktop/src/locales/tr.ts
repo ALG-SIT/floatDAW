@@ -110,6 +110,8 @@ export const tr: Record<MessageKey, string> = {
   "acp.description": "Kendi {agent} hesabınızı kullanın. Kimlik doğrulama ve faturalandırmayı aracı yönetir.",
   "acp.connecting": "Bağlanıyor…",
   "acp.connect": "{agent} bağla",
+  "acp.setupDownloading": "{agent} indiriliyor (yalnızca ilk sefer)… {done} / {total} MB",
+  "acp.setupExtracting": "{agent} açılıyor…",
   "acp.connected": "Bağlandı",
   "acp.disconnected": "Bağlantı sona erdi. Bağlantıyı kesip yeniden bağlanın.",
   "acp.disconnect": "Bağlantıyı kes",

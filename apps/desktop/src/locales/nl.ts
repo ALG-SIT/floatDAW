@@ -120,6 +120,8 @@ export const nl: Record<MessageKey, string> = {
   "acp.description": "Gebruik je eigen {agent}-account. De agent beheert aanmelding en facturering.",
   "acp.connecting": "Verbinden…",
   "acp.connect": "{agent} verbinden",
+  "acp.setupDownloading": "{agent} downloaden (alleen de eerste keer)… {done} / {total} MB",
+  "acp.setupExtracting": "{agent} uitpakken…",
   "acp.connected": "Verbonden",
   "acp.disconnected": "Verbinding beëindigd. Verbreek en verbind opnieuw.",
   "acp.disconnect": "Verbinding verbreken",

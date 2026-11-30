@@ -188,6 +188,8 @@ export const ja: Record<MessageKey, string> = {
   "acp.description": "自分の{agent}アカウントで接続します。認証と課金はエージェント側で管理します。",
   "acp.connecting": "接続中…",
   "acp.connect": "{agent}に接続",
+  "acp.setupDownloading": "{agent}をダウンロード中（初回のみ）… {done} / {total} MB",
+  "acp.setupExtracting": "{agent}を展開中…",
   "acp.connected": "接続済み",
   "acp.disconnected": "接続が終了しました。再接続して続けられます。",
   "acp.reconnect": "再接続",
