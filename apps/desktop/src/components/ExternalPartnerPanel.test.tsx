@@ -57,6 +57,20 @@ describe("external Partner connection", () => {
     await act(async () => finish({ connection: "c", initialize: {}, session: null, session_error: null }));
     expect(container.querySelector(".acp-setup-progress")).toBeNull();
   });
+  it("stops asking for download progress after a failed connect", async () => {
+    mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+      if (request.action === "connect") return new Promise((_resolve, reject) => setTimeout(() => reject("Cannot download the Antigravity server."), 50));
+      return Promise.resolve({ phase: "downloading", downloaded: 1, total: 2 });
+    });
+    await mount(undefined, "antigravity");
+    await act(async () => button("Antigravityに接続").click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Cannot download");
+    expect(container.querySelector(".acp-setup-progress")).toBeNull();
+    const calls = mockInvoke.mock.calls.filter(call => call[1]?.request.action === "setup_status").length;
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)); });
+    expect(mockInvoke.mock.calls.filter(call => call[1]?.request.action === "setup_status").length).toBe(calls);
+  });
   it("does not ask other agents for download progress", async () => {
     mockInvoke.mockImplementation(() => new Promise(() => {}));
     await mount();

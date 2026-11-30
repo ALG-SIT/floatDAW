@@ -276,15 +276,9 @@ impl Launcher {
                 // A copy the user already has (Zed, ~/.gemini, PATH) wins; otherwise Float
                 // downloads the pinned server before starting it, instead of letting an
                 // npm launcher fetch ~470 MB inside the `initialize` handshake (ADR-0135).
-                // A copy Float installed itself is re-checked so a pinned version bump
-                // replaces it.
-                let binary = if super::antigravity::is_managed() {
-                    super::antigravity::ensure().await?
-                } else {
-                    match Self::find_antigravity() {
-                        Some(binary) => binary,
-                        None => super::antigravity::ensure().await?,
-                    }
+                let binary = match Self::find_antigravity() {
+                    Some(binary) => binary,
+                    None => super::antigravity::ensure().await?,
                 };
                 let mut launcher = Self::at(binary.clone());
                 if cfg!(target_os = "linux")

@@ -5,6 +5,10 @@
 //! the half-finished install then printed progress on the JSON-RPC stdout. Float now
 //! downloads the official archive before starting the server, verifies it against a
 //! pinned SHA-256, and only exposes a complete directory to the launcher.
+//!
+//! Invariant: an install never deletes or overwrites an existing directory. Each pinned
+//! release gets its own directory, published once by renaming a finished staging copy,
+//! so a running older server and files the user placed by hand are never touched.
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -101,17 +105,14 @@ impl Drop for PhaseReset {
     }
 }
 
-/// The directory `executable::Launcher::find_antigravity` searches first.
-pub(super) fn install_dir() -> PathBuf {
+/// Float-managed copies live apart from `acp-adapters/antigravity`, which belongs to the
+/// user. Each release has its own directory, so a version bump never replaces files a
+/// running server holds open.
+fn install_dir(release: Release) -> PathBuf {
     crate::headless::config_dir()
         .join("acp-adapters")
-        .join("antigravity")
-}
-
-/// Whether the install directory holds a copy Float downloaded (rather than one the
-/// user placed there by hand).
-pub(super) fn is_managed() -> bool {
-    install_dir().join(STAMP).is_file()
+        .join("antigravity-managed")
+        .join(format!("{AGY_VERSION}-{}", release.platform))
 }
 
 /// Return the server executable, downloading the pinned release on first use.
@@ -122,7 +123,7 @@ pub(super) async fn ensure() -> Result<PathBuf, String> {
     let release = release().ok_or(
         "Google does not publish the Antigravity ACP server for this platform (supported: macOS Apple silicon, Windows, Linux).",
     )?;
-    ensure_in(&install_dir(), release, release.url).await
+    ensure_in(&install_dir(release), release, release.url).await
 }
 
 fn installed(dir: &Path, release: Release) -> Option<PathBuf> {
@@ -227,22 +228,16 @@ fn install(
         .map_err(|_| "Cannot record the Antigravity install")?,
     )
     .map_err(|_| "Cannot record the Antigravity install")?;
-    // A directory without our stamp (an older or hand-placed copy) is replaced as a whole.
-    if target.exists() && installed(target, release).is_none() {
-        let _ = std::fs::remove_dir_all(target);
-    }
-    let staged = staging.keep();
-    match std::fs::rename(&staged, target) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&staged);
-            // Another Float DAW process finished the same install first.
-            if installed(target, release).is_some() {
-                Ok(())
-            } else {
-                Err("Cannot install the Antigravity server".into())
-            }
+    // Publish by rename only. If the target already exists (another process finished
+    // first, or an unexpected directory is in the way), it is left untouched and the
+    // staging copy is dropped with the TempDir.
+    match std::fs::rename(staging.path(), target) {
+        Ok(()) => {
+            let _ = staging.keep();
+            Ok(())
         }
+        Err(_) if installed(target, release).is_some() => Ok(()),
+        Err(_) => Err("Cannot install the Antigravity server".into()),
     }
 }
 
@@ -329,16 +324,12 @@ mod tests {
             command: "agy_acp_server.exe",
         };
         let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("antigravity");
-        // A directory left by an older copy (no stamp) is replaced.
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("stale"), b"x").unwrap();
+        let target = root.path().join("1.1.1-test");
         let url = serve_once(bytes).await;
         let command = ensure_in(&target, release, &url).await.unwrap();
         assert_eq!(command, target.join("agy_acp_server.exe"));
         assert_eq!(std::fs::read(&command).unwrap(), b"server");
         assert!(target.join("localharness_external").is_file());
-        assert!(!target.join("stale").exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -357,6 +348,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unexpected_existing_directory_is_never_deleted_or_overwritten() {
+        let (bytes, sha256) = fixture_zip("agy_acp_server.exe");
+        let release = Release {
+            platform: "test",
+            url: "",
+            sha256: leak(sha256),
+            bytes: bytes.len() as u64,
+            command: "agy_acp_server.exe",
+        };
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("1.1.1-test");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("user-file"), b"keep").unwrap();
+        let url = serve_once(bytes).await;
+        assert!(ensure_in(&target, release, &url).await.is_err());
+        assert_eq!(std::fs::read(target.join("user-file")).unwrap(), b"keep");
+        assert!(!target.join("agy_acp_server.exe").exists());
+        // The staging copy is cleaned up; only the untouched directory remains.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn each_release_has_its_own_managed_directory() {
+        let release = release_for("windows", "x86_64").unwrap();
+        let dir = install_dir(release);
+        assert!(dir.ends_with("acp-adapters/antigravity-managed/1.1.1-win32-x64"));
+    }
+
+    #[tokio::test]
     async fn a_download_with_the_wrong_hash_is_rejected_and_not_installed() {
         let (bytes, _) = fixture_zip("agy_acp_server.par");
         let release = Release {
@@ -367,7 +387,7 @@ mod tests {
             command: "agy_acp_server.par",
         };
         let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("antigravity");
+        let target = root.path().join("1.1.1-test");
         let url = serve_once(bytes).await;
         let error = ensure_in(&target, release, &url).await.unwrap_err();
         assert!(error.contains("integrity"), "{error}");

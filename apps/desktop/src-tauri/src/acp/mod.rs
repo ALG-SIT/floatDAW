@@ -34,6 +34,7 @@ const MAX_EVENTS: usize = 2048;
 /// The adapter must answer `initialize` within this time. Server downloads happen
 /// before the process starts, so this only covers the server's own startup.
 const INITIALIZE_TIMEOUT_SECS: u64 = 90;
+const REQUEST_TIMED_OUT: &str = "Agent request timed out or disconnected";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -53,11 +54,13 @@ async fn read_frame(
             Err(_) => return Err("read_failed"),
             Ok(_) if frame.len() > MAX_FRAME => return Err("frame_too_large"),
             // Adapters and their launchers sometimes print logs or install progress on
-            // stdout (ADR-0135). Only JSON-RPC objects are frames; skip everything else
-            // instead of dropping the whole connection.
+            // stdout (ADR-0135). Skip lines that are not even attempting a JSON object;
+            // a line that starts like a frame but is malformed still ends the connection,
+            // so a broken response cannot leave a prompt waiting forever.
+            Ok(_) if !frame.trim_ascii_start().starts_with(b"{") => continue,
             Ok(_) => match serde_json::from_slice::<Value>(&frame) {
                 Ok(value) if value.is_object() => return Ok(Some(value)),
-                _ => continue,
+                _ => return Err("invalid_json"),
             },
         }
     }
@@ -323,7 +326,7 @@ impl Connection {
                 } else {
                     match tokio::time::timeout(Duration::from_secs(if method == "initialize" { INITIALIZE_TIMEOUT_SECS } else { 600 }), rx).await {
                         Ok(Ok(value)) => value,
-                        _ => Err("Agent request timed out or disconnected".to_owned()),
+                        _ => Err(REQUEST_TIMED_OUT.to_owned()),
                     }
                 }
             } => result
@@ -818,8 +821,9 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     let initialized = match result {
         Ok(value) => value,
         Err(error) => {
-            // Still running here means the request itself hit the time limit.
-            let timed_out = !connection.stop.is_cancelled();
+            // The time-limit error while the adapter is still running means no answer came;
+            // an explicit JSON-RPC rejection keeps its own message.
+            let timed_out = error == REQUEST_TIMED_OUT && !connection.stop.is_cancelled();
             connection.stop.cancel();
             let ended = connection.ended.lock().ok().and_then(|ended| *ended);
             return Err(handshake_error(agent, timed_out, ended).unwrap_or(error));
@@ -1305,6 +1309,15 @@ mod tests {
         );
         assert_eq!(read_frame(&mut reader).await.unwrap().unwrap()["id"], 1);
         assert!(read_frame(&mut reader).await.unwrap().is_none());
+        // A malformed frame is still an error, so a pending prompt does not hang.
+        assert_eq!(
+            read_frame(&mut BufReader::new(
+                &b"progress\n{\"jsonrpc\":\"2.0\",\"id\":7\n"[..]
+            ))
+            .await
+            .unwrap_err(),
+            "invalid_json"
+        );
     }
     #[test]
     fn handshake_errors_name_the_cause_without_adapter_output() {
