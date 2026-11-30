@@ -120,6 +120,8 @@ export const it: Record<MessageKey, string> = {
   "acp.description": "Usa il tuo account {agent}. L’agente gestisce accesso e fatturazione.",
   "acp.connecting": "Connessione…",
   "acp.connect": "Connetti {agent}",
+  "acp.setupDownloading": "Download di {agent} in corso (solo la prima volta)… {done} / {total} MB",
+  "acp.setupExtracting": "Estrazione di {agent}…",
   "acp.connected": "Connesso",
   "acp.disconnected": "Connessione terminata. Disconnetti e riconnetti.",
   "acp.disconnect": "Disconnetti",

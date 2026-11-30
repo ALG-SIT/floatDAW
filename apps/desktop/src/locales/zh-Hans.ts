@@ -113,6 +113,8 @@ export const zhHans: Record<MessageKey, string> = {
   "acp.description": "使用您自己的{agent}账户。身份验证和计费由代理管理。",
   "acp.connecting": "正在连接…",
   "acp.connect": "连接{agent}",
+  "acp.setupDownloading": "正在下载{agent}（仅首次）… {done} / {total} MB",
+  "acp.setupExtracting": "正在解压{agent}…",
   "acp.connected": "已连接",
   "acp.disconnected": "连接已结束。请先断开，再重新连接。",
   "acp.disconnect": "断开连接",

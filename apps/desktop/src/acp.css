@@ -27,6 +27,9 @@
 .acp-onboarding > .ui-icon { color: var(--draft-accent); }
 .acp-onboarding h3 { margin: 12px 0 8px; font-size: var(--font-lg); }
 .acp-onboarding p, .acp-empty { color: var(--text-secondary); }
+.acp-setup-progress { margin-top: 12px; }
+.acp-setup-progress p { margin: 0 0 6px; font-variant-numeric: tabular-nums; }
+.acp-setup-progress progress { width: 100%; }
 .acp-history-unavailable { margin: 10px 0; padding: 8px 10px; border-left: 2px solid var(--draft-accent); color: var(--text-secondary); font-size: var(--font-sm); }
 .acp-auth-methods { display: flex; flex-direction: column; gap: 6px; }
 .acp-message { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 24px; }

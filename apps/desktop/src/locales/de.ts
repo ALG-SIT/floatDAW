@@ -107,6 +107,8 @@ export const de: Record<MessageKey, string> = {
   "acp.description": "Verwenden Sie Ihr {agent}-Konto. Anmeldung und Abrechnung verwaltet der Agent.",
   "acp.connecting": "Verbindung wird hergestellt…",
   "acp.connect": "{agent} verbinden",
+  "acp.setupDownloading": "{agent} wird heruntergeladen (nur beim ersten Mal)… {done} / {total} MB",
+  "acp.setupExtracting": "{agent} wird entpackt…",
   "acp.connected": "Verbunden",
   "acp.disconnected": "Verbindung beendet. Trennen und erneut verbinden.",
   "acp.disconnect": "Trennen",

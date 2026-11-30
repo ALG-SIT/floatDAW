@@ -1,5 +1,6 @@
 //! ACP v1 external-agent host. Processes and credentials belong to each agent.
 mod activity;
+mod antigravity;
 pub(crate) mod errors;
 mod executable;
 mod jobs;
@@ -30,6 +31,10 @@ use tokio_util::sync::CancellationToken;
 // rawOutput and content; leave bounded room for both copies and metadata.
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_EVENTS: usize = 2048;
+/// The adapter must answer `initialize` within this time. Server downloads happen
+/// before the process starts, so this only covers the server's own startup.
+const INITIALIZE_TIMEOUT_SECS: u64 = 90;
+const REQUEST_TIMED_OUT: &str = "Agent request timed out or disconnected";
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -41,15 +46,23 @@ struct EventQueue {
 async fn read_frame(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
 ) -> Result<Option<Value>, &'static str> {
-    let mut frame = Vec::new();
-    let mut bounded = reader.take((MAX_FRAME + 1) as u64);
-    match bounded.read_until(b'\n', &mut frame).await {
-        Ok(0) => Ok(None),
-        Err(_) => Err("read_failed"),
-        Ok(_) if frame.len() > MAX_FRAME => Err("frame_too_large"),
-        Ok(_) => serde_json::from_slice(&frame)
-            .map(Some)
-            .map_err(|_| "invalid_json"),
+    loop {
+        let mut frame = Vec::new();
+        let mut bounded = (&mut *reader).take((MAX_FRAME + 1) as u64);
+        match bounded.read_until(b'\n', &mut frame).await {
+            Ok(0) => return Ok(None),
+            Err(_) => return Err("read_failed"),
+            Ok(_) if frame.len() > MAX_FRAME => return Err("frame_too_large"),
+            // Adapters and their launchers sometimes print logs or install progress on
+            // stdout (ADR-0135). Skip lines that are not even attempting a JSON object;
+            // a line that starts like a frame but is malformed still ends the connection,
+            // so a broken response cannot leave a prompt waiting forever.
+            Ok(_) if !frame.trim_ascii_start().starts_with(b"{") => continue,
+            Ok(_) => match serde_json::from_slice::<Value>(&frame) {
+                Ok(value) if value.is_object() => return Ok(Some(value)),
+                _ => return Err("invalid_json"),
+            },
+        }
     }
 }
 
@@ -69,6 +82,15 @@ impl Agent {
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+        }
+    }
+    /// Product name shown in error messages.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
         }
     }
     pub fn package(self) -> &'static str {
@@ -95,6 +117,10 @@ pub(crate) enum Request {
         // Accept the retired field from older clients; Connect itself is sufficient.
         #[serde(default, rename = "cloud_consent")]
         _cloud_consent: Option<bool>,
+    },
+    /// Progress of a first-use server download, read while Connect is still running.
+    SetupStatus {
+        agent: Agent,
     },
     Poll {
         connection: String,
@@ -235,6 +261,8 @@ struct Connection {
     config_options: Mutex<Value>,
     mcp: Mutex<Value>,
     cwd: std::path::PathBuf,
+    /// Why the adapter's stdout ended, and its exit code when it exited by itself.
+    ended: Mutex<Option<(&'static str, Option<i32>)>>,
 }
 impl Connection {
     fn event(&self, value: Value) {
@@ -296,9 +324,9 @@ impl Connection {
                 if method == "session/prompt" {
                     rx.await.unwrap_or_else(|_| Err("Agent disconnected".to_owned()))
                 } else {
-                    match tokio::time::timeout(Duration::from_secs(if method == "initialize" { 90 } else { 600 }), rx).await {
+                    match tokio::time::timeout(Duration::from_secs(if method == "initialize" { INITIALIZE_TIMEOUT_SECS } else { 600 }), rx).await {
                         Ok(Ok(value)) => value,
-                        _ => Err("Agent request timed out or disconnected".to_owned()),
+                        _ => Err(REQUEST_TIMED_OUT.to_owned()),
                     }
                 }
             } => result
@@ -721,6 +749,7 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         config_options: Mutex::new(Value::Null),
         mcp: Mutex::new(Value::Null),
         cwd: workspace.clone(),
+        ended: Mutex::new(None),
     });
     let weak = Arc::downgrade(&connection);
     connection
@@ -765,6 +794,19 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
                 }
             }
         };
+        // Record the exit code before waking callers, so a failed handshake can say why.
+        let code = if reason == "adapter_exited" {
+            tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|status| status.code())
+        } else {
+            None
+        };
+        if let Ok(mut ended) = pump.ended.lock() {
+            *ended = Some((reason, code));
+        }
         pump.pause();
         pump.stop.cancel();
         if let Ok(mut pending) = pump.pending.lock() {
@@ -779,8 +821,12 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     let initialized = match result {
         Ok(value) => value,
         Err(error) => {
+            // The time-limit error while the adapter is still running means no answer came;
+            // an explicit JSON-RPC rejection keeps its own message.
+            let timed_out = error == REQUEST_TIMED_OUT && !connection.stop.is_cancelled();
             connection.stop.cancel();
-            return Err(error);
+            let ended = connection.ended.lock().ok().and_then(|ended| *ended);
+            return Err(handshake_error(agent, timed_out, ended).unwrap_or(error));
         }
     };
     if initialized["protocolVersion"] != 1
@@ -803,6 +849,31 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         }
     }
     Ok(connection)
+}
+
+/// A specific reason for a failed `initialize`, instead of the generic disconnect text.
+/// Only Float-generated facts (reason code, exit code) are shown; adapter output may
+/// contain login codes or private paths and is never echoed.
+fn handshake_error(
+    agent: Agent,
+    timed_out: bool,
+    ended: Option<(&'static str, Option<i32>)>,
+) -> Option<String> {
+    let name = agent.display_name();
+    Some(match ended {
+        None if timed_out => format!(
+            "{name} did not respond within {INITIALIZE_TIMEOUT_SECS} seconds. Try connecting again."
+        ),
+        Some(("adapter_exited", Some(code))) => {
+            format!("{name} stopped before it was ready (exit code {code}).")
+        }
+        Some(("adapter_exited", None)) => format!("{name} stopped before it was ready."),
+        Some(("frame_too_large" | "invalid_json" | "invalid_message", _)) => {
+            format!("{name} sent a message Float DAW cannot read.")
+        }
+        Some(("read_failed", _)) => format!("Cannot read {name}'s output."),
+        _ => return None,
+    })
 }
 
 fn replace_after_login(
@@ -830,6 +901,12 @@ async fn dispatch(
     facade: DesktopFacade,
     connections: Arc<Mutex<HashMap<String, Arc<Connection>>>>,
 ) -> Result<Value, String> {
+    if let Request::SetupStatus { agent } = request {
+        return Ok(match agent {
+            Agent::Antigravity => antigravity::status(),
+            _ => json!({"phase":"idle","downloaded":0,"total":0}),
+        });
+    }
     if let Request::Connect { agent, .. } = request {
         if connections
             .lock()
@@ -874,7 +951,7 @@ async fn dispatch(
         | Request::Permission { connection, .. }
         | Request::Cancel { connection }
         | Request::Disconnect { connection } => connection,
-        Request::Connect { .. } => unreachable!(),
+        Request::Connect { .. } | Request::SetupStatus { .. } => unreachable!(),
     }
     .to_owned();
     let connection = connections
@@ -1169,7 +1246,7 @@ async fn dispatch(
             }
             Ok(json!({}))
         }
-        Request::Connect { .. } => unreachable!(),
+        Request::Connect { .. } | Request::SetupStatus { .. } => unreachable!(),
     }
 }
 
@@ -1218,7 +1295,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frame_limits_still_reject_oversized_and_malformed_input() {
+    async fn frame_limits_reject_oversized_input_and_skip_non_json_lines() {
         let bytes = vec![b'x'; MAX_FRAME + 1];
         assert_eq!(
             read_frame(&mut BufReader::new(bytes.as_slice()))
@@ -1226,13 +1303,42 @@ mod tests {
                 .unwrap_err(),
             "frame_too_large"
         );
+        // Launcher logs on stdout (e.g. an npm wrapper's install progress) are not frames.
+        let mut reader = BufReader::new(
+            &b"antigravity-acp: installing\r\n  10% (45 MB / 446 MB)\n\n42\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\nbye\n"[..],
+        );
+        assert_eq!(read_frame(&mut reader).await.unwrap().unwrap()["id"], 1);
+        assert!(read_frame(&mut reader).await.unwrap().is_none());
+        // A malformed frame is still an error, so a pending prompt does not hang.
         assert_eq!(
-            read_frame(&mut BufReader::new(&b"invalid\n"[..]))
-                .await
-                .unwrap_err(),
+            read_frame(&mut BufReader::new(
+                &b"progress\n{\"jsonrpc\":\"2.0\",\"id\":7\n"[..]
+            ))
+            .await
+            .unwrap_err(),
             "invalid_json"
         );
     }
+    #[test]
+    fn handshake_errors_name_the_cause_without_adapter_output() {
+        assert_eq!(
+            handshake_error(Agent::Antigravity, true, None).unwrap(),
+            "Antigravity did not respond within 90 seconds. Try connecting again."
+        );
+        assert_eq!(
+            handshake_error(Agent::Antigravity, false, Some(("adapter_exited", Some(1)))).unwrap(),
+            "Antigravity stopped before it was ready (exit code 1)."
+        );
+        assert!(
+            handshake_error(Agent::Codex, false, Some(("invalid_json", None)))
+                .unwrap()
+                .contains("cannot read")
+        );
+        // A user cancel keeps the existing message.
+        assert!(handshake_error(Agent::Codex, false, Some(("cancelled", None))).is_none());
+        assert!(handshake_error(Agent::Codex, false, None).is_none());
+    }
+
     fn connection() -> (Arc<Connection>, mpsc::Receiver<Value>) {
         let (writer, receiver) = mpsc::channel(64);
         (
@@ -1255,6 +1361,7 @@ mod tests {
                 config_options: Mutex::new(Value::Null),
                 mcp: Mutex::new(Value::Null),
                 cwd: std::env::temp_dir(),
+                ended: Mutex::new(None),
             }),
             receiver,
         )

@@ -183,6 +183,8 @@ export const en = {
   "acp.description": "Use your own {agent} account. Authentication and billing are managed by the agent.",
   "acp.connecting": "Connecting…",
   "acp.connect": "Connect {agent}",
+  "acp.setupDownloading": "Downloading {agent} (first time only)… {done} / {total} MB",
+  "acp.setupExtracting": "Unpacking {agent}…",
   "acp.connected": "Connected",
   "acp.disconnected": "Disconnected. Reconnect to continue.",
   "acp.reconnect": "Reconnect",

@@ -120,6 +120,8 @@ export const ko: Record<MessageKey, string> = {
   "acp.description": "자신의 {agent} 계정으로 연결합니다. 인증과 결제는 에이전트에서 관리합니다.",
   "acp.connecting": "연결 중…",
   "acp.connect": "{agent} 연결",
+  "acp.setupDownloading": "{agent} 다운로드 중(처음 한 번만)… {done} / {total} MB",
+  "acp.setupExtracting": "{agent} 압축 해제 중…",
   "acp.connected": "연결됨",
   "acp.disconnected": "연결이 종료되었습니다. 연결을 해제한 후 다시 연결하세요.",
   "acp.disconnect": "연결 해제",

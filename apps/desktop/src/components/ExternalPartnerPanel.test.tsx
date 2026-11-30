@@ -37,6 +37,46 @@ describe("external Partner connection", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Node.js/npm is missing");
     expect(button("Claude Agentに接続").disabled).toBe(false);
   });
+  it("shows the first-use Antigravity download while connecting and hides it once connected", async () => {
+    let finish: (value: unknown) => void = () => {};
+    let status = { phase: "downloading", downloaded: 120 * 1024 * 1024, total: 446 * 1024 * 1024 };
+    mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+      if (request.action === "connect") return new Promise(resolve => { finish = resolve; });
+      if (request.action === "setup_status") return Promise.resolve(status);
+      if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+      return Promise.resolve({});
+    });
+    await mount(undefined, "antigravity");
+    await act(async () => button("Antigravityに接続").click());
+    expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "setup_status", agent: "antigravity" } });
+    expect(container.querySelector(".acp-setup-progress")?.textContent).toContain("Antigravityをダウンロード中（初回のみ）… 120 / 446 MB");
+    expect(container.querySelector<HTMLProgressElement>(".acp-setup-progress progress")?.value).toBe(120 * 1024 * 1024);
+    status = { phase: "extracting", downloaded: 0, total: 0 };
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+    expect(container.querySelector(".acp-setup-progress")?.textContent).toContain("Antigravityを展開中");
+    await act(async () => finish({ connection: "c", initialize: {}, session: null, session_error: null }));
+    expect(container.querySelector(".acp-setup-progress")).toBeNull();
+  });
+  it("stops asking for download progress after a failed connect", async () => {
+    mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+      if (request.action === "connect") return new Promise((_resolve, reject) => setTimeout(() => reject("Cannot download the Antigravity server."), 50));
+      return Promise.resolve({ phase: "downloading", downloaded: 1, total: 2 });
+    });
+    await mount(undefined, "antigravity");
+    await act(async () => button("Antigravityに接続").click());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Cannot download");
+    expect(container.querySelector(".acp-setup-progress")).toBeNull();
+    const calls = mockInvoke.mock.calls.filter(call => call[1]?.request.action === "setup_status").length;
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)); });
+    expect(mockInvoke.mock.calls.filter(call => call[1]?.request.action === "setup_status").length).toBe(calls);
+  });
+  it("does not ask other agents for download progress", async () => {
+    mockInvoke.mockImplementation(() => new Promise(() => {}));
+    await mount();
+    await act(async () => button("Claude Agentに接続").click());
+    expect(mockInvoke.mock.calls.some(call => call[1]?.request.action === "setup_status")).toBe(false);
+  });
 });
 
 it("still requires an explicit tool permission choice after connecting without a consent checkbox", async () => {

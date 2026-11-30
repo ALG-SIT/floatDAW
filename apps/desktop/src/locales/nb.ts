@@ -120,6 +120,8 @@ export const nb: Record<MessageKey, string> = {
   "acp.description": "Bruk din egen {agent}-konto. Agenten håndterer innlogging og fakturering.",
   "acp.connecting": "Kobler til…",
   "acp.connect": "Koble til {agent}",
+  "acp.setupDownloading": "Laster ned {agent} (bare første gang)… {done} / {total} MB",
+  "acp.setupExtracting": "Pakker ut {agent}…",
   "acp.connected": "Tilkoblet",
   "acp.disconnected": "Tilkoblingen er avsluttet. Koble fra og til igjen.",
   "acp.disconnect": "Koble fra",

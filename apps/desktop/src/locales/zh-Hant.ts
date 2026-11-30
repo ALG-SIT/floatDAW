@@ -113,6 +113,8 @@ export const zhHant: Record<MessageKey, string> = {
   "acp.description": "使用您自己的{agent}帳戶。驗證和計費由代理程式管理。",
   "acp.connecting": "正在連線…",
   "acp.connect": "連線至{agent}",
+  "acp.setupDownloading": "正在下載{agent}（僅首次）… {done} / {total} MB",
+  "acp.setupExtracting": "正在解壓縮{agent}…",
   "acp.connected": "已連線",
   "acp.disconnected": "連線已結束。請先中斷，再重新連線。",
   "acp.disconnect": "中斷連線",
