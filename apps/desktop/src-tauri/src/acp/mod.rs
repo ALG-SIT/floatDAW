@@ -868,7 +868,7 @@ fn handshake_error(
             format!("{name} stopped before it was ready (exit code {code}).")
         }
         Some(("adapter_exited", None)) => format!("{name} stopped before it was ready."),
-        Some(("frame_too_large" | "invalid_message", _)) => {
+        Some(("frame_too_large" | "invalid_json" | "invalid_message", _)) => {
             format!("{name} sent a message Float DAW cannot read.")
         }
         Some(("read_failed", _)) => format!("Cannot read {name}'s output."),
@@ -1330,7 +1330,7 @@ mod tests {
             "Antigravity stopped before it was ready (exit code 1)."
         );
         assert!(
-            handshake_error(Agent::Codex, false, Some(("invalid_message", None)))
+            handshake_error(Agent::Codex, false, Some(("invalid_json", None)))
                 .unwrap()
                 .contains("cannot read")
         );

@@ -231,6 +231,13 @@ fn install(
     // Publish by rename only. If the target already exists (another process finished
     // first, or an unexpected directory is in the way), it is left untouched and the
     // staging copy is dropped with the TempDir.
+    // macOS/Linux rename replaces an empty directory, so check first; the remaining race
+    // with another Float install is covered by the `installed` check below.
+    if target.exists() {
+        return installed(target, release)
+            .map(|_| ())
+            .ok_or_else(|| "Cannot install the Antigravity server".to_owned());
+    }
     match std::fs::rename(staging.path(), target) {
         Ok(()) => {
             let _ = staging.keep();
@@ -367,6 +374,14 @@ mod tests {
         assert!(!target.join("agy_acp_server.exe").exists());
         // The staging copy is cleaned up; only the untouched directory remains.
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+
+        // An empty directory is not replaced either.
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let (bytes, _) = fixture_zip("agy_acp_server.exe");
+        let url = serve_once(bytes).await;
+        assert!(ensure_in(&target, release, &url).await.is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]
