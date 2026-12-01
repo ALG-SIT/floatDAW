@@ -66,7 +66,7 @@ test("startup search keeps the focus indicator on its single outer frame", async
   await search.focus();
   await expect(search).toHaveCSS("border-top-width", "0px");
   await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(search).toHaveCSS("outline-width", "0px");
+  await expect(search).toHaveCSS("outline-style", "none");
   await expect(frame).toHaveCSS("border-top-width", "1px");
 });
 
@@ -79,7 +79,7 @@ test("settings search finds rows by description and opens their page", async ({ 
   await search.fill("Undo");
   await expect(search).toHaveCSS("border-top-width", "0px");
   await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(search).toHaveCSS("outline-width", "0px");
+  await expect(search).toHaveCSS("outline-style", "none");
   await expect(dialog.locator(".settings-search")).toHaveCSS("border-top-width", "1px");
   await expect(dialog.getByRole("tab", { name: "Audio", exact: true })).toHaveCount(0);
   await dialog.getByRole("tab", { name: "General", exact: true }).click();

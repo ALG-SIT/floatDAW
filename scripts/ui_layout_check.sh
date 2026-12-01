@@ -5,7 +5,8 @@
 # Phase 0084 fixed the track header's vertical overflow and phase 0085 still shipped a
 # horizontal one: `repeat(6, max-content)` sized the control row's tracks to 196.3px
 # inside a 183px box, so the record-arm button and the input select painted over the
-# region layer. Phase 0087 checks rack-device effect cards in the device chain dock as well.
+# region layer. Phase 0087 checks rack-device effect cards in the device chain as well
+# (now the inspector's Inserts tab).
 # This script measures the real thing in Chromium via `floatui eval`.
 set -euo pipefail
 
@@ -223,14 +224,20 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
   "{\"batch\":{\"label\":\"insert drums\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"33333333-3333-3333-3333-333333333333\",\"plugin_id\":\"builtin:float.drums\",\"at\":2}}]}}" >/dev/null
 
-# 4. Open Device Chain dock tab
-floatui eval '(() => {
-  const tabs = Array.from(document.querySelectorAll(".deck-tabs button[role=\"tab\"]"));
-  const deviceTab = tabs.find(b => b.textContent && (b.textContent.toLowerCase().includes("device") || b.textContent.includes("デバイス"))) || tabs[1];
-  if (deviceTab) deviceTab.click();
+# 4. Open the device chain, which lives in the inspector's Inserts tab
+floatui eval '(async () => {
+  const tab = document.querySelector(".ci-tabs [role=\"tab\"][id$=\"-inserts\"]");
+  if (!tab) throw new Error("Inspector Inserts tab not found");
+  tab.click();
+  const deadline = Date.now() + 5000;
+  while (document.querySelectorAll(".rack-device").length < 3) {
+    if (Date.now() >= deadline) {
+      const cards = Array.from(document.querySelectorAll(".rack-device"), el => el.getAttribute("aria-label"));
+      throw new Error("Inserts tab did not show the inserted devices: " + JSON.stringify(cards));
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
 })()' >/dev/null
-
-sleep 0.3
 
 # 5. Measure rack-device layout in Device Chain
 # - Strictly asserts no horizontal overflow (width 190 containment)

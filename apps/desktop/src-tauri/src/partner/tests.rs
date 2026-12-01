@@ -515,7 +515,7 @@ struct ScriptedProvider {
     summary_error: bool,
     image_limit: usize,
     summary_incomplete_reason: Option<String>,
-    side_effect: Mutex<Option<SideEffect>>,
+    side_effects: Mutex<Vec<SideEffect>>,
 }
 
 impl ScriptedProvider {
@@ -529,12 +529,15 @@ impl ScriptedProvider {
             summary_error: false,
             image_limit: 0,
             summary_incomplete_reason: None,
-            side_effect: Mutex::new(None),
+            side_effects: Mutex::new(Vec::new()),
         }
     }
 
     fn before_request(self, index: usize, effect: impl FnOnce() + Send + 'static) -> Self {
-        *self.side_effect.lock().unwrap() = Some((index, Box::new(effect)));
+        self.side_effects
+            .lock()
+            .unwrap()
+            .push((index, Box::new(effect)));
         self
     }
 }
@@ -630,13 +633,16 @@ impl AiProvider for ScriptedProvider {
             ));
             requests.len() - 1
         };
-        let mut side_effect = self.side_effect.lock().unwrap();
-        if side_effect.as_ref().is_some_and(|(at, _)| *at == index)
-            && let Some((_, effect)) = side_effect.take()
-        {
+        let effect = {
+            let mut effects = self.side_effects.lock().unwrap();
+            effects
+                .iter()
+                .position(|(at, _)| *at == index)
+                .map(|position| effects.remove(position).1)
+        };
+        if let Some(effect) = effect {
             effect();
         }
-        drop(side_effect);
         let next = self
             .responses
             .lock()
@@ -877,6 +883,18 @@ fn vision_partner_stop_releases_the_analysis_slot_during_a_render() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        // Each probe briefly takes the analysis slot itself, and a render that
+        // starts during a probe is refused as busy. Probe only after the model
+        // has requested the render and the render has had time to take the slot.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while provider.requests.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < until,
+                "render was not requested"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
         let observed_busy = wait_for(true);
         cancellation.cancel();
         let released = wait_for(false);
@@ -4995,6 +5013,141 @@ fn completed_owned_import_between_turns_advances_the_analysis_revision() {
         HarnessMessage::ToolResult { name, is_error: false, .. }
             if name == "set_track_mix"
     )));
+    booted.runtime.close_session().unwrap();
+}
+
+#[test]
+fn measurement_survives_an_owned_import_until_completion_is_visible() {
+    check_measurement_during_import_completion(false);
+}
+
+#[test]
+fn import_completion_does_not_credit_an_intervening_external_edit() {
+    check_measurement_during_import_completion(true);
+}
+
+fn check_measurement_during_import_completion(external_edit: bool) {
+    struct CompletionGate {
+        committed: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl crate::events::DynEventSink for CompletionGate {
+        fn emit_json_dyn(&self, name: &str, payload: Value) {
+            if name == "float://import-progress"
+                && payload["stage"] == "done"
+                && self.committed.send(()).is_ok()
+            {
+                // The adapter forwards this event before publishing terminal status.
+                // A bound also releases the worker if the test exits early.
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    booted.facade.import_media_path(&wav).unwrap();
+    let measured_revision = booted.facade.revision().unwrap();
+    let track = project_snapshot(&booted.facade).tracks()[0].id();
+    let track_short = format!("t:{}", &track.as_uuid().simple().to_string()[..8]);
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let (committed, wait_for_commit) = std::sync::mpsc::channel();
+    let (release, wait_for_release) = std::sync::mpsc::channel();
+    booted
+        .runtime
+        .agent_adapter
+        .set_event_sink(Arc::new(CompletionGate {
+            committed,
+            release: Mutex::new(wait_for_release),
+        }));
+    let before_release = booted.facade.clone();
+    let after_release = booted.facade.clone();
+    let pending_job = job_id.clone();
+    let finished_job = job_id.clone();
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "find_tools",
+            json!({"query":"import_media_new_track get_import_status"}),
+        ),
+        call("measure_mix", json!({})),
+        call(
+            "import_media_new_track",
+            json!({"path":wav,"start_sample":0,"job_id":job_id}),
+        ),
+        call("get_import_status", json!({"job_id":job_id})),
+        call("set_track_mix", json!({"track":track_short,"gain_db":-2.0})),
+        finish("The requested edits are complete."),
+    ])
+    .before_request(3, move || {
+        wait_for_commit
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(before_release.revision().unwrap(), measured_revision + 1);
+        let status = before_release
+            .agent_call("get_import_status".into(), json!({"job_id":pending_job}))
+            .unwrap();
+        assert_eq!(status["status"], "running");
+        if external_edit {
+            add_midi_track(&before_release, "External edit during import completion");
+        }
+    })
+    .before_request(4, move || {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = after_release
+                .agent_call("get_import_status".into(), json!({"job_id":finished_job}))
+                .unwrap();
+            if status["status"] == "completed" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "import did not complete");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let result = run_scripted_with_route(
+        &booted.facade,
+        &provider,
+        "Measure the mix, import the reference, and adjust the track",
+        RoutePlan {
+            audio_analysis: true,
+            ..edit_route()
+        },
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[4].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::ToolResult { name, is_error: false, content, .. }
+            if name == "get_import_status" && content.contains("\"running\"")
+    )));
+    assert!(
+        requests[5].1.iter().any(|message| matches!(
+            message,
+            HarnessMessage::ToolResult { name, is_error, .. }
+                if name == "set_track_mix" && *is_error == external_edit
+        )),
+        "{}",
+        result.response.text
+    );
+    assert_eq!(
+        run_artifact(&result).status,
+        if external_edit {
+            "needsinput"
+        } else {
+            "completed"
+        },
+        "{}",
+        result.response.text
+    );
+    // Exactly two commits: the import and either the external edit or the mix adjustment.
+    assert_eq!(booted.facade.revision().unwrap(), measured_revision + 2);
     booted.runtime.close_session().unwrap();
 }
 

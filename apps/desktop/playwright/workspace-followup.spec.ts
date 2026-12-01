@@ -243,7 +243,7 @@ test("command palette uses its search row as the focus indicator", async ({ page
   await expect(search).toBeFocused();
   await expect(search).toHaveCSS("border-top-width", "0px");
   await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(search).toHaveCSS("outline-width", "0px");
+  await expect(search).toHaveCSS("outline-style", "none");
   await expect(palette).toHaveCSS("border-top-width", "1px");
   await expect(palette.locator(":scope > label")).toHaveCSS("box-shadow", /inset/);
 });
