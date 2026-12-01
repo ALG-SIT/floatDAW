@@ -1,10 +1,6 @@
 //! Allocation and RT-safety gate for preallocated plugin bus route buffers.
 
-use assert_no_alloc::AllocDisabler;
 use float_engine::{PluginBusChannelMode, PluginBusRouteBufferConfig, PluginBusRouteBuffers};
-
-#[global_allocator]
-static ALLOCATOR: AllocDisabler = AllocDisabler;
 
 #[test]
 fn route_buffer_rt_operations_do_not_allocate() {

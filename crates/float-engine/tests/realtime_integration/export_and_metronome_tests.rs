@@ -12,9 +12,6 @@ use float_engine::{EngineService, ExportConfig, PlaybackMedia};
 use float_media::MediaBuffer;
 use uuid::Uuid;
 
-#[global_allocator]
-static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
-
 const SAMPLE_RATE: u32 = 48_000;
 
 /// Helper to construct a ProjectId.

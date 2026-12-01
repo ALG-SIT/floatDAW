@@ -97,6 +97,9 @@ cargo test --workspace
 用途別の追加テスト:
 
 ```bash
+# ゴールデンWAVの回帰テストだけを実行
+cargo test -p float-engine --test engine_integration golden_render_0082::
+
 # MiriでRT共有セルの境界を確認（nightlyが必要）
 cargo +nightly miri test -p float-engine \
   --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
@@ -111,6 +114,12 @@ python3 -m venv /tmp/float-training-venv
 /tmp/float-training-venv/bin/pip install -r training/requirements.txt
 /tmp/float-training-venv/bin/python -m pytest training
 ```
+
+### `float-engine`の結合テスト
+
+ネイティブプラグインや実デバイスを使わないテストは`engine_integration`、リアルタイム処理中のメモリ割り当てを調べるテストは`realtime_integration`に追加する。モジュールだけを実行するときは、`--test`にターゲット名を指定し、`golden_render_0082::`のようなモジュール名で絞り込む。`--exact`を使うときは`モジュール名::テスト関数名`を指定する。
+
+実機や専用ヘルパーを使うテスト、テストバイナリ自身を子プロセスで起動するテスト、プロセス共通のトレースやワーカーの上限を検証するテストは、他のテストとの干渉を避けるため別のターゲットに置く。専用feature、Miri、ベンチマークのターゲットも個別に指定して実行する。
 
 変更範囲ごとの必須チェックとE2Eの注意点は[AGENTS.md](../AGENTS.md)を参照する。
 

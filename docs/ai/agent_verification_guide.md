@@ -89,7 +89,7 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 
 標準受け入れは、ビルド後に `scripts/agent_accept.sh --work tmp/agent-check/accept --keep`。
 Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
-ゴールデン回帰は `cargo test -p float-engine --test golden_render_0082`。
+ゴールデン回帰は `cargo test -p float-engine --test engine_integration golden_render_0082::`。
 
 ### リモートUIの引数と破壊的操作の承認
 

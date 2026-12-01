@@ -4,7 +4,7 @@
 //! magnitude of the first divergence, so an agent can tell "intended change" from "regression".
 //!
 //! Regenerate references deliberately with `FLOAT_UPDATE_GOLDEN=1 cargo test -p float-engine
-//! --test golden_render_0082` and review the resulting diff in the PR.
+//! --test engine_integration golden_render_0082::` and review the resulting diff in the PR.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

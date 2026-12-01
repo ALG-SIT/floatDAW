@@ -27,9 +27,6 @@ use float_persist::{
     LoadDecision, deserialize_project_json, load_project, save_project, serialize_project_json,
 };
 
-#[global_allocator]
-static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
-
 const SAMPLE_RATE: u32 = 48_000;
 
 fn track_id(id: u128) -> TrackId {

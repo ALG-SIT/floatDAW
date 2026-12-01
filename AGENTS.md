@@ -141,7 +141,7 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
   バックエンドと表示の一致を判定する。ネイティブ WKWebView 固有の確認だけ wdio E2E を使う。
 - 標準ゲート: `scripts/agent_accept.sh`（headless 一括受け入れ、CI の `agent-acceptance` job と同一）、
   `scripts/plugin_degrade_matrix.sh`（`FLOAT_DISABLED_PLUGIN_BACKENDS` によるプラグイン欠如時の degrade）、
-  `cargo test -p float-engine --test golden_render_0082`（ゴールデン WAV 回帰。意図した DSP 変更は `FLOAT_UPDATE_GOLDEN=1` で更新し PR に説明）。
+  `cargo test -p float-engine --test engine_integration golden_render_0082::`（ゴールデン WAV 回帰。意図した DSP 変更は `FLOAT_UPDATE_GOLDEN=1` で更新し PR に説明）。
   録音は `floatctl record-audio` / `record-midi`（`file:<wav>` / `midi-inject` 入力）で無人検証する。
   受け入れ条件は `docs/tasks/_acceptance_template.md` の形式で機械判定可能に書く。
 - 報告書には、実行した `floatctl` / `floatui` / `float-audio-lab` の手順と数値（peak/rms/dropped/xrun、track 数、revision）、
