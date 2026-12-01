@@ -1087,7 +1087,7 @@ Context used: about {used}%.",
             ));
         }
         if self.audio_analysis_required {
-            state.push_str(if self.audio_analysis_satisfied {
+            state.push_str(if self.has_current_audio_measurement() {
                 "\nRequested pre-edit audio measurement: completed."
             } else {
                 "\nRequested pre-edit audio measurement: pending. Only full, non-truncated measurements qualify; use an explicit shorter bar range if needed."
@@ -1186,10 +1186,27 @@ Context used: about {used}%.",
             }
         }
         self.current_revision = self.facade.revision().ok();
+        if self.awaiting_owned_import() {
+            return;
+        }
         if self.audio_analysis_revision != self.current_revision {
             self.audio_analysis_satisfied = false;
             self.audio_analysis_revision = None;
         }
+    }
+
+    /// An owned import commits before its job reports completion, so a newer
+    /// revision may still be this run's import. Keep the measurement until the
+    /// job ends: completion credit advances it only from the measured revision,
+    /// and any other outcome leaves the mismatch to invalidate it.
+    fn awaiting_owned_import(&self) -> bool {
+        !self.settle.pending_imports.is_empty()
+    }
+
+    fn has_current_audio_measurement(&self) -> bool {
+        self.audio_analysis_satisfied
+            && self.audio_analysis_revision.is_some()
+            && self.audio_analysis_revision == self.facade.revision().ok()
     }
 
     /// Compacts old messages atomically. An unsuccessful summary must not
@@ -1342,6 +1359,7 @@ Context used: about {used}%.",
             if self.audio_analysis_required
                 && self.audio_analysis_satisfied
                 && self.audio_analysis_revision != self.current_revision
+                && !self.awaiting_owned_import()
             {
                 self.audio_analysis_satisfied = false;
                 self.audio_analysis_revision = None;
@@ -1584,7 +1602,7 @@ Context used: about {used}%.",
                     });
                     continue;
                 }
-                if self.audio_analysis_required && !self.audio_analysis_satisfied {
+                if self.audio_analysis_required && !self.has_current_audio_measurement() {
                     if self.audio_analysis_repair_sent {
                         self.note((
                             "必要な音声測定を完了できなかったため、依頼を完了扱いにしませんでした。",
@@ -1894,7 +1912,7 @@ Context used: about {used}%.",
                 self.reconcile_stale_audio_analysis().await;
                 if call.name == "finish"
                     && self.audio_analysis_required
-                    && !self.audio_analysis_satisfied
+                    && !self.has_current_audio_measurement()
                 {
                     self.push_result(
                         call,
@@ -1915,7 +1933,7 @@ Context used: about {used}%.",
                     continue;
                 }
                 if self.audio_analysis_required
-                    && !self.audio_analysis_satisfied
+                    && !self.has_current_audio_measurement()
                     && project_changing_tool(&call.name)
                 {
                     audio_analysis_blocked_in_batch = true;
@@ -1947,7 +1965,7 @@ Context used: about {used}%.",
             }
             let terminal = terminal.or_else(|| self.tool_failure_terminal());
             if audio_analysis_blocked_in_batch && terminal.is_none() {
-                if self.audio_analysis_satisfied {
+                if self.has_current_audio_measurement() {
                     self.audio_analysis_repair_sent = true;
                     self.messages.push(HarnessMessage::User {
                         content: "[Harness] The required measure_mix succeeded, but an earlier project edit in the same tool batch was skipped. No later edit or finish ran. In a new turn, retry every skipped project edit in the user's requested order; the measurement is already complete.".into(),
@@ -3112,7 +3130,7 @@ Context used: about {used}%.",
             );
         }
         if self.audio_analysis_required
-            && (!self.audio_analysis_satisfied
+            && (!self.has_current_audio_measurement()
                 || edit.base_revision != self.audio_analysis_revision)
         {
             self.audio_analysis_satisfied = false;
