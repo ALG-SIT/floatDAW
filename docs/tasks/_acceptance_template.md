@@ -19,7 +19,7 @@
 - Undo: `floatctl --project "$P" undo` → revisionが戻り、stateが操作前と一致
 
 ### C. 音声検証
-- 決定的な検証: `render_preview`または`cargo test -p float-engine --test golden_render_0082` → 差分2e-4以下。意図した変更では`FLOAT_UPDATE_GOLDEN=1`で基準WAVを更新し、差分をレビュー資料に添付
+- 決定的な検証: `render_preview`または`cargo test -p float-engine --test engine_integration golden_render_0082::` → 差分2e-4以下。意図した変更では`FLOAT_UPDATE_GOLDEN=1`で基準WAVを更新し、差分をレビュー資料に添付
 - 実時間検証: `seek 0 → play → capture out.wav --seconds N → stop` → `dropped_samples == 0`、`non_finite == 0`、`peak`が指定範囲内、`max_adjacent_step`が指定上限以下
 - `float-audio-lab analyze --wav out.wav --kind full` → `discontinuities == 0`、`true_peak_dbtp <= 0`。音量を変える機能では`integrated_lufs`も指定範囲内
 - 比較: `float-audio-lab compare --wav out.wav --reference expected.wav --tolerance 1e-4` → 終了コード0

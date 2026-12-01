@@ -1,8 +1,5 @@
 //! Master output channel routing regression tests.
 
-#[global_allocator]
-static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
-
 use float_engine::{MasterOutputMapping, MasterOutputMode, map_master_output};
 
 #[test]

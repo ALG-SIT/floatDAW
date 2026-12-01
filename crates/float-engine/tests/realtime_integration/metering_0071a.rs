@@ -13,9 +13,6 @@ use float_engine::{GraphCompiler, MASTER_SPECTRUM_FFT_SIZE};
 use float_media::MediaBuffer;
 use uuid::Uuid;
 
-#[global_allocator]
-static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
-
 const SAMPLE_RATE: u32 = 48_000;
 
 fn uuid(value: u128) -> Uuid {

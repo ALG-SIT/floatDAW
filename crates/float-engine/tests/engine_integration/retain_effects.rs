@@ -2,13 +2,13 @@
 use float_core::*;
 use float_engine::{EngineService, PlaybackMedia};
 use uuid::Uuid;
-#[path = "../../float-core/tests/support/retain_fixture.rs"]
+#[path = "../../../float-core/tests/support/retain_fixture.rs"]
 mod support;
 
 #[test]
 fn frontend_partial_removals_keep_surviving_effects_through_service_rebuild() {
     let frontend: serde_json::Value = serde_json::from_str(include_str!(
-        "../../float-core/tests/fixtures/retain_frontend_commands.json"
+        "../../../float-core/tests/fixtures/retain_frontend_commands.json"
     ))
     .unwrap();
     for key in ["deletion", "replacement"] {
