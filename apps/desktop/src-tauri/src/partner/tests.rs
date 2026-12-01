@@ -883,6 +883,18 @@ fn vision_partner_stop_releases_the_analysis_slot_during_a_render() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        // Each probe briefly takes the analysis slot itself, and a render that
+        // starts during a probe is refused as busy. Probe only after the model
+        // has requested the render and the render has had time to take the slot.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while provider.requests.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < until,
+                "render was not requested"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
         let observed_busy = wait_for(true);
         cancellation.cancel();
         let released = wait_for(false);
