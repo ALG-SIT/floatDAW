@@ -104,7 +104,8 @@ jobs:
     needs: [selector, evidence-lookup, frontend]
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.frontend.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.browser == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # On the Ubuntu 26.04 runner, 25 minutes covered only 217 of 284 serial tests.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
