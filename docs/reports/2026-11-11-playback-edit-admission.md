@@ -34,7 +34,9 @@
 cargo build -p float-plugin-sandbox --bin float-plugin-host -p float-self-clap
 export FLOAT_PLUGIN_HOST="$PWD/target/debug/float-plugin-host"
 export FLOAT_SELF_CLAP_PATH="$PWD/target/debug/libfloat_self_clap.dylib"
-cargo test -p float-engine --lib --test metadata_edits --test edit_during_playback
+cargo test -p float-engine --lib --test edit_during_playback
+# metadata_edits は結合テストのスイート engine_integration に統合した
+cargo test -p float-engine --test engine_integration metadata_edits::
 cargo clippy -p float-engine --all-targets -- -D warnings
 cargo fmt -p float-engine -- --check
 (cd apps/desktop && node_modules/.bin/vitest run src/App.destructiveBatch.test.tsx src/transportToggleClient.test.ts)
