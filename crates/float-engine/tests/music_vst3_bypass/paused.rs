@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use super::*;
 
 #[cfg(all(unix, feature = "test-activation-publisher"))]

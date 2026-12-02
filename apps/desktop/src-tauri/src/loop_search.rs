@@ -3489,8 +3489,8 @@ mod tests {
         crate::sound_embedding::SoundEmbedding {
             space_profile: "float-sound-search-v1".to_owned(),
             vector,
-            model_id: "google/embeddinggemma-2".to_owned(),
-            revision: "914f7f89142e33e77833254d9c9b90c3cef7303b".to_owned(),
+            model_id: crate::sound_embedding::DEFAULT_MODEL_ID.to_owned(),
+            revision: crate::sound_embedding::DEFAULT_REVISION.to_owned(),
             dimensions: 768,
             normalization: "l2".to_owned(),
             prompt: None,
