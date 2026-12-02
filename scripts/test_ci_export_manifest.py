@@ -1,7 +1,9 @@
 """Keep the Windows/macOS platform contracts in the local runner after leaving Actions."""
 
+import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import unittest
 
@@ -9,9 +11,30 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/local_platform_checks.sh"
 
 
+def _find_bash():
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            try:
+                exec_path = subprocess.check_output(
+                    [git, "--exec-path"], text=True, timeout=5
+                ).strip()
+                git_root = Path(exec_path).parents[2]
+                candidate = git_root / "bin" / "bash.exe"
+                if candidate.is_file():
+                    return str(candidate)
+            except (OSError, IndexError, subprocess.SubprocessError):
+                pass
+        program_files_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+        if program_files_bash.is_file():
+            return str(program_files_bash)
+    return "bash"
+
+
 class LocalPlatformChecksTests(unittest.TestCase):
     def dry_run(self, *args):
-        return subprocess.run(["bash", str(SCRIPT), "--dry-run", *args], cwd=ROOT,
+        script_arg = SCRIPT.relative_to(ROOT).as_posix()
+        return subprocess.run([_find_bash(), script_arg, "--dry-run", *args], cwd=ROOT,
                               capture_output=True, text=True, timeout=30, check=True).stdout
 
     def test_windows_executes_export_manifest_and_native_regressions(self):
