@@ -499,7 +499,7 @@ fn worker_binary_from_target_dir() -> PathBuf {
     if path.ends_with("deps") {
         path.pop();
     }
-    path.join("ml-worker")
+    path.join(format!("ml-worker{}", std::env::consts::EXE_SUFFIX))
 }
 
 #[test]

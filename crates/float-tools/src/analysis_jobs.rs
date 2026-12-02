@@ -346,9 +346,7 @@ impl AnalysisJobStore {
             .write_all(&bytes)
             .and_then(|()| temporary.as_file().sync_all())
             .map_err(|_| persistence_unavailable())?;
-        temporary
-            .persist(&destination)
-            .map_err(|_| persistence_unavailable())?;
+        persist_record_file(temporary, &destination)?;
         sync_directory(&directory)?;
         Ok(())
     }
@@ -430,8 +428,7 @@ impl AnalysisJobStore {
                     )
                 })?;
             if let Some(directory) = &self.project_dir {
-                fs::remove_file(directory.join(STORAGE_DIR).join(format!("{oldest}.json")))
-                    .map_err(|_| persistence_unavailable())?;
+                remove_record_file(&directory.join(STORAGE_DIR).join(format!("{oldest}.json")))?;
                 sync_directory(&directory.join(STORAGE_DIR))?;
             }
             state.records.remove(&oldest);
@@ -627,6 +624,59 @@ fn ensure_directory(path: &std::path::Path) -> ToolResult<()> {
         }
         Err(_) => Err(persistence_unavailable()),
     }
+}
+
+fn is_transient_windows_file_lock(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(error.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn persist_record_file(
+    mut temporary: tempfile::NamedTempFile,
+    destination: &std::path::Path,
+) -> ToolResult<()> {
+    const MAX_ATTEMPTS: usize = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        match temporary.persist(destination) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if is_transient_windows_file_lock(&err.error)
+                    && !destination.is_dir()
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                temporary = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
+            }
+            Err(_) => return Err(persistence_unavailable()),
+        }
+    }
+    Err(persistence_unavailable())
+}
+
+fn remove_record_file(path: &std::path::Path) -> ToolResult<()> {
+    const MAX_ATTEMPTS: usize = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if is_transient_windows_file_lock(&err)
+                    && !path.is_dir()
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
+            }
+            Err(_) => return Err(persistence_unavailable()),
+        }
+    }
+    Err(persistence_unavailable())
 }
 
 fn sync_directory(path: &std::path::Path) -> ToolResult<()> {

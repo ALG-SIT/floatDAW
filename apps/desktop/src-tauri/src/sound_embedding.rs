@@ -24,13 +24,13 @@ const SPACE_PROFILE: &str = "float-sound-search-v1";
 // candle runs the safetensors checkpoint (Metal on macOS). Windows runs the ONNX export of the
 // same model on DirectML, because candle has no GPU path there.
 #[cfg(not(windows))]
-const DEFAULT_MODEL_ID: &str = "google/embeddinggemma-2";
+pub(crate) const DEFAULT_MODEL_ID: &str = "google/embeddinggemma-2";
 #[cfg(not(windows))]
-const DEFAULT_REVISION: &str = "914f7f89142e33e77833254d9c9b90c3cef7303b";
+pub(crate) const DEFAULT_REVISION: &str = "914f7f89142e33e77833254d9c9b90c3cef7303b";
 #[cfg(windows)]
-const DEFAULT_MODEL_ID: &str = "onnx-community/embeddinggemma-2-ONNX";
+pub(crate) const DEFAULT_MODEL_ID: &str = "onnx-community/embeddinggemma-2-ONNX";
 #[cfg(windows)]
-const DEFAULT_REVISION: &str = "daa72c51243991dfcaf9f9137d2c573d8f7790c0";
+pub(crate) const DEFAULT_REVISION: &str = "daa72c51243991dfcaf9f9137d2c573d8f7790c0";
 /// The model (about 2.3 GB in f32 without the vision tower) is dropped after this
 /// long without a request, so an idle DAW does not keep it resident.
 const IDLE_UNLOAD: Duration = Duration::from_secs(120);

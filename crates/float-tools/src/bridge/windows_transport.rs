@@ -142,10 +142,12 @@ fn run(
             }
         };
         let active_clients = Arc::new(AtomicUsize::new(0));
-        loop {
+        let mut clients = tokio::task::JoinSet::new();
+        'accept: loop {
+            while clients.try_join_next().is_some() {}
             let connected = tokio::select! {
                 // A change or a dropped sender both mean the bridge is shutting down.
-                _ = shutdown.changed() => return,
+                _ = shutdown.changed() => break 'accept,
                 result = server.connect() => result,
             };
             // Listen again before serving, so a following client never sees a missing pipe.
@@ -157,7 +159,7 @@ fn run(
                     Ok(next) => break next,
                     Err(_) => {
                         tokio::select! {
-                            _ = shutdown.changed() => return,
+                            _ = shutdown.changed() => break 'accept,
                             () = tokio::time::sleep(Duration::from_millis(20)) => {}
                         }
                     }
@@ -173,11 +175,14 @@ fn run(
             }
             let guard = ActiveClient(Arc::clone(&active_clients));
             let context = context.clone();
-            tokio::spawn(async move {
+            clients.spawn(async move {
                 handle_client(client, context).await;
                 drop(guard);
             });
         }
+        drop(server);
+        clients.abort_all();
+        while clients.join_next().await.is_some() {}
     });
     // Do not wait for a request that is blocked on the engine service during shutdown.
     runtime.shutdown_background();
