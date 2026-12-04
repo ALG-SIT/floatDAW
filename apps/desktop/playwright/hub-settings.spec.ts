@@ -87,6 +87,49 @@ test("settings search finds rows by description and opens their page", async ({ 
   await expect(dialog.locator("#settings-language")).toHaveCount(0);
 });
 
+test("settings theme segmented buttons stay on a single line in Japanese", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await startHub(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true }).locator("#settings-language").selectOption("ja");
+  const dialog = page.getByRole("dialog", { name: "設定", exact: true });
+  const segments = dialog.locator("#settings-theme");
+  const buttons = segments.getByRole("button");
+  await expect(buttons).toHaveCount(3);
+  await expect(buttons.nth(0)).toHaveText("ライト");
+  await expect(buttons.nth(1)).toHaveText("ダーク");
+  await expect(buttons.nth(2)).toHaveText("システムに合わせる");
+
+  const metrics = await segments.evaluate(group => {
+    const groupRect = group.getBoundingClientRect();
+    const rowRect = group.closest(".settings-row")!.getBoundingClientRect();
+    return {
+      groupRight: groupRect.right,
+      rowRight: rowRect.right,
+      buttons: Array.from(group.querySelectorAll("button")).map(button => {
+        const range = document.createRange();
+        range.selectNodeContents(button);
+        const textRects = Array.from(range.getClientRects()).filter(rect => rect.width > 0 && rect.height > 0);
+        const buttonRect = button.getBoundingClientRect();
+        return {
+          text: button.textContent,
+          lineCount: new Set(textRects.map(rect => Math.round(rect.top))).size,
+          top: Math.round(buttonRect.top),
+          height: Math.round(buttonRect.height),
+          overflowX: button.scrollWidth > button.clientWidth + 1,
+        };
+      }),
+    };
+  });
+
+  expect(metrics.groupRight).toBeLessThanOrEqual(metrics.rowRight + 1);
+  expect(new Set(metrics.buttons.map(button => button.top)).size).toBe(1);
+  for (const button of metrics.buttons) {
+    expect(button.lineCount, `${button.text} should stay on a single line`).toBe(1);
+    expect(button.overflowX, `${button.text} should not clip horizontally`).toBe(false);
+  }
+});
+
 // Optional fixed-size evidence capture; test fixture paths are never opened.
 const evidence = process.env.FLOAT_HUB_EVIDENCE;
 if (evidence) {

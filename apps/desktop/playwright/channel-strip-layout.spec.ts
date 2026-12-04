@@ -402,3 +402,25 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
     });
   }
 }
+
+test("Mixer channel strips keep a constant width regardless of track count", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const measuredWidths: number[][] = [];
+  for (const trackCount of [1, 4, 10]) {
+    const tracks = [
+      ...Array.from({ length: trackCount }, (_, index) => makeTrack(`t-${index}`, `Track ${index + 1}`, 0)),
+      makeTrack("master", "Master", 0, "master"),
+    ];
+    await installTauriFixture(page, { tracks });
+    await page.goto("/");
+    await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+    const cards = page.locator(".mixer-strips .channel-strip");
+    await expect(cards).toHaveCount(trackCount + 1);
+    const widths = await cards.evaluateAll(nodes => nodes.map(node => Math.round(node.getBoundingClientRect().width)));
+    expect(new Set(widths).size, `trackCount=${trackCount}: ${JSON.stringify(widths)}`).toBe(1);
+    measuredWidths.push(widths);
+  }
+  expect(measuredWidths[0][0]).toBe(140);
+  expect(measuredWidths[1][0]).toBe(measuredWidths[0][0]);
+  expect(measuredWidths[2][0]).toBe(measuredWidths[0][0]);
+});

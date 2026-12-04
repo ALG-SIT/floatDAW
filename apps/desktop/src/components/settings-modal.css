@@ -38,8 +38,8 @@
 .settings-row-control { flex: 0 1 auto; min-width: 0; max-width: 58%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; overflow-wrap: anywhere; }
 .settings-row-control select { width: auto; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
 .settings-row-control button { white-space: normal; }
-.settings-segments { display: flex; width: 220px; max-width: 100%; padding: 2px; background: var(--surface-3); border-radius: 8px; }
-.settings-segments button { flex: 1 1 auto; font-size: 12px; border: 0; border-radius: 6px; min-height: 25px; padding: 4px 9px; color: var(--text-secondary); background: transparent; }
+.settings-segments { display: flex; flex-wrap: wrap; width: auto; max-width: 100%; padding: 2px; background: var(--surface-3); border-radius: 8px; }
+.settings-segments button { flex: 0 0 auto; white-space: nowrap; overflow-wrap: normal; font-size: 12px; border: 0; border-radius: 6px; min-height: 25px; padding: 4px 10px; color: var(--text-secondary); background: transparent; }
 .settings-segments button[aria-pressed="true"], .settings-segments button[aria-pressed="true"]:hover { background: var(--accent-soft); color: var(--selected-fg); }
 .settings-content .settings-actual { color: var(--text-secondary); font-size: 12px; }
 .settings-feedback > :empty { display: none; }
