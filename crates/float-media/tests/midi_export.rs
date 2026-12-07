@@ -1,3 +1,5 @@
+//! Integration tests for MIDI arrangement export and atomic publication.
+
 use float_core::{
     BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db, EffectInstance,
     InstanceId, LoopRegion, MeterMap, MeterSegment, MidiClipContent, MidiEvent, MidiEventKind,
