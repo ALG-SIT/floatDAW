@@ -14,7 +14,7 @@ const track = (id: string, name: string, mute: boolean): TrackDetail => ({
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 const tracks = [track("a", "Piano", false), track("b", "Bass", true), { ...track("c", "Audio", false), kind: "audio" as const }];
-const show = () => act(async () => root.render(<MidiExportDialog tracks={tracks} trackColors={{}} onClose={() => undefined} />));
+const show = (visibleTracks = tracks) => act(async () => root.render(<MidiExportDialog tracks={visibleTracks} trackColors={{}} onClose={() => undefined} />));
 const button = (label: string) => Array.from(host.querySelectorAll("button")).find(item => item.textContent === label)!;
 const send = () => act(async () => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
 
@@ -54,6 +54,17 @@ describe("MIDI export dialog", () => {
     expect(mockInvoke).toHaveBeenLastCalledWith("export_midi", {
       outputPath: "/scratch/song.mid", trackIds: ["a", "b"], rangeKind: "all", includeMuted: true, overwrite: true,
     });
+  });
+
+  it("adds new unmuted tracks without reselecting existing choices or selecting new muted tracks", async () => {
+    const checkbox = (name: string) => host.querySelector<HTMLInputElement>(`[aria-label="${name}"]`)!;
+    await show();
+    await act(async () => checkbox("Piano").click());
+    await show([...tracks, track("d", "Keys", false), track("e", "Muted Keys", true)]);
+    expect(checkbox("Piano").checked).toBe(false);
+    expect(checkbox("Keys").checked).toBe(true);
+    await act(async () => host.querySelector<HTMLInputElement>('[role="switch"]')!.click());
+    expect(checkbox("Muted Keys").checked).toBe(false);
   });
 
   it("asks once inline before replacing a manually entered path", async () => {

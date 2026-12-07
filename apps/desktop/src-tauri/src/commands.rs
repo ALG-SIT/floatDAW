@@ -4211,6 +4211,7 @@ mod tests {
         let media_uuid = Uuid::new_v4();
 
         let proj_state = DesktopStateView {
+            project_id: float_core::ProjectId::from_uuid(Uuid::from_u128(1)),
             project_path: std::path::PathBuf::from("/test/project"),
             load_notice: None,
             revision: 0,

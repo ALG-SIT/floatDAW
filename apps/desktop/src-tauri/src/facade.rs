@@ -469,6 +469,8 @@ pub struct PriorHistoryEntryView {
 /// Immutable state returned to the single React webview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopStateView {
+    /// Stable identity of the open project, independent of its document path.
+    pub project_id: float_core::ProjectId,
     /// Active directory-form project.
     pub project_path: PathBuf,
     /// Caller-visible load fallback or startup decision.
@@ -1406,6 +1408,7 @@ impl DesktopFacade {
             save_status.has_unsaved_changes |= saved.as_ref() != Some(&current);
         }
         Ok(DesktopStateView {
+            project_id: snapshot.project().meta().project_id(),
             project_path: self.document_path().to_path_buf(),
             load_notice: if snapshot.instrument_conflicts().is_empty() {
                 self.load_notice.clone()

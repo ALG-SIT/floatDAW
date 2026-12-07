@@ -1751,6 +1751,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   useEffect(() => { setEffectBrowser(previous => previous && previous.trackId !== selectedTrackId ? null : previous); }, [selectedTrackId]);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [showMidiExportDialog, setShowMidiExportDialog] = useState(false);
+  const canOpenMidiExport = ui.project !== null && !ui.busy;
+  const openMidiExport = () => { if (canOpenMidiExport) setShowMidiExportDialog(true); };
+  useEffect(() => { if (!ui.project) setShowMidiExportDialog(false); }, [ui.project]);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
     target_hz: 48000,
@@ -4183,7 +4186,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     ...(projectIsDirectory ? [paletteItem("app", "cmd.convertToSingleFile", "save", () => void convertToSingleFile())] : []),
     paletteItem("app", "app.saveAsTemplate", "template", () => setShowSaveTemplate(true)),
     paletteItem("app", "transport.exportWav", "exportFile", () => setShowExportDialog(true)),
-    paletteItem("app", "midiExport.menu", "exportFile", () => setShowMidiExportDialog(true)),
+    paletteItem("app", "midiExport.menu", "exportFile", openMidiExport, { disabled: !canOpenMidiExport }),
     paletteItem("app", "app.settings", "settings", () => void openSettings(), { shortcut: shortcutHint("settings") }),
     paletteItem("partner", "cmd.askPartnerAboutSelection", "partner", () => revealContextPanel("partner")),
   ];
@@ -4201,7 +4204,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "project.save": () => { if (!ui.busy) void saveProject(); },
     "project.save_template": () => { if (!ui.busy && !isSaving) setShowSaveTemplate(true); },
     "transport.export": () => { if (!ui.busy) setShowExportDialog(true); },
-    "project.export_midi": () => setShowMidiExportDialog(true),
+    "project.export_midi": openMidiExport,
     "edit.undo": () => { if (!ui.busy && ui.project?.can_undo) void run(() => invokeHistoryMove("undo")); },
     "edit.redo": () => { if (!ui.busy && ui.project?.can_redo) void run(() => invokeHistoryMove("redo")); },
     "transport.play": () => { if (!ui.busy) void controlTransport(transport?.playing ? "stop" : "play"); },
@@ -5278,7 +5281,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         escapeLabel="ESC"
         onClose={() => setPaletteOpen(false)}
       />}
-      {showMidiExportDialog && <MidiExportDialog tracks={tracks} trackColors={trackColors} onClose={() => setShowMidiExportDialog(false)} />}
+      {showMidiExportDialog && <MidiExportDialog key={ui.project.project_id ?? ui.project.project_path} tracks={tracks} trackColors={trackColors} onClose={() => setShowMidiExportDialog(false)} />}
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
           <div ref={exportFocus.dialogRef} onKeyDown={exportFocus.onKeyDown} tabIndex={-1} className="export-dialog-content export-audio-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>

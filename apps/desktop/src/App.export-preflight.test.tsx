@@ -29,7 +29,7 @@ beforeEach(async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   HTMLElement.prototype.scrollIntoView = vi.fn();
   project = {
-    project_path: "/test/usability.floatproj", revision: 0, load_notice: null, has_unsaved_changes: false,
+    project_id: "first", project_path: "/test/usability.floatproj", revision: 0, load_notice: null, has_unsaved_changes: false,
     sample_rate: 48000, tempo_bpm: 120, tempo_changes: [], meter_segments: [], tracks: [track("A"), track("B")],
     sends: [], markers: [], history: [], prior_history: [], prior_history_truncated: false, can_undo: false, can_redo: false,
     transport: { playing: false, position_sample: 0, musical: { bar: 1, beat: 1, tick: 0 }, loop_enabled: false, loop_start: 0, loop_end: 0, metronome_enabled: false, metronome_volume: 0.7 },
@@ -55,6 +55,73 @@ beforeEach(async () => {
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+const nativeMenu = (payload: string) => act(async () => {
+  const handlers = listeners.get("float://native-menu-action");
+  expect(handlers?.length).toBeGreaterThan(0);
+  handlers?.forEach(handler => handler({ payload }));
+});
+const midiDialog = () => host.querySelector(".midi-export-dialog");
+const trackCheckbox = (name: string) => midiDialog()?.querySelector<HTMLInputElement>(`[aria-label="${name}"]`);
+
+it("does not queue the native MIDI export command while waiting for a project", async () => {
+  const invokeProject = vi.mocked(invoke).getMockImplementation()!;
+  let receiveProject: (value: DesktopState) => void = () => { throw new Error("No state request"); };
+  vi.mocked(invoke).mockImplementation((command, args) => command === "query_state"
+    ? new Promise(resolve => { receiveProject = resolve; }) : invokeProject(command, args));
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+  expect(host.querySelector("main.loading")).not.toBeNull();
+  await nativeMenu("project.export_midi");
+  await act(async () => receiveProject(project));
+  expect(host.querySelector("main.loading")).toBeNull();
+  expect(midiDialog()).toBeNull();
+  await nativeMenu("project.export_midi");
+  expect(midiDialog()).not.toBeNull();
+});
+
+async function makeAppBusy() {
+  const baseline = vi.mocked(invoke).getMockImplementation()!;
+  let resolveOperation: (value: null) => void = () => { throw new Error("No operation pending"); };
+  vi.mocked(invoke).mockImplementation((command, args) => command === "return_to_startup_hub"
+    ? new Promise(resolve => { resolveOperation = resolve; }) : baseline(command, args));
+  await nativeMenu("project.return_to_hub");
+  return () => act(async () => resolveOperation(null));
+}
+
+it("ignores native MIDI export during a pending project operation", async () => {
+  const finish = await makeAppBusy();
+  try {
+    await nativeMenu("project.export_midi");
+    expect(midiDialog()).toBeNull();
+  } finally { await finish(); }
+  await nativeMenu("project.export_midi");
+  expect(midiDialog()).not.toBeNull();
+});
+
+it("disables MIDI export in the palette during a pending project operation", async () => {
+  const finish = await makeAppBusy();
+  try {
+    await act(async () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "Commands")!.click());
+    const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(b => b.textContent?.includes("Export MIDI"))!;
+    expect(option.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => option.click());
+    expect(midiDialog()).toBeNull();
+  } finally { await finish(); }
+});
+
+it("resets MIDI export selection when a different project ID replaces the same path", async () => {
+  await nativeMenu("project.export_midi");
+  await act(async () => trackCheckbox("A")!.click());
+  expect(trackCheckbox("A")?.checked).toBe(false);
+  project = { ...project, project_id: "second", revision: 1 };
+  // State refresh occurs through the real App query_state path.
+  const handlers = listeners.get("float://event")!;
+  await act(async () => handlers.forEach(handler => handler({ payload: { type: "revision", revision: 1 } })));
+  expect(calls.filter(call => call.command === "query_state")).toHaveLength(2);
+  expect(trackCheckbox("A")?.checked).toBe(true);
+});
 
 const change = async (selector: string, value: string) => {
   const input = host.querySelector<HTMLInputElement | HTMLSelectElement>(selector)!;

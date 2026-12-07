@@ -20,6 +20,13 @@ export function MidiExportDialog({ tracks, trackColors, onClose }: {
       ? clip.content.value.notes.filter(note => note.len > 0 && note.velocity > 0).length : 0), 0),
   })), [tracks]);
   const [selected, setSelected] = useState(() => new Set(midiTracks.map(track => track.track_id)));
+  const [previousMidiTracks, setPreviousMidiTracks] = useState(midiTracks);
+  if (previousMidiTracks !== midiTracks) {
+    setPreviousMidiTracks(midiTracks);
+    const previousIds = new Set(previousMidiTracks.map(track => track.track_id));
+    setSelected(new Set(midiTracks.filter(track => previousIds.has(track.track_id)
+      ? selected.has(track.track_id) : !track.mute).map(track => track.track_id)));
+  }
   const [outputPath, setOutputPath] = useState("");
   const [pickerPath, setPickerPath] = useState<string | null>(null);
   const [rangeKind, setRangeKind] = useState<MidiExportArgs["rangeKind"]>("all");

@@ -511,6 +511,8 @@ export interface MeterSegment {
 export interface TrackGroup { bus: string; members: string[]; collapsed: boolean }
 
 export interface DesktopState {
+  /** Stable identity; older backends only expose the document path. */
+  project_id?: string;
   project_path: string;
   load_notice: string | null;
   revision: number;
