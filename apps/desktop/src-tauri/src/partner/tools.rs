@@ -441,6 +441,9 @@ mod tests {
         assert!(!allowed_in_draft_mode("compare_preview"));
         assert!(!allowed_in_draft_mode("start_recording"));
         assert!(!allowed_in_draft_mode("export_audio"));
+        assert!(!allowed_in_draft_mode("export_midi"));
+        assert!(!is_read_only("export_midi"));
+        assert!(visible_shared_tool("export_midi"));
         assert!(!allowed_in_draft_mode("load_factory_instrument"));
         assert!(allowed_in_draft_mode("search_plugin_sounds"));
         assert!(allowed_in_draft_mode("get_plugin_sound"));

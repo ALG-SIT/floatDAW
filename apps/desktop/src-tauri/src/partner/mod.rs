@@ -892,7 +892,8 @@ impl Run<'_> {
 4. Use measure_mix when you need a measurement to diagnose or choose an edit. Do not survey unchanged tracks for a simple parameter adjustment: the harness automatically checks the whole mix and every changed track after finish. Measurements are facts about the rendered signal; do not claim you listened, and keep hypotheses (for example masking) separate from measured facts.\n\
 On a vision-capable model, discover render_visual with find_tools for an overview of the mix or arrangement; use the numeric summary for measurements.\n\
 5. Call finish with a short reply in the user's language. Use outcome no_change only when the router's conditional guard is true; the harness checks it against the current project. Otherwise use outcome complete. The harness verifies edits; if it reports a problem, fix it or explain it.\n\
-If information that blocks the work is missing, call ask_user. Use find_tools for anything the visible tools do not cover (automation, tempo, clips, recording, raw commands).\n\n\
+If information that blocks the work is missing, call ask_user. Use find_tools for anything the visible tools do not cover (automation, tempo, clips, recording, raw commands).\n\
+For a requested MIDI file, find export_midi in Direct mode. It writes the committed arrangement to a new .mid path without overwriting; if the path exists, ask for another destination.\n\n\
 ## Edits\n{mode}\n\n\
 ## Route constraints\n{route_capability}\n{audio_analysis_policy}\n\n\
 ## Note notation (read_notes, write_notes, create_midi_part)\n\

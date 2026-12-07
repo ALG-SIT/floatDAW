@@ -350,6 +350,7 @@ pub const METHODS: &[&str] = &[
     "revoke_http_grant",
     "set_metronome",
     "export_audio",
+    "export_midi",
     "cancel_export",
     "consolidate_clips",
     "recording_inputs",
@@ -536,6 +537,13 @@ fn method_params() -> Value {
         "get_plugin_catalog":[], "start_plugin_scan":[],
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     });
+    params["export_midi"] = json!([
+        "output_path",
+        "track_ids?",
+        "include_muted?",
+        "range_kind?",
+        "overwrite?"
+    ]);
     params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
     params["set_plugin_editor_enabled"] = json!(["instance_id", "enabled", "base_revision"]);
     params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
@@ -1175,6 +1183,19 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "export_audio" => {
             facade.export_audio(ctx.progress_sink(), param(params, "config")?)?;
             ok(Value::Null)
+        }
+        "export_midi" => {
+            let args = float_media::MidiExportArgs {
+                output_path: param(params, "output_path")?,
+                track_ids: param_opt(params, "track_ids")?,
+                include_muted: param_opt(params, "include_muted")?.unwrap_or(false),
+                range_kind: param_opt(params, "range_kind")?.unwrap_or_default(),
+            };
+            let overwrite = param_opt(params, "overwrite")?.unwrap_or(false);
+            ok(facade.export_midi(&args, overwrite).map_err(|error| match error {
+                crate::facade::DesktopError::Tool(tool) => RpcError::from_tool(tool),
+                other => RpcError::new(other.to_string()),
+            })?)
         }
         "cancel_export" => ok(facade.cancel_export()?),
         "consolidate_clips" => ok(facade.consolidate_clips(param(params, "clip_ids")?)?),

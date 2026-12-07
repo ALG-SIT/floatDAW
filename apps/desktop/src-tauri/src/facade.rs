@@ -4410,6 +4410,32 @@ impl DesktopFacade {
         Ok(())
     }
 
+    /// Exports MIDI from the current committed snapshot without advancing its revision.
+    pub fn export_midi(
+        &self,
+        args: &float_media::MidiExportArgs,
+        overwrite: bool,
+    ) -> Result<float_media::MidiExportResult, DesktopError> {
+        let (project, revision) = self.project_snapshot()?;
+        // ProjectMeta has no display name. Use the user-facing document, not the working copy.
+        let name = self
+            .document_path()
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("Float DAW");
+        float_media::export_midi(&project, name, revision, args, overwrite).map_err(|error| {
+            use float_media::MidiExportError;
+            let code = match error {
+                MidiExportError::Write => float_tools::ToolErrorCode::PersistenceFailed,
+                _ => float_tools::ToolErrorCode::Validation,
+            };
+            let reason = error.to_string();
+            ToolError::new(code, &reason)
+                .with_detail("reason", reason)
+                .into()
+        })
+    }
+
     /// Spawns a background thread to export mixed-down or stemmed audio.
     pub fn export_audio<S: EventSink>(
         &self,

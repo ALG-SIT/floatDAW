@@ -1825,6 +1825,30 @@ pub async fn export_audio(
 }
 
 #[tauri::command]
+pub async fn export_midi(
+    state: State<'_, Arc<DesktopRuntime>>,
+    output_path: std::path::PathBuf,
+    track_ids: Option<Vec<float_core::TrackId>>,
+    include_muted: Option<bool>,
+    range_kind: Option<float_media::MidiExportRangeKind>,
+    overwrite: Option<bool>,
+) -> Result<float_media::MidiExportResult, String> {
+    let facade = state.facade.clone();
+    run_service_call("export_midi", move || {
+        let args = float_media::MidiExportArgs {
+            output_path,
+            track_ids,
+            include_muted: include_muted.unwrap_or(false),
+            range_kind: range_kind.unwrap_or_default(),
+        };
+        facade
+            .export_midi(&args, overwrite.unwrap_or(false))
+            .map_err(error_string)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn cancel_export(state: State<'_, Arc<DesktopRuntime>>) -> Result<bool, String> {
     let facade = state.facade.clone();
     run_service_call("cancel_export", move || {
