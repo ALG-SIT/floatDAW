@@ -15,6 +15,9 @@ describe("MIDI export selection", () => {
     expect(buildMidiExportArgs(tracks, new Set(["a", "b"]), { ...options, includeMuted: true }).trackIds).toEqual(["a", "b"]);
     expect(buildMidiExportArgs(tracks, new Set(), options).trackIds).toEqual([]);
   });
+  it("explains that an unsupported destination needs the save dialog", () => {
+    expect(midiExportErrorKey("output_location_unsupported")).toBe("midiExport.unsupportedLocation");
+  });
   it("exposes only known error codes to localization", () => {
     expect(midiExportErrorKey(new Error("output_exists"))).toBe("midiExport.exists");
     expect(midiExportErrorKey("/private/path: output_exists")).toBe("midiExport.failed");

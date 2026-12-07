@@ -2064,4 +2064,5 @@ export const tr: Record<MessageKey, string> = {
   "midiExport.invalidPath": ".mid veya .midi ile biten bir dosya adı seçin.",
   "midiExport.encodingFailed": "Bu düzenleme MIDI biçiminin sınırlarını aşıyor.",
   "midiExport.failed": "MIDI dosyası yazılamadı. Hedefi kontrol edip yeniden deneyin.",
+  "midiExport.unsupportedLocation": "Bu konuma doğrudan dışa aktaramazsınız. Dosyayı nereye kaydedeceğinizi seçmek için “Gözden geçir…” seçeneğini kullanın.",
 };

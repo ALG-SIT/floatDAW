@@ -2063,4 +2063,5 @@ export const vi: Record<MessageKey, string> = {
   "midiExport.invalidPath": "Chọn tên tệp có đuôi .mid hoặc .midi.",
   "midiExport.encodingFailed": "Bản phối vượt quá giới hạn của định dạng MIDI.",
   "midiExport.failed": "Không thể ghi tệp MIDI. Hãy kiểm tra nơi lưu rồi thử lại.",
+  "midiExport.unsupportedLocation": "Không thể xuất trực tiếp đến vị trí này. Hãy dùng “Duyệt…” để chọn nơi lưu tệp.",
 };

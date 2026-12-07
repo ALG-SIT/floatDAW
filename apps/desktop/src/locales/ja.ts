@@ -2102,4 +2102,5 @@ export const ja: Record<MessageKey, string> = {
   "midiExport.invalidPath": "拡張子が .mid または .midi の保存先を選んでください。",
   "midiExport.encodingFailed": "このアレンジはMIDIファイル形式の上限を超えています。",
   "midiExport.failed": "MIDIファイルを書き込めませんでした。保存先を確認して再試行してください。",
+  "midiExport.unsupportedLocation": "この場所には直接書き出せません。「参照...」から保存先を選んでください。",
 };

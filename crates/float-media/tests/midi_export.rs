@@ -363,6 +363,30 @@ fn invalid_tracks_and_empty_results_do_not_create_files() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn exported_midi_uses_normal_unix_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = fixture(vec![track(1, 0, false, false, false)]);
+    let dir = tempfile::tempdir().unwrap();
+    let ordinary = std::fs::File::create(dir.path().join("ordinary")).unwrap();
+    let expected = ordinary.metadata().unwrap().permissions().mode() & 0o777;
+    for (name, overwrite) in [("new.mid", false), ("replace.mid", true)] {
+        let args = args(&dir.path().join(name));
+        export_midi(&project, "Song", ProjectRevision::ZERO, &args, overwrite).unwrap();
+        let actual = std::fs::metadata(&args.output_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            actual, expected,
+            "mode {actual:o} instead of {expected:o} for {name}"
+        );
+    }
+}
+
 #[test]
 fn no_clobber_preserves_bytes_and_cleans_staging() {
     let project = fixture(vec![track(1, 0, false, false, false)]);

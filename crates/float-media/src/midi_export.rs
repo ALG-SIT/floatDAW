@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use float_core::{
@@ -115,6 +115,9 @@ pub enum MidiExportError {
     /// Publishing without overwrite found an existing destination.
     #[error("output_exists")]
     OutputExists,
+    /// The destination cannot atomically publish a file without replacement.
+    #[error("output_location_unsupported")]
+    OutputLocationUnsupported,
     /// The arrangement cannot be encoded within SMF limits.
     #[error("midi_encoding_failed")]
     Encoding,
@@ -387,24 +390,24 @@ pub fn export_midi(
     let path =
         std::path::absolute(&args.output_path).map_err(|_| MidiExportError::InvalidOutputPath)?;
     let parent = path.parent().ok_or(MidiExportError::InvalidOutputPath)?;
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Match an ordinary exported file: 0666 filtered by the caller's umask.
+        open_options.mode(0o666);
+    }
     let mut temp = tempfile::Builder::new()
         .prefix(".float-midi-")
-        .tempfile_in(parent)
+        .make_in(parent, |path| open_options.open(path))
         .map_err(|_| MidiExportError::Write)?;
     temp.write_all(&bytes)
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|_| MidiExportError::Write)?;
-    if overwrite {
-        temp.persist(&path).map_err(|_| MidiExportError::Write)?;
-    } else {
-        let temp = temp.into_temp_path();
-        let created =
-            publish_if_absent_with(&temp, &path, false, |from, to| std::fs::hard_link(from, to))
-                .map_err(|_| MidiExportError::Write)?;
-        if !created {
-            return Err(MidiExportError::OutputExists);
-        }
-    }
+    publish_midi_file(temp, &path, overwrite, |from, to| {
+        std::fs::hard_link(from, to)
+    })?;
     Ok(MidiExportResult {
         path,
         revision: revision.get(),
@@ -419,6 +422,29 @@ pub fn export_midi(
         bytes: bytes.len(),
         blake3: blake3::hash(&bytes).to_hex().to_string(),
     })
+}
+
+fn publish_midi_file(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    overwrite: bool,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), MidiExportError> {
+    if overwrite {
+        temp.persist(path).map_err(|_| MidiExportError::Write)?;
+        return Ok(());
+    }
+    let temp = temp.into_temp_path();
+    match publish_if_absent_with(&temp, path, false, link) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(MidiExportError::OutputExists),
+        Err(crate::MediaError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            Err(MidiExportError::OutputLocationUnsupported)
+        }
+        Err(_) => Err(MidiExportError::Write),
+    }
 }
 
 // Same expression kinds as playback chase, but only values present in the source.
@@ -466,5 +492,30 @@ fn midi_key(tonic: u8, mode: ScaleMode) -> Option<(i8, bool)> {
             Some((MAJOR_FIFTHS[(usize::from(tonic) + 3) % 12], true))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_hard_links_fail_closed_without_replacing_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("song.mid");
+        std::fs::write(&destination, b"existing").unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        temp.as_file().write_all(b"new").unwrap();
+
+        let result = publish_midi_file(temp, &destination, false, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        });
+
+        assert!(matches!(
+            result,
+            Err(MidiExportError::OutputLocationUnsupported)
+        ));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -2064,4 +2064,5 @@ export const pt: Record<MessageKey, string> = {
   "midiExport.invalidPath": "Escolha um nome de arquivo terminado em .mid ou .midi.",
   "midiExport.encodingFailed": "Este arranjo ultrapassa os limites do formato MIDI.",
   "midiExport.failed": "Não foi possível gravar o arquivo MIDI. Verifique o destino e tente novamente.",
+  "midiExport.unsupportedLocation": "Não é possível exportar diretamente para este local. Use «Procurar…» para escolher onde salvar o arquivo.",
 };

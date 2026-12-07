@@ -17,6 +17,7 @@ export function midiExportErrorKey(error: unknown) {
   const code = error instanceof Error ? error.message : error;
   switch (code) {
     case "output_exists": return "midiExport.exists";
+    case "output_location_unsupported": return "midiExport.unsupportedLocation";
     case "nothing_to_export": return "midiExport.noNotes";
     case "invalid_track_ids": return "midiExport.invalidTracks";
     case "invalid_midi_range": return "midiExport.invalidRange";

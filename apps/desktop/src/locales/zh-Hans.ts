@@ -2064,4 +2064,5 @@ export const zhHans: Record<MessageKey, string> = {
   "midiExport.invalidPath": "请选择以 .mid 或 .midi 结尾的文件名。",
   "midiExport.encodingFailed": "此编曲超出了 MIDI 文件格式的限制。",
   "midiExport.failed": "无法写入 MIDI 文件。请检查保存位置后重试。",
+  "midiExport.unsupportedLocation": "无法直接导出到此位置。请使用“浏览…”选择保存位置。",
 };

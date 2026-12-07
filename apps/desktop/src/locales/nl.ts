@@ -2063,4 +2063,5 @@ export const nl: Record<MessageKey, string> = {
   "midiExport.invalidPath": "Kies een bestandsnaam die eindigt op .mid of .midi.",
   "midiExport.encodingFailed": "Dit arrangement overschrijdt de grenzen van het MIDI-formaat.",
   "midiExport.failed": "Het MIDI-bestand kon niet worden geschreven. Controleer de locatie en probeer het opnieuw.",
+  "midiExport.unsupportedLocation": "Je kunt niet rechtstreeks naar deze locatie exporteren. Kies via ‘Bladeren…’ waar je het bestand wilt opslaan.",
 };

@@ -373,6 +373,7 @@ fn public_error(error: &float_tools::ToolError) -> Value {
         | "invalid_midi_output_path"
         | "nothing_to_export"
         | "output_exists"
+        | "output_location_unsupported"
         | "midi_encoding_failed"
         | "midi_write_failed"),
     ) = error.details().get("reason").and_then(Value::as_str)
@@ -1429,6 +1430,19 @@ mod tests {
         assert_eq!(result["details"]["history_entry_id"], 7);
         assert!(!result.to_string().contains("/private"));
     }
+    #[test]
+    fn unsupported_midi_destination_reaches_acp() {
+        let error = float_tools::ToolError::new(
+            float_tools::ToolErrorCode::PersistenceFailed,
+            "MIDI export failed",
+        )
+        .with_detail("reason", "output_location_unsupported");
+        assert_eq!(
+            public_error(&error)["details"]["reason"],
+            "output_location_unsupported"
+        );
+    }
+
     #[test]
     fn sanitized_argument_errors_reach_agents_without_storage_reasons() {
         #[derive(serde::Deserialize)]

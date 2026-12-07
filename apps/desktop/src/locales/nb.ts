@@ -2064,4 +2064,5 @@ export const nb: Record<MessageKey, string> = {
   "midiExport.invalidPath": "Velg et filnavn som slutter på .mid eller .midi.",
   "midiExport.encodingFailed": "Arrangementet overskrider grensene for MIDI-filer.",
   "midiExport.failed": "MIDI-filen kunne ikke skrives. Kontroller plasseringen og prøv igjen.",
+  "midiExport.unsupportedLocation": "Du kan ikke eksportere direkte til denne plasseringen. Velg hvor du vil lagre filen med «Bla gjennom …».",
 };

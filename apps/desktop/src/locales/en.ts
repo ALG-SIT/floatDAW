@@ -2105,6 +2105,7 @@ export const en = {
   "midiExport.invalidPath": "Choose a destination ending in .mid or .midi.",
   "midiExport.encodingFailed": "This arrangement exceeds the MIDI file limits.",
   "midiExport.failed": "Could not write the MIDI file. Check the destination and try again.",
+  "midiExport.unsupportedLocation": "You can’t export directly to this location. Choose where to save using Browse...",
 } as const;
 
 export type MessageKey = keyof typeof en;

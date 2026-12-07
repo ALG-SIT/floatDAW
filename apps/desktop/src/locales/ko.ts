@@ -2053,4 +2053,5 @@ export const ko: Record<MessageKey, string> = {
   "midiExport.invalidPath": "확장자가 .mid 또는 .midi인 저장 위치를 선택하세요.",
   "midiExport.encodingFailed": "편곡이 MIDI 파일 형식의 제한을 초과했습니다.",
   "midiExport.failed": "MIDI 파일을 쓸 수 없습니다. 저장 위치를 확인하고 다시 시도하세요.",
+  "midiExport.unsupportedLocation": "이 위치로 직접 내보낼 수 없습니다. ‘찾아보기...’에서 저장 위치를 선택하세요.",
 };
