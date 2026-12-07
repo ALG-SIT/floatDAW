@@ -6,9 +6,15 @@
 
 mod encoders;
 mod m4a;
+mod midi_export;
 mod mp4_edit;
 mod peaks;
 mod smf;
+
+pub use midi_export::{
+    MidiExportArgs, MidiExportError, MidiExportRange, MidiExportRangeKind, MidiExportResult,
+    MidiExportTrack, export_midi,
+};
 mod streaming;
 mod tempo_hint;
 mod verify;
@@ -18,7 +24,7 @@ pub use peaks::{
 };
 pub use smf::{
     MidiFile, MidiFileError, MidiFileEvent, MidiFileMeter, MidiFileNote, MidiFilePart,
-    MidiFileTempo, MidiFileTrack,
+    MidiFileTempo, MidiFileTrack, MidiFileWriteError,
 };
 pub use streaming::{StreamingCursor, StreamingProxy};
 pub use tempo_hint::{AudioTempoHint, TempoHintSource, bpm_from_file_name, read_audio_tempo_hint};
@@ -699,17 +705,20 @@ fn publish_atomically(temp_path: &Path, final_path: &Path) -> Result<(), MediaEr
 /// Returns `Ok(true)` when this call created `final_path` and `Ok(false)` when a file was already
 /// present (the existing file is kept and `temp_path` is removed in both cases).
 fn publish_if_absent(temp_path: &Path, final_path: &Path) -> Result<bool, MediaError> {
-    publish_if_absent_with(temp_path, final_path, |from, to| fs::hard_link(from, to))
+    publish_if_absent_with(temp_path, final_path, true, |from, to| {
+        fs::hard_link(from, to)
+    })
 }
 
 /// `publish_if_absent` with the hard-link step injected, so tests can simulate filesystems
 /// (FAT/exFAT, some network shares) that do not support hard links.
 ///
-/// When `link` fails for any reason other than `AlreadyExists`, the function falls back to
-/// `rename_without_replacement`. Its error is returned only if the fallback also fails.
+/// Only callers protected by a project session lock may opt into the weaker fallback.
+/// Exports to user paths fail closed if the filesystem cannot atomically link the file.
 fn publish_if_absent_with(
     temp_path: &Path,
     final_path: &Path,
+    project_locked_fallback: bool,
     link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<bool, MediaError> {
     match link(temp_path, final_path) {
@@ -721,20 +730,30 @@ fn publish_if_absent_with(
             let _ = fs::remove_file(temp_path);
             Ok(false)
         }
-        Err(_link_error) => match rename_without_replacement(temp_path, final_path) {
-            Ok(created) => {
-                let _ = fs::remove_file(temp_path);
-                Ok(created)
+        Err(_link_error) if project_locked_fallback => {
+            match rename_without_replacement(temp_path, final_path) {
+                Ok(created) => {
+                    let _ = fs::remove_file(temp_path);
+                    Ok(created)
+                }
+                Err(source) => {
+                    let _ = fs::remove_file(temp_path);
+                    Err(MediaError::Io {
+                        operation: "publish media file without replacement",
+                        path: final_path.to_path_buf(),
+                        source,
+                    })
+                }
             }
-            Err(source) => {
-                let _ = fs::remove_file(temp_path);
-                Err(MediaError::Io {
-                    operation: "publish media file without replacement",
-                    path: final_path.to_path_buf(),
-                    source,
-                })
-            }
-        },
+        }
+        Err(source) => {
+            let _ = fs::remove_file(temp_path);
+            Err(MediaError::Io {
+                operation: "publish media file without replacement",
+                path: final_path.to_path_buf(),
+                source,
+            })
+        }
     }
 }
 
@@ -2070,7 +2089,7 @@ mod publish_if_absent_tests {
         let final_path = dir.path().join("asset.wav");
         fs::write(&temp, b"proxy bytes").unwrap();
 
-        let created = publish_if_absent_with(&temp, &final_path, unsupported_link).unwrap();
+        let created = publish_if_absent_with(&temp, &final_path, true, unsupported_link).unwrap();
 
         assert!(created);
         assert_eq!(fs::read(&final_path).unwrap(), b"proxy bytes");
@@ -2085,7 +2104,7 @@ mod publish_if_absent_tests {
         fs::write(&temp, b"new bytes").unwrap();
         fs::write(&final_path, b"existing bytes").unwrap();
 
-        let created = publish_if_absent_with(&temp, &final_path, unsupported_link).unwrap();
+        let created = publish_if_absent_with(&temp, &final_path, true, unsupported_link).unwrap();
 
         assert!(!created);
         assert_eq!(fs::read(&final_path).unwrap(), b"existing bytes");
@@ -2098,7 +2117,7 @@ mod publish_if_absent_tests {
         let temp = dir.path().join(".missing.wav.tmp");
         let final_path = dir.path().join("asset.wav");
 
-        let result = publish_if_absent_with(&temp, &final_path, unsupported_link);
+        let result = publish_if_absent_with(&temp, &final_path, true, unsupported_link);
 
         assert!(matches!(result, Err(MediaError::Io { .. })));
         assert!(!final_path.exists());

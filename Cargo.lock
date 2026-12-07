@@ -1856,6 +1856,8 @@ dependencies = [
  "hound",
  "mmap-guard",
  "rubato",
+ "schemars 1.2.1",
+ "serde",
  "symphonia",
  "tempfile",
  "thiserror 2.0.18",

@@ -122,6 +122,7 @@ fn allowed(name: &str) -> bool {
             | "list_track_presets"
             | "load_track_preset"
             | "export_audio"
+            | "export_midi"
             | "get_export_status"
             | "get_import_status"
     )
@@ -365,6 +366,20 @@ fn public_error(error: &float_tools::ToolError) -> Value {
     })
     .collect();
     let mut details = details;
+    // MIDI export reasons are fixed identifiers, never filesystem error text.
+    if let Some(
+        reason @ ("invalid_track_ids"
+        | "invalid_midi_range"
+        | "invalid_midi_output_path"
+        | "nothing_to_export"
+        | "output_exists"
+        | "output_location_unsupported"
+        | "midi_encoding_failed"
+        | "midi_write_failed"),
+    ) = error.details().get("reason").and_then(Value::as_str)
+    {
+        details.insert("reason".into(), json!(reason));
+    }
     // argument_error is explicitly sanitized by the shared decoder. A free-form
     // persistence reason is never forwarded by this path.
     for key in ["field", "argument_error"] {
@@ -1416,6 +1431,19 @@ mod tests {
         assert!(!result.to_string().contains("/private"));
     }
     #[test]
+    fn unsupported_midi_destination_reaches_acp() {
+        let error = float_tools::ToolError::new(
+            float_tools::ToolErrorCode::PersistenceFailed,
+            "MIDI export failed",
+        )
+        .with_detail("reason", "output_location_unsupported");
+        assert_eq!(
+            public_error(&error)["details"]["reason"],
+            "output_location_unsupported"
+        );
+    }
+
+    #[test]
     fn sanitized_argument_errors_reach_agents_without_storage_reasons() {
         #[derive(serde::Deserialize)]
         struct Args {
@@ -1493,6 +1521,7 @@ mod tests {
             "load_plugin_sound",
             "set_track_mix",
             "export_audio",
+            "export_midi",
         ] {
             assert!(
                 allowed(method),

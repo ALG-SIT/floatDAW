@@ -61,6 +61,7 @@
     "allow-refine-ai-draft",
     "allow-set-metronome",
     "allow-export-audio",
+    "allow-export-midi",
     "allow-cancel-export",
     "allow-recording-inputs",
     "allow-arm-recording",

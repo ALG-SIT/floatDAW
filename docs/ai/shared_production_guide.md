@@ -90,7 +90,7 @@ Undoで戻せないdraftでは`request_draft_confirmation`で正確な差分を�
 ## 音声とプラグインの共通経路
 
 `get_plugin_catalog`／`start_plugin_scan`／`get_plugin_scan_status`、`import_media_to_track`／`import_media_new_track`、
-`export_audio`、`capture_start`／`capture_stop`／`capture_status`も同じruntime adapterから利用する。
+`export_audio`／`export_midi`、`capture_start`／`capture_stop`／`capture_status`も同じruntime adapterから利用する。
 `get_factory_instrument_catalog`と`load_factory_instrument`／`load_factory_drum_kit`、`load_instrument_sample`／`clear_instrument_sample`で
 内蔵音色・サンプルを扱う。永続的な変更にはexpected revisionが必要で、実際のprincipalのactor／sourceと権限でCommandBusにcommitする。
 `arm_recording`／`start_recording`／`stop_recording`と`inject_midi`も共通操作であり、MIDI入力の無人検証に利用できる。
@@ -115,8 +115,9 @@ commitに失敗したtakeを再試行するときも同じIDを使う。
 
 `inspect_track`または`get_parameter_metadata`で現在のパラメータと範囲を取得する。`model`は0始まりの選択値で、各音源の範囲に従う。`set_effect_params`、または`execute_commands`へ渡す`set_effect_param` Commandでモデルと音色を変更し、通常の保存処理で保持する。DSPレジストリを元にした実行時メタデータが正であり、外部プラグインのスキャンはこれらの内蔵音源には不要である。
 
-読み込み／書き出しは非同期である。開始応答がpendingでも処理完了とは限らないため、
+音声の読み込み／書き出しは非同期である。開始応答がpendingでも処理完了とは限らないため、
 `get_import_status({"job_id":"..."})`や`get_export_status({})`で終端状態を確認する。内部Partnerもpendingのまま制作完了とは報告しない。
+MIDI書き出しは同期で結果を返す。
 
 `analyze_audio_file({"path":"out.wav","kind":"full","range":{"start_sample":0,"end_sample":48000}})`は
 capture／export済みWAVも共通APIで数値化する。PCM 8／16／24／32-bitとfloat32に対応し、最大60秒かつ

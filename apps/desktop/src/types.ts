@@ -511,6 +511,8 @@ export interface MeterSegment {
 export interface TrackGroup { bus: string; members: string[]; collapsed: boolean }
 
 export interface DesktopState {
+  /** Stable identity; older backends only expose the document path. */
+  project_id?: string;
   project_path: string;
   load_notice: string | null;
   revision: number;
@@ -998,6 +1000,27 @@ export type DesktopEvent =
   | { type: "save_status"; status: Pick<DesktopState, "revision" | "save_status_sequence" | "has_unsaved_changes" | "plugin_state_capture_deferred" | "plugin_state_capture_incomplete"> }
   | { type: "plugin_health"; plugin_health: PluginHealthView[] }
   | { type: "backend"; backend: BackendStatus };
+
+/** Native Tauri arguments; the automation bridge maps these to snake_case. */
+export interface MidiExportArgs {
+  outputPath: string;
+  trackIds: string[];
+  includeMuted: boolean;
+  rangeKind: "all" | "loop";
+  overwrite: boolean;
+}
+
+export interface MidiExportResult {
+  path: string;
+  revision: number;
+  format: 1;
+  ticks_per_quarter: 960;
+  range: { start_tick: number; end_tick: number };
+  tracks: { track_id: string; name: string; channel: number | null; notes: number; events: number }[];
+  notes: number;
+  bytes: number;
+  blake3: string;
+}
 
 export interface ExportConfig {
   output_path: string;

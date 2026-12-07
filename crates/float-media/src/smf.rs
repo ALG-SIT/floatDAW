@@ -128,7 +128,124 @@ pub struct MidiFile {
     pub end_tick: u64,
 }
 
+/// A value that cannot be represented in an SMF Type 1 file.
+#[derive(Debug, Error)]
+#[error("MIDI export exceeds the Standard MIDI File limits")]
+pub struct MidiFileWriteError;
+
 impl MidiFile {
+    /// Encodes a Type 1 file with the supplied marker and key metadata in track zero.
+    pub fn encode_type_one(
+        &self,
+        markers: &[(u64, &str)],
+        keys: &[(u64, i8, bool)],
+    ) -> Result<Vec<u8>, MidiFileWriteError> {
+        let count = u16::try_from(self.tracks.len()).map_err(|_| MidiFileWriteError)?;
+        if count == 0 || !(1..=0x7fff).contains(&self.ticks_per_quarter) {
+            return Err(MidiFileWriteError);
+        }
+        let mut bytes = b"MThd\0\0\0\x06\0\x01".to_vec();
+        bytes.extend(count.to_be_bytes());
+        bytes.extend(self.ticks_per_quarter.to_be_bytes());
+        for (index, track) in self.tracks.iter().enumerate() {
+            // At the same tick: metadata/control first, note-off before note-on.
+            let mut events = Vec::new();
+            if let Some(name) = &track.name {
+                events.push((0, 0, meta(0x03, name.as_bytes())?));
+            }
+            if index == 0 {
+                for tempo in &self.tempo_changes {
+                    let micros = (60_000_000.0 / tempo.bpm).round();
+                    if !(1.0..=16_777_215.0).contains(&micros) {
+                        return Err(MidiFileWriteError);
+                    }
+                    events.push((
+                        tempo.tick,
+                        0,
+                        meta(0x51, &(micros as u32).to_be_bytes()[1..])?,
+                    ));
+                }
+                for meter in &self.meter_changes {
+                    if meter.numerator == 0 || !meter.denominator.is_power_of_two() {
+                        return Err(MidiFileWriteError);
+                    }
+                    events.push((
+                        meter.tick,
+                        0,
+                        meta(
+                            0x58,
+                            &[
+                                meter.numerator,
+                                meter.denominator.trailing_zeros() as u8,
+                                24,
+                                8,
+                            ],
+                        )?,
+                    ));
+                }
+                for &(tick, name) in markers {
+                    events.push((tick, 0, meta(0x06, name.as_bytes())?));
+                }
+                for &(tick, fifths, minor) in keys {
+                    if !(-7..=7).contains(&fifths) {
+                        return Err(MidiFileWriteError);
+                    }
+                    events.push((tick, 0, meta(0x59, &[fifths as u8, u8::from(minor)])?));
+                }
+            }
+            for event in &track.events {
+                let channel = event.channel;
+                if channel > 15 || event.kind.validate().is_err() {
+                    return Err(MidiFileWriteError);
+                }
+                let data = match event.kind {
+                    MidiEventKind::ControlChange { controller, value } => {
+                        vec![0xb0 | channel, controller, value]
+                    }
+                    MidiEventKind::PitchBend { value } => {
+                        vec![0xe0 | channel, (value & 127) as u8, (value >> 7) as u8]
+                    }
+                    MidiEventKind::ChannelPressure { value } => vec![0xd0 | channel, value],
+                    MidiEventKind::ProgramChange { program } => vec![0xc0 | channel, program],
+                };
+                events.push((event.tick, 0, data));
+            }
+            for note in &track.notes {
+                if note.channel > 15 || note.key > 127 || !(1..=127).contains(&note.velocity) {
+                    return Err(MidiFileWriteError);
+                }
+                let end = note
+                    .tick
+                    .checked_add(note.len.max(1))
+                    .ok_or(MidiFileWriteError)?;
+                events.push((
+                    note.tick,
+                    2,
+                    vec![0x90 | note.channel, note.key, note.velocity],
+                ));
+                events.push((end, 1, vec![0x80 | note.channel, note.key, 0]));
+            }
+            events.sort_by_key(|event| (event.0, event.1));
+            let mut body = Vec::new();
+            let mut previous = 0;
+            for (tick, _, data) in events {
+                write_delta(tick - previous, &mut body)?;
+                body.extend(data);
+                previous = tick;
+            }
+            write_delta(self.end_tick.saturating_sub(previous), &mut body)?;
+            body.extend([0xff, 0x2f, 0]);
+            let len = u32::try_from(body.len()).map_err(|_| MidiFileWriteError)?;
+            if (bytes.len() + 8 + body.len()) as u64 > MAX_SMF_BYTES {
+                return Err(MidiFileWriteError);
+            }
+            bytes.extend(b"MTrk");
+            bytes.extend(len.to_be_bytes());
+            bytes.extend(body);
+        }
+        Ok(bytes)
+    }
+
     /// Reads and decodes a file from disk.
     pub fn read(path: &Path) -> Result<Self, MidiFileError> {
         if std::fs::metadata(path)?.len() > MAX_SMF_BYTES {
@@ -233,6 +350,101 @@ impl MidiFile {
         }
         parts
     }
+}
+
+const MAX_VLQ: u64 = 0x0fff_ffff;
+
+fn write_vlq(mut value: u64, out: &mut Vec<u8>) -> Result<(), MidiFileWriteError> {
+    if value > MAX_VLQ {
+        return Err(MidiFileWriteError);
+    }
+    let mut buf = [0; 4];
+    let mut start = 3;
+    buf[start] = (value & 127) as u8;
+    while value >= 128 {
+        value >>= 7;
+        start -= 1;
+        buf[start] = 0x80 | (value & 127) as u8;
+    }
+    out.extend_from_slice(&buf[start..]);
+    Ok(())
+}
+
+fn write_delta(mut delta: u64, out: &mut Vec<u8>) -> Result<(), MidiFileWriteError> {
+    // A neutral, empty text event can carry time across a gap larger than one VLQ.
+    while delta > MAX_VLQ {
+        if out.len() as u64 >= MAX_SMF_BYTES {
+            return Err(MidiFileWriteError);
+        }
+        write_vlq(MAX_VLQ, out)?;
+        out.extend([0xff, 0x01, 0]);
+        delta -= MAX_VLQ;
+    }
+    write_vlq(delta, out)
+}
+
+fn meta(kind: u8, data: &[u8]) -> Result<Vec<u8>, MidiFileWriteError> {
+    let mut bytes = vec![0xff, kind];
+    write_vlq(data.len() as u64, &mut bytes)?;
+    bytes.extend(data);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn type_one_writer_round_trips() {
+    let file = MidiFile {
+        format: 1,
+        ticks_per_quarter: 960,
+        tracks: vec![
+            MidiFileTrack {
+                name: Some("曲".into()),
+                ..Default::default()
+            },
+            MidiFileTrack {
+                name: Some("Piano".into()),
+                notes: vec![MidiFileNote {
+                    tick: 128,
+                    len: 16_384,
+                    key: 60,
+                    velocity: 100,
+                    channel: 4,
+                }],
+                events: [
+                    MidiEventKind::ControlChange {
+                        controller: 64,
+                        value: 127,
+                    },
+                    MidiEventKind::PitchBend { value: 12_345 },
+                    MidiEventKind::ProgramChange { program: 7 },
+                    MidiEventKind::ChannelPressure { value: 12 },
+                ]
+                .into_iter()
+                .map(|kind| MidiFileEvent {
+                    tick: 32,
+                    kind,
+                    channel: 4,
+                })
+                .collect(),
+            },
+        ],
+        tempo_changes: vec![MidiFileTempo {
+            tick: 0,
+            bpm: 120.0,
+        }],
+        meter_changes: vec![MidiFileMeter {
+            tick: 0,
+            numerator: 7,
+            denominator: 8,
+        }],
+        end_tick: 17_000,
+    };
+    let bytes = file
+        .encode_type_one(&[(960, "Verse")], &[(0, -3, true)])
+        .unwrap();
+    assert_eq!(MidiFile::parse(&bytes).unwrap(), file);
+    assert!(bytes.windows(8).any(|b| b == b"\xff\x06\x05Verse"));
+    assert!(bytes.windows(5).any(|b| b == [0xff, 0x59, 2, 253, 1]));
 }
 
 fn unwrap_rmid(bytes: &[u8]) -> &[u8] {

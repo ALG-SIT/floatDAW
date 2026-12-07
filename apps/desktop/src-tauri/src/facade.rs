@@ -469,6 +469,8 @@ pub struct PriorHistoryEntryView {
 /// Immutable state returned to the single React webview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopStateView {
+    /// Stable identity of the open project, independent of its document path.
+    pub project_id: float_core::ProjectId,
     /// Active directory-form project.
     pub project_path: PathBuf,
     /// Caller-visible load fallback or startup decision.
@@ -1406,6 +1408,7 @@ impl DesktopFacade {
             save_status.has_unsaved_changes |= saved.as_ref() != Some(&current);
         }
         Ok(DesktopStateView {
+            project_id: snapshot.project().meta().project_id(),
             project_path: self.document_path().to_path_buf(),
             load_notice: if snapshot.instrument_conflicts().is_empty() {
                 self.load_notice.clone()
@@ -4408,6 +4411,32 @@ impl DesktopFacade {
         transport.set_metronome_enabled(enabled);
         transport.set_metronome_volume(volume);
         Ok(())
+    }
+
+    /// Exports MIDI from the current committed snapshot without advancing its revision.
+    pub fn export_midi(
+        &self,
+        args: &float_media::MidiExportArgs,
+        overwrite: bool,
+    ) -> Result<float_media::MidiExportResult, DesktopError> {
+        let (project, revision) = self.project_snapshot()?;
+        // ProjectMeta has no display name. Use the user-facing document, not the working copy.
+        let name = self
+            .document_path()
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("Float DAW");
+        float_media::export_midi(&project, name, revision, args, overwrite).map_err(|error| {
+            use float_media::MidiExportError;
+            let code = match error {
+                MidiExportError::Write => float_tools::ToolErrorCode::PersistenceFailed,
+                _ => float_tools::ToolErrorCode::Validation,
+            };
+            let reason = error.to_string();
+            ToolError::new(code, &reason)
+                .with_detail("reason", reason)
+                .into()
+        })
     }
 
     /// Spawns a background thread to export mixed-down or stemmed audio.

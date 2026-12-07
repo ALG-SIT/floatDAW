@@ -11245,14 +11245,7 @@ impl CompiledTrack {
             return true;
         }
         let mut sent = true;
-        for (controller, value) in [
-            (101, 0),
-            (100, 0),
-            (6, self.pitch_bend_range),
-            (38, 0),
-            (101, 127),
-            (100, 127),
-        ] {
+        for (controller, value) in float_core::pitch_bend_range_rpn(self.pitch_bend_range) {
             for &processor in &self.external_midi_processors {
                 sent &= self.processors[processor].midi_event_external(
                     self.hosted_chain.as_deref(),
@@ -11297,56 +11290,38 @@ impl CompiledTrack {
         }
     }
 
-    fn for_each_pitch_bend_rpn(&self, mut dispatch: impl FnMut(u8, MidiEventKind)) {
-        let mut channels = [false; 16];
-        channels[0] = true;
-        for note in &self.midi_notes {
-            channels[usize::from(note.channel.min(15))] = true;
-        }
-        for event in &self.midi_events {
-            channels[usize::from(event.channel.min(15))] = true;
-        }
-        for (channel, active) in channels.into_iter().enumerate() {
-            if active {
-                for (controller, value) in [
-                    (101, 0),
-                    (100, 0),
-                    (6, self.pitch_bend_range),
-                    (38, 0),
-                    (101, 127),
-                    (100, 127),
-                ] {
-                    dispatch(
-                        channel as u8,
-                        MidiEventKind::ControlChange { controller, value },
-                    );
-                }
-            }
-        }
+    fn for_each_pitch_bend_rpn(&self, dispatch: impl FnMut(u8, MidiEventKind)) {
+        float_core::for_each_midi_pitch_bend_rpn(
+            self.midi_notes
+                .iter()
+                .map(|note| note.channel)
+                .chain(self.midi_events.iter().map(|event| event.channel)),
+            self.pitch_bend_range,
+            dispatch,
+        );
     }
 
     fn for_each_controller_chase(
         &self,
         source_sample: i64,
-        mut dispatch: impl FnMut(u8, MidiEventKind),
+        dispatch: impl FnMut(u8, MidiEventKind),
     ) {
-        self.for_each_pitch_bend_rpn(&mut dispatch);
-        let mut channels = [false; 16];
-        let mut event_channels = [false; 16];
-        channels[0] = true;
-        for note in &self.midi_notes {
-            channels[usize::from(note.channel.min(15))] = true;
-        }
-        for event in &self.midi_events {
-            channels[usize::from(event.channel.min(15))] = true;
-            event_channels[usize::from(event.channel.min(15))] = true;
-        }
-        for (channel, active) in channels.into_iter().enumerate().skip(1) {
-            if active && !event_channels[channel] {
-                dispatch(channel as u8, MidiEventKind::PitchBend { value: 8_192 });
-            }
-        }
-        for_each_controller_chase(&self.midi_events, source_sample, dispatch);
+        let events = self
+            .midi_events
+            .iter()
+            .map(|event| float_core::MidiChaseEvent {
+                position: event.sample,
+                channel: event.channel,
+                kind: event.kind,
+                muted: event.muted.load(Ordering::Acquire),
+            });
+        float_core::for_each_midi_track_chase(
+            self.midi_notes.iter().map(|note| note.channel),
+            events,
+            source_sample,
+            self.pitch_bend_range,
+            dispatch,
+        );
     }
 
     fn apply_mix(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
@@ -11693,84 +11668,19 @@ impl TimelineMidiLedger {
     }
 }
 
+#[cfg(test)]
 fn for_each_controller_chase(
     events: &[CompiledMidiEvent],
     source_sample: i64,
-    mut dispatch: impl FnMut(u8, MidiEventKind),
+    dispatch: impl FnMut(u8, MidiEventKind),
 ) {
-    let mut active_channels = [false; 16];
-    active_channels[0] = true;
-    for event in events {
-        active_channels[usize::from(event.channel.min(15))] = true;
-    }
-    for channel in 0..16 {
-        if !active_channels[usize::from(channel)] {
-            continue;
-        }
-        dispatch(channel, MidiEventKind::PitchBend { value: 8_192 });
-        let mut pitch = None;
-        let mut pressure = None;
-        let mut program = None;
-        for event in events.iter().filter(|event| {
-            event.channel == channel
-                && event.sample < source_sample
-                && !event.muted.load(Ordering::Acquire)
-        }) {
-            match event.kind {
-                MidiEventKind::PitchBend { .. } => pitch = Some(event.kind),
-                MidiEventKind::ChannelPressure { .. } => pressure = Some(event.kind),
-                MidiEventKind::ProgramChange { .. } => program = Some(event.kind),
-                MidiEventKind::ControlChange { .. } => {}
-            }
-        }
-        if let Some(kind) = pitch {
-            dispatch(channel, kind);
-        }
-        dispatch(channel, MidiEventKind::ChannelPressure { value: 0 });
-        if let Some(kind) = pressure {
-            dispatch(channel, kind);
-        }
-        if let Some(kind) = program {
-            dispatch(channel, kind);
-        }
-        for (index, event) in events.iter().enumerate() {
-            let MidiEventKind::ControlChange { controller, .. } = event.kind else {
-                continue;
-            };
-            if event.channel != channel
-                || events[..index].iter().any(|previous| {
-                    previous.channel == channel
-                        && matches!(previous.kind,
-                    MidiEventKind::ControlChange { controller: previous_controller, .. }
-                        if previous_controller == controller)
-                })
-            {
-                continue;
-            }
-            dispatch(
-                channel,
-                MidiEventKind::ControlChange {
-                    controller,
-                    value: 0,
-                },
-            );
-            let latest = events
-                .iter()
-                .filter(|candidate| {
-                    candidate.channel == channel
-                        && candidate.sample < source_sample
-                        && !candidate.muted.load(Ordering::Acquire)
-                        && matches!(candidate.kind,
-                        MidiEventKind::ControlChange { controller: candidate_controller, .. }
-                            if candidate_controller == controller)
-                })
-                .last()
-                .map(|candidate| candidate.kind);
-            if let Some(kind) = latest {
-                dispatch(channel, kind);
-            }
-        }
-    }
+    let events = events.iter().map(|event| float_core::MidiChaseEvent {
+        position: event.sample,
+        channel: event.channel,
+        kind: event.kind,
+        muted: event.muted.load(Ordering::Acquire),
+    });
+    float_core::for_each_midi_controller_chase(events, source_sample, dispatch);
 }
 
 enum CompiledProcessorKind {
@@ -13980,6 +13890,10 @@ fn equal_sample_range_by<T>(
 mod hostblock_regression_tests;
 
 #[cfg(test)]
+#[path = "graph/midi_export_chase_tests.rs"]
+mod midi_export_chase_tests;
+
+#[cfg(test)]
 mod midi_event_index_tests {
     use super::{CompiledMidiEvent, CompiledMidiNote, equal_sample_range_by};
 
@@ -14320,25 +14234,14 @@ fn compile_midi_notes(
     tempo_map: &float_core::TempoMap,
     out: &mut Vec<CompiledMidiNote>,
 ) -> Result<(), GraphCompileError> {
-    let clip_start_tick = match placement {
-        ClipPlacement::Musical { start } => start,
-        ClipPlacement::Absolute { start } => tempo_map.sample_to_beat(start),
-    };
+    let clip_start_tick = placement.resolve_to_beat(tempo_map);
     for note in &midi.notes {
-        if note.velocity == 0 || note.len == BeatTick::ZERO {
+        let Some((start_tick, end_tick)) = midi
+            .timeline_note(clip_start_tick, note)
+            .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+        else {
             continue;
-        }
-        let relative_start = note
-            .start
-            .get()
-            .checked_sub(midi.local_start.get())
-            .ok_or(GraphCompileError::InvalidTimelineRange)?;
-        let start_tick = clip_start_tick
-            .checked_add(relative_start)
-            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-        let end_tick = start_tick
-            .checked_add(note.len.get())
-            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+        };
         let start_sample = tempo_map.beat_to_sample(start_tick).get();
         let end_sample = tempo_map.beat_to_sample(end_tick).get();
         if end_sample > start_sample {
@@ -14366,18 +14269,10 @@ fn compile_midi_events(
     tempo_map: &float_core::TempoMap,
     out: &mut Vec<CompiledMidiEvent>,
 ) -> Result<(), GraphCompileError> {
-    let clip_start_tick = match placement {
-        ClipPlacement::Musical { start } => start,
-        ClipPlacement::Absolute { start } => tempo_map.sample_to_beat(start),
-    };
+    let clip_start_tick = placement.resolve_to_beat(tempo_map);
     for event in &midi.events {
-        let relative = event
-            .at
-            .get()
-            .checked_sub(midi.local_start.get())
-            .ok_or(GraphCompileError::InvalidTimelineRange)?;
-        let tick = clip_start_tick
-            .checked_add(relative)
+        let tick = midi
+            .timeline_tick(clip_start_tick, event.at)
             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
         out.push(CompiledMidiEvent {
             clip_id,
@@ -15588,6 +15483,178 @@ mod stop_release_queue_tests {
         GraphCompiler::default()
             .compile(&builtin_midi_project(), &PlaybackMedia::new(), 1)
             .unwrap()
+    }
+
+    #[test]
+    fn midi_export_matches_playback_past_the_clip_extent() {
+        use float_core::{
+            Clip, ClipFades, ClipId, MeterSegment, MidiClipContent, Note, ProjectRevision,
+            TempoChangeId,
+        };
+        use float_media::{MidiExportArgs, MidiExportRangeKind, MidiFile, export_midi};
+        let beat = |q: i64| BeatTick::new(q * TICKS_PER_QUARTER).unwrap();
+        let seed = builtin_midi_project();
+        let tempo = seed
+            .meta()
+            .tempo_map()
+            .add_change(
+                TempoChangeId::from_uuid(uuid::Uuid::new_v4()),
+                beat(2),
+                60.0,
+            )
+            .unwrap();
+        let meter = MeterMap::new(vec![
+            MeterSegment::new(beat(0), TimeSignature::new(4, 4).unwrap()).unwrap(),
+            MeterSegment::new(beat(2), TimeSignature::new(3, 8).unwrap()).unwrap(),
+        ])
+        .unwrap();
+        let clip = |placement, notes, muted| {
+            let mut clip = Clip::new(
+                ClipId::from_uuid(uuid::Uuid::new_v4()),
+                placement,
+                ClipExtent::Musical { len: beat(1) },
+                ClipContent::Midi(MidiClipContent {
+                    notes,
+                    events: Vec::new(),
+                    local_start: beat(1),
+                    local_len: beat(7),
+                }),
+                ClipFades::default(),
+                float_core::Db::UNITY,
+            )
+            .unwrap();
+            clip.muted = muted;
+            clip
+        };
+        let absolute = clip(
+            ClipPlacement::Absolute {
+                start: tempo.beat_to_sample(beat(1)),
+            },
+            vec![
+                Note::new(beat(1), beat(1), 60, 100),
+                Note::new(beat(5), beat(1), 67, 100), // clip ends at beat 2; this starts at beat 5
+                Note::new(beat(4), beat(1), 70, 0),
+                Note::new(beat(4), beat(0), 71, 100),
+            ],
+            false,
+        );
+        let clip_end = tempo
+            .beat_to_sample(absolute.end_beat(&tempo).unwrap())
+            .get();
+        let musical = ClipPlacement::Musical { start: beat(7) };
+        let hidden = |key, name, mute| {
+            Track::with_clips(
+                TrackId::from_uuid(uuid::Uuid::new_v4()),
+                TrackKind::Midi,
+                name,
+                vec![clip(
+                    musical,
+                    vec![Note::new(beat(1), beat(1), key, 100)],
+                    false,
+                )],
+                TrackMixState {
+                    mute,
+                    ..Default::default()
+                },
+            )
+        };
+        let track = &seed.tracks()[0];
+        let visible = |main_clip| {
+            Track::from_parts(
+                track.id(),
+                TrackKind::Midi,
+                "Visible",
+                vec![
+                    main_clip,
+                    clip(musical, vec![Note::new(beat(1), beat(1), 75, 100)], true),
+                ],
+                track.chain().to_vec(),
+                Vec::new(),
+                TrackMixState::default(),
+            )
+        };
+        let mut valid_clip = absolute.clone();
+        valid_clip.placement = ClipPlacement::Musical { start: beat(1) };
+        let mut project = Project::new(
+            ProjectMeta::with_meter_map(1, seed.meta().project_id(), 48_000, tempo, meter).unwrap(),
+            vec![visible(valid_clip), hidden(78, "Muted track", true)],
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        // Project validation currently forbids absolute MIDI; inject it only into
+        // this test fixture to exercise the graph compiler's existing legacy branch.
+        let absolute_id = absolute.id;
+        project.tracks_mut()[0] = visible(absolute);
+        assert!(
+            matches!(project.validate(), Err(float_core::ProjectError::InvalidMidiTimeDomain(id)) if id == absolute_id)
+        );
+        let graph = GraphCompiler::default()
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap();
+        let late = graph.tracks[0]
+            .midi_notes
+            .iter()
+            .find(|note| note.key == 67)
+            .unwrap();
+        assert!(late.start_sample > clip_end);
+        let mut output = [0.0; 256];
+        graph
+            .render_offline_block_checked(late.start_sample as u64 - 128, &mut output)
+            .unwrap();
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        graph
+            .render_offline_block_checked(late.start_sample as u64, &mut output)
+            .unwrap();
+        assert!(
+            output.iter().any(|sample| sample.abs() > 1e-6),
+            "a note entirely after extent must actually sound"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let args = MidiExportArgs {
+            output_path: dir.path().join("song.mid"),
+            track_ids: None,
+            include_muted: false,
+            range_kind: MidiExportRangeKind::All,
+        };
+        export_midi(&project, "Song", ProjectRevision::ZERO, &args, false).unwrap();
+        let exported = MidiFile::read(&args.output_path).unwrap();
+        assert_eq!(exported.tracks.len(), 2);
+        assert_eq!(exported.meter_changes[1].numerator, 3);
+        let ratio = TICKS_PER_QUARTER / i64::from(exported.ticks_per_quarter);
+        let file_beat = |ticks: u64| BeatTick::new(ticks as i64 * ratio).unwrap();
+        let mut exported_tempo = TempoMap::constant(48_000, exported.tempo_changes[0].bpm).unwrap();
+        for change in &exported.tempo_changes[1..] {
+            exported_tempo = exported_tempo
+                .add_change(
+                    TempoChangeId::from_uuid(uuid::Uuid::new_v4()),
+                    file_beat(change.tick),
+                    change.bpm,
+                )
+                .unwrap();
+        }
+        let read_notes: Vec<_> = exported.tracks[1]
+            .notes
+            .iter()
+            .map(|note| {
+                (
+                    exported_tempo.beat_to_sample(file_beat(note.tick)).get(),
+                    exported_tempo
+                        .beat_to_sample(file_beat(note.tick + note.len))
+                        .get(),
+                    note.key,
+                    note.velocity,
+                )
+            })
+            .collect();
+        let compiled: Vec<_> = graph.tracks[0]
+            .midi_notes
+            .iter()
+            .filter(|note| !note.muted.load(Ordering::Acquire))
+            .map(|note| (note.start_sample, note.end_sample, note.key, note.velocity))
+            .collect();
+        assert_eq!(read_notes.len(), 2);
+        assert_eq!(read_notes, compiled);
     }
 
     #[test]

@@ -1838,6 +1838,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::revoke_http_grant,
         commands::set_metronome,
         commands::export_audio,
+        commands::export_midi,
         commands::cancel_export,
         commands::consolidate_clips,
         commands::recording_inputs,
@@ -1982,6 +1983,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::revoke_http_grant,
         commands::set_metronome,
         commands::export_audio,
+        commands::export_midi,
         commands::cancel_export,
         commands::consolidate_clips,
         commands::recording_inputs,
@@ -2074,6 +2076,7 @@ const NATIVE_MENU_ACTIONS: &[&str] = &[
     "project.save_template",
     "project.return_to_hub",
     "transport.export",
+    "project.export_midi",
     "edit.undo",
     "edit.redo",
     "transport.play",
@@ -2193,6 +2196,13 @@ fn build_native_menu<R: tauri::Runtime>(
         true,
         None::<&str>,
     )?;
+    let export_midi = MenuItem::with_id(
+        app,
+        "project.export_midi",
+        native_menu_text(japanese, "MIDIを書き出し…", "Export MIDI…"),
+        true,
+        None::<&str>,
+    )?;
     let left_sidebar = MenuItem::with_id(
         app,
         "view.toggle_left_sidebar",
@@ -2267,6 +2277,7 @@ fn build_native_menu<R: tauri::Runtime>(
             &save_project,
             &save_template,
             &export,
+            &export_midi,
             &PredefinedMenuItem::separator(app)?,
             &return_to_hub,
         ],

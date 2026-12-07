@@ -1,0 +1,343 @@
+<!doctype html><meta charset="utf-8">
+<style>
+/* chat-diagrams kit — Hermes Desktop の ::preview 用。make_preview.py が <style> に埋め込む。
+   色はフレームが注入するテーマ変数を使い、フレーム外の確認用に代替値を付ける。 */
+.dg{--fg:var(--foreground,#e8e8ea);--mu:var(--muted-foreground,#9a9aa3);--ac:var(--accent,#7c8cff);
+  --bd:var(--border,#3a3a44);--cd:var(--card,#1d1d24);
+  --tint:color-mix(in srgb,var(--ac) 14%,transparent);--s1:#7b9ad8;--s2:#4fb08a;--s3:#d9994e;--tint2:color-mix(in srgb,var(--ac) 30%,transparent);
+  container-type:inline-size;max-width:640px;color:var(--fg);font-size:14px;line-height:1.55;display:flex;flex-direction:column;gap:14px}
+.dg *{box-sizing:border-box}
+.dg-title{font-weight:700;font-size:15px;margin:0}
+.dg-note{color:var(--mu);font-size:12px;margin:0}
+.dg b,.dg strong{color:var(--fg)}
+.dg code{font-size:12px;padding:1px 5px;border-radius:5px;background:var(--tint);overflow-wrap:anywhere}
+
+/* ---- 箱 ---- */
+.dg-node{background:var(--cd);border:1.5px solid var(--bd);border-radius:12px;padding:10px 12px;min-width:0;overflow-wrap:anywhere}
+.dg-node.ac{border-color:var(--ac);background:var(--tint)}
+.dg-node.dash{border-style:dashed;background:transparent}
+.dg-node h4{margin:0 0 2px;font-size:14px}
+.dg-node p{margin:0;color:var(--mu);font-size:12.5px}
+.dg-node .dg-tag{margin-top:6px}
+.dg-tag{display:inline-block;max-width:100%;font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--ac);color:var(--ac);overflow-wrap:anywhere}
+.dg-stack{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dg-stack>.dg-node{padding:7px 10px}
+.dg-group{border:1.5px dashed var(--bd);border-radius:14px;padding:22px 10px 10px;position:relative;min-width:0}
+.dg-group>.dg-glabel{position:absolute;top:4px;left:12px;font-size:11px;color:var(--mu)}
+
+/* ---- フロー（横→縦に切り替わる。矢印は要素として置く）---- */
+.dg-flow{display:flex;align-items:center;gap:0}
+.dg-flow>.dg-node,.dg-flow>.dg-stack,.dg-flow>.dg-group{flex:1 1 0}
+.dg-arrow{flex:0 0 auto;min-width:64px;max-width:120px;align-self:center;display:flex;flex-direction:column;align-items:center;padding:0 4px;color:var(--ac);font-size:11px;text-align:center;line-height:1.3}
+.dg-arrow::after{content:"";display:block;width:100%;height:10px;margin-top:3px;
+  background:linear-gradient(var(--ac),var(--ac)) left center/calc(100% - 8px) 2px no-repeat,
+   conic-gradient(from 225deg at 100% 50%,var(--ac) 0 90deg,transparent 0) right center/10px 10px no-repeat}
+.dg-arrow.both::after{background:linear-gradient(var(--ac),var(--ac)) center/calc(100% - 16px) 2px no-repeat,
+   conic-gradient(from 225deg at 100% 50%,var(--ac) 0 90deg,transparent 0) right center/10px 10px no-repeat,
+   conic-gradient(from 45deg at 0 50%,var(--ac) 0 90deg,transparent 0) left center/10px 10px no-repeat}
+@container (max-width:560px){
+  .dg-flow{flex-direction:column;align-items:stretch}
+  .dg-flow>.dg-node,.dg-flow>.dg-stack,.dg-flow>.dg-group{flex:none}
+  .dg-arrow{max-width:none;min-width:0;flex-direction:row;justify-content:center;gap:8px;padding:2px 0;align-self:stretch}
+  .dg-arrow::after{order:-1;width:10px;height:30px;margin:0;
+    background:linear-gradient(var(--ac),var(--ac)) center top/2px calc(100% - 8px) no-repeat,
+     conic-gradient(from -45deg at 50% 100%,var(--ac) 0 90deg,transparent 0) center bottom/10px 10px no-repeat}
+  .dg-arrow.both::after{background:linear-gradient(var(--ac),var(--ac)) center/2px calc(100% - 16px) no-repeat,
+     conic-gradient(from -45deg at 50% 100%,var(--ac) 0 90deg,transparent 0) center bottom/10px 10px no-repeat,
+     conic-gradient(from 135deg at 50% 0,var(--ac) 0 90deg,transparent 0) center top/10px 10px no-repeat}
+}
+
+/* ---- 番号付き手順（矢印なし。どの幅でも順序が崩れない）---- */
+.dg-steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;counter-reset:s;list-style:none;margin:0;padding:0}
+.dg-steps>li{counter-increment:s;background:var(--cd);border:1.5px solid var(--bd);border-radius:12px;padding:10px 12px;min-width:0;overflow-wrap:anywhere}
+.dg-steps>li::before{content:counter(s);display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--ac);color:var(--cd);font-weight:700;font-size:12px;margin-bottom:6px}
+.dg-steps>li h4{margin:0 0 2px;font-size:13.5px}
+.dg-steps>li p{margin:0;color:var(--mu);font-size:12.5px}
+
+/* ---- 特徴カード ---- */
+.dg-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
+.dg-card{background:var(--cd);border:1.5px solid var(--bd);border-radius:12px;padding:12px;min-width:0;overflow-wrap:anywhere}
+.dg-card .ic{font-size:20px;line-height:1}
+.dg-card h4{margin:6px 0 3px;font-size:14px}
+.dg-card p{margin:0;color:var(--mu);font-size:12.5px}
+.dg-card.ac{border-color:var(--ac)}
+
+/* ---- 数値カード ---- */
+.dg-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px}
+.dg-stat{background:var(--cd);border:1.5px solid var(--bd);border-radius:12px;padding:10px 12px}
+.dg-stat .v{font-size:24px;font-weight:700;color:var(--ac);line-height:1.2}
+.dg-stat .k{font-size:12px;color:var(--mu)}
+
+/* ---- 比較表（狭幅では横スクロール）---- */
+.dg-tablewrap{overflow-x:auto;border:1.5px solid var(--bd);border-radius:12px}
+.dg-table{border-collapse:collapse;width:100%;font-size:13px}
+.dg-table th,.dg-table td{padding:8px 10px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}
+.dg-table thead th{background:var(--tint);font-size:12.5px}
+.dg-table tr:last-child td{border-bottom:none}
+.dg-table td:first-child{font-weight:600;white-space:nowrap}
+.dg-table .yes{color:var(--ac);font-weight:700}
+.dg-table .no{color:var(--mu)}
+
+/* ---- 横棒グラフ（--v に 0〜100 の割合）---- */
+.dg-bars{display:flex;flex-direction:column;gap:6px}
+.dg-bar{display:grid;grid-template-columns:minmax(70px,30%) 1fr auto;gap:8px;align-items:center;font-size:12.5px}
+.dg-bar .t{height:14px;border-radius:7px;background:var(--tint)}
+.dg-bar .t::before{content:"";display:block;height:100%;width:calc(var(--v)*1%);border-radius:7px;background:var(--ac)}
+.dg-bar .n{color:var(--mu);font-variant-numeric:tabular-nums}
+
+/* ---- タイムライン（縦。幅によらない）---- */
+.dg-timeline{list-style:none;margin:0 0 0 8px;padding:0 0 0 18px;border-left:2px solid var(--bd);display:flex;flex-direction:column;gap:12px}
+.dg-timeline>li{position:relative;min-width:0}
+.dg-timeline>li::before{content:"";position:absolute;left:-25px;top:5px;width:12px;height:12px;border-radius:50%;background:var(--cd);border:2px solid var(--ac)}
+.dg-timeline>li.ac::before{background:var(--ac)}
+.dg-timeline .when{font-size:12px;color:var(--ac);font-weight:700}
+.dg-timeline h4{margin:0;font-size:13.5px}
+.dg-timeline p{margin:0;color:var(--mu);font-size:12.5px}
+
+/* ---- シーケンス図 ----
+   .dg-seq に style="--n:登場数"。先頭行に .dg-actor を n 個。
+   メッセージは1行に1つ。.dg-msg に style="--a:左端の列;--b:右端の列"（a<b、1始まり）。
+   左→右が既定、右→左は class="dg-msg r"、点線（応答）は dash を足す。注記（全幅）は .dg-seqnote。 */
+.dg-seq{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));row-gap:6px;overflow:hidden;position:relative;padding-bottom:8px}
+.dg-actor{position:relative;text-align:center;font-weight:700;font-size:12.5px;background:var(--cd);border:1.5px solid var(--bd);border-radius:10px;padding:6px 4px;margin:0 6px 4px;overflow-wrap:anywhere;z-index:1}
+.dg-actor::after{content:"";position:absolute;left:50%;top:100%;height:4000px;border-left:2px dashed var(--bd);z-index:-1}
+.dg-msg{grid-column:1/-1;margin-left:calc((var(--a) - .5) / var(--n) * 100%);margin-right:calc((var(--n) - var(--b) + .5) / var(--n) * 100%);position:relative;font-size:12px;text-align:center;line-height:1.3;z-index:1}
+.dg-msg>span{display:inline-block;background:var(--cd);padding:0 4px;border-radius:4px;overflow-wrap:anywhere}
+.dg-msg::after{content:"";display:block;height:10px;margin-top:2px;
+  background:linear-gradient(var(--ac),var(--ac)) left center/calc(100% - 8px) 2px no-repeat,
+   conic-gradient(from 225deg at 100% 50%,var(--ac) 0 90deg,transparent 0) right center/10px 10px no-repeat}
+.dg-msg.r::after{background:linear-gradient(var(--ac),var(--ac)) right center/calc(100% - 8px) 2px no-repeat,
+   conic-gradient(from 45deg at 0 50%,var(--ac) 0 90deg,transparent 0) left center/10px 10px no-repeat}
+.dg-msg.dash::after{background:repeating-linear-gradient(90deg,var(--ac) 0 6px,transparent 6px 10px) left center/calc(100% - 8px) 2px no-repeat,
+   conic-gradient(from 225deg at 100% 50%,var(--ac) 0 90deg,transparent 0) right center/10px 10px no-repeat}
+.dg-msg.r.dash::after{background:repeating-linear-gradient(90deg,var(--ac) 0 6px,transparent 6px 10px) right center/calc(100% - 8px) 2px no-repeat,
+   conic-gradient(from 45deg at 0 50%,var(--ac) 0 90deg,transparent 0) left center/10px 10px no-repeat}
+.dg-seqnote{grid-column:1/-1;justify-self:center;font-size:11.5px;color:var(--mu);background:var(--cd);border:1px dashed var(--bd);border-radius:8px;padding:2px 10px;z-index:1;max-width:100%;overflow-wrap:anywhere}
+
+/* ---- 2列・3列の段組（狭幅で1列）---- */
+.dg-cols{display:grid;grid-template-columns:repeat(var(--c,2),minmax(0,1fr));gap:10px}
+@container (max-width:560px){.dg-cols{grid-template-columns:1fr}}
+
+/* ================= 縦積みレイアウト（スマホ優先。既定はこちらを使う） =================
+   上から下へ「行」を積む。1行は最大3列。矢印・つなぎ線は行と行の間に置く。 */
+.dg-panel{background:var(--cd);border:1.5px solid var(--bd);border-radius:16px;padding:16px 14px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.dg-sec{font-size:12.5px;color:var(--mu);margin:2px 0 0}
+.dg-sec.strong{color:var(--fg);font-weight:700;font-size:14px}
+.dg-hr{border:none;border-top:1px solid var(--bd);margin:6px 0}
+/* 行：--c に列数（1〜3）。4つ以上は2行に分ける */
+.dg-row{display:grid;grid-template-columns:repeat(var(--c,3),minmax(0,1fr));gap:8px}
+/* タイル：アイコン＋短い名前。中央揃え */
+.dg-tile{background:var(--cd);border:1.5px solid var(--bd);border-radius:12px;padding:10px 6px;text-align:center;min-width:0;overflow-wrap:anywhere;font-size:13px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px}
+.dg-panel .dg-tile{background:transparent}
+.dg-tile .ic{font-size:20px;line-height:1.1}
+.dg-tile b{font-weight:600}
+.dg-tile small{color:var(--mu);font-size:11.5px}
+.dg-tile.ac{border-color:var(--ac);background:var(--tint)}
+.dg-tile.big{padding:14px 10px}
+.dg-tile.big b{font-size:15px}
+.dg-tile.ac b{color:var(--ac)}
+/* ハブ：中央に置く強調の箱（左右に余白を取って幅を絞る） */
+.dg-hub{margin:0 12%;border:1.5px solid var(--ac);background:var(--tint);border-radius:12px;padding:10px;text-align:center}
+.dg-hub b{color:var(--ac);font-size:15px}
+.dg-hub small{display:block;color:var(--mu);font-size:11.5px;margin-top:2px}
+/* 下向き矢印（ラベル付き） */
+.dg-down{display:flex;flex-direction:column;align-items:center;color:var(--mu);font-size:11.5px;gap:2px;line-height:1.3;text-align:center}
+.dg-down::before{content:"";width:10px;height:22px;
+  background:linear-gradient(var(--ac),var(--ac)) center top/2px calc(100% - 8px) no-repeat,
+   conic-gradient(from -45deg at 50% 100%,var(--ac) 0 90deg,transparent 0) center bottom/10px 10px no-repeat}
+/* つなぎ線：上の行（--c 列）の各中心から1本にまとめて下へ。.split は1本から下の行へ分かれる */
+.dg-join{position:relative;height:26px;margin:-4px 0}
+.dg-join::before{content:"";position:absolute;left:calc(50% / var(--c,3));right:calc(50% / var(--c,3));top:0;height:50%;border:2px solid var(--bd);border-top:none}
+.dg-join::after{content:"";position:absolute;left:calc(50% - 1px);top:0;bottom:0;border-left:2px solid var(--bd)}
+.dg-join.split{transform:scaleY(-1)}
+/* 全結合（Before図）：左右3つずつの箱を線で全部つなぐ */
+.dg-mesh{display:grid;grid-template-columns:1fr .7fr 1fr;grid-template-rows:repeat(3,auto);row-gap:8px;align-items:stretch;grid-auto-flow:row dense}
+.dg-mesh>.dg-tile{grid-column:1}
+.dg-mesh>.dg-tile.r{grid-column:3}
+.dg-mesh>svg{grid-column:2;grid-row:1/4;width:100%;height:100%;contain:size;display:block}
+.dg-mesh>svg line{stroke:var(--bd);stroke-width:1.5;vector-effect:non-scaling-stroke}
+/* マス目（「100個」などの量を見せる）。--cols に列数 */
+.dg-dots{display:grid;grid-template-columns:repeat(var(--cols,20),minmax(0,14px));justify-content:center;gap:3px;padding:10px;border-radius:10px;background:var(--tint)}
+.dg-dots>i{aspect-ratio:1;border-radius:3px;background:var(--mu);opacity:.7}
+.dg-dots>i.ac{background:var(--ac);opacity:1}
+
+/* ================= 回答の部品（ChatGPT風。本文の中でデータの部分だけを部品にする） ================= */
+/* 主役の数字：2列（.dg-hero）。.k=何の数字か、.v=値（単位は <small>）、.s=比較相手や単位。
+   色は .up（良い変化）.down（悪い変化）.ac（いちばん見てほしい1つ）だけ */
+.dg-hero{display:grid;grid-template-columns:1fr 1fr;gap:16px 20px}
+.dg-hero .k{font-size:12.5px;color:var(--mu)}
+.dg-hero .v{font-size:clamp(28px,8.5cqi,42px);font-weight:800;line-height:1.15;letter-spacing:-.01em;font-variant-numeric:tabular-nums;margin:2px 0;overflow-wrap:anywhere}
+.dg-hero .v small{font-size:.55em;font-weight:700;margin-left:2px}
+.dg-hero .s{font-size:12px;color:var(--mu)}
+.dg-hero.one{grid-template-columns:1fr}
+.dg-hero.one .v{font-size:clamp(40px,14cqi,64px);line-height:1.05}
+.dg .up{color:#5fc47e}.dg .down{color:#ef6b6b}.dg .v.ac{color:var(--ac)}
+/* 前→後：古い値に取り消し線、矢印、新しい値、変化率 */
+.dg-delta{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap}
+.dg-delta .a{font-size:24px;font-weight:700;color:var(--mu);text-decoration:line-through;text-decoration-thickness:2px}
+.dg-delta .arr{font-size:18px;color:var(--mu);padding-bottom:4px}
+.dg-delta .b{font-size:clamp(34px,11cqi,50px);font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums}
+.dg-pill{display:inline-block;font-size:12.5px;font-weight:700;padding:2px 10px;border-radius:999px;background:color-mix(in srgb,currentColor 16%,transparent);margin-bottom:6px}
+/* メタ行・バッジ・出典チップ */
+.dg-meta{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--mu);font-size:12.5px}
+.dg-badge{display:inline-block;font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;vertical-align:2px;margin-left:6px;background:color-mix(in srgb,#e8894a 22%,transparent);color:#f0a36b}
+.dg-badge.ok{background:color-mix(in srgb,#4fb08a 22%,transparent);color:#6fcfa5}
+.dg-badge.info{background:var(--tint);color:var(--ac)}
+.dg-src{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;padding:2px 9px;border-radius:999px;background:color-mix(in srgb,var(--mu) 16%,transparent);color:var(--mu);text-decoration:none;cursor:pointer;vertical-align:1px}
+.dg-src img{width:12px;height:12px;border-radius:3px}
+/* 商品・場所のカード：画像＋名前＋値段＋一言＋リンク。.dg-items で縦に並べる */
+.dg-items{display:flex;flex-direction:column}
+.dg-item{display:grid;grid-template-columns:clamp(84px,28cqi,128px) 1fr;gap:14px;padding:14px 0;border-bottom:1px solid var(--bd);min-width:0}
+.dg-item:last-child{border-bottom:none}
+.dg-item>img,.dg-item>.ph{width:100%;aspect-ratio:1;object-fit:cover;border-radius:14px;background:#fff}
+.dg-item>.ph{display:grid;place-items:center;font-size:34px;background:var(--tint)}
+.dg-item h4{margin:0;font-size:15px}
+.dg-item .price{font-size:20px;font-weight:800;margin:2px 0;font-variant-numeric:tabular-nums}
+.dg-item p{margin:2px 0 4px;font-size:13px}
+.dg-item a{color:var(--fg);font-size:13px;text-decoration:underline dotted;text-underline-offset:3px;cursor:pointer}
+/* カード（白地の箱。計算カード・レシピの材料など、触れる部品の入れ物） */
+.dg-box{background:var(--cd);border:1px solid var(--bd);border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:2px;min-width:0}
+/* 切り替え（data-scale-set で倍率を選ぶ） */
+.dg-seg{display:flex;gap:4px;margin:6px 0 8px;padding:3px;border-radius:12px;background:color-mix(in srgb,var(--mu) 10%,transparent)}
+.dg-seg button{flex:1;border:0;background:transparent;color:var(--mu);font:inherit;font-size:13px;padding:6px 0;border-radius:9px;cursor:pointer}
+.dg-seg button.on{background:var(--cd);color:var(--fg);font-weight:700;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+/* チェックリスト（data-check の行をタップで消し込み） */
+.dg-li{display:flex;align-items:center;gap:10px;padding:7px 0;min-width:0}
+.dg-li[data-check]{cursor:pointer;user-select:none}
+.dg-li .c{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--mu);flex:none;display:grid;place-items:center;font-size:12px;line-height:1}
+.dg-li.done .c{background:var(--fg);border-color:var(--fg);color:var(--cd)}
+.dg-li.done .t{text-decoration:line-through;color:var(--mu)}
+.dg-li .t{min-width:0;overflow-wrap:anywhere}
+.dg-li .q{margin-left:auto;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.dg-li .t small{display:block;color:var(--mu);font-size:12px}
+/* −／＋（data-step） */
+.dg-step{display:flex;align-items:center;gap:8px;margin-left:auto;flex:none}
+.dg-step button{width:30px;height:30px;border-radius:50%;border:1.5px solid var(--bd);background:transparent;color:var(--fg);font-size:16px;line-height:1;cursor:pointer}
+.dg-step .n{min-width:42px;text-align:center;font-variant-numeric:tabular-nums}
+.dg-sumrow{display:flex;justify-content:space-between;font-size:13.5px;padding:3px 0}
+.dg-total{font-size:clamp(28px,9cqi,36px);font-weight:800;font-variant-numeric:tabular-nums;line-height:1.15}
+/* 続きを頼むボタン（data-hermes-send。押すと nox に送る） */
+.dg-ask{display:flex;flex-wrap:wrap;gap:6px}
+.dg-ask button{border:1px solid var(--bd);background:transparent;color:var(--fg);font:inherit;font-size:12.5px;padding:5px 12px;border-radius:999px;cursor:pointer}
+.dg-ask button:hover{border-color:var(--ac)}
+.dg-ask button.sent{opacity:.55}
+.dg a,.dg button,.dg [data-check],.dg [data-hermes-send]{cursor:pointer}
+/* ================= 比較の部品（見出しごとに1つ置く） ================= */
+/* 系列の色：1つ目 .s1（青）、2つ目 .s2（緑）、3つ目 .s3（橙）。凡例は .dg-legend */
+.dg-legend{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px 12px;font-size:12px;color:var(--mu)}
+.dg-legend span::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;background:var(--c)}
+.dg .s1{--c:var(--s1)}.dg .s2{--c:var(--s2)}.dg .s3{--c:var(--s3)}
+/* 縮尺をそろえた立方体（kit.js が SVG を描く）。data-scale-unit で単位、各 .it に data-size と名前 */
+.dg-scale{display:flex;align-items:flex-end;justify-content:space-around;gap:12px;padding:10px 4px 0}
+.dg-scale .it{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0;flex:1}
+.dg-scale svg{display:block;width:100%;height:auto;overflow:visible}
+.dg-scale .nm{font-weight:700;font-size:clamp(14px,4.5cqi,20px)}
+.dg-scale-sum{text-align:center;font-weight:700;font-size:15px;margin-top:2px}
+/* 2系列のバー（項目ごとに並べる）。各 .b に --v（0〜100、共通の最大値で割る）と .s1/.s2 */
+.dg-bars2{display:flex;flex-direction:column;gap:12px}
+.dg-bars2 .g>b{display:block;font-size:13px;font-weight:600;margin-bottom:4px}
+.dg-bars2 .b{display:grid;grid-template-columns:1fr 28px;align-items:center;gap:8px;height:16px}
+.dg-bars2 .b i{display:block;height:7px;border-radius:4px;width:calc(var(--v)*1%);background:var(--c)}
+.dg-bars2 .b span{font-size:12px;color:var(--mu);text-align:right;font-variant-numeric:tabular-nums}
+/* 写真2枚の並び（製品・仕組みの見た目の比較）。<img> は make_preview.py が埋め込む */
+.dg-photos{display:grid;grid-template-columns:repeat(var(--c,2),minmax(0,1fr));gap:12px}
+.dg-photos figure{margin:0;min-width:0}
+.dg-photos img,.dg-photos .ph{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:14px;background:#f2f2f2}
+.dg-photos .ph{display:grid;place-items:center;font-size:30px;background:var(--tint)}
+.dg-photos.contain img{object-fit:contain;background:#fff}
+.dg-photos figcaption{margin-top:6px}
+.dg-photos figcaption b{display:block;font-size:14px}
+.dg-photos figcaption span{display:block;font-size:12.5px;color:var(--mu);line-height:1.45}
+/* 実測の比較：名前・大きな数字・長さのそろったバー。.dg-race の各 .r に --v と系列 */
+.dg-race{display:flex;flex-direction:column;gap:12px}
+.dg-race .r .k{font-size:12.5px;color:var(--mu)}
+.dg-race .r .v{font-size:clamp(24px,7.5cqi,34px);font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--c,var(--fg))}
+.dg-race .r .v small{font-size:.55em;margin-left:2px}
+.dg-race .r .t{height:9px;border-radius:5px;margin-top:4px;width:calc(var(--v)*1%);background:var(--c,var(--ac))}
+.dg-race .r.dim .v{color:var(--mu)}
+/* ================= 説明の部品（仕組み・方式の比較） ================= */
+/* 画像ギャラリー：大1枚＋小3枚（最後の1枚に data-more="+N" で残りの枚数） */
+.dg-gallery{display:grid;grid-template-columns:2fr 1fr;grid-template-rows:repeat(3,1fr);gap:4px;border-radius:14px;overflow:hidden;aspect-ratio:16/9}
+.dg-gallery>*{position:relative;min-width:0;min-height:0}
+.dg-gallery>:first-child{grid-row:1/4}
+.dg-gallery img,.dg-gallery .ph{display:block;width:100%;height:100%;object-fit:cover;background:var(--tint)}
+.dg-gallery .ph{display:grid;place-items:center;font-size:22px}
+.dg-gallery [data-more]::after{content:attr(data-more);position:absolute;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.5);color:#fff;font-weight:700;font-size:18px}
+.dg-gallery.two{grid-template-columns:1fr 1fr;grid-template-rows:1fr}
+.dg-gallery.two>:first-child{grid-row:auto}
+/* 方式の左右比較：同じ形の図を2つ並べる（狭幅で上下）。各 .dg-arch に h4・小見出し・図・一文 */
+.dg-archs{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@container (max-width:520px){.dg-archs{grid-template-columns:1fr}}
+.dg-arch{border:1px solid var(--bd);border-radius:16px;padding:14px 12px;display:flex;flex-direction:column;gap:8px;min-width:0;background:var(--cd)}
+.dg-arch h4{margin:0;font-size:14.5px}
+.dg-arch .sub{font-size:12px;color:var(--mu);margin-top:-6px}
+.dg-arch .ins{display:grid;grid-template-columns:repeat(var(--n,3),minmax(0,1fr));gap:6px}
+.dg-arch .ins>span{border:1.5px solid var(--c,var(--bd));background:color-mix(in srgb,var(--c,var(--mu)) 14%,transparent);border-radius:9px;padding:7px 2px;text-align:center;font-size:12.5px;font-weight:600;min-width:0;overflow-wrap:anywhere}
+.dg-arch .fan{height:22px;position:relative}
+.dg-arch .fan::before{content:"";position:absolute;left:calc(50%/var(--n,3));right:calc(50%/var(--n,3));top:0;height:50%;border:1.5px solid var(--bd);border-top:none;border-radius:0 0 6px 6px}
+.dg-arch .fan::after{content:"";position:absolute;left:50%;top:50%;bottom:0;border-left:1.5px solid var(--bd)}
+.dg-arch .core{margin:0 10%;border:1.5px solid var(--c,var(--ac));background:color-mix(in srgb,var(--c,var(--ac)) 16%,transparent);border-radius:11px;padding:9px 6px;text-align:center;font-weight:700;font-size:14px}
+.dg-arch .core small{display:block;font-weight:400;font-size:11.5px;color:var(--mu)}
+.dg-arch .ln{height:14px;margin:0 auto;border-left:1.5px solid var(--bd)}
+.dg-arch .out{margin:0 10%;border:1.5px solid var(--bd);border-radius:11px;padding:8px 6px;text-align:center;font-weight:600;font-size:13.5px}
+.dg-arch p{margin:2px 0 0;font-size:12.5px;color:var(--mu)}
+/* 概念図：入力 → 処理 → 出力を、絵（絵文字やSVG）付きの3段で。横幅があれば横、狭ければ縦 */
+.dg-concept{display:grid;grid-template-columns:1fr auto 1fr auto 1fr;align-items:center;gap:6px}
+.dg-concept .st{border:1px solid var(--bd);border-radius:14px;padding:12px 8px;text-align:center;min-width:0;background:var(--cd)}
+.dg-concept .st .pic{font-size:28px;line-height:1.1;margin-bottom:4px}
+.dg-concept .st svg{display:block;width:100%;max-height:90px;margin:0 auto 4px}
+.dg-concept .st b{display:block;font-size:13.5px}
+.dg-concept .st small{display:block;font-size:11.5px;color:var(--mu)}
+.dg-concept .st.ac{border-color:var(--ac);background:var(--tint)}
+.dg-concept .to{color:var(--ac);font-size:18px}
+@container (max-width:520px){.dg-concept{grid-template-columns:1fr}.dg-concept .to{text-align:center;transform:rotate(90deg)}}
+
+</style>
+<div class="dg">
+<style>
+.mx{border:1px solid var(--border);border-radius:12px;background:var(--card);overflow:hidden;max-width:520px}
+.mx .bar{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px;opacity:.85}
+.mx .bar b{margin-right:auto}
+.mx .menu{padding:4px 0;font-size:13px}
+.mx .menu div{padding:5px 14px}
+.mx .menu .on{background:var(--accent);color:#fff;border-radius:4px;margin:0 6px;padding:5px 8px}
+.mx .msep{height:1px;background:var(--border);margin:4px 0}
+.dl{padding:14px;display:grid;gap:12px;font-size:13px}
+.dl h3{margin:0;font-size:15px}
+.dl .lb{opacity:.65;font-size:12px;margin-bottom:4px}
+.dl .in{border:1px solid var(--border);border-radius:6px;padding:6px 8px;display:flex;justify-content:space-between}
+.tr{display:grid;grid-template-columns:18px 10px 1fr auto;gap:8px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border)}
+.tr:last-child{border-bottom:0}
+.tr i{width:10px;height:10px;border-radius:3px;display:block}
+.tr .n{opacity:.6;font-variant-numeric:tabular-nums}
+.tr.off{opacity:.4}
+.ck{width:14px;height:14px;border:1.5px solid var(--muted-foreground);border-radius:3px}
+.ck.y{background:var(--accent);border-color:var(--accent)}
+.bd{font-size:10px;border:1px solid var(--border);border-radius:4px;padding:0 4px;margin-left:6px;opacity:.8}
+.list{border:1px solid var(--border);border-radius:8px}
+.tg{display:flex;align-items:center;gap:8px}
+.btns{display:flex;justify-content:flex-end;gap:8px}
+.btns span{border:1px solid var(--border);border-radius:6px;padding:5px 12px}
+.btns .p{background:var(--accent);color:#fff;border-color:var(--accent)}
+</style>
+<p class="dg-title">入口：メニューバー「ファイル」</p>
+<div class="mx"><div class="bar"><b>Float DAW</b><span>ファイル</span><span>編集</span><span>表示</span></div>
+<div class="menu"><div>新規プロジェクト　⌘N</div><div>プロジェクトを開く…　⌘O</div><div class="msep"></div><div>保存　⌘S</div><div>テンプレートとして保存…</div><div>オーディオを書き出し…</div><div class="on">MIDIを書き出し…</div><div class="msep"></div><div>プロジェクト選択へ戻る</div></div></div>
+<p class="dg-title" style="margin-top:16px">押すと開くダイアログ</p>
+<div class="mx"><div class="dl">
+<h3>MIDIを書き出し</h3>
+<div><div class="lb">保存先</div><div class="in"><span>~/Music/jrock.mid</span><span style="opacity:.6">参照…</span></div></div>
+<div><div class="lb">範囲</div><div class="in"><span>曲全体</span><span style="opacity:.6">▾</span></div></div>
+<div><div class="lb">トラック（4 / 5）　<u style="opacity:.7">すべて選択</u></div>
+<div class="list">
+<div class="tr"><span class="ck y"></span><i style="background:#e8a33d"></i><span>Piano</span><span class="n">412</span></div>
+<div class="tr"><span class="ck y"></span><i style="background:#4fa3e0"></i><span>Bass</span><span class="n">256</span></div>
+<div class="tr"><span class="ck y"></span><i style="background:#d9534f"></i><span>Drums</span><span class="n">508</span></div>
+<div class="tr"><span class="ck y"></span><i style="background:#7cc36b"></i><span>Lead</span><span class="n">108</span></div>
+<div class="tr off"><span class="ck"></span><i style="background:#a07be0"></i><span>Lead 下書き<span class="bd">ミュート</span></span><span class="n">96</span></div>
+</div></div>
+<div class="tg"><span class="ck"></span><span>ミュートしたトラックとクリップも書き出す</span></div>
+<div class="btns"><span>キャンセル</span><span class="p">書き出す</span></div>
+</div></div>
+<p class="dg-note">音声トラックは一覧に出さない。右の数字はノート数。ミュート中の行は、下のスイッチを入れると選べるようになる</p>
+</div>

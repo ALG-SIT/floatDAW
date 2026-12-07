@@ -690,6 +690,10 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 "export_audio",
                 "Render the project or stems to the requested output path.",
             ),
+            description::<float_media::MidiExportArgs>(
+                "export_midi",
+                "Write the committed project's MIDI as a Type 1 .mid file at a new path. Select tracks or the loop range if requested; existing files cannot be overwritten.",
+            ),
             description::<EmptyArgs>("cancel_export", "Cancel the active audio export."),
             description::<ExportStatusArgs>(
                 "get_export_status",
@@ -1093,6 +1097,17 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 }
                 Ok(json!({"request_id":request_id,"status":"pending","progress":0.0}))
             }
+            "export_midi" => {
+                let args: float_media::MidiExportArgs = decode(params)?;
+                let result =
+                    self.facade
+                        .export_midi(&args, false)
+                        .map_err(|error| match error {
+                            crate::facade::DesktopError::Tool(tool) => tool,
+                            other => desktop_error(other),
+                        })?;
+                serde_json::to_value(result).map_err(desktop_error)
+            }
             "get_export_status" => {
                 let args: ExportStatusArgs = decode(params)?;
                 let status = self
@@ -1220,6 +1235,22 @@ mod loop_index_agent_api_tests {
         assert!(!shared_method_requires_execution(
             "get_loop_library_index_status"
         ));
+    }
+
+    #[test]
+    fn midi_export_agent_contract_does_not_allow_overwrite() {
+        let schema = description::<float_media::MidiExportArgs>("export_midi", "").parameters;
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema["properties"].get("overwrite").is_none());
+        let clean = json!({"output_path":"song.mid", "track_ids": null});
+        assert!(decode::<float_media::MidiExportArgs>(clean).is_ok());
+        let overwrite = json!({"output_path":"song.mid", "overwrite": false});
+        assert!(decode::<float_media::MidiExportArgs>(overwrite).is_err());
+        assert_eq!(
+            shared_method_requires_execution("export_midi"),
+            shared_method_requires_execution("export_audio")
+        );
+        assert!(shared_method_requires_execution("export_midi"));
     }
 
     #[test]

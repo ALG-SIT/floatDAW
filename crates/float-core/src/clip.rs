@@ -169,6 +169,14 @@ impl ClipPlacement {
         }
     }
 
+    /// Resolves the clip anchor in project musical time, including absolute placements.
+    pub fn resolve_to_beat(self, tempo_map: &TempoMap) -> BeatTick {
+        match self {
+            Self::Musical { start } => start,
+            Self::Absolute { start } => tempo_map.sample_to_beat(start),
+        }
+    }
+
     /// v3.2 §1.5: nudges an absolute placement by an integer sample delta.
     pub fn nudge_samples(&mut self, delta: i64) -> Result<(), ClipModelError> {
         let Self::Absolute { start } = self else {
@@ -445,6 +453,18 @@ impl Note {
     }
 }
 
+/// Control changes that set MIDI pitch-bend sensitivity (RPN 0) and deselect it.
+pub const fn pitch_bend_range_rpn(semitones: u8) -> [(u8, u8); 6] {
+    [
+        (101, 0),
+        (100, 0),
+        (6, semitones),
+        (38, 0),
+        (101, 127),
+        (100, 127),
+    ]
+}
+
 /// One non-note MIDI expression event stored in a MIDI clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -606,6 +626,33 @@ pub struct MidiClipContent {
 }
 
 impl MidiClipContent {
+    /// Projects a clip-local MIDI position relative to its source offset.
+    /// Playback does not clip these positions to the clip extent.
+    pub fn timeline_tick(
+        &self,
+        clip_start: BeatTick,
+        local: BeatTick,
+    ) -> Result<BeatTick, TimeModelError> {
+        let relative = local
+            .get()
+            .checked_sub(self.local_start.get())
+            .ok_or(TimeModelError::ArithmeticOverflow { kind: "BeatTick" })?;
+        clip_start.checked_add(relative)
+    }
+
+    /// Returns a playable note's timeline bounds, before sample or file quantization.
+    pub fn timeline_note(
+        &self,
+        clip_start: BeatTick,
+        note: &Note,
+    ) -> Result<Option<(BeatTick, BeatTick)>, TimeModelError> {
+        if note.velocity == 0 || note.len == BeatTick::ZERO {
+            return Ok(None);
+        }
+        let start = self.timeline_tick(clip_start, note.start)?;
+        Ok(Some((start, start.checked_add(note.len.get())?)))
+    }
+
     /// Validates notes, events, and musical bounds.
     pub fn validate(&self) -> Result<(), ClipModelError> {
         self.local_start.validate()?;
@@ -689,6 +736,18 @@ impl Clip {
         };
         clip.validate()?;
         Ok(clip)
+    }
+
+    /// Resolves the visual end of this clip in project musical time.
+    pub fn end_beat(&self, tempo: &TempoMap) -> Result<BeatTick, TimeModelError> {
+        match self.extent {
+            ClipExtent::Musical { len } => {
+                self.placement.resolve_to_beat(tempo).checked_add(len.get())
+            }
+            ClipExtent::Samples { len } => {
+                Ok(tempo.sample_to_beat(self.placement.resolve_to_sample(tempo).checked_add(len)?))
+            }
+        }
     }
 
     /// Validates all duration, source, fade, and gain invariants.
