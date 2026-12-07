@@ -1,0 +1,311 @@
+use float_core::{
+    BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db, EffectInstance,
+    InstanceId, LoopRegion, MeterMap, MeterSegment, MidiClipContent, MidiEvent, MidiEventKind,
+    MixerState, Note, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta,
+    ProjectRevision, TICKS_PER_QUARTER, TempoMap, TimeSignature, Track, TrackId, TrackKind,
+    TrackMixState,
+};
+use float_media::{MidiExportArgs, MidiExportError, MidiExportRangeKind, MidiFile, export_midi};
+use uuid::Uuid;
+
+fn beat(quarters: i64) -> BeatTick {
+    BeatTick::new(quarters * TICKS_PER_QUARTER).unwrap()
+}
+
+fn track(n: u128, channel: u8, muted: bool, clip_muted: bool, drums: bool) -> Track {
+    let mut clip = Clip::new(
+        ClipId::from_uuid(Uuid::from_u128(1000 + n)),
+        ClipPlacement::Musical { start: beat(0) },
+        ClipExtent::Musical { len: beat(4) },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![Note::with_channel(beat(0), beat(4), 60, 90, channel)],
+            events: vec![MidiEvent::with_channel(
+                beat(2),
+                MidiEventKind::ProgramChange { program: 5 },
+                channel,
+            )],
+            local_start: beat(0),
+            local_len: beat(4),
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    clip.muted = clip_muted;
+    let chain = if drums {
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(2000 + n)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.drums".into(),
+            },
+            "drums",
+            0,
+        )]
+    } else {
+        Vec::new()
+    };
+    Track::from_parts(
+        TrackId::from_uuid(Uuid::from_u128(n)),
+        TrackKind::Midi,
+        format!("Part {n}"),
+        vec![clip],
+        chain,
+        Vec::new(),
+        TrackMixState {
+            mute: muted,
+            solo: n == 1,
+            ..Default::default()
+        },
+    )
+}
+
+fn fixture(tracks: Vec<Track>) -> Project {
+    let tempo = TempoMap::constant(48_000, 120.0)
+        .unwrap()
+        .add_change(
+            float_core::TempoChangeId::from_uuid(Uuid::from_u128(1234)),
+            beat(1),
+            60.0,
+        )
+        .unwrap();
+    let meter = MeterMap::new(vec![
+        MeterSegment::new(beat(0), TimeSignature::new(4, 4).unwrap()).unwrap(),
+        MeterSegment::new(beat(1), TimeSignature::new(3, 8).unwrap()).unwrap(),
+    ])
+    .unwrap();
+    let cycle = LoopRegion::new(
+        true,
+        tempo.beat_to_sample(beat(2)).get() as u64,
+        tempo.beat_to_sample(beat(3)).get() as u64,
+    )
+    .unwrap();
+    Project::with_project_state(
+        ProjectMeta::with_meter_map(
+            1,
+            ProjectId::from_uuid(Uuid::from_u128(9000)),
+            48_000,
+            tempo,
+            meter,
+        )
+        .unwrap(),
+        tracks,
+        MixerState::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        cycle,
+    )
+    .unwrap()
+}
+
+fn args(out: &std::path::Path) -> MidiExportArgs {
+    MidiExportArgs {
+        output_path: out.into(),
+        track_ids: None,
+        include_muted: false,
+        range_kind: MidiExportRangeKind::All,
+    }
+}
+
+#[test]
+fn loop_clips_notes_and_carries_tempo_and_meter() {
+    let project = fixture(vec![track(1, 0, false, false, false)]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("loop.mid"));
+    args.range_kind = MidiExportRangeKind::Loop;
+    let result = export_midi(&project, "Song", ProjectRevision::new(42), &args, false).unwrap();
+    let parsed = MidiFile::read(&result.path).unwrap();
+    let note = parsed.tracks[1].notes[0];
+    assert_eq!((note.tick, note.len, parsed.end_tick), (0, 960, 960));
+    assert_eq!(
+        parsed
+            .tempo_changes
+            .iter()
+            .map(|x| (x.tick, x.bpm))
+            .collect::<Vec<_>>(),
+        [(0, 60.0)]
+    );
+    assert_eq!(
+        parsed
+            .meter_changes
+            .iter()
+            .map(|x| (x.tick, x.numerator, x.denominator))
+            .collect::<Vec<_>>(),
+        [(0, 3, 8)]
+    );
+    assert_eq!(parsed.tracks[1].events[0].tick, 0);
+    assert_eq!(
+        (result.range.start_tick, result.range.end_tick),
+        (beat(2), beat(3))
+    );
+    assert_eq!(result.revision, 42);
+}
+
+#[test]
+fn invalid_tracks_and_empty_results_do_not_create_files() {
+    let audio = Track::new(
+        TrackId::from_uuid(Uuid::from_u128(2)),
+        TrackKind::Audio,
+        "Audio",
+    );
+    let project = fixture(vec![track(1, 0, true, false, false), audio]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("check.mid"));
+    for bad in [2, 77] {
+        args.track_ids = Some(vec![
+            project.tracks()[0].id(),
+            TrackId::from_uuid(Uuid::from_u128(bad)),
+        ]);
+        assert!(matches!(
+            export_midi(&project, "Song", ProjectRevision::new(0), &args, false),
+            Err(MidiExportError::InvalidTrackIds)
+        ));
+    }
+    args.track_ids = None;
+    assert!(matches!(
+        export_midi(&project, "Song", ProjectRevision::new(0), &args, false),
+        Err(MidiExportError::NothingToExport)
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn no_clobber_preserves_bytes_and_cleans_staging() {
+    let project = fixture(vec![track(1, 0, false, false, false)]);
+    let dir = tempfile::tempdir().unwrap();
+    let args = args(&dir.path().join("existing.mid"));
+    std::fs::write(&args.output_path, b"existing contents").unwrap();
+    assert!(matches!(
+        export_midi(&project, "Song", ProjectRevision::new(0), &args, false),
+        Err(MidiExportError::OutputExists)
+    ));
+    assert_eq!(
+        std::fs::read(&args.output_path).unwrap(),
+        b"existing contents"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let result = export_midi(&project, "Song", ProjectRevision::new(0), &args, true).unwrap();
+    let bytes = std::fs::read(&args.output_path).unwrap();
+    assert_eq!(result.bytes, bytes.len());
+    assert_eq!(result.blake3, blake3::hash(&bytes).to_hex().as_str());
+}
+
+#[test]
+fn muted_tracks_and_clips_are_opt_in_and_solo_does_not_filter() {
+    let project = fixture(vec![
+        track(1, 0, false, false, false),
+        track(2, 0, false, false, false),
+        track(3, 0, true, false, false),
+        track(4, 0, false, true, false),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("muted.mid"));
+    assert_eq!(
+        export_midi(&project, "Song", ProjectRevision::new(0), &args, false)
+            .unwrap()
+            .notes,
+        2
+    );
+    args.include_muted = true;
+    assert_eq!(
+        export_midi(&project, "Song", ProjectRevision::new(0), &args, true)
+            .unwrap()
+            .notes,
+        4
+    );
+}
+
+#[test]
+fn automatic_channels_skip_drums_and_cycle_without_changing_explicit_channels() {
+    let project = fixture(
+        (1..=19)
+            .map(|n| track(n, if n == 3 { 12 } else { 0 }, false, false, n == 2))
+            .collect(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let args = args(&dir.path().join("channels.mid"));
+    let result = export_midi(&project, "Song", ProjectRevision::new(0), &args, false).unwrap();
+    let midi = MidiFile::read(&args.output_path).unwrap();
+    let expected = [
+        0, 9, 12, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 0, 1,
+    ];
+    assert_eq!(
+        result
+            .tracks
+            .iter()
+            .map(|x| x.channel.unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        midi.tracks[1..]
+            .iter()
+            .map(|x| (x.notes[0].channel, x.events[0].channel))
+            .collect::<Vec<_>>(),
+        expected.map(|x| (x, x))
+    );
+}
+
+#[test]
+fn empty_loop_is_rejected_without_creating_a_file() {
+    let source = fixture(vec![track(1, 0, false, false, false)]);
+    let project = Project::with_project_state(
+        source.meta().clone(),
+        source.tracks().to_vec(),
+        MixerState::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        LoopRegion::new(false, 0, 0).unwrap(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("empty-loop.mid"));
+    args.range_kind = MidiExportRangeKind::Loop;
+    assert!(matches!(
+        export_midi(&project, "Song", ProjectRevision::ZERO, &args, false),
+        Err(MidiExportError::InvalidRange)
+    ));
+    assert!(!args.output_path.exists());
+}
+
+#[test]
+fn selected_tracks_keep_arrangement_order() {
+    let project = fixture((1..=3).map(|n| track(n, 0, false, false, false)).collect());
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("selection.mid"));
+    let first = project.tracks()[0].id();
+    let last = project.tracks()[2].id();
+    args.track_ids = Some(vec![last, first, last]);
+    let result = export_midi(&project, "Song", ProjectRevision::ZERO, &args, false).unwrap();
+    assert_eq!(
+        result.tracks.iter().map(|t| t.track_id).collect::<Vec<_>>(),
+        [first, last]
+    );
+    let file = MidiFile::read(&result.path).unwrap();
+    assert_eq!(
+        file.tracks
+            .iter()
+            .map(|t| t.name.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["Song", "Part 1", "Part 3"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn no_clobber_keeps_a_dangling_symlink() {
+    let project = fixture(vec![track(1, 0, false, false, false)]);
+    let dir = tempfile::tempdir().unwrap();
+    let args = args(&dir.path().join("already-present.mid"));
+    let absent = dir.path().join("absent.mid");
+    std::os::unix::fs::symlink(&absent, &args.output_path).unwrap();
+    assert!(matches!(
+        export_midi(&project, "Song", ProjectRevision::ZERO, &args, false),
+        Err(MidiExportError::OutputExists)
+    ));
+    assert_eq!(std::fs::read_link(&args.output_path).unwrap(), absent);
+    assert!(!absent.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
