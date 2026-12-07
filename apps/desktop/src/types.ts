@@ -999,6 +999,27 @@ export type DesktopEvent =
   | { type: "plugin_health"; plugin_health: PluginHealthView[] }
   | { type: "backend"; backend: BackendStatus };
 
+/** Native Tauri arguments; the automation bridge maps these to snake_case. */
+export interface MidiExportArgs {
+  outputPath: string;
+  trackIds: string[];
+  includeMuted: boolean;
+  rangeKind: "all" | "loop";
+  overwrite: boolean;
+}
+
+export interface MidiExportResult {
+  path: string;
+  revision: number;
+  format: 1;
+  ticks_per_quarter: 960;
+  range: { start_tick: number; end_tick: number };
+  tracks: { track_id: string; name: string; channel: number | null; notes: number; events: number }[];
+  notes: number;
+  bytes: number;
+  blake3: string;
+}
+
 export interface ExportConfig {
   output_path: string;
   target_hz: number;

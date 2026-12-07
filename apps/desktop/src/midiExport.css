@@ -1,0 +1,60 @@
+/* MIDI uses the audio export dialog chrome, with a compact, scrollable track list. */
+.midi-export-dialog .path-row input { min-width: 0; }
+.midi-export-dialog .path-row button { white-space: nowrap; }
+.midi-export-track-section { margin-bottom: 16px; }
+.midi-export-track-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+  font-size: var(--font-sm);
+}
+.midi-export-track-header button {
+  min-height: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.midi-export-track-header button:disabled { opacity: .6; cursor: default; }
+.midi-export-tracks {
+  overflow-y: auto;
+  max-height: min(260px, 34dvh);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.midi-export-track {
+  display: grid;
+  grid-template-columns: 16px 10px minmax(0, 1fr) auto;
+  align-items: center;
+  min-height: 30px;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  box-sizing: border-box;
+  font-size: var(--font-sm);
+  cursor: pointer;
+}
+.midi-export-track:last-child { border-bottom: 0; }
+.midi-export-track.excluded { opacity: .46; cursor: default; }
+.midi-export-track input,
+.midi-export-include-muted input { margin: 0; accent-color: var(--accent); }
+.midi-export-track-color { width: 10px; height: 10px; border-radius: 3px; }
+.midi-export-track-label { display: flex; align-items: center; min-width: 0; gap: 6px; }
+.midi-export-track-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.midi-export-badge {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+}
+.midi-export-track-count { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.midi-export-empty { margin: 0 0 16px; color: var(--text-secondary); font-size: var(--font-sm); }
+.midi-export-include-muted { display: flex; align-items: center; gap: 8px; font-size: var(--font-sm); }
+.midi-export-dialog .export-error, .midi-export-dialog .export-success { margin: 12px 0 0; }
+.midi-export-dialog .export-actions { flex-wrap: wrap; }
