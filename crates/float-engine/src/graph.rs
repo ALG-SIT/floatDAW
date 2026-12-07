@@ -11290,49 +11290,38 @@ impl CompiledTrack {
         }
     }
 
-    fn for_each_pitch_bend_rpn(&self, mut dispatch: impl FnMut(u8, MidiEventKind)) {
-        let mut channels = [false; 16];
-        channels[0] = true;
-        for note in &self.midi_notes {
-            channels[usize::from(note.channel.min(15))] = true;
-        }
-        for event in &self.midi_events {
-            channels[usize::from(event.channel.min(15))] = true;
-        }
-        for (channel, active) in channels.into_iter().enumerate() {
-            if active {
-                for (controller, value) in float_core::pitch_bend_range_rpn(self.pitch_bend_range) {
-                    dispatch(
-                        channel as u8,
-                        MidiEventKind::ControlChange { controller, value },
-                    );
-                }
-            }
-        }
+    fn for_each_pitch_bend_rpn(&self, dispatch: impl FnMut(u8, MidiEventKind)) {
+        float_core::for_each_midi_pitch_bend_rpn(
+            self.midi_notes
+                .iter()
+                .map(|note| note.channel)
+                .chain(self.midi_events.iter().map(|event| event.channel)),
+            self.pitch_bend_range,
+            dispatch,
+        );
     }
 
     fn for_each_controller_chase(
         &self,
         source_sample: i64,
-        mut dispatch: impl FnMut(u8, MidiEventKind),
+        dispatch: impl FnMut(u8, MidiEventKind),
     ) {
-        self.for_each_pitch_bend_rpn(&mut dispatch);
-        let mut channels = [false; 16];
-        let mut event_channels = [false; 16];
-        channels[0] = true;
-        for note in &self.midi_notes {
-            channels[usize::from(note.channel.min(15))] = true;
-        }
-        for event in &self.midi_events {
-            channels[usize::from(event.channel.min(15))] = true;
-            event_channels[usize::from(event.channel.min(15))] = true;
-        }
-        for (channel, active) in channels.into_iter().enumerate().skip(1) {
-            if active && !event_channels[channel] {
-                dispatch(channel as u8, MidiEventKind::PitchBend { value: 8_192 });
-            }
-        }
-        for_each_controller_chase(&self.midi_events, source_sample, dispatch);
+        let events = self
+            .midi_events
+            .iter()
+            .map(|event| float_core::MidiChaseEvent {
+                position: event.sample,
+                channel: event.channel,
+                kind: event.kind,
+                muted: event.muted.load(Ordering::Acquire),
+            });
+        float_core::for_each_midi_track_chase(
+            self.midi_notes.iter().map(|note| note.channel),
+            events,
+            source_sample,
+            self.pitch_bend_range,
+            dispatch,
+        );
     }
 
     fn apply_mix(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
@@ -11679,84 +11668,19 @@ impl TimelineMidiLedger {
     }
 }
 
+#[cfg(test)]
 fn for_each_controller_chase(
     events: &[CompiledMidiEvent],
     source_sample: i64,
-    mut dispatch: impl FnMut(u8, MidiEventKind),
+    dispatch: impl FnMut(u8, MidiEventKind),
 ) {
-    let mut active_channels = [false; 16];
-    active_channels[0] = true;
-    for event in events {
-        active_channels[usize::from(event.channel.min(15))] = true;
-    }
-    for channel in 0..16 {
-        if !active_channels[usize::from(channel)] {
-            continue;
-        }
-        dispatch(channel, MidiEventKind::PitchBend { value: 8_192 });
-        let mut pitch = None;
-        let mut pressure = None;
-        let mut program = None;
-        for event in events.iter().filter(|event| {
-            event.channel == channel
-                && event.sample < source_sample
-                && !event.muted.load(Ordering::Acquire)
-        }) {
-            match event.kind {
-                MidiEventKind::PitchBend { .. } => pitch = Some(event.kind),
-                MidiEventKind::ChannelPressure { .. } => pressure = Some(event.kind),
-                MidiEventKind::ProgramChange { .. } => program = Some(event.kind),
-                MidiEventKind::ControlChange { .. } => {}
-            }
-        }
-        if let Some(kind) = pitch {
-            dispatch(channel, kind);
-        }
-        dispatch(channel, MidiEventKind::ChannelPressure { value: 0 });
-        if let Some(kind) = pressure {
-            dispatch(channel, kind);
-        }
-        if let Some(kind) = program {
-            dispatch(channel, kind);
-        }
-        for (index, event) in events.iter().enumerate() {
-            let MidiEventKind::ControlChange { controller, .. } = event.kind else {
-                continue;
-            };
-            if event.channel != channel
-                || events[..index].iter().any(|previous| {
-                    previous.channel == channel
-                        && matches!(previous.kind,
-                    MidiEventKind::ControlChange { controller: previous_controller, .. }
-                        if previous_controller == controller)
-                })
-            {
-                continue;
-            }
-            dispatch(
-                channel,
-                MidiEventKind::ControlChange {
-                    controller,
-                    value: 0,
-                },
-            );
-            let latest = events
-                .iter()
-                .filter(|candidate| {
-                    candidate.channel == channel
-                        && candidate.sample < source_sample
-                        && !candidate.muted.load(Ordering::Acquire)
-                        && matches!(candidate.kind,
-                        MidiEventKind::ControlChange { controller: candidate_controller, .. }
-                            if candidate_controller == controller)
-                })
-                .last()
-                .map(|candidate| candidate.kind);
-            if let Some(kind) = latest {
-                dispatch(channel, kind);
-            }
-        }
-    }
+    let events = events.iter().map(|event| float_core::MidiChaseEvent {
+        position: event.sample,
+        channel: event.channel,
+        kind: event.kind,
+        muted: event.muted.load(Ordering::Acquire),
+    });
+    float_core::for_each_midi_controller_chase(events, source_sample, dispatch);
 }
 
 enum CompiledProcessorKind {
@@ -13964,6 +13888,10 @@ fn equal_sample_range_by<T>(
 #[cfg(test)]
 #[path = "graph/hostblock_regression_tests.rs"]
 mod hostblock_regression_tests;
+
+#[cfg(test)]
+#[path = "graph/midi_export_chase_tests.rs"]
+mod midi_export_chase_tests;
 
 #[cfg(test)]
 mod midi_event_index_tests {

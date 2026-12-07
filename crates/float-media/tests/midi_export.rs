@@ -171,7 +171,11 @@ fn assert_bend_range_rpn(range: MidiExportRangeKind) {
         })
         .collect();
     assert_eq!(cc(1), expected, "{range:?}");
-    assert!(cc(2).is_empty());
+    let expected_default: Vec<_> = [(101, 0), (100, 0), (6, 2), (38, 0), (101, 127), (100, 127)]
+        .map(|(cc, value)| (0, 0, cc, value))
+        .into_iter()
+        .collect();
+    assert_eq!(cc(2), expected_default, "{range:?}");
 }
 
 #[test]
@@ -320,17 +324,56 @@ fn assert_loop_chase(latest: MidiEventKind, older: MidiEventKind) {
         args.include_muted = include_muted;
         let result = export_midi(&project, "Song", ProjectRevision::ZERO, &args, true).unwrap();
         let file = MidiFile::read(&result.path).unwrap();
+        let chased = if include_muted { older } else { latest };
+        let mut expected = Vec::new();
+        for channel in [0, 3, 7] {
+            expected.extend(
+                float_core::pitch_bend_range_rpn(2).map(|(controller, value)| {
+                    (
+                        0,
+                        channel,
+                        MidiEventKind::ControlChange { controller, value },
+                    )
+                }),
+            );
+        }
+        expected.extend([
+            (0, 0, MidiEventKind::PitchBend { value: 8_192 }),
+            (0, 0, MidiEventKind::ChannelPressure { value: 0 }),
+        ]);
+        for (channel, kind) in [(3, chased), (7, older)] {
+            expected.push((0, channel, MidiEventKind::PitchBend { value: 8_192 }));
+            if matches!(kind, MidiEventKind::PitchBend { .. }) {
+                expected.push((0, channel, kind));
+            }
+            expected.push((0, channel, MidiEventKind::ChannelPressure { value: 0 }));
+            if matches!(kind, MidiEventKind::ChannelPressure { .. })
+                || matches!(kind, MidiEventKind::ProgramChange { .. })
+            {
+                expected.push((0, channel, kind));
+            }
+            if let MidiEventKind::ControlChange { controller, .. } = kind {
+                expected.push((
+                    0,
+                    channel,
+                    MidiEventKind::ControlChange {
+                        controller,
+                        value: 0,
+                    },
+                ));
+                expected.push((0, channel, kind));
+            }
+        }
+        // An event at the loop start runs after all chased channels.
+        expected.push((0, 3, older));
         assert_eq!(
             file.tracks[1]
                 .events
                 .iter()
                 .map(|event| (event.tick, event.channel, event.kind))
                 .collect::<Vec<_>>(),
-            [
-                (0, 3, if include_muted { older } else { latest }),
-                (0, 7, older),
-                (0, 3, older), // An event at the loop start runs after chased state.
-            ]
+            expected,
+            "include_muted={include_muted}"
         );
     }
 }
@@ -447,20 +490,24 @@ fn automatic_channels_skip_drums_and_cycle_without_changing_explicit_channels() 
     let expected = [
         0, 9, 12, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 0, 1,
     ];
+    let mut expected_receipt_channels = expected.map(Some);
+    // Playback initializes channel zero even on a track whose notes use only channel 12.
+    expected_receipt_channels[2] = None;
     assert_eq!(
-        result
-            .tracks
-            .iter()
-            .map(|x| x.channel.unwrap())
-            .collect::<Vec<_>>(),
-        expected
+        result.tracks.iter().map(|x| x.channel).collect::<Vec<_>>(),
+        expected_receipt_channels
     );
+    let mut expected_first_event_channels = expected;
+    expected_first_event_channels[2] = 0;
     assert_eq!(
         midi.tracks[1..]
             .iter()
             .map(|x| (x.notes[0].channel, x.events[0].channel))
             .collect::<Vec<_>>(),
-        expected.map(|x| (x, x))
+        expected
+            .into_iter()
+            .zip(expected_first_event_channels)
+            .collect::<Vec<_>>()
     );
 }
 

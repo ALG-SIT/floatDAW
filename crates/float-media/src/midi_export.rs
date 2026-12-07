@@ -1,14 +1,14 @@
 //! ADR-0136: convert a committed project snapshot to SMF and publish it atomically.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     io::Write,
     path::{Path, PathBuf},
 };
 
 use float_core::{
-    BeatTick, ClipContent, MidiEventKind, PluginBackendKind, Project, ProjectRevision, SampleTime,
-    ScaleMode, TICKS_PER_QUARTER, Track, TrackId, TrackKind, pitch_bend_range_rpn,
+    BeatTick, ClipContent, MidiChaseEvent, PluginBackendKind, Project, ProjectRevision, SampleTime,
+    ScaleMode, TICKS_PER_QUARTER, Track, TrackId, TrackKind, for_each_midi_track_chase,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -178,6 +178,12 @@ pub fn export_midi(
             Some((start, end))
         }
     };
+    let start_sample = match args.range_kind {
+        MidiExportRangeKind::All => 0,
+        MidiExportRangeKind::Loop => {
+            i64::try_from(cycle.start()).map_err(|_| MidiExportError::InvalidRange)?
+        }
+    };
     let start_tick = loop_ticks.map_or(BeatTick::ZERO, |(start, _)| start);
     let loop_end = loop_ticks.map(|(_, end)| end);
     let file_loop_end = loop_end.map(|end| file_tick(end, start_tick).max(1));
@@ -212,16 +218,17 @@ pub fn export_midi(
             ..Default::default()
         };
         let mut channel_mask = 0u16;
-        let mut chase = BTreeMap::new();
+        let mut chase_events = Vec::new();
         for clip in track.clips() {
-            if clip.muted && !args.include_muted {
-                continue;
-            }
+            let clip_muted = clip.muted && !args.include_muted;
             let ClipContent::Midi(midi) = &clip.content else {
                 continue;
             };
             let clip_start = clip.placement.resolve_to_beat(tempo);
             for note in &midi.notes {
+                if clip_muted {
+                    continue;
+                }
                 let Some((on, off)) = midi.timeline_note(clip_start, note)? else {
                     continue;
                 };
@@ -253,6 +260,15 @@ pub fn export_midi(
             }
             for event in &midi.events {
                 let at = midi.timeline_tick(clip_start, event.at)?;
+                chase_events.push(MidiChaseEvent {
+                    position: tempo.beat_to_sample(at).get(),
+                    channel: event.channel.min(15),
+                    kind: event.kind,
+                    muted: clip_muted,
+                });
+                if clip_muted {
+                    continue;
+                }
                 let channel = automatic.unwrap_or(event.channel.min(15));
                 if in_range(at) {
                     let tick = file_tick(at, start_tick);
@@ -264,46 +280,37 @@ pub fn export_midi(
                     });
                     channel_mask |= 1 << channel;
                     end_tick = end_tick.max(at);
-                } else if loop_ticks.is_some() && at < start_tick {
-                    // As in playback chase, compare sample positions. Equal samples retain
-                    // clip/event traversal order, so the later entry wins a tie.
-                    let sample = tempo.beat_to_sample(at).get() as u64;
-                    if sample < cycle.start() {
-                        let key = (channel, chase_order(event.kind));
-                        let latest = chase.entry(key).or_insert((sample, event.kind));
-                        if sample >= latest.0 {
-                            *latest = (sample, event.kind);
-                        }
-                        channel_mask |= 1 << channel;
-                    }
                 }
             }
         }
-        part.events.splice(
-            ..0,
-            chase
-                .into_iter()
-                .map(|((channel, _), (_, kind))| MidiFileEvent {
+        // Playback's compiler uses a stable sample sort after clip/event traversal.
+        chase_events.sort_by_key(|event| event.position);
+        let note_channels = track
+            .clips()
+            .iter()
+            .filter_map(|clip| match &clip.content {
+                ClipContent::Midi(midi) => Some(&midi.notes),
+                ClipContent::Audio(_) => None,
+            })
+            .flat_map(|notes| notes.iter())
+            .map(|note| note.channel);
+        let mut initial_events = Vec::new();
+        for_each_midi_track_chase(
+            note_channels,
+            chase_events.into_iter(),
+            start_sample,
+            track.pitch_bend_range(),
+            |source_channel, kind| {
+                let channel = automatic.unwrap_or(source_channel.min(15));
+                channel_mask |= 1 << channel;
+                initial_events.push(MidiFileEvent {
                     tick: 0,
                     channel,
                     kind,
-                }),
+                });
+            },
         );
-        if track.pitch_bend_range() != 2 {
-            let rpn = pitch_bend_range_rpn(track.pitch_bend_range());
-            part.events.splice(
-                ..0,
-                (0..16)
-                    .filter(|channel| channel_mask & (1 << channel) != 0)
-                    .flat_map(|channel| {
-                        rpn.map(|(controller, value)| MidiFileEvent {
-                            tick: 0,
-                            channel,
-                            kind: MidiEventKind::ControlChange { controller, value },
-                        })
-                    }),
-            );
-        }
+        part.events.splice(..0, initial_events);
         tracks.push(MidiExportTrack {
             track_id: track.id(),
             name: track.name().to_owned(),
@@ -444,16 +451,6 @@ fn publish_midi_file(
             Err(MidiExportError::OutputLocationUnsupported)
         }
         Err(_) => Err(MidiExportError::Write),
-    }
-}
-
-// Same expression kinds as playback chase, but only values present in the source.
-fn chase_order(kind: MidiEventKind) -> u8 {
-    match kind {
-        MidiEventKind::PitchBend { .. } => 0,
-        MidiEventKind::ChannelPressure { .. } => 1,
-        MidiEventKind::ProgramChange { .. } => 2,
-        MidiEventKind::ControlChange { controller, .. } => 3 + controller,
     }
 }
 
