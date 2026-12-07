@@ -15645,25 +15645,36 @@ mod stop_release_queue_tests {
             )
         };
         let track = &seed.tracks()[0];
-        let visible = Track::from_parts(
-            track.id(),
-            TrackKind::Midi,
-            "Visible",
-            vec![
-                absolute,
-                clip(musical, vec![Note::new(beat(1), beat(1), 75, 100)], true),
-            ],
-            track.chain().to_vec(),
-            Vec::new(),
-            TrackMixState::default(),
-        );
-        let project = Project::new(
+        let visible = |main_clip| {
+            Track::from_parts(
+                track.id(),
+                TrackKind::Midi,
+                "Visible",
+                vec![
+                    main_clip,
+                    clip(musical, vec![Note::new(beat(1), beat(1), 75, 100)], true),
+                ],
+                track.chain().to_vec(),
+                Vec::new(),
+                TrackMixState::default(),
+            )
+        };
+        let mut valid_clip = absolute.clone();
+        valid_clip.placement = ClipPlacement::Musical { start: beat(1) };
+        let mut project = Project::new(
             ProjectMeta::with_meter_map(1, seed.meta().project_id(), 48_000, tempo, meter).unwrap(),
-            vec![visible, hidden(78, "Muted track", true)],
+            vec![visible(valid_clip), hidden(78, "Muted track", true)],
             MixerState::default(),
             Vec::new(),
         )
         .unwrap();
+        // Project validation currently forbids absolute MIDI; inject it only into
+        // this test fixture to exercise the graph compiler's existing legacy branch.
+        let absolute_id = absolute.id;
+        project.tracks_mut()[0] = visible(absolute);
+        assert!(
+            matches!(project.validate(), Err(float_core::ProjectError::InvalidMidiTimeDomain(id)) if id == absolute_id)
+        );
         let graph = GraphCompiler::default()
             .compile(&project, &PlaybackMedia::new(), 1)
             .unwrap();
