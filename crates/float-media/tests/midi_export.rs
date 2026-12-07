@@ -110,6 +110,70 @@ fn args(out: &std::path::Path) -> MidiExportArgs {
     }
 }
 
+fn with_clips(source: &Track, clips: Vec<Clip>) -> Track {
+    Track::from_parts(
+        source.id(),
+        TrackKind::Midi,
+        source.name(),
+        clips,
+        Vec::new(),
+        Vec::new(),
+        TrackMixState::default(),
+    )
+}
+
+#[test]
+fn bend_range_rpn_for_full_export() {
+    assert_bend_range_rpn(MidiExportRangeKind::All);
+}
+
+#[test]
+fn bend_range_rpn_for_loop_export() {
+    assert_bend_range_rpn(MidiExportRangeKind::Loop);
+}
+
+fn assert_bend_range_rpn(range: MidiExportRangeKind) {
+    let seed = track(1, 0, false, false, false);
+    let mut clip = seed.clips()[0].clone();
+    let ClipContent::Midi(midi) = &mut clip.content else {
+        unreachable!()
+    };
+    midi.notes
+        .push(Note::with_channel(beat(2), beat(1), 62, 90, 4));
+    let project = fixture(vec![
+        with_clips(&seed, vec![clip])
+            .with_pitch_bend_range(12)
+            .unwrap(),
+        track(2, 0, false, false, false),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("bend.mid"));
+    args.range_kind = range;
+    let result = export_midi(&project, "Song", ProjectRevision::ZERO, &args, true).unwrap();
+    let parsed = MidiFile::read(&result.path).unwrap();
+    let cc = |part: usize| {
+        parsed.tracks[part]
+            .events
+            .iter()
+            .filter_map(|event| {
+                let MidiEventKind::ControlChange { controller, value } = event.kind else {
+                    return None;
+                };
+                Some((event.tick, event.channel, controller, value))
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<_> = [0, 4]
+        .into_iter()
+        .flat_map(|channel| {
+            [(101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127)]
+                .map(move |(cc, value)| (0, channel, cc, value))
+        })
+        .collect();
+    assert_eq!(cc(1), expected, "{range:?}");
+    assert!(cc(2).is_empty());
+}
+
 #[test]
 fn loop_clips_notes_and_carries_tempo_and_meter() {
     let project = fixture(vec![track(1, 0, false, false, false)]);
@@ -142,6 +206,133 @@ fn loop_clips_notes_and_carries_tempo_and_meter() {
         (beat(2), beat(3))
     );
     assert_eq!(result.revision, 42);
+}
+
+#[test]
+fn loop_chases_cc() {
+    assert_loop_chase(
+        MidiEventKind::ControlChange {
+            controller: 64,
+            value: 127,
+        },
+        MidiEventKind::ControlChange {
+            controller: 64,
+            value: 0,
+        },
+    );
+}
+
+#[test]
+fn loop_chases_program() {
+    assert_loop_chase(
+        MidiEventKind::ProgramChange { program: 27 },
+        MidiEventKind::ProgramChange { program: 11 },
+    );
+}
+
+#[test]
+fn loop_chases_bend() {
+    assert_loop_chase(
+        MidiEventKind::PitchBend { value: 9_321 },
+        MidiEventKind::PitchBend { value: 8_192 },
+    );
+}
+
+#[test]
+fn loop_chases_pressure() {
+    assert_loop_chase(
+        MidiEventKind::ChannelPressure { value: 65 },
+        MidiEventKind::ChannelPressure { value: 23 },
+    );
+}
+
+fn assert_loop_chase(latest: MidiEventKind, older: MidiEventKind) {
+    let seed = track(1, 0, false, false, false);
+    let make_clip = |id, start, event, muted| {
+        let mut clip = Clip::new(
+            ClipId::from_uuid(Uuid::from_u128(id)),
+            ClipPlacement::Musical { start: beat(start) },
+            ClipExtent::Musical { len: beat(4) },
+            ClipContent::Midi(MidiClipContent {
+                notes: vec![Note::with_channel(beat(0), beat(1), 60, 90, 3)],
+                events: event,
+                local_start: beat(0),
+                local_len: beat(4),
+            }),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        clip.muted = muted;
+        clip
+    };
+    let tracks = vec![with_clips(
+        &seed,
+        vec![
+            make_clip(
+                101,
+                0,
+                vec![
+                    MidiEvent::with_channel(beat(2), latest, 3),
+                    MidiEvent::with_channel(beat(1), older, 3),
+                    MidiEvent::with_channel(beat(1), older, 7),
+                ],
+                false,
+            ),
+            make_clip(
+                102,
+                4,
+                vec![MidiEvent::with_channel(beat(1), older, 3)],
+                true,
+            ),
+            make_clip(
+                103,
+                16,
+                vec![MidiEvent::with_channel(beat(0), older, 3)],
+                false,
+            ),
+        ],
+    )];
+    let tempo = TempoMap::constant(48_000, 120.0).unwrap();
+    let sample = |quarters| tempo.beat_to_sample(beat(quarters)).get() as u64;
+    let cycle = LoopRegion::new(true, sample(16), sample(32)).unwrap();
+    let project = Project::with_project_state(
+        ProjectMeta::with_meter_map(
+            1,
+            ProjectId::from_uuid(Uuid::from_u128(9000)),
+            48_000,
+            tempo,
+            MeterMap::constant(TimeSignature::new(4, 4).unwrap()).unwrap(),
+        )
+        .unwrap(),
+        tracks,
+        MixerState::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        cycle,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = args(&dir.path().join("chase.mid"));
+    args.range_kind = MidiExportRangeKind::Loop;
+    for include_muted in [false, true] {
+        args.include_muted = include_muted;
+        let result = export_midi(&project, "Song", ProjectRevision::ZERO, &args, true).unwrap();
+        let file = MidiFile::read(&result.path).unwrap();
+        assert_eq!(
+            file.tracks[1]
+                .events
+                .iter()
+                .map(|event| (event.tick, event.channel, event.kind))
+                .collect::<Vec<_>>(),
+            [
+                (0, 3, if include_muted { older } else { latest }),
+                (0, 7, older),
+                (0, 3, older), // An event at the loop start runs after chased state.
+            ]
+        );
+    }
 }
 
 #[test]

@@ -11245,14 +11245,7 @@ impl CompiledTrack {
             return true;
         }
         let mut sent = true;
-        for (controller, value) in [
-            (101, 0),
-            (100, 0),
-            (6, self.pitch_bend_range),
-            (38, 0),
-            (101, 127),
-            (100, 127),
-        ] {
+        for (controller, value) in float_core::pitch_bend_range_rpn(self.pitch_bend_range) {
             for &processor in &self.external_midi_processors {
                 sent &= self.processors[processor].midi_event_external(
                     self.hosted_chain.as_deref(),
@@ -11308,14 +11301,7 @@ impl CompiledTrack {
         }
         for (channel, active) in channels.into_iter().enumerate() {
             if active {
-                for (controller, value) in [
-                    (101, 0),
-                    (100, 0),
-                    (6, self.pitch_bend_range),
-                    (38, 0),
-                    (101, 127),
-                    (100, 127),
-                ] {
+                for (controller, value) in float_core::pitch_bend_range_rpn(self.pitch_bend_range) {
                     dispatch(
                         channel as u8,
                         MidiEventKind::ControlChange { controller, value },

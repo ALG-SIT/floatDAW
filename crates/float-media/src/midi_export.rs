@@ -1,10 +1,14 @@
 //! ADR-0136: convert a committed project snapshot to SMF and publish it atomically.
 
-use std::{collections::HashSet, io::Write, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::Write,
+    path::PathBuf,
+};
 
 use float_core::{
-    BeatTick, ClipContent, PluginBackendKind, Project, ProjectRevision, SampleTime, ScaleMode,
-    TICKS_PER_QUARTER, Track, TrackId, TrackKind,
+    BeatTick, ClipContent, MidiEventKind, PluginBackendKind, Project, ProjectRevision, SampleTime,
+    ScaleMode, TICKS_PER_QUARTER, Track, TrackId, TrackKind, pitch_bend_range_rpn,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -205,6 +209,7 @@ pub fn export_midi(
             ..Default::default()
         };
         let mut channel_mask = 0u16;
+        let mut chase = BTreeMap::new();
         for clip in track.clips() {
             if clip.muted && !args.include_muted {
                 continue;
@@ -245,10 +250,10 @@ pub fn export_midi(
             }
             for event in &midi.events {
                 let at = midi.timeline_tick(clip_start, event.at)?;
+                let channel = automatic.unwrap_or(event.channel.min(15));
                 if in_range(at) {
                     let tick = file_tick(at, start_tick);
                     let tick = file_loop_end.map_or(tick, |end| tick.min(end - 1));
-                    let channel = automatic.unwrap_or(event.channel.min(15));
                     part.events.push(MidiFileEvent {
                         tick,
                         kind: event.kind,
@@ -256,8 +261,45 @@ pub fn export_midi(
                     });
                     channel_mask |= 1 << channel;
                     end_tick = end_tick.max(at);
+                } else if loop_ticks.is_some() && at < start_tick {
+                    // As in playback chase, compare sample positions. Equal samples retain
+                    // clip/event traversal order, so the later entry wins a tie.
+                    let sample = tempo.beat_to_sample(at).get() as u64;
+                    if sample < cycle.start() {
+                        let key = (channel, chase_order(event.kind));
+                        let latest = chase.entry(key).or_insert((sample, event.kind));
+                        if sample >= latest.0 {
+                            *latest = (sample, event.kind);
+                        }
+                        channel_mask |= 1 << channel;
+                    }
                 }
             }
+        }
+        part.events.splice(
+            ..0,
+            chase
+                .into_iter()
+                .map(|((channel, _), (_, kind))| MidiFileEvent {
+                    tick: 0,
+                    channel,
+                    kind,
+                }),
+        );
+        if track.pitch_bend_range() != 2 {
+            let rpn = pitch_bend_range_rpn(track.pitch_bend_range());
+            part.events.splice(
+                ..0,
+                (0..16)
+                    .filter(|channel| channel_mask & (1 << channel) != 0)
+                    .flat_map(|channel| {
+                        rpn.map(|(controller, value)| MidiFileEvent {
+                            tick: 0,
+                            channel,
+                            kind: MidiEventKind::ControlChange { controller, value },
+                        })
+                    }),
+            );
         }
         tracks.push(MidiExportTrack {
             track_id: track.id(),
@@ -377,6 +419,16 @@ pub fn export_midi(
         bytes: bytes.len(),
         blake3: blake3::hash(&bytes).to_hex().to_string(),
     })
+}
+
+// Same expression kinds as playback chase, but only values present in the source.
+fn chase_order(kind: MidiEventKind) -> u8 {
+    match kind {
+        MidiEventKind::PitchBend { .. } => 0,
+        MidiEventKind::ChannelPressure { .. } => 1,
+        MidiEventKind::ProgramChange { .. } => 2,
+        MidiEventKind::ControlChange { controller, .. } => 3 + controller,
+    }
 }
 
 fn file_tick(position: BeatTick, origin: BeatTick) -> u64 {

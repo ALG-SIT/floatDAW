@@ -453,6 +453,18 @@ impl Note {
     }
 }
 
+/// Control changes that set MIDI pitch-bend sensitivity (RPN 0) and deselect it.
+pub const fn pitch_bend_range_rpn(semitones: u8) -> [(u8, u8); 6] {
+    [
+        (101, 0),
+        (100, 0),
+        (6, semitones),
+        (38, 0),
+        (101, 127),
+        (100, 127),
+    ]
+}
+
 /// One non-note MIDI expression event stored in a MIDI clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
