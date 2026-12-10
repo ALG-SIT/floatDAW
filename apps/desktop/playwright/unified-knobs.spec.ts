@@ -5,6 +5,7 @@ import type {} from "../src/remoteBackend";
 import type { PluginEditorState } from "../src/types";
 
 test.use({ viewport: { width: 1440, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+test.setTimeout(60_000);
 
 async function expectDial(body: Locator, diameter: number) {
   await expect(body).toBeVisible();
@@ -16,8 +17,11 @@ async function expectDial(body: Locator, diameter: number) {
     return {
       width: parseFloat(ring.width), height: parseFloat(ring.height), ring: ring.backgroundImage,
       insets: [cap.top, cap.right, cap.bottom, cap.left].map(parseFloat), cap: cap.backgroundImage,
+      capBorder: cap.borderColor, capHeight: parseFloat(cap.height), capBorderWidth: parseFloat(cap.borderTopWidth),
       innerRing: getComputedStyle(face, "::after").content !== "none" && getComputedStyle(face, "::after").display !== "none",
-      needleWidth: needle.width, needleColor: needle.backgroundColor,
+      needleWidth: needle.width, needleHeight: parseFloat(needle.height), needleColor: needle.backgroundColor,
+      hitWidth: parseFloat(getComputedStyle(node.querySelector("input.knob")!).width),
+      hitHeight: parseFloat(getComputedStyle(node.querySelector("input.knob")!).height),
       accent: ring.getPropertyValue("--accent").trim(),
     };
   });
@@ -28,6 +32,9 @@ async function expectDial(body: Locator, diameter: number) {
   for (const inset of style.insets) expect(inset / diameter).toBeCloseTo(3 / 28, 3);
   expect(style.innerRing).toBe(false);
   expect(style.needleWidth).toBe("2px");
+  expect(style.needleHeight / (style.capHeight - 2 * style.capBorderWidth)).toBeCloseTo(0.4, 3);
+  expect(style.hitWidth).toBe(style.width);
+  expect(style.hitHeight).toBe(style.height);
   // Normalize the theme token the same way the browser serializes background colors.
   const accent = await body.evaluate((node, color) => {
     const probe = document.createElement("span");
@@ -38,6 +45,31 @@ async function expectDial(body: Locator, diameter: number) {
     return result;
   }, style.accent);
   expect(style.needleColor).toBe(accent);
+  expect(style.ring).toContain(accent);
+  const tokens = await body.evaluate(node => {
+    const resolve = (token: string) => {
+      const probe = document.createElement("span");
+      probe.style.color = `var(${token})`;
+      node.append(probe);
+      const result = getComputedStyle(probe).color;
+      probe.remove();
+      return result;
+    };
+    return {
+      theme: document.documentElement.dataset.theme,
+      ring: resolve("--dial-ring"), capEdge: resolve("--dial-cap-edge"),
+      groove: resolve("--fader-track-bg"), grooveEdge: resolve("--fader-track-edge"),
+    };
+  });
+  if (tokens.theme === "dark") {
+    expect(tokens.ring).toBe("rgb(10, 10, 11)");
+    expect(tokens.capEdge).toBe("rgb(44, 44, 48)");
+  } else {
+    expect(tokens.ring).toBe(tokens.groove);
+    expect(tokens.capEdge).toBe(tokens.grooveEdge);
+  }
+  expect(style.ring).toContain(tokens.ring);
+  expect(style.capBorder).toBe(tokens.capEdge);
   return style;
 }
 
@@ -78,8 +110,65 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
+for (const theme of ["light", "dark"]) {
+  test(`send dials use the same design in ${theme}`, async ({ page }) => {
+    const piano = {
+      track_id: "piano", name: "Piano", kind: "midi" as const, gain_db: 0, pan: 0,
+      mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
+    };
+    const master = { ...piano, track_id: "master", name: "Master", kind: "master" as const };
+    await installTauriFixture(page, {
+      tracks: [piano, master],
+      sends: [{ source: "piano", destination: "master", gain: 0, enabled: true, pre_fader: false, source_output: null, destination_input: null }],
+    });
+    await page.addInitScript(t => localStorage.setItem("float-theme-preference", t), theme);
+    await page.goto("/");
+    await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
+    await page.getByRole("tab", { name: "Sends", exact: true }).click();
+    await expectDial(page.locator(".device-sends-panel .send-controls .knob-body").first(), 40);
+  });
+
+  test(`synth dials use the same design in ${theme}`, async ({ page }) => {
+    const state: PluginEditorState = {
+      instance_id: "synth-unified", name: "float.synth", plugin_id: { backend: "built_in", id: "float.synth" }, enabled: true,
+      revision: 1, sample_rate: 48_000, media_slots: [],
+      parameters: [
+        { id: "waveform", name: "Waveform", unit: "choice", minimum: 0, maximum: 3, default_value: 0, value: 0 },
+        { id: "attack_ms", name: "Attack", unit: "ms", minimum: 1, maximum: 5000, default_value: 10, value: 25 },
+      ],
+    };
+    await page.setViewportSize({ width: 900, height: 700 });
+    await installTauriFixture(page);
+    await page.addInitScript(({ fixture, theme }) => {
+      localStorage.setItem("float-theme-preference", theme);
+      const ipc = window.__TAURI_INTERNALS__!;
+      const invoke = ipc.invoke;
+      ipc.invoke = (command, args) => command === "get_plugin_editor_state" ? Promise.resolve(fixture) : invoke(command, args);
+    }, { fixture: state, theme });
+    await page.goto("/?plugin-editor=synth-unified");
+    await expectDial(page.locator('[data-param="attack_ms"] .knob-body'), 38);
+  });
+
+  test(`generic plugin dials use the same design in ${theme}`, async ({ page }) => {
+    const state: PluginEditorState = {
+      instance_id: "generic-unified", name: "Generic VST3", plugin_id: { backend: "vst3", id: "vst3:Vendor.Generic" }, enabled: true,
+      revision: 1, sample_rate: 48_000, media_slots: [],
+      parameters: [{ id: "mix", name: "Dry/Wet", unit: "normalized", minimum: 0, maximum: 1, default_value: 0.5, value: 0.8 }],
+    };
+    await installTauriFixture(page);
+    await page.addInitScript(({ fixture, theme }) => {
+      localStorage.setItem("float-theme-preference", theme);
+      const ipc = window.__TAURI_INTERNALS__!;
+      const invoke = ipc.invoke;
+      ipc.invoke = (command, args) => command === "get_plugin_editor_state" ? Promise.resolve(fixture) : invoke(command, args);
+    }, { fixture: state, theme });
+    await page.goto("/?plugin-editor=generic-unified");
+    await expectDial(page.locator(".plugin-editor-param-item .knob-body"), 40);
+  });
+}
+
 for (const id of ["eq", "preamp"]) {
-  test(`${id} dials preserve size and put band tints on the arc only`, async ({ page }) => {
+  test(`${id} dials preserve size and use the common accent`, async ({ page }) => {
     const param = id === "eq" ? "low_gain_db" : "input_gain_db";
     const params = id === "eq"
       ? [[param, -18, 18, 9], ["mid_gain_db", -18, 18, 0], ["mid_frequency_hz", 120, 8000, 1000], ["high_gain_db", -18, 18, 0]] as const
@@ -97,7 +186,6 @@ for (const id of ["eq", "preamp"]) {
       ipc.invoke = (command, args) => command === "get_plugin_editor_state" ? Promise.resolve(fixture) : invoke(command, args);
     }, state);
     await page.goto(`/?plugin-editor=${id}`);
-    const { ring } = await expectDial(page.locator(`[data-param="${param}"] .knob-body`), id === "eq" ? 38 : 76);
-    if (id === "eq") expect(ring).toContain("rgb(95, 179, 207) 135deg, rgb(95, 179, 207) 202.5deg");
+    await expectDial(page.locator(`[data-param="${param}"] .knob-body`), id === "eq" ? 38 : 76);
   });
 }

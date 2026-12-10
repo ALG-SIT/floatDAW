@@ -83,7 +83,7 @@
   --fader-track-bg: #dcd8d2; --fader-track-edge: #c4beb5;
   --fader-thumb-hi: rgb(255 255 255 / 55%); --fader-thumb-lo: rgb(228 225 220 / 40%); --fader-thumb-ring: #7d766c;
   --fader-meter: #4f9a5a; --fader-meter-hold: #d9a621;
-  --dial-ring: #55555b; --dial-cap-hi: #f4f3f1; --dial-cap-lo: #d6d3ce; --dial-cap-edge: #9c968d;
+  --dial-ring: var(--fader-track-bg); --dial-cap-hi: #f4f3f1; --dial-cap-lo: #d6d3ce; --dial-cap-edge: var(--fader-track-edge);
   --track-button-bg: #e6e2dc; --track-button-divider: #c9c3ba;
   --track-mute-bg: #3f6fa8; --track-solo-bg: #e2b33c; --track-solo-fg: #1d1a12;
   --track-input-chip-bg: color-mix(in srgb, var(--danger) 10%, var(--surface-1)); --track-input-chip-edge: color-mix(in srgb, var(--danger) 55%, transparent);
@@ -246,7 +246,7 @@
   border-radius: 50%;
   background: conic-gradient(from -135deg,
     var(--dial-ring) 0 var(--knob-arc-from),
-    var(--device-tone, var(--accent)) var(--knob-arc-from) var(--knob-arc-to),
+    var(--accent) var(--knob-arc-from) var(--knob-arc-to),
     var(--dial-ring) var(--knob-arc-to) 270deg, transparent 270deg);
 }
 .knob-control:not(.fader) .knob-face {

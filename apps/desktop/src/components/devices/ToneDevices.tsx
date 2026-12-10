@@ -102,7 +102,7 @@ export function SaturatorDevice({ ctl, meters }: { ctl: DeviceController; meters
       </div>
       <div className="device-controls-row">
         <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id="drive_db" label={t("device.drive")} format={(v) => formatDb(v)} size="large" step={0.1} tone={tone} />
+          <DeviceKnob ctl={ctl} id="drive_db" label={t("device.drive")} format={(v) => formatDb(v)} size="large" step={0.1} />
         </div>
         <div className="device-knob-group">
           <DeviceKnob ctl={ctl} id="output_trim_db" label={t("device.trim")} format={(v) => formatDb(v)} centerSnap step={0.1} />
