@@ -182,6 +182,34 @@ it("keeps count-in locked while recording and opens the audio settings", async (
   expect(shell.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Audio");
   expect(shell.querySelector('[aria-label="Default Metronome Volume"]')).not.toBeNull();
   expect(host.querySelector('[aria-label="Metronome Volume"]')).toBeNull();
+  // Turning the Settings knob is heard immediately, without Apply (which reconfigures the device).
+  const knob = shell.querySelector<HTMLInputElement>('input[aria-label="Default Metronome Volume"]')!;
+  calls.length = 0;
+  await act(async () => {
+    knob.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    knob.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true, cancelable: true }));
+  });
+  const metronomeCalls = calls.filter(call => call.command === "set_metronome");
+  expect(metronomeCalls).toHaveLength(1);
+  expect((metronomeCalls[0].args as { volume: number }).volume).toBeGreaterThan(0.7);
+  expect(calls.some(call => call.command === "set_app_settings")).toBe(false);
+});
+
+it("pressing the metronome button while its menu is open only closes the menu", async () => {
+  const menu = await openMetronomeMenu();
+  calls.length = 0;
+  await act(async () => {
+    metronomeButton().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+    metronomeButton().click();
+  });
+  expect(document.body.contains(menu)).toBe(false);
+  expect(calls.some(call => call.command === "set_metronome")).toBe(false);
+  // The next ordinary click toggles again.
+  await act(async () => {
+    metronomeButton().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+    metronomeButton().click();
+  });
+  expect(calls.filter(call => call.command === "set_metronome")).toHaveLength(1);
 });
 
 it("closes the metronome context menu with Escape and returns focus", async () => {

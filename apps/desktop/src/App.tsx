@@ -2517,6 +2517,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }, source, "command.set_loop_region", ui.project?.revision);
   }, [transport, applyBatch, ui.project?.revision, t]);
 
+  // The metronome volume lives in Settings; let the running click follow the knob at once.
+  const previewMetronomeVolume = useCallback((volume: number) => {
+    void invoke("set_metronome", { enabled: transport?.metronome_enabled ?? false, volume })
+      .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
+  }, [transport?.metronome_enabled]);
+
   const toggleMetronome = useCallback(async () => {
     if (!transport) return;
     try {
@@ -5501,6 +5507,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             }
           }}
           onChangeAudio={(audio) => setAppSettings((prev) => (prev ? { ...prev, audio } : prev))}
+          onPreviewMetronomeVolume={previewMetronomeVolume}
           onApplyAudio={() => {
             if (appSettings) void persistSettings(appSettings, true);
           }}

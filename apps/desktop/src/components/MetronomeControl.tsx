@@ -17,6 +17,7 @@ interface Props {
 export function MetronomeControl({ enabled, disabled, recording, countInBars, onToggle, onCountIn, onSettings }: Props) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
+  const closedByTrigger = useRef(false);
   const menu = useRef<HTMLDivElement>(null);
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -43,7 +44,10 @@ export function MetronomeControl({ enabled, disabled, recording, countInBars, on
   useEffect(() => {
     if (!open) return;
     const dismiss = (event: PointerEvent) => {
-      if (event.target instanceof Node && !menu.current?.contains(event.target)) setOpen(false);
+      if (!(event.target instanceof Node) || menu.current?.contains(event.target)) return;
+      // Pressing the button while the menu is open only closes the menu.
+      if (trigger.current?.contains(event.target)) closedByTrigger.current = true;
+      setOpen(false);
     };
     const resize = () => setOpen(false);
     window.addEventListener("pointerdown", dismiss, true);
@@ -58,9 +62,14 @@ export function MetronomeControl({ enabled, disabled, recording, countInBars, on
     <button ref={trigger} type="button" className={`transport-metronome${enabled ? " active" : ""}`}
       disabled={disabled} aria-label={label} title={label} aria-pressed={enabled}
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined}
-      onClick={onToggle}
+      onClick={() => {
+        if (closedByTrigger.current) { closedByTrigger.current = false; return; }
+        onToggle();
+      }}
       onContextMenu={event => { event.preventDefault(); setOpen(true); }}
+      onPointerDown={() => { if (!open) closedByTrigger.current = false; }}
       onKeyDown={event => {
+        closedByTrigger.current = false;
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
           event.preventDefault();
           setOpen(true);
