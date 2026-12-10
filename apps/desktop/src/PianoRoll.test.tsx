@@ -27,6 +27,7 @@ import {
   PIANO_ZOOM_X_RANGE,
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
+import { dispatchEditorZoom } from "./editorZoom";
 import type { Batch, ClipDetail, Command, MidiNote } from "./types";
 import { midiNoteMagicId } from "./partnerMagic";
 
@@ -415,6 +416,28 @@ describe("PianoRoll Coordinates and Helpers", () => {
         expect(JSON.parse(localStorage.getItem("float.quantize.preferences")!).quantizeEnd).toBe(true);
         await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Quantize"]')!.click());
         expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ commands: [{ kind: "quantize_notes", payload: expect.objectContaining({ note_ids: [note], quantize_end: true }) }] }));
+      } finally { await destroy(); }
+    });
+
+    it("receives View menu zoom while focus is inside the piano roll", async () => {
+      const { host, destroy } = await mountNoteTools();
+      try {
+        const editor = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+        const grid = host.querySelector<HTMLElement>(".piano-roll-grid-wrapper")!;
+        const width = () => parseFloat(grid.style.width);
+        const fallback = vi.fn();
+        const initial = width();
+        await act(async () => dispatchEditorZoom("in", editor, fallback));
+        expect(width()).toBeGreaterThan(initial);
+        await act(async () => dispatchEditorZoom("out", editor, fallback));
+        await act(async () => dispatchEditorZoom("out", editor, fallback));
+        expect(width()).toBeLessThan(initial);
+        Object.defineProperty(editor, "clientWidth", { configurable: true, value: 60 + 400 });
+        await act(async () => dispatchEditorZoom("fit", editor, fallback));
+        expect(width()).toBeGreaterThan(0);
+        expect(fallback).not.toHaveBeenCalled();
+        await act(async () => dispatchEditorZoom("in", document.body, fallback));
+        expect(fallback).toHaveBeenCalledWith("in");
       } finally { await destroy(); }
     });
 

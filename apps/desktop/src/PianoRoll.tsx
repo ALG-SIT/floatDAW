@@ -11,6 +11,7 @@ import type { Batch, ClipDetail, Harmony, MidiNote, TempoChange, MeterSegment, C
 import { type SnapMode } from "./arrangementEditing";
 import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
+import { registerEditorZoom } from "./editorZoom";
 import { midiNoteMagicId, useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 
 // Constants
@@ -834,6 +835,25 @@ const PianoRollBody = memo(function PianoRollBody({
       container.removeEventListener("gesturestart", onGestureStart);
       container.removeEventListener("gesturechange", onGestureChange);
     };
+  }, []);
+  // View menu / palette zoom acts on the piano roll while focus is inside it.
+  const clipLenRef = useRef(clipLen);
+  clipLenRef.current = clipLen;
+  useEffect(() => {
+    const root = scrollContainerRef.current?.closest(".piano-roll-container");
+    if (!root) return;
+    return registerEditorZoom(root, action => {
+      const container = scrollContainerRef.current;
+      if (action === "fit") {
+        if (!container) return;
+        const beats = clipLenRef.current / TICKS_PER_QUARTER;
+        if (beats <= 0) return;
+        setZoomX(clampZoom((container.clientWidth - 60) / beats, PIANO_ZOOM_X_RANGE));
+        container.scrollLeft = 0;
+        return;
+      }
+      setZoomX(clampZoom(zoomRef.current.x * (action === "in" ? 1.25 : 0.8), PIANO_ZOOM_X_RANGE));
+    });
   }, []);
   useLayoutEffect(() => {
     const pending = pendingScrollRef.current;

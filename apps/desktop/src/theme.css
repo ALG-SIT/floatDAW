@@ -303,7 +303,6 @@
 #settings-audio-panel { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px 16px; }
 #settings-audio-panel > p, #settings-audio-panel > .settings-knob-field, #settings-audio-panel > .export-actions { grid-column: 1 / -1; }
 .ai-plan-strength { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.transport-options-popover .parameter-knob { min-width: 94px; }
 /* Editors size to their content, rather than shrinking names and hiding controls. */
 .mixer-strips { min-height: 0; overflow: auto; align-items: flex-start; }
 .channel-strip { height: max-content; min-height: 100%; box-sizing: border-box; }
