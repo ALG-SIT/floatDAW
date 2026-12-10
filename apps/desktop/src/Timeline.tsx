@@ -44,7 +44,7 @@ import { CLIP_BODY_INSET_PX, CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
 import { groupPreviewRegions } from "./groupPreview";
 import { timelinePalette } from "./timelinePalette";
-import { clipBodyColor, clipTitleColors } from "./clipTitle";
+import { clipBodyColor, clipTitleColors, MUTED_CLIP_SATURATION } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
@@ -304,7 +304,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
-  // Title bands are composited over the WebGL clip body, so they follow the same theme palette.
+  // Title text follows the same theme palette as the WebGL clip body beneath it.
   const titlePalette = useMemo(() => timelinePalette(), [themeVersion]);
   useEffect(() => {
     const onThemeChange = () => setThemeVersion((version) => version + 1);
@@ -1413,8 +1413,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${muted ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + CLIP_BODY_INSET_PX, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX,
             "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
+            "--region-muted-saturation": MUTED_CLIP_SATURATION,
             ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
-            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>
+            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute), undefined, muted) }}>
               <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
               {clip.content.type === "audio" && clip.content.value.stretch?.type === "rate"
                 ? <ClipStretchBadge factor={clip.content.value.stretch.value} />

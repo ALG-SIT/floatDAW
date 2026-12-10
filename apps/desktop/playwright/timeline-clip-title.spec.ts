@@ -2,14 +2,15 @@ import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
 
-test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+test.use({ viewport: { width: 1440, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
-const tracks: TrackDetail[] = ["warm", "cool"].map((id, index) => ({
+const tracks: TrackDetail[] = ["warm", "cool", "mid", "clip-muted"].map((id, index) => ({
   track_id: id, name: id, kind: index === 0 ? "audio" : "midi",
-  gain_db: 0, pan: 0, mute: index === 1, solo: false,
+  gain_db: 0, pan: 0, mute: id === "cool", solo: false,
   effects: [], plugin_health: [], automation: [],
   clips: [{
-    clip_id: id, color: "#ffffff", gain_db: 0,
+    clip_id: id, color: id === "mid" ? "#c48872" : id === "clip-muted" ? "#000000" : "#ffffff", gain_db: 0,
+    muted: id === "clip-muted",
     placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 15_360_000 },
     fades: { fade_in: null, fade_out: null },
     content: index === 0
@@ -41,34 +42,50 @@ for (const theme of ["light", "dark"] as const) {
     await expect(audio).toHaveClass(/\bselected\b/);
     await expect(midi).toHaveClass(/\bmuted\b/);
 
-    await page.waitForTimeout(300);
-    for (const [region, dominantChannel] of [[audio, 0], [midi, 2]] as const) {
-      const band = region.locator(".timeline-region-title");
-      const { tint, text } = await band.evaluate((node) => {
-        const ctx = document.createElement("canvas").getContext("2d")!;
-        const sample = () => Array.from(ctx.getImageData(0, 0, 1, 1).data);
-        ctx.fillStyle = getComputedStyle(node).backgroundColor;
-        ctx.fillRect(0, 0, 1, 1);
-        const tint = sample();
-        ctx.clearRect(0, 0, 1, 1);
-        ctx.fillStyle = getComputedStyle(node.querySelector("strong")!).color;
-        ctx.fillRect(0, 0, 1, 1);
-        return { tint, text: sample().slice(0, 3) };
+    const clipMuted = page.locator('[data-clip-id="clip-muted"]');
+    await expect(clipMuted).toHaveClass(/\bmuted\b/);
+    const mid = page.locator('[data-clip-id="mid"]');
+    const contrast = (a: number[], b: number[]) =>
+      (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
+
+    const checkTitle = async (region: typeof audio, expectedBody: number[], outlined = false) => {
+      const title = region.locator(".timeline-region-title");
+      await expect(title).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      const { text, stroke, width } = await title.locator("strong").evaluate(node => {
+        const style = getComputedStyle(node);
+        const rgb = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+        return { text: rgb(style.color), stroke: rgb(style.webkitTextStrokeColor), width: style.webkitTextStrokeWidth };
       });
-      // Translucent and derived from the track hue.
-      expect(tint[3]).toBeGreaterThan(0);
-      expect(tint[3]).toBeLessThan(255);
-      expect(tint[dominantChannel]).toBeGreaterThan(tint[2 - dominantChannel] + 10);
-      // Measure the real composited band pixel (band over the WebGL clip body) away from the text.
-      const box = (await band.boundingBox())!;
-      const shot = await page.screenshot({ clip: { x: box.x + 120, y: box.y + box.height / 2, width: 1, height: 1 } });
-      const composite = await page.evaluate(async (data) => {
-        const img = new Image(); img.src = `data:image/png;base64,${data}`; await img.decode();
-        const ctx = document.createElement("canvas").getContext("2d")!;
-        ctx.drawImage(img, 0, 0);
-        return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
-      }, shot.toString("base64"));
-      expect((Math.max(luminance(text), luminance(composite)) + 0.05) / (Math.min(luminance(text), luminance(composite)) + 0.05)).toBeGreaterThanOrEqual(4.5);
-    }
+      const box = (await title.boundingBox())!;
+      // Read the real WebGL body away from the name, outline and content badge.
+      const sampleBody = async () => {
+        const shot = await page.screenshot({ clip: { x: box.x + 120, y: box.y + box.height / 2, width: 1, height: 1 } });
+        return page.evaluate(async (data) => {
+          const img = new Image(); img.src = `data:image/png;base64,${data}`; await img.decode();
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.drawImage(img, 0, 0);
+          return Array.from(ctx.getImageData(0, 0, 1, 1).data.slice(0, 3));
+        }, shot.toString("base64"));
+      };
+      await expect.poll(sampleBody).toEqual(expectedBody);
+      if (outlined) {
+        expect(width).toBe("2px");
+        expect(Math.max(contrast([255, 255, 255], expectedBody), contrast([0, 0, 0], expectedBody))).toBeLessThan(5);
+        expect(contrast(text, stroke)).toBeGreaterThanOrEqual(5);
+      } else {
+        expect(width).toBe("0px");
+        expect(contrast(text, expectedBody)).toBeGreaterThanOrEqual(5);
+      }
+    };
+
+    const dark = theme === "dark";
+    await checkTitle(audio, dark ? [199, 199, 199] : [255, 255, 255]);
+    await checkTitle(midi, dark ? [74, 71, 66] : [199, 196, 189]);
+    // Muting just the clip changes the DOM border, not the current WebGL body.
+    await checkTitle(clipMuted, dark ? [15, 15, 15] : [89, 89, 89]);
+    const midBox = (await mid.boundingBox())!;
+    await page.mouse.click(midBox.x + 30, midBox.y + 30);
+    await expect(mid).toHaveClass(/\bselected\b/);
+    await checkTitle(mid, dark ? [153, 106, 89] : [196, 136, 114], dark);
   });
 }
