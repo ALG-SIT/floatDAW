@@ -52,6 +52,23 @@ export function TrackChannelControls({
 }: TrackChannelControlsProps) {
   const { t } = useI18n();
   const header = variant === "header";
+  const inspector = variant === "inspector";
+  const panKnob = <Knob
+    size={header ? "small" : undefined}
+    hideValue={header}
+    value={pan}
+    min={-1}
+    max={1}
+    defaultValue={0}
+    centerSnap
+    label={header ? `${track.name}, ${t("track.panLabel")}` : t("track.panLabel")}
+    format={formatPan}
+    entry={PAN_ENTRY}
+    step={0.01}
+    onChange={onPreviewPan}
+    onCommit={onCommitPan}
+    onCancel={onCancelPan}
+  />;
 
   return (
     <div className={`track-channel-controls track-channel-controls-${variant}${header ? " track-header-controls" : ""}${busy ? " busy" : ""}`}>
@@ -59,22 +76,7 @@ export function TrackChannelControls({
         taper={{ toUnit: dbToUnit, fromUnit: unitToDb }}
         overlay={meter && <PeakMeter trackId={track.track_id} orientation="horizontal" decorative scale={meterOnFader} />}
         format={value => `${formatDb(value)} dB`} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} />}
-      <Knob
-        size={header ? "small" : undefined}
-        hideValue={header}
-        value={pan}
-        min={-1}
-        max={1}
-        defaultValue={0}
-        centerSnap
-        label={header ? `${track.name}, ${t("track.panLabel")}` : t("track.panLabel")}
-        format={formatPan}
-        entry={PAN_ENTRY}
-        step={0.01}
-        onChange={onPreviewPan}
-        onCommit={onCommitPan}
-        onCancel={onCancelPan}
-      />
+      {inspector ? <div className="channel-pan">{panKnob}<span className="channel-pan-label">{t("track.panLabel")}</span></div> : panKnob}
       {!header && <div className="channel-fader">
         <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above" />
         {meter && <PeakMeter trackId={track.track_id} />}

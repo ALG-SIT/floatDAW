@@ -77,6 +77,14 @@ describe("TrackChannelControls", () => {
     expect(container.querySelector(".channel-buttons")?.previousElementSibling?.className).toBe("channel-fader");
   });
 
+  it("stacks inspector controls with a visible pan label", () => {
+    render({ variant: "inspector" });
+    const controls = container.querySelector(".track-channel-controls-inspector")!;
+    expect([...controls.children].map(child => child.className)).toEqual(["channel-pan", "channel-fader", "channel-buttons"]);
+    expect(controls.querySelector(".channel-pan-label")?.textContent).toBe("Pan");
+    expect(controls.querySelector(".channel-pan .knob-value")?.textContent).toBe("R25");
+  });
+
   it("uses the real track meter and dispatches mute/solo actions", () => {
     const onToggleMute = vi.fn();
     const onToggleSolo = vi.fn();
