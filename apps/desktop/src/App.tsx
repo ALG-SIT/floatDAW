@@ -4246,7 +4246,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const savePending = ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred;
   const saveLabel = isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved");
-  const saveStatus = <span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${savePending ? " project-state-unsaved" : ""}`}>{saveLabel}</span>;
+  const saveStatusHelp = isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined;
 
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
@@ -4290,7 +4290,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><AppIcon /><h1>Float</h1>{saveStatus}</div>
+            <div className="brand-row"><AppIcon /><h1>Float</h1>{savePending && <span className="project-unsaved-dot" role="img" aria-label={t("topbar.unsaved")} title={t("topbar.unsaved")} />}</div>
           </div>
         </header>
 
@@ -5188,7 +5188,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </button>}
         <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
         <DspLoadStatus key={ui.project.project_path} backend={backend} playing={isPlaying} onBufferSettings={() => void openSettings("audio")} />
-        <div className="status-save"><span className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
+        <div className="status-save"><span role="status" title={saveStatusHelp} className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">

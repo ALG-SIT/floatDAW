@@ -51,8 +51,6 @@ input[type=range] { accent-color: var(--accent); }
 .topbar > div:first-child { flex: 0 0 auto; }
 .brand-row { gap: 12px; }
 .brand-row h1 { display: block; font-size: 21px; font-weight: 650; letter-spacing: -.7px; margin: 0; }
-.project-state { font-size: var(--font-xs); min-width: 64px; color: var(--text-secondary); }
-.project-state-unsaved { color: var(--text-unsaved); }
 .topbar-actions { order: 3; margin-left: auto; gap: 6px; }
 .topbar-actions > button { font-size: var(--font-sm); display: inline-flex; gap: 5px; padding: 6px 9px; }
 .topbar-actions .snap-control-topbar { display: none; }

@@ -154,12 +154,9 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 
 .topbar { min-height: 57px; padding: 9px 16px; background: var(--surface-0); }
 .brand-row { gap: 8px; }
+.project-unsaved-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--text-unsaved); }
 .app-mark { display: grid; width: 25px; height: 25px; place-items: center; border: 1px solid var(--line); border-radius: 50%; color: var(--mint); font: 700 13px Georgia,serif; }
 .brand-row h1 { font-size: var(--font-lg); letter-spacing: -.02em; }
-.project-state { margin-left: 3px; color: var(--text-secondary); font-size: var(--font-2xs); }
-.project-state::first-letter { color: var(--mint); }
-.project-state-unsaved { color: var(--warning); }
-.project-state-unsaved::first-letter { color: var(--warning); }
 .browser-trigger { display: none; }
 .topbar p { margin-left: 33px; max-width: 34vw; font-size: var(--font-2xs); }
 .topbar-actions > button { padding: 5px 9px; font-size: var(--font-2xs); }
@@ -436,7 +433,7 @@ body { min-width: 1180px; background: var(--surface-0); }
 
 .topbar { min-height: 49px; height: 49px; padding: 5px 12px; background: linear-gradient(var(--surface-1),var(--surface-1)); }
 .app-mark { display:none }.brand-row h1 { font-size: var(--font-md); font-weight: 500; }
-.brand-row h1::after { content:" Project"; }.project-state { display:inline; }
+.brand-row h1::after { content:" Project"; }
 .topbar p { margin: 2px 0 0; max-width: 240px; font-size: var(--font-2xs); }
 .topbar-actions .backend { display:none; }
 .topbar-actions > button { display:inline-block; }
@@ -2933,7 +2930,6 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .session-activity .import-activity-header > div:first-child { display: flex; min-width: 0; gap: 6px; }
 .session-activity .import-activity-header span { min-width: 0; }
 .session-activity .recording-preview, .session-activity .recording-drop { flex-shrink: 0; }
-.project-state { display: inline-block; min-width: 72px; }
 
 .command-activity { display: flex; align-items: center; gap: 6px; }
 .session-notices { position: absolute; bottom: 100%; right: 12px; width: min(520px, calc(100vw - 24px)); max-height: 30vh; overflow-y: auto; z-index: 30; }

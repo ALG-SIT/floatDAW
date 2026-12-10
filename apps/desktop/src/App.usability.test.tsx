@@ -193,6 +193,16 @@ it("closes the metronome context menu with Escape and returns focus", async () =
   expect(document.activeElement).toBe(metronomeButton());
 });
 
+it("shows saved text only in the status bar and labels track automation with an icon", () => {
+  expect(host.querySelector(".brand-row [role=status]")).toBeNull();
+  expect(host.querySelector(".status-save")?.textContent).toBe("Saved");
+  const automation = host.querySelector<HTMLButtonElement>('[data-testid="automation-toggle"]')!;
+  expect(automation.title).toBe("Toggle Automation Lane");
+  expect(automation.getAttribute("aria-label")).toContain(automation.title);
+  expect(automation.textContent).not.toBe("A");
+  expect(automation.querySelector('[data-icon="automation"]')).not.toBeNull();
+});
+
 it("Cmd+Shift+K toggles the Musical Typing window without taking Cmd+K or Space", async () => {
   expect(host.querySelector(".musical-typing")).toBeNull();
   expect(host.querySelector(".topbar-actions")?.textContent ?? "").not.toContain("View");

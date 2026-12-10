@@ -150,7 +150,7 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toHaveText("Saved");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Saved");
   await runNativeMenuCommand(page, "view.settings");
   await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -286,7 +286,7 @@ test("plugin picker preserves card positions and stays open when its catalog scr
   await page.keyboard.press("Escape");
   await expect(picker).toBeHidden();
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toHaveText("Saved");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Saved");
   await page.screenshot({ path: "../../tmp/ux-review/after-devices.png" });
 });
 

@@ -26,10 +26,10 @@ test("saving keeps the timeline in place until completion", async ({ page }) => 
   const timeline = page.locator(".timeline-section");
   const before = await timeline.boundingBox();
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toContainText("Saving");
+  await expect(page.locator('.status-save [role="status"]')).toContainText("Saving");
   expect(await timeline.boundingBox()).toEqual(before);
   await page.evaluate(() => window.dispatchEvent(new Event("finish-operation")));
-  await expect(page.locator(".project-state")).toContainText("Saved");
+  await expect(page.locator('.status-save [role="status"]')).toContainText("Saved");
 });
 
 for (const height of [720, 640]) {
