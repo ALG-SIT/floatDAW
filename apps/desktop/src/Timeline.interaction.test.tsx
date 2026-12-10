@@ -2,7 +2,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import Timeline from "./Timeline";
+import Timeline, { type TimelineRef } from "./Timeline";
 import { I18nProvider } from "./i18n";
 import type { ClipDetail, TrackDetail } from "./types";
 import { invoke } from "@tauri-apps/api/core";
@@ -246,14 +246,16 @@ it("shows marker names without hovering", () => {
 });
 it("binds the native horizontal scrollbar to the timeline sample offset", async () => {
   const tracks = [audioTrack("track", [audioClip("first"), audioClip("later", 480_000)])];
-  await act(async () => root.render(<I18nProvider><Timeline
+  const timeline = React.createRef<TimelineRef>();
+  await act(async () => root.render(<I18nProvider><Timeline ref={timeline}
     tracks={tracks} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
     selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
     onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
     onApplyInternalBatch={() => {}} onConsolidate={() => {}}
     loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
   /></I18nProvider>));
-  await act(async () => document.querySelector<HTMLElement>(".timeline-toolbar button:nth-child(2)")!.click());
+  // Zoom moved off the toolbar to the View menu, shortcuts and gestures; all call the ref.
+  await act(async () => timeline.current!.zoom(1 / 1.2));
   const scrollbar = document.querySelector<HTMLElement>(".timeline-scrollbar")!;
   expect(scrollbar.tabIndex).toBe(0);
   expect(document.querySelector(".timeline-range")).toBeNull();

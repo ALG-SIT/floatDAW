@@ -327,6 +327,10 @@ test("region wheel scrolls lower tracks, scrollbar fades and native horizontal n
   await expect(bar).toHaveAttribute("aria-valuemax", "0");
 
   // WKWebView reports pinch as GestureEvents; Chromium reports ctrl+wheel.
+  // Start from the fitted view: zoom-out can go past fit, so one pinch step
+  // from there may not yet create horizontal overflow.
+  await runNativeMenuCommand(page, "view.zoom_fit");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
   await canvas.evaluate(node => {
     for (const [type, scale] of [["gesturestart", 1], ["gesturechange", 1.2], ["gestureend", 1.2]] as const) {
       node.dispatchEvent(Object.assign(new MouseEvent(type, { clientX: node.getBoundingClientRect().x + 80, bubbles: true, cancelable: true }), { scale }));

@@ -204,7 +204,8 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .arrangement-grid { display:grid; grid-template-columns:200px minmax(0,1fr); min-width:720px; }
 .track-headers { position:relative; z-index:3; border-right:1px solid var(--line); background:var(--surface-1); }
 .track-header-ruler { position:sticky; top:0; z-index:4; height:48px; padding:30px 8px 6px; border-bottom:1px solid var(--line); color:var(--text-secondary); background:var(--surface-1); font-size:var(--font-2xs); letter-spacing:.12em; }
-.track-ruler-controls { position:absolute; inset:0 8px auto; height:var(--timeline-toolbar-height); display:flex; align-items:center; gap:6px; }
+/* −1px: exclude the timeline toolbar bottom border, so both rows centre on the same line. */
+.track-ruler-controls { position:absolute; inset:0 8px auto; height:calc(var(--timeline-toolbar-height) - 1px); display:flex; align-items:center; gap:6px; }
 .track-lane-toggles { display:flex; gap:3px; margin-left:auto; letter-spacing:normal; }
 .track-lane-toggles button { display:grid; place-items:center; width:20px; height:20px; min-height:0; padding:0; border:1px solid var(--line); border-radius:4px; background:transparent; color:var(--text-secondary); font-size:11px; }
 .track-lane-toggles button.active { border-color:var(--success); background:var(--surface-2); color:var(--text-primary); }
