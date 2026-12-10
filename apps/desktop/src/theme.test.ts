@@ -12,6 +12,7 @@ import {
 } from "./theme";
 import { timelinePalette } from "./WebGL2Renderer";
 import type { NativeThemeWindow } from "./theme";
+import { readFileSync } from "node:fs";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async () => {
@@ -146,6 +147,23 @@ describe("theme", () => {
     applyThemePreference("system");
     window.dispatchEvent(new StorageEvent("storage", { key: "float-theme-system", newValue: "dark" }));
     expect(currentResolvedTheme()).toBe("dark");
+  });
+
+  it("uses the fader groove and edge tokens for the light dial only", () => {
+    const stylesheet = document.createElement("style");
+    stylesheet.textContent = readFileSync("src/theme.css", "utf8");
+    document.head.append(stylesheet);
+    try {
+      const token = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      document.documentElement.dataset.theme = "light";
+      expect(token("--dial-ring")).toBe("var(--fader-track-bg)");
+      expect(token("--dial-cap-edge")).toBe("var(--fader-track-edge)");
+      document.documentElement.dataset.theme = "dark";
+      expect(token("--dial-ring")).toBe("#0a0a0b");
+      expect(token("--dial-cap-edge")).toBe("#2c2c30");
+    } finally {
+      stylesheet.remove();
+    }
   });
 
   it("gives the timeline canvas a dark palette in dark mode", () => {

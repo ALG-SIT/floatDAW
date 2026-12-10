@@ -97,7 +97,7 @@ export function PhysicalDevice({ ctl, parameters, pluginId, meters, noteRange, i
         const section = index === config.groups.length ? "output" : index === config.groups.length + 1 ? "other" : SECTIONS[index];
         return <section className="physical-group" key={index} aria-label={pt(`physical.${section}`)}><h3><span>{String(index + 1).padStart(2, "0")}</span>{pt(`physical.${section}`)}</h3><div className="physical-knobs" style={{ "--physical-columns": members.length } as CSSProperties}>{members.map(p => {
           const name = label(`physical.parameter.${p.id}`, p.name);
-          return <div className="physical-control" key={p.id} title={name}>{p.id === "mono_legato" ? <DeviceSwitch ctl={ctl} id={p.id} label={name} /> : <DeviceKnob ctl={ctl} id={p.id} label={name} format={v => formatPhysicalParameter(v, p)} tone={config.accent} step={p.unit === "voices" ? 1 : undefined} entry={physicalParameterEntry(p)} />}</div>;
+          return <div className="physical-control" key={p.id} title={name}>{p.id === "mono_legato" ? <DeviceSwitch ctl={ctl} id={p.id} label={name} /> : <DeviceKnob ctl={ctl} id={p.id} label={name} format={v => formatPhysicalParameter(v, p)} step={p.unit === "voices" ? 1 : undefined} entry={physicalParameterEntry(p)} />}</div>;
         })}</div></section>;
       })}</div>
     </div>

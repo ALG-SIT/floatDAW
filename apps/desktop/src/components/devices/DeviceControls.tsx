@@ -1,6 +1,6 @@
 import { useCallback, useId, useRef } from "react";
 import { NEG_INFINITY } from "../dbMapping";
-import type { CSSProperties, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import Knob from "../Knob";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import { METER_FLOOR_DB } from "./useEditorMeters";
@@ -22,18 +22,16 @@ export interface DeviceKnobProps {
   centerSnap?: boolean;
   /** Typed-entry unit boundary forwarded to Knob. */
   entry?: { toEntry: (value: number) => string; fromEntry: (raw: string) => number | null };
-  /** Accent colour token for the knob indicator, e.g. a band colour. */
-  tone?: string;
 }
 
 /** Rotary control bound to one parameter: drag previews, release commits once. */
-export function DeviceKnob({ ctl, id, label, format, size = "normal", logarithmic, fallback = 0, step, centerSnap, entry, tone }: DeviceKnobProps) {
+export function DeviceKnob({ ctl, id, label, format, size = "normal", logarithmic, fallback = 0, step, centerSnap, entry }: DeviceKnobProps) {
   const spec = ctl.spec(id);
   const min = spec?.minimum ?? 0;
   const max = spec?.maximum ?? 1;
   const value = ctl.value(id, fallback);
   return (
-    <div className={`device-knob ${size}`} data-param={id} style={tone ? ({ "--device-tone": tone } as CSSProperties) : undefined}>
+    <div className={`device-knob ${size}`} data-param={id}>
       <span className="device-knob-label">{label}</span>
       <Knob
         label={label}
