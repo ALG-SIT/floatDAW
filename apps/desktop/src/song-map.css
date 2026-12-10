@@ -66,15 +66,9 @@ input[type=range] { accent-color: var(--accent); }
 .transport-main > .transport-record.active { background: var(--record-active-bg); color: var(--on-strong); box-shadow: none; }
 
 .transport > :is(.transport-loop, .transport-metronome) { display: grid; place-items: center; width: var(--control-h-lg); height: var(--control-h-lg); padding: 0; }
-.transport-options summary { border-radius: var(--radius-md); }
 .transport-actions > button { font-size: var(--font-sm); }
 .transport-actions > button.transport-icon-button { min-width: 30px; }
 .transport .spacer { display: none; }
-.transport-options { position: relative; }
-.transport-options summary { list-style: none; display: flex; padding: 8px; border-radius: var(--radius-sm); cursor: pointer; }
-.transport-options summary::-webkit-details-marker { display: none; }
-.transport-options-popover { position: absolute; z-index: 45; top: 40px; left: -80px; width: 260px; display: flex; flex-wrap: wrap; gap: 12px; padding: 16px; background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: 0 8px 30px var(--shadow-color); }
-.transport-options-popover .count-in-control { color: var(--text-primary); font-size: var(--font-md); }
 .song-overview { flex: 0 0 82px; min-height: 0; display: grid; grid-template-columns: 164px minmax(0,1fr); gap: 12px; align-items: center; border-bottom: 1px solid var(--line-soft); padding-bottom: 12px; }
 .song-title { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .song-title strong { font-size: var(--font-xl); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -279,9 +273,7 @@ body { min-width: 0; }
 .shortcuts-empty { color: var(--text-secondary); }
 
 /* Inline tempo map editing */
-.transport-options-badge { margin-left: 3px; min-width: 14px; padding: 0 4px; border-radius: var(--radius-md); background: var(--accent); color: var(--surface-1); font-size: var(--font-2xs); line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; }
 .tempo-map-popover > summary { align-items: center; gap: 0; }
-.transport-options-popover.tempo-map-panel { position: fixed; top: 60px; left: auto; right: 16px; width: min(674px, calc(100vw - 32px)); max-height: min(60vh, 400px); overflow: auto; flex-direction: column; flex-wrap: nowrap; gap: 8px; box-sizing: border-box; font-size: var(--font-sm); color: var(--text-secondary); }
 .tempo-map-title { color: var(--text-primary); font-size: var(--font-md); }
 .tempo-map-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
 .tempo-map-list { display: contents; list-style: none; }

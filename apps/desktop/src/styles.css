@@ -2870,11 +2870,7 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .transport-position { gap: 6px; padding-right: 8px; border-right: 1px solid var(--line); }
 .transport-position strong { min-width: 88px; margin: 0; text-align: right; font-size: var(--font-lg); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .transport-position span { min-width: 72px; color: var(--text-primary); font-size: var(--font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.transport-options > button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; font-size: var(--font-sm); }
-.transport-options > button.active { color: var(--text-primary); border-color: var(--success); background: var(--surface-2); }
 .metronome-volume { width: 48px; margin-left: 2px; }
-.count-in-control { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: var(--font-2xs); white-space: nowrap; }
-.count-in-control select { padding: 2px 4px; font-size: var(--font-2xs); }
 .transport .tempo-control { border-left: 1px solid var(--line); padding-left: 10px; font-size: var(--font-2xs); white-space: nowrap; }
 .transport .tempo-control input { width: 56px; font-size: var(--font-xs); }
 .transport-actions > button { padding: 5px 9px; font-size: var(--font-2xs); white-space: nowrap; }

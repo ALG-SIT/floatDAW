@@ -1,0 +1,35 @@
+.metronome-menu {
+  position: fixed;
+  z-index: 46;
+  min-width: min(200px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  color: var(--text-primary);
+  box-shadow: 0 8px 24px var(--shadow-color);
+}
+.metronome-menu button {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  font-size: var(--font-sm);
+  cursor: pointer;
+}
+.metronome-menu button:is(:focus-visible, :hover) { background: var(--surface-2); }
+.metronome-menu button[aria-disabled="true"] { color: var(--text-secondary); opacity: .65; cursor: default; }
+.metronome-menu button svg { display: block; }
+.metronome-menu hr { border: 0; border-top: 1px solid var(--line); margin: 3px 4px; }
+.metronome-menu-heading { color: var(--text-secondary); padding: 3px 6px; font-size: var(--font-2xs); }

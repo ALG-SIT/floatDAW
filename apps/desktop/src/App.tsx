@@ -32,7 +32,6 @@ import { Icon, type IconName } from "./components/Icon";
 import { createAnalysisStore } from "./analysisStore";
 import { AnalysisPanel } from "./components/AnalysisPanel";
 import { PartnerWorkCandidates } from "./components/PartnerWorkCandidates";
-import EffectParamSlider from "./components/EffectParamSlider";
 import { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
@@ -200,7 +199,7 @@ export function canUseAdjustRouting(plan: AiPlanStep[]): boolean {
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
-import { TransportOptions } from "./components/TransportOptions";
+import { MetronomeControl } from "./components/MetronomeControl";
 import { dispatchEditorZoom, type EditorZoomAction } from "./editorZoom";
 import { TimelineLaneToggles } from "./components/TimelineLaneToggles";
 import { ContextInspector } from "./components/ContextInspector";
@@ -2529,17 +2528,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [transport]);
 
-  const updateMetronomeVolume = useCallback(async (volume: number): Promise<boolean> => {
-    if (!transport) return false;
-    try {
-      await invoke("set_metronome", { enabled: transport.metronome_enabled, volume });
-      return true;
-    } catch (error) {
-      dispatch({ type: "error", error: errorMessage(error) });
-      return false;
-    }
-  }, [transport]);
-
   const startExport = useCallback(async () => {
     if (isExporting || exportPreflight(exportConfig, transport).length > 0) return;
     let unlisten: (() => void) | undefined;
@@ -3033,14 +3021,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     });
   }, []);
   useEffect(
-    () => installTransportSpaceOwner(window, toggleTransportOnce, event => Boolean((event.target as HTMLElement | null)?.closest?.('[role="dialog"][aria-modal="true"]'))),
+    () => installTransportSpaceOwner(window, toggleTransportOnce, event => Boolean((event.target as HTMLElement | null)?.closest?.('[role="dialog"][aria-modal="true"], .metronome-menu'))),
     [toggleTransportOnce],
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target?.closest('[role="dialog"][aria-modal="true"]')) return;
+      if (target?.closest('[role="dialog"][aria-modal="true"], .metronome-menu')) return;
       const editing = Boolean(target?.closest("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!editing && !event.isComposing && (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
@@ -4361,24 +4349,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
             <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
           </button>
-            <button
-              className={`transport-metronome${transport?.metronome_enabled ? " active" : ""}`}
-              disabled={ui.busy || isCaptureActive}
-              onClick={() => void toggleMetronome()}
-              aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
-            >
-              <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
-            </button>
+          <MetronomeControl enabled={transport?.metronome_enabled ?? false} disabled={ui.busy || isCaptureActive}
+            recording={ui.project.recording.recording} countInBars={ui.project.recording.count_in_bars}
+            onToggle={() => void toggleMetronome()}
+            onCountIn={countInBars => void run(() => invoke("arm_recording", {
+              track: ui.project?.recording.armed_track ?? null,
+              inputSource: ui.project?.recording.input_source ?? null,
+              countInBars,
+            }))} onSettings={() => void openSettings("audio")} />
         </nav>
         <div className="toolbar-actions">
           <div className="transport-group transport-actions">
-            <TransportOptions label={t("song.tools")}>
-              <div className="transport-options-popover">
-                <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
-                  value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
-                <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
-              </div>
-            </TransportOptions>
             <button
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}

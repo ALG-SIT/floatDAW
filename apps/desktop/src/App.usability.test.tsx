@@ -134,6 +134,65 @@ it("keeps a focused editor as the zoom target when the palette takes focus", asy
   expect(fit).toHaveBeenCalledOnce();
 });
 
+const metronomeButton = () => host.querySelector<HTMLButtonElement>(".transport-metronome")!;
+const openMetronomeMenu = async () => {
+  await act(async () => metronomeButton().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
+  const menu = document.querySelector<HTMLElement>('.metronome-menu[role="menu"]');
+  expect(menu).not.toBeNull();
+  return menu!;
+};
+
+it("moves metronome settings and count-in to its keyboard-operable context menu", async () => {
+  const menu = await openMetronomeMenu();
+  const checkbox = menu.querySelector<HTMLElement>('[role="menuitemcheckbox"]')!;
+  const [off, oneBar] = menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+  expect(document.activeElement).toBe(checkbox);
+  expect(checkbox.getAttribute("aria-checked")).toBe("false");
+  expect(checkbox.textContent).toBe("Metronome");
+  expect(off.getAttribute("aria-checked")).toBe("true");
+  await press(checkbox, { key: " " });
+  expect(transportCalls()).toHaveLength(0);
+  await press(checkbox, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(off);
+  await press(off, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(oneBar);
+  await click(oneBar);
+  expect(calls.find(call => call.command === "arm_recording")?.args).toEqual({ track: null, inputSource: null, countInBars: 1 });
+  expect(document.body.contains(menu)).toBe(false);
+  expect(document.activeElement).toBe(metronomeButton());
+  expect(host.querySelector(".transport-options")).toBeNull();
+});
+
+it("keeps count-in locked while recording and opens the audio settings", async () => {
+  // Mount against a project that is already recording, so the menu reads the live view.
+  project.recording.recording = true;
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+  const menu = await openMetronomeMenu();
+  const items = menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+  expect(items).toHaveLength(3);
+  expect(Array.from(items).every(item => item.getAttribute("aria-disabled") === "true")).toBe(true);
+  await click(items[1]);
+  expect(calls.some(call => call.command === "arm_recording")).toBe(false);
+  const settings = menu.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+  await click(settings);
+  // The volume lives only in Settings › Audio.
+  const shell = document.querySelector(".settings-modal-shell")!;
+  expect(shell.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Audio");
+  expect(shell.querySelector('[aria-label="Default Metronome Volume"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="Metronome Volume"]')).toBeNull();
+});
+
+it("closes the metronome context menu with Escape and returns focus", async () => {
+  await press(metronomeButton(), { key: "F10", shiftKey: true });
+  const menu = document.querySelector<HTMLElement>(".metronome-menu")!;
+  expect(menu).not.toBeNull();
+  await press(document.activeElement!, { key: "Escape" });
+  expect(menu.isConnected).toBe(false);
+  expect(document.activeElement).toBe(metronomeButton());
+});
+
 it("Cmd+Shift+K toggles the Musical Typing window without taking Cmd+K or Space", async () => {
   expect(host.querySelector(".musical-typing")).toBeNull();
   expect(host.querySelector(".topbar-actions")?.textContent ?? "").not.toContain("View");
