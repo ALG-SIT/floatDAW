@@ -98,6 +98,7 @@ export function AnalysisPanel({ store, revision, loop, section, sections, onPlay
       aria-labelledby="context-tab-analysis"
     >
       <div className="analysis-controls">
+        <h3 className="analysis-range-heading">{t("analysis.scope")}</h3>
         <div className="analysis-scope" role="group" aria-label={t("analysis.scope")}>
           <button
             type="button"

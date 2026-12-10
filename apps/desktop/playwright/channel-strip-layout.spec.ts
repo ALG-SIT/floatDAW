@@ -158,20 +158,54 @@ test("Inspector keeps identity above the tabs and separates the fader from its m
   const name = inspector.getByTestId("ci-track-name");
   await expect(name).toHaveValue("Six effects");
   expect((await name.boundingBox())!.y).toBeLessThan((await channel.boundingBox())!.y);
+  const panBody = (await inspector.locator(".channel-pan .knob-body").boundingBox())!;
+  const pan = inspector.locator(".channel-pan input.knob");
+  const panHit = (await pan.boundingBox())!;
+  expect(panBody.width).toBe(56);
+  expect(panBody.height).toBe(56);
+  expect(panHit).toMatchObject({ x: panBody.x, y: panBody.y, width: 56, height: 56 });
+  const edge = { x: panBody.x + panBody.width - 2, y: panBody.y + panBody.height / 2 };
+  expect(await pan.evaluate((input, { x, y }) => [
+    document.elementFromPoint(x, y) === input,
+    document.elementFromPoint(x + 4, y) === input,
+  ], edge)).toEqual([true, false]);
+  await page.mouse.move(edge.x, edge.y);
+  await page.mouse.down();
+  await page.mouse.move(edge.x, edge.y - 24);
+  await expect(pan).toHaveAttribute("aria-valuetext", "R30");
+  await page.mouse.up();
+  await expect(inspector.locator(".channel-pan-label")).toHaveText("Pan");
+  const channelButtons = await inspector.locator(".channel-buttons > button").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  expect(channelButtons).toHaveLength(3);
+  expect(new Set(channelButtons.map(box => box.y)).size).toBe(1);
+  expect(channelButtons[0].x).toBeLessThan(channelButtons[1].x);
+  expect(channelButtons[1].x).toBeLessThan(channelButtons[2].x);
+  const slider = inspector.locator(".fader-travel");
+  const idleTravel = (await slider.boundingBox())!;
   await page.evaluate(async (id) => {
     // @ts-expect-error Vite root import in the actual browser.
     const meter = await import("/src/meteringStore.ts");
     meter.updateMetering({ tracks: { [id]: [0.5, 0.4] } });
   }, layoutTracks[2].track_id);
-  const slider = inspector.locator(".fader-travel");
-  for (const [key, value] of [["End", "6"], ["Home", "-90"], ["0", "0"]]) {
-    if (key === "0") await slider.click({ modifiers: ["Alt"] });
-    else { await slider.focus(); await page.keyboard.down(key); }
+  const peakMeter = inspector.locator(".peak-meter.vertical");
+  await expect(peakMeter).toBeVisible();
+  expect(await slider.boundingBox()).toEqual(idleTravel);
+  expect(idleTravel.height).toBeGreaterThan(300);
+  const unityTick = (await inspector.locator(".fader-tick-unity").boundingBox())!;
+  for (const [y, value] of [
+    [idleTravel.y - 10, "6"],
+    [idleTravel.y + idleTravel.height + 10, "-90"],
+    [unityTick.y + unityTick.height / 2, "0"],
+  ] as const) {
+    const x = idleTravel.x + idleTravel.width / 2;
+    await page.mouse.move(x, idleTravel.y + idleTravel.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, y, { steps: 3 });
     await expect(slider).toHaveAttribute("aria-valuenow", value);
     const thumb = (await slider.locator("span").boundingBox())!;
-    const meter = (await inspector.locator(".peak-meter.vertical").boundingBox())!;
+    const meter = (await peakMeter.boundingBox())!;
     expect(meter.x - thumb.x - thumb.width).toBeGreaterThanOrEqual(4);
-    if (key !== "0") await page.keyboard.up(key);
+    await page.mouse.up();
   }
   await channel.press("ArrowRight");
   await expect(inspector.locator(".ci-device-section .device-chain-item")).toHaveCount(6);
@@ -223,8 +257,12 @@ test("Inspector fields and rows have open sides instead of individual boxes", as
   await expect(name).toBeFocused();
   await expect(name).not.toHaveCSS("border-color", unframed);
   await name.press("Escape");
+  await expect(inspector.locator(".ci-channel-control-wrap .ci-bend-range")).toHaveCount(0);
+  await inspector.getByRole("tab", { name: "I/O" }).click();
   await expect.soft(inspector.locator(".ci-bend-range select")).toHaveCSS("border-width", "0px", { timeout: 750 });
-  await expect.soft(inspector.locator(".ci-bend-range")).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
+  await expect.soft(inspector.locator(".ci-bend-range")).toHaveCSS("border-width", "0px", { timeout: 750 });
+  await expect.soft(inspector.locator('[data-testid="ci-io-midi-section"]')).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
+  await expect(inspector.locator(".ci-io-section > h4")).toHaveText(["Input", "MIDI", "Output"]);
 
   await inspector.getByRole("tab", { name: "Inserts" }).click();
   const inserts = inspector.locator(".plugin-insert-row");
@@ -239,9 +277,10 @@ test("Inspector fields and rows have open sides instead of individual boxes", as
 
   await inspector.getByRole("tab", { name: "I/O" }).click();
   const routes = inspector.locator(".ci-output-route");
-  await expect(routes).toHaveCount(2);
-  await expect.soft(routes.first()).toHaveCSS("border-width", "0px", { timeout: 750 });
-  await expect.soft(routes.last()).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
+  await expect(routes).toHaveCount(3);
+  await expect(routes).toHaveText([/Recording input/, /Pitch bend width/, /Destination/]);
+  for (const row of await routes.all()) await expect.soft(row).toHaveCSS("border-width", "0px", { timeout: 750 });
+  await expect.soft(inspector.locator('[data-testid="ci-io-output-section"]')).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
 });
 
 test("Mixer fader extends when the dock is resized taller than its short-dock baseline", async ({ page }) => {
