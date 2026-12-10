@@ -1,7 +1,7 @@
 import {
   UserRound, AlertCircle, ArrowLeftRight, ArrowUpDown, ChevronDown, ChevronUp, Gauge, ArrowDown, ArrowRight, ArrowUp, AudioLines,
   Circle, Clock, Copy, Disc, Download, FileInput, Keyboard, Scissors, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
-  Loader2, Magnet, Maximize2, MessageSquare, Metronome, Minimize2, Minus, MousePointer2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, PanelBottom,
+  Loader2, Magnet, Maximize2, MessageSquare, Metronome, Minimize2, Minus, MousePointer2, Music2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, PanelBottom,
   Pencil, Play, Plus, Power, Redo2, RefreshCw, Repeat2, Save, Search, Settings,
   SendHorizontal, SkipBack, SlidersHorizontal, Square, Target, Trash2, Undo2, X,
 } from "lucide-react";
@@ -9,7 +9,7 @@ import {
 const icons = {
   resizeHorizontal: ArrowLeftRight, resizeVertical: ArrowUpDown,
   user: UserRound, alert: AlertCircle, chevronDown: ChevronDown, chevronUp: ChevronUp, tempo: Gauge, arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
-  record: Circle, recent: Clock, sample: Disc, more: Ellipsis,
+  record: Circle, recent: Clock, sample: Disc, more: Ellipsis, tempoLane: Music2,
   fileAudio: FileAudio, folderOpen: FolderOpen, home: Home, info: Info, instrument: KeyboardMusic, template: LayoutTemplate,
   loader: Loader2, snap: Magnet, expand: Maximize2, collapse: Minimize2, partner: MessageSquare, metronome: Metronome, minus: Minus,
   select: MousePointer2, sidebar: PanelLeft, sidebarClose: PanelLeftClose, sidebarRight: PanelRight, sidebarRightClose: PanelRightClose, panelBottom: PanelBottom, draw: Pencil, play: Play, plus: Plus, power: Power,

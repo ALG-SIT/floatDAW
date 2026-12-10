@@ -190,9 +190,9 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 }
 .timeline-viewport .timeline-container { border: 0; border-radius: 0; }
 .timeline-editor { min-width:0; background:var(--surface-1); }
-.timeline-toolbar { position:sticky; top:0; z-index:6; display:flex; align-items:center; gap:4px; height:24px; padding:2px 5px; border-bottom:1px solid var(--line); background:var(--surface-1); }
+.timeline-toolbar { position:sticky; top:0; z-index:6; display:flex; align-items:center; justify-content:flex-end; gap:4px; height:24px; padding:2px 5px; border-bottom:1px solid var(--line); background:var(--surface-1); }
 .timeline-toolbar button,.timeline-toolbar select { height:19px; padding:1px 6px; font-size:var(--font-2xs); }
-.timeline-toolbar label { display:flex; align-items:center; gap:4px; margin-left:auto; color:var(--text-secondary); font-size:var(--font-2xs); }
+.timeline-toolbar label { display:flex; align-items:center; gap:4px; margin-left:0; color:var(--text-secondary); font-size:var(--font-2xs); }
 .timeline-toolbar button.active { color:var(--text-primary); border-color:var(--success); background:var(--surface-2); }
 .timeline-range { display:block; width:calc(100% - 8px); height:13px; margin:0 4px; accent-color:var(--info); }
 .timeline-rubber-band { position:absolute; z-index:4; border:1px solid var(--info); background:color-mix(in srgb, var(--info) 18%, transparent); pointer-events:none; }
@@ -204,6 +204,10 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .arrangement-grid { display:grid; grid-template-columns:200px minmax(0,1fr); min-width:720px; }
 .track-headers { position:relative; z-index:3; border-right:1px solid var(--line); background:var(--surface-1); }
 .track-header-ruler { position:sticky; top:0; z-index:4; height:48px; padding:30px 8px 6px; border-bottom:1px solid var(--line); color:var(--text-secondary); background:var(--surface-1); font-size:var(--font-2xs); letter-spacing:.12em; }
+.track-ruler-controls { position:absolute; inset:0 8px auto; height:var(--timeline-toolbar-height); display:flex; align-items:center; gap:6px; }
+.track-lane-toggles { display:flex; gap:3px; margin-left:auto; letter-spacing:normal; }
+.track-lane-toggles button { display:grid; place-items:center; width:20px; height:20px; min-height:0; padding:0; border:1px solid var(--line); border-radius:4px; background:transparent; color:var(--text-secondary); font-size:11px; }
+.track-lane-toggles button.active { border-color:var(--success); background:var(--surface-2); color:var(--text-primary); }
 .timeline-viewport .track-header-ruler { height:calc(var(--timeline-toolbar-height) + 48px); }
 .timeline-sticky-ruler { background:var(--surface-1); }
 .track-header { position:relative; height:96px; overflow:visible; border-bottom:1px solid var(--line); border-left:4px solid; padding:4px 6px; background:var(--surface-1); display:flex; flex-direction:column; gap:4px; }

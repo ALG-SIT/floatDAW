@@ -5,12 +5,20 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "./App";
+import { registerEditorZoom } from "./editorZoom";
 import { I18nProvider } from "./i18n";
 import type { DesktopState, TrackDetail } from "./types";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("./Timeline", () => ({ default: () => null }));
+const { zoom, fit } = vi.hoisted(() => ({ zoom: vi.fn(), fit: vi.fn() }));
+vi.mock("./Timeline", async () => {
+  const { forwardRef, useImperativeHandle } = await import("react");
+  return { default: forwardRef((_props, ref) => {
+    useImperativeHandle(ref, () => ({ zoom, fit }));
+    return null;
+  }) };
+});
 vi.mock("./components/SpectrumAnalyzer", () => ({ default: () => null }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -97,6 +105,34 @@ const windowCalls = () => calls.filter(c => c.command === "open_musical_typing" 
 const emit = async (name: string, payload: unknown) => {
   await act(async () => { for (const handler of listeners.get(name) ?? []) handler({ payload }); await new Promise(resolve => setTimeout(resolve, 5)); });
 };
+
+it("routes the View menu zoom actions to the timeline", async () => {
+  zoom.mockClear(); fit.mockClear();
+  await emit("float://native-menu-action", "view.zoom_in");
+  await emit("float://native-menu-action", "view.zoom_out");
+  await emit("float://native-menu-action", "view.zoom_fit");
+  expect(zoom.mock.calls).toEqual([[1 / 1.2], [1.2]]);
+  expect(fit).toHaveBeenCalledOnce();
+});
+
+it("keeps a focused editor as the zoom target when the palette takes focus", async () => {
+  const editor = document.createElement("div");
+  const child = document.createElement("button");
+  editor.append(child); host.append(editor);
+  const handleZoom = vi.fn();
+  const unregister = registerEditorZoom(editor, handleZoom);
+  child.focus();
+  await emit("float://native-menu-action", "view.zoom_in");
+  await press(child, { key: "k", code: "KeyK", metaKey: true });
+  const fitOption = Array.from(host.querySelectorAll<HTMLElement>('[role="option"]')).find(option => option.textContent?.includes("Zoom to Fit"));
+  await click(fitOption!);
+  expect(handleZoom.mock.calls).toEqual([["in"], ["fit"]]);
+  unregister();
+  child.focus();
+  fit.mockClear();
+  await emit("float://native-menu-action", "view.zoom_fit");
+  expect(fit).toHaveBeenCalledOnce();
+});
 
 it("Cmd+Shift+K toggles the Musical Typing window without taking Cmd+K or Space", async () => {
   expect(host.querySelector(".musical-typing")).toBeNull();
@@ -225,6 +261,26 @@ it("mixer strips have no duplicate button while the track header menu keeps dupl
   await act(async () => header.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
   const menu = document.body.querySelector('[role="menu"]')!;
   expect(Array.from(menu.querySelectorAll("button")).some(b => /Duplicate/.test(b.textContent ?? ""))).toBe(true);
+});
+
+it("places tempo and chord lane icon toggles in the track-column ruler", async () => {
+  const ruler = host.querySelector<HTMLElement>(".track-header-ruler")!;
+  const tempo = ruler.querySelector<HTMLButtonElement>('button[aria-label="Tempo map"]');
+  const chord = ruler.querySelector<HTMLButtonElement>('button[aria-label="Chords"]');
+  expect(tempo).not.toBeNull();
+  expect(chord).not.toBeNull();
+  expect(tempo!.title).toBe("Tempo map");
+  expect(chord!.title).toBe("Chords");
+  expect(tempo!.getAttribute("aria-expanded")).toBe("false");
+  expect(chord!.getAttribute("aria-expanded")).toBe("false");
+  expect(tempo!.querySelector('[data-icon="tempoLane"]')).not.toBeNull();
+  expect(chord!.querySelector(".chord-lane-glyph")?.textContent).toBe("C");
+  await click(tempo!);
+  expect(tempo!.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelector(".arrangement-grid")!.classList.contains("has-tempo-lane")).toBe(true);
+  await click(chord!);
+  expect(chord!.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelector(".arrangement-grid")!.classList.contains("has-chord-lane")).toBe(true);
 });
 
 const batches = () => calls.filter(c => c.command === "apply_batch").map(c => (c.args as { batch: { commands: Array<{ kind: string; payload: Record<string, unknown> }> } }).batch.commands);

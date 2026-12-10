@@ -242,7 +242,7 @@ body { min-width: 0; }
 .track-header .peak-meter.horizontal { flex: 0 0 3px; min-height: 3px; height: 3px; padding: 0; margin: 0; border: 0; border-radius: 2px; }
 .track-header .peak-meter.horizontal .peak-meter-hold { height: 3px; top: 0; bottom: 0; }
 .track-headers, .timeline-editor, .add-track-row { background: var(--surface-1); }
-.timeline-toolbar .timeline-snap { display: flex; align-items: center; margin-left: auto; gap: 4px; padding-right: 8px; color: var(--text-secondary); font-size: var(--font-xs); }
+.timeline-toolbar .timeline-snap { display: flex; align-items: center; gap: 4px; padding-inline: 8px; border-inline-start: 1px solid var(--line-soft); color: var(--text-secondary); font-size: var(--font-xs); }
 .timeline-snap select { width: 80px; height: 24px; font-size: var(--font-xs); padding: 1px 4px; }
 .piano-roll-container, .piano-roll-toolbar, .piano-roll-workspace, .piano-roll-grid-wrapper, .piano-velocity-lane, .velocity-keyboard-spacer { background: var(--surface-1); color: var(--text-primary); border-color: var(--line); }
 .piano-roll-toolbar h2, .piano-roll-toolbar label, .piano-roll-toolbar .zoom-label, .piano-roll-toolbar span { color: var(--text-secondary); }

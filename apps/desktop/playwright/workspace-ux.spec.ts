@@ -302,7 +302,7 @@ test("region wheel scrolls lower tracks, scrollbar fades and native horizontal n
   await expect(viewport).not.toHaveClass(/scroll-active/);
   expect(await viewport.evaluate(node => getComputedStyle(node).scrollbarWidth)).toBe("none");
   await expect(page.locator(".overlay-scrollbar-track.vertical")).not.toHaveClass(/is-visible/);
-  await page.locator(".timeline-toolbar").getByRole("button", { name: "Zoom in", exact: true }).click();
+  await runNativeMenuCommand(page, "view.zoom_in");
   const bar = page.getByRole("scrollbar", { name: "Horizontal timeline scroll", exact: true });
   await expect(bar).toBeAttached();
   await expect(bar).toHaveAttribute("aria-orientation", "horizontal");
@@ -316,6 +316,27 @@ test("region wheel scrolls lower tracks, scrollbar fades and native horizontal n
   await expect(bar).toHaveAttribute("aria-valuenow", "0");
   await expect(bar).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-scroll.png" });
+
+  await runNativeMenuCommand(page, "view.zoom_fit");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+  const canvas = page.locator(".timeline-overlay");
+  await canvas.dispatchEvent("wheel", { metaKey: true, deltaY: -40, bubbles: true, cancelable: true });
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
+  await runNativeMenuCommand(page, "view.zoom_out");
+  await runNativeMenuCommand(page, "view.zoom_out");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+
+  // WKWebView reports pinch as GestureEvents; Chromium reports ctrl+wheel.
+  await canvas.evaluate(node => {
+    for (const [type, scale] of [["gesturestart", 1], ["gesturechange", 1.2], ["gestureend", 1.2]] as const) {
+      node.dispatchEvent(Object.assign(new MouseEvent(type, { clientX: node.getBoundingClientRect().x + 80, bubbles: true, cancelable: true }), { scale }));
+    }
+  });
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
+  await runNativeMenuCommand(page, "view.zoom_fit");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+  await canvas.dispatchEvent("wheel", { ctrlKey: true, deltaY: -40, bubbles: true, cancelable: true });
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
 });
 
 test("timeline context menu stays inside the window at the lower right and dismisses with Escape", async ({ page }) => {

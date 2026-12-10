@@ -201,6 +201,8 @@ import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
 import { TransportOptions } from "./components/TransportOptions";
+import { dispatchEditorZoom, type EditorZoomAction } from "./editorZoom";
+import { TimelineLaneToggles } from "./components/TimelineLaneToggles";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
@@ -1250,6 +1252,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, []);
 
   const timelineRef = useRef<TimelineRef | null>(null);
+  const paletteZoomFocus = useRef<Element | null>(null);
+  const zoomEditor = useCallback((action: EditorZoomAction, focus = document.activeElement) => {
+    dispatchEditorZoom(action, focus, fallback => {
+      if (fallback === "fit") timelineRef.current?.fit();
+      else timelineRef.current?.zoom(fallback === "in" ? 1 / 1.2 : 1.2);
+    });
+  }, []);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
   const { t, setLanguage } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
@@ -3132,13 +3141,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (event.key === "+" || event.key === "=") {
         event.preventDefault();
-        timelineRef.current?.zoom(1 / 1.2);
+        zoomEditor("in");
         return;
       }
 
       if (event.key === "-") {
         event.preventDefault();
-        timelineRef.current?.zoom(1.2);
+        zoomEditor("out");
         return;
       }
 
@@ -3150,7 +3159,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (event.shiftKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
-        timelineRef.current?.fit();
+        zoomEditor("fit");
         return;
       }
 
@@ -3162,6 +3171,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        paletteZoomFocus.current = document.activeElement;
         setPaletteOpen((open) => !open);
         return;
       }
@@ -3180,7 +3190,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, invokeHistoryMove, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
+  }, [controlTransport, run, invokeHistoryMove, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen, zoomEditor]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -4177,7 +4187,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("edit", "cmd.addMidiTrackAction", "instrument", () => void addMidiTrack()),
     ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
     paletteItem("view", "musicalTyping.title", "keyboard", () => setMusicalTypingOpen(open => !open), { shortcut: "⌘/Ctrl ⇧ K" }),
-    paletteItem("view", "shortcuts.fit", "expand", () => timelineRef.current?.fit(), { shortcut: shortcutHint("fit") }),
+    paletteItem("view", "timeline.zoomIn", "plus", () => zoomEditor("in", paletteZoomFocus.current), { shortcut: "+" }),
+    paletteItem("view", "timeline.zoomOut", "minus", () => zoomEditor("out", paletteZoomFocus.current), { shortcut: "−" }),
+    paletteItem("view", "shortcuts.fit", "expand", () => zoomEditor("fit", paletteZoomFocus.current), { shortcut: shortcutHint("fit") }),
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
@@ -4215,6 +4227,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "view.toggle_bottom_panel": () => setBottomOpen(open => !open),
     "view.partner": () => revealContextPanel("partner"),
     "view.settings": () => { void openSettings(); },
+    "view.zoom_in": () => zoomEditor("in"),
+    "view.zoom_out": () => zoomEditor("out"),
+    "view.zoom_fit": () => zoomEditor("fit"),
     "help.shortcuts": () => setShowShortcutsHelp(true),
   };
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
@@ -4581,7 +4596,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               )}
             <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}${chordLaneOpen ? " has-chord-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
-                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{chordLaneOpen && <span className="track-chord-label">{t("chords.trackName")}</span>}{t("arrangement.tracksHeader")}</div>
+                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{chordLaneOpen && <span className="track-chord-label">{t("chords.trackName")}</span>}<div className="track-ruler-controls"><span className="track-ruler-title">{t("arrangement.tracksHeader")}</span><TimelineLaneToggles tempoOpen={tempoMapOpen} chordOpen={chordLaneOpen} onToggleTempo={() => setTempoMapOpen(open => !open)} onToggleChord={() => setChordLaneOpen(open => !open)} /></div></div>
                 {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={tracks.findIndex(item => item.track_id === track.track_id) === tracks.length - 1}
                   groupMember={trackGroups.some(group => group.members.includes(track.track_id))}
@@ -4662,7 +4677,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </div>
               <Timeline
               trackColors={trackColors}
-              onToggleTempoLane={() => setTempoMapOpen(open => !open)}
               renderTempoLane={tempoMapOpen ? viewport => <TempoLane {...viewport} height={110} axisWidth={0} showHeader={false}
                 changes={ui.project?.tempo_changes ?? []}
                 meterSegments={ui.project?.meter_segments ?? []} t={t} busy={ui.busy}
@@ -4679,7 +4693,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
                   commands: [{ kind: "delete_tempo_change", payload: { id } }] }, "ui", undefined, ui.project?.revision).then(() => {})} /> : undefined}
-              onToggleChordLane={() => setChordLaneOpen(open => !open)}
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
@@ -5267,7 +5280,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
           </details>
         )}
-        <button className="status-commands" aria-keyshortcuts="Meta+K Control+K" onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}<span className="status-command-hint" aria-hidden="true" data-shortcut={navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"} /></button>
+        <button className="status-commands" aria-keyshortcuts="Meta+K Control+K" onClick={() => { paletteZoomFocus.current = document.activeElement; setPaletteOpen(true); }}>{t("statusbar.btnCommands")}<span className="status-command-hint" aria-hidden="true" data-shortcut={navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"} /></button>
       </footer>
       {paletteOpen && <CommandPalette
         commands={paletteCommands.map(({ group, ...item }) => ({
