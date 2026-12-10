@@ -46,6 +46,9 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   await panel.locator(".analysis-run").click();
   await expect(panel.locator("[role=meter]:visible").first()).toBeVisible();
   const controls = panel.locator(".analysis-controls");
+  await expect(controls.locator(".analysis-range-heading")).toHaveText("Analysis range");
+  await expect(controls.locator(".analysis-scope")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(controls.locator(".analysis-scope button.active")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const range = await controls.locator(".analysis-scope").boundingBox();
   const run = await controls.locator(".analysis-run").boundingBox();
   expect(range?.y).toBe(run?.y);

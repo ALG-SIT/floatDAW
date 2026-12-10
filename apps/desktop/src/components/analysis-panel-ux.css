@@ -1,9 +1,10 @@
-.analysis-panel > .analysis-controls { margin-top: 11px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; gap: 8px; }
+.analysis-panel > .analysis-controls { margin-top: 11px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: stretch; gap: 8px; }
+.analysis-panel .analysis-range-heading { align-self: center; margin: 0; color: var(--text-secondary); font-size: var(--font-2xs); font-weight: 600; white-space: nowrap; }
 .analysis-panel > .analysis-controls :is(.analysis-run, .analysis-scope button) { min-height: 30px; min-width: 0; padding: 4px 6px; white-space: normal; overflow-wrap: anywhere; font-size: var(--font-xs); line-height: 1.25; }
 .analysis-panel > .analysis-controls .analysis-run { max-width: 9em; background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; padding-inline: 10px; }
-.analysis-panel > .analysis-controls .analysis-scope { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; padding: 3px; border: 0; border-radius: var(--radius-sm); background: var(--surface-1); }
-.analysis-panel .analysis-scope button { border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); }
-.analysis-panel .analysis-scope button.active { background: var(--tab-active-bg); color: var(--selected-fg); font-weight: 700; }
+.analysis-panel > .analysis-controls .analysis-scope { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.analysis-panel .analysis-scope button { border: 0; border-radius: 0; background: transparent; color: var(--text-secondary); }
+.analysis-panel .analysis-scope button.active { background: transparent; color: var(--text-primary); font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
 .analysis-hero { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: end; gap: 12px; }
 .analysis-hero > div { display: grid; gap: 2px; }
 .analysis-hero strong { font-size: 38px; line-height: 1; letter-spacing: -0.045em; font-variant-numeric: tabular-nums; }

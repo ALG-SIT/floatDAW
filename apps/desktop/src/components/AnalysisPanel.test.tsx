@@ -97,8 +97,16 @@ describe("AnalysisPanel", () => {
     expect(container.textContent).toContain("This range has not been analyzed yet");
     const controls = container.querySelector(".analysis-controls");
     expect(controls?.lastElementChild?.textContent).toBe("Analyze");
-    expect(controls?.firstElementChild?.getAttribute("aria-label")).toBe("Analysis range");
+    expect(controls?.querySelector('[role="group"]')?.getAttribute("aria-label")).toBe("Analysis range");
     expect(mockInvoke).not.toHaveBeenCalledWith("analyze_project", expect.anything());
+  });
+
+  it("labels the range controls as a section instead of a second tab strip", async () => {
+    await render();
+    const heading = container.querySelector(".analysis-range-heading")!;
+    expect(heading.tagName).toBe("H3");
+    expect(heading.textContent).toBe("Analysis range");
+    expect(heading.compareDocumentPosition(container.querySelector(".analysis-scope")!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
   });
 
   it("analyzes the whole project and renders loudness, targets, spectrum, stereo and clipping", async () => {
