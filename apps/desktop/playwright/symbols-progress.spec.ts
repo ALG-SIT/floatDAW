@@ -36,10 +36,10 @@ test("symbols retain names and toggle semantics across transport and piano tools
   // Metronome options live in its context menu; dismiss it like a user before
   // using the track headers below it.
   await metronome.click({ button: "right" });
-  const menu = page.getByRole("menu", { name: "Toggle Metronome", exact: true });
-  await expect(menu).toBeVisible();
+  const metronomeMenu = page.getByRole("menu", { name: "Toggle Metronome", exact: true });
+  await expect(metronomeMenu).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(menu).toBeHidden();
+  await expect(metronomeMenu).toBeHidden();
   await expect(metronome).toBeFocused();
   await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
   const hitbox = (await page.locator('[data-clip-id="clip-Piano"]').first().boundingBox())!;
