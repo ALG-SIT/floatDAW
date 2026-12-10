@@ -150,7 +150,7 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toHaveText("Saved");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Saved");
   await runNativeMenuCommand(page, "view.settings");
   await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -184,7 +184,7 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
 });
 
-test("expression lanes start visible, restore horizontal alignment and return space to notes when collapsed", async ({ page }) => {
+test("expression lanes are exclusive, restore horizontal alignment and return space when collapsed", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   // The dock height is shared by every tab; start from a tall saved height instead of a piano-only resize.
   await page.addInitScript(() => localStorage.setItem("float-bottom-height", "560"));
@@ -200,36 +200,31 @@ test("expression lanes start visible, restore horizontal alignment and return sp
   await expect(controllers).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator(".piano-velocity-lane")).toBeHidden();
   await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  const collapsedHeight = (await workspace.boundingBox())!.height;
   await velocity.click();
-  await controllers.click();
   await expect(velocity).toHaveAttribute("aria-expanded", "true");
-  await expect(controllers).toHaveAttribute("aria-expanded", "true");
   await expect(page.locator(".piano-velocity-lane")).toBeVisible();
-  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
-  const openHeight = (await workspace.boundingBox())!.height;
+  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  expect(collapsedHeight - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
   await workspace.evaluate(node => { node.scrollLeft = 400; node.dispatchEvent(new Event("scroll", { bubbles: true })); });
-  const scrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
-  expect(scrolls).toEqual([400, 400, 400]);
-  await velocity.click();
+  await expect.poll(() => page.locator(".velocity-timeline-wrapper").evaluate(node => node.scrollLeft)).toBe(400);
   await controllers.click();
+  await expect(velocity).toHaveAttribute("aria-expanded", "false");
+  await expect(controllers).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator(".piano-velocity-lane")).toBeHidden();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
+  await expect.poll(() => page.locator(".cc-timeline-wrapper").evaluate(node => node.scrollLeft)).toBe(400);
+  await velocity.click();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  await expect.poll(() => page.locator(".velocity-timeline-wrapper").evaluate(node => node.scrollLeft)).toBe(400);
+  // WebKit does not focus buttons on pointer click; check focus retention for keyboard activation.
+  await velocity.press("Enter");
   await expect(velocity).toHaveAttribute("aria-expanded", "false");
   await expect(controllers).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator(".piano-velocity-lane")).toBeHidden();
-  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
-  const collapsedHeight = (await workspace.boundingBox())!.height;
-  expect(collapsedHeight - openHeight).toBeGreaterThanOrEqual(90);
-  await velocity.click();
-  await controllers.click();
-  await expect(page.locator(".piano-velocity-lane")).toBeVisible();
-  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
-  expect(collapsedHeight - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
-  const restoredScrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
-  expect(restoredScrolls).toEqual([400, 400, 400]);
-  await velocity.click();
-  await controllers.click();
   expect((await workspace.boundingBox())!.height).toBe(collapsedHeight);
   expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(savedDockHeight);
-  await expect(controllers).toBeFocused();
+  await expect(velocity).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-midi-collapsed.png" });
 });
 
@@ -286,7 +281,7 @@ test("plugin picker preserves card positions and stays open when its catalog scr
   await page.keyboard.press("Escape");
   await expect(picker).toBeHidden();
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toHaveText("Saved");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Saved");
   await page.screenshot({ path: "../../tmp/ux-review/after-devices.png" });
 });
 
@@ -302,7 +297,7 @@ test("region wheel scrolls lower tracks, scrollbar fades and native horizontal n
   await expect(viewport).not.toHaveClass(/scroll-active/);
   expect(await viewport.evaluate(node => getComputedStyle(node).scrollbarWidth)).toBe("none");
   await expect(page.locator(".overlay-scrollbar-track.vertical")).not.toHaveClass(/is-visible/);
-  await page.locator(".timeline-toolbar").getByRole("button", { name: "Zoom in", exact: true }).click();
+  await runNativeMenuCommand(page, "view.zoom_in");
   const bar = page.getByRole("scrollbar", { name: "Horizontal timeline scroll", exact: true });
   await expect(bar).toBeAttached();
   await expect(bar).toHaveAttribute("aria-orientation", "horizontal");
@@ -316,6 +311,31 @@ test("region wheel scrolls lower tracks, scrollbar fades and native horizontal n
   await expect(bar).toHaveAttribute("aria-valuenow", "0");
   await expect(bar).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-scroll.png" });
+
+  await runNativeMenuCommand(page, "view.zoom_fit");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+  const canvas = page.locator(".timeline-overlay");
+  await canvas.dispatchEvent("wheel", { metaKey: true, deltaY: -40, bubbles: true, cancelable: true });
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
+  await runNativeMenuCommand(page, "view.zoom_out");
+  await runNativeMenuCommand(page, "view.zoom_out");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+
+  // WKWebView reports pinch as GestureEvents; Chromium reports ctrl+wheel.
+  // Start from the fitted view: zoom-out can go past fit, so one pinch step
+  // from there may not yet create horizontal overflow.
+  await runNativeMenuCommand(page, "view.zoom_fit");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+  await canvas.evaluate(node => {
+    for (const [type, scale] of [["gesturestart", 1], ["gesturechange", 1.2], ["gestureend", 1.2]] as const) {
+      node.dispatchEvent(Object.assign(new MouseEvent(type, { clientX: node.getBoundingClientRect().x + 80, bubbles: true, cancelable: true }), { scale }));
+    }
+  });
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
+  await runNativeMenuCommand(page, "view.zoom_fit");
+  await expect(bar).toHaveAttribute("aria-valuemax", "0");
+  await canvas.dispatchEvent("wheel", { ctrlKey: true, deltaY: -40, bubbles: true, cancelable: true });
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuemax"))).toBeGreaterThan(0);
 });
 
 test("timeline context menu stays inside the window at the lower right and dismisses with Escape", async ({ page }) => {

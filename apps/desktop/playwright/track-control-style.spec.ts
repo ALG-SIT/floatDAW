@@ -50,7 +50,9 @@ for (const width of [1440, 1000]) {
       const soloA = rows.length === 3;
       for (const row of rows) {
         expect.soft({ family: row.family, size: row.size, weight: row.weight, lineHeight: row.lineHeight }, row.label ?? "button").toEqual({ family: reference.family, size: reference.size, weight: reference.weight, lineHeight: reference.lineHeight });
-        const width = soloA && row.text === "A" ? reference.rect.width * 2 : reference.rect.width;
+        // The automation toggle is an icon now; identify it by its accessible name.
+        const isAutomation = /Automation/.test(row.label ?? "");
+        const width = soloA && isAutomation ? reference.rect.width * 2 : reference.rect.width;
         expect.soft({ width: row.rect.width, height: row.rect.height }, row.label ?? "button").toEqual({ width, height: reference.rect.height });
         expect.soft(row.glyph.x).toBeGreaterThanOrEqual(row.rect.x);
         expect.soft(row.glyph.y).toBeGreaterThanOrEqual(row.rect.y);

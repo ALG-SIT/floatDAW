@@ -61,7 +61,8 @@ test("piano toolbar Delete and Cmd+D cannot route to timeline clip commands", as
   const bounds = await clip.boundingBox();
   await page.mouse.click(bounds!.x + 30, bounds!.y + 14);
   await page.getByRole("tab", { name: "Piano Roll" }).click();
-  await page.locator(".piano-roll-toolbar").getByRole("button", { name: "Snap", exact: true }).click();
+  // Focus a piano toolbar control (the old Snap toggle now lives in the grid select).
+  await page.locator(".piano-roll-toolbar").getByRole("button", { name: "Select", exact: true }).click();
   await page.keyboard.press("Delete");
   await page.keyboard.press("Control+d");
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_apply_batches"))).toEqual([]);

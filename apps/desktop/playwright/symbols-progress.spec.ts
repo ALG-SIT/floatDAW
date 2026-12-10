@@ -9,44 +9,77 @@ const track: TrackDetail = {
   track_id: "Piano", kind: "midi", name: "Piano", gain_db: 0, pan: 0, mute: false, solo: false,
   effects: [], plugin_health: [], automation: [], clips: [{
     clip_id: "clip-Piano", placement: { type: "musical", start: 0 }, extent: { type: "musical", len: 15360000 },
-    content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: 15360000 } },
+    content: { type: "midi", value: { notes: [{ start: 0, len: 960_000, key: 60, velocity: 88 }], events: [], local_start: 0, local_len: 15360000 } },
     fades: { fade_in: null, fade_out: null }, gain_db: 0,
   }],
 };
 
 test("symbols retain names and toggle semantics across transport and piano tools", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const tauri = window.__TAURI_INTERNALS__!;
+    const invoke = tauri.invoke;
+    const batches: unknown[] = [];
+    tauri.invoke = async (command, args) => {
+      if (command === "test_read_note_batches") return batches;
+      if (command === "apply_batch") batches.push(args?.batch);
+      return invoke(command, args);
+    };
+  });
   await page.goto("/");
-  await page.locator(".transport-options:not(.tempo-map-popover) summary").click();
   const metronome = page.getByRole("button", { name: "Toggle Metronome", exact: true });
   await expect(metronome.locator('[data-icon="metronome"]')).toBeVisible();
   await expect(metronome).toHaveAttribute("aria-pressed", "false");
   await runNativeMenuCommand(page, "view.settings");
   await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
-  // The toolbar now spans the window, so this popover is anchored above the
-  // track headers. Reopen it, then dismiss it like a user before using them.
-  const options = page.locator(".transport-options:not(.tempo-map-popover)");
-  await options.locator("summary").click();
-  await expect(options).toHaveAttribute("open", "");
+  // Metronome options live in its context menu; dismiss it like a user before
+  // using the track headers below it.
+  await metronome.click({ button: "right" });
+  const metronomeMenu = page.getByRole("menu", { name: "Toggle Metronome", exact: true });
+  await expect(metronomeMenu).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(options).not.toHaveAttribute("open", "");
+  await expect(metronomeMenu).toBeHidden();
+  await expect(metronome).toBeFocused();
   await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
   const hitbox = (await page.locator('[data-clip-id="clip-Piano"]').first().boundingBox())!;
   await page.mouse.click(hitbox.x + 30, hitbox.y + 14);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
   const toolbar = page.locator('.piano-roll-toolbar');
-  const actions = page.locator(".piano-note-actions summary");
-  await actions.click();
-  await expect(toolbar.getByRole("button", { name: "Humanize", exact: true })).toHaveText("Humanize");
-  await actions.press("Escape");
-  await expect(actions).toBeFocused();
-  const snap = toolbar.getByRole("button", { name: "Snap", exact: true });
-  await expect(snap.locator('[data-icon="snap"]')).toBeVisible();
-  const pressed = await snap.getAttribute("aria-pressed");
-  await snap.click();
-  await expect(snap).toHaveAttribute("aria-pressed", pressed === "true" ? "false" : "true");
-  await expect(toolbar.getByRole("button", { name: "Zoom H: Zoom in", exact: true })).toBeVisible();
+  const settings = toolbar.getByRole("button", { name: "Quantize settings", exact: true });
+  const quantize = toolbar.getByRole("button", { name: "Quantize", exact: true });
+  await expect(quantize).toBeDisabled();
+  await settings.click();
+  const popover = page.getByRole("dialog", { name: "Quantize settings", exact: true });
+  await expect(popover.getByRole("slider")).toHaveCount(2);
+  await popover.getByRole("slider", { name: "Strength" }).press("Home");
+  await expect(popover.getByRole("slider", { name: "Strength" })).toHaveValue("0");
+  await page.keyboard.press("Escape");
+  await expect(settings).toBeFocused();
+  const snap = toolbar.getByRole("combobox", { name: "Snap grid size", exact: true });
+  await expect(snap.locator('option[value="auto"]')).toHaveText("Auto · 1/16");
+  await snap.selectOption("off");
+  await expect(snap).toHaveValue("off");
+  await expect(toolbar.getByRole("button", { name: "Zoom H: Zoom in", exact: true })).toHaveCount(0);
+  const note = page.locator('.grid-note').first();
+  await note.click({ button: "right" });
+  await expect(note).toHaveClass(/selected/);
+  const menu = page.getByRole("menu", { name: "Note actions" });
+  await expect(menu.getByRole("menuitem")).toHaveCount(7);
+  await expect(menu.getByRole("menuitem", { name: "Humanize", exact: true })).toBeVisible();
+  await menu.getByRole("menuitem", { name: "Transpose +1" }).click();
+  await expect(menu).toBeHidden();
+  const workspace = page.locator('.piano-roll-workspace');
+  await expect(workspace).toBeFocused();
+  const batches = () => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_read_note_batches"));
+  await expect.poll(batches).toEqual([expect.objectContaining({ commands: [
+    { kind: "transpose_notes", payload: { clip_id: "clip-Piano", note_ids: [{ start: 0, len: 960_000, key: 60, velocity: 88 }], semitones: 1 } },
+  ] })]);
+  // The mock returns unchanged note values. Reselect the visible note before testing the shortcut.
+  await note.click();
+  await page.keyboard.press("Shift+L");
+  await expect.poll(async () => (await batches() as { commands: { kind: string }[] }[]).map(batch => batch.commands[0].kind))
+    .toEqual(["transpose_notes", "legato_notes"]);
   await expect.poll(async () => toolbar.locator("button").evaluateAll(nodes => {
     const rects = nodes.filter(node => node.getClientRects().length).map(node => node.getBoundingClientRect());
     return rects.every((a, index) => rects.slice(index + 1).every(b =>

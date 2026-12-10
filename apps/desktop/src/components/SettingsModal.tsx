@@ -61,6 +61,8 @@ export interface SettingsModalProps {
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
+  /** Hears the metronome volume right away; the value is still saved with Apply. */
+  onPreviewMetronomeVolume?: (volume: number) => void;
   onProviderConnectionChange?: () => void;
   onChangeAi: (ai: AppSettings["ai"]) => Promise<boolean>;
   onClose: () => void;
@@ -96,6 +98,7 @@ export default function SettingsModal({
   onChangeTheme,
   onChangeAudio,
   onApplyAudio,
+  onPreviewMetronomeVolume,
   onChangeAi,
   onProviderConnectionChange,
   onClose,
@@ -408,7 +411,7 @@ export default function SettingsModal({
             <SettingsRow label={t("settings.metronomeVolume")}>
               <Knob label={t("settings.metronomeVolume")} value={audio.metronome_volume} min={0} max={1} step={0.01} defaultValue={1}
                 disabled={busy} format={value => `${Math.round(value * 100)}%`}
-                onChange={value => onChangeAudio({ ...audio, metronome_volume: value })} onCommit={() => {}} />
+                onChange={value => onChangeAudio({ ...audio, metronome_volume: value })} onCommit={value => onPreviewMetronomeVolume?.(value)} />
             </SettingsRow>
             </SettingsGroup>
             {actualSampleRate != null && actualBufferSize != null && !rowQuery && <p className="settings-actual">

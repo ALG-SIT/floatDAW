@@ -105,11 +105,20 @@ test("timeline controls and ruler stay aligned and reachable while scrolling low
   expect(lowerClipBox!.y - lowerHeaderBox!.y).toBeCloseTo(rowOffsetBefore, 0);
   await expect(lowerClip).toBeInViewport();
 
-  const toolbarActions = ["Zoom out", "Zoom in", "Fit", "Follow"];
+  const toolbarActions = ["Fit", "Follow"];
+  await expect(toolbar.getByRole("button")).toHaveCount(2);
   for (const name of toolbarActions) {
     await expect(toolbar.getByRole("button", { name, exact: true })).toBeInViewport();
   }
   await expect(toolbar.getByRole("combobox", { name: "Snap", exact: true })).toBeInViewport();
+
+  const fitBox = (await toolbar.getByRole("button", { name: "Fit", exact: true }).boundingBox())!;
+  const toolbarBox = (await toolbar.boundingBox())!;
+  const toggleBox = (await page.locator(".track-lane-toggles").boundingBox())!;
+  const rulerHeaderBox = (await page.locator(".track-header-ruler").boundingBox())!;
+  expect(fitBox.x).toBeGreaterThan(toolbarBox.x + toolbarBox.width / 2);
+  expect(toggleBox.y + toggleBox.height / 2).toBeCloseTo(fitBox.y + fitBox.height / 2, 0);
+  expect(rulerHeaderBox.x + rulerHeaderBox.width - toggleBox.x - toggleBox.width).toBeLessThan(12);
 
   await page.mouse.click(lowerClipBox!.x + 24, lowerClipBox!.y + 24);
   await expect(page.getByRole("tab", { name: "Clip", exact: true })).toHaveCount(0);

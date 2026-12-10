@@ -1,5 +1,7 @@
 import { chordBassPitchClass, chordName, chordPitchClasses, keyAt, keyContains, keyPrefersFlats } from "./harmony";
 import { pianoRegionAtPoint, pianoRegionBounds, type PianoRegion } from "./pianoRegions";
+import { PianoNoteMenu, PianoQuantizeSplit } from "./components/PianoNoteControls";
+import { pianoNoteActionForKey, type PianoNoteAction } from "./pianoNoteShortcuts";
 import { Icon } from "./components/Icon";
 import { velocityColor } from "./velocityColor";
 import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback, useSyncExternalStore, memo } from "react";
@@ -9,6 +11,7 @@ import type { Batch, ClipDetail, Harmony, MidiNote, TempoChange, MeterSegment, C
 import { type SnapMode } from "./arrangementEditing";
 import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
+import { registerEditorZoom } from "./editorZoom";
 import { midiNoteMagicId, useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 
 // Constants
@@ -16,7 +19,7 @@ export const TICKS_PER_QUARTER = 960_000;
 export const DEFAULT_NOTE_LEN = 480_000; // 8分音符
 export const MIN_NOTE_LEN = 60_000; // 64分音符
 
-import { QUANTIZE_GRIDS, quantizePayload, readQuantizePreferences, saveQuantizePreferences, type QuantizeGrid, type QuantizePreferences } from "./quantizePreferences";
+import { quantizePayload, readQuantizePreferences, saveQuantizePreferences, type QuantizePreferences } from "./quantizePreferences";
 
 // Pure helper functions for coordinate conversions and snapping (exported for testing)
 export function tickToX(tick: number, zoomX: number): number {
@@ -433,8 +436,11 @@ const PianoRollBody = memo(function PianoRollBody({
     saveQuantizePreferences(next);
   };
   const [toolMode, setToolMode] = useState<"select" | "draw">("draw");
-  const [velocityOpen, setVelocityOpen] = useState(false);
-  const [controllersOpen, setControllersOpen] = useState(false);
+  const [expressionLane, setExpressionLane] = useState<"velocity" | "controllers" | null>(null);
+  const velocityOpen = expressionLane === "velocity";
+  const controllersOpen = expressionLane === "controllers";
+  const [noteMenu, setNoteMenu] = useState<{ clipId: string; x: number; y: number } | null>(null);
+  const pendingMenuSelection = useRef<{ clipId: string; note: MidiNote } | null>(null);
   const laneId = useId();
 
   // Mouse editing states
@@ -520,7 +526,10 @@ const PianoRollBody = memo(function PianoRollBody({
 
   useLayoutEffect(() => {
     pendingEventSelectionCommitRef.current = null;
-    setSelectedNotes([]);
+    const pending = pendingMenuSelection.current;
+    pendingMenuSelection.current = null;
+    setSelectedNotes(pending?.clipId === clip.clip_id ? [pending.note] : []);
+    setNoteMenu(menu => menu?.clipId === clip.clip_id ? menu : null);
     setSelectedEventIndices([]);
     setDraggedNotes(null);
     setDraggedEvents(null);
@@ -528,10 +537,13 @@ const PianoRollBody = memo(function PianoRollBody({
   }, [clip.clip_id]);
 
   useEffect(() => {
-    setSelectedNotes((previous) =>
-      previous.filter((selected) => notes.some((note) => isNoteSelected(selected, [note]))),
-    );
-  }, [notes, midiContent?.events]);
+    // A refreshed projection may replace the old note values before an edit's
+    // promise resolves. Pruning is not a new user selection gesture.
+    setSelectedNotesState(previous => {
+      const remaining = previous.filter(selected => notes.some(note => isNoteSelected(selected, [note])));
+      return remaining.length === previous.length ? previous : remaining;
+    });
+  }, [notes]);
 
   useEffect(() => {
     const previousEvents = eventSelectionSourceRef.current;
@@ -765,7 +777,7 @@ const PianoRollBody = memo(function PianoRollBody({
     }
   }, [autoScrollId, autoScrollNotes, zoomY, visibleArea.height, refreshVisibleArea]);
 
-  // Wheel: Ctrl/Cmd zooms horizontally (+Alt vertically) anchored at the pointer,
+  // Wheel: Ctrl/Cmd zooms horizontally (Alt vertically) anchored at the pointer,
   // Shift scrolls sideways. Needs a non-passive native listener to prevent page zoom.
   const zoomRef = useRef({ x: zoomX, y: zoomY });
   zoomRef.current = { x: zoomX, y: zoomY };
@@ -773,35 +785,75 @@ const PianoRollBody = memo(function PianoRollBody({
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
+    const zoomAt = (x: number, y: number, factor: number, vertical: boolean) => {
+      const rect = container.getBoundingClientRect();
+      if (vertical) {
+        const previous = zoomRef.current.y;
+        const next = clampZoom(previous * factor, PIANO_ZOOM_Y_RANGE);
+        if (next === previous) return;
+        pendingScrollRef.current = {
+          top: anchoredScrollOffset(container.scrollTop, y - rect.top, next / previous),
+        };
+        setManualZoomY(next);
+      } else {
+        const previous = zoomRef.current.x;
+        const next = clampZoom(previous * factor, PIANO_ZOOM_X_RANGE);
+        if (next === previous) return;
+        pendingScrollRef.current = {
+          left: anchoredScrollOffset(container.scrollLeft, x - rect.left, next / previous, 60),
+        };
+        setZoomX(next);
+      }
+    };
     const onWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || event.metaKey) {
+      if (event.ctrlKey || event.metaKey || event.altKey) {
         event.preventDefault();
-        const rect = container.getBoundingClientRect();
-        const factor = Math.exp(-event.deltaY * 0.0025);
-        if (event.altKey) {
-          const previous = zoomRef.current.y;
-          const next = clampZoom(previous * factor, PIANO_ZOOM_Y_RANGE);
-          if (next === previous) return;
-          pendingScrollRef.current = {
-            top: anchoredScrollOffset(container.scrollTop, event.clientY - rect.top, next / previous),
-          };
-          setManualZoomY(next);
-        } else {
-          const previous = zoomRef.current.x;
-          const next = clampZoom(previous * factor, PIANO_ZOOM_X_RANGE);
-          if (next === previous) return;
-          pendingScrollRef.current = {
-            left: anchoredScrollOffset(container.scrollLeft, event.clientX - rect.left, next / previous, 60),
-          };
-          setZoomX(next);
-        }
+        zoomAt(event.clientX, event.clientY, Math.exp(-event.deltaY * 0.0025), event.altKey);
       } else if (event.shiftKey && event.deltaX === 0 && event.deltaY !== 0) {
         event.preventDefault();
         container.scrollLeft += event.deltaY;
       }
     };
+    // Chromium delivers pinch as Ctrl+wheel; WebKit also exposes native gestures.
+    let gestureScale = 1;
+    const onGestureStart = (event: Event) => {
+      event.preventDefault();
+      gestureScale = 1;
+    };
+    const onGestureChange = (event: Event) => {
+      event.preventDefault();
+      const { scale, clientX, clientY } = event as MouseEvent["nativeEvent"] & { scale?: number };
+      if (scale === undefined || !Number.isFinite(scale) || scale <= 0) return;
+      zoomAt(clientX, clientY, scale / gestureScale, false);
+      gestureScale = scale;
+    };
     container.addEventListener("wheel", onWheel, { passive: false });
-    return () => container.removeEventListener("wheel", onWheel);
+    container.addEventListener("gesturestart", onGestureStart, { passive: false });
+    container.addEventListener("gesturechange", onGestureChange, { passive: false });
+    return () => {
+      container.removeEventListener("wheel", onWheel);
+      container.removeEventListener("gesturestart", onGestureStart);
+      container.removeEventListener("gesturechange", onGestureChange);
+    };
+  }, []);
+  // View menu / palette zoom acts on the piano roll while focus is inside it.
+  const clipLenRef = useRef(clipLen);
+  clipLenRef.current = clipLen;
+  useEffect(() => {
+    const root = scrollContainerRef.current?.closest(".piano-roll-container");
+    if (!root) return;
+    return registerEditorZoom(root, action => {
+      const container = scrollContainerRef.current;
+      if (action === "fit") {
+        if (!container) return;
+        const beats = clipLenRef.current / TICKS_PER_QUARTER;
+        if (beats <= 0) return;
+        setZoomX(clampZoom((container.clientWidth - 60) / beats, PIANO_ZOOM_X_RANGE));
+        container.scrollLeft = 0;
+        return;
+      }
+      setZoomX(clampZoom(zoomRef.current.x * (action === "in" ? 1.25 : 0.8), PIANO_ZOOM_X_RANGE));
+    });
   }, []);
   useLayoutEffect(() => {
     const pending = pendingScrollRef.current;
@@ -812,22 +864,49 @@ const PianoRollBody = memo(function PianoRollBody({
     if (pending.top !== undefined) container.scrollTop = pending.top;
   }, [zoomX, zoomY]);
 
-  const handleQuantize = useCallback(() => {
-    if (selectedNotes.length === 0) return;
-    onApplyBatch({
-      label: t("cmd.quantizeMidiNotes"),
-      commands: [
-        {
-          kind: "quantize_notes",
-          payload: {
-            clip_id: clip.clip_id,
-            note_ids: selectedNotes,
-            ...quantizePayload(quantizePreferences),
-          },
-        },
-      ],
-    });
-  }, [selectedNotes, quantizePreferences, onApplyBatch, clip.clip_id]);
+  const applyNoteAction = useCallback((action: PianoNoteAction, semitones?: number) => {
+    if (busy || selectedNotes.length === 0) return;
+    const selection = { clip_id: clip.clip_id, note_ids: selectedNotes };
+    const submit = (label: string, command: Command, nextSelection?: MidiNote[]) => {
+      const epoch = ++selectionCommitEpochRef.current;
+      void Promise.resolve(onApplyBatch({ label, commands: [command] })).then(applied => {
+        if (nextSelection && applied !== false && selectionClipIdRef.current === clip.clip_id
+          && selectionCommitEpochRef.current === epoch) setSelectedNotes(nextSelection);
+      }, () => undefined);
+    };
+    switch (action) {
+      case "quantize":
+        submit(t("cmd.quantizeMidiNotes"), { kind: "quantize_notes", payload: { ...selection, ...quantizePayload(quantizePreferences) } });
+        break;
+      case "up":
+      case "down": {
+        const delta = semitones ?? (action === "up" ? 1 : -1);
+        submit(t("cmd.transposeMidiNotes"), { kind: "transpose_notes", payload: { ...selection, semitones: delta } },
+          selectedNotes.map(note => ({ ...note, key: Math.max(0, Math.min(127, note.key + delta)) })));
+        break;
+      }
+      case "humanize":
+        submit(t("cmd.humanizeMidiNotes"), { kind: "humanize_notes", payload: {
+          ...selection, timing_range: 20000, velocity_range: 10, seed: Math.floor(Math.random() * 100000),
+        } });
+        break;
+      case "legato":
+        submit(t("cmd.legatoMidiNotes"), { kind: "legato_notes", payload: selection });
+        break;
+      case "duplicate": {
+        const minStart = Math.min(...selectedNotes.map(note => note.start));
+        const maxEnd = Math.max(...selectedNotes.map(note => note.start + note.len));
+        const shift = maxEnd - minStart || getSnapTicks(snapMode);
+        const duplicated = selectedNotes.map(note => ({ ...note, start: note.start + shift }))
+          .filter(note => note.start - localStartTick + note.len <= clipLen);
+        if (duplicated.length) submit(t("cmd.duplicateMidiNotes"), { kind: "add_notes", payload: { clip: clip.clip_id, notes: duplicated } }, duplicated);
+        break;
+      }
+      case "delete":
+        submit(t("cmd.deleteMidiNotes"), { kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } }, []);
+        break;
+    }
+  }, [busy, selectedNotes, clip.clip_id, onApplyBatch, t, quantizePreferences, snapMode, localStartTick, clipLen, setSelectedNotes]);
 
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
@@ -835,7 +914,7 @@ const PianoRollBody = memo(function PianoRollBody({
       if (e.defaultPrevented) return;
       if (e.nativeEvent.isComposing) return;
       const target = e.target as HTMLElement | null;
-      if (target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']")) return;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
       if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "v")) {
         e.preventDefault();
         e.stopPropagation();
@@ -852,10 +931,11 @@ const PianoRollBody = memo(function PianoRollBody({
         return;
       }
 
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "q") {
+      const noteAction = pianoNoteActionForKey(e);
+      if (noteAction && noteAction !== "delete") {
         e.preventDefault();
         e.stopPropagation();
-        handleQuantize();
+        applyNoteAction(noteAction);
         return;
       }
 
@@ -940,16 +1020,7 @@ const PianoRollBody = memo(function PianoRollBody({
         e.preventDefault();
         e.stopPropagation();
         if (selectedNotes.length > 0) {
-          onApplyBatch({
-            label: t("cmd.deleteMidiNotes"),
-            commands: [
-              {
-                kind: "delete_notes",
-                payload: { clip: clip.clip_id, notes: selectedNotes },
-              },
-            ],
-          });
-          setSelectedNotes([]);
+          applyNoteAction("delete");
         } else if (selectedEventIndices.length > 0) {
           onApplyBatch({
             label: t("cmd.deleteMidiEvents"),
@@ -967,35 +1038,6 @@ const PianoRollBody = memo(function PianoRollBody({
         e.stopPropagation();
         setSelectedNotes([...notes]);
         setSelectedEventIndices([]);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (selectedNotes.length > 0) {
-          // Duplicate: shift notes by their total span or snap interval
-          const starts = selectedNotes.map((n) => n.start - localStartTick);
-          const ends = selectedNotes.map((n) => n.start - localStartTick + n.len);
-          const minStart = Math.min(...starts);
-          const maxEnd = Math.max(...ends);
-          const span = maxEnd - minStart;
-          const shift = span > 0 ? span : step;
-
-          const duplicated: MidiNote[] = selectedNotes
-            .map((n) => ({ ...n, start: n.start + shift }))
-            .filter((n) => n.start - localStartTick + n.len <= clipLen);
-
-          if (duplicated.length > 0) {
-            onApplyBatch({
-              label: t("cmd.duplicateMidiNotes"),
-              commands: [
-                {
-                  kind: "add_notes",
-                  payload: { clip: clip.clip_id, notes: duplicated },
-                },
-              ],
-            });
-            setSelectedNotes(duplicated);
-          }
-        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "e") {
         // Cmd/Ctrl+E belongs to the timeline, so keep it from escaping this editor.
         e.preventDefault();
@@ -1003,23 +1045,7 @@ const PianoRollBody = memo(function PianoRollBody({
       } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
         e.preventDefault();
         e.stopPropagation();
-        if (selectedNotes.length > 0) {
-          const diff = e.key === "ArrowUp" ? (e.shiftKey ? 12 : 1) : e.shiftKey ? -12 : -1;
-          // Transpose command
-          onApplyBatch({
-            label: t("cmd.transposeMidiNotes"),
-            commands: [
-              {
-                kind: "transpose_notes",
-                payload: { clip_id: clip.clip_id, note_ids: selectedNotes, semitones: diff },
-              },
-            ],
-          });
-          // Update local selection state
-          setSelectedNotes((prev) =>
-            prev.map((n) => ({ ...n, key: Math.max(0, Math.min(127, n.key + diff)) }))
-          );
-        }
+        applyNoteAction(e.key === "ArrowUp" ? "up" : "down", e.key === "ArrowUp" ? (e.shiftKey ? 12 : 1) : (e.shiftKey ? -12 : -1));
       } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
         e.stopPropagation();
@@ -1059,7 +1085,7 @@ const PianoRollBody = memo(function PianoRollBody({
         setDraggedNotes(null);
       }
     },
-    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, midiContent, notes, snapMode, onApplyBatch, handleQuantize]
+    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, midiContent, notes, snapMode, onApplyBatch, applyNoteAction, setSelectedNotes]
   );
 
   // Mouse handlers for Note Grid
@@ -1715,59 +1741,30 @@ const PianoRollBody = memo(function PianoRollBody({
     return arr;
   }, []);
 
-  const handleTranspose = (semitones: number) => {
-    if (selectedNotes.length === 0) return;
-    onApplyBatch({
-      label: t("cmd.transposeMidiNotes"),
-      commands: [
-        {
-          kind: "transpose_notes",
-          payload: {
-            clip_id: clip.clip_id,
-            note_ids: selectedNotes,
-            semitones,
-          },
-        },
-      ],
-    });
-    setSelectedNotes((prev) =>
-      prev.map((n) => ({ ...n, key: Math.max(0, Math.min(127, n.key + semitones)) }))
-    );
+  const openNoteMenu = (event: MouseEvent<HTMLDivElement>, note: MidiNote, clipId = clip.clip_id) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (busy || editMode !== "idle") return;
+    if (clipId !== clip.clip_id) {
+      pendingMenuSelection.current = { clipId, note };
+      setActiveRegionId(clipId);
+    } else if (!isNoteSelected(note, selectedNotes)) {
+      setSelectedNotes([note]);
+    }
+    setSelectedEventIndices([]);
+    setNoteMenu({ clipId, x: event.clientX, y: event.clientY });
   };
 
-  const handleHumanize = () => {
-    if (selectedNotes.length === 0) return;
-    onApplyBatch({
-      label: t("cmd.humanizeMidiNotes"),
-      commands: [
-        {
-          kind: "humanize_notes",
-          payload: {
-            clip_id: clip.clip_id,
-            note_ids: selectedNotes,
-            timing_range: 20000,
-            velocity_range: 10,
-            seed: Math.floor(Math.random() * 100000),
-          },
-        },
-      ],
-    });
-  };
-
-  const handleLegato = () => {
-    if (selectedNotes.length === 0) return;
-    onApplyBatch({
-      label: t("cmd.legatoMidiNotes"),
-      commands: [
-        {
-          kind: "legato_notes",
-          payload: {
-            clip_id: clip.clip_id,
-            note_ids: selectedNotes,
-          },
-        },
-      ],
-    });
+  const toggleExpressionLane = (lane: typeof expressionLane) => {
+    if (expressionLane === "controllers") {
+      setSelectedEventIndices([]);
+      if (editMode === "cc_move") { setEditMode("idle"); setDraggedEvents(null); setCcDragStartIndex(null); }
+    } else if (editMode === "velocity") {
+      setEditMode("idle");
+      setVelocityDragVal(null);
+      velocityDragBaseRef.current = null;
+    }
+    setExpressionLane(current => current === lane ? null : lane);
   };
 
   // A draw preview is an additional note. Move/resize previews replace only
@@ -1826,42 +1823,34 @@ const PianoRollBody = memo(function PianoRollBody({
         </div>
 
         <div className="toolbar-middle">
-          <div className="control-group piano-tool-selector" role="group" aria-label={t("piano.toolMode")}>
+          <div className="control-group piano-tool-selector piano-segment" role="group" aria-label={t("piano.toolMode")}>
             <button
               className={`tool-btn ${toolMode === "select" ? "active" : ""}`}
               onClick={() => setToolMode("select")}
               title={`${t("piano.selectToolHint")} (V)`}
-              aria-pressed={toolMode === "select"}
+              aria-label={t("piano.selectTool")} aria-keyshortcuts="V" aria-pressed={toolMode === "select"}
             >
-              <Icon name="select" /> {t("piano.selectTool")}
+              <Icon name="select" />
             </button>
             <button
               className={`tool-btn ${toolMode === "draw" ? "active" : ""}`}
               onClick={() => setToolMode("draw")}
               title={`${t("piano.drawToolHint")} (D)`}
-              aria-pressed={toolMode === "draw"}
+              aria-label={t("piano.drawTool")} aria-keyshortcuts="D" aria-pressed={toolMode === "draw"}
             >
-              <Icon name="draw" /> {t("piano.drawTool")}
+              <Icon name="draw" />
             </button>
           </div>
 
-          {/* Snap: one toggle plus the grid size it uses */}
-          <div className="control-group" role="group" aria-label={t("timeline.snap")}>
-            <button
-              className={`tool-btn ${snapMode !== "off" ? "active" : ""}`}
-              onClick={() => onSnapModeChange(snapMode === "off" ? "1/16" : "off")}
-              title={`${t("timeline.snap")}: ${snapMode !== "off" ? t("piano.snapOn") : t("piano.snapOffState")} (${t("piano.snapAltHint")})`}
-              aria-label={t("timeline.snap")} aria-pressed={snapMode !== "off"}
-            >
-              <Icon name="snap" />
-            </button>
+          <div className="control-group piano-grid-control">
+            <span aria-hidden="true">{t("pianoTidy.grid")}</span>
             <select
               value={snapMode}
               onChange={(e) => onSnapModeChange(e.target.value as SnapMode)}
-              className="snap-select" aria-label={t("piano.snapGrid")} title={t("piano.snapGrid")}
+              className="snap-select" aria-label={t("piano.snapGrid")} title={`${t("piano.snapGrid")} · ${t("piano.snapAltHint")}`}
             >
               <option value="off">{t("timeline.snapOff")}</option>
-              <option value="auto">{t("piano.snapAuto")}</option>
+              <option value="auto">{`${t("timeline.snapAuto")} · 1/16`}</option>
               <option value="bar">{t("piano.snapBar")}</option>
               <option value="1/2">1/2</option>
               <option value="beat">{t("piano.snapBeat")}</option>
@@ -1875,117 +1864,27 @@ const PianoRollBody = memo(function PianoRollBody({
             </select>
           </div>
 
-          {/* Zoom controls */}
-          <div className="control-group" role="group" aria-label={t("piano.zoomH")} title={t("piano.wheelHint")}>
-            <span className="piano-zoom-axis" title={t("piano.zoomH")}><Icon name="resizeHorizontal" /></span>
-            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomX((z) => clampZoom(z - 25, PIANO_ZOOM_X_RANGE))}><Icon name="minus" /></button>
-            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomX((z) => clampZoom(z + 25, PIANO_ZOOM_X_RANGE))}><Icon name="plus" /></button>
+          <div className="control-group piano-expression-control">
+            <div className="piano-lane-toggles piano-segment" role="group" aria-label={t("piano.expressionLanes")}>
+              <button type="button" className={`tool-btn${velocityOpen ? " active" : ""}`} aria-expanded={velocityOpen}
+                aria-controls={`${laneId}-velocity`} title={t("piano.velocity")} onClick={() => toggleExpressionLane("velocity")}>
+                {t("piano.velocity")}
+              </button>
+              <button type="button" className={`tool-btn${controllersOpen ? " active" : ""}`} aria-expanded={controllersOpen}
+                aria-controls={`${laneId}-controllers`} aria-label={t("piano.controllerLane")} title={t("piano.controllerLane")}
+                onClick={() => toggleExpressionLane("controllers")}>
+                {t("pianoTidy.bendSegment")}
+              </button>
+            </div>
           </div>
-
-          <div className="control-group" role="group" aria-label={t("piano.zoomV")} title={t("piano.wheelHint")}>
-            <span className="piano-zoom-axis" title={t("piano.zoomV")}><Icon name="resizeVertical" /></span>
-            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setManualZoomY(clampZoom(zoomY - 4, PIANO_ZOOM_Y_RANGE))}><Icon name="minus" /></button>
-            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setManualZoomY(clampZoom(zoomY + 4, PIANO_ZOOM_Y_RANGE))}><Icon name="plus" /></button>
-          </div>
-          <div className="piano-lane-toggles" role="group" aria-label={t("piano.expressionLanes")}>
-            <button type="button" className={`tool-btn${velocityOpen ? " active" : ""}`} aria-expanded={velocityOpen}
-              aria-controls={`${laneId}-velocity`} title={t("piano.velocity")}
-              onClick={() => {
-                setVelocityOpen(open => !open);
-                if (editMode === "velocity") { setEditMode("idle"); setVelocityDragVal(null); }
-              }}>
-              <Icon name="audio" /> {t("piano.velocity")}
-            </button>
-            <button type="button" className={`tool-btn${controllersOpen ? " active" : ""}`} aria-expanded={controllersOpen}
-              aria-controls={`${laneId}-controllers`} aria-label={t("piano.controllerLane")} title={t("piano.controllerLane")}
-              onClick={() => {
-                setControllersOpen(open => !open);
-                setSelectedEventIndices([]);
-                if (editMode === "cc_move") { setEditMode("idle"); setDraggedEvents(null); setCcDragStartIndex(null); }
-              }}>
-              <Icon name="mix" /> <span aria-hidden="true">CC/PB</span>
-            </button>
-          </div>
-
         </div>
 
-        {/* Selected note tools */}
-        <details className="piano-note-actions" onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            event.currentTarget.open = false;
-            event.currentTarget.querySelector("summary")?.focus();
-          }
-        }} onClick={(event) => {
-          if (event.target instanceof Element && event.target.closest("button:not(:disabled)")) event.currentTarget.open = false;
-        }}>
-          <summary>{t("piano.noteActions")}</summary>
-        <div className="toolbar-right">
-          <label>{t("piano.quantizeGrid")} <select aria-label={t("piano.quantizeGrid")} value={quantizePreferences.grid} onChange={e => updateQuantizePreferences({ ...quantizePreferences, grid: e.target.value as QuantizeGrid })}>{QUANTIZE_GRIDS.map(grid => <option key={grid} value={grid}>{grid}</option>)}</select></label>
-          <label>{t("piano.quantizeStrength")} <input aria-label={t("piano.quantizeStrength")} type="number" min="0" max="100" value={Math.round(quantizePreferences.strength * 100)} onChange={e => updateQuantizePreferences({ ...quantizePreferences, strength: Math.max(0, Math.min(100, Number(e.target.value))) / 100 })} />%</label>
-          <label>{t("piano.quantizeSwing")} <input aria-label={t("piano.quantizeSwing")} type="number" min="0" max="100" value={Math.round(quantizePreferences.swing * 100)} onChange={e => updateQuantizePreferences({ ...quantizePreferences, swing: Math.max(0, Math.min(100, Number(e.target.value))) / 100 })} />%</label>
-          <label><input type="checkbox" checked={quantizePreferences.quantizeEnd} onChange={e => updateQuantizePreferences({ ...quantizePreferences, quantizeEnd: e.target.checked })} />{t("piano.quantizeEnds")}</label>
-          <button
-            className="tool-btn action-btn"
-            disabled={busy || selectedNotes.length === 0}
-            onClick={handleQuantize}
-            title={t("piano.quantize")} aria-label={t("piano.quantize")}
-          >
-            {t("piano.quantize")}
-          </button>
-          <button
-            className="tool-btn action-btn"
-            disabled={busy || selectedNotes.length === 0}
-            onClick={() => handleTranspose(1)}
-            title={t("piano.transposeUp")} aria-label={t("piano.transposeUp")}
-          >
-            <Icon name="arrowUp" /> +1
-          </button>
-          <button
-            className="tool-btn action-btn"
-            disabled={busy || selectedNotes.length === 0}
-            onClick={() => handleTranspose(-1)}
-            title={t("piano.transposeDown")} aria-label={t("piano.transposeDown")}
-          >
-            <Icon name="arrowDown" /> -1
-          </button>
-          <button
-            className="tool-btn action-btn"
-            disabled={busy || selectedNotes.length === 0}
-            onClick={handleHumanize}
-            title={t("piano.humanize")} aria-label={t("piano.humanize")}
-          >
-            {t("piano.humanize")}
-          </button>
-          <button
-            className="tool-btn action-btn"
-            disabled={busy || selectedNotes.length === 0}
-            onClick={handleLegato}
-            title={t("piano.legato")} aria-label={t("piano.legato")}
-          >
-            {t("piano.legato")}
-          </button>
-          <button
-            className="tool-btn action-btn danger-btn"
-            disabled={busy || selectedNotes.length === 0}
-            onClick={() => {
-              onApplyBatch({
-                label: t("cmd.deleteMidiNotes"),
-                commands: [{ kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } }],
-              });
-              setSelectedNotes([]);
-            }}
-            title={t("piano.delete")} aria-label={t("piano.delete")}
-          >
-            <Icon name="delete" />
-          </button>
-        </div>
-        </details>
+        <PianoQuantizeSplit preferences={quantizePreferences} onPreferencesChange={updateQuantizePreferences}
+          disabled={busy || selectedNotes.length === 0} onQuantize={() => applyNoteAction("quantize")} />
         <div className="piano-toolbar-status">
           <span className="notes-counter">
             {t("piano.notesCount", { count: notes.length })}
-            {selectedNotes.length > 0 && ` ${t("piano.selectedCount", { count: selectedNotes.length })}`}
+            {selectedNotes.length > 0 && ` · ${t("pianoTidy.selected", { count: selectedNotes.length })}`}
           </span>
           {/* Follow Playhead */}
           <button
@@ -1998,6 +1897,9 @@ const PianoRollBody = memo(function PianoRollBody({
 
         </div>
       </div>
+      {noteMenu && noteMenu.clipId === clip.clip_id && !busy && selectedNotes.length > 0 && <PianoNoteMenu
+        key={`${noteMenu.x}:${noteMenu.y}`} anchor={noteMenu} onClose={() => setNoteMenu(null)}
+        restoreFocus={() => scrollContainerRef.current?.focus({ preventScroll: true })} onAction={applyNoteAction} />}
       {pasteFeedback && <div className="piano-paste-feedback" role="status" aria-live="polite">{pasteFeedback}</div>}
 
       {/* 2. Main Scroll Workspace */}
@@ -2008,6 +1910,7 @@ const PianoRollBody = memo(function PianoRollBody({
         onScroll={handleScroll}
         onWheel={(event) => event.stopPropagation()}
         tabIndex={0}
+        title={t("pianoTidy.wheelHint")}
         aria-label={`${t("piano.ariaLabel")} (${toolMode === "draw" ? t("piano.drawTool") : t("piano.selectTool")})`}
       >
         <div
@@ -2182,6 +2085,7 @@ const PianoRollBody = memo(function PianoRollBody({
                   || keyToY(sourceNote.key, zoomY) > visibleArea.top + visibleArea.height + 100)) return null;
                 return <div key={`${region.clip.clip_id}:${index}`} className="grid-note piano-inactive-note"
                   data-region-id={region.clip.clip_id}
+                  onContextMenu={event => openNoteMenu(event, sourceNote, region.clip.clip_id)}
                   style={{ position: "absolute", left: tickToX(start, zoomX), width: Math.max(4, tickToX(sourceNote.len, zoomX)),
                     top: keyToY(sourceNote.key, zoomY), height: zoomY - 1, opacity: 0.35, backgroundColor: velocityColor(sourceNote.velocity) }}>
                   <span className="note-text-label">{getKeyName(sourceNote.key)}</span></div>;
@@ -2202,6 +2106,7 @@ const PianoRollBody = memo(function PianoRollBody({
               return (
                 <div
                   key={`note-${index}`}
+                  onContextMenu={event => openNoteMenu(event, sourceNote)}
                   className={`grid-note ${isSelected ? "selected" : ""}${magicDelay !== undefined ? " partner-magic-note" : ""}`}
                   style={{
                     left: `${noteX}px`,

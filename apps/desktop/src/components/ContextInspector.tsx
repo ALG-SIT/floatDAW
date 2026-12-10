@@ -302,7 +302,7 @@ function TrackPanel({
             document.getElementById(`${id}-${nextTab}`)?.focus();
           }}>{t(label)}</button>)}
       </div>
-      {availableTabs.map(([tab]) => <div key={tab} className="ci-tab-panel" role="tabpanel"
+      {availableTabs.map(([tab]) => <div key={tab} className={`ci-tab-panel ci-tab-panel-${tab}`} role="tabpanel"
         id={`${id}-panel-${tab}`} aria-labelledby={`${id}-${tab}`} hidden={activeTab !== tab}
         tabIndex={tab === "io" && !recording?.armed ? 0 : undefined}>
         {activeTab === tab && (tab === "channel" ? <>
@@ -351,11 +351,6 @@ function TrackPanel({
             onClick={recording.onArm}><Icon name="record" size={10} /></button>}
         </TrackChannelControls>
       </div>
-
-      {track.kind === "midi" && <label className="ci-bend-range">{t("piano.bendRange")} <select aria-label={t("piano.bendRange")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
-        const value = Number(event.target.value);
-        void onApplyBatch({ label: t("piano.bendRange"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
-      }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</label>}
         </> : tab === "inserts" ? (
       <section className="ci-device-section" data-testid="ci-device-chain-section">
         {pluginActions ? (
@@ -394,17 +389,32 @@ function TrackPanel({
       </section>
 
         ) : tab === "sends" ? <div className="ci-routing-controls" data-testid="ci-track-routing">{routingControls}</div> : <>
-          <div className="ci-output-route"><span>{t("device.output")}</span><strong title={output}>{output}</strong></div>
-          {recording && <label className="ci-output-route"><span>{t("device.input")}</span>
-            {recording.armed ? <select aria-label={t("track.inputAriaLabel", { name: track.name })}
-              value={recording.inputSource ?? ""} disabled={busy || recording.disabled}
-              onChange={event => recording.onInput(event.target.value || null)}>
-              <option value="">{t("track.defaultInput")}</option>
-              {recording.inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
-              {recording.inputSource && !recording.inputDevices.some(device => device.id === recording.inputSource) &&
-                <option value={recording.inputSource}>{recording.inputSource}</option>}
-            </select> : <span>{t("inspC.inputWhenArmed")}</span>}
-          </label>}
+          {recording && <section className="ci-io-section" data-testid="ci-io-input-section">
+            <h4>{t("device.input")}</h4>
+            <label className="ci-output-route"><span>{t("inspectorTidy.recordingInput")}</span>
+              {recording.armed ? <select aria-label={t("track.inputAriaLabel", { name: track.name })}
+                value={recording.inputSource ?? ""} disabled={busy || recording.disabled}
+                onChange={event => recording.onInput(event.target.value || null)}>
+                <option value="">{t("track.defaultInput")}</option>
+                {recording.inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+                {recording.inputSource && !recording.inputDevices.some(device => device.id === recording.inputSource) &&
+                  <option value={recording.inputSource}>{recording.inputSource}</option>}
+              </select> : <span>{t("inspC.inputWhenArmed")}</span>}
+            </label>
+          </section>}
+          {track.kind === "midi" && <section className="ci-io-section" data-testid="ci-io-midi-section">
+            <h4>MIDI</h4>
+            <label className="ci-output-route ci-bend-range"><span>{t("inspectorTidy.pitchBendWidth")}</span>
+              <span className="ci-bend-value"><select aria-label={t("inspectorTidy.pitchBendWidth")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
+                const value = Number(event.target.value);
+                void onApplyBatch({ label: t("inspectorTidy.pitchBendWidth"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
+              }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</span>
+            </label>
+          </section>}
+          <section className="ci-io-section" data-testid="ci-io-output-section">
+            <h4>{t("device.output")}</h4>
+            <div className="ci-output-route"><span>{t("inspectorTidy.outputDestination")}</span><strong title={output}>{output}</strong></div>
+          </section>
         </>)}
       </div>)}
     </section>

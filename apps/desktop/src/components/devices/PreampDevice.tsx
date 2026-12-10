@@ -43,7 +43,7 @@ export function PreampDevice({ ctl }: { ctl: DeviceController }) {
         </section>
         <section className={`preamp-section preamp-drive ${analog ? "" : "clean"}`} aria-label={t("device.drive")}>
           <h3><span aria-hidden="true">02</span>{t("device.drive")}<small>{t(analog ? "effect.preamp.mode.analog" : "effect.preamp.mode.clean")}</small></h3>
-          <DeviceKnob ctl={ctl} id="drive_db" label={t("device.drive")} format={formatDb} size="large" step={0.1} tone={analog ? "#b56b36" : undefined} />
+          <DeviceKnob ctl={ctl} id="drive_db" label={t("device.drive")} format={formatDb} size="large" step={0.1} />
           <GainScale ctl={ctl} id="drive_db" active={analog} />
         </section>
         <section className="preamp-section" aria-label={t("device.output")}>

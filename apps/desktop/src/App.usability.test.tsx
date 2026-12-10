@@ -5,12 +5,20 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import App from "./App";
+import { registerEditorZoom } from "./editorZoom";
 import { I18nProvider } from "./i18n";
 import type { DesktopState, TrackDetail } from "./types";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("./Timeline", () => ({ default: () => null }));
+const { zoom, fit } = vi.hoisted(() => ({ zoom: vi.fn(), fit: vi.fn() }));
+vi.mock("./Timeline", async () => {
+  const { forwardRef, useImperativeHandle } = await import("react");
+  return { default: forwardRef((_props, ref) => {
+    useImperativeHandle(ref, () => ({ zoom, fit }));
+    return null;
+  }) };
+});
 vi.mock("./components/SpectrumAnalyzer", () => ({ default: () => null }));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -97,6 +105,131 @@ const windowCalls = () => calls.filter(c => c.command === "open_musical_typing" 
 const emit = async (name: string, payload: unknown) => {
   await act(async () => { for (const handler of listeners.get(name) ?? []) handler({ payload }); await new Promise(resolve => setTimeout(resolve, 5)); });
 };
+
+it("routes the View menu zoom actions to the timeline", async () => {
+  zoom.mockClear(); fit.mockClear();
+  await emit("float://native-menu-action", "view.zoom_in");
+  await emit("float://native-menu-action", "view.zoom_out");
+  await emit("float://native-menu-action", "view.zoom_fit");
+  expect(zoom.mock.calls).toEqual([[1 / 1.2], [1.2]]);
+  expect(fit).toHaveBeenCalledOnce();
+});
+
+it("keeps a focused editor as the zoom target when the palette takes focus", async () => {
+  const editor = document.createElement("div");
+  const child = document.createElement("button");
+  editor.append(child); host.append(editor);
+  const handleZoom = vi.fn();
+  const unregister = registerEditorZoom(editor, handleZoom);
+  child.focus();
+  await emit("float://native-menu-action", "view.zoom_in");
+  await press(child, { key: "k", code: "KeyK", metaKey: true });
+  const fitOption = Array.from(host.querySelectorAll<HTMLElement>('[role="option"]')).find(option => option.textContent?.includes("Zoom to Fit"));
+  await click(fitOption!);
+  expect(handleZoom.mock.calls).toEqual([["in"], ["fit"]]);
+  unregister();
+  child.focus();
+  fit.mockClear();
+  await emit("float://native-menu-action", "view.zoom_fit");
+  expect(fit).toHaveBeenCalledOnce();
+});
+
+const metronomeButton = () => host.querySelector<HTMLButtonElement>(".transport-metronome")!;
+const openMetronomeMenu = async () => {
+  await act(async () => metronomeButton().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
+  const menu = document.querySelector<HTMLElement>('.metronome-menu[role="menu"]');
+  expect(menu).not.toBeNull();
+  return menu!;
+};
+
+it("moves metronome settings and count-in to its keyboard-operable context menu", async () => {
+  const menu = await openMetronomeMenu();
+  const checkbox = menu.querySelector<HTMLElement>('[role="menuitemcheckbox"]')!;
+  const [off, oneBar] = menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+  expect(document.activeElement).toBe(checkbox);
+  expect(checkbox.getAttribute("aria-checked")).toBe("false");
+  expect(checkbox.textContent).toBe("Metronome");
+  expect(off.getAttribute("aria-checked")).toBe("true");
+  await press(checkbox, { key: " " });
+  expect(transportCalls()).toHaveLength(0);
+  await press(checkbox, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(off);
+  await press(off, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(oneBar);
+  await click(oneBar);
+  expect(calls.find(call => call.command === "arm_recording")?.args).toEqual({ track: null, inputSource: null, countInBars: 1 });
+  expect(document.body.contains(menu)).toBe(false);
+  expect(document.activeElement).toBe(metronomeButton());
+  expect(host.querySelector(".transport-options")).toBeNull();
+});
+
+it("keeps count-in locked while recording and opens the audio settings", async () => {
+  // Mount against a project that is already recording, so the menu reads the live view.
+  project.recording.recording = true;
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+  const menu = await openMetronomeMenu();
+  const items = menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+  expect(items).toHaveLength(3);
+  expect(Array.from(items).every(item => item.getAttribute("aria-disabled") === "true")).toBe(true);
+  await click(items[1]);
+  expect(calls.some(call => call.command === "arm_recording")).toBe(false);
+  const settings = menu.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+  await click(settings);
+  // The volume lives only in Settings › Audio.
+  const shell = document.querySelector(".settings-modal-shell")!;
+  expect(shell.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Audio");
+  expect(shell.querySelector('[aria-label="Default Metronome Volume"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="Metronome Volume"]')).toBeNull();
+  // Turning the Settings knob is heard immediately, without Apply (which reconfigures the device).
+  const knob = shell.querySelector<HTMLInputElement>('input[aria-label="Default Metronome Volume"]')!;
+  calls.length = 0;
+  await act(async () => {
+    knob.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    knob.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true, cancelable: true }));
+  });
+  const metronomeCalls = calls.filter(call => call.command === "set_metronome");
+  expect(metronomeCalls).toHaveLength(1);
+  expect((metronomeCalls[0].args as { volume: number }).volume).toBeGreaterThan(0.7);
+  expect(calls.some(call => call.command === "set_app_settings")).toBe(false);
+});
+
+it("pressing the metronome button while its menu is open only closes the menu", async () => {
+  const menu = await openMetronomeMenu();
+  calls.length = 0;
+  await act(async () => {
+    metronomeButton().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+    metronomeButton().click();
+  });
+  expect(document.body.contains(menu)).toBe(false);
+  expect(calls.some(call => call.command === "set_metronome")).toBe(false);
+  // The next ordinary click toggles again.
+  await act(async () => {
+    metronomeButton().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+    metronomeButton().click();
+  });
+  expect(calls.filter(call => call.command === "set_metronome")).toHaveLength(1);
+});
+
+it("closes the metronome context menu with Escape and returns focus", async () => {
+  await press(metronomeButton(), { key: "F10", shiftKey: true });
+  const menu = document.querySelector<HTMLElement>(".metronome-menu")!;
+  expect(menu).not.toBeNull();
+  await press(document.activeElement!, { key: "Escape" });
+  expect(menu.isConnected).toBe(false);
+  expect(document.activeElement).toBe(metronomeButton());
+});
+
+it("shows saved text only in the status bar and labels track automation with an icon", () => {
+  expect(host.querySelector(".brand-row [role=status]")).toBeNull();
+  expect(host.querySelector(".status-save")?.textContent).toBe("Saved");
+  const automation = host.querySelector<HTMLButtonElement>('[data-testid="automation-toggle"]')!;
+  expect(automation.title).toBe("Toggle Automation Lane");
+  expect(automation.getAttribute("aria-label")).toContain(automation.title);
+  expect(automation.textContent).not.toBe("A");
+  expect(automation.querySelector('[data-icon="automation"]')).not.toBeNull();
+});
 
 it("Cmd+Shift+K toggles the Musical Typing window without taking Cmd+K or Space", async () => {
   expect(host.querySelector(".musical-typing")).toBeNull();
@@ -225,6 +358,26 @@ it("mixer strips have no duplicate button while the track header menu keeps dupl
   await act(async () => header.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
   const menu = document.body.querySelector('[role="menu"]')!;
   expect(Array.from(menu.querySelectorAll("button")).some(b => /Duplicate/.test(b.textContent ?? ""))).toBe(true);
+});
+
+it("places tempo and chord lane icon toggles in the track-column ruler", async () => {
+  const ruler = host.querySelector<HTMLElement>(".track-header-ruler")!;
+  const tempo = ruler.querySelector<HTMLButtonElement>('button[aria-label="Tempo map"]');
+  const chord = ruler.querySelector<HTMLButtonElement>('button[aria-label="Chords"]');
+  expect(tempo).not.toBeNull();
+  expect(chord).not.toBeNull();
+  expect(tempo!.title).toBe("Tempo map");
+  expect(chord!.title).toBe("Chords");
+  expect(tempo!.getAttribute("aria-expanded")).toBe("false");
+  expect(chord!.getAttribute("aria-expanded")).toBe("false");
+  expect(tempo!.querySelector('[data-icon="tempoLane"]')).not.toBeNull();
+  expect(chord!.querySelector(".chord-lane-glyph")?.textContent).toBe("C");
+  await click(tempo!);
+  expect(tempo!.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelector(".arrangement-grid")!.classList.contains("has-tempo-lane")).toBe(true);
+  await click(chord!);
+  expect(chord!.getAttribute("aria-expanded")).toBe("true");
+  expect(host.querySelector(".arrangement-grid")!.classList.contains("has-chord-lane")).toBe(true);
 });
 
 const batches = () => calls.filter(c => c.command === "apply_batch").map(c => (c.args as { batch: { commands: Array<{ kind: string; payload: Record<string, unknown> }> } }).batch.commands);

@@ -1,3 +1,4 @@
+import { shortcutHint } from "./components/ShortcutsDialog";
 import { DEFAULT_AUTOMATION_LANE_HEIGHT } from "./automationLaneHeight";
 import { readEditorPreferences, writeFollowPlayhead, subscribeEditorPreferences } from "./editorPreferences";
 import { quantizeRegionCommands, readQuantizePreferences } from "./quantizePreferences";
@@ -44,7 +45,7 @@ import { CLIP_BODY_INSET_PX, CLIP_TITLE_HEIGHT_PX } from "./renderer";
 import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
 import { groupPreviewRegions } from "./groupPreview";
 import { timelinePalette } from "./timelinePalette";
-import { clipBodyColor, clipTitleColors } from "./clipTitle";
+import { clipBodyColor, clipTitleColors, MUTED_CLIP_SATURATION } from "./clipTitle";
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
@@ -117,10 +118,7 @@ interface Props {
   loopSections?: SongSection[];
   onDroppedLoop?: (paths: string[], trackId: string | null, sample: number, options: { stretchFactor?: number }) => void;
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
-  onToggleTempoLane?: () => void;
   renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
-  /** Chord track toggle; the lane is rendered between the ruler (and tempo lane) and the tracks. */
-  onToggleChordLane?: () => void;
   renderChordLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
   onCreateMidiClip?: (trackId: string, sample: number) => void;
 }
@@ -304,7 +302,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
-  // Title bands are composited over the WebGL clip body, so they follow the same theme palette.
+  // Title text follows the same theme palette as the WebGL clip body beneath it.
   const titlePalette = useMemo(() => timelinePalette(), [themeVersion]);
   useEffect(() => {
     const onThemeChange = () => setThemeVersion((version) => version + 1);
@@ -762,9 +760,36 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     const element = containerRef.current;
     if (!element) return;
+    // WKWebView delivers pinch as cumulative GestureEvent scales rather than
+    // Chromium's ctrl-wheel events. Convert successive scales to zoom steps.
+    let lastScale: number | null = null;
+    const startPinch = (event: Event) => {
+      event.preventDefault();
+      lastScale = 1;
+    };
+    const changePinch = (event: Event) => {
+      if (lastScale === null || !("scale" in event) || !("clientX" in event)) return;
+      const { scale, clientX } = event;
+      if (typeof scale !== "number" || !Number.isFinite(scale) || scale <= 0 || typeof clientX !== "number") return;
+      event.preventDefault();
+      zoom(lastScale / scale, clientX - element.getBoundingClientRect().left);
+      lastScale = scale;
+    };
+    const endPinch = (event: Event) => {
+      if (lastScale !== null) event.preventDefault();
+      lastScale = null;
+    };
     element.addEventListener("wheel", onWheel, { passive: false });
-    return () => element.removeEventListener("wheel", onWheel);
-  }, [onWheel]);
+    element.addEventListener("gesturestart", startPinch, { passive: false });
+    element.addEventListener("gesturechange", changePinch, { passive: false });
+    element.addEventListener("gestureend", endPinch, { passive: false });
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      element.removeEventListener("gesturestart", startPinch);
+      element.removeEventListener("gesturechange", changePinch);
+      element.removeEventListener("gestureend", endPinch);
+    };
+  }, [onWheel, zoom]);
 
   const pointerPosition = (event: React.PointerEvent) => {
     const rect = containerRef.current!.getBoundingClientRect();
@@ -1230,12 +1255,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
-      <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
-      <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}><Icon name="plus" /></button>
-      <button onClick={fit}>{t("timeline.fit")}</button>
-      <button className={followPlayhead ? "active" : ""} onClick={() => { const value = !followPlayhead; setFollowPlayhead(value); writeFollowPlayhead(value); }}>{t("timeline.follow")}</button>
-      {props.onToggleTempoLane && <button type="button" aria-expanded={tempoLaneOpen} onClick={props.onToggleTempoLane} className={tempoLaneOpen ? "active" : ""}>{t("tempomap.title")}</button>}
-      {props.onToggleChordLane && <button type="button" aria-expanded={chordLaneOpen} onClick={props.onToggleChordLane} className={chordLaneOpen ? "active" : ""}>{t("chords.toggle")}</button>}
+      <button type="button" onClick={fit} aria-label={t("timeline.fit")} title={`${t("timeline.fit")} (${shortcutHint("fit")})`}><Icon name="expand" /></button>
+      <button type="button" className={followPlayhead ? "active" : ""} aria-label={t("timeline.follow")} title={t("timeline.follow")} aria-pressed={followPlayhead}
+        onClick={() => { const value = !followPlayhead; setFollowPlayhead(value); writeFollowPlayhead(value); }}><Icon name="target" /></button>
       <label className="timeline-snap">{t("timeline.snap")}<select aria-label={t("timeline.snap")} value={snapMode} onChange={event => onSnapModeChange(event.target.value as SnapMode)}>
         <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option>
         {(["1/2", "1/4", "1/8", "1/16", "1/32", "1/2t", "1/4t", "1/8t", "1/16t"] as const).map(mode => <option key={mode} value={mode}>{mode}</option>)}
@@ -1413,8 +1435,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${muted ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + CLIP_BODY_INSET_PX, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX,
             "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
+            "--region-muted-saturation": MUTED_CLIP_SATURATION,
             ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}) } as CSSProperties}>
-            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute)) }}>
+            <div className="timeline-region-title" style={{ height: CLIP_TITLE_HEIGHT_PX, ...clipTitleColors(trackColor, clipBodyColor(baseColor, titlePalette, selectedClipIds.has(clip.clip_id), track.mute), undefined, muted) }}>
               <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
               {clip.content.type === "audio" && clip.content.value.stretch?.type === "rate"
                 ? <ClipStretchBadge factor={clip.content.value.stretch.value} />

@@ -11,7 +11,6 @@
 .workspace-toolbar > .toolbar-actions { grid-area: actions; justify-self: end; display: flex; align-items: center; gap: 8px; }
 .workspace-toolbar .topbar-actions { margin: 0; }
 .workspace-toolbar > .media-issues { grid-column: 1 / -1; }
-.workspace-toolbar .transport-options-popover { left: auto; right: 0; }
 @media (max-width: 1020px) {
   .song-map-shell .workspace-toolbar { grid-template-areas: "brand actions actions" "transport transport transport"; }
 }
@@ -78,9 +77,6 @@
 .status-command-hint::after { content: attr(data-shortcut); margin-inline-start: 5px; }
 
 .piano-ux-toolbar .piano-toolbar-status { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
-.piano-ux-toolbar .piano-zoom-axis { display: inline-flex; color: var(--text-secondary); }
-.piano-ux-toolbar .piano-zoom-axis svg { width: 14px; height: 14px; }
-.piano-roll-container .piano-ux-toolbar .piano-note-actions { margin-left: 0; }
 .piano-roll-container .piano-ux-toolbar .piano-lane-toggles { align-items: center; }
 
 .status-save-pending { color: var(--text-unsaved); }

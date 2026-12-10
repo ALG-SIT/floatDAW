@@ -51,8 +51,74 @@
   box-shadow: inset 0 -2px 0 var(--mint);
   font-weight: 600;
 }
-.piano-roll-container .piano-ux-toolbar .snap-select { max-width: 82px; font-size: var(--font-xs); padding: 3px; }
-.piano-roll-container .piano-ux-toolbar .piano-note-actions summary { padding: 5px 7px; font-size: var(--font-2xs); }
+.piano-roll-container .piano-ux-toolbar .toolbar-left:not(:has(select)) { position: absolute; }
+.piano-roll-container .piano-ux-toolbar .piano-grid-control { gap: 6px; font-size: var(--font-xs); white-space: nowrap; }
+.piano-roll-container .piano-ux-toolbar .snap-select { width: auto; max-width: none; height: 27px; font-size: var(--font-xs); }
+.piano-roll-container .piano-ux-toolbar .piano-segment,
+.piano-roll-container .piano-ux-toolbar .piano-quantize-split {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+}
+.piano-roll-container .piano-ux-toolbar .piano-segment { padding: 1px; }
+.piano-roll-container .piano-ux-toolbar :is(.piano-segment, .piano-quantize-split) .tool-btn {
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  box-shadow: none;
+}
+.piano-roll-container .piano-ux-toolbar .piano-segment .tool-btn:is(.active, :hover),
+.piano-roll-container .piano-ux-toolbar .piano-quantize-split .tool-btn:is([aria-expanded="true"], :hover:not(:disabled)) {
+  background: var(--surface-3);
+}
+.piano-roll-container .piano-ux-toolbar .piano-quantize-split .tool-btn + .tool-btn {
+  border-inline-start: 1px solid var(--line);
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+.piano-roll-container .piano-ux-toolbar :is(.piano-segment, .piano-quantize-split) .tool-btn:focus-visible { outline-offset: -2px; }
+
+.piano-note-overlay {
+  position: fixed;
+  z-index: 1000;
+  box-sizing: border-box;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  background: var(--surface-1);
+  box-shadow: 0 8px 24px var(--shadow-color);
+  font-size: var(--font-xs);
+}
+.piano-note-menu { display: grid; width: max-content; min-width: min(210px, 100%); padding: 4px; }
+.piano-note-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  padding: 4px 8px;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+}
+.piano-note-menu button:is(:hover, :focus-visible) { background: var(--surface-3); }
+.piano-note-menu button.danger { color: var(--danger); }
+.piano-note-menu kbd { color: var(--text-secondary); white-space: nowrap; }
+.piano-note-menu hr { margin: 3px 4px; border: 0; border-top: 1px solid var(--line); }
+.piano-quantize-settings { display: grid; gap: 8px; width: 260px; padding: 10px; }
+.piano-quantize-settings h3 { margin: 0; color: var(--text-secondary); font-size: inherit; font-weight: 600; }
+.piano-quantize-settings label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 4ch; align-items: center; gap: 6px; }
+.piano-quantize-settings select { grid-column: 2 / 4; }
+.piano-quantize-settings input { margin: 0; min-width: 0; }
+.piano-quantize-settings input[type="range"] { width: 100%; }
+.piano-quantize-settings input[type="checkbox"] { justify-self: start; }
+.piano-quantize-settings output { text-align: end; font-variant-numeric: tabular-nums; }
 
 .piano-roll-container .piano-expression-lanes {
   display: flex;
@@ -192,7 +258,6 @@
 @media (max-width: 900px) {
   .piano-roll-container .piano-ux-toolbar { flex-wrap: nowrap; }
   .piano-roll-container .piano-ux-toolbar .toolbar-middle { flex: 1 1 auto; min-width: 0; }
-  .piano-roll-container .piano-ux-toolbar .piano-note-actions { margin-left: 0; }
 }
 
 /* Real-piano keyboard: white keys span full width, black keys are short overlays */

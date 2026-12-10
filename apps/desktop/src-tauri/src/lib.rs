@@ -2087,6 +2087,9 @@ const NATIVE_MENU_ACTIONS: &[&str] = &[
     "view.toggle_bottom_panel",
     "view.partner",
     "view.settings",
+    "view.zoom_in",
+    "view.zoom_out",
+    "view.zoom_fit",
     "help.shortcuts",
 ];
 
@@ -2100,6 +2103,12 @@ fn native_menu_is_japanese<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool
 fn native_menu_text(japanese: bool, ja: &'static str, en: &'static str) -> &'static str {
     if japanese { ja } else { en }
 }
+
+const VIEW_ZOOM_MENU_ITEMS: [(&str, &str, &str); 3] = [
+    ("view.zoom_in", "拡大", "Zoom In"),
+    ("view.zoom_out", "縮小", "Zoom Out"),
+    ("view.zoom_fit", "全体表示", "Zoom to Fit"),
+];
 
 fn build_native_menu<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -2203,6 +2212,17 @@ fn build_native_menu<R: tauri::Runtime>(
         true,
         None::<&str>,
     )?;
+    let zoom_item = |(id, ja, en)| {
+        MenuItem::with_id(
+            app,
+            id,
+            native_menu_text(japanese, ja, en),
+            true,
+            None::<&str>,
+        )
+    };
+    let [zoom_in, zoom_out, zoom_fit] = VIEW_ZOOM_MENU_ITEMS.map(zoom_item);
+    let (zoom_in, zoom_out, zoom_fit) = (zoom_in?, zoom_out?, zoom_fit?);
     let left_sidebar = MenuItem::with_id(
         app,
         "view.toggle_left_sidebar",
@@ -2310,6 +2330,10 @@ fn build_native_menu<R: tauri::Runtime>(
             &left_sidebar,
             &right_sidebar,
             &bottom_panel,
+            &PredefinedMenuItem::separator(app)?,
+            &zoom_in,
+            &zoom_out,
+            &zoom_fit,
             &PredefinedMenuItem::separator(app)?,
             &partner,
             &settings,
@@ -2843,6 +2867,21 @@ fn spawn_event_pump<S: EventSink>(
 
 #[cfg(test)]
 mod startup_tests {
+    #[test]
+    fn native_view_zoom_menu_items_are_forwarded_and_localized() {
+        let items = super::VIEW_ZOOM_MENU_ITEMS;
+        assert_eq!(
+            items.map(|(id, _, _)| id),
+            ["view.zoom_in", "view.zoom_out", "view.zoom_fit"]
+        );
+        for (id, ja, en) in items {
+            assert!(super::NATIVE_MENU_ACTIONS.contains(&id));
+            assert_eq!(super::native_menu_text(true, ja, en), ja);
+            assert_eq!(super::native_menu_text(false, ja, en), en);
+            assert_ne!(ja, en);
+        }
+    }
+
     #[test]
     fn overlapping_close_and_quit_share_one_decision_and_cancel_reopens_admission() {
         let state = std::sync::Arc::new(super::CloseInProgress::default());

@@ -262,10 +262,10 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
       </DeviceScreen>
       <div className="device-controls-row">
         <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id="low_gain_db" label={bandLabels.low} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.low} step={0.1} />
-          <DeviceKnob ctl={ctl} id="mid_gain_db" label={bandLabels.mid} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.mid} step={0.1} />
-          <DeviceKnob ctl={ctl} id="mid_frequency_hz" label={t("device.mid")} format={formatHz} logarithmic fallback={1000} tone={BAND_TONES.mid} step={1} />
-          <DeviceKnob ctl={ctl} id="high_gain_db" label={bandLabels.high} format={(v) => formatDb(v)} size="large" centerSnap tone={BAND_TONES.high} step={0.1} />
+          <DeviceKnob ctl={ctl} id="low_gain_db" label={bandLabels.low} format={(v) => formatDb(v)} size="large" centerSnap step={0.1} />
+          <DeviceKnob ctl={ctl} id="mid_gain_db" label={bandLabels.mid} format={(v) => formatDb(v)} size="large" centerSnap step={0.1} />
+          <DeviceKnob ctl={ctl} id="mid_frequency_hz" label={t("device.mid")} format={formatHz} logarithmic fallback={1000} step={1} />
+          <DeviceKnob ctl={ctl} id="high_gain_db" label={bandLabels.high} format={(v) => formatDb(v)} size="large" centerSnap step={0.1} />
         </div>
       </div>
     </div>
