@@ -604,6 +604,12 @@ export const de: Record<MessageKey, string> = {
   "device.tone": "Klang",
 
   // Piano Roll
+  "pianoTidy.grid": "Raster",
+  "pianoTidy.transposeOctave": "Oktavweise transponieren",
+  "pianoTidy.quantizeSettings": "Quantisierungseinstellungen",
+  "pianoTidy.bendSegment": "CC / Pitchbend",
+  "pianoTidy.selected": "{count} ausgewählt",
+  "pianoTidy.wheelHint": "Cmd/Strg + Mausrad oder Pinch: horizontaler Zoom · Alt + Mausrad: vertikaler Zoom · Umschalt + Mausrad: horizontal scrollen",
   "piano.noteActions": "Notenaktionen",
   "piano.title": "Piano Roll",
   "piano.notesCount": "{count} Noten",

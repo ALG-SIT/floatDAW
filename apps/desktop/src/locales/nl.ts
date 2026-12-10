@@ -598,6 +598,12 @@ export const nl: Record<MessageKey, string> = {
   "device.tune": "Stemming",
   "device.tone": "Klank",
 
+  "pianoTidy.grid": "Raster",
+  "pianoTidy.transposeOctave": "Een octaaf transponeren",
+  "pianoTidy.quantizeSettings": "Kwantisering instellen",
+  "pianoTidy.bendSegment": "CC / Toonbuiging",
+  "pianoTidy.selected": "{count} in selectie",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + muiswiel of knijpgebaar: horizontaal zoomen · Alt + muiswiel: verticaal zoomen · Shift + muiswiel: horizontaal scrollen",
   "piano.noteActions": "Noottacties",
   "piano.title": "Pianorol",
   "piano.notesCount": "{count} noten",

@@ -598,6 +598,12 @@ export const nb: Record<MessageKey, string> = {
   "device.tune": "Stemming",
   "device.tone": "Klang",
 
+  "pianoTidy.grid": "Rutenett",
+  "pianoTidy.transposeOctave": "Transponer en oktav",
+  "pianoTidy.quantizeSettings": "Innstillinger for kvantisering",
+  "pianoTidy.bendSegment": "CC / Tonebøy",
+  "pianoTidy.selected": "{count} markert",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + musehjul eller knipebevegelse: vannrett zoom · Alt + musehjul: loddrett zoom · Skift + musehjul: rull sidelengs",
   "piano.noteActions": "Notehandlinger",
   "piano.title": "Pianorull",
   "piano.notesCount": "{count} noter",

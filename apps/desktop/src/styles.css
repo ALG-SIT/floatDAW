@@ -2988,10 +2988,6 @@ button:has(> .ui-icon):focus-visible { outline: 2px solid var(--mint); outline-o
 .piano-roll-toolbar .toolbar-middle > *, .piano-roll-toolbar .control-group > *, .piano-roll-toolbar .toolbar-right > * { flex-shrink: 0; }
 .piano-roll-toolbar .snap-select, .snap-select-topbar { width: 90px; }
 
-.piano-note-actions { position: relative; flex: 0 0 auto; margin-left: auto; }
-.piano-note-actions summary { cursor: pointer; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius-xs); font-size: var(--font-xs); white-space: nowrap; }
-.piano-note-actions summary:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
-.piano-note-actions > .toolbar-right { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; padding: 8px; width: 300px; max-width: 70vw; background: var(--surface-2); border: 1px solid var(--info); border-radius: var(--radius-sm); box-shadow: 0 6px 18px var(--shadow-color); }
 
 /* Drum kit in the device chain: a playing surface, not a parameter list. */
 .drum-rack { display:grid; gap:6px; }

@@ -352,6 +352,98 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => root.unmount()); host.remove();
     });
 
+    async function mountNoteTools() {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      const apply = vi.fn();
+      const note = { start: 0, len: DEFAULT_NOTE_LEN, key: 127, velocity: 96 };
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([note])} busy={false} onApplyBatch={apply} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="auto" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      return { host, apply, note, destroy: async () => { await act(async () => root.unmount()); host.remove(); } };
+    }
+
+    it("selects the right-clicked note and passes it to the context action", async () => {
+      const { host, apply, note, destroy } = await mountNoteTools();
+      try {
+        await act(async () => host.querySelector(".grid-note")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2, cancelable: true })));
+        expect(host.querySelector(".grid-note.selected")).not.toBeNull();
+        const item = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(el => el.textContent?.includes("Humanize"));
+        await act(async () => item!.click());
+        expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ commands: [{ kind: "humanize_notes", payload: expect.objectContaining({ clip_id: "clip-1", note_ids: [note] }) }] }));
+      } finally { await destroy(); }
+    });
+
+    it.each([["H", "humanize_notes"], ["L", "legato_notes"]])("routes Shift+%s to the note edit", async (key, kind) => {
+      const { host, apply, destroy } = await mountNoteTools();
+      try {
+        const editor = host.querySelector(".piano-roll-workspace")!;
+        await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })));
+        await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey: true, bubbles: true, cancelable: true })));
+        expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ commands: [expect.objectContaining({ kind })] }));
+      } finally { await destroy(); }
+    });
+
+    it("switches between expression lanes and can close the active one", async () => {
+      const { host, destroy } = await mountNoteTools();
+      try {
+        const [velocity, controllers] = host.querySelectorAll<HTMLButtonElement>(".piano-lane-toggles button");
+        const lane = (button: HTMLButtonElement) => document.getElementById(button.getAttribute("aria-controls")!)!;
+        await act(async () => velocity.click());
+        expect(lane(velocity).hidden).toBe(false);
+        await act(async () => controllers.click());
+        expect(velocity.getAttribute("aria-expanded")).toBe("false");
+        expect(lane(velocity).hidden).toBe(true);
+        expect(lane(controllers).hidden).toBe(false);
+        await act(async () => controllers.click());
+        expect(lane(controllers).hidden).toBe(true);
+      } finally { await destroy(); }
+    });
+
+    it("opens quantize settings separately from applying quantize", async () => {
+      const { host, apply, note, destroy } = await mountNoteTools();
+      try {
+        const editor = host.querySelector(".piano-roll-workspace")!;
+        await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })));
+        const settings = host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!;
+        await act(async () => settings.click());
+        expect(apply).not.toHaveBeenCalled();
+        expect(document.querySelectorAll('.piano-quantize-settings input[type="range"]')).toHaveLength(2);
+        const end = document.querySelector<HTMLInputElement>('.piano-quantize-settings input[type="checkbox"]')!;
+        await act(async () => end.click());
+        expect(JSON.parse(localStorage.getItem("float.quantize.preferences")!).quantizeEnd).toBe(true);
+        await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Quantize"]')!.click());
+        expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ commands: [{ kind: "quantize_notes", payload: expect.objectContaining({ note_ids: [note], quantize_end: true }) }] }));
+      } finally { await destroy(); }
+    });
+
+    it("zooms horizontally with Cmd/Ctrl wheel and native pinch, and vertically with Alt wheel alone", async () => {
+      const { host, destroy } = await mountNoteTools();
+      try {
+        const editor = host.querySelector(".piano-roll-workspace")!;
+        const grid = host.querySelector<HTMLElement>(".piano-roll-grid-wrapper")!;
+        const size = () => [parseFloat(grid.style.width), parseFloat(grid.style.height)];
+        const [initialWidth, initialHeight] = size();
+        const horizontal = new WheelEvent("wheel", { ctrlKey: true, deltaY: -100, cancelable: true });
+        await act(async () => editor.dispatchEvent(horizontal));
+        expect(horizontal.defaultPrevented).toBe(true);
+        const [width, height] = size();
+        expect(width).toBeGreaterThan(initialWidth);
+        expect(height).toBe(initialHeight);
+        const vertical = new WheelEvent("wheel", { altKey: true, deltaY: -100, cancelable: true });
+        await act(async () => editor.dispatchEvent(vertical));
+        expect(vertical.defaultPrevented).toBe(true);
+        expect(size()[0]).toBe(width);
+        expect(size()[1]).toBeGreaterThan(height);
+        await act(async () => {
+          editor.dispatchEvent(new Event("gesturestart", { cancelable: true }));
+          editor.dispatchEvent(Object.assign(new MouseEvent("gesturechange", { cancelable: true }), { scale: 1.2 }));
+        });
+        expect(size()[0]).toBeGreaterThan(width);
+      } finally { await destroy(); }
+    });
+
     it("uses saved quantize settings for selected notes", async () => {
       localStorage.setItem("float.quantize.preferences", JSON.stringify({ grid: "1/64t", strength: 0.5, swing: 0.75, quantizeEnd: true }));
       const host = document.createElement("div"); document.body.append(host);
@@ -1297,12 +1389,13 @@ describe("Piano roll UX helpers", () => {
       clip={makeMidiClip([])} busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false}
       sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="1/16" onSnapModeChange={() => {}}
     /></I18nProvider>));
-    const snap = host.querySelector<HTMLButtonElement>('button[aria-label="Snap"]')!;
-    expect(snap.getAttribute("aria-pressed")).toBe("true");
+    const snap = host.querySelector<HTMLSelectElement>('select[aria-label="Snap grid size"]')!;
     expect(snap.title).toContain("Snap");
-    expect(host.querySelector('select[aria-label="Snap grid size"]')).not.toBeNull();
-    expect(host.querySelector('[role="group"][aria-label="Zoom H:"]')).not.toBeNull();
-    expect(host.querySelector('[role="group"][aria-label="Zoom V:"]')).not.toBeNull();
+    expect(snap.value).toBe("1/16");
+    expect(snap.querySelector('option[value="auto"]')?.textContent).toBe("Auto · 1/16");
+    expect(snap.querySelector('option[value="off"]')).not.toBeNull();
+    expect(host.querySelector('button[aria-label="Snap"]')).toBeNull();
+    expect(host.querySelector('.piano-roll-workspace')?.getAttribute('title')).toContain('Alt + wheel');
     expect(host.querySelector(".piano-empty-hint")).not.toBeNull();
     // The opened viewport centers on C4 and renders only its visible keyboard rows.
     const labels = [...host.querySelectorAll(".keyboard-key .key-label")].map((n) => n.textContent);

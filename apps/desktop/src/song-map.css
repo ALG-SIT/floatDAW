@@ -255,7 +255,6 @@ body { min-width: 0; }
 .grid-note.selected { background: var(--note-selected-bg); border-color: var(--note-selected-border); color: var(--note-selected-fg); }
 .velocity-bar { background: var(--note-bg); }
 .velocity-bar.selected { background: var(--note-selected-bg); }
-.piano-note-actions > .toolbar-right { background: var(--surface-1); border-color: var(--line); box-shadow: 0 8px 25px var(--shadow-color); }
 .ci-panel, .ci-section, .ci-track-header { background: transparent; color: var(--text-primary); border-color: var(--line); }
 .ci-label, .ci-value, .ci-panel h3, .ci-panel span, .ci-panel small, .ci-link-btn { color: var(--text-secondary); }
 .context-header { background: var(--surface-1); }

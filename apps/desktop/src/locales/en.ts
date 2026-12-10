@@ -725,6 +725,12 @@ export const en = {
   "device.tone": "Tone",
 
   // Piano Roll
+  "pianoTidy.grid": "Grid",
+  "pianoTidy.transposeOctave": "Transpose by octave",
+  "pianoTidy.quantizeSettings": "Quantize settings",
+  "pianoTidy.bendSegment": "CC / Bend",
+  "pianoTidy.selected": "{count} selected",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + wheel or pinch: horizontal zoom · Alt + wheel: vertical zoom · Shift + wheel: scroll sideways",
   "piano.noteActions": "Note actions",
   "piano.groupTool": "Tool",
   "piano.snapGrid": "Snap grid size",

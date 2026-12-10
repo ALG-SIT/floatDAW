@@ -588,6 +588,12 @@ export const pt: Record<MessageKey, string> = {
   "device.tune": "Afinação",
   "device.tone": "Timbre",
 
+  "pianoTidy.grid": "Grade",
+  "pianoTidy.transposeOctave": "Transpor uma oitava",
+  "pianoTidy.quantizeSettings": "Configurações de quantização",
+  "pianoTidy.bendSegment": "CC / Modulação de altura",
+  "pianoTidy.selected": "{count} na seleção",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + roda ou gesto de pinça: zoom horizontal · Alt + roda: zoom vertical · Shift + roda: rolagem horizontal",
   "piano.noteActions": "Ações de notas",
   "piano.title": "Piano roll",
   "piano.notesCount": "{count} notas",

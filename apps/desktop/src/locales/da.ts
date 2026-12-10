@@ -584,6 +584,12 @@ export const da: Record<MessageKey, string> = {
   "device.tune": "Stemning",
   "device.tone": "Klang",
 
+  "pianoTidy.grid": "Gitter",
+  "pianoTidy.transposeOctave": "Transponer en oktav",
+  "pianoTidy.quantizeSettings": "Kvantiseringsindstillinger",
+  "pianoTidy.bendSegment": "CC / Tonebøjning",
+  "pianoTidy.selected": "{count} markeret",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + musehjul eller knib: vandret zoom · Alt + musehjul: lodret zoom · Skift + musehjul: rul til siden",
   "piano.noteActions": "Nodehandlinger",
   "piano.title": "Pianorulle",
   "piano.notesCount": "{count} noder",

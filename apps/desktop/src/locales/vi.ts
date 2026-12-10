@@ -592,6 +592,12 @@ export const vi: Record<MessageKey, string> = {
   "device.tune": "Chỉnh cao độ",
   "device.tone": "Âm sắc",
 
+  "pianoTidy.grid": "Lưới",
+  "pianoTidy.transposeOctave": "Dịch theo quãng tám",
+  "pianoTidy.quantizeSettings": "Cài đặt lượng tử hóa",
+  "pianoTidy.bendSegment": "CC / Uốn cao độ",
+  "pianoTidy.selected": "Đã chọn {count}",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + con lăn hoặc chụm ngón: thu phóng ngang · Alt + con lăn: thu phóng dọc · Shift + con lăn: cuộn ngang",
   "piano.noteActions": "Thao tác nốt",
   "piano.title": "Piano roll",
   "piano.notesCount": "{count} nốt",

@@ -592,6 +592,12 @@ export const fr: Record<MessageKey, string> = {
   "device.tune": "Accord",
   "device.tone": "Timbre",
 
+  "pianoTidy.grid": "Grille",
+  "pianoTidy.transposeOctave": "Transposer par octave",
+  "pianoTidy.quantizeSettings": "Réglages de quantification",
+  "pianoTidy.bendSegment": "CC / Pitch bend",
+  "pianoTidy.selected": "Sélection : {count}",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + molette ou pincement : zoom horizontal · Alt + molette : zoom vertical · Maj + molette : défilement horizontal",
   "piano.noteActions": "Actions sur les notes",
   "piano.title": "Piano roll",
   "piano.notesCount": "{count} notes",

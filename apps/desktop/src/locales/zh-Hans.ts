@@ -592,6 +592,12 @@ export const zhHans: Record<MessageKey, string> = {
   "device.tune": "音高",
   "device.tone": "音色",
 
+  "pianoTidy.grid": "网格",
+  "pianoTidy.transposeOctave": "按八度移调",
+  "pianoTidy.quantizeSettings": "量化设置",
+  "pianoTidy.bendSegment": "CC／弯音",
+  "pianoTidy.selected": "已选 {count} 个",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + 滚轮或捏合：横向缩放 · Alt + 滚轮：纵向缩放 · Shift + 滚轮：横向滚动",
   "piano.noteActions": "音符操作",
   "piano.title": "钢琴卷帘",
   "piano.notesCount": "{count} 个音符",

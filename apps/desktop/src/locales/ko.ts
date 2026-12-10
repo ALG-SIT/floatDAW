@@ -606,6 +606,12 @@ export const ko: Record<MessageKey, string> = {
   "device.tone": "톤",
 
   // Piano Roll
+  "pianoTidy.grid": "그리드",
+  "pianoTidy.transposeOctave": "옥타브 단위로 조옮김",
+  "pianoTidy.quantizeSettings": "퀀타이즈 설정",
+  "pianoTidy.bendSegment": "CC / 피치 벤드",
+  "pianoTidy.selected": "{count}개 선택",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + 휠 또는 핀치: 가로 확대/축소 · Alt + 휠: 세로 확대/축소 · Shift + 휠: 가로 스크롤",
   "piano.noteActions": "노트 작업",
   "piano.title": "피아노 롤",
   "piano.notesCount": "{count}개 음표",

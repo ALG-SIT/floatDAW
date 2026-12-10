@@ -78,9 +78,6 @@
 .status-command-hint::after { content: attr(data-shortcut); margin-inline-start: 5px; }
 
 .piano-ux-toolbar .piano-toolbar-status { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
-.piano-ux-toolbar .piano-zoom-axis { display: inline-flex; color: var(--text-secondary); }
-.piano-ux-toolbar .piano-zoom-axis svg { width: 14px; height: 14px; }
-.piano-roll-container .piano-ux-toolbar .piano-note-actions { margin-left: 0; }
 .piano-roll-container .piano-ux-toolbar .piano-lane-toggles { align-items: center; }
 
 .status-save-pending { color: var(--text-unsaved); }

@@ -578,6 +578,12 @@ export const tr: Record<MessageKey, string> = {
   "device.tune": "Akort",
   "device.tone": "Ton",
 
+  "pianoTidy.grid": "Izgara",
+  "pianoTidy.transposeOctave": "Oktavla transpoze et",
+  "pianoTidy.quantizeSettings": "Zamanlama düzeltme ayarları",
+  "pianoTidy.bendSegment": "CC / Perde bükme",
+  "pianoTidy.selected": "{count} seçili",
+  "pianoTidy.wheelHint": "Cmd/Ctrl + tekerlek veya kıstırma: yatay yakınlaştırma · Alt + tekerlek: dikey yakınlaştırma · Shift + tekerlek: yatay kaydırma",
   "piano.noteActions": "Nota eylemleri",
   "piano.title": "Piyano rulosu",
   "piano.notesCount": "{count} nota",

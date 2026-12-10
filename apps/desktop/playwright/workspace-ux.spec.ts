@@ -184,7 +184,7 @@ test("workspace toolbar reflows within a compact responsive header and menu acti
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
 });
 
-test("expression lanes start visible, restore horizontal alignment and return space to notes when collapsed", async ({ page }) => {
+test("expression lanes are exclusive, restore horizontal alignment and return space when collapsed", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   // The dock height is shared by every tab; start from a tall saved height instead of a piano-only resize.
   await page.addInitScript(() => localStorage.setItem("float-bottom-height", "560"));
@@ -200,36 +200,31 @@ test("expression lanes start visible, restore horizontal alignment and return sp
   await expect(controllers).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator(".piano-velocity-lane")).toBeHidden();
   await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  const collapsedHeight = (await workspace.boundingBox())!.height;
   await velocity.click();
-  await controllers.click();
   await expect(velocity).toHaveAttribute("aria-expanded", "true");
-  await expect(controllers).toHaveAttribute("aria-expanded", "true");
   await expect(page.locator(".piano-velocity-lane")).toBeVisible();
-  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
-  const openHeight = (await workspace.boundingBox())!.height;
+  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  expect(collapsedHeight - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
   await workspace.evaluate(node => { node.scrollLeft = 400; node.dispatchEvent(new Event("scroll", { bubbles: true })); });
-  const scrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
-  expect(scrolls).toEqual([400, 400, 400]);
-  await velocity.click();
+  await expect.poll(() => page.locator(".velocity-timeline-wrapper").evaluate(node => node.scrollLeft)).toBe(400);
   await controllers.click();
+  await expect(velocity).toHaveAttribute("aria-expanded", "false");
+  await expect(controllers).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator(".piano-velocity-lane")).toBeHidden();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
+  await expect.poll(() => page.locator(".cc-timeline-wrapper").evaluate(node => node.scrollLeft)).toBe(400);
+  await velocity.click();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  await expect.poll(() => page.locator(".velocity-timeline-wrapper").evaluate(node => node.scrollLeft)).toBe(400);
+  // WebKit does not focus buttons on pointer click; check focus retention for keyboard activation.
+  await velocity.press("Enter");
   await expect(velocity).toHaveAttribute("aria-expanded", "false");
   await expect(controllers).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator(".piano-velocity-lane")).toBeHidden();
-  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
-  const collapsedHeight = (await workspace.boundingBox())!.height;
-  expect(collapsedHeight - openHeight).toBeGreaterThanOrEqual(90);
-  await velocity.click();
-  await controllers.click();
-  await expect(page.locator(".piano-velocity-lane")).toBeVisible();
-  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
-  expect(collapsedHeight - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
-  const restoredScrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
-  expect(restoredScrolls).toEqual([400, 400, 400]);
-  await velocity.click();
-  await controllers.click();
   expect((await workspace.boundingBox())!.height).toBe(collapsedHeight);
   expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(savedDockHeight);
-  await expect(controllers).toBeFocused();
+  await expect(velocity).toBeFocused();
   await page.screenshot({ path: "../../tmp/ux-review/after-midi-collapsed.png" });
 });
 

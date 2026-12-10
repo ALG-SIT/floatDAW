@@ -2,6 +2,7 @@ import { useId, useMemo, useState } from "react";
 import type { MessageKey } from "../locales/en";
 import { useModalFocus } from "../useModalFocus";
 import { Icon } from "./Icon";
+import { PIANO_NOTE_ACTIONS, pianoNoteShortcut, type PianoNoteAction } from "../pianoNoteShortcuts";
 import { CloseButton } from "./CloseButton";
 
 /** Modifier-aware key description. `primary` is ⌘ on macOS and Ctrl elsewhere. */
@@ -24,9 +25,8 @@ export interface ShortcutGroup {
 }
 
 /**
- * Single source of truth for the shortcuts the global key handler in `App.tsx`
- * implements. Keep this list and the handler in sync; the shortcut tests check
- * that every documented chord is dispatched.
+ * Keyboard reference for global and focus-scoped actions. Piano note bindings
+ * are shared with the piano roll keyboard handler and context menu.
  */
 export const SHORTCUT_GROUPS: ShortcutGroup[] = [
   {
@@ -47,7 +47,18 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { id: "duplicate", label: "shortcuts.duplicate", chords: [{ primary: true, keys: ["D"] }] },
       { id: "split", label: "shortcuts.split", chords: [{ primary: true, keys: ["E"] }] },
       { id: "mute", label: "shortcuts.mute", chords: [{ keys: ["M"] }] },
+    ],
+  },
+  {
+    title: "piano.title",
+    entries: [
       { id: "pianoTools", label: "shortcuts.pianoTools", chords: [{ keys: ["D"] }, { keys: ["V"] }] },
+      ...(Object.keys(PIANO_NOTE_ACTIONS) as PianoNoteAction[]).map(action => ({
+        id: `pianoNote.${action}`,
+        label: PIANO_NOTE_ACTIONS[action].label,
+        chords: action === "delete" ? [pianoNoteShortcut(action), { keys: ["Delete"] }] : [pianoNoteShortcut(action)],
+      })),
+      { id: "pianoNote.octave", label: "pianoTidy.transposeOctave", chords: [{ shift: true, keys: ["↑"] }, { shift: true, keys: ["↓"] }] },
     ],
   },
   {

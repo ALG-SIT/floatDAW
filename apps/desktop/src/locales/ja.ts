@@ -728,6 +728,12 @@ export const ja: Record<MessageKey, string> = {
   "device.tone": "トーン",
 
   // Piano Roll
+  "pianoTidy.grid": "グリッド",
+  "pianoTidy.transposeOctave": "オクターブ移調",
+  "pianoTidy.quantizeSettings": "クオンタイズの設定",
+  "pianoTidy.bendSegment": "CC・ベンド",
+  "pianoTidy.selected": "{count}つ選択",
+  "pianoTidy.wheelHint": "⌘／Ctrl＋ホイールまたはピンチ：横ズーム · ⌥／Alt＋ホイール：縦ズーム · Shift＋ホイール：横スクロール",
   "piano.noteActions": "ノート操作",
   "piano.groupTool": "ツール",
   "piano.snapGrid": "スナップ間隔",
@@ -737,7 +743,7 @@ export const ja: Record<MessageKey, string> = {
   "piano.keyboard": "ピアノ鍵盤",
   "piano.wheelHint": "Ctrl/Cmd + ホイール: ズーム（Altを加えると縦）、Shift + ホイール: 横スクロール",
   "piano.title": "ピアノロール",
-  "piano.notesCount": "{count} 音符",
+  "piano.notesCount": "{count}音符",
   "piano.addNote": "音符を追加",
   "piano.toolMode": "ピアノロールツール",
   "piano.selectTool": "選択",
