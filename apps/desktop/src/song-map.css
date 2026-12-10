@@ -51,8 +51,6 @@ input[type=range] { accent-color: var(--accent); }
 .topbar > div:first-child { flex: 0 0 auto; }
 .brand-row { gap: 12px; }
 .brand-row h1 { display: block; font-size: 21px; font-weight: 650; letter-spacing: -.7px; margin: 0; }
-.project-state { font-size: var(--font-xs); min-width: 64px; color: var(--text-secondary); }
-.project-state-unsaved { color: var(--text-unsaved); }
 .topbar-actions { order: 3; margin-left: auto; gap: 6px; }
 .topbar-actions > button { font-size: var(--font-sm); display: inline-flex; gap: 5px; padding: 6px 9px; }
 .topbar-actions .snap-control-topbar { display: none; }
@@ -66,15 +64,9 @@ input[type=range] { accent-color: var(--accent); }
 .transport-main > .transport-record.active { background: var(--record-active-bg); color: var(--on-strong); box-shadow: none; }
 
 .transport > :is(.transport-loop, .transport-metronome) { display: grid; place-items: center; width: var(--control-h-lg); height: var(--control-h-lg); padding: 0; }
-.transport-options summary { border-radius: var(--radius-md); }
 .transport-actions > button { font-size: var(--font-sm); }
 .transport-actions > button.transport-icon-button { min-width: 30px; }
 .transport .spacer { display: none; }
-.transport-options { position: relative; }
-.transport-options summary { list-style: none; display: flex; padding: 8px; border-radius: var(--radius-sm); cursor: pointer; }
-.transport-options summary::-webkit-details-marker { display: none; }
-.transport-options-popover { position: absolute; z-index: 45; top: 40px; left: -80px; width: 260px; display: flex; flex-wrap: wrap; gap: 12px; padding: 16px; background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: 0 8px 30px var(--shadow-color); }
-.transport-options-popover .count-in-control { color: var(--text-primary); font-size: var(--font-md); }
 .song-overview { flex: 0 0 82px; min-height: 0; display: grid; grid-template-columns: 164px minmax(0,1fr); gap: 12px; align-items: center; border-bottom: 1px solid var(--line-soft); padding-bottom: 12px; }
 .song-title { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .song-title strong { font-size: var(--font-xl); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -242,7 +234,7 @@ body { min-width: 0; }
 .track-header .peak-meter.horizontal { flex: 0 0 3px; min-height: 3px; height: 3px; padding: 0; margin: 0; border: 0; border-radius: 2px; }
 .track-header .peak-meter.horizontal .peak-meter-hold { height: 3px; top: 0; bottom: 0; }
 .track-headers, .timeline-editor, .add-track-row { background: var(--surface-1); }
-.timeline-toolbar .timeline-snap { display: flex; align-items: center; margin-left: auto; gap: 4px; padding-right: 8px; color: var(--text-secondary); font-size: var(--font-xs); }
+.timeline-toolbar .timeline-snap { display: flex; align-items: center; gap: 4px; padding-inline: 8px; border-inline-start: 1px solid var(--line-soft); color: var(--text-secondary); font-size: var(--font-xs); }
 .timeline-snap select { width: 80px; height: 24px; font-size: var(--font-xs); padding: 1px 4px; }
 .piano-roll-container, .piano-roll-toolbar, .piano-roll-workspace, .piano-roll-grid-wrapper, .piano-velocity-lane, .velocity-keyboard-spacer { background: var(--surface-1); color: var(--text-primary); border-color: var(--line); }
 .piano-roll-toolbar h2, .piano-roll-toolbar label, .piano-roll-toolbar .zoom-label, .piano-roll-toolbar span { color: var(--text-secondary); }
@@ -278,9 +270,7 @@ body { min-width: 0; }
 .shortcuts-empty { color: var(--text-secondary); }
 
 /* Inline tempo map editing */
-.transport-options-badge { margin-left: 3px; min-width: 14px; padding: 0 4px; border-radius: var(--radius-md); background: var(--accent); color: var(--surface-1); font-size: var(--font-2xs); line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; }
 .tempo-map-popover > summary { align-items: center; gap: 0; }
-.transport-options-popover.tempo-map-panel { position: fixed; top: 60px; left: auto; right: 16px; width: min(674px, calc(100vw - 32px)); max-height: min(60vh, 400px); overflow: auto; flex-direction: column; flex-wrap: nowrap; gap: 8px; box-sizing: border-box; font-size: var(--font-sm); color: var(--text-secondary); }
 .tempo-map-title { color: var(--text-primary); font-size: var(--font-md); }
 .tempo-map-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
 .tempo-map-list { display: contents; list-style: none; }

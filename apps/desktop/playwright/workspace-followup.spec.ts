@@ -164,12 +164,13 @@ test("template and export dialogs contain focus and dismiss from fields", async 
 test("recording options dismiss and tempo commits on blur without duplicate Enter commits", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  const options = page.locator(".transport-options:not(.tempo-map-popover)");
-  await options.locator("summary").click();
-  await expect(options).toHaveAttribute("open", "");
-  await options.getByRole("combobox").press("Escape");
-  await expect(options).not.toHaveAttribute("open", "");
-  await expect(options.locator("summary")).toBeFocused();
+  const metronome = page.getByRole("button", { name: "Toggle Metronome", exact: true });
+  await metronome.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "Toggle Metronome", exact: true });
+  await expect(menu.getByRole("menuitemradio", { name: "1 bar" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(metronome).toBeFocused();
   await page.evaluate(() => {
     const ipc = window.__TAURI_INTERNALS__!;
     const invoke = ipc.invoke;

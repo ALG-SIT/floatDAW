@@ -12,7 +12,6 @@
 .song-map-shell .topbar-actions { width: auto; flex: 0 0 auto; gap: var(--space-2); }
 .song-map-shell .topbar-actions > button,
 .song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-h-lg); width: var(--control-h-lg); height: var(--control-h-lg); padding: var(--space-2); border-radius: var(--radius-md); }
-.song-map-shell .project-state { min-width: 0; font-size: var(--font-2xs); }
 .song-map-shell .bottom-dock { padding: 0 10px 8px; overflow: hidden; }
 /* With no lower dock, the timeline becomes the center column’s bottom island. */
 .song-map-shell.detail-hidden .timeline-section > .timeline-viewport { margin-bottom: 8px; }
@@ -31,7 +30,6 @@
 .dock-content .mixer-strips .fader-scale i { font-size: 9px; }
 .dock-content .mixer-strips .fader-value { font-size: var(--font-2xs); }
 .transport .transport-loop.active { color: var(--mint); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--mint); }
-.transport-options summary { min-height: 32px; min-width: 32px; padding: 6px; box-sizing: border-box; align-items: center; justify-content: center; }
 @media (max-width: 900px) {
   .song-map-shell .workspace-toolbar { gap: 4px 8px; }
   .song-map-shell .topbar-actions { margin-left: auto; }

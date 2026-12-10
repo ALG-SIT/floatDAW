@@ -20,7 +20,6 @@ vi.mock("./Timeline", () => ({ default: (props: ComponentProps<typeof Timeline>)
   <button data-testid="replace-instrument" onClick={() => props.onApplyBatch(makeInsertOrReplaceInstrumentCommand(
     props.tracks.find(track => track.track_id === "A")!, "builtin:float.sampler", "new-instrument", "Float Sampler", [], t,
   ))}>Replace instrument</button>
-  <button data-testid="tempo-toggle" onClick={props.onToggleTempoLane}>Tempo</button>
   {props.renderTempoLane?.({ currentBpm: props.tempoBpm, startTick: 0, endTick: 4_000_000, width: 620, tickToX: tick => tick / 10000, xToTick: x => x * 10000 })}
 </>; } }));
 vi.mock("./components/SpectrumAnalyzer", () => ({ default: () => null }));
@@ -190,7 +189,7 @@ it("a rejected group edit releases busy and Save gates; stale play projection ca
 });
 
 it("TempoLane deletion sends the displayed revision through the actual App batch wrapper", async () => {
-  await click(host.querySelector('[data-testid="tempo-toggle"]')!);
+  await click(host.querySelector('.track-header-ruler button[aria-label="Tempo map"]')!);
   const node = host.querySelectorAll(".tempo-lane-node")[1];
   await act(async () => node.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Delete" })));
   expect(edits).toHaveLength(1);

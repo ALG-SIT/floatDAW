@@ -11,7 +11,6 @@
 .workspace-toolbar > .toolbar-actions { grid-area: actions; justify-self: end; display: flex; align-items: center; gap: 8px; }
 .workspace-toolbar .topbar-actions { margin: 0; }
 .workspace-toolbar > .media-issues { grid-column: 1 / -1; }
-.workspace-toolbar .transport-options-popover { left: auto; right: 0; }
 @media (max-width: 1020px) {
   .song-map-shell .workspace-toolbar { grid-template-areas: "brand actions actions" "transport transport transport"; }
 }

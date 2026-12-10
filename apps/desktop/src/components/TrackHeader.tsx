@@ -656,7 +656,7 @@ export default function TrackHeader({
             onToggleExpand();
           }}
         >
-          A
+          <Icon name="automation" size={13} />
         </button>
         {(track.kind === "audio" || track.kind === "midi") && (
           <button

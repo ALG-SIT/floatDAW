@@ -56,6 +56,33 @@ describe("Shared ruler ordering", () => {
   });
 });
 
+describe("Timeline toolbar controls", () => {
+  it("keeps only fit, follow and snap while lane toggles live elsewhere", () => {
+    const track: TrackDetail = {
+      track_id: "track", kind: "audio", name: "Audio", gain_db: 0, pan: 0,
+      mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [clip("one", 0, 500)],
+    };
+    const html = renderToString(<Timeline
+      tracks={[track]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={2}
+      playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
+      snapMode="auto" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+      onApplyBatch={() => {}} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+      loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+    />);
+    const toolbar = html.match(/<div class="timeline-toolbar">([\s\S]*?)<\/div>/)?.[1] ?? "";
+    expect(toolbar).toContain('data-icon="expand"');
+    expect(toolbar).toContain('data-icon="target"');
+    expect(toolbar).toContain('aria-label="Follow"');
+    expect(toolbar).toMatch(/aria-pressed="(?:true|false)"/);
+    expect(toolbar).toContain('aria-label="Snap"');
+    expect(toolbar).not.toContain('data-icon="minus"');
+    expect(toolbar).not.toContain('data-icon="plus"');
+    expect(toolbar).not.toContain("Tempo map");
+    expect(toolbar).not.toContain("Chords");
+  });
+
+});
+
 describe("Timeline viewport sizing", () => {
   it("fills the available viewport below the toolbar and horizontal scrollbar", () => {
     const availableContentHeight = 820 - 30 - 14;
@@ -112,8 +139,9 @@ it("only draws automation curves for expanded tracks and keeps native fader valu
     loopEnabled={false} loopStart={0} loopEnd={0}
     expandedTrackIds={new Set(expanded ? ["track"] : [])} parameterMetadata={[]}
   />);
-  expect(render(false)).not.toContain("<circle");
-  const expanded = render(true);
+  const automationMarkup = (expanded: boolean) => render(expanded).match(/<div class="timeline-automation-layer"[\s\S]*?<\/div><canvas class="timeline-overlay"/)?.[0] ?? "";
+  expect(automationMarkup(false)).not.toContain("<circle");
+  const expanded = automationMarkup(true);
   const cy = Number(expanded.match(/cy="([^"]+)"/)?.[1]);
   expect(cy).toBeGreaterThanOrEqual(0);
   expect(cy).toBeLessThanOrEqual(60);

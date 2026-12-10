@@ -2,6 +2,7 @@
 .dsp-load-warn { --dsp-tone: #b58019; }
 .dsp-load-danger { --dsp-tone: var(--danger, #d65854); }
 .status-bar button.dsp-load-trigger { display: flex; align-items: center; gap: 6px; min-height: 0; height: 21px; border: 0; padding: 0 7px; background: var(--surface-3); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.dsp-load-trigger.dsp-load-idle:not(:hover, :focus-visible, [aria-expanded="true"]) { opacity: .65; }
 .dsp-load-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .dsp-load-value { min-width: 4ch; text-align: right; }
 .dsp-load-mini, .dsp-load-band { position: relative; display: block; overflow: hidden; background: var(--line); border-radius: 5px; }

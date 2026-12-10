@@ -154,12 +154,9 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 
 .topbar { min-height: 57px; padding: 9px 16px; background: var(--surface-0); }
 .brand-row { gap: 8px; }
+.project-unsaved-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--text-unsaved); }
 .app-mark { display: grid; width: 25px; height: 25px; place-items: center; border: 1px solid var(--line); border-radius: 50%; color: var(--mint); font: 700 13px Georgia,serif; }
 .brand-row h1 { font-size: var(--font-lg); letter-spacing: -.02em; }
-.project-state { margin-left: 3px; color: var(--text-secondary); font-size: var(--font-2xs); }
-.project-state::first-letter { color: var(--mint); }
-.project-state-unsaved { color: var(--warning); }
-.project-state-unsaved::first-letter { color: var(--warning); }
 .browser-trigger { display: none; }
 .topbar p { margin-left: 33px; max-width: 34vw; font-size: var(--font-2xs); }
 .topbar-actions > button { padding: 5px 9px; font-size: var(--font-2xs); }
@@ -190,9 +187,9 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 }
 .timeline-viewport .timeline-container { border: 0; border-radius: 0; }
 .timeline-editor { min-width:0; background:var(--surface-1); }
-.timeline-toolbar { position:sticky; top:0; z-index:6; display:flex; align-items:center; gap:4px; height:24px; padding:2px 5px; border-bottom:1px solid var(--line); background:var(--surface-1); }
+.timeline-toolbar { position:sticky; top:0; z-index:6; display:flex; align-items:center; justify-content:flex-end; gap:4px; height:24px; padding:2px 5px; border-bottom:1px solid var(--line); background:var(--surface-1); }
 .timeline-toolbar button,.timeline-toolbar select { height:19px; padding:1px 6px; font-size:var(--font-2xs); }
-.timeline-toolbar label { display:flex; align-items:center; gap:4px; margin-left:auto; color:var(--text-secondary); font-size:var(--font-2xs); }
+.timeline-toolbar label { display:flex; align-items:center; gap:4px; margin-left:0; color:var(--text-secondary); font-size:var(--font-2xs); }
 .timeline-toolbar button.active { color:var(--text-primary); border-color:var(--success); background:var(--surface-2); }
 .timeline-range { display:block; width:calc(100% - 8px); height:13px; margin:0 4px; accent-color:var(--info); }
 .timeline-rubber-band { position:absolute; z-index:4; border:1px solid var(--info); background:color-mix(in srgb, var(--info) 18%, transparent); pointer-events:none; }
@@ -204,6 +201,11 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .arrangement-grid { display:grid; grid-template-columns:200px minmax(0,1fr); min-width:720px; }
 .track-headers { position:relative; z-index:3; border-right:1px solid var(--line); background:var(--surface-1); }
 .track-header-ruler { position:sticky; top:0; z-index:4; height:48px; padding:30px 8px 6px; border-bottom:1px solid var(--line); color:var(--text-secondary); background:var(--surface-1); font-size:var(--font-2xs); letter-spacing:.12em; }
+/* −1px: exclude the timeline toolbar bottom border, so both rows centre on the same line. */
+.track-ruler-controls { position:absolute; inset:0 8px auto; height:calc(var(--timeline-toolbar-height) - 1px); display:flex; align-items:center; gap:6px; }
+.track-lane-toggles { display:flex; gap:3px; margin-left:auto; letter-spacing:normal; }
+.track-lane-toggles button { display:grid; place-items:center; width:20px; height:20px; min-height:0; padding:0; border:1px solid var(--line); border-radius:4px; background:transparent; color:var(--text-secondary); font-size:11px; }
+.track-lane-toggles button.active { border-color:var(--success); background:var(--surface-2); color:var(--text-primary); }
 .timeline-viewport .track-header-ruler { height:calc(var(--timeline-toolbar-height) + 48px); }
 .timeline-sticky-ruler { background:var(--surface-1); }
 .track-header { position:relative; height:96px; overflow:visible; border-bottom:1px solid var(--line); border-left:4px solid; padding:4px 6px; background:var(--surface-1); display:flex; flex-direction:column; gap:4px; }
@@ -428,7 +430,7 @@ body { min-width: 1180px; background: var(--surface-0); }
 
 .topbar { min-height: 49px; height: 49px; padding: 5px 12px; background: linear-gradient(var(--surface-1),var(--surface-1)); }
 .app-mark { display:none }.brand-row h1 { font-size: var(--font-md); font-weight: 500; }
-.brand-row h1::after { content:" Project"; }.project-state { display:inline; }
+.brand-row h1::after { content:" Project"; }
 .topbar p { margin: 2px 0 0; max-width: 240px; font-size: var(--font-2xs); }
 .topbar-actions .backend { display:none; }
 .topbar-actions > button { display:inline-block; }
@@ -2862,11 +2864,7 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .transport-position { gap: 6px; padding-right: 8px; border-right: 1px solid var(--line); }
 .transport-position strong { min-width: 88px; margin: 0; text-align: right; font-size: var(--font-lg); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .transport-position span { min-width: 72px; color: var(--text-primary); font-size: var(--font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.transport-options > button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; font-size: var(--font-sm); }
-.transport-options > button.active { color: var(--text-primary); border-color: var(--success); background: var(--surface-2); }
 .metronome-volume { width: 48px; margin-left: 2px; }
-.count-in-control { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: var(--font-2xs); white-space: nowrap; }
-.count-in-control select { padding: 2px 4px; font-size: var(--font-2xs); }
 .transport .tempo-control { border-left: 1px solid var(--line); padding-left: 10px; font-size: var(--font-2xs); white-space: nowrap; }
 .transport .tempo-control input { width: 56px; font-size: var(--font-xs); }
 .transport-actions > button { padding: 5px 9px; font-size: var(--font-2xs); white-space: nowrap; }
@@ -2929,7 +2927,6 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .session-activity .import-activity-header > div:first-child { display: flex; min-width: 0; gap: 6px; }
 .session-activity .import-activity-header span { min-width: 0; }
 .session-activity .recording-preview, .session-activity .recording-drop { flex-shrink: 0; }
-.project-state { display: inline-block; min-width: 72px; }
 
 .command-activity { display: flex; align-items: center; gap: 6px; }
 .session-notices { position: absolute; bottom: 100%; right: 12px; width: min(520px, calc(100vw - 24px)); max-height: 30vh; overflow-y: auto; z-index: 30; }

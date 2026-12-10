@@ -96,7 +96,7 @@ export function DspLoadStatus({ backend, playing, onBufferSettings }: {
   const showTimes = metrics && metrics.callback_p99_ns > 0;
   const tone = dspTone(percent, xruns ?? 0);
   return <div className={`dsp-load dsp-load-${tone}`} ref={root}>
-    <button type="button" ref={trigger} className="dsp-load-trigger" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
+    <button type="button" ref={trigger} className={`dsp-load-trigger${!playing && tone !== "danger" ? " dsp-load-idle" : ""}`} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
       DSP <span className="dsp-load-mini" aria-hidden="true"><i style={{ width: bar(percent ?? 0) }} /></span>
       <span className="dsp-load-value">{percent === null ? "—" : `${Math.round(percent)}%`}</span>
       {xruns !== null && <span className="dsp-load-xruns">· {t("loadV5.xrunShort", { count: xruns })}</span>}

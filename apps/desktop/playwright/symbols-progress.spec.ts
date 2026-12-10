@@ -27,20 +27,20 @@ test("symbols retain names and toggle semantics across transport and piano tools
     };
   });
   await page.goto("/");
-  await page.locator(".transport-options:not(.tempo-map-popover) summary").click();
   const metronome = page.getByRole("button", { name: "Toggle Metronome", exact: true });
   await expect(metronome.locator('[data-icon="metronome"]')).toBeVisible();
   await expect(metronome).toHaveAttribute("aria-pressed", "false");
   await runNativeMenuCommand(page, "view.settings");
   await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
-  // The toolbar now spans the window, so this popover is anchored above the
-  // track headers. Reopen it, then dismiss it like a user before using them.
-  const options = page.locator(".transport-options:not(.tempo-map-popover)");
-  await options.locator("summary").click();
-  await expect(options).toHaveAttribute("open", "");
+  // Metronome options live in its context menu; dismiss it like a user before
+  // using the track headers below it.
+  await metronome.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "Toggle Metronome", exact: true });
+  await expect(menu).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(options).not.toHaveAttribute("open", "");
+  await expect(menu).toBeHidden();
+  await expect(metronome).toBeFocused();
   await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
   const hitbox = (await page.locator('[data-clip-id="clip-Piano"]').first().boundingBox())!;
   await page.mouse.click(hitbox.x + 30, hitbox.y + 14);

@@ -32,7 +32,6 @@ import { Icon, type IconName } from "./components/Icon";
 import { createAnalysisStore } from "./analysisStore";
 import { AnalysisPanel } from "./components/AnalysisPanel";
 import { PartnerWorkCandidates } from "./components/PartnerWorkCandidates";
-import EffectParamSlider from "./components/EffectParamSlider";
 import { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
@@ -200,7 +199,9 @@ export function canUseAdjustRouting(plan: AiPlanStep[]): boolean {
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
-import { TransportOptions } from "./components/TransportOptions";
+import { MetronomeControl } from "./components/MetronomeControl";
+import { dispatchEditorZoom, type EditorZoomAction } from "./editorZoom";
+import { TimelineLaneToggles } from "./components/TimelineLaneToggles";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
@@ -1250,6 +1251,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, []);
 
   const timelineRef = useRef<TimelineRef | null>(null);
+  const paletteZoomFocus = useRef<Element | null>(null);
+  const zoomEditor = useCallback((action: EditorZoomAction, focus = document.activeElement) => {
+    dispatchEditorZoom(action, focus, fallback => {
+      if (fallback === "fit") timelineRef.current?.fit();
+      else timelineRef.current?.zoom(fallback === "in" ? 1 / 1.2 : 1.2);
+    });
+  }, []);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
   const { t, setLanguage } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
@@ -2520,17 +2528,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [transport]);
 
-  const updateMetronomeVolume = useCallback(async (volume: number): Promise<boolean> => {
-    if (!transport) return false;
-    try {
-      await invoke("set_metronome", { enabled: transport.metronome_enabled, volume });
-      return true;
-    } catch (error) {
-      dispatch({ type: "error", error: errorMessage(error) });
-      return false;
-    }
-  }, [transport]);
-
   const startExport = useCallback(async () => {
     if (isExporting || exportPreflight(exportConfig, transport).length > 0) return;
     let unlisten: (() => void) | undefined;
@@ -3024,14 +3021,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     });
   }, []);
   useEffect(
-    () => installTransportSpaceOwner(window, toggleTransportOnce, event => Boolean((event.target as HTMLElement | null)?.closest?.('[role="dialog"][aria-modal="true"]'))),
+    () => installTransportSpaceOwner(window, toggleTransportOnce, event => Boolean((event.target as HTMLElement | null)?.closest?.('[role="dialog"][aria-modal="true"], .metronome-menu'))),
     [toggleTransportOnce],
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target?.closest('[role="dialog"][aria-modal="true"]')) return;
+      if (target?.closest('[role="dialog"][aria-modal="true"], .metronome-menu')) return;
       const editing = Boolean(target?.closest("input:not([type='range']), textarea, select, [contenteditable]:not([contenteditable='false'])"));
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!editing && !event.isComposing && (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
@@ -3132,13 +3129,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (event.key === "+" || event.key === "=") {
         event.preventDefault();
-        timelineRef.current?.zoom(1 / 1.2);
+        zoomEditor("in");
         return;
       }
 
       if (event.key === "-") {
         event.preventDefault();
-        timelineRef.current?.zoom(1.2);
+        zoomEditor("out");
         return;
       }
 
@@ -3150,7 +3147,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (event.shiftKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
-        timelineRef.current?.fit();
+        zoomEditor("fit");
         return;
       }
 
@@ -3162,6 +3159,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        paletteZoomFocus.current = document.activeElement;
         setPaletteOpen((open) => !open);
         return;
       }
@@ -3180,7 +3178,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, invokeHistoryMove, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen]);
+  }, [controlTransport, run, invokeHistoryMove, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, selectedClipIds, duplicateTracks, toggleTracks, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen, setLibraryOpen, zoomEditor]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -4177,7 +4175,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("edit", "cmd.addMidiTrackAction", "instrument", () => void addMidiTrack()),
     ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
     paletteItem("view", "musicalTyping.title", "keyboard", () => setMusicalTypingOpen(open => !open), { shortcut: "⌘/Ctrl ⇧ K" }),
-    paletteItem("view", "shortcuts.fit", "expand", () => timelineRef.current?.fit(), { shortcut: shortcutHint("fit") }),
+    paletteItem("view", "timeline.zoomIn", "plus", () => zoomEditor("in", paletteZoomFocus.current), { shortcut: "+" }),
+    paletteItem("view", "timeline.zoomOut", "minus", () => zoomEditor("out", paletteZoomFocus.current), { shortcut: "−" }),
+    paletteItem("view", "shortcuts.fit", "expand", () => zoomEditor("fit", paletteZoomFocus.current), { shortcut: shortcutHint("fit") }),
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
@@ -4215,6 +4215,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "view.toggle_bottom_panel": () => setBottomOpen(open => !open),
     "view.partner": () => revealContextPanel("partner"),
     "view.settings": () => { void openSettings(); },
+    "view.zoom_in": () => zoomEditor("in"),
+    "view.zoom_out": () => zoomEditor("out"),
+    "view.zoom_fit": () => zoomEditor("fit"),
     "help.shortcuts": () => setShowShortcutsHelp(true),
   };
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
@@ -4243,7 +4246,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
   const savePending = ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred;
   const saveLabel = isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved");
-  const saveStatus = <span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${savePending ? " project-state-unsaved" : ""}`}>{saveLabel}</span>;
+  const saveStatusHelp = isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined;
 
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
@@ -4287,7 +4290,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><AppIcon /><h1>Float</h1>{saveStatus}</div>
+            <div className="brand-row"><AppIcon /><h1>Float</h1>{savePending && <span className="project-unsaved-dot" role="img" aria-label={t("topbar.unsaved")} title={t("topbar.unsaved")} />}</div>
           </div>
         </header>
 
@@ -4346,24 +4349,17 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
             <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
           </button>
-            <button
-              className={`transport-metronome${transport?.metronome_enabled ? " active" : ""}`}
-              disabled={ui.busy || isCaptureActive}
-              onClick={() => void toggleMetronome()}
-              aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
-            >
-              <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
-            </button>
+          <MetronomeControl enabled={transport?.metronome_enabled ?? false} disabled={ui.busy || isCaptureActive}
+            recording={ui.project.recording.recording} countInBars={ui.project.recording.count_in_bars}
+            onToggle={() => void toggleMetronome()}
+            onCountIn={countInBars => void run(() => invoke("arm_recording", {
+              track: ui.project?.recording.armed_track ?? null,
+              inputSource: ui.project?.recording.input_source ?? null,
+              countInBars,
+            }))} onSettings={() => void openSettings("audio")} />
         </nav>
         <div className="toolbar-actions">
           <div className="transport-group transport-actions">
-            <TransportOptions label={t("song.tools")}>
-              <div className="transport-options-popover">
-                <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
-                  value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
-                <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
-              </div>
-            </TransportOptions>
             <button
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}
@@ -4581,7 +4577,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               )}
             <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}${chordLaneOpen ? " has-chord-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
-                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{chordLaneOpen && <span className="track-chord-label">{t("chords.trackName")}</span>}{t("arrangement.tracksHeader")}</div>
+                <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{chordLaneOpen && <span className="track-chord-label">{t("chords.trackName")}</span>}<div className="track-ruler-controls"><span className="track-ruler-title">{t("arrangement.tracksHeader")}</span><TimelineLaneToggles tempoOpen={tempoMapOpen} chordOpen={chordLaneOpen} onToggleTempo={() => setTempoMapOpen(open => !open)} onToggleChord={() => setChordLaneOpen(open => !open)} /></div></div>
                 {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={tracks.findIndex(item => item.track_id === track.track_id) === tracks.length - 1}
                   groupMember={trackGroups.some(group => group.members.includes(track.track_id))}
@@ -4662,7 +4658,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </div>
               <Timeline
               trackColors={trackColors}
-              onToggleTempoLane={() => setTempoMapOpen(open => !open)}
               renderTempoLane={tempoMapOpen ? viewport => <TempoLane {...viewport} height={110} axisWidth={0} showHeader={false}
                 changes={ui.project?.tempo_changes ?? []}
                 meterSegments={ui.project?.meter_segments ?? []} t={t} busy={ui.busy}
@@ -4679,7 +4674,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }] })}
                 onDelete={id => applyBatch({ label: t("cmd.deleteTempoChange"),
                   commands: [{ kind: "delete_tempo_change", payload: { id } }] }, "ui", undefined, ui.project?.revision).then(() => {})} /> : undefined}
-              onToggleChordLane={() => setChordLaneOpen(open => !open)}
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
@@ -5194,7 +5188,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </button>}
         <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
         <DspLoadStatus key={ui.project.project_path} backend={backend} playing={isPlaying} onBufferSettings={() => void openSettings("audio")} />
-        <div className="status-save"><span className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
+        <div className="status-save"><span role="status" title={saveStatusHelp} className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5267,7 +5261,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
           </details>
         )}
-        <button className="status-commands" aria-keyshortcuts="Meta+K Control+K" onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}<span className="status-command-hint" aria-hidden="true" data-shortcut={navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"} /></button>
+        <button className="status-commands" aria-keyshortcuts="Meta+K Control+K" onClick={() => { paletteZoomFocus.current = document.activeElement; setPaletteOpen(true); }}>{t("statusbar.btnCommands")}<span className="status-command-hint" aria-hidden="true" data-shortcut={navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"} /></button>
       </footer>
       {paletteOpen && <CommandPalette
         commands={paletteCommands.map(({ group, ...item }) => ({

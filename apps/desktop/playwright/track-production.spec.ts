@@ -77,7 +77,7 @@ test("background plugin capture disables playback and recording until completion
   await expect(play).toBeDisabled();
   await expect(record).toBeDisabled();
   await expect(play).toHaveAttribute("aria-describedby", "transport-capture-status");
-  await expect(page.locator(".project-state")).toHaveText("Saving…");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Saving…");
   await page.locator("h1").click();
   await page.keyboard.press("Space");
   await page.keyboard.press("r");
@@ -195,9 +195,9 @@ test("saving refreshes Saved at the same revision without refetching drafts", as
     };
   });
   await page.goto("/");
-  await expect(page.locator(".project-state")).toHaveText("Unsaved");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Unsaved");
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toHaveText("Saved");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Saved");
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_save_draft_queries"))).toBe(0);
 });
 
@@ -281,7 +281,7 @@ test("same-revision capture status keeps the newest warning and preserves manual
   });
   await page.goto("/");
 
-  const status = page.locator(".project-state");
+  const status = page.locator('.status-save [role="status"]');
   const play = page.getByRole("button", { name: "Play", exact: true });
   await expect(status).toHaveText("Unsaved");
   const queriesBeforeFailure = Number(await page.evaluate(() =>
@@ -327,10 +327,10 @@ test("same-revision capture status keeps the newest warning and preserves manual
 test("a deferred vendor state capture remains visible after saving", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track("Voice")], has_unsaved_changes: true, plugin_state_capture_deferred: true });
   await page.goto("/");
-  await expect(page.locator(".project-state")).toHaveText("Plug-in save pending");
-  await expect(page.locator(".project-state")).toHaveAttribute("title", "Stop and save to capture plug-in state");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
+  await expect(page.locator('.status-save [role="status"]')).toHaveAttribute("title", "Stop and save to capture plug-in state");
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator(".project-state")).toHaveText("Plug-in save pending");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
 });
 
