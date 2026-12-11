@@ -32,6 +32,32 @@ pub enum WsolaQuality {
     High,
 }
 
+#[cfg(test)]
+thread_local! {
+    // Count completed work so tests distinguish early cancellation from a later polling phase.
+    static TEST_WSOLA_GRAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SINC_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A non-realtime pitch/stretch transform was cancelled before returning its PCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DspCancelled;
+
+impl std::fmt::Display for DspCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pitch/stretch processing cancelled")
+    }
+}
+
+impl std::error::Error for DspCancelled {}
+
+fn check_dsp_cancellation(is_cancelled: &mut impl FnMut() -> bool) -> Result<(), DspCancelled> {
+    if is_cancelled() {
+        return Err(DspCancelled);
+    }
+    Ok(())
+}
+
 /// Pitch-preserving time-stretches interleaved audio with WSOLA.
 ///
 /// `duration_factor` is the output/input frame ratio. All allocation and analysis happen in
@@ -42,19 +68,36 @@ pub fn wsola_stretch_interleaved(
     duration_factor: f64,
     quality: WsolaQuality,
 ) -> Vec<f32> {
+    wsola_stretch(input, channels, duration_factor, quality, &mut || false)
+        .expect("the cancellation predicate is always false")
+}
+
+fn wsola_stretch(
+    input: &[f32],
+    channels: usize,
+    duration_factor: f64,
+    quality: WsolaQuality,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<f32>, DspCancelled> {
     if channels == 0 || input.is_empty() || !duration_factor.is_finite() || duration_factor <= 0.0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let input_frames = input.len() / channels;
     if input_frames == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let output_frames = ((input_frames as f64 * duration_factor).round() as usize).max(1);
     if input_frames < 32 || (duration_factor - 1.0).abs() < 1.0e-9 {
         let mut output = vec![0.0; output_frames * channels];
         let copied = output.len().min(input_frames * channels);
-        output[..copied].copy_from_slice(&input[..copied]);
-        return output;
+        for (destination, source) in output[..copied]
+            .chunks_mut(16_384)
+            .zip(input[..copied].chunks(16_384))
+        {
+            check_dsp_cancellation(is_cancelled)?;
+            destination.copy_from_slice(source);
+        }
+        return Ok(output);
     }
 
     let requested_window = match quality {
@@ -72,10 +115,12 @@ pub fn wsola_stretch_interleaved(
     let mut output = vec![0.0_f32; output_frames * channels];
     let mut weights = vec![0.0_f32; output_frames];
 
+    check_dsp_cancellation(is_cancelled)?;
     add_wsola_grain(input, channels, 0, &mut output, &mut weights, 0, window);
     let mut output_position = synthesis_hop;
     let mut expected_input = analysis_hop;
     while output_position < output_frames {
+        check_dsp_cancellation(is_cancelled)?;
         let maximum_start = input_frames.saturating_sub(window);
         let expected = (expected_input.round() as usize).min(maximum_start);
         let candidate = best_wsola_candidate(
@@ -105,13 +150,16 @@ pub fn wsola_stretch_interleaved(
     }
 
     for (frame, weight) in weights.into_iter().enumerate() {
+        if frame.is_multiple_of(1_024) {
+            check_dsp_cancellation(is_cancelled)?;
+        }
         if weight > f32::EPSILON {
             for channel in 0..channels {
                 output[frame * channels + channel] /= weight;
             }
         }
     }
-    output
+    Ok(output)
 }
 
 /// Pitch-shifts interleaved audio while preserving its frame count.
@@ -139,39 +187,78 @@ pub fn pitch_shift_and_stretch_interleaved(
     duration_factor: f64,
     quality: WsolaQuality,
 ) -> Vec<f32> {
+    pitch_shift_and_stretch_interleaved_cancellable(
+        input,
+        channels,
+        semitones,
+        duration_factor,
+        quality,
+        || false,
+    )
+    .expect("the cancellation predicate is always false")
+}
+
+/// Runs the same non-realtime transform, polling `is_cancelled` before and during processing.
+///
+/// Returns [`DspCancelled`] as soon as a checkpoint observes `true`, discarding any partial PCM.
+/// The callback should return quickly, for example by reading an atomic flag. With an unset flag,
+/// the output is identical to [`pitch_shift_and_stretch_interleaved`].
+pub fn pitch_shift_and_stretch_interleaved_cancellable(
+    input: &[f32],
+    channels: usize,
+    semitones: f64,
+    duration_factor: f64,
+    quality: WsolaQuality,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<Vec<f32>, DspCancelled> {
+    check_dsp_cancellation(&mut is_cancelled)?;
     if channels == 0 || input.is_empty() || !semitones.is_finite() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if !duration_factor.is_finite() || duration_factor <= 0.0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let ratio = 2.0_f64.powf(semitones / 12.0);
     let input_frames = input.len() / channels;
     if input_frames == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let target_frames = ((input_frames as f64 * duration_factor).round() as usize).max(1);
-    if semitones.abs() < 1.0e-9 {
-        return wsola_stretch_interleaved(input, channels, duration_factor, quality);
-    }
-    let pitched_frames = ((input_frames as f64 / ratio).round() as usize).max(1);
-    let resampled = sinc_resample_interleaved(input, channels, pitched_frames);
-    let stretched = wsola_stretch_interleaved(
-        &resampled,
-        channels,
-        target_frames as f64 / pitched_frames as f64,
-        quality,
-    );
-    resize_interleaved(stretched, channels, target_frames)
+    let output = if semitones.abs() < 1.0e-9 {
+        wsola_stretch(input, channels, duration_factor, quality, &mut is_cancelled)?
+    } else {
+        let pitched_frames = ((input_frames as f64 / ratio).round() as usize).max(1);
+        let resampled =
+            sinc_resample_interleaved(input, channels, pitched_frames, &mut is_cancelled)?;
+        check_dsp_cancellation(&mut is_cancelled)?;
+        let stretched = wsola_stretch(
+            &resampled,
+            channels,
+            target_frames as f64 / pitched_frames as f64,
+            quality,
+            &mut is_cancelled,
+        )?;
+        resize_interleaved(stretched, channels, target_frames)
+    };
+    check_dsp_cancellation(&mut is_cancelled)?;
+    Ok(output)
 }
 
-fn sinc_resample_interleaved(input: &[f32], channels: usize, output_frames: usize) -> Vec<f32> {
+fn sinc_resample_interleaved(
+    input: &[f32],
+    channels: usize,
+    output_frames: usize,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<f32>, DspCancelled> {
     const HALF_TAPS: i64 = 16;
     let input_frames = input.len() / channels;
     let scale = input_frames as f64 / output_frames as f64;
     let cutoff = (1.0 / scale).min(1.0);
     let mut output = vec![0.0; output_frames.saturating_mul(channels)];
     for output_frame in 0..output_frames {
+        if output_frame.is_multiple_of(128) {
+            check_dsp_cancellation(is_cancelled)?;
+        }
         let position = (output_frame as f64 + 0.5) * scale - 0.5;
         let center = position.floor() as i64;
         let mut weight_sum = 0.0_f64;
@@ -200,8 +287,12 @@ fn sinc_resample_interleaved(input: &[f32], channels: usize, output_frames: usiz
                 output[output_frame * channels + channel] /= weight_sum as f32;
             }
         }
+        #[cfg(test)]
+        if (output_frame + 1).is_multiple_of(128) {
+            TEST_SINC_BLOCKS.with(|blocks| blocks.set(blocks.get() + 1));
+        }
     }
-    output
+    Ok(output)
 }
 
 fn resize_interleaved(mut samples: Vec<f32>, channels: usize, frames: usize) -> Vec<f32> {
@@ -322,6 +413,8 @@ fn add_wsola_grain(
                 input[(input_position + offset) * channels + channel] * weight;
         }
     }
+    #[cfg(test)]
+    TEST_WSOLA_GRAINS.with(|grains| grains.set(grains.get() + 1));
 }
 
 /// Human- and machine-readable metadata for one DSP parameter.
@@ -5221,6 +5314,115 @@ mod tests {
                 end_frame: 4_803
             }
         );
+    }
+
+    #[test]
+    fn pitch_stretch_rejects_cancellation_before_starting() {
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            pitch_shift_and_stretch_interleaved_cancellable(
+                &[0.25; 64],
+                1,
+                12.0,
+                1.5,
+                WsolaQuality::High,
+                || cancelled.load(Ordering::Acquire),
+            ),
+            Err(DspCancelled),
+        );
+    }
+
+    #[test]
+    fn pitch_stretch_cancels_before_sinc_finishes() {
+        let (sinc_blocks, grains) = pitch_stretch_cancel_after_five_polls(12.0);
+        assert!(
+            (1..=5).contains(&sinc_blocks),
+            "processed {sinc_blocks} sinc blocks"
+        );
+        assert_eq!(grains, 0, "cancelled sinc must not reach WSOLA");
+    }
+
+    #[test]
+    fn pitch_stretch_cancels_before_wsola_grains_finish() {
+        let (sinc_blocks, grains) = pitch_stretch_cancel_after_five_polls(0.0);
+        assert_eq!(sinc_blocks, 0, "stretch-only input skips sinc");
+        assert!((1..=5).contains(&grains), "processed {grains} WSOLA grains");
+    }
+
+    fn pitch_stretch_cancel_after_five_polls(semitones: f64) -> (usize, usize) {
+        const FRAMES: usize = 48_000 * 30;
+        const STOP_AT_POLL: usize = 5;
+        let pcm: Vec<f32> = (0..FRAMES)
+            .map(|frame| (frame % 127) as f32 / 127.0 - 0.5)
+            .collect();
+        TEST_SINC_BLOCKS.with(|blocks| blocks.set(0));
+        TEST_WSOLA_GRAINS.with(|grains| grains.set(0));
+        // Synchronize the stop request with processing instead of sleeping.
+        let cancelled = AtomicBool::new(false);
+        let mut polls = 0;
+        let result = std::thread::scope(|scope| {
+            let (request, ready) = std::sync::mpsc::channel();
+            let (confirm, confirmed) = std::sync::mpsc::channel();
+            let flag = &cancelled;
+            let worker = scope.spawn(move || {
+                if ready.recv().is_ok() {
+                    flag.store(true, Ordering::Release);
+                    confirm.send(()).unwrap();
+                }
+            });
+            let result = pitch_shift_and_stretch_interleaved_cancellable(
+                &pcm,
+                1,
+                semitones,
+                1.5,
+                WsolaQuality::High,
+                || {
+                    polls += 1;
+                    if polls == STOP_AT_POLL {
+                        request.send(()).unwrap();
+                        confirmed.recv().unwrap();
+                    }
+                    cancelled.load(Ordering::Acquire)
+                },
+            );
+            drop(request);
+            worker.join().unwrap();
+            result
+        });
+        assert_eq!(polls, STOP_AT_POLL, "pitch={semitones}");
+        assert!(matches!(result, Err(DspCancelled)), "pitch={semitones}");
+        (
+            TEST_SINC_BLOCKS.with(|n| n.get()),
+            TEST_WSOLA_GRAINS.with(|n| n.get()),
+        )
+    }
+
+    #[test]
+    fn pitch_stretch_unset_cancellation_preserves_sample_bits() {
+        let pcm: Vec<f32> = (0..16_384)
+            .map(|sample| (sample % 251) as f32 / 251.0 - 0.5)
+            .collect();
+        for quality in [WsolaQuality::Realtime, WsolaQuality::High] {
+            for (semitones, factor) in [(0.0, 1.0), (0.0, 0.75), (12.0, 0.5), (-7.0, 1.25)] {
+                let expected =
+                    pitch_shift_and_stretch_interleaved(&pcm, 2, semitones, factor, quality);
+                let actual = pitch_shift_and_stretch_interleaved_cancellable(
+                    &pcm,
+                    2,
+                    semitones,
+                    factor,
+                    quality,
+                    || false,
+                )
+                .unwrap();
+                assert!(
+                    actual
+                        .iter()
+                        .map(|s| s.to_bits())
+                        .eq(expected.iter().map(|s| s.to_bits()))
+                );
+            }
+        }
     }
 
     #[test]
