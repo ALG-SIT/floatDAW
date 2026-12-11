@@ -152,3 +152,4 @@
 | [Phase 3 実機確認チェックリスト](phase3_hardware_signoff_checklist.md) | `phase3_hardware_signoff_checklist.md` |
 | [共通Production Skills/APIの開発検証（検証日 2026-10-08）](shared-production-skills-2026-10-08.md) | `shared-production-skills-2026-10-08.md` |
 | [AIパートナーのハーネスの作り直し（検証日 2026-10-11）](partner-harness-2026-10-11.md) | `partner-harness-2026-10-11.md` |
+| [音色の試聴音が音の途中で無音になる不具合（検証日 2026-12-11）](2026-12-11-sound-probe-offline.md) | `2026-12-11-sound-probe-offline.md` |

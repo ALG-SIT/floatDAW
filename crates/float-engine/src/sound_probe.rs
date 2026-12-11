@@ -4,14 +4,17 @@ use float_core::{PluginBackendKind, PluginId, SampleTime, TICKS_PER_QUARTER, Tem
 use float_plugin_sandbox::{
     PluginStateRestoreOutcome, SandboxBusBuffer, SandboxBusRole, SandboxGainChain,
     SandboxNoteEvent, SandboxOfflineBlockOutcome, SandboxPrepareOptions, SandboxTransportInfo,
-    TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
+    TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID, Vst3ProcessMode,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Identity of the reproducible dry audition phrase.
-pub const PLUGIN_SOUND_PROBE_VERSION: &str = "dry-multiregister-v1";
+/// Identity of the reproducible dry audition phrase and how it is rendered.
+///
+/// `-offline` marks that the child runs in the backend's offline mode, so
+/// disk-streaming samplers finish reading samples before returning a block.
+pub const PLUGIN_SOUND_PROBE_VERSION: &str = "dry-multiregister-v1-offline";
 /// Audition sample rate; unrelated to the open project's device rate.
 pub const PLUGIN_SOUND_PROBE_RATE: u32 = 48_000;
 const BLOCK: usize = 256;
@@ -38,6 +41,18 @@ pub struct PluginSoundProbeAudio {
     pub notes: Vec<PluginSoundProbeNote>,
     /// Whether the isolated child completed graceful teardown.
     pub graceful_shutdown: bool,
+    /// Offline mode the child confirmed: `Some(false)` means an AU refused
+    /// `OfflineRender` and rendered in real-time mode; `None` is unconfirmed.
+    pub offline_rendering: Option<bool>,
+}
+
+/// `conditions.processing_mode` for an audition whose child reported
+/// `offline_rendering`. Only a confirmed offline child is `offline-stepped`.
+pub fn plugin_sound_probe_processing_mode(offline_rendering: Option<bool>) -> &'static str {
+    match offline_rendering {
+        Some(true) => "offline-stepped",
+        Some(false) | None => "realtime-stepped-fallback",
+    }
 }
 
 /// A bounded audition failure; no live project state is changed.
@@ -80,6 +95,23 @@ pub fn plugin_sound_probe_notes() -> Vec<PluginSoundProbeNote> {
     notes
 }
 
+/// Child preparation for the audition.
+///
+/// The phrase is rendered faster than real time. In real-time mode a
+/// disk-streaming sampler (Kontakt, BBC Symphony Orchestra) reads samples only
+/// when a note plays and outputs digital silence when the read is late, so a
+/// cold page cache cut notes in the middle. Offline mode lets the plug-in block
+/// until its samples are read, as file export already does.
+fn probe_prepare_options() -> SandboxPrepareOptions {
+    SandboxPrepareOptions {
+        sample_rate: f64::from(PLUGIN_SOUND_PROBE_RATE),
+        max_block_frames: BLOCK,
+        vst3_process_mode: Vst3ProcessMode::Offline,
+        offline_rendering: true,
+        ..Default::default()
+    }
+}
+
 /// Restores and renders a captured state in another child, never in the live graph.
 ///
 /// Call only on a non-RT worker. Warmup is paced in real time for five seconds;
@@ -96,11 +128,7 @@ pub fn render_plugin_sound_probe(
     if state.is_empty() {
         return Err(PluginSoundProbeError::StateRestore);
     }
-    let options = SandboxPrepareOptions {
-        sample_rate: f64::from(PLUGIN_SOUND_PROBE_RATE),
-        max_block_frames: BLOCK,
-        ..Default::default()
-    };
+    let options = probe_prepare_options();
     let chain = match plugin.backend {
         PluginBackendKind::Vst3 => {
             let target = float_plugin::resolve_vst3_target(&plugin.id)
@@ -227,17 +255,80 @@ pub fn render_plugin_sound_probe(
         return Err(PluginSoundProbeError::Processing);
     }
     samples.truncate(total * 2);
+    let offline_rendering = chain.offline_rendering_enabled();
     let graceful_shutdown = chain.shutdown_child_with_status();
     Ok(PluginSoundProbeAudio {
         samples,
         notes,
         graceful_shutdown,
+        offline_rendering,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Renders a saved plug-in state with the audition and writes raw
+    /// interleaved little-endian f32 samples, for checks against real plug-ins:
+    /// `FLOAT_PROBE_PLUGIN=au:aumu:NiK8:-NI- FLOAT_PROBE_STATE=<state.bin>
+    /// FLOAT_PROBE_OUT=<file.f32>`. VST3 IDs may be a bundle path.
+    #[test]
+    #[ignore = "needs an installed plug-in and a saved state"]
+    fn render_saved_state_with_real_plugin() {
+        let plugin = std::env::var("FLOAT_PROBE_PLUGIN").expect("FLOAT_PROBE_PLUGIN");
+        let (backend, id) = match plugin.split_once(':').expect("backend:id") {
+            ("au", id) => (PluginBackendKind::Au, id),
+            ("vst3", id) => (PluginBackendKind::Vst3, id),
+            _ => panic!("FLOAT_PROBE_PLUGIN must start with au: or vst3:"),
+        };
+        let plugin = PluginId {
+            backend,
+            id: id.to_owned(),
+        };
+        let state = std::fs::read(std::env::var("FLOAT_PROBE_STATE").expect("FLOAT_PROBE_STATE"))
+            .expect("state");
+        let started = Instant::now();
+        let audio = render_plugin_sound_probe(&plugin, &state, &AtomicBool::new(false))
+            .expect("probe render");
+        let bytes: Vec<u8> = audio.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(
+            std::env::var("FLOAT_PROBE_OUT").expect("FLOAT_PROBE_OUT"),
+            bytes,
+        )
+        .expect("write");
+        println!(
+            "PROBE ok seconds={:.1} graceful={} processing_mode={}",
+            started.elapsed().as_secs_f64(),
+            audio.graceful_shutdown,
+            plugin_sound_probe_processing_mode(audio.offline_rendering)
+        );
+    }
+
+    #[test]
+    fn audition_prepare_options_request_offline_mode() {
+        let options = probe_prepare_options();
+        assert_eq!(options.vst3_process_mode, Vst3ProcessMode::Offline);
+        assert!(options.offline_rendering);
+        assert_eq!(options.max_block_frames, BLOCK);
+        assert_eq!(options.sample_rate, f64::from(PLUGIN_SOUND_PROBE_RATE));
+    }
+
+    #[test]
+    fn processing_mode_reports_offline_only_when_the_child_confirmed_it() {
+        assert_eq!(
+            plugin_sound_probe_processing_mode(Some(true)),
+            "offline-stepped"
+        );
+        assert_eq!(
+            plugin_sound_probe_processing_mode(Some(false)),
+            "realtime-stepped-fallback"
+        );
+        assert_eq!(
+            plugin_sound_probe_processing_mode(None),
+            "realtime-stepped-fallback"
+        );
+    }
 
     #[test]
     fn phrase_covers_registers_velocities_and_a_release_tail() {
