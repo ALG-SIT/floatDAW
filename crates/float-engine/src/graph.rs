@@ -1414,6 +1414,60 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Lets a test observe cold clip precomputation running on a thread it does not own.
+///
+/// Export renders on its own thread, which a thread-local probe cannot reach. Observers are
+/// keyed by the address of the cancellation flag, so tests running in parallel in this process
+/// never see each other's precomputation.
+#[cfg(test)]
+pub(crate) mod precompile_poll_observers {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    type Observer = Arc<dyn Fn() + Send + Sync>;
+
+    static OBSERVERS: Mutex<Vec<(usize, Observer)>> = Mutex::new(Vec::new());
+
+    /// Removes its observer when dropped.
+    pub(crate) struct Registration(usize);
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            OBSERVERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(key, _)| *key != self.0);
+        }
+    }
+
+    /// Calls `observer` at every cancellation poll of a precomputation bound to `flag`.
+    pub(crate) fn observe(
+        flag: &Arc<AtomicBool>,
+        observer: impl Fn() + Send + Sync + 'static,
+    ) -> Registration {
+        let key = Arc::as_ptr(flag) as usize;
+        OBSERVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((key, Arc::new(observer)));
+        Registration(key)
+    }
+
+    pub(super) fn notify(flag: &Arc<AtomicBool>) {
+        let key = Arc::as_ptr(flag) as usize;
+        // Run the observer after releasing the registry; it may wait for the test thread.
+        let observer = OBSERVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, observer)| Arc::clone(observer));
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+}
+
 #[cfg(test)]
 mod precompile_cache_tests {
     use super::*;
@@ -2000,6 +2054,25 @@ impl GraphCompiler {
         self.vst3_process_mode = float_plugin_sandbox::Vst3ProcessMode::Offline;
         self.offline_rendering = true;
         self
+    }
+
+    /// Empties the precompute cache shared by every clone of this compiler.
+    #[cfg(test)]
+    pub(crate) fn clear_precompile_cache_for_test(&self) {
+        *self
+            .precompile_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PrecompileCache::default();
+    }
+
+    /// Whether any transformed clip is held in the shared precompute cache.
+    #[cfg(test)]
+    pub(crate) fn precompile_cache_is_empty_for_test(&self) -> bool {
+        self.precompile_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values
+            .is_empty()
     }
 
     /// Bind cancellation to this private offline compiler clone, not the live compiler.
@@ -3484,6 +3557,8 @@ impl GraphCompiler {
                                                     probe();
                                                 }
                                             });
+                                            #[cfg(test)]
+                                            precompile_poll_observers::notify(cancelled);
                                             cancelled.load(Ordering::Acquire)
                                         },
                                     )

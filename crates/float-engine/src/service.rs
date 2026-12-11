@@ -6749,6 +6749,10 @@ pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyConte
 mod export_boundary_tests;
 
 #[cfg(test)]
+#[path = "service/export_precompute_cancel_tests.rs"]
+mod export_precompute_cancel_tests;
+
+#[cfg(test)]
 mod export_artifact_provenance_tests {
     use super::*;
 
