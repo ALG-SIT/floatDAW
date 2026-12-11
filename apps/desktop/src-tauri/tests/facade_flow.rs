@@ -1310,3 +1310,68 @@ fn apply_batch_entry_uses_the_shared_api_batch_budget() {
     facade.redo(false).unwrap();
     assert_eq!(service.snapshot().unwrap().project(), applied.project());
 }
+
+/// The destructive-approval retry (`confirm_destructive`) shares the `apply_batch` budget.
+///
+/// Since ADR-0132 every `Command` is reversible, so only retiring a live external plug-in whose
+/// state cannot be captured makes an edit need confirmation; this headless fixture has no live
+/// external instance. The retry therefore must get past the batch-size check and stop at the
+/// confirmation-target check (`NotDestructive`), whether or not the user confirmed, and a batch
+/// above the shared limit must fail on size. Neither may commit or record history.
+#[test]
+fn destructive_confirmation_retry_uses_the_shared_api_batch_budget() {
+    let (_fixture, _temp, service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add MIDI track",
+            vec![Command::AddTrack(AddTrack {
+                id: track,
+                kind: TrackKind::Midi,
+                name: "Notes".to_owned(),
+            })],
+        ))
+        .unwrap();
+    let clip = ClipId::from_uuid(Uuid::new_v4());
+    facade.create_midi_clip(track, clip, 0, 4).unwrap();
+
+    let assert_unchanged = |before: &float_engine::EngineSnapshot| {
+        let after = service.snapshot().unwrap();
+        assert_eq!(after.project(), before.project());
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.history().len(), before.history().len());
+    };
+
+    for count in [65, 4096] {
+        for confirmed in [false, true] {
+            let before = service.snapshot().unwrap();
+            let result = facade.apply_confirmed_destructive_with_metadata(
+                single_note_batch(clip, "Large approval retry", count),
+                confirmed,
+                float_core::ActionSource::Ui,
+                None,
+                before.revision().get(),
+            );
+            assert!(
+                matches!(result, Err(float_desktop::DesktopError::NotDestructive)),
+                "{count} commands, confirmed={confirmed}: {result:?}"
+            );
+            assert_unchanged(&before);
+        }
+    }
+
+    let before = service.snapshot().unwrap();
+    let rejected = facade
+        .apply_confirmed_destructive(
+            single_note_batch(clip, "Too many notes", 4097),
+            true,
+            before.revision().get(),
+        )
+        .unwrap_err();
+    let rendered = format!("{rejected:?}");
+    assert!(
+        rendered.contains("BatchTooLarge") && rendered.contains("maximum: 4096"),
+        "{rendered}"
+    );
+    assert_unchanged(&before);
+}
