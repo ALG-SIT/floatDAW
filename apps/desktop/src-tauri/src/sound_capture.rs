@@ -798,7 +798,7 @@ fn capture_input(
             version: float_engine::PLUGIN_SOUND_PROBE_VERSION.to_owned(),
             conditions: json!({"sample_rate":48000,"channels":2,"block_frames":256,
                 "tempo_bpm":120,"duration_seconds":12,"warmup_seconds":5,
-                "processing_mode":"realtime-stepped","signal":"dry-main-output",
+                "processing_mode":"offline-stepped","signal":"dry-main-output",
                 "notes":float_engine::plugin_sound_probe_notes(),"seed":"vendor-controlled"}),
             status: "needs_probe".to_owned(),
             error_class: None,
