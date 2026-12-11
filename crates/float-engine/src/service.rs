@@ -4983,10 +4983,11 @@ impl EngineService {
             )?;
         }
         let media = self.media.clone();
-        let compiler = self.compiler.clone();
+        let mut compiler = self.compiler.clone();
         let next_generation = self.next_generation;
         let export_active = Arc::clone(&self.export_active);
         let export_cancel = Arc::clone(&self.export_cancel);
+        compiler.set_offline_cancellation(Arc::clone(&export_cancel));
         let offline_graph = Arc::clone(&self.offline_graph);
         let strict_override = strict_override.clone();
 
@@ -5402,7 +5403,15 @@ impl EngineService {
                     artifact: Some(completed_artifact),
                 })
             })();
-            let result = result.map_err(|error| publication.rollback_after_failure(error));
+            let result = result.map_err(|error| {
+                let error = match error {
+                    EngineServiceError::Graph(GraphCompileError::OfflineCancelled) => {
+                        EngineServiceError::ExportCancelled
+                    }
+                    other => other,
+                };
+                publication.rollback_after_failure(error)
+            });
             // Normal cleanup, or deliberate recovery retention, must settle
             // before a terminal callback lets callers inspect outputs or restart.
             drop(publication);

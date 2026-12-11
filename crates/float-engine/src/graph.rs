@@ -1408,8 +1408,181 @@ impl PrecompileCache {
 }
 
 #[cfg(test)]
+thread_local! {
+    // Only the test thread driving a cold, cancellable clip precompile installs a probe.
+    static PRECOMPILE_DSP_POLL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod precompile_cache_tests {
     use super::*;
+
+    #[test]
+    fn cancelled_offline_clip_precompile_is_not_cached_and_releases_analysis_slot() {
+        use crate::{
+            EngineService, EngineServiceError, EngineServiceThread, EngineServiceThreadError,
+        };
+        use float_core::{
+            AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
+            CommandBus, MediaAsset, MediaStorageMode, MixerState, ProjectId, ProjectMeta, TempoMap,
+            TimeSignature, Track, TrackKind, TrackMixState,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+
+        const SAMPLE_RATE: u32 = 8_000;
+        const SOURCE_FRAMES: i64 = 30 * SAMPLE_RATE as i64;
+        const RENDER_FRAMES: u64 = 512;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(1));
+        let mut audio = AudioClipContent::new(
+            media_id,
+            SampleTime::ZERO,
+            SOURCE_FRAMES,
+            StretchMode::Rate(1.5),
+        )
+        .unwrap();
+        audio.pitch_semitones = 12.0;
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(2)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(SOURCE_FRAMES * 3 / 2).unwrap(),
+            ClipContent::Audio(audio),
+            ClipFades::default(),
+            float_core::Db::UNITY,
+        )
+        .unwrap();
+        let track = Track::with_clips(
+            TrackId::from_uuid(uuid::Uuid::from_u128(3)),
+            TrackKind::Audio,
+            "Cold precompile",
+            vec![clip],
+            TrackMixState::default(),
+        );
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(4)),
+            SAMPLE_RATE,
+            TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let pool = vec![MediaAsset::new(
+            media_id,
+            None,
+            "media/proxy/source.wav",
+            "fixture",
+            MediaStorageMode::ProxyOnlyRecovered,
+        )];
+        let project = Project::new(
+            meta.clone(),
+            vec![track],
+            MixerState::default(),
+            pool.clone(),
+        )
+        .unwrap();
+        // The live graph has no clips, so its shared precompile cache starts cold.
+        let empty = Project::new(meta, vec![], MixerState::default(), pool).unwrap();
+        let pcm: Arc<[f32]> = (0..SOURCE_FRAMES)
+            .map(|frame| (frame % 127) as f32 / 127.0 - 0.5)
+            .collect::<Vec<_>>()
+            .into();
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new(pcm, 1, SAMPLE_RATE).unwrap(),
+        )]);
+        let spawn = || {
+            let service =
+                EngineService::new(CommandBus::new(empty.clone()), media.clone(), 16).unwrap();
+            EngineServiceThread::spawn(service).unwrap()
+        };
+        let (service, _rt) = spawn();
+        let (_, renderer) = service.offline_snapshot().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let renderer = renderer.with_cancellation(Arc::clone(&flag));
+        assert!(matches!(
+            service.offline_snapshot(),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::OfflineRenderBusy
+            ))
+        ));
+
+        let (request, ready) = mpsc::channel();
+        let (confirm, confirmed) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            if ready.recv().is_ok() {
+                flag.store(true, Ordering::Release);
+                confirm.send(()).unwrap();
+            }
+        });
+        let polls = Rc::new(Cell::new(0));
+        PRECOMPILE_DSP_POLL.with(|probe| {
+            let polls = Rc::clone(&polls);
+            *probe.borrow_mut() = Some(Box::new(move || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 5 {
+                    request.send(()).unwrap();
+                    confirmed.recv().unwrap();
+                }
+            }));
+        });
+        let cancelled = renderer.render_project_target(&project, 0, RENDER_FRAMES, None);
+        PRECOMPILE_DSP_POLL.with(|probe| {
+            probe.take();
+        });
+        worker.join().unwrap();
+        assert!(
+            matches!(
+                cancelled,
+                Err(EngineServiceError::Graph(
+                    GraphCompileError::OfflineCancelled
+                ))
+            ),
+            "cold clip render did not stop during precompile"
+        );
+        assert_eq!(
+            polls.get(),
+            5,
+            "DSP must stop at the first poll observing cancellation"
+        );
+        drop(renderer);
+
+        // A new slot and another DSP invocation prove the cancelled clip never entered the cache.
+        let (_, retry) = service.offline_snapshot().unwrap();
+        let retry = retry.with_cancellation(Arc::new(AtomicBool::new(false)));
+        let retried_precompile = Rc::new(Cell::new(false));
+        PRECOMPILE_DSP_POLL.with(|probe| {
+            let observed = Rc::clone(&retried_precompile);
+            *probe.borrow_mut() = Some(Box::new(move || observed.set(true)));
+        });
+        let actual = retry.render_project_target(&project, 0, RENDER_FRAMES, None);
+        PRECOMPILE_DSP_POLL.with(|probe| {
+            probe.take();
+        });
+        let actual = actual.unwrap();
+        assert!(
+            retried_precompile.get(),
+            "cancelled clip must miss the cache again"
+        );
+
+        let (fresh, _fresh_rt) = spawn();
+        let (_, uninterruptible) = fresh.offline_snapshot().unwrap();
+        let expected = uninterruptible
+            .render_project_target(&project, 0, RENDER_FRAMES, None)
+            .unwrap();
+        assert_eq!(actual.samples.len(), RENDER_FRAMES as usize * 2);
+        assert!(actual.samples.iter().any(|sample| sample.abs() > 0.01));
+        assert!(
+            actual
+                .samples
+                .iter()
+                .map(|s| s.to_bits())
+                .eq(expected.samples.iter().map(|s| s.to_bits()))
+        );
+    }
 
     fn key(identity: u8) -> PrecompileKey {
         PrecompileKey {
@@ -3280,7 +3453,13 @@ impl GraphCompiler {
                                     Vec::with_capacity(source_len.saturating_mul(channels));
                                 // Compilation is off the audio thread; mapped reads are safe here.
                                 let mapped_samples = buffer.samples();
-                                for frame in source_start..source_start.saturating_add(source_len) {
+                                for (offset, frame) in (source_start
+                                    ..source_start.saturating_add(source_len))
+                                    .enumerate()
+                                {
+                                    if offset.is_multiple_of(4_096) {
+                                        self.check_offline_cancellation()?;
+                                    }
                                     let sample_start = frame.saturating_mul(channels);
                                     for channel in 0..channels {
                                         source.push(
@@ -3291,14 +3470,36 @@ impl GraphCompiler {
                                         );
                                     }
                                 }
-                                let rendered =
-                                    Arc::new(float_dsp::pitch_shift_and_stretch_interleaved(
+                                let rendered = if let Some(cancelled) = &self.offline_cancelled {
+                                    float_dsp::pitch_shift_and_stretch_interleaved_cancellable(
                                         &source,
                                         channels,
                                         audio.pitch_semitones,
                                         factor,
                                         float_dsp::WsolaQuality::High,
-                                    ));
+                                        || {
+                                            #[cfg(test)]
+                                            PRECOMPILE_DSP_POLL.with(|probe| {
+                                                if let Some(probe) = probe.borrow_mut().as_mut() {
+                                                    probe();
+                                                }
+                                            });
+                                            cancelled.load(Ordering::Acquire)
+                                        },
+                                    )
+                                    .map_err(|_| GraphCompileError::OfflineCancelled)?
+                                } else {
+                                    float_dsp::pitch_shift_and_stretch_interleaved(
+                                        &source,
+                                        channels,
+                                        audio.pitch_semitones,
+                                        factor,
+                                        float_dsp::WsolaQuality::High,
+                                    )
+                                };
+                                let rendered = Arc::new(rendered);
+                                // Only a fully transformed clip reaches this point; a cancelled
+                                // transform returned above and left the cache untouched.
                                 if let Ok(mut cache) = self.precompile_cache.lock() {
                                     cache.insert(key, Arc::clone(&rendered));
                                 }
