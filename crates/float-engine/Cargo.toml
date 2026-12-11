@@ -7,6 +7,8 @@ license.workspace = true
 
 [features]
 test-builtin-state-observation = ["float-plugin/test-builtin-state-observation"]
+# Lets desktop unit tests observe offline render admission; never enabled by default.
+test-offline-render-admission = []
 # Non-default integration-test admission instrumentation.
 test-activation-publisher = ["float-plugin-sandbox/test-activation-publisher"]
 default = []

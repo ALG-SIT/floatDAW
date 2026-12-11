@@ -865,39 +865,42 @@ fn vision_partner_stop_releases_the_analysis_slot_during_a_render() {
         matches!(error, crate::facade::DesktopError::Tool(error)
             if error.details().get("reason") == Some(&json!("offline render is busy; retry later")))
     };
+    let admitted = booted
+        .runtime
+        .service()
+        .observe_next_offline_render_admission()
+        .unwrap();
     let (observed_busy, released, result) = std::thread::scope(|scope| {
         let run_cancel = cancellation.clone();
         let worker = scope
             .spawn(|| run_scripted(facade, &provider, "Show the arrangement", None, run_cancel));
-        let wait_for = |expected_busy| {
-            let until = std::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let busy = match probe() {
-                    Ok(_) => false,
-                    Err(error) if is_busy(&error) => true,
-                    Err(error) => panic!("unexpected probe error: {error:?}"),
-                };
-                if busy == expected_busy || std::time::Instant::now() >= until {
-                    break busy == expected_busy;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        // Each probe briefly takes the analysis slot itself, and a render that
-        // starts during a probe is refused as busy. Probe only after the model
-        // has requested the render and the render has had time to take the slot.
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while provider.requests.lock().unwrap().len() < 2 {
-            assert!(
-                std::time::Instant::now() < until,
-                "render was not requested"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        let observed_busy = wait_for(true);
+        // A probe can take the same slot. Wait for the real render to acquire
+        // it before issuing any probes that could race with admission.
+        admitted
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| {
+                cancellation.cancel();
+                panic!("render did not acquire the analysis slot: {error}");
+            });
+        let before_stop = probe();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
         cancellation.cancel();
-        let released = wait_for(false);
+        let observed_busy = match before_stop {
+            Ok(_) => false,
+            Err(error) if is_busy(&error) => true,
+            Err(error) => panic!("unexpected probe error: {error:?}"),
+        };
+        let released = loop {
+            if std::time::Instant::now() >= until {
+                break false;
+            }
+            match probe() {
+                Ok(_) => break std::time::Instant::now() <= until,
+                Err(error) if is_busy(&error) => {}
+                Err(error) => panic!("unexpected probe error: {error:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         (observed_busy, released, worker.join().unwrap())
     });
     assert!(

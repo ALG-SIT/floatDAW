@@ -275,6 +275,8 @@ async function runDaemon(headed, floatuiStatePath, mockMode, viteUrl) {
   // the WebGL2 timeline renders in screenshots exactly like the real app.
   const browser = await chromium.launch({
     headless: !headed,
+    // Avoid intermittent navigation stalls in Chromium Headless Shell on macOS.
+    channel: process.platform === "darwin" && !headed ? "chromium" : undefined,
     args: [
       "--use-angle=swiftshader",
       "--use-gl=angle",

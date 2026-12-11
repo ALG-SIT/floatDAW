@@ -188,6 +188,20 @@ impl OutputTap {
         path: impl AsRef<Path>,
         sample_rate: u32,
     ) -> Result<OutputCaptureSession, OutputCaptureError> {
+        self.start_capture_inner(
+            path.as_ref(),
+            sample_rate,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start_capture_inner(
+        &self,
+        path: &Path,
+        sample_rate: u32,
+        #[cfg(test)] first_drain: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> Result<OutputCaptureSession, OutputCaptureError> {
         if sample_rate == 0 {
             return Err(OutputCaptureError::InvalidConfiguration(
                 "sample rate must be non-zero",
@@ -201,7 +215,7 @@ impl OutputTap {
         // Discard whatever accumulated while disabled (should be nothing) or from a previous
         // session that stopped between drain and disable.
         drain_discard(&mut consumer);
-        let path = path.as_ref().to_path_buf();
+        let path = path.to_path_buf();
         let spec = hound::WavSpec {
             channels: OUTPUT_TAP_CHANNELS,
             sample_rate,
@@ -226,6 +240,8 @@ impl OutputTap {
             path: path.clone(),
             sample_rate,
             dropped_at_start,
+            #[cfg(test)]
+            first_drain,
         };
         self.shared.enabled.store(true, Ordering::Relaxed);
         // If spawning fails the consumer is lost with the closure and the tap is unusable;
@@ -277,6 +293,8 @@ struct CaptureWorker {
     path: PathBuf,
     sample_rate: u32,
     dropped_at_start: u64,
+    #[cfg(test)]
+    first_drain: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl CaptureWorker {
@@ -319,6 +337,11 @@ impl CaptureWorker {
         };
         self.stats.pending.clear();
         self.stats.pending.extend(chunk);
+        // The chunk iterator has released the ring slots by this point.
+        #[cfg(test)]
+        if let Some(first_drain) = self.first_drain.take() {
+            let _ = first_drain.try_send(());
+        }
         let pending = std::mem::take(&mut self.stats.pending);
         for frame in pending.chunks_exact(usize::from(OUTPUT_TAP_CHANNELS)) {
             let mut silent = true;
@@ -443,15 +466,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("tap.wav");
         let (mut sink, tap) = output_tap_pair(4);
-        let session = tap.start_capture(&path, 48_000).expect("start");
+        let (first_drain, drained) = std::sync::mpsc::sync_channel(1);
+        let session = tap
+            .start_capture_inner(&path, 48_000, Some(first_drain))
+            .expect("start");
         assert!(tap.is_enabled());
         assert!(tap.is_capturing());
-        // Wait for the worker to be draining, then push more than the ring holds at once.
-        std::thread::sleep(Duration::from_millis(20));
         sink.push(&[0.25, -0.25, 0.5, -0.5]);
-        std::thread::sleep(Duration::from_millis(20));
+        drained
+            .recv_timeout(Duration::from_secs(2))
+            .expect("capture worker did not release the first samples");
+        // The whole ring is available; one push deterministically drops its excess.
         sink.push(&[1.0; 12]);
-        std::thread::sleep(Duration::from_millis(20));
         let report = session.stop().expect("report");
         assert!(!tap.is_enabled());
         assert!(!tap.is_capturing());
@@ -463,6 +489,7 @@ mod tests {
         let samples: Vec<f32> = reader.samples::<f32>().map(|s| s.unwrap()).collect();
         assert_eq!(samples.len(), 12);
         assert_eq!(&samples[..4], &[0.25, -0.25, 0.5, -0.5]);
+        assert_eq!(&samples[4..], &[1.0; 8]);
         // The tap is reusable after a session ends.
         let second = tap
             .start_capture(dir.path().join("b.wav"), 48_000)
