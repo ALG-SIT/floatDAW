@@ -46,6 +46,8 @@ test("background plugin capture disables playback and recording until completion
     const callbacks = new Map<number, (message: unknown) => void>();
     let eventHandler: number | undefined;
     let starts = 0;
+    // The fixture backend owns the capture flag, so resyncs report it like the real backend.
+    let captureActive = false;
     internals.transformCallback = callback => {
       const id = originalTransform(callback);
       callbacks.set(id, callback);
@@ -53,14 +55,24 @@ test("background plugin capture disables playback and recording until completion
     };
     internals.invoke = async (command, args) => {
       if (command === "plugin:event|listen" && args?.event === "float://event" && typeof args.handler === "number") eventHandler = args.handler;
+      if (command === "query_state") {
+        const state = await originalInvoke(command, args);
+        if (typeof state !== "object" || state === null || !("transport" in state)) return state;
+        const transport = state.transport;
+        if (typeof transport !== "object" || transport === null) return state;
+        return { ...state, transport: { ...transport, plugin_state_capture_active: captureActive } };
+      }
       if (command === "test_capture") {
+        captureActive = args?.active === true;
+        // emit: false models a completion event that never reaches the frontend.
+        if (args?.emit === false) return null;
         const state = await originalInvoke("query_state");
         if (typeof state !== "object" || state === null || !("transport" in state)) throw new Error("Missing transport fixture");
         const transport = state.transport;
         if (typeof transport !== "object" || transport === null) throw new Error("Invalid transport fixture");
         if (eventHandler === undefined) throw new Error("Missing event subscription");
         callbacks.get(eventHandler)?.({ event: "float://event", id: 1, payload: {
-          type: "transport", transport: { ...transport, plugin_state_capture_active: args?.active === true },
+          type: "transport", transport: { ...transport, plugin_state_capture_active: captureActive },
         } });
         return null;
       }
@@ -76,6 +88,11 @@ test("background plugin capture disables playback and recording until completion
   await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_capture", { active: true }));
   await expect(play).toBeDisabled();
   await expect(record).toBeDisabled();
+  // A resync during the capture (focus, or the heartbeat after a >2 s frame
+  // stall on a loaded runner) must keep reporting the backend's capture.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(500);
+  await expect(play).toBeDisabled();
   await expect(play).toHaveAttribute("aria-describedby", "transport-capture-status");
   await expect(page.locator('.status-save [role="status"]')).toHaveText("Saving…");
   await page.locator("h1").click();
@@ -87,9 +104,13 @@ test("background plugin capture disables playback and recording until completion
   await expect(record).toBeEnabled();
   await page.keyboard.press("Space");
   await expect.poll(() => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_starts"))).toBe(1);
-  // Simulate a lost completion event: focus recovery fetches the backend's
+  // Simulate a lost completion event: the backend finishes the capture without
+  // the event reaching the frontend, and focus recovery fetches the backend's
   // stopped/capture-free transport at the same project revision.
   await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_capture", { active: true }));
+  await expect(play).toBeDisabled();
+  await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_capture", { active: false, emit: false }));
+  await page.waitForTimeout(500);
   await expect(play).toBeDisabled();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(play).toBeEnabled();
