@@ -532,6 +532,10 @@ fn capture(config_dir: &std::path::Path, job: &Job, cancelled: &AtomicBool) -> R
                 // Preserve that usable audio and report cleanup separately; it
                 // does not invalidate the restored state or completed samples.
                 input.probe.status = "ready".to_owned();
+                // Record the mode the child actually used; an AU may refuse OfflineRender.
+                input.probe.conditions["processing_mode"] = json!(
+                    float_engine::plugin_sound_probe_processing_mode(probe.offline_rendering)
+                );
                 input.probe.conditions["shutdown"] = json!({
                     "graceful": probe.graceful_shutdown,
                     "warning": (!probe.graceful_shutdown).then_some("forced_cleanup")
@@ -798,7 +802,7 @@ fn capture_input(
             version: float_engine::PLUGIN_SOUND_PROBE_VERSION.to_owned(),
             conditions: json!({"sample_rate":48000,"channels":2,"block_frames":256,
                 "tempo_bpm":120,"duration_seconds":12,"warmup_seconds":5,
-                "processing_mode":"offline-stepped","signal":"dry-main-output",
+                "processing_mode":float_engine::plugin_sound_probe_processing_mode(Some(true)),"signal":"dry-main-output",
                 "notes":float_engine::plugin_sound_probe_notes(),"seed":"vendor-controlled"}),
             status: "needs_probe".to_owned(),
             error_class: None,

@@ -41,6 +41,18 @@ pub struct PluginSoundProbeAudio {
     pub notes: Vec<PluginSoundProbeNote>,
     /// Whether the isolated child completed graceful teardown.
     pub graceful_shutdown: bool,
+    /// Offline mode the child confirmed: `Some(false)` means an AU refused
+    /// `OfflineRender` and rendered in real-time mode; `None` is unconfirmed.
+    pub offline_rendering: Option<bool>,
+}
+
+/// `conditions.processing_mode` for an audition whose child reported
+/// `offline_rendering`. Only a confirmed offline child is `offline-stepped`.
+pub fn plugin_sound_probe_processing_mode(offline_rendering: Option<bool>) -> &'static str {
+    match offline_rendering {
+        Some(true) => "offline-stepped",
+        Some(false) | None => "realtime-stepped-fallback",
+    }
 }
 
 /// A bounded audition failure; no live project state is changed.
@@ -243,11 +255,13 @@ pub fn render_plugin_sound_probe(
         return Err(PluginSoundProbeError::Processing);
     }
     samples.truncate(total * 2);
+    let offline_rendering = chain.offline_rendering_enabled();
     let graceful_shutdown = chain.shutdown_child_with_status();
     Ok(PluginSoundProbeAudio {
         samples,
         notes,
         graceful_shutdown,
+        offline_rendering,
     })
 }
 
@@ -284,19 +298,36 @@ mod tests {
         )
         .expect("write");
         println!(
-            "PROBE ok seconds={:.1} graceful={}",
+            "PROBE ok seconds={:.1} graceful={} processing_mode={}",
             started.elapsed().as_secs_f64(),
-            audio.graceful_shutdown
+            audio.graceful_shutdown,
+            plugin_sound_probe_processing_mode(audio.offline_rendering)
         );
     }
 
     #[test]
-    fn audition_child_runs_in_offline_mode_for_both_backends() {
+    fn audition_prepare_options_request_offline_mode() {
         let options = probe_prepare_options();
         assert_eq!(options.vst3_process_mode, Vst3ProcessMode::Offline);
         assert!(options.offline_rendering);
         assert_eq!(options.max_block_frames, BLOCK);
         assert_eq!(options.sample_rate, f64::from(PLUGIN_SOUND_PROBE_RATE));
+    }
+
+    #[test]
+    fn processing_mode_reports_offline_only_when_the_child_confirmed_it() {
+        assert_eq!(
+            plugin_sound_probe_processing_mode(Some(true)),
+            "offline-stepped"
+        );
+        assert_eq!(
+            plugin_sound_probe_processing_mode(Some(false)),
+            "realtime-stepped-fallback"
+        );
+        assert_eq!(
+            plugin_sound_probe_processing_mode(None),
+            "realtime-stepped-fallback"
+        );
     }
 
     #[test]
