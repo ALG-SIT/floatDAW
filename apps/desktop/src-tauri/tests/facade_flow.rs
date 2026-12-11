@@ -1221,3 +1221,92 @@ fn duplicate_tracks_facade_copies_one_selection_with_revision_fence_and_one_undo
         .unwrap();
     assert_eq!(loaded.project(), after.project());
 }
+
+fn single_note_batch(clip: ClipId, label: &str, count: usize) -> Batch {
+    let commands = (0..count)
+        .map(|index| {
+            let step = i64::try_from(index / 64).unwrap();
+            let key = 36 + u8::try_from(index % 64).unwrap();
+            Command::AddNotes(float_core::AddNotes {
+                clip,
+                notes: vec![float_core::Note::new(
+                    float_core::BeatTick::new(step * 60).unwrap(),
+                    float_core::BeatTick::new(30).unwrap(),
+                    key,
+                    100,
+                )],
+            })
+        })
+        .collect();
+    Batch::new(label, commands)
+}
+
+/// The WebView/floatctl `apply_batch` entry shares the Production/Agent API budget
+/// (`float_tools::DEFAULT_MAX_BATCH_SIZE`), so one user edit with more than 64 commands commits,
+/// a batch above the shared limit leaves state and history untouched, and the largest accepted
+/// batch is one Undo step.
+#[test]
+fn apply_batch_entry_uses_the_shared_api_batch_budget() {
+    let (_fixture, _temp, service, facade, _drafts) = setup();
+    assert_eq!(float_tools::DEFAULT_MAX_BATCH_SIZE, 4096);
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add MIDI track",
+            vec![Command::AddTrack(AddTrack {
+                id: track,
+                kind: TrackKind::Midi,
+                name: "Notes".to_owned(),
+            })],
+        ))
+        .unwrap();
+    let clip = ClipId::from_uuid(Uuid::new_v4());
+    facade.create_midi_clip(track, clip, 0, 4).unwrap();
+
+    // 65 commands: above the former WebView-only limit of 64.
+    let before_65 = service.snapshot().unwrap();
+    let commit = facade
+        .apply_batch_with_metadata(
+            single_note_batch(clip, "Paste 65 notes", 65),
+            float_core::ActionSource::Ui,
+            None,
+            Some(before_65.revision().get()),
+        )
+        .unwrap();
+    assert_eq!(commit.revision, before_65.revision().get() + 1);
+    facade.undo(false).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), before_65.project());
+
+    // One above the shared limit is rejected without a partial commit or history entry.
+    let before = service.snapshot().unwrap();
+    let rejected = facade.apply_batch(single_note_batch(clip, "Too many notes", 4097));
+    assert!(rejected.is_err(), "4097 commands must be rejected");
+    let after_reject = service.snapshot().unwrap();
+    assert_eq!(after_reject.project(), before.project());
+    assert_eq!(after_reject.revision(), before.revision());
+    assert_eq!(after_reject.history().len(), before.history().len());
+
+    // Exactly the shared limit commits atomically and returns in one Undo.
+    let commit = facade
+        .apply_batch(single_note_batch(clip, "Paste 4096 notes", 4096))
+        .unwrap();
+    assert_eq!(commit.revision, before.revision().get() + 1);
+    let applied = service.snapshot().unwrap();
+    assert_eq!(applied.history().len(), before.history().len() + 1);
+    let notes = applied
+        .project()
+        .tracks()
+        .iter()
+        .flat_map(|track| track.clips())
+        .find(|candidate| candidate.id == clip)
+        .map(|clip| match &clip.content {
+            float_core::ClipContent::Midi(content) => content.notes.len(),
+            _ => 0,
+        })
+        .unwrap();
+    assert_eq!(notes, 4096);
+    facade.undo(false).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), before.project());
+    facade.redo(false).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), applied.project());
+}
