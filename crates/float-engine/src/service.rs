@@ -4983,10 +4983,11 @@ impl EngineService {
             )?;
         }
         let media = self.media.clone();
-        let compiler = self.compiler.clone();
+        let mut compiler = self.compiler.clone();
         let next_generation = self.next_generation;
         let export_active = Arc::clone(&self.export_active);
         let export_cancel = Arc::clone(&self.export_cancel);
+        compiler.set_offline_cancellation(Arc::clone(&export_cancel));
         let offline_graph = Arc::clone(&self.offline_graph);
         let strict_override = strict_override.clone();
 
@@ -5402,7 +5403,15 @@ impl EngineService {
                     artifact: Some(completed_artifact),
                 })
             })();
-            let result = result.map_err(|error| publication.rollback_after_failure(error));
+            let result = result.map_err(|error| {
+                let error = match error {
+                    EngineServiceError::Graph(GraphCompileError::OfflineCancelled) => {
+                        EngineServiceError::ExportCancelled
+                    }
+                    other => other,
+                };
+                publication.rollback_after_failure(error)
+            });
             // Normal cleanup, or deliberate recovery retention, must settle
             // before a terminal callback lets callers inspect outputs or restart.
             drop(publication);
@@ -6738,6 +6747,10 @@ pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyConte
 #[cfg(test)]
 #[path = "service/export_boundary_tests.rs"]
 mod export_boundary_tests;
+
+#[cfg(test)]
+#[path = "service/export_precompute_cancel_tests.rs"]
+mod export_precompute_cancel_tests;
 
 #[cfg(test)]
 mod export_artifact_provenance_tests {
@@ -11269,6 +11282,10 @@ enum ServiceRequest {
         response:
             mpsc::SyncSender<Result<(EngineSnapshot, OfflineSnapshotRenderer), EngineServiceError>>,
     },
+    #[cfg(feature = "test-offline-render-admission")]
+    ObserveNextOfflineRenderAdmission {
+        notification: mpsc::SyncSender<()>,
+    },
     QueryPluginBusLayouts {
         response: mpsc::SyncSender<PluginBusLayoutSnapshot>,
     },
@@ -11683,6 +11700,18 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Test-only one-shot notification of the next successful offline render admission.
+    #[cfg(feature = "test-offline-render-admission")]
+    pub fn observe_next_offline_render_admission(
+        &self,
+    ) -> Result<mpsc::Receiver<()>, EngineServiceThreadError> {
+        let (notification, admitted) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ObserveNextOfflineRenderAdmission { notification })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(admitted)
     }
 
     /// Captures project/revision/health and immutable render inputs atomically.
@@ -13197,6 +13226,8 @@ fn service_thread_loop(
     let mut pending_capture = None;
     let mut project_edits_frozen = false;
     let mut project_writes_sealed = false;
+    #[cfg(feature = "test-offline-render-admission")]
+    let mut offline_admission = None;
     let mut latency_checked = Instant::now();
     loop {
         if let Some(result) = capture_worker.poll()
@@ -13265,6 +13296,10 @@ fn service_thread_loop(
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
             }
+            #[cfg(feature = "test-offline-render-admission")]
+            ServiceRequest::ObserveNextOfflineRenderAdmission { notification } => {
+                offline_admission = Some(notification);
+            }
             ServiceRequest::OfflineSnapshot { response } => {
                 if service.bulk_analysis_active.swap(true, Ordering::AcqRel) {
                     let _ = response.send(Err(EngineServiceError::OfflineRenderBusy));
@@ -13278,6 +13313,10 @@ fn service_thread_loop(
                     preroll_start: 0,
                     cancelled: None,
                 };
+                #[cfg(feature = "test-offline-render-admission")]
+                if let Some(notification) = offline_admission.take() {
+                    let _ = notification.try_send(());
+                }
                 let _ = response.send(Ok((service.snapshot(), renderer)));
             }
             ServiceRequest::QueryPluginBusLayouts { response } => {
