@@ -101,6 +101,10 @@ class WorkflowWiringTests(unittest.TestCase):
         for name in ('browser-ui', 'rust-clippy', 'rust-test', 'backend'):
             with self.subTest(job=name):
                 self.assertIn(heavy, WORKFLOW.split(f'  {name}:\n', 1)[1].split('    steps:', 1)[0])
+        # Hosted (x86_64) and self-hosted (arm64) runners must not share browser binaries.
+        for key in re.findall(r'key: (playwright-.+)', WORKFLOW):
+            with self.subTest(cache_key=key):
+                self.assertIn('${{ runner.arch }}', key)
         for name in ('selector', 'gate'):
             with self.subTest(job=name):
                 self.assertNotIn('CI_HEAVY_RUNNER', WORKFLOW.split(f'  {name}:\n', 1)[1].split('    steps:', 1)[0])
