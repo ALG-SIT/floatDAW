@@ -88,6 +88,9 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 `runtime_metrics` のデバイス条件、xrun の試験前後差分も記録する。
 
 標準受け入れは、ビルド後に `scripts/agent_accept.sh --work tmp/agent-check/accept --keep`。
+このスクリプトは `capture_status` のサンプル数の増分を使い、ステレオで 40,000 フレームがたまるまで最大 10 秒待つ。
+保存した WAV とキャプチャ結果から、フレーム数、ピーク、ドロップ、非有限値、不連続を確認する。
+`floatctl capture --seconds` は従来どおり、指定した実時間だけキャプチャを続ける。
 Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
 ゴールデン回帰は `cargo test -p float-engine --test engine_integration golden_render_0082::`。
 
