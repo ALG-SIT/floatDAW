@@ -5397,30 +5397,280 @@ mod tests {
         )
     }
 
-    #[test]
-    fn pitch_stretch_unset_cancellation_preserves_sample_bits() {
-        let pcm: Vec<f32> = (0..16_384)
-            .map(|sample| (sample % 251) as f32 / 251.0 - 0.5)
-            .collect();
-        for quality in [WsolaQuality::Realtime, WsolaQuality::High] {
-            for (semitones, factor) in [(0.0, 1.0), (0.0, 0.75), (12.0, 0.5), (-7.0, 1.25)] {
-                let expected =
-                    pitch_shift_and_stretch_interleaved(&pcm, 2, semitones, factor, quality);
-                let actual = pitch_shift_and_stretch_interleaved_cancellable(
-                    &pcm,
-                    2,
-                    semitones,
-                    factor,
-                    quality,
-                    || false,
-                )
-                .unwrap();
-                assert!(
-                    actual
-                        .iter()
-                        .map(|s| s.to_bits())
-                        .eq(expected.iter().map(|s| s.to_bits()))
+    /// The transform as it was before cancellation checkpoints were added.
+    ///
+    /// The three functions that gained checkpoints are kept verbatim; the helpers they call were
+    /// not changed and are shared. `sin`, `cos` and `powf` come from the platform math library,
+    /// so a fixed hash of these outputs would differ between operating systems, while this
+    /// reference uses the same library as the code under test and must match bit for bit.
+    mod pre_cancellation_reference {
+        use super::super::{
+            WsolaQuality, add_wsola_grain, best_wsola_candidate, resize_interleaved,
+        };
+
+        pub(super) fn wsola_stretch_interleaved(
+            input: &[f32],
+            channels: usize,
+            duration_factor: f64,
+            quality: WsolaQuality,
+        ) -> Vec<f32> {
+            if channels == 0
+                || input.is_empty()
+                || !duration_factor.is_finite()
+                || duration_factor <= 0.0
+            {
+                return Vec::new();
+            }
+            let input_frames = input.len() / channels;
+            if input_frames == 0 {
+                return Vec::new();
+            }
+            let output_frames = ((input_frames as f64 * duration_factor).round() as usize).max(1);
+            if input_frames < 32 || (duration_factor - 1.0).abs() < 1.0e-9 {
+                let mut output = vec![0.0; output_frames * channels];
+                let copied = output.len().min(input_frames * channels);
+                output[..copied].copy_from_slice(&input[..copied]);
+                return output;
+            }
+
+            let requested_window = match quality {
+                WsolaQuality::Realtime => 512,
+                WsolaQuality::High => 2_048,
+            };
+            let window = requested_window.min(input_frames).max(32);
+            let synthesis_hop = (window / 2).max(1);
+            let overlap = window - synthesis_hop;
+            let search = match quality {
+                WsolaQuality::Realtime => window / 8,
+                WsolaQuality::High => window / 4,
+            };
+            let analysis_hop = synthesis_hop as f64 / duration_factor;
+            let mut output = vec![0.0_f32; output_frames * channels];
+            let mut weights = vec![0.0_f32; output_frames];
+
+            add_wsola_grain(input, channels, 0, &mut output, &mut weights, 0, window);
+            let mut output_position = synthesis_hop;
+            let mut expected_input = analysis_hop;
+            while output_position < output_frames {
+                let maximum_start = input_frames.saturating_sub(window);
+                let expected = (expected_input.round() as usize).min(maximum_start);
+                let candidate = best_wsola_candidate(
+                    input,
+                    channels,
+                    &output,
+                    &weights,
+                    output_position,
+                    expected,
+                    maximum_start,
+                    overlap
+                        .min(output_position)
+                        .min(output_frames.saturating_sub(output_position)),
+                    search,
                 );
+                add_wsola_grain(
+                    input,
+                    channels,
+                    candidate,
+                    &mut output,
+                    &mut weights,
+                    output_position,
+                    window,
+                );
+                output_position = output_position.saturating_add(synthesis_hop);
+                expected_input += analysis_hop;
+            }
+
+            for (frame, weight) in weights.into_iter().enumerate() {
+                if weight > f32::EPSILON {
+                    for channel in 0..channels {
+                        output[frame * channels + channel] /= weight;
+                    }
+                }
+            }
+            output
+        }
+
+        pub(super) fn pitch_shift_and_stretch_interleaved(
+            input: &[f32],
+            channels: usize,
+            semitones: f64,
+            duration_factor: f64,
+            quality: WsolaQuality,
+        ) -> Vec<f32> {
+            if channels == 0 || input.is_empty() || !semitones.is_finite() {
+                return Vec::new();
+            }
+            if !duration_factor.is_finite() || duration_factor <= 0.0 {
+                return Vec::new();
+            }
+            let ratio = 2.0_f64.powf(semitones / 12.0);
+            let input_frames = input.len() / channels;
+            if input_frames == 0 {
+                return Vec::new();
+            }
+            let target_frames = ((input_frames as f64 * duration_factor).round() as usize).max(1);
+            if semitones.abs() < 1.0e-9 {
+                return wsola_stretch_interleaved(input, channels, duration_factor, quality);
+            }
+            let pitched_frames = ((input_frames as f64 / ratio).round() as usize).max(1);
+            let resampled = sinc_resample_interleaved(input, channels, pitched_frames);
+            let stretched = wsola_stretch_interleaved(
+                &resampled,
+                channels,
+                target_frames as f64 / pitched_frames as f64,
+                quality,
+            );
+            resize_interleaved(stretched, channels, target_frames)
+        }
+
+        fn sinc_resample_interleaved(
+            input: &[f32],
+            channels: usize,
+            output_frames: usize,
+        ) -> Vec<f32> {
+            const HALF_TAPS: i64 = 16;
+            let input_frames = input.len() / channels;
+            let scale = input_frames as f64 / output_frames as f64;
+            let cutoff = (1.0 / scale).min(1.0);
+            let mut output = vec![0.0; output_frames.saturating_mul(channels)];
+            for output_frame in 0..output_frames {
+                let position = (output_frame as f64 + 0.5) * scale - 0.5;
+                let center = position.floor() as i64;
+                let mut weight_sum = 0.0_f64;
+                for tap in (center - HALF_TAPS + 1)..=(center + HALF_TAPS) {
+                    if !(0..input_frames as i64).contains(&tap) {
+                        continue;
+                    }
+                    let distance = position - tap as f64;
+                    let normalized = distance / HALF_TAPS as f64;
+                    let window = if normalized.abs() < 1.0 {
+                        0.5 + 0.5 * (std::f64::consts::PI * normalized).cos()
+                    } else {
+                        0.0
+                    };
+                    let x = std::f64::consts::PI * distance * cutoff;
+                    let sinc = if x.abs() < 1.0e-12 { 1.0 } else { x.sin() / x };
+                    let weight = cutoff * sinc * window;
+                    weight_sum += weight;
+                    for channel in 0..channels {
+                        output[output_frame * channels + channel] +=
+                            (f64::from(input[tap as usize * channels + channel]) * weight) as f32;
+                    }
+                }
+                if weight_sum.abs() > 1.0e-12 {
+                    for channel in 0..channels {
+                        output[output_frame * channels + channel] /= weight_sum as f32;
+                    }
+                }
+            }
+            output
+        }
+    }
+
+    fn pitch_stretch_fixture(frames: usize, channels: usize) -> Vec<f32> {
+        (0..frames * channels)
+            .map(|i| ((i * 7919) % 251) as f32 / 251.0 - 0.5 + ((i % 13) as f32) * 0.01)
+            .collect()
+    }
+
+    fn sample_bits_fnv1a(samples: &[f32]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for sample in samples {
+            for byte in sample.to_bits().to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    fn pitch_stretch_both_apis(
+        pcm: &[f32],
+        channels: usize,
+        semitones: f64,
+        factor: f64,
+        quality: WsolaQuality,
+    ) -> [Vec<f32>; 2] {
+        [
+            pitch_shift_and_stretch_interleaved(pcm, channels, semitones, factor, quality),
+            pitch_shift_and_stretch_interleaved_cancellable(
+                pcm,
+                channels,
+                semitones,
+                factor,
+                quality,
+                || false,
+            )
+            .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn pitch_stretch_matches_pre_cancellation_reference_bits() {
+        for (frames, channels) in [(8, 1), (31, 2), (33, 1), (700, 2), (16_384, 2), (48_000, 1)] {
+            let pcm = pitch_stretch_fixture(frames, channels);
+            for quality in [WsolaQuality::Realtime, WsolaQuality::High] {
+                for (semitones, factor) in [
+                    (0.0, 1.0),
+                    (-0.0, 0.75),
+                    (0.0, 2.0),
+                    (12.0, 1.0),
+                    (12.0, 0.5),
+                    (-7.0, 1.25),
+                    (-12.0, 1.0),
+                    (0.37, 1.5),
+                    (-24.0, 3.0),
+                ] {
+                    let expected = pre_cancellation_reference::pitch_shift_and_stretch_interleaved(
+                        &pcm, channels, semitones, factor, quality,
+                    );
+                    assert!(!expected.is_empty());
+                    for actual in
+                        pitch_stretch_both_apis(&pcm, channels, semitones, factor, quality)
+                    {
+                        assert!(
+                            actual
+                                .iter()
+                                .map(|sample| sample.to_bits())
+                                .eq(expected.iter().map(|sample| sample.to_bits())),
+                            "frames={frames} channels={channels} quality={quality:?} \
+                             semitones={semitones} factor={factor}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_stretch_copy_paths_match_hashes_recorded_before_cancellation() {
+        // FNV-1a over the output sample bits, computed with the implementation that preceded the
+        // cancellable API. Only inputs that bypass sinc and WSOLA are pinned: those paths copy
+        // and zero-fill samples without calling the platform math library, so the values hold on
+        // every operating system.
+        for (frames, channels, factor, expected_samples, expected_hash) in [
+            (8, 1, 1.0, 8, 0x57d6_620f_7f0d_4aca_u64),
+            (8, 1, 0.75, 6, 0xa4c9_532f_7530_b6cc),
+            (8, 1, 2.0, 16, 0xf037_6f28_0a81_2fca),
+            (31, 2, 1.0, 62, 0xae03_4529_ffd3_226e),
+            (31, 2, 0.75, 46, 0x776e_4392_bf66_52c1),
+            (31, 2, 2.0, 124, 0x663b_a09b_1197_78ae),
+            (16_384, 2, 1.0, 32_768, 0xdec9_a1b3_dcd0_2312),
+        ] {
+            let pcm = pitch_stretch_fixture(frames, channels);
+            for semitones in [0.0, -0.0, 1.0e-10, -1.0e-10] {
+                for quality in [WsolaQuality::Realtime, WsolaQuality::High] {
+                    for actual in
+                        pitch_stretch_both_apis(&pcm, channels, semitones, factor, quality)
+                    {
+                        assert_eq!(
+                            (actual.len(), sample_bits_fnv1a(&actual)),
+                            (expected_samples, expected_hash),
+                            "frames={frames} channels={channels} quality={quality:?} \
+                             semitones={semitones} factor={factor}"
+                        );
+                    }
+                }
             }
         }
     }
