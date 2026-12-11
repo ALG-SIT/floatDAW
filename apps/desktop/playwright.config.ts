@@ -27,5 +27,12 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 30_000,
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [{
+    name: "chromium",
+    use: {
+      ...devices["Desktop Chrome"],
+      // Avoid intermittent locator stalls in Chromium Headless Shell on macOS.
+      channel: process.platform === "darwin" ? "chromium" : undefined,
+    },
+  }],
 });

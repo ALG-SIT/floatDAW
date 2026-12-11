@@ -70,7 +70,7 @@ trap cleanup EXIT INT TERM
 [[ -x "$AUDIO_LAB" ]] || fail "missing $AUDIO_LAB (build float-tools first)"
 
 cd "$ROOT_DIR"
-"$AUDIO_LAB" synth --out "$INPUT" --freq 440 --seconds 2 --sample-rate 48000 --amplitude 0.5 --channels 1 --kind sine >/dev/null
+"$AUDIO_LAB" synth --out "$INPUT" --freq 440 --seconds 12 --sample-rate 48000 --amplitude 0.5 --channels 1 --kind sine >/dev/null
 # Redirect to a file rather than capturing with $(...): on Windows the detached
 # runtime inherits floatctl's stdout handle, so a captured pipe never reaches EOF.
 LAUNCHED=1
@@ -88,25 +88,60 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" import_media_new_tra
   "{\"path\":\"$INPUT\",\"start_sample\":0,\"job_id\":\"agent-accept\"}" >/dev/null
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" wait_revision \
   '{"min_revision":2,"timeout_ms":10000}' >/dev/null
+number() {
+  local field=$1
+  shift
+  sed -n "s/.*\"$field\"[[:space:]]*:[[:space:]]*\([-+0-9.eE]*\).*/\1/p" "$@" | head -n 1
+}
+http_invoke() {
+  curl --fail --silent --show-error --max-time "$2" -X POST \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    --data '{}' "$HTTP_URL/invoke/$1"
+}
+captured_samples() {
+  local status samples
+  status=$(http_invoke capture_status "$1") || return 1
+  samples=$(number captured_samples <<<"$status")
+  [[ "$samples" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$samples"
+}
+
+MIN_FRAMES=40000
+# The tap counts interleaved stereo samples over its lifetime. Measure the
+# delta from before capture_start, not how many callbacks fit in a wall second.
+BASE_SAMPLES=$(captured_samples 10) || fail "could not read initial capture status"
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" seek 0 >/dev/null
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" play >/dev/null
-FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" capture "$CAPTURE" --seconds 1 >"$CAPTURE_JSON"
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" capture_start \
+  "{\"path\":\"$CAPTURE\"}" >/dev/null
+# This is a functional smoke test, not a pacing gate: macOS's null backend
+# drops late blocks instead of catching up, so wall-clock rate is only logged.
+# The input clip (12 s) outlasts the deadline so the capture never reaches its tail.
+CAPTURE_STARTED=$SECONDS
+DEADLINE=$((SECONDS + 10))
+CAPTURED=0
+while (( (REMAINING = DEADLINE - SECONDS) > 0 )); do
+  TOTAL_SAMPLES=$(captured_samples "$REMAINING") || fail "could not read capture progress"
+  CAPTURED=$((TOTAL_SAMPLES - BASE_SAMPLES))
+  ((CAPTURED >= MIN_FRAMES * 2)) && break
+  sleep 0.05
+done
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" capture_stop '{}' >"$CAPTURE_JSON"
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" stop >/dev/null
+((CAPTURED >= MIN_FRAMES * 2)) || fail "capture did not reach $MIN_FRAMES frames within 10 seconds ($CAPTURED stereo samples): $(<"$CAPTURE_JSON")"
+echo "capture reached $((CAPTURED / 2)) frames after ~$((SECONDS - CAPTURE_STARTED)) s of wall time" >&2
 "$AUDIO_LAB" analyze --wav "$CAPTURE" --kind full --report-json "$ANALYZE_JSON" >/dev/null
 
-number() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([-+0-9.eE]*\).*/\1/p" "$2" | head -n 1; }
 [[ "$(number dropped_samples "$CAPTURE_JSON")" == 0 ]] || fail "dropped_samples is not zero"
 [[ "$(number non_finite "$CAPTURE_JSON")" == 0 ]] || fail "non_finite is not zero"
 PEAK=$(number peak "$CAPTURE_JSON")
 FRAMES=$(number frames "$CAPTURE_JSON")
 DISCONT=$(number discontinuities "$ANALYZE_JSON")
 awk -v v="$PEAK" 'BEGIN { exit !(v >= 0.45 && v <= 0.55) }' || fail "peak is outside 0.45..0.55: $PEAK"
-awk -v v="$FRAMES" 'BEGIN { exit !(v >= 40000) }' || fail "frames is below 40000: $FRAMES"
+awk -v v="$FRAMES" -v min="$MIN_FRAMES" 'BEGIN { exit !(v >= min) }' || fail "frames is below $MIN_FRAMES: $FRAMES"
 [[ "$DISCONT" == 0 ]] || fail "discontinuities is not zero: $DISCONT"
 
-QUERY=$(curl --fail --silent --show-error -X POST \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  --data '{}' "$HTTP_URL/invoke/query_state")
+QUERY=$(http_invoke query_state 10)
 grep -q '"result"' <<<"$QUERY" || fail "HTTP query_state response lacks result"
 
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" shutdown >/dev/null
