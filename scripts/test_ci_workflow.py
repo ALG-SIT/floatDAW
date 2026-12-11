@@ -89,9 +89,21 @@ class WorkflowWiringTests(unittest.TestCase):
         for text in ('macos-', 'windows-', 'platform-build', 'lane_platform', "runner.os == '"):
             with self.subTest(text=text):
                 self.assertNotIn(text, WORKFLOW)
-        for runner in re.findall(r'runs-on:\s*(\S+)', WORKFLOW):
+        heavy = "${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}"
+        for runner in re.findall(r'runs-on:\s*(.+)', WORKFLOW):
             with self.subTest(runner=runner):
-                self.assertEqual(runner, 'ubuntu-latest')
+                self.assertIn(runner.strip(), ('ubuntu-latest', heavy))
+
+    def test_heavy_lanes_can_move_to_the_self_hosted_linux_runner(self):
+        # Hosted Linux minutes are capped by the organization's included usage.
+        # CI_HEAVY_RUNNER names the label served by ci/self-hosted-runner; unset falls back to hosted.
+        heavy = "    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}\n"
+        for name in ('browser-ui', 'rust-clippy', 'rust-test', 'backend'):
+            with self.subTest(job=name):
+                self.assertIn(heavy, WORKFLOW.split(f'  {name}:\n', 1)[1].split('    steps:', 1)[0])
+        for name in ('selector', 'gate'):
+            with self.subTest(job=name):
+                self.assertNotIn('CI_HEAVY_RUNNER', WORKFLOW.split(f'  {name}:\n', 1)[1].split('    steps:', 1)[0])
 
     def test_dispatch_is_an_unconditional_full_escape_hatch(self):
         self.assertNotIn('force_full:', WORKFLOW)
