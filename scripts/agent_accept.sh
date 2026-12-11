@@ -70,7 +70,7 @@ trap cleanup EXIT INT TERM
 [[ -x "$AUDIO_LAB" ]] || fail "missing $AUDIO_LAB (build float-tools first)"
 
 cd "$ROOT_DIR"
-"$AUDIO_LAB" synth --out "$INPUT" --freq 440 --seconds 2 --sample-rate 48000 --amplitude 0.5 --channels 1 --kind sine >/dev/null
+"$AUDIO_LAB" synth --out "$INPUT" --freq 440 --seconds 12 --sample-rate 48000 --amplitude 0.5 --channels 1 --kind sine >/dev/null
 # Redirect to a file rather than capturing with $(...): on Windows the detached
 # runtime inherits floatctl's stdout handle, so a captured pipe never reaches EOF.
 LAUNCHED=1
@@ -114,6 +114,10 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" seek 0 >/dev/null
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" play >/dev/null
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" capture_start \
   "{\"path\":\"$CAPTURE\"}" >/dev/null
+# This is a functional smoke test, not a pacing gate: macOS's null backend
+# drops late blocks instead of catching up, so wall-clock rate is only logged.
+# The input clip (12 s) outlasts the deadline so the capture never reaches its tail.
+CAPTURE_STARTED=$SECONDS
 DEADLINE=$((SECONDS + 10))
 CAPTURED=0
 while (( (REMAINING = DEADLINE - SECONDS) > 0 )); do
@@ -124,7 +128,8 @@ while (( (REMAINING = DEADLINE - SECONDS) > 0 )); do
 done
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" capture_stop '{}' >"$CAPTURE_JSON"
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" stop >/dev/null
-((CAPTURED >= MIN_FRAMES * 2)) || fail "capture did not reach $MIN_FRAMES frames within 10 seconds ($CAPTURED stereo samples)"
+((CAPTURED >= MIN_FRAMES * 2)) || fail "capture did not reach $MIN_FRAMES frames within 10 seconds ($CAPTURED stereo samples): $(<"$CAPTURE_JSON")"
+echo "capture reached $((CAPTURED / 2)) frames after ~$((SECONDS - CAPTURE_STARTED)) s of wall time" >&2
 "$AUDIO_LAB" analyze --wav "$CAPTURE" --kind full --report-json "$ANALYZE_JSON" >/dev/null
 
 [[ "$(number dropped_samples "$CAPTURE_JSON")" == 0 ]] || fail "dropped_samples is not zero"
