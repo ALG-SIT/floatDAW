@@ -2679,7 +2679,7 @@ impl DesktopFacade {
                 .into(),
             ));
         }
-        let mut context = user_context(PermissionLevel::ExecuteSafe, false).with_source(source);
+        let mut context = ui_batch_context(PermissionLevel::ExecuteSafe, false).with_source(source);
         if let Some(action_id) = action_id {
             context = context.with_action_id(action_id);
         }
@@ -2841,7 +2841,7 @@ impl DesktopFacade {
         action_id: Option<ActionId>,
         base_revision: u64,
     ) -> Result<CommitView, DesktopError> {
-        let mut context = user_context(
+        let mut context = ui_batch_context(
             PermissionLevel::ExecuteDestructiveRequiresConfirm,
             confirmed,
         )
@@ -4467,6 +4467,21 @@ pub struct DesktopSemanticSummary {
     pub similarity: SemanticSearchResult,
     /// Proposal dispersion summary.
     pub diversification: SemanticDiversifyResult,
+}
+
+/// Context for the WebView and direct-RPC `apply_batch` entry and its confirmation retry.
+///
+/// A user edit such as a multi-note paste or quantize arrives as one Batch, so this entry uses the
+/// same per-transaction and Undo budgets as the shared Production/Agent API (`float_tools`).
+/// Permission, revision fencing, and all-or-nothing application stay with `CommandBus`.
+fn ui_batch_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {
+    ApplyContext::execute(
+        Actor::User,
+        now_timestamp(),
+        CommandPolicy::for_level(permission, float_tools::DEFAULT_MAX_BATCH_SIZE)
+            .with_history_budget(float_tools::DEFAULT_MAX_HISTORY_SIZE),
+    )
+    .with_confirmation(confirmed)
 }
 
 fn user_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {

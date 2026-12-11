@@ -1661,11 +1661,76 @@ fn confirm_batch(
 ) -> Result<Option<u64>, String> {
     let revision = base_revision
         .ok_or_else(|| "destructive confirmation requires a target revision".to_owned())?;
-    let details = serde_json::to_string_pretty(batch).map_err(error_string)?;
+    let details = destructive_batch_details(batch).map_err(error_string)?;
     let reason = confirmation_reason
         .map(|reason| format!("{reason}\n\n"))
         .unwrap_or_default();
     Ok(confirm(&format!("{reason}Target revision: {revision}\n\n{details}")).then_some(revision))
+}
+
+/// Batches up to this many commands are shown in full, exactly as before the summary existed.
+const CONFIRMATION_FULL_COMMANDS: usize = 20;
+/// Upper bound for the batch description inside the native approval dialog.
+///
+/// A 4096-command batch serializes to hundreds of KiB; an alert that tall can push its buttons
+/// off screen. The approval itself still covers the complete batch and revision (ADR-0132).
+const CONFIRMATION_DETAILS_MAX_BYTES: usize = 16 * 1024;
+
+/// Describes a destructive batch for the approval dialog without changing what is approved.
+///
+/// Small batches keep the complete pretty JSON. Larger ones list the command count, a per-kind
+/// breakdown, the first [`CONFIRMATION_FULL_COMMANDS`] commands (one JSON line each), and how many
+/// more follow. Either form is capped at [`CONFIRMATION_DETAILS_MAX_BYTES`] on a UTF-8 boundary.
+fn destructive_batch_details(batch: &Batch) -> Result<String, serde_json::Error> {
+    let details = if batch.commands.len() <= CONFIRMATION_FULL_COMMANDS {
+        serde_json::to_string_pretty(batch)?
+    } else {
+        let mut kinds: Vec<(float_core::CommandKind, usize)> = Vec::new();
+        for command in &batch.commands {
+            let kind = float_core::CommandImpl::kind(command);
+            match kinds.iter_mut().find(|(seen, _)| *seen == kind) {
+                Some((_, count)) => *count += 1,
+                None => kinds.push((kind, 1)),
+            }
+        }
+        let mut details = format!(
+            "Batch label: {}\nCommands: {}\n",
+            serde_json::to_string(&batch.label)?,
+            batch.commands.len()
+        );
+        for (kind, count) in kinds {
+            let name = serde_json::to_value(kind)?;
+            let name = name.as_str().unwrap_or_default();
+            details.push_str(&format!("  {name} \u{d7}{count}\n"));
+        }
+        details.push_str(&format!("\nFirst {CONFIRMATION_FULL_COMMANDS} commands:\n"));
+        for command in batch.commands.iter().take(CONFIRMATION_FULL_COMMANDS) {
+            details.push_str(&serde_json::to_string(command)?);
+            details.push('\n');
+        }
+        details.push_str(&format!(
+            "\u{2026}and {} more commands",
+            batch.commands.len() - CONFIRMATION_FULL_COMMANDS
+        ));
+        details
+    };
+    Ok(cap_utf8(details, CONFIRMATION_DETAILS_MAX_BYTES))
+}
+
+/// Shortens `text` to at most `max_bytes` bytes, cutting on a UTF-8 character boundary and
+/// ending with a marker that states the full size.
+fn cap_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let marker = format!("\n\u{2026} (truncated; {} bytes in full)", text.len());
+    let mut end = max_bytes.saturating_sub(marker.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(&marker);
+    text
 }
 
 #[cfg(test)]
@@ -1703,6 +1768,109 @@ mod destructive_confirmation_tests {
             confirm_batch(&batch, Some(7), None, |_| true).unwrap(),
             Some(7)
         );
+    }
+
+    fn delete_clip(index: usize) -> float_core::Command {
+        float_core::Command::DeleteClip(float_core::DeleteClip {
+            clip: float_core::ClipId::from_uuid(uuid::Uuid::from_u128(index as u128 + 1)),
+        })
+    }
+
+    fn set_clip_muted(index: usize) -> float_core::Command {
+        float_core::Command::SetClipMuted(float_core::SetClipMuted {
+            clip_id: float_core::ClipId::from_uuid(uuid::Uuid::from_u128(index as u128 + 1)),
+            muted: true,
+        })
+    }
+
+    #[test]
+    fn small_batches_keep_the_complete_pretty_json() {
+        for count in [1, CONFIRMATION_FULL_COMMANDS] {
+            let batch = Batch::new("Join", (0..count).map(delete_clip).collect());
+            assert_eq!(
+                destructive_batch_details(&batch).unwrap(),
+                serde_json::to_string_pretty(&batch).unwrap(),
+                "{count} commands must be shown as before"
+            );
+        }
+    }
+
+    #[test]
+    fn large_batches_show_counts_kinds_and_the_first_commands_only() {
+        let commands = (0..4096)
+            .map(|index| {
+                if index < 120 {
+                    delete_clip(index)
+                } else {
+                    set_clip_muted(index)
+                }
+            })
+            .collect::<Vec<_>>();
+        let batch = Batch::new("Clean up", commands);
+        let full = serde_json::to_string_pretty(&batch).unwrap();
+        assert!(full.len() > CONFIRMATION_DETAILS_MAX_BYTES);
+
+        let details = destructive_batch_details(&batch).unwrap();
+        assert!(
+            details.len() <= CONFIRMATION_DETAILS_MAX_BYTES,
+            "{}",
+            details.len()
+        );
+        assert!(details.starts_with("Batch label: \"Clean up\"\nCommands: 4096\n"));
+        assert!(details.contains("  delete_clip \u{d7}120\n"));
+        assert!(details.contains("  set_clip_muted \u{d7}3976\n"));
+        assert!(details.contains("First 20 commands:\n"));
+        assert!(details.ends_with("\u{2026}and 4076 more commands"));
+        let first = serde_json::to_string(&batch.commands[0]).unwrap();
+        let last_shown = serde_json::to_string(&batch.commands[19]).unwrap();
+        let first_hidden = serde_json::to_string(&batch.commands[20]).unwrap();
+        assert!(details.contains(&first));
+        assert!(details.contains(&last_shown));
+        assert!(!details.contains(&first_hidden));
+
+        // One above the full-display threshold switches to the summary.
+        let batch = Batch::new(
+            "Join",
+            (0..=CONFIRMATION_FULL_COMMANDS).map(delete_clip).collect(),
+        );
+        let details = destructive_batch_details(&batch).unwrap();
+        assert!(details.contains("Commands: 21\n  delete_clip \u{d7}21\n"));
+        assert!(details.ends_with("\u{2026}and 1 more commands"));
+    }
+
+    #[test]
+    fn details_are_capped_on_a_utf8_boundary() {
+        // A multibyte label longer than the cap: the cut must land between characters.
+        let label = "削除".repeat(CONFIRMATION_DETAILS_MAX_BYTES);
+        let batch = Batch::new(label.clone(), vec![delete_clip(0)]);
+        let details = destructive_batch_details(&batch).unwrap();
+        assert!(details.len() <= CONFIRMATION_DETAILS_MAX_BYTES);
+        let full_len = serde_json::to_string_pretty(&batch).unwrap().len();
+        assert!(details.ends_with(&format!("\n\u{2026} (truncated; {full_len} bytes in full)")));
+        assert!(details.contains("削除削除"));
+
+        for max in 40..=48 {
+            let capped = cap_utf8("あいうえお".repeat(20), max);
+            assert!(capped.len() <= max, "{max}: {}", capped.len());
+            assert!(capped.starts_with('あ'));
+        }
+        assert_eq!(cap_utf8("short".to_owned(), 5), "short");
+    }
+
+    #[test]
+    fn a_large_batch_approval_still_binds_revision_and_returns_it() {
+        let batch = Batch::new("Clean up", (0..4096).map(delete_clip).collect());
+        let mut shown = String::new();
+        assert_eq!(
+            confirm_batch(&batch, Some(9), Some("理由".to_owned()), |message| {
+                shown = message.to_owned();
+                true
+            })
+            .unwrap(),
+            Some(9)
+        );
+        assert!(shown.starts_with("理由\n\nTarget revision: 9\n\nBatch label: \"Clean up\""));
+        assert!(shown.len() < CONFIRMATION_DETAILS_MAX_BYTES + 64);
     }
 }
 

@@ -2090,6 +2090,8 @@ const NATIVE_MENU_ACTIONS: &[&str] = &[
     "view.zoom_in",
     "view.zoom_out",
     "view.zoom_fit",
+    "view.zoom_in_vertical",
+    "view.zoom_out_vertical",
     "help.shortcuts",
 ];
 
@@ -2104,10 +2106,14 @@ fn native_menu_text(japanese: bool, ja: &'static str, en: &'static str) -> &'sta
     if japanese { ja } else { en }
 }
 
-const VIEW_ZOOM_MENU_ITEMS: [(&str, &str, &str); 3] = [
+/// Horizontal zoom, fit, and the piano roll's vertical zoom. The WebView routes each to the
+/// focused editor; vertical zoom does nothing outside the piano roll.
+const VIEW_ZOOM_MENU_ITEMS: [(&str, &str, &str); 5] = [
     ("view.zoom_in", "拡大", "Zoom In"),
     ("view.zoom_out", "縮小", "Zoom Out"),
     ("view.zoom_fit", "全体表示", "Zoom to Fit"),
+    ("view.zoom_in_vertical", "縦に拡大", "Zoom In Vertically"),
+    ("view.zoom_out_vertical", "縦に縮小", "Zoom Out Vertically"),
 ];
 
 fn build_native_menu<R: tauri::Runtime>(
@@ -2221,8 +2227,15 @@ fn build_native_menu<R: tauri::Runtime>(
             None::<&str>,
         )
     };
-    let [zoom_in, zoom_out, zoom_fit] = VIEW_ZOOM_MENU_ITEMS.map(zoom_item);
+    let [
+        zoom_in,
+        zoom_out,
+        zoom_fit,
+        zoom_in_vertical,
+        zoom_out_vertical,
+    ] = VIEW_ZOOM_MENU_ITEMS.map(zoom_item);
     let (zoom_in, zoom_out, zoom_fit) = (zoom_in?, zoom_out?, zoom_fit?);
+    let (zoom_in_vertical, zoom_out_vertical) = (zoom_in_vertical?, zoom_out_vertical?);
     let left_sidebar = MenuItem::with_id(
         app,
         "view.toggle_left_sidebar",
@@ -2334,6 +2347,8 @@ fn build_native_menu<R: tauri::Runtime>(
             &zoom_in,
             &zoom_out,
             &zoom_fit,
+            &zoom_in_vertical,
+            &zoom_out_vertical,
             &PredefinedMenuItem::separator(app)?,
             &partner,
             &settings,
@@ -2872,7 +2887,13 @@ mod startup_tests {
         let items = super::VIEW_ZOOM_MENU_ITEMS;
         assert_eq!(
             items.map(|(id, _, _)| id),
-            ["view.zoom_in", "view.zoom_out", "view.zoom_fit"]
+            [
+                "view.zoom_in",
+                "view.zoom_out",
+                "view.zoom_fit",
+                "view.zoom_in_vertical",
+                "view.zoom_out_vertical"
+            ]
         );
         for (id, ja, en) in items {
             assert!(super::NATIVE_MENU_ACTIONS.contains(&id));
