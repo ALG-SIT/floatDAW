@@ -249,6 +249,9 @@ bun run floatui --project ../../tmp/agent-check/project close
 
 snapshot の revision、track/clip ID、transport と `floatctl state` を突き合わせる。
 これは Chromium の実 React UI。Windows ネイティブ WebView2 の確認とは区別する。
+macOS では、ヘッドレスの `floatui` と Playwright の UI テストがフル Chromium（`channel: "chromium"`）を使う。
+Chromium Headless Shell では操作が途中で止まることがあるため。`bun run playwright install chromium` で両方が入る。
+Linux と CI は従来どおり Headless Shell を使う。
 ネイティブ起動も `--project P --non-interactive --automation --automation-http-port 0` を指定し、
 回復ダイアログへの人間の応答に依存しない。
 
