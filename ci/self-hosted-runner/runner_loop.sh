@@ -15,9 +15,10 @@ docker build -q -t "$IMAGE" "$HERE" >/dev/null
 while true; do
   token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
   name="$HOST-$(date +%Y%m%d%H%M%S)"
-  # memlock: the plugin sandbox tests raise RLIMIT_MEMLOCK to 256 MiB via prlimit.
+  # memlock: the plugin sandbox tests raise RLIMIT_MEMLOCK to 256 MiB via
+  # `sudo prlimit --pid $$`; changing another uid's limit needs CAP_SYS_RESOURCE.
   docker run --rm --name "floataidaw-runner-$name" \
-    --ulimit memlock=268435456:268435456 \
+    --ulimit memlock=268435456:268435456 --cap-add SYS_RESOURCE \
     --shm-size=2g \
     "$IMAGE" bash -c "./config.sh --unattended --ephemeral --replace \
         --url https://github.com/$REPO --token $token \

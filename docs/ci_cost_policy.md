@@ -30,9 +30,9 @@ Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する�
 
 Rust Clippy、Rust workspace tests、headless backend acceptance、mocked browser UIの4ジョブは、`runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}`で実行先を選ぶ。repository variable `CI_HEAVY_RUNNER`にrunnerのlabel（`floataidaw-linux`）を設定するとself-hosted runnerで動き、変数を消すとhosted runnerへ戻る。runnerを止める間は変数を消す。消さないとジョブはrunnerを待ったまま進まない。selector、gate、Frontend、Rust fmt、Miri、Python trainingは短いのでhosted runnerに残す。
 
-self-hosted runnerは`ci/self-hosted-runner/`のDockerイメージ（GitHub公式のactions-runnerにTauri/ALSAのsystem packageとRust stableを加えたもの）で動く。`ci/self-hosted-runner/runner_loop.sh`がジョブ1件ごとに`--ephemeral`のコンテナを作って登録し、終わったら捨てる。前のジョブの生成物やPRのコードは次のジョブへ残らない。登録にはrepository adminの`gh`ログインが要る。plugin sandboxのテストが`prlimit`でmemlockを256 MiBへ上げるので、コンテナは`--ulimit memlock=268435456:268435456`で起動する。
+self-hosted runnerは`ci/self-hosted-runner/`のDockerイメージ（GitHub公式のactions-runnerにTauri/ALSAのsystem packageとRust stableを加えたもの）で動く。`ci/self-hosted-runner/runner_loop.sh`がジョブ1件ごとに`--ephemeral`のコンテナを作って登録し、終わったら捨てる。前のジョブの生成物やPRのコードは次のジョブへ残らない。登録にはrepository adminの`gh`ログインが要る。plugin sandboxのテストが`prlimit`でmemlockを256 MiBへ上げるので、コンテナは`--ulimit memlock=268435456:268435456`で起動し、rootから別ユーザーのshellの上限を変えるために`CAP_SYS_RESOURCE`を足す。
 
-Docker Desktop上のLinuxはarm64で、hosted runnerはx86_64である。CPUアーキテクチャに依存する差は、変数を消してhosted runnerで流せば確かめられる。
+Docker Desktop上のLinuxはarm64で、hosted runnerはx86_64である。candle経由の`gemm-f16`は半精度命令を使い、aarch64 Linuxの既定のtarget featureでは`instruction requires: fullfp16`でコンパイルできない。イメージは`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"`を設定する（Apple siliconはFEAT_FP16を持つ）。CPUアーキテクチャに依存する差は、変数を消してhosted runnerで流せば確かめられる。
 
 ## macOSとWindowsはローカルで検証する
 
