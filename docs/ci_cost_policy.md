@@ -24,9 +24,19 @@ Frontend Playwrightは`apps/desktop/playwright/`のfixtureでIPCを模擬する�
 
 空差分、無効なcommit ID、差分取得エラー、rename、削除、未知パスは全レーンを選ぶ。安全なMarkdownは他の変更と混在しても除外し、残りの差分でレーンを選ぶ。Markdownだけの差分に限り検証レーンを省略する。Rust crateはcore、DSP、media、persist、pluginなどの依存関係を含めてMiriも実行する。workflowに`paths` filterは付けない。GitHubはfilterでworkflow全体をskipするとrequired checkをpendingのままにする。CI workflowは常にselectorとaggregate gateを作る。
 
+## 重いLinuxレーンはself-hosted runnerで動かす
+
+リポジトリはGitHub Freeの組織（ALG-SIT）にあり、private repositoryのhosted runner利用は月$12分の無料枠に限られる。上限額は$0なので、枠を使い切るとその月の残りはCIが動かない。2026-10は4日で枠を使い切り、2026-12も11日までに半分を使った（2026-12-11決定）。1回の全レーン実行は約77分で、そのうちRust workspace testsが約51分を占める。
+
+Rust Clippy、Rust workspace tests、headless backend acceptance、mocked browser UIの4ジョブは、`runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}`で実行先を選ぶ。repository variable `CI_HEAVY_RUNNER`にrunnerのlabel（`floataidaw-linux`）を設定するとself-hosted runnerで動き、変数を消すとhosted runnerへ戻る。runnerを止める間は変数を消す。消さないとジョブはrunnerを待ったまま進まない。selector、gate、Frontend、Rust fmt、Miri、Python trainingは短いのでhosted runnerに残す。
+
+self-hosted runnerは`ci/self-hosted-runner/`のDockerイメージ（GitHub公式のactions-runnerにTauri/ALSAのsystem packageとRust stableを加えたもの）で動く。`ci/self-hosted-runner/runner_loop.sh`がジョブ1件ごとに`--ephemeral`のコンテナを作って登録し、終わったら捨てる。前のジョブの生成物やPRのコードは次のジョブへ残らない。登録にはrepository adminの`gh`ログインが要る。plugin sandboxのテストが`prlimit`でmemlockを256 MiBへ上げるので、コンテナは`--ulimit memlock=268435456:268435456`で起動し、rootから別ユーザーのshellの上限を変えるために`CAP_SYS_RESOURCE`を足す。
+
+Docker Desktop上のLinuxはarm64で、hosted runnerはx86_64である。candle経由の`gemm-f16`は半精度命令を使い、aarch64 Linuxの既定のtarget featureでは`instruction requires: fullfp16`でコンパイルできない。イメージは`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"`を設定する（Apple siliconはFEAT_FP16を持つ）。Docker DesktopのVMは約8 GiBで、GNU ldは`float-desktop`のtestバイナリのリンク中にOOMで落ちる（`ld terminated with signal 9`）。イメージはmoldでリンクし（`-C link-arg=-fuse-ld=mold`）、`CARGO_BUILD_JOBS=4`（hosted runnerのvCPU数）にする。CPUアーキテクチャに依存する差は、変数を消してhosted runnerで流せば確かめられる。
+
 ## macOSとWindowsはローカルで検証する
 
-GitHub Actionsは`ubuntu-latest`だけを使う。macOS runnerは10倍、Windows runnerは2倍の分数で課金され、以前のplatform jobは全レーン実行の課金分数の約4割を占めていた。macOSとWindowsはローカル機で実行できるため、hosted runnerには戻さない。
+GitHub ActionsはLinuxだけを使う。macOS runnerは10倍、Windows runnerは2倍の分数で課金され、以前のplatform jobは全レーン実行の課金分数の約4割を占めていた。macOSとWindowsはローカル機で実行できるため、hosted runnerには戻さない。
 
 macOS・Windows固有コード（`cfg(target_os)`、native editor、ACP起動、export manifest、VST3 degradeなど）またはRust crateを変更したPRは、マージ前に次を実行し、結果をPRに記載する。
 

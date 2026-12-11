@@ -103,7 +103,7 @@ jobs:
     name: Mocked browser UI tests
     needs: [selector, evidence-lookup, frontend]
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.frontend.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.browser == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     # On the Ubuntu 26.04 runner, 25 minutes covered only 217 of 284 serial tests.
     timeout-minutes: 45
     steps:
@@ -125,7 +125,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/bun.lock') }}
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: bun run playwright install --with-deps chromium
@@ -171,7 +171,7 @@ jobs:
     name: Rust Clippy prerequisite
     needs: [selector, evidence-lookup, rust-fmt]
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-fmt.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.rust == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -192,7 +192,7 @@ jobs:
     name: Rust workspace tests
     needs: [selector, evidence-lookup, rust-clippy]
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.rust == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     # Diagnostic ceiling; the cause of the prior 60-minute cancellations is unknown.
     timeout-minutes: 90
     env:
@@ -267,7 +267,7 @@ jobs:
     name: Headless backend acceptance
     needs: [selector, evidence-lookup, rust-clippy]
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.backend == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -303,7 +303,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/bun.lock') }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/bun.lock') }}
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: bun run playwright install --with-deps chromium
