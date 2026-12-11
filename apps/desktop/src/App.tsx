@@ -67,7 +67,7 @@ import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { CommandPalette } from "./components/CommandPalette";
-import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
+import { ShortcutsDialog, chordLabel, shortcutHint } from "./components/ShortcutsDialog";
 import { useUndoNotice } from "./useUndoNotice";
 import { AuditionScheduler } from "./auditionScheduler";
 import { TrackSends, sendRouteKey, sendCreationError } from "./components/TrackSends";
@@ -199,8 +199,8 @@ export function canUseAdjustRouting(plan: AiPlanStep[]): boolean {
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
-import { MetronomeControl } from "./components/MetronomeControl";
-import { dispatchEditorZoom, type EditorZoomAction } from "./editorZoom";
+import { COUNT_IN_OPTIONS, MetronomeControl } from "./components/MetronomeControl";
+import { dispatchEditorZoom, editorZoomActionForKey, hasEditorZoom, type EditorZoomAction } from "./editorZoom";
 import { TimelineLaneToggles } from "./components/TimelineLaneToggles";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
@@ -1254,6 +1254,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const paletteZoomFocus = useRef<Element | null>(null);
   const zoomEditor = useCallback((action: EditorZoomAction, focus = document.activeElement) => {
     dispatchEditorZoom(action, focus, fallback => {
+      // The arrangement has fixed lane heights; vertical zoom belongs to the piano roll.
+      if (fallback === "inY" || fallback === "outY") return;
       if (fallback === "fit") timelineRef.current?.fit();
       else timelineRef.current?.zoom(fallback === "in" ? 1 / 1.2 : 1.2);
     });
@@ -3133,15 +3135,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return;
       }
 
-      if (event.key === "+" || event.key === "=") {
+      const zoomAction = editorZoomActionForKey(event);
+      if (zoomAction) {
         event.preventDefault();
-        zoomEditor("in");
-        return;
-      }
-
-      if (event.key === "-") {
-        event.preventDefault();
-        zoomEditor("out");
+        zoomEditor(zoomAction);
         return;
       }
 
@@ -4164,12 +4161,25 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   });
   const isPlaying = (transport ?? ui.project?.transport)?.playing ?? false;
   const cannotSwitchProject = ui.busy || isExporting || isCaptureActive || !!importActivity || aiGenerating || !!ui.project?.recording.recording || recordingTakePending;
+  // Count-in is shared by the metronome menu and the palette; it is locked while recording.
+  const countInLocked = ui.busy || isCaptureActive || !!ui.project?.recording.recording;
+  const setCountIn = (countInBars: number) => {
+    if (countInLocked) return;
+    void run(() => invoke("arm_recording", {
+      track: ui.project?.recording.armed_track ?? null,
+      inputSource: ui.project?.recording.input_source ?? null,
+      countInBars,
+    }));
+  };
   const paletteCommands = [
     paletteItem("transport", isPlaying ? "transport.stop" : "transport.play", isPlaying ? "stop" : "play", () => void controlTransport(isPlaying ? "stop" : "play"), { shortcut: shortcutHint("play") }),
     paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordingTakePending && !recordTargetTrack }),
     paletteItem("transport", "transport.returnToStart", "start", () => void controlTransport("seek"), { shortcut: shortcutHint("home") }),
     paletteItem("transport", "transport.loop", "loop", () => void toggleLoop(), { shortcut: shortcutHint("loop") }),
     paletteItem("transport", "transport.metronome", "metronome", () => void toggleMetronome()),
+    ...COUNT_IN_OPTIONS.map((key, bars) => paletteItem("transport", "cmd.countInOption", "metronome", () => setCountIn(bars), {
+      label: t("cmd.countInOption", { length: t(key) }), disabled: countInLocked,
+    })),
     paletteItem("edit", "transport.undo", "undo", () => void run(() => invokeHistoryMove("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
     paletteItem("edit", "transport.redo", "redo", () => void run(() => invokeHistoryMove("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
     paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
@@ -4184,6 +4194,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("view", "timeline.zoomIn", "plus", () => zoomEditor("in", paletteZoomFocus.current), { shortcut: "+" }),
     paletteItem("view", "timeline.zoomOut", "minus", () => zoomEditor("out", paletteZoomFocus.current), { shortcut: "−" }),
     paletteItem("view", "shortcuts.fit", "expand", () => zoomEditor("fit", paletteZoomFocus.current), { shortcut: shortcutHint("fit") }),
+    paletteItem("view", "piano.zoomInVertical", "plus", () => zoomEditor("inY", paletteZoomFocus.current), { shortcut: shortcutHint("zoomVertical"), disabled: !hasEditorZoom(paletteZoomFocus.current) }),
+    paletteItem("view", "piano.zoomOutVertical", "minus", () => zoomEditor("outY", paletteZoomFocus.current), { shortcut: chordLabel({ alt: true, keys: ["−"] }), disabled: !hasEditorZoom(paletteZoomFocus.current) }),
     paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setLibraryOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
@@ -4224,6 +4236,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "view.zoom_in": () => zoomEditor("in"),
     "view.zoom_out": () => zoomEditor("out"),
     "view.zoom_fit": () => zoomEditor("fit"),
+    "view.zoom_in_vertical": () => zoomEditor("inY"),
+    "view.zoom_out_vertical": () => zoomEditor("outY"),
     "help.shortcuts": () => setShowShortcutsHelp(true),
   };
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
@@ -4358,11 +4372,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <MetronomeControl enabled={transport?.metronome_enabled ?? false} disabled={ui.busy || isCaptureActive}
             recording={ui.project.recording.recording} countInBars={ui.project.recording.count_in_bars}
             onToggle={() => void toggleMetronome()}
-            onCountIn={countInBars => void run(() => invoke("arm_recording", {
-              track: ui.project?.recording.armed_track ?? null,
-              inputSource: ui.project?.recording.input_source ?? null,
-              countInBars,
-            }))} onSettings={() => void openSettings("audio")} />
+            onCountIn={setCountIn} onSettings={() => void openSettings("audio")} />
         </nav>
         <div className="toolbar-actions">
           <div className="transport-group transport-actions">

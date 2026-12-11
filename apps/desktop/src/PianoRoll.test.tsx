@@ -27,7 +27,7 @@ import {
   PIANO_ZOOM_X_RANGE,
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
-import { dispatchEditorZoom } from "./editorZoom";
+import { dispatchEditorZoom, editorZoomActionForKey } from "./editorZoom";
 import type { Batch, ClipDetail, Command, MidiNote } from "./types";
 import { midiNoteMagicId } from "./partnerMagic";
 
@@ -438,6 +438,95 @@ describe("PianoRoll Coordinates and Helpers", () => {
         expect(fallback).not.toHaveBeenCalled();
         await act(async () => dispatchEditorZoom("in", document.body, fallback));
         expect(fallback).toHaveBeenCalledWith("in");
+      } finally { await destroy(); }
+    });
+
+    it("zooms vertically from the View menu, palette, and Option/Alt +/− within the Alt+wheel range", async () => {
+      const { host, apply, destroy } = await mountNoteTools();
+      // Mirrors App's global keydown routing, which sends zoom keys to the focused editor.
+      const route = (event: KeyboardEvent) => {
+        const action = editorZoomActionForKey(event);
+        if (action) dispatchEditorZoom(action, document.activeElement, fallback);
+      };
+      const fallback = vi.fn();
+      window.addEventListener("keydown", route);
+      try {
+        const editor = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+        const grid = host.querySelector<HTMLElement>(".piano-roll-grid-wrapper")!;
+        const size = () => [parseFloat(grid.style.width), parseFloat(grid.style.height)];
+        const [width, initialHeight] = size();
+        await act(async () => dispatchEditorZoom("inY", editor, fallback));
+        expect(size()[0]).toBe(width);
+        expect(size()[1]).toBeGreaterThan(initialHeight);
+        await act(async () => dispatchEditorZoom("outY", editor, fallback));
+        await act(async () => dispatchEditorZoom("outY", editor, fallback));
+        expect(size()[1]).toBeLessThan(initialHeight);
+
+        editor.focus();
+        const before = size()[1];
+        // macOS reports Option+= as "≠"; the chord is matched by physical key.
+        const zoomIn = new KeyboardEvent("keydown", { key: "≠", code: "Equal", altKey: true, bubbles: true, cancelable: true });
+        await act(async () => editor.dispatchEvent(zoomIn));
+        expect(zoomIn.defaultPrevented).toBe(false);
+        expect(size()[1]).toBeGreaterThan(before);
+        expect(size()[0]).toBe(width);
+        await act(async () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "–", code: "Minus", altKey: true, bubbles: true, cancelable: true })));
+        expect(size()[1]).toBeCloseTo(before, 5);
+        expect(apply).not.toHaveBeenCalled();
+
+        // The keyboard path stops at the same limit as Alt+wheel.
+        for (let step = 0; step < 40; step += 1) await act(async () => dispatchEditorZoom("inY", editor, fallback));
+        const max = size()[1];
+        await act(async () => editor.dispatchEvent(new WheelEvent("wheel", { altKey: true, deltaY: -400, cancelable: true })));
+        expect(size()[1]).toBe(max);
+        for (let step = 0; step < 40; step += 1) await act(async () => editor.dispatchEvent(new WheelEvent("wheel", { altKey: true, deltaY: 400, cancelable: true })));
+        const min = size()[1];
+        await act(async () => dispatchEditorZoom("outY", editor, fallback));
+        expect(size()[1]).toBe(min);
+        expect(fallback).not.toHaveBeenCalled();
+      } finally { window.removeEventListener("keydown", route); await destroy(); }
+    });
+
+    it("opens the note menu from the keyboard at the selection and returns focus on Escape", async () => {
+      const { host, apply, destroy } = await mountNoteTools();
+      const key = async (target: Element, init: KeyboardEventInit) => {
+        const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+        await act(async () => target.dispatchEvent(event));
+        return event;
+      };
+      const menu = () => document.querySelector<HTMLElement>('.piano-note-menu[role="menu"]');
+      try {
+        const editor = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+        editor.focus();
+        // Nothing selected: the key does nothing and is left to the platform.
+        const idle = await key(editor, { key: "ContextMenu" });
+        expect(menu()).toBeNull();
+        expect(idle.defaultPrevented).toBe(false);
+
+        await key(editor, { key: "a", ctrlKey: true });
+        const note = host.querySelector<HTMLElement>(".grid-note.selected")!;
+        note.getBoundingClientRect = () => ({ left: 120, top: 180, right: 160, bottom: 200, width: 40, height: 20, x: 120, y: 180, toJSON: () => ({}) });
+        const opened = await key(editor, { key: "ContextMenu" });
+        expect(opened.defaultPrevented).toBe(true);
+        expect(menu()).not.toBeNull();
+        expect([menu()!.style.left, menu()!.style.top]).toEqual(["120px", "200px"]);
+        expect(menu()!.contains(document.activeElement)).toBe(true);
+        await key(document.activeElement!, { key: "Escape" });
+        expect(menu()).toBeNull();
+        expect(document.activeElement).toBe(editor);
+        expect(host.querySelector(".grid-note.selected")).not.toBeNull();
+
+        await key(editor, { key: "F10", shiftKey: true });
+        expect(menu()).not.toBeNull();
+        const humanize = [...menu()!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.textContent?.includes("Humanize"))!;
+        await act(async () => humanize.click());
+        expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ commands: [expect.objectContaining({ kind: "humanize_notes" })] }));
+
+        // Text fields and selects inside the piano roll keep the key.
+        const select = host.querySelector<HTMLSelectElement>(".piano-roll-toolbar select")!;
+        const typed = await key(select, { key: "ContextMenu" });
+        expect(typed.defaultPrevented).toBe(false);
+        expect(menu()).toBeNull();
       } finally { await destroy(); }
     });
 

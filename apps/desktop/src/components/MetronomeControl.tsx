@@ -4,6 +4,9 @@ import { useI18n } from "../i18n";
 import { Icon } from "./Icon";
 import "./metronome-control.css";
 
+/** Count-in choices in bars (index = bars), shared with the command palette. */
+export const COUNT_IN_OPTIONS = ["uiTidy.countInNone", "transport.countInOneBar", "transport.countInTwoBars"] as const;
+
 interface Props {
   enabled: boolean;
   disabled: boolean;
@@ -99,7 +102,7 @@ export function MetronomeControl({ enabled, disabled, recording, countInBars, on
       <hr role="separator" />
       <div role="group" aria-labelledby={`${id}-count-in`}>
         <div id={`${id}-count-in`} className="metronome-menu-heading">{t("transport.countIn")}</div>
-        {(["uiTidy.countInNone", "transport.countInOneBar", "transport.countInTwoBars"] as const).map((key, bars) => (
+        {COUNT_IN_OPTIONS.map((key, bars) => (
           <button key={key} type="button" role="menuitemradio" aria-checked={bars === countInBars}
             aria-disabled={recording || disabled} tabIndex={-1}
             onClick={() => { if (!recording && !disabled) select(() => onCountIn(bars)); }}>

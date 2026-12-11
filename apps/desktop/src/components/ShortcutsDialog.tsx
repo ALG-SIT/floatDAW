@@ -8,6 +8,8 @@ import { CloseButton } from "./CloseButton";
 /** Modifier-aware key description. `primary` is ⌘ on macOS and Ctrl elsewhere. */
 export interface ShortcutKeys {
   primary?: boolean;
+  /** Option on macOS, Alt elsewhere. */
+  alt?: boolean;
   shift?: boolean;
   keys: string[];
 }
@@ -65,6 +67,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: "shortcuts.groupView",
     entries: [
       { id: "zoom", label: "shortcuts.zoom", chords: [{ keys: ["+"] }, { keys: ["−"] }] },
+      { id: "zoomVertical", label: "shortcuts.zoomVertical", chords: [{ alt: true, keys: ["="] }, { alt: true, keys: ["−"] }] },
       { id: "fit", label: "shortcuts.fit", chords: [{ shift: true, keys: ["F"] }] },
       { id: "editor", label: "shortcuts.toggleEditor", chords: [{ primary: true, keys: ["J"] }] },
       { id: "browser", label: "shortcuts.browser", chords: [{ primary: true, keys: ["F"] }] },
@@ -91,6 +94,7 @@ export function isMacPlatform(platform?: string): boolean {
 export function chordKeyCaps(chord: ShortcutKeys, mac = isMacPlatform()): string[] {
   const caps: string[] = [];
   if (chord.primary) caps.push(mac ? "⌘" : "Ctrl");
+  if (chord.alt) caps.push(mac ? "⌥" : "Alt");
   if (chord.shift) caps.push(mac ? "⇧" : "Shift");
   return [...caps, ...chord.keys];
 }

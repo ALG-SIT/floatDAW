@@ -782,6 +782,7 @@ const PianoRollBody = memo(function PianoRollBody({
   const zoomRef = useRef({ x: zoomX, y: zoomY });
   zoomRef.current = { x: zoomX, y: zoomY };
   const pendingScrollRef = useRef<{ left?: number; top?: number } | null>(null);
+  const zoomAtRef = useRef<((x: number, y: number, factor: number, vertical: boolean) => void) | null>(null);
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -827,10 +828,12 @@ const PianoRollBody = memo(function PianoRollBody({
       zoomAt(clientX, clientY, scale / gestureScale, false);
       gestureScale = scale;
     };
+    zoomAtRef.current = zoomAt;
     container.addEventListener("wheel", onWheel, { passive: false });
     container.addEventListener("gesturestart", onGestureStart, { passive: false });
     container.addEventListener("gesturechange", onGestureChange, { passive: false });
     return () => {
+      zoomAtRef.current = null;
       container.removeEventListener("wheel", onWheel);
       container.removeEventListener("gesturestart", onGestureStart);
       container.removeEventListener("gesturechange", onGestureChange);
@@ -850,6 +853,13 @@ const PianoRollBody = memo(function PianoRollBody({
         if (beats <= 0) return;
         setZoomX(clampZoom((container.clientWidth - 60) / beats, PIANO_ZOOM_X_RANGE));
         container.scrollLeft = 0;
+        return;
+      }
+      if (action === "inY" || action === "outY") {
+        // Same range and anchoring as Alt+wheel, centred on the visible keys.
+        if (!container) return;
+        const rect = container.getBoundingClientRect();
+        zoomAtRef.current?.(rect.left, rect.top + container.clientHeight / 2, action === "inY" ? 1.25 : 0.8, true);
         return;
       }
       setZoomX(clampZoom(zoomRef.current.x * (action === "in" ? 1.25 : 0.8), PIANO_ZOOM_X_RANGE));
@@ -908,6 +918,18 @@ const PianoRollBody = memo(function PianoRollBody({
     }
   }, [busy, selectedNotes, clip.clip_id, onApplyBatch, t, quantizePreferences, snapMode, localStartTick, clipLen, setSelectedNotes]);
 
+  // Where the keyboard-opened note menu appears: under the leftmost rendered selected note,
+  // or the top-left of the grid when the selection is scrolled out of the rendered window.
+  const selectionMenuAnchor = useCallback(() => {
+    const container = scrollContainerRef.current;
+    const rects = Array.from(container?.querySelectorAll<HTMLElement>(".grid-note.selected:not(.piano-inactive-note)") ?? [])
+      .map(element => element.getBoundingClientRect())
+      .sort((left, right) => left.left - right.left || left.top - right.top);
+    if (rects[0]) return { x: rects[0].left, y: rects[0].bottom };
+    const rect = container?.getBoundingClientRect();
+    return { x: (rect?.left ?? 0) + 60, y: rect?.top ?? 0 };
+  }, []);
+
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
@@ -915,6 +937,15 @@ const PianoRollBody = memo(function PianoRollBody({
       if (e.nativeEvent.isComposing) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+        // Keyboard equivalent of right-clicking the selection; with nothing selected it does nothing.
+        if (busy || editMode !== "idle" || selectedNotes.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedEventIndices([]);
+        setNoteMenu({ clipId: clip.clip_id, ...selectionMenuAnchor() });
+        return;
+      }
       if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "v")) {
         e.preventDefault();
         e.stopPropagation();
@@ -1085,7 +1116,7 @@ const PianoRollBody = memo(function PianoRollBody({
         setDraggedNotes(null);
       }
     },
-    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, midiContent, notes, snapMode, onApplyBatch, applyNoteAction, setSelectedNotes]
+    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, editMode, midiContent, notes, snapMode, onApplyBatch, applyNoteAction, setSelectedNotes, selectionMenuAnchor]
   );
 
   // Mouse handlers for Note Grid

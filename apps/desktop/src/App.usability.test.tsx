@@ -134,6 +134,61 @@ it("keeps a focused editor as the zoom target when the palette takes focus", asy
   expect(fit).toHaveBeenCalledOnce();
 });
 
+it("routes vertical zoom from Option/Alt +/−, the View menu, and the palette only to a focused editor", async () => {
+  const editor = document.createElement("div");
+  const child = document.createElement("button");
+  editor.append(child); host.append(editor);
+  const handleZoom = vi.fn();
+  const unregister = registerEditorZoom(editor, handleZoom);
+  zoom.mockClear(); fit.mockClear();
+  child.focus();
+  const zoomIn = await press(child, { key: "≠", code: "Equal", altKey: true });
+  expect(zoomIn.defaultPrevented).toBe(true);
+  // Windows/Linux report Alt+= with the plain key; it must not fall through to horizontal zoom.
+  await press(child, { key: "=", code: "Equal", altKey: true });
+  await press(child, { key: "–", code: "Minus", altKey: true });
+  await press(child, { key: "+", code: "Equal", shiftKey: true });
+  await emit("float://native-menu-action", "view.zoom_in_vertical");
+  await emit("float://native-menu-action", "view.zoom_out_vertical");
+  await press(child, { key: "k", code: "KeyK", metaKey: true });
+  const option = (label: string) => Array.from(host.querySelectorAll<HTMLElement>('[role="option"]')).find(item => item.textContent?.includes(label));
+  // jsdom is not macOS, so the hint uses the Alt spelling (⌥= on a Mac).
+  expect(option("Zoom In Vertically")?.textContent).toContain("Alt+=");
+  expect(option("Zoom Out Vertically")?.textContent).toContain("Alt+−");
+  await click(option("Zoom Out Vertically")!);
+  expect(handleZoom.mock.calls).toEqual([["inY"], ["inY"], ["outY"], ["in"], ["inY"], ["outY"], ["outY"]]);
+  expect(zoom).not.toHaveBeenCalled();
+  // Outside the piano roll the arrangement keeps its lane height and the palette items are disabled.
+  unregister();
+  child.focus();
+  await press(child, { key: "≠", code: "Equal", altKey: true });
+  await emit("float://native-menu-action", "view.zoom_in_vertical");
+  expect(zoom).not.toHaveBeenCalled();
+  expect(fit).not.toHaveBeenCalled();
+  await press(child, { key: "k", code: "KeyK", metaKey: true });
+  expect(option("Zoom In Vertically")?.getAttribute("aria-disabled")).toBe("true");
+});
+
+it("sets the count-in from the command palette with the metronome menu's recording guard", async () => {
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true });
+  const options = () => Array.from(host.querySelectorAll<HTMLElement>('[role="option"]')).filter(item => item.textContent?.includes("Count-in:"));
+  expect(options().map(item => item.textContent?.match(/Count-in: (None|\d bars?)/)?.[0])).toEqual(["Count-in: None", "Count-in: 1 bar", "Count-in: 2 bars"]);
+  await click(options()[2]);
+  expect(calls.filter(call => call.command === "arm_recording").map(call => call.args)).toEqual([{ track: null, inputSource: null, countInBars: 2 }]);
+  expect(host.querySelector('[data-testid="command-palette"]')).toBeNull();
+
+  project.recording.recording = true;
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
+  calls.length = 0;
+  await press(document.body, { key: "k", code: "KeyK", metaKey: true });
+  expect(options()).toHaveLength(3);
+  expect(options().every(item => item.getAttribute("aria-disabled") === "true")).toBe(true);
+  await click(options()[1]);
+  expect(calls.some(call => call.command === "arm_recording")).toBe(false);
+});
+
 const metronomeButton = () => host.querySelector<HTMLButtonElement>(".transport-metronome")!;
 const openMetronomeMenu = async () => {
   await act(async () => metronomeButton().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
