@@ -6,7 +6,7 @@ CIはmainへのpush、Pull Request、手動dispatchで起動する。Actions利�
 
 Draft PRの作成、更新、再openでは、差分に応じた安価なpreflightだけを実行する。Frontend変更では`bun run build`と`bun run test`を実行し、Rust変更では`cargo fmt --all -- --check`を実行する。Draftのまま修正を続けても、Clippy、workspace tests、browser UI、backend acceptance、Miri、Python trainingは開始しない。
 
-`ready_for_review`ではpayloadの`pull_request.draft`がfalseであることを確認して、選択した全レーンを実行する。ready状態のPR更新も同じ範囲を実行する。Draft PRはReadyにする前に全CIを通す必要はない。マージ前にはReady後の`CI gate`成功と、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認する。
+`ready_for_review`ではpayloadの`pull_request.draft`がfalseであることを確認して、選択した全レーンを実行する。ready状態のPR更新も同じ範囲を実行する。Draft PRはReadyにする前に全CIを通す必要はない。マージ前にはReady後の`CI gate`成功と、最新headに対するCodexレビューで新しい指摘がないことを確認する。GitHub Copilotのレビューは使わない。
 
 ## レーン選択
 

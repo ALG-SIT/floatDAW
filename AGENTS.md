@@ -75,7 +75,7 @@ CIはfrontend、mocked browser UI、Rust fmt/Clippy/tests、headless backend acc
 
 安全なMarkdownは混在差分からも除外する。Rust crateの変更では、core、DSP、media、persist、pluginなど依存関係の見落としを避けるためMiriも実行する。Rust fmtはOS依存パッケージ導入より前に実行し、Clippy成功後にRust tests、backend、Miriを開始する。rust-testは独立runnerで動くため、Tauri/ALSA system package、Python 3.12とtraining requirements、desktop npm依存とfrontend buildをjob内で用意する。backendの実UI layout sweepもChromiumを必要とし、Playwright cacheをjob内でrestore/installする。Frontend build/unit成功後にmocked browser UIテストを開始する。`CI gate`はselectorを含む必須ジョブの実結果を照合し、失敗・cancelled・予期しないskipを成功として扱わない。
 
-Draft PRはReady for Reviewへ変更する前に全CIを通す必要はない。Ready後は選択されたCI gateを通し、最新headに対するGitHub Copilotレビューで新しい指摘がないことを確認してからマージする。main pushは通常、差分に対応するレーンを実行する。成功したReady PR runのCI gateが作るversion付き証拠artifactが、mainのcheckout tree、policy fingerprint、必要laneと一致し、GitHub API上のworkflow path、同一repository、source commit tree、run attempt、必要job conclusions、artifact所有runも一致する場合だけ、そのレーンを再利用する。API障害、証拠欠落、期限切れ、tree/policy/lane不一致ではmain検証を実行する。手動dispatchは全レーンを選び、毎週月曜の定期実行もmain全レーンを検証する。
+Draft PRはReady for Reviewへ変更する前に全CIを通す必要はない。Ready後は選択されたCI gateを通し、最新headに対するCodexレビューで新しい指摘がないことを確認してからマージする。main pushは通常、差分に対応するレーンを実行する。成功したReady PR runのCI gateが作るversion付き証拠artifactが、mainのcheckout tree、policy fingerprint、必要laneと一致し、GitHub API上のworkflow path、同一repository、source commit tree、run attempt、必要job conclusions、artifact所有runも一致する場合だけ、そのレーンを再利用する。API障害、証拠欠落、期限切れ、tree/policy/lane不一致ではmain検証を実行する。手動dispatchは全レーンを選び、毎週月曜の定期実行もmain全レーンを検証する。
 
 選択、gate、証拠の回帰テストとevent matrixを次で実行する。
 
@@ -204,12 +204,12 @@ docs: 開発者向けのテスト手順を追加する
 
 ### PRの進め方（マージまで）
 
-リポジトリは`maluyuu/floatAIDAW`（旧`ALG-SIT/floatAIDAW`）。PRは次の順で進める。
+リポジトリは`ALG-SIT/floatAIDAW`（2026-12に`maluyuu/floatAIDAW`から移した）。PRは次の順で進める。
 
 1. Draft PRを作り、selectorとDraft用preflightを通す。Readyにする前に全検証を通す必要はない。
 2. `ready_for_review`でReadyにし、選択された全レーンと`CI gate`を通す。
-3. ReadyにしたらGitHub Copilotにレビューを依頼する（自動レビューが設定されていればそれを待つ。修正をpushしたら再依頼する）。指摘は検証して修正をpushし、スレッドに返信して解決する。push後は選択CIが通ることを確認する。
-4. `CI gate`が成功し、最新headのCopilotレビューで新しい指摘が出なくなったら`main`へマージする。
+3. ReadyにするとCodex（`chatgpt-codex-connector`）が自動でレビューする。修正をpushしたら`@codex review`とコメントして再依頼する。指摘は検証して修正をpushし、スレッドに返信して解決する。push後は選択CIが通ることを確認する。
+4. `CI gate`が成功し、最新headのCodexレビューで新しい指摘が出なくなったら`main`へマージする。GitHub Copilotのレビューは使わない（2026-12-11決定。利用枠不足で動かないことが続いたため）。
 
 レビューしやすいよう、大きなPRは責務単位で分割します。PR本文にはファイル一覧ではなく、利用者とシステムに起きる振る舞いの変化を書いてください。Draft PRは未確定事項を早期共有するときに使い、Readyにする前に説明、スクリーンショット、migration情報を揃えます。Ready後に選択CIと最新headのレビューを完了します。
 
