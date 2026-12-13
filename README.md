@@ -1,14 +1,40 @@
-# Float DAW
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme/logo-light.png">
+    <img alt="Float DAW" src="docs/readme/logo-light.png" width="360">
+  </picture>
+</p>
 
-[![CI](https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml/badge.svg)](https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml"><img src="https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/ALG-SIT/floatDAW/releases/latest"><img src="https://img.shields.io/github/v/release/ALG-SIT/floatDAW?style=flat&color=8f513d" alt="最新リリース"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-62666b?style=flat" alt="macOS | Windows">
+  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat" alt="License: MIT OR Apache-2.0">
+  <img src="https://img.shields.io/badge/plugins-VST3%20%7C%20AU%20%7C%20CLAP-62666b?style=flat" alt="VST3 | AU | CLAP">
+</p>
 
-**人とAIのためのDAW。AIがつくった曲を、音符1つから直せる。**
+<p align="center"><b>人とAIのためのDAW。AIがつくった曲を、音符1つから直せる。</b></p>
+
+<p align="center">AIに頼むと、編集できる曲が返ってくる。手持ちのプラグインも、AIがそのまま使う。</p>
+
+<p align="center">
+  <a href="https://github.com/ALG-SIT/floatDAW/releases/latest"><img src="docs/readme/btn-download.png" height="56" alt="macOS・Windows版をダウンロード"></a>&nbsp;&nbsp;
+  <a href="https://www.youtube.com/watch?v=D1Spg0MRX5E"><img src="docs/readme/btn-mv.png" height="56" alt="AIがつくった曲のMVを見る"></a>
+</p>
+
+<p align="center">
+  <a href="#はじめる">はじめる</a> ·
+  <a href="#使い方">使い方</a> ·
+  <a href="#作例">作例</a> ·
+  <a href="docs/installed_agent_guide.md">ヘッドレス操作</a> ·
+  <a href="docs/README.md">ドキュメント</a> ·
+  <a href="https://alg-sit.club">ALG</a>
+</p>
+
+<p align="center"><img src="docs/readme/hero.webp" width="800" alt="Float DAWの画面。58トラックの管弦楽曲を開いたまま右のAIパネルに「山場の金管をもう少し前に出して」と頼むと、AIが手順を示しながら作業を進める"></p>
 
 Float DAWは、人とAIが同じ編集操作で音楽をつくるデジタル・オーディオ・ワークステーションである。AIに曲を頼むと、トラック、音符、音色、ミックスが編集できるプロジェクトとして並ぶ。「サビのベースを少し下げて」と頼めばその部分だけが変わり、自分で触って直すこともできる。
-
-![Float DAWの画面。右のAIパネルが作業の手順を示しながら、58トラックの管弦楽曲のミキサーを調整している](docs/images/ai-partner.png)
-
-[使い方](#使い方) · [作例](#作例) · [はじめる](#はじめる) · [音楽制作](#音楽制作) · [AIとの共同制作](#aiとの共同制作) · [設計と開発](#設計と開発)
 
 ## 使い方
 
@@ -20,9 +46,14 @@ Float DAWは、人とAIが同じ編集操作で音楽をつくるデジタル・
 
 AIは人と同じ操作を使うので、DAWの機能をすべて使える。手持ちのVST3・AU・CLAPプラグインも、AIが選んでパラメータまで動かす。
 
+<table>
+<tr><td align="center" valign="bottom"><img src="docs/readme/tile-ai.png" width="380" alt="AIパネル。依頼に対して、AIが3つの手順と進み具合を示している"><br><b>AIパネルに頼む</b></td><td align="center" valign="bottom"><img src="docs/readme/tile-piano.png" width="380" alt="ピアノロール。バイオリンの音符が鍵盤に沿って並んでいる"><br><b>音符を1つずつ直す</b></td></tr>
+<tr><td align="center" valign="bottom"><img src="docs/readme/tile-mixer.png" width="380" alt="ミキサー。弦楽器のトラックごとに音源、センド、フェーダーが並んでいる"><br><b>音色とミックスを整える</b></td><td align="center" valign="bottom"><img src="docs/readme/tile-headless.png" width="380" alt="ターミナル。floatctlで曲を開き、58トラック、テンポ66を読み取っている"><br><b>画面なしでも動かせる</b></td></tr>
+</table>
+
 ## 作例
 
-[![【MV】近日点 — Perihelion【Claude Fable 5.2】](https://i.ytimg.com/vi/D1Spg0MRX5E/maxresdefault.jpg)](https://www.youtube.com/watch?v=D1Spg0MRX5E)
+<p align="center"><a href="https://www.youtube.com/watch?v=D1Spg0MRX5E"><img src="https://i.ytimg.com/vi/D1Spg0MRX5E/maxresdefault.jpg" width="640" alt="【MV】近日点 — Perihelion【Claude Fable 5.2】"></a></p>
 
 **近日点 — Perihelion**（58トラック、4,203音符、4:08）。Claude Fable 5.2に「外部プラグインを使った本格的な曲を」と頼み、作曲から音色選び、ミックス、書き出しまでをFloat DAWの上で任せた管弦楽曲である。上の画像からMVを再生できる。
 
@@ -69,13 +100,13 @@ MIDIトラックのインスペクターで「入出力」を開くと、「MIDI
 
 ピッチベンド範囲を持たない旧プロジェクトは、範囲を2半音として読み込む。保存後はschema 12となり、schema 11までに対応した旧版では開けない。
 
-![ピアノロール。Lofi Keysの和音を鍵盤と音符の長さで表示する](docs/images/piano-roll.png)
+![ピアノロール。管弦楽曲のバイオリンの音符を、鍵盤と音符の長さで表示する](docs/images/piano-roll.png)
 
 ### 音色とミックス
 
 ミキサーでは、各トラックの音源、音量、定位、ミュート、ソロ、センドをまとめて操作する。タイムラインと同じ画面で、曲の構成を見ながらバランスを調整できる。
 
-![ミキサー。ドラム、ベース、鍵盤、シンセの音源とフェーダーを並べて表示する](docs/images/mixer.png)
+![ミキサー。弦楽器のトラックごとに音源、エフェクト、センド、フェーダーを並べて表示する](docs/images/mixer.png)
 
 ## AIとの共同制作
 
