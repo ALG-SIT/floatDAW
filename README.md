@@ -1,14 +1,42 @@
 # Float DAW
 
-[![CI](https://github.com/maluyuu/floatAIDAW/actions/workflows/ci.yml/badge.svg)](https://github.com/maluyuu/floatAIDAW/actions/workflows/ci.yml)
+[![CI](https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml/badge.svg)](https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml)
 
-Float DAWは、人間とAIが同じ編集操作を使って音楽を制作するデジタル・オーディオ・ワークステーションである。録音、オーディオ編集、MIDIの作曲、音色選び、ミックス、書き出しを一つのプロジェクトで行う。
+**人とAIのためのDAW。AIがつくった曲を、音符1つから直せる。**
 
-![Float DAWの全体画面。曲の構成と色分けされたMIDIトラックをタイムラインに表示する](docs/images/workspace.png)
+Float DAWは、人とAIが同じ編集操作で音楽をつくるデジタル・オーディオ・ワークステーションである。AIに曲を頼むと、トラック、音符、音色、ミックスが編集できるプロジェクトとして並ぶ。「サビのベースを少し下げて」と頼めばその部分だけが変わり、自分で触って直すこともできる。
 
-[音楽制作](#音楽制作) · [AIとの共同制作](#aiとの共同制作) · [保存と再生](#保存と再生) · [起動](#起動) · [設計と開発](#設計と開発)
+![Float DAWの画面。右のAIパネルが作業の手順を示しながら、58トラックの管弦楽曲のミキサーを調整している](docs/images/ai-partner.png)
 
-人間は画面から、AIは制作APIから操作する。どちらの変更も共通の`Command`として扱い、`CommandBus`が検証、差分の生成、権限の確認、反映、履歴を管理する。誰が編集しても、同じプロジェクトを読み、同じ変更を取り消せる。
+[使い方](#使い方) · [作例](#作例) · [はじめる](#はじめる) · [音楽制作](#音楽制作) · [AIとの共同制作](#aiとの共同制作) · [設計と開発](#設計と開発)
+
+## 使い方
+
+| 使い方 | できること | 始め方 |
+| --- | --- | --- |
+| **アプリ** | 画面で録音、作曲、ミックスをしながら、右のAIパネルに頼む | [Releases](https://github.com/ALG-SIT/floatDAW/releases/latest)からmacOS版（`.dmg`）かWindows版のインストーラーを入れる |
+| **自分のAIエージェント** | ふだん使っているCodexやClaudeをAIパネルにつなぎ、自分のアカウントで作曲・編曲・ミックスを頼む | [ACP Partnerガイド](docs/ai/acp_partner_guide.md) |
+| **ヘッドレス** | アプリの画面を開かずに、コマンドやスクリプトから曲を読み、編集し、書き出す | アプリに同梱の`floatctl`。[操作ガイド](docs/installed_agent_guide.md) |
+
+AIは人と同じ操作を使うので、DAWの機能をすべて使える。手持ちのVST3・AU・CLAPプラグインも、AIが選んでパラメータまで動かす。
+
+## 作例
+
+[![【MV】近日点 — Perihelion【Claude Fable 5.2】](https://i.ytimg.com/vi/D1Spg0MRX5E/maxresdefault.jpg)](https://www.youtube.com/watch?v=D1Spg0MRX5E)
+
+**近日点 — Perihelion**（58トラック、4,203音符、4:08）。Claude Fable 5.2に「外部プラグインを使った本格的な曲を」と頼み、作曲から音色選び、ミックス、書き出しまでをFloat DAWの上で任せた管弦楽曲である。上の画像からMVを再生できる。
+
+## はじめる
+
+1. [Releases](https://github.com/ALG-SIT/floatDAW/releases/latest)からアプリを入れて起動する。
+2. 右のAIパネルでモデルを選ぶ。手元のPCで動くモデル、クラウドのモデル、自分のCodexやClaudeから選べる。
+3. やりたいことをそのまま頼む。
+
+```text
+Lo-fiのビートを1曲つくって。テンポは80くらい、ベースは控えめに。
+```
+
+AIは進め方をパネルに示しながらトラックを並べ、音を聴いて確かめる。気に入らない部分は言葉で頼み直すか、自分で直す。
 
 ## 音楽制作
 
@@ -73,13 +101,13 @@ macOSでプロジェクトを開いたままログアウトやシャットダウ
 
 プロジェクトの現在状態、メディア、プラグインの状態を保存し、履歴とUndoを管理する。音声エンジンでは、リアルタイムのコールバックにメモリ確保、ロック、ファイル操作、待機処理を置かず、再生グラフの構築と回収を別のスレッドで行う。
 
-## 起動
+## ソースから起動する
 
-ソースから開発用アプリを起動する。
+開発用のアプリをソースから起動する。
 
 ```sh
-git clone https://github.com/maluyuu/floatAIDAW.git
-cd floatAIDAW/apps/desktop
+git clone https://github.com/ALG-SIT/floatDAW.git
+cd floatDAW/apps/desktop
 bun install --frozen-lockfile
 bun run tauri dev
 ```
@@ -89,6 +117,8 @@ Rustは`rust-toolchain.toml`で指定した1.97.0をrustupで自動選択する�
 ## 設計と開発
 
 RustのオーディオエンジンとTauri 2、React / TypeScriptのUIで構成する。UI、制作API、永続化、プラグインホストの責務を分け、編集は共通のCommandBusへ集約する。
+
+人間は画面から、AIは制作APIから操作する。どちらの変更も共通の`Command`として扱い、`CommandBus`が検証、差分の生成、権限の確認、反映、履歴を管理する。誰が編集しても、同じプロジェクトを読み、同じ変更を取り消せる。
 
 ```mermaid
 flowchart LR
