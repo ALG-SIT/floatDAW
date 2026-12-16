@@ -98,6 +98,8 @@ Windows では Git Bash から実行する（PowerShell からは Git の bash.e
 
 Automation RPCの`duplicate_tracks`は`track_ids`と`base_revision`を必須とする。
 Command schema v16で追加した`include_clips`を省略するか`false`にすると設定だけを複製する。`true`にすると反復素材を含むリージョンも独立したIDで複製し、選択全体を1回でUndoできる。
+
+タイムラインで反復素材の左端を短くし、Option（Alt）ドラッグと切り取り後の貼り付けで、先頭の音と非表示のノートが元と一致することを確認する。コピー時の履歴が失われた場合は、別の内容を貼り付けずに`StaleDraft`を返す。
 `trackIds`、`baseRevision`、`includeClips`も受け付ける。両表記を渡す場合は、JSON値が同一のときだけ
 受け付け、異なる値は拒否する。revisionは`u64`の整数として検査し、文字列、浮動小数点数、
 負数、範囲外の値を変換しない。ネイティブTauriの呼び出しは従来どおりcamelCaseを使う。

@@ -258,7 +258,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const peaksRef = useRef<Map<string, PeakData>>(new Map());
   const pendingPeaksRef = useRef<Map<string, string>>(new Map());
   const tracksRef = useRef(projectTracks);
-  const clipboardRef = useRef<LocatedClip[]>([]);
+  const clipboardRef = useRef<{ revision: number; clips: LocatedClip[] } | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const [dragVersion, setDragVersion] = useState(0);
   const [hoverEdge, setHoverEdge] = useState<{ id: string; kind: ClipEdge } | null>(null);
@@ -1035,9 +1035,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
       const primaryCmds: Batch["commands"] = drag.clips.map((item, idx) => {
         const activeClip = activeClips[idx];
-        if (drag.duplicate) return { kind: "add_clip" as const, payload: {
-          track: tracks[item.trackIndex + drag.trackDelta].track_id, clip: activeClip.clip_id,
-          placement: activeClip.placement, extent: structuredClone(item.clip.extent), content: structuredClone(item.clip.content),
+        if (drag.duplicate) return { kind: "duplicate_clip", payload: {
+          source_clip_id: item.clip.clip_id, new_clip_id: activeClip.clip_id,
+          target_track_id: tracks[item.trackIndex + drag.trackDelta].track_id, at: activeClip.placement,
         }};
         return { kind: "move_clip" as const, payload: { clip: item.clip.clip_id,
           to: activeClip.placement, track: tracks[item.trackIndex + drag.trackDelta].track_id } };
@@ -1057,7 +1057,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
-  const copy = useCallback(() => { clipboardRef.current = selectedLocated().map((item) => structuredClone(item)); }, [selectedLocated]);
+  const copy = useCallback(() => {
+    const clips = selectedLocated();
+    clipboardRef.current = clips.length ? { revision, clips: structuredClone(clips) } : null;
+  }, [revision, selectedLocated]);
   const remove = useCallback(() => {
     const clips = selectedLocated();
     if (!clips.length) return;
@@ -1065,8 +1068,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     onSelectionChange(new Set(), null);
   }, [onApplyBatch, onSelectionChange, selectedLocated]);
   const paste = useCallback((at = playheadSample) => {
-    const clips = clipboardRef.current;
-    if (!clips.length) return;
+    if (!clipboardRef.current) return;
+    const { clips, revision: copiedAt } = clipboardRef.current;
     const starts = pasteStartSamples(clips.map((item) => clipStartSample(item.clip, timebase)), at);
     const activeClips: ClipDetail[] = clips.map((item, index) => ({
       ...item.clip,
@@ -1084,10 +1087,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
     const overlapCmds = resolveOverlaps(virtualTracks, activeClips, timebase);
 
-    const primaryCmds: Batch["commands"] = clips.map((item, index) => ({ kind: "add_clip", payload: {
-      track: item.track.track_id, clip: activeClips[index].clip_id,
-      placement: activeClips[index].placement,
-      extent: structuredClone(item.clip.extent), content: structuredClone(item.clip.content),
+    // The visible projection omits hidden MIDI and the original audio repeat grid.
+    const primaryCmds: Batch["commands"] = clips.map((item, index) => ({ kind: "duplicate_clip", payload: {
+      source_clip_id: item.clip.clip_id, new_clip_id: activeClips[index].clip_id,
+      target_track_id: item.track.track_id, at: activeClips[index].placement,
+      clipboard: { revision: copiedAt },
     }}));
 
     onApplyInternalBatch({ label: t("cmd.pasteClips"), commands: [...primaryCmds, ...overlapCmds] });
@@ -1539,7 +1543,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           <>
             <button onClick={() => { copy(); remove(); setMenu(null); }}>{t("timeline.menuCut")}</button>
             <button onClick={() => { copy(); setMenu(null); }}>{t("timeline.menuCopy")}</button>
-            <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
+            <button disabled={!clipboardRef.current} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
             <button onClick={() => { duplicate(); setMenu(null); }}>{t("timeline.menuDuplicate")}</button>
             <button onClick={() => { split(); setMenu(null); }}>{t("timeline.menuSplit")}</button>
             <button onClick={() => { remove(); setMenu(null); }}>{t("timeline.menuDelete")}</button>
@@ -1580,7 +1584,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         ) : (
           <>
             {menu.trackId && tracks.find((track) => track.track_id === menu.trackId)?.kind === "midi" && <button onClick={() => { props.onCreateMidiClip?.(menu.trackId!, menu.sample ?? 0); setMenu(null); }}>{t("timeline.createMidiClip")}</button>}
-            <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
+            <button disabled={!clipboardRef.current} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
           </>
         )}
       </div>, document.body)}

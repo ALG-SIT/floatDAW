@@ -148,6 +148,66 @@ fn repeat_keeps_period_after_reload_and_clips_partial_notes_and_cc() {
 }
 
 #[test]
+fn paste_reopens_hidden_midi_and_rejects_untrusted_or_stale_sources() {
+    let mut bus = midi_fixture();
+    apply(&mut bus, vec![edge("loop_end", 220, "musical")]);
+    let expected = midi(&bus).clone();
+    apply(&mut bus, vec![edge("end", 25, "musical")]);
+    let revision = bus.revision().get();
+    assert_eq!(notes(&bus), [(0, 25)]);
+    assert_eq!(events(&bus), [0, 20]);
+    let mut json = serde_json::json!({"kind":"duplicate_clip", "payload":{
+        "source_clip_id":clip_id(20), "new_clip_id":clip_id(21), "target_track_id":track_id(2),
+        "at":{"type":"musical", "start":400}, "clipboard":{"revision":revision}
+    }});
+    let paste: Command = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&paste).unwrap(), json);
+    json["payload"]["clipboard"]["source"] = serde_json::to_value(current(&bus)).unwrap();
+    assert!(serde_json::from_value::<Command>(json).is_err());
+    apply(
+        &mut bus,
+        vec![Command::DeleteClip(DeleteClip { clip: clip_id(20) })],
+    );
+    let before = bus.project().clone();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    let agent = ApplyContext::execute(
+        Actor::AI {
+            session_id: "agent".into(),
+        },
+        Timestamp::new(1),
+        policy.clone(),
+    );
+    let batch = Batch::new("paste", vec![paste.clone()]);
+    assert_eq!(
+        bus.apply_batch(batch, agent).unwrap_err(),
+        CommandError::ExecuteNotAllowed
+    );
+    let mut stale = paste.clone();
+    let Command::DuplicateClip(copy) = &mut stale else {
+        unreachable!()
+    };
+    copy.clipboard.as_mut().unwrap().revision = revision + 100;
+    let batch = Batch::new("stale", vec![paste.clone(), stale]);
+    assert!(matches!(
+        bus.apply_batch(batch, user_context(1, policy.clone())),
+        Err(CommandError::StaleDraft { .. })
+    ));
+    assert_eq!(bus.project(), &before);
+    let reveal = Command::TrimClip(TrimClip {
+        clip: clip_id(21),
+        edge: Edge::End,
+        new_length: DurationValue::Musical(BeatTick::new(220).unwrap()),
+    });
+    apply(&mut bus, vec![paste, reveal]);
+    assert_eq!(
+        bus.project().clip(clip_id(21)).unwrap().1.content,
+        ClipContent::Midi(expected)
+    );
+    bus.undo(&policy, false).unwrap();
+    assert_eq!(bus.project(), &before);
+}
+
+#[test]
 fn midi_add_inside_trim_does_not_retrigger_sustained_note() {
     let held = midi_note(0, 40, 60, 90);
     let added = midi_note(5, 5, 64, 80);

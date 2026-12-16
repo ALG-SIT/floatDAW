@@ -295,6 +295,44 @@ it("keeps a move region at the centre of a clip narrower than both trim handles"
   expect(apply).not.toHaveBeenCalled();
 });
 
+it.each(["Alt-drag", "Copy", "Cut"])("duplicates the complete repeat on %s", async action => {
+  const clip = audioClip("source");
+  clip.region_window = { period: 48000, offset: 36000, extend_left: 36000, max_length: 60000 };
+  const internal = vi.fn();
+  const render = async (clips: ClipDetail[], revision: number) => act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("track", clips), audioTrack("target")]} markers={[]} sampleRate={48000} tempoBpm={120}
+    revision={revision} playheadSample={96000} playing={false} selectedClipIds={new Set(["source"])} lastSelectedClipId="source"
+    snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+    onApplyBatch={apply} onApplyInternalBatch={internal} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await render([clip], 7);
+  const menu = async (label: string) => {
+    await act(async () => container.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 40, clientY: 60 })));
+    const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".timeline-context-menu button"))
+      .find(item => item.textContent === label);
+    await act(async () => button!.click());
+  };
+  if (action === "Alt-drag") {
+    for (const type of ["pointerdown", "pointermove", "pointerup"]) {
+      await act(async () => container.dispatchEvent(new MouseEvent(type, {
+        bubbles: true, altKey: true, clientX: 40, clientY: type === "pointerdown" ? 60 : 144,
+      })));
+    }
+  } else {
+    await menu(action);
+    if (action === "Cut") expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "delete_clip", payload: { clip: "source" } }]);
+    await render(action === "Cut" ? [] : [audioClip("source")], 8);
+    await menu("Paste");
+  }
+  expect(internal).toHaveBeenCalledTimes(1);
+  expect(internal.mock.calls[0][0].commands).toEqual([{ kind: "duplicate_clip", payload: {
+    source_clip_id: "source", new_clip_id: expect.any(String), target_track_id: action === "Alt-drag" ? "target" : "track",
+    at: { type: "absolute", start: action === "Alt-drag" ? 0 : 96000 },
+    ...(action === "Alt-drag" ? {} : { clipboard: { revision: 7 } }),
+  } }]);
+});
+
 it("moves a clip to the track under the pointer across expanded automation lanes", async () => {
   const tracks = [audioTrack("top"), audioTrack("expanded", [], [{
     id: "automation", target: { instance_id: "plugin", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:test" }, param_id: "gain" },

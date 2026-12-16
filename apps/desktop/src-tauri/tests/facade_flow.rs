@@ -1168,6 +1168,76 @@ fn inspection_reports_unsupported_and_broken_files_without_failing_the_batch() {
 }
 
 #[test]
+fn arrangement_duplicates_and_pastes_edited_sources_with_atomic_overlap_cleanup() {
+    let (_fixture, _temp, service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let source = ClipId::from_uuid(Uuid::new_v4());
+    let pasted = ClipId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Track",
+            vec![Command::AddTrack(AddTrack {
+                id: track,
+                kind: TrackKind::Midi,
+                name: "Notes".into(),
+            })],
+        ))
+        .unwrap();
+    facade.create_midi_clip(track, source, 0, 1).unwrap();
+    facade
+        .apply_batch(single_note_batch(source, "Copy these notes", 1))
+        .unwrap();
+    let copied = service.snapshot().unwrap();
+    let duplicate = serde_json::json!({"kind":"duplicate_clip", "payload": {
+        "source_clip_id":source, "new_clip_id":pasted, "target_track_id":track,
+        "at":{"type":"musical", "start":0}
+    }});
+    let mut paste = duplicate.clone();
+    paste["payload"]["clipboard"] = serde_json::json!({"revision":copied.revision().get()});
+    let remove = Command::DeleteClip(float_core::DeleteClip { clip: source });
+    let batch = |json, cleanup| {
+        Batch::new(
+            "Arrange",
+            vec![serde_json::from_value(json).unwrap(), cleanup],
+        )
+    };
+    assert!(
+        facade
+            .apply_internal_arrangement_batch(Batch::new("Delete only", vec![remove.clone()]))
+            .is_err()
+    );
+    assert!(
+        facade
+            .apply_internal_arrangement_batch(batch(
+                duplicate.clone(),
+                Command::DeleteTrack(DeleteTrack { track })
+            ))
+            .is_err()
+    );
+    assert_eq!(service.snapshot().unwrap().revision(), copied.revision());
+    facade
+        .apply_internal_arrangement_batch(batch(duplicate, remove.clone()))
+        .unwrap();
+    facade.undo(false).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), copied.project());
+    facade
+        .apply_batch(single_note_batch(source, "Edit original", 2))
+        .unwrap();
+    let edited = service.snapshot().unwrap();
+    facade
+        .apply_internal_arrangement_batch(batch(paste, remove))
+        .unwrap();
+    let after = service.snapshot().unwrap();
+    assert!(after.project().clip(source).is_none());
+    assert_eq!(
+        after.project().clip(pasted).unwrap().1.content,
+        copied.project().clip(source).unwrap().1.content
+    );
+    facade.undo(false).unwrap();
+    assert_eq!(service.snapshot().unwrap().project(), edited.project());
+}
+
+#[test]
 fn duplicate_tracks_facade_copies_one_selection_with_revision_fence_and_one_undo() {
     let (_fixture, temp, service, facade, _drafts) = setup();
     let a = TrackId::from_uuid(Uuid::new_v4());

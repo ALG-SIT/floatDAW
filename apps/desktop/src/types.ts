@@ -869,6 +869,7 @@ export type Command =
       kind: "duplicate_clip";
       payload: {
         source_clip_id: string;
+        clipboard?: { revision: number };
         new_clip_id: string;
         target_track_id: string;
         at: ClipPlacement;

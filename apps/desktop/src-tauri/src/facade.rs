@@ -2781,15 +2781,18 @@ impl DesktopFacade {
         &self,
         batch: Batch,
     ) -> Result<CommitView, DesktopError> {
-        let has_primary = batch
-            .commands
-            .iter()
-            .any(|command| matches!(command, Command::MoveClip(_) | Command::AddClip(_)));
+        let has_primary = batch.commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::MoveClip(_) | Command::AddClip(_) | Command::DuplicateClip(_)
+            )
+        });
         let allowed = batch.commands.iter().all(|command| {
             matches!(
                 command,
                 Command::MoveClip(_)
                     | Command::AddClip(_)
+                    | Command::DuplicateClip(_)
                     | Command::DeleteClip(_)
                     | Command::TrimClip(_)
                     | Command::SplitClip(_)

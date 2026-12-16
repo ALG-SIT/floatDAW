@@ -1549,12 +1549,39 @@ pub struct SetCreativeIntentVector {
 pub struct DuplicateClip {
     /// ID of the clip to duplicate.
     pub source_clip_id: ClipId,
+    /// Timeline paste uses the copy-time revision rather than the live clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub clipboard: Option<ClipClipboard>,
     /// ID of the new duplicated clip.
     pub new_clip_id: ClipId,
     /// Track to place the new clip on.
     pub target_track_id: TrackId,
     /// Position to place the new clip.
     pub at: ClipPlacement,
+}
+
+/// Reference to the editor's copy-time snapshot. Only CommandBus can bind the
+/// source: neither user JSON nor an external tool can inject a backing store.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipClipboard {
+    /// Committed revision seen by the editor at copy/cut time.
+    pub revision: u64,
+    #[serde(skip)]
+    pub(crate) source: Option<Box<Clip>>,
+}
+
+impl DuplicateClip {
+    fn source<'a>(&'a self, project: &'a Project) -> Result<&'a Clip, CommandError> {
+        match &self.clipboard {
+            Some(copy) => copy
+                .source
+                .as_deref()
+                .ok_or(CommandError::ClipNotFound(self.source_clip_id)),
+            None => Ok(require_clip(project, self.source_clip_id)?.1),
+        }
+    }
 }
 
 /// Set clip muted attribute.
@@ -3085,10 +3112,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .set_vector(command.vector.clone());
         }
         Command::DuplicateClip(command) => {
-            let (_, source_clip) = project
-                .clip(command.source_clip_id)
-                .ok_or(CommandError::ClipNotFound(command.source_clip_id))?;
-            let mut new_clip = source_clip.clone();
+            let mut new_clip = command.source(project)?.clone();
             new_clip.id = command.new_clip_id;
             new_clip.placement = command.at;
             project
@@ -4120,7 +4144,10 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 .ok_or(CommandError::CreativeIntentNotFound(command.intent))?;
         }
         Command::DuplicateClip(command) => {
-            let (_, source_clip) = require_clip(project, command.source_clip_id)?;
+            let source_clip = command.source(project)?;
+            if let ClipContent::Audio(audio) = &source_clip.content {
+                require_media(project, audio.media_id)?;
+            }
             if project.clip(command.new_clip_id).is_some() {
                 return Err(CommandError::DuplicateClip(command.new_clip_id));
             }

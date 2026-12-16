@@ -187,6 +187,40 @@ fn legacy_musical_loop_rate_keeps_rendered_phase() {
 }
 
 #[test]
+fn paste_trimmed_repeat_preserves_copy_time_phase_after_cut() {
+    let (mut bus, media) = fixture(4, StretchMode::None, |_| {});
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+    let context = || ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone());
+    bus.apply_batch(
+        Batch::new("repeat", vec![trim(Edge::LoopEnd, 7), trim(Edge::Start, 4)]),
+        context(),
+    )
+    .unwrap();
+    let (track, source) = bus.project().clip(id()).unwrap();
+    let revision = bus.revision().get();
+    assert_eq!(source.region_window().unwrap().offset, 3);
+    assert_eq!(sound(&bus, &media), "...DABC.........");
+    bus.apply_batch(
+        Batch::new("cut", vec![Command::DeleteClip(DeleteClip { clip: id() })]),
+        context(),
+    )
+    .unwrap();
+    let paste: Command = serde_json::from_value(serde_json::json!({
+        "kind": "duplicate_clip", "payload": {
+            "source_clip_id": id(), "new_clip_id": ClipId::from_uuid(Uuid::from_u128(5)),
+            "target_track_id": track, "at": {"type": "absolute", "start": 0},
+            "clipboard": {"revision": revision}
+        }
+    }))
+    .unwrap();
+    bus.apply_batch(Batch::new("paste", vec![paste]), context())
+        .unwrap();
+    assert_eq!(sound(&bus, &media), "DABC............");
+    bus.undo(&policy, false).unwrap();
+    assert_eq!(sound(&bus, &media), "................");
+}
+
+#[test]
 fn split_inside_repeat_preserves_both_passes() {
     check(
         4,
