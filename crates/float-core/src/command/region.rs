@@ -34,10 +34,31 @@ pub(super) fn trimmed(command: &TrimClip, project: &Project) -> Result<Clip, Com
     {
         return if len == 0 { Err(Bounds) } else { Ok(clip) };
     }
-    let mut state = clip.region_edit.take().unwrap_or_else(|| {
+    let mut state = if let Some(edit) = clip.region_edit.take() {
+        edit
+    } else {
         // Unstretched sample playback reads one source frame per timeline
         // frame. The original range can be longer than its current extent.
         let source_extent = match (&original.content, original.extent) {
+            (ClipContent::Audio(audio), extent)
+                if audio.looped && audio.stretch != StretchMode::FitMusicalLength =>
+            {
+                // Project one rendered pass into the window's timebase for
+                // edge previews. Playback still wraps in frames, not ticks.
+                let frames = match audio.stretch {
+                    StretchMode::Rate(factor) => super::rate_length(audio.source_len, factor)?,
+                    _ => audio.source_len,
+                };
+                match extent {
+                    ClipExtent::Samples { .. } => frames,
+                    ClipExtent::Musical { .. } => {
+                        let tempo = project.meta().tempo_map();
+                        let start = original.placement;
+                        let end = start.resolve_to_sample(tempo).checked_add(frames)?;
+                        tempo.sample_to_beat(end).get() - start.resolve_to_beat(tempo).get()
+                    }
+                }
+            }
             (ClipContent::Audio(audio), ClipExtent::Samples { .. })
                 if audio.stretch == StretchMode::None =>
             {
@@ -56,7 +77,7 @@ pub(super) fn trimmed(command: &TrimClip, project: &Project) -> Result<Clip, Com
                 end: old,
             }),
         })
-    });
+    };
     if let (ClipContent::Midi(source), ClipContent::Midi(current)) =
         (&state.source, &original.content)
         && original.region_edit.is_some()

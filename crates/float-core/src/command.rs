@@ -2718,14 +2718,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             match audio.stretch {
                 StretchMode::None => clip.extent = ClipExtent::samples(audio.source_len)?,
                 StretchMode::Rate(factor) => {
-                    let length = (audio.source_len as f64 * factor).round();
-                    if !length.is_finite() || length < 1.0 || length > i64::MAX as f64 {
-                        return Err(TimeModelError::ArithmeticOverflow {
-                            kind: "stretched clip extent",
-                        }
-                        .into());
-                    }
-                    clip.extent = ClipExtent::samples(length as i64)?;
+                    clip.extent = ClipExtent::samples(rate_length(audio.source_len, factor)?)?;
                 }
                 StretchMode::FitMusicalLength => {}
             }
@@ -5930,6 +5923,16 @@ fn duration_is_zero(duration: DurationValue) -> bool {
         DurationValue::Musical(value) => value == BeatTick::ZERO,
         DurationValue::Samples(value) => value == 0,
     }
+}
+
+fn rate_length(source_len: i64, factor: f64) -> Result<i64, TimeModelError> {
+    let length = (source_len as f64 * factor).round();
+    if !length.is_finite() || length < 1.0 || length > i64::MAX as f64 {
+        return Err(TimeModelError::ArithmeticOverflow {
+            kind: "stretched clip extent",
+        });
+    }
+    Ok(length as i64)
 }
 
 fn extent_from_duration(duration: DurationValue) -> ClipExtent {

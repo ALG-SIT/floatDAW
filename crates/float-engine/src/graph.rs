@@ -3661,9 +3661,8 @@ impl GraphCompiler {
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
                         // A loop's render duration is one selected pass, not
                         // its (possibly fractional) timeline repetition count.
-                        let cycle = clip
-                            .region_window()
-                            .and_then(|w| w.period.map(|p| (p, w.offset)));
+                        let window = clip.region_window();
+                        let cycle = window.and_then(|w| w.period.map(|p| (p, w.offset)));
                         if cycle.is_some() {
                             clip.validate()
                                 .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
@@ -3674,9 +3673,14 @@ impl GraphCompiler {
                                 return Err(GraphCompileError::InvalidTimelineRange);
                             }
                         }
-                        let musical_cycle =
-                            cycle.filter(|_| matches!(clip.extent, ClipExtent::Musical { .. }));
                         let fit = audio.stretch == StretchMode::FitMusicalLength;
+                        // Only legacy SetClipLoop has an open-ended audio window.
+                        // Its native/Rate pass wraps at the rendered source length,
+                        // even across tempo changes, unlike an explicit beat grid.
+                        let source_loop = !fit && window.is_some_and(|w| w.max_length.is_none());
+                        let musical_cycle = cycle.filter(|_| {
+                            !source_loop && matches!(clip.extent, ClipExtent::Musical { .. })
+                        });
                         let mut musical_spans = if let Some((period, offset)) = musical_cycle {
                             resolve_musical_loop(
                                 clip,
@@ -3735,10 +3739,17 @@ impl GraphCompiler {
                             source_len = rendered.len() / usize::from(buffer.channels());
                             Some(rendered)
                         };
-                        let loop_phase = cycle.map_or(0, |(period, offset)| {
-                            ((offset.rem_euclid(period) as u128 * source_len as u128)
-                                / period as u128) as usize
-                        });
+                        let loop_phase = match cycle {
+                            Some((_, offset)) if source_loop => {
+                                source_loop_offset(clip, project.meta().tempo_map(), offset)?
+                                    % source_len.max(1)
+                            }
+                            Some((period, offset)) => {
+                                ((offset.rem_euclid(period) as u128 * source_len as u128)
+                                    / period as u128) as usize
+                            }
+                            None => 0,
+                        };
                         let fade_in = resolve_fade_samples(
                             clip.fades.fade_in,
                             clip.placement,
@@ -14271,6 +14282,40 @@ fn musical_span_at(spans: &[MusicalSpan], sample: i64) -> Option<(&MusicalSpan, 
     Some((span, span.phase.saturating_add(elapsed)))
 }
 
+// Convert the entire hidden prefix before taking the frame remainder. A
+// change of tempo inside that prefix need not coincide with a source wrap.
+fn source_loop_offset(
+    clip: &float_core::Clip,
+    tempo: &TempoMap,
+    offset: i64,
+) -> Result<usize, GraphCompileError> {
+    use GraphCompileError::InvalidTimelineRange as Invalid;
+    if matches!(clip.extent, ClipExtent::Samples { .. }) {
+        return usize::try_from(offset).map_err(|_| Invalid);
+    }
+    let origin = clip.placement.resolve_to_beat(tempo).get() - offset;
+    let start = clip.placement.resolve_to_sample(tempo).get();
+    let frames = if origin < 0 {
+        start
+            .checked_add(initial_tempo_frames(tempo, -origin)?)
+            .ok_or(Invalid)?
+    } else {
+        start
+            - tempo
+                .beat_to_sample(BeatTick::new(origin).map_err(|_| Invalid)?)
+                .get()
+    };
+    usize::try_from(frames).map_err(|_| Invalid)
+}
+
+fn initial_tempo_frames(tempo: &TempoMap, ticks: i64) -> Result<i64, GraphCompileError> {
+    use GraphCompileError::InvalidTimelineRange as Invalid;
+    let initial =
+        TempoMap::constant(tempo.sample_rate(), tempo.segments()[0].bpm()).map_err(|_| Invalid)?;
+    let duration = BeatTick::new(ticks).map_err(|_| Invalid)?;
+    Ok(initial.beat_to_sample(duration).get())
+}
+
 fn resolve_musical_loop(
     clip: &float_core::Clip,
     tempo: &TempoMap,
@@ -14290,10 +14335,7 @@ fn resolve_musical_loop(
     // Native/fixed-rate playback advances in samples, even when the visible
     // part changes tempo. Extend only the initial tempo backwards for it.
     let native_phase = if !fit && prefix > 0 {
-        let initial = TempoMap::constant(tempo.sample_rate(), tempo.segments()[0].bpm())
-            .map_err(|_| Invalid)?;
-        let duration = BeatTick::new(prefix).map_err(|_| Invalid)?;
-        usize::try_from(initial.beat_to_sample(duration).get()).map_err(|_| Invalid)?
+        usize::try_from(initial_tempo_frames(tempo, prefix)?).map_err(|_| Invalid)?
     } else {
         0
     };
