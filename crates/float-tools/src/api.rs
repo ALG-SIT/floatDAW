@@ -1009,6 +1009,7 @@ impl ToolApi {
                     content: clip.content.clone(),
                     fades: clip.fades,
                     gain_db: clip.gain,
+                    region_window: clip.region_window(),
                 })
                 .collect(),
         })
@@ -4052,6 +4053,9 @@ pub struct ClipDetail {
     pub fades: ClipFades,
     /// Clip gain in decibels.
     pub gain_db: Db,
+    /// Optional non-destructive edge bounds and repeat grid in extent units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_window: Option<float_core::RegionWindow>,
 }
 
 /// Newest-first history query result.

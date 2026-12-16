@@ -132,7 +132,7 @@ fn remote_duplicate_tracks_accepts_canonical_snake_case() {
         let description = dispatch(ctx, "describe", &json!({})).unwrap();
         assert_eq!(
             description["params"]["duplicate_tracks"],
-            json!(["track_ids", "base_revision"])
+            json!(["track_ids", "base_revision", "include_clips?"])
         );
     });
 }

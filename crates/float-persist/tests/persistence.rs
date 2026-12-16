@@ -291,6 +291,149 @@ fn creative_intents_round_trip_through_project_json() {
 }
 
 #[test]
+fn region_edges_upgrade_schema_13_and_restore_after_disk_roundtrip() {
+    use float_core::{
+        Actor, ApplyContext, Batch, Command, CommandBus, CommandPolicy, Edge, PermissionLevel,
+        Timestamp, TrimClip,
+    };
+    let project = generated_project(1, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3840);
+    let mut old: Value = serde_json::from_slice(
+        &serialize_project_json(&project, ProjectRevision::ZERO, "test").unwrap(),
+    )
+    .unwrap();
+    old["schema_version"] = 13.into();
+    let mut bus = CommandBus::new(
+        deserialize_project_json(&serde_json::to_vec(&old).unwrap())
+            .unwrap()
+            .into_project(),
+    );
+    let resize = |bus: &mut CommandBus, edge, len| {
+        let trim = Command::TrimClip(TrimClip {
+            clip: clip_id(1_003),
+            edge,
+            new_length: DurationValue::Musical(BeatTick::new(len).unwrap()),
+        });
+        bus.apply_batch(
+            Batch::new("window", vec![trim]),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    };
+    resize(&mut bus, Edge::End, 240);
+    let dir = TempDir::new().unwrap();
+    save_project(dir.path(), bus.project(), ProjectRevision::new(1), "test").unwrap();
+    let outcome = load_project(dir.path());
+    assert_eq!(outcome.decision(), &LoadDecision::UseCurrent);
+    let loaded = outcome.loaded().unwrap();
+    assert_eq!(loaded.project(), bus.project());
+    let mut bus = CommandBus::new(loaded.project().clone());
+    resize(&mut bus, Edge::End, 3840);
+    assert_eq!(
+        bus.project().clip(clip_id(1_003)).unwrap().1.content,
+        project.clip(clip_id(1_003)).unwrap().1.content
+    );
+    resize(&mut bus, Edge::LoopEnd, 5000);
+    let bytes = serialize_project_json(bus.project(), ProjectRevision::new(3), "test").unwrap();
+    let mut bus = CommandBus::new(deserialize_project_json(&bytes).unwrap().into_project());
+    resize(&mut bus, Edge::LoopEnd, 8500);
+    let ClipContent::Midi(midi) = &bus.project().clip(clip_id(1_003)).unwrap().1.content else {
+        unreachable!()
+    };
+    assert_eq!(
+        midi.notes.iter().map(|n| n.start.get()).collect::<Vec<_>>(),
+        [480, 4320, 8160]
+    );
+}
+
+#[test]
+fn region_edges_restore_edited_midi_repeats_and_cc_after_disk_roundtrip() {
+    use float_core::{
+        Actor, AddMidiEvents, ApplyContext, Batch, Command, CommandBus, CommandPolicy, Edge,
+        PermissionLevel, SetNoteVelocity, Timestamp, TrimClip,
+    };
+    let clip = clip_id(1_003);
+    let project = generated_project(1, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 100);
+    let mut bus = CommandBus::new(project);
+    let tick = |value| BeatTick::new(value).unwrap();
+    let resize = |edge, len| {
+        Command::TrimClip(TrimClip {
+            clip,
+            edge,
+            new_length: DurationValue::Musical(tick(len)),
+        })
+    };
+    let apply = |bus: &mut CommandBus, commands| {
+        bus.apply_batch(
+            Batch::new("MIDI window", commands),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    };
+    let cc = MidiEvent::with_channel(
+        tick(20),
+        MidiEventKind::ControlChange {
+            controller: 11,
+            value: 68,
+        },
+        3,
+    );
+    apply(
+        &mut bus,
+        vec![
+            Command::AddMidiEvents(AddMidiEvents {
+                clip,
+                events: vec![cc],
+            }),
+            resize(Edge::LoopEnd, 300),
+            resize(Edge::End, 150),
+        ],
+    );
+    let ClipContent::Midi(before) = &bus.project().clip(clip).unwrap().1.content else {
+        unreachable!()
+    };
+    let edited = before.notes[1];
+    apply(
+        &mut bus,
+        vec![Command::SetNoteVelocity(SetNoteVelocity {
+            clip,
+            from: vec![edited],
+            velocity: 55,
+        })],
+    );
+    let dir = TempDir::new().unwrap();
+    save_project(dir.path(), bus.project(), ProjectRevision::new(2), "test").unwrap();
+    let outcome = load_project(dir.path());
+    assert_eq!(outcome.decision(), &LoadDecision::UseCurrent);
+    let loaded = outcome.loaded().unwrap();
+    assert_eq!(loaded.project(), bus.project());
+    let mut bus = CommandBus::new(loaded.project().clone());
+    apply(&mut bus, vec![resize(Edge::End, 350)]);
+    let ClipContent::Midi(restored) = &bus.project().clip(clip).unwrap().1.content else {
+        unreachable!()
+    };
+    assert_eq!(
+        restored
+            .notes
+            .iter()
+            .map(|n| (n.start.get(), n.velocity))
+            .collect::<Vec<_>>(),
+        [(12, 100), (112, 55), (212, 100)]
+    );
+    assert_eq!(
+        restored.events,
+        [20, 120, 220].map(|at| MidiEvent { at: tick(at), ..cc })
+    );
+}
+
+#[test]
 fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
     let project = generated_project(1, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
     let bytes = serialize_project_json(&project, ProjectRevision::new(9), "0.1.0").unwrap();

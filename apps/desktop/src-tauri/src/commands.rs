@@ -488,11 +488,12 @@ pub async fn duplicate_tracks(
     state: State<'_, Arc<DesktopRuntime>>,
     track_ids: Vec<TrackId>,
     base_revision: u64,
+    include_clips: Option<bool>,
 ) -> Result<CommitView, String> {
     let facade = state.facade.clone();
     run_service_call("duplicate_tracks", move || {
         facade
-            .duplicate_tracks(track_ids, base_revision)
+            .duplicate_tracks(track_ids, base_revision, include_clips.unwrap_or(false))
             .map_err(error_string)
     })
     .await
@@ -4406,6 +4407,7 @@ mod tests {
                 automation: vec![],
                 clips: vec![float_tools::ClipDetail {
                     clip_id: ClipId::from_uuid(clip_uuid),
+                    region_window: None,
                     placement: ClipPlacement::Musical {
                         start: BeatTick::ZERO,
                     },

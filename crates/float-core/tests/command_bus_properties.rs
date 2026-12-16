@@ -18,6 +18,9 @@ use float_core::{
 use proptest::prelude::*;
 use uuid::Uuid;
 
+#[path = "command_bus_properties/region_edges.rs"]
+mod region_edges;
+
 const PROPERTY_CASES: u32 = 256;
 
 #[test]

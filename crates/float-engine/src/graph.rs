@@ -1362,6 +1362,30 @@ struct PrecompileKey {
     duration_bits: u64,
 }
 
+// A cached transform, its input and the pitch resampler's intermediate must
+// each fit the cache budget *before* the DSP allocates. A musical loop also
+// shares this budget across all distinct rendered durations of its source.
+const MAX_PRECOMPILE_BYTES: usize = 256 * 1024 * 1024;
+
+fn check_transform_size(key: PrecompileKey) -> Result<(), GraphCompileError> {
+    let factor = f64::from_bits(key.duration_bits);
+    let ratio = 2.0_f64.powf(f64::from_bits(key.pitch_bits) / 12.0);
+    let frames = key.source_len as f64;
+    let limit = MAX_PRECOMPILE_BYTES / size_of::<f32>() / usize::from(key.channels).max(1);
+    if key.channels == 0
+        || key.source_len > limit
+        || !factor.is_finite()
+        || factor < 0.0
+        || !ratio.is_finite()
+        || ratio <= 0.0
+        || (frames / ratio).round() > limit as f64
+        || (frames * factor).round() > limit as f64
+    {
+        return Err(GraphCompileError::InvalidTimelineRange);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct PrecompileCache {
     values: HashMap<PrecompileKey, Arc<Vec<f32>>>,
@@ -1381,7 +1405,7 @@ impl PrecompileCache {
 
     fn insert(&mut self, key: PrecompileKey, value: Arc<Vec<f32>>) {
         const MAX_ENTRIES: usize = 64;
-        const MAX_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_BYTES: usize = MAX_PRECOMPILE_BYTES;
         let value_bytes = value.len().saturating_mul(size_of::<f32>());
         if value_bytes > MAX_BYTES {
             return;
@@ -1648,6 +1672,39 @@ mod precompile_cache_tests {
             channels: 2,
             pitch_bits: 0.5_f64.to_bits(),
             duration_bits: 1.0_f64.to_bits(),
+        }
+    }
+
+    #[test]
+    fn precompile_rejects_oversized_input_pitch_intermediate_and_output_without_allocating() {
+        let mut k = key(1);
+        let limit = MAX_PRECOMPILE_BYTES / size_of::<f32>() / usize::from(k.channels);
+        k.source_len = limit;
+        k.pitch_bits = 0.0_f64.to_bits();
+        check_transform_size(k).unwrap();
+        for bad in [
+            PrecompileKey {
+                source_len: limit + 1,
+                duration_bits: 0.5_f64.to_bits(),
+                ..k
+            },
+            PrecompileKey {
+                pitch_bits: (-24.0_f64).to_bits(),
+                ..k
+            },
+            PrecompileKey {
+                duration_bits: 2.0_f64.to_bits(),
+                ..k
+            },
+            PrecompileKey {
+                duration_bits: f64::MAX.to_bits(),
+                ..k
+            },
+        ] {
+            assert!(matches!(
+                check_transform_size(bad),
+                Err(GraphCompileError::InvalidTimelineRange)
+            ));
         }
     }
 
@@ -2091,6 +2148,125 @@ impl GraphCompiler {
             return Err(GraphCompileError::OfflineCancelled);
         }
         Ok(())
+    }
+
+    fn precompile_audio(
+        &self,
+        buffer: &MediaBuffer,
+        key: PrecompileKey,
+    ) -> Result<Arc<Vec<f32>>, GraphCompileError> {
+        check_transform_size(key)?;
+        if let Some(cached) = self
+            .precompile_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(key))
+        {
+            return Ok(cached);
+        }
+        let channels = usize::from(key.channels);
+        let source_start = key.source_start;
+        let source_len = key.source_len;
+        let pitch = f64::from_bits(key.pitch_bits);
+        let factor = f64::from_bits(key.duration_bits);
+        let mut source = Vec::with_capacity(source_len * channels);
+        // Compilation is off the audio thread; mapped reads are safe here.
+        let mapped_samples = buffer.samples();
+        for (offset, frame) in (source_start..source_start.saturating_add(source_len)).enumerate() {
+            if offset.is_multiple_of(4_096) {
+                self.check_offline_cancellation()?;
+            }
+            let sample_start = frame.saturating_mul(channels);
+            for channel in 0..channels {
+                source.push(
+                    mapped_samples
+                        .get(sample_start.saturating_add(channel))
+                        .copied()
+                        .unwrap_or(0.0),
+                );
+            }
+        }
+        let rendered = if let Some(cancelled) = &self.offline_cancelled {
+            float_dsp::pitch_shift_and_stretch_interleaved_cancellable(
+                &source,
+                channels,
+                pitch,
+                factor,
+                float_dsp::WsolaQuality::High,
+                || {
+                    #[cfg(test)]
+                    PRECOMPILE_DSP_POLL.with(|probe| {
+                        if let Some(probe) = probe.borrow_mut().as_mut() {
+                            probe();
+                        }
+                    });
+                    #[cfg(test)]
+                    precompile_poll_observers::notify(cancelled);
+                    cancelled.load(Ordering::Acquire)
+                },
+            )
+            .map_err(|_| GraphCompileError::OfflineCancelled)?
+        } else {
+            float_dsp::pitch_shift_and_stretch_interleaved(
+                &source,
+                channels,
+                pitch,
+                factor,
+                float_dsp::WsolaQuality::High,
+            )
+        };
+        let rendered = Arc::new(rendered);
+        // Only a fully transformed clip reaches this point; a cancelled
+        // transform returned above and left the cache untouched.
+        if let Ok(mut cache) = self.precompile_cache.lock() {
+            cache.insert(key, Arc::clone(&rendered));
+        }
+        Ok(rendered)
+    }
+
+    fn precompile_musical_loop(
+        &self,
+        buffer: &MediaBuffer,
+        key: PrecompileKey,
+        spans: &mut [MusicalSpan],
+    ) -> Result<Arc<Vec<f32>>, GraphCompileError> {
+        use GraphCompileError::InvalidTimelineRange as Invalid;
+        // Check the entire plan before stretching even the first pass. Reuse
+        // equal durations even if the shared LRU evicts them during this build.
+        let channels = usize::from(key.channels);
+        let mut remaining = MAX_PRECOMPILE_BYTES / size_of::<f32>() / channels;
+        let mut variants = HashMap::new();
+        for span in spans.iter() {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                variants.entry(span.fit_frames)
+            {
+                remaining = remaining.checked_sub(span.fit_frames).ok_or(Invalid)?;
+                entry.insert(None);
+            }
+        }
+        for span in spans.iter_mut() {
+            self.check_offline_cancellation()?;
+            let rendered = variants.get_mut(&span.fit_frames).ok_or(Invalid)?;
+            if rendered.is_none() {
+                let factor = span.fit_frames as f64 / key.source_len as f64;
+                let samples = self.precompile_audio(
+                    buffer,
+                    PrecompileKey {
+                        duration_bits: factor.to_bits(),
+                        ..key
+                    },
+                )?;
+                if samples.len() / channels != span.fit_frames {
+                    return Err(Invalid);
+                }
+                *rendered = Some(samples);
+            }
+            span.rendered.clone_from(rendered);
+        }
+        spans
+            .first()
+            .and_then(|span| span.rendered.clone())
+            .ok_or(Invalid)
     }
 
     /// Largest block handed to a sandboxed plug-in by graphs from this compiler.
@@ -3483,11 +3659,48 @@ impl GraphCompiler {
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
                         let mut source_len = usize::try_from(audio.source_len)
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                        // A loop's render duration is one selected pass, not
+                        // its (possibly fractional) timeline repetition count.
+                        let cycle = clip
+                            .region_window()
+                            .and_then(|w| w.period.map(|p| (p, w.offset)));
+                        if cycle.is_some() {
+                            clip.validate()
+                                .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                            if source_start
+                                .checked_add(source_len)
+                                .is_none_or(|end| end > buffer.frames())
+                            {
+                                return Err(GraphCompileError::InvalidTimelineRange);
+                            }
+                        }
+                        let musical_cycle =
+                            cycle.filter(|_| matches!(clip.extent, ClipExtent::Musical { .. }));
+                        let fit = audio.stretch == StretchMode::FitMusicalLength;
+                        let mut musical_spans = if let Some((period, offset)) = musical_cycle {
+                            resolve_musical_loop(
+                                clip,
+                                project.meta().tempo_map(),
+                                period,
+                                offset,
+                                fit,
+                            )?
+                        } else {
+                            Vec::new()
+                        };
                         let factor = match audio.stretch {
                             StretchMode::None => 1.0,
                             StretchMode::Rate(factor) => factor,
                             StretchMode::FitMusicalLength => {
-                                timeline_len as f64 / source_len.max(1) as f64
+                                let frames = if let Some(span) = musical_spans.first() {
+                                    span.fit_frames
+                                } else if let Some((period, _)) = cycle {
+                                    usize::try_from(period)
+                                        .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+                                } else {
+                                    timeline_len
+                                };
+                                frames as f64 / source_len.max(1) as f64
                             }
                         };
                         let precompiled = if audio.stretch == StretchMode::None
@@ -3513,77 +3726,19 @@ impl GraphCompiler {
                                 pitch_bits: audio.pitch_semitones.to_bits(),
                                 duration_bits: factor.to_bits(),
                             };
-                            let cached = self
-                                .precompile_cache
-                                .lock()
-                                .ok()
-                                .and_then(|mut cache| cache.get(key));
-                            let rendered = if let Some(cached) = cached {
-                                cached
+                            let rendered = if fit && !musical_spans.is_empty() {
+                                self.precompile_musical_loop(buffer, key, &mut musical_spans)?
                             } else {
-                                let channels = usize::from(buffer.channels());
-                                let mut source =
-                                    Vec::with_capacity(source_len.saturating_mul(channels));
-                                // Compilation is off the audio thread; mapped reads are safe here.
-                                let mapped_samples = buffer.samples();
-                                for (offset, frame) in (source_start
-                                    ..source_start.saturating_add(source_len))
-                                    .enumerate()
-                                {
-                                    if offset.is_multiple_of(4_096) {
-                                        self.check_offline_cancellation()?;
-                                    }
-                                    let sample_start = frame.saturating_mul(channels);
-                                    for channel in 0..channels {
-                                        source.push(
-                                            mapped_samples
-                                                .get(sample_start.saturating_add(channel))
-                                                .copied()
-                                                .unwrap_or(0.0),
-                                        );
-                                    }
-                                }
-                                let rendered = if let Some(cancelled) = &self.offline_cancelled {
-                                    float_dsp::pitch_shift_and_stretch_interleaved_cancellable(
-                                        &source,
-                                        channels,
-                                        audio.pitch_semitones,
-                                        factor,
-                                        float_dsp::WsolaQuality::High,
-                                        || {
-                                            #[cfg(test)]
-                                            PRECOMPILE_DSP_POLL.with(|probe| {
-                                                if let Some(probe) = probe.borrow_mut().as_mut() {
-                                                    probe();
-                                                }
-                                            });
-                                            #[cfg(test)]
-                                            precompile_poll_observers::notify(cancelled);
-                                            cancelled.load(Ordering::Acquire)
-                                        },
-                                    )
-                                    .map_err(|_| GraphCompileError::OfflineCancelled)?
-                                } else {
-                                    float_dsp::pitch_shift_and_stretch_interleaved(
-                                        &source,
-                                        channels,
-                                        audio.pitch_semitones,
-                                        factor,
-                                        float_dsp::WsolaQuality::High,
-                                    )
-                                };
-                                let rendered = Arc::new(rendered);
-                                // Only a fully transformed clip reaches this point; a cancelled
-                                // transform returned above and left the cache untouched.
-                                if let Ok(mut cache) = self.precompile_cache.lock() {
-                                    cache.insert(key, Arc::clone(&rendered));
-                                }
-                                rendered
+                                self.precompile_audio(buffer, key)?
                             };
                             source_start = 0;
                             source_len = rendered.len() / usize::from(buffer.channels());
                             Some(rendered)
                         };
+                        let loop_phase = cycle.map_or(0, |(period, offset)| {
+                            ((offset.rem_euclid(period) as u128 * source_len as u128)
+                                / period as u128) as usize
+                        });
                         let fade_in = resolve_fade_samples(
                             clip.fades.fade_in,
                             clip.placement,
@@ -3606,13 +3761,15 @@ impl GraphCompiler {
                                 None
                             } else if let Some(reader) =
                                 pool.clip_readers.get(&clip.id).filter(|reader| {
-                                    reader.buffer.shares_storage_with(buffer)
+                                    musical_cycle.is_none()
+                                        && reader.buffer.shares_storage_with(buffer)
                                         && reader.timeline_start == timeline_start
                                         && reader.timeline_len == timeline_len
                                         && reader.source_start == source_start
                                         && reader.source_len == source_len
                                         && reader.reversed == clip.reversed
                                         && reader.looped == audio.looped
+                                        && reader.loop_phase == loop_phase
                                 })
                             {
                                 Some(reader.cursor.clone())
@@ -3633,8 +3790,16 @@ impl GraphCompiler {
                                         .ok()
                                     })
                                     .unwrap_or(0);
-                                let relative = if audio.looped && source_len != 0 {
-                                    relative % source_len
+                                let relative = if musical_cycle.is_some() {
+                                    let sample = timeline_start.saturating_add(
+                                        i64::try_from(relative).unwrap_or(i64::MAX),
+                                    );
+                                    musical_span_at(&musical_spans, sample)
+                                        .map_or(0, |(_, frame)| {
+                                            frame.min(source_len.saturating_sub(1))
+                                        })
+                                } else if audio.looped && source_len != 0 {
+                                    relative.saturating_add(loop_phase) % source_len
                                 } else {
                                     relative.min(source_len.saturating_sub(1))
                                 };
@@ -3660,6 +3825,9 @@ impl GraphCompiler {
                             muted: std::sync::atomic::AtomicBool::new(clip.muted),
                             reversed: std::sync::atomic::AtomicBool::new(clip.reversed),
                             looped: audio.looped,
+                            loop_phase,
+                            musical_cycle,
+                            musical_spans,
                         });
                     }
                     float_core::ClipContent::Midi(midi) => {
@@ -5804,6 +5972,7 @@ impl CompiledGraph {
             .tracks
             .iter()
             .flat_map(|track| &track.clips)
+            .filter(|clip| clip.musical_cycle.is_none())
             .filter_map(|clip| {
                 clip.cursor.as_ref().map(|cursor| {
                     (
@@ -5817,6 +5986,7 @@ impl CompiledGraph {
                             source_len: clip.source_len,
                             reversed: clip.reversed.load(Ordering::Acquire),
                             looped: clip.looped,
+                            loop_phase: clip.loop_phase,
                         },
                     )
                 })
@@ -10388,6 +10558,9 @@ fn pdc_history_clip_compatible(source: &CompiledClip, target: &CompiledClip) -> 
         && source.source_len == target.source_len
         && source.channels == target.channels
         && source.looped == target.looped
+        && source.loop_phase == target.loop_phase
+        && source.musical_cycle.is_none()
+        && target.musical_cycle.is_none()
         && source.buffer.is_resident()
         && source.buffer.shares_storage_with(&target.buffer)
         && source.buffer.sample_rate() == target.buffer.sample_rate()
@@ -11718,6 +11891,7 @@ struct PooledClipReader {
     source_len: usize,
     reversed: bool,
     looped: bool,
+    loop_phase: usize,
 }
 
 struct PooledForeignProcessor {
@@ -13334,6 +13508,7 @@ struct PreparedTrackParameters {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedClipParameters {
+    musical_cycle: Option<(i64, i64)>,
     id: float_core::ClipId,
     timeline_start: i64,
     timeline_len: usize,
@@ -13343,6 +13518,7 @@ struct PreparedClipParameters {
     muted: bool,
     reversed: bool,
     looped: bool,
+    loop_phase: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13387,6 +13563,7 @@ impl PreparedSemanticState {
                         .clips
                         .iter()
                         .map(|clip| PreparedClipParameters {
+                            musical_cycle: clip.musical_cycle,
                             id: clip.id,
                             timeline_start: clip.timeline_start,
                             timeline_len: clip.timeline_len,
@@ -13396,6 +13573,7 @@ impl PreparedSemanticState {
                             muted: clip.muted.load(Ordering::Acquire),
                             reversed: clip.reversed.load(Ordering::Acquire),
                             looped: clip.looped,
+                            loop_phase: clip.loop_phase,
                         })
                         .collect(),
                 })
@@ -14074,7 +14252,110 @@ impl AtomicStereoSample {
     }
 }
 
+// Musical repeats cannot use modulo by the first pass's frame count. Resolve
+// their absolute grid off-thread (including an already trimmed first pass).
+// A seek needs only a binary search; no DSP, conversions or allocations in RT.
+struct MusicalSpan {
+    start: i64,
+    phase: usize,
+    fit_frames: usize,
+    rendered: Option<Arc<Vec<f32>>>,
+}
+
+fn musical_span_at(spans: &[MusicalSpan], sample: i64) -> Option<(&MusicalSpan, usize)> {
+    let index = spans
+        .partition_point(|span| span.start <= sample)
+        .checked_sub(1)?;
+    let span = &spans[index];
+    let elapsed = usize::try_from(sample - span.start).ok()?;
+    Some((span, span.phase.saturating_add(elapsed)))
+}
+
+fn resolve_musical_loop(
+    clip: &float_core::Clip,
+    tempo: &TempoMap,
+    period: i64,
+    offset: i64,
+    fit: bool,
+) -> Result<Vec<MusicalSpan>, GraphCompileError> {
+    use GraphCompileError::InvalidTimelineRange as Invalid;
+    const MAX_SPANS: usize = 65_536;
+    let origin = clip.placement.resolve_to_beat(tempo);
+    let stop = clip.end_beat(tempo).map_err(|_| Invalid)?;
+    // After a left trim and move, the first cycle may begin before beat zero.
+    // Keep that hidden prefix as a duration, never as a timeline position.
+    let phase = offset % period;
+    let mut prefix = (phase - origin.get()).max(0);
+    let mut pass = origin.checked_add(prefix - phase).map_err(|_| Invalid)?;
+    // Native/fixed-rate playback advances in samples, even when the visible
+    // part changes tempo. Extend only the initial tempo backwards for it.
+    let native_phase = if !fit && prefix > 0 {
+        let initial = TempoMap::constant(tempo.sample_rate(), tempo.segments()[0].bpm())
+            .map_err(|_| Invalid)?;
+        let duration = BeatTick::new(prefix).map_err(|_| Invalid)?;
+        usize::try_from(initial.beat_to_sample(duration).get()).map_err(|_| Invalid)?
+    } else {
+        0
+    };
+    let mut spans = Vec::new();
+    let first = tempo.segments().partition_point(|s| s.start_beat() <= pass);
+    let mut changes = tempo.segments()[first..]
+        .iter()
+        .map(|s| s.start_beat())
+        .peekable();
+    let mut start_sample = if phase == 0 {
+        clip.placement.resolve_to_sample(tempo).get()
+    } else {
+        tempo.beat_to_sample(pass).get()
+    };
+    while pass < stop {
+        let end = pass.checked_add(period - prefix).map_err(|_| Invalid)?;
+        let mut tick = pass;
+        while tick < end {
+            if spans.len() >= MAX_SPANS {
+                return Err(Invalid);
+            }
+            let next = if fit {
+                changes.next_if(|&change| change <= end).unwrap_or(end)
+            } else {
+                end
+            };
+            let next_sample = tempo.beat_to_sample(next).get();
+            let frames = next_sample - start_sample;
+            if frames <= 0 {
+                return Err(Invalid);
+            }
+            // A tempo change inside the pass switches to the corresponding
+            // phase of the full source rendered at the new local duration.
+            let scale = |ticks: i64| {
+                let width = i128::from(next.get() - tick.get());
+                usize::try_from((i128::from(frames) * i128::from(ticks) + width / 2) / width)
+                    .map_err(|_| Invalid)
+            };
+            spans.push(MusicalSpan {
+                start: start_sample,
+                phase: if fit {
+                    scale(prefix + (tick.get() - pass.get()))?
+                } else if prefix > 0 {
+                    native_phase
+                } else {
+                    0
+                },
+                fit_frames: scale(period)?,
+                rendered: None,
+            });
+            start_sample = next_sample;
+            tick = next;
+        }
+        pass = end;
+        prefix = 0;
+    }
+    Ok(spans)
+}
+
 struct CompiledClip {
+    musical_spans: Vec<MusicalSpan>,
+    musical_cycle: Option<(i64, i64)>,
     id: float_core::ClipId,
     timeline_start: i64,
     timeline_len: usize,
@@ -14091,6 +14372,7 @@ struct CompiledClip {
     muted: std::sync::atomic::AtomicBool,
     reversed: std::sync::atomic::AtomicBool,
     looped: bool,
+    loop_phase: usize,
 }
 
 struct CompiledMidiNote {
@@ -14370,25 +14652,36 @@ impl CompiledClip {
         if relative >= self.timeline_len || self.source_len == 0 {
             return;
         }
-        let mut source_relative = if self.looped {
-            relative % self.source_len
-        } else {
-            if relative >= self.source_len {
+        let (mut source_relative, source_len, precompiled) = if self.musical_cycle.is_some() {
+            let Some((span, frame)) = musical_span_at(&self.musical_spans, timeline_sample) else {
                 return;
+            };
+            if let Some(rendered) = &span.rendered {
+                (frame, span.fit_frames, Some(rendered))
+            } else {
+                // Native and fixed-rate sources play once per musical pass;
+                // a slower tempo leaves silence instead of an unscheduled repeat.
+                (frame, self.source_len, self.precompiled.as_ref())
             }
-            relative
+        } else {
+            let frame = if self.looped {
+                relative.saturating_add(self.loop_phase) % self.source_len
+            } else {
+                relative
+            };
+            (frame, self.source_len, self.precompiled.as_ref())
         };
+        if source_relative >= source_len {
+            return;
+        }
         if self.reversed.load(Ordering::Acquire) {
-            source_relative = self
-                .source_len
-                .saturating_sub(1)
-                .saturating_sub(source_relative);
+            source_relative = source_len - 1 - source_relative;
         }
         let Some(source_frame) = self.source_start.checked_add(source_relative) else {
             return;
         };
         let channels = usize::from(self.channels);
-        let (source_left, source_right) = if let Some(precompiled) = &self.precompiled {
+        let (source_left, source_right) = if let Some(precompiled) = precompiled {
             let source_left = precompiled[source_frame * channels];
             let source_right = if channels == 1 {
                 source_left

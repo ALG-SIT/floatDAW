@@ -2263,6 +2263,23 @@ impl Project {
                 new_clip.muted = clip.muted;
                 new_clip.color = clip.color.clone();
                 new_clip.reversed = clip.reversed;
+                new_clip.region_edit = clip.region_edit.clone();
+                if let Some(edit) = new_clip.region_edit.as_deref_mut()
+                    && let ClipContent::Audio(source) = &mut edit.source
+                {
+                    let scale = |v| rescale_sample_i64(v, old_sample_rate, new_sample_rate);
+                    source.source_start = SampleTime::new(scale(source.source_start.get())?)?;
+                    source.source_len = scale(source.source_len)?;
+                    if matches!(clip.extent, ClipExtent::Samples { .. }) {
+                        edit.source_extent = scale(edit.source_extent)?;
+                        edit.offset = scale(edit.offset)?;
+                        if let Some(cycle) = &mut edit.cycle {
+                            cycle.start = scale(cycle.start)?;
+                            cycle.period = scale(cycle.period)?;
+                            cycle.end = scale(cycle.end)?;
+                        }
+                    }
+                }
                 new_clips.push(new_clip);
             }
 
@@ -2525,7 +2542,14 @@ impl Project {
             let mut copy = self.track(*id).expect("validated source").clone();
             copy.id = track_ids[id];
             copy.name = format!("{} (copy)", copy.name);
-            copy.clips_mut().clear();
+            if command.include_clips {
+                // Keep the full source and repeat window, not just the visible events.
+                for clip in copy.clips_mut() {
+                    clip.id = ClipId::from_uuid(remap(clip.id.as_uuid(), 0x636c6970));
+                }
+            } else {
+                copy.clips_mut().clear();
+            }
             for effect in copy.chain_mut() {
                 effect.id = instance_ids[&effect.id];
                 effect.stable_slot_id = slot(effect.id);

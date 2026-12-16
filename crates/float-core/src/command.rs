@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+mod region;
+
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -190,8 +192,8 @@ pub enum CommandError {
     /// A split point was at or beyond an extent boundary.
     #[error("split point must be strictly inside the clip extent")]
     SplitOutOfBounds,
-    /// A trim requested a longer extent than the current clip.
-    #[error("trim length may not exceed the current clip extent")]
+    /// The source cannot cover the requested window.
+    #[error("trim exceeds the available source range or repeat limit")]
     TrimOutOfBounds,
     /// A fade was longer than the clip extent or used another domain.
     #[error("fade length must use the clip extent domain and fit inside it")]
@@ -390,8 +392,7 @@ mod midi_clip_local_origin_tests {
 
     #[test]
     fn start_trim_rebases_notes_and_events_once_to_zero_origin() {
-        let mut midi = midi();
-        trim_midi_start(&mut midi, 60).unwrap();
+        let midi = region::midi_window(&midi(), 60, 180, None).unwrap();
         assert_eq!(midi.notes[0].start, BeatTick::ZERO);
         assert_eq!(midi.notes[0].len, BeatTick::new(20).unwrap());
         assert_eq!(midi.events[0].at, BeatTick::new(20).unwrap());
@@ -870,7 +871,7 @@ pub enum TrackParam {
 /// Duplicates a track selection in one reversible transaction.
 ///
 /// The server allocates `seed` once; dry-run, commit, and history replay derive
-/// the same new IDs from it. Copies contain no clips. Outgoing sends follow
+/// the same new IDs from it. Copies omit clips by default. Outgoing sends follow
 /// copied destinations when both endpoints are selected; immutable media and
 /// plug-in state blobs stay shared.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -879,6 +880,9 @@ pub struct DuplicateTracks {
     pub tracks: Vec<TrackId>,
     /// Fresh transaction identity used to derive every copied entity ID.
     pub seed: Uuid,
+    /// Copy regions with independent IDs. Legacy commands copy settings only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_clips: bool,
 }
 
 impl DuplicateTracks {
@@ -897,6 +901,8 @@ pub enum Edge {
     Start,
     /// Timeline end.
     End,
+    /// Right repeat handle, accepted by TrimClip only.
+    LoopEnd,
 }
 
 /// Create a dedicated bus and assign tracks to it atomically.
@@ -1032,7 +1038,7 @@ pub struct SplitClip {
 pub struct TrimClip {
     /// Clip to trim.
     pub clip: ClipId,
-    /// Edge from which material is removed.
+    /// Resize a window or explicitly set the end of its repeats.
     pub edge: Edge,
     /// Resulting extent length in the current extent domain.
     pub new_length: DurationValue,
@@ -2647,7 +2653,13 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
         }
         Command::MoveClip(command) => apply_move_clip(command, project)?,
         Command::SplitClip(command) => apply_split_clip(command, project)?,
-        Command::TrimClip(command) => apply_trim_clip(command, project)?,
+        Command::TrimClip(command) => {
+            let trimmed = region::trimmed(command, project)?;
+            *project
+                .clip_mut(command.clip)
+                .ok_or(CommandError::ClipNotFound(command.clip))?
+                .1 = trimmed;
+        }
         Command::SetFade(command) => {
             let (_, clip) = project
                 .clip_mut(command.clip)
@@ -2655,6 +2667,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             match command.edge {
                 Edge::Start => clip.fades.fade_in = command.fade,
                 Edge::End => clip.fades.fade_out = command.fade,
+                Edge::LoopEnd => return Err(CommandError::FadeOutOfBounds),
             }
         }
         Command::SetCrossfade(command) => {
@@ -2693,6 +2706,11 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                     kind: TrackKind::Midi,
                 });
             };
+            // Fit keeps the current extent. Re-selecting it must not discard
+            // the backing window needed to reveal trimmed source frames.
+            if command.mode != StretchMode::FitMusicalLength || audio.stretch != command.mode {
+                clip.region_edit = None;
+            }
             audio.stretch = match command.mode {
                 StretchMode::Rate(_) => StretchMode::rate(command.factor)?,
                 mode => mode,
@@ -2728,7 +2746,10 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let ClipContent::Audio(audio) = &mut clip.content else {
                 unreachable!("validated audio clip");
             };
-            audio.looped = command.looped;
+            if audio.looped != command.looped {
+                clip.region_edit = None;
+                audio.looped = command.looped;
+            }
         }
         Command::SetClipTimebase(command) => {
             let tempo_map = project.meta().tempo_map().clone();
@@ -3202,6 +3223,42 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let (_, clip) = project
                 .clip_mut(command.clip_id)
                 .ok_or(CommandError::ClipNotFound(command.clip_id))?;
+            if clip.reversed != command.reversed
+                && let Some(edit) = clip.region_edit.as_mut()
+            {
+                // Offsets run in playback order. Mirror the selected source
+                // range, not the entire repeated timeline, on direction changes.
+                let (start, len) = match edit.cycle {
+                    Some(cycle) => (cycle.start, cycle.period),
+                    None => (
+                        edit.offset,
+                        match clip.extent {
+                            ClipExtent::Samples { len } => len,
+                            ClipExtent::Musical { len } => len.get(),
+                        },
+                    ),
+                };
+                let mirrored = edit
+                    .source_extent
+                    .checked_sub(len)
+                    .and_then(|end| end.checked_sub(start))
+                    .filter(|&offset| offset >= 0)
+                    .ok_or(CommandError::TrimOutOfBounds)?;
+                let shift = mirrored
+                    .checked_sub(start)
+                    .ok_or(CommandError::TrimOutOfBounds)?;
+                edit.offset = edit
+                    .offset
+                    .checked_add(shift)
+                    .ok_or(CommandError::TrimOutOfBounds)?;
+                if let Some(cycle) = &mut edit.cycle {
+                    cycle.start = mirrored;
+                    cycle.end = cycle
+                        .end
+                        .checked_add(shift)
+                        .ok_or(CommandError::TrimOutOfBounds)?;
+                }
+            }
             clip.reversed = command.reversed;
         }
         Command::UpsertChord(command) => {
@@ -3310,6 +3367,9 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             command.new_length.validate()?;
         }
         Command::SetFade(command) => {
+            if command.edge == Edge::LoopEnd {
+                return Err(CommandError::FadeOutOfBounds);
+            }
             if let Some(fade) = command.fade {
                 fade.validate()?;
             }
@@ -3783,22 +3843,13 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             validate_split(clip.extent, command.at)?;
         }
         Command::TrimClip(command) => {
-            let (_, clip) = require_clip(project, command.clip)?;
-            let looped_audio = matches!(
-                &clip.content,
-                ClipContent::Audio(audio) if audio.looped && command.edge == Edge::End
-            );
-            if looped_audio {
-                let (_, requested) = matching_lengths(clip.extent, command.new_length)?;
-                if requested == 0 {
-                    return Err(CommandError::TrimOutOfBounds);
-                }
-            } else {
-                validate_trim(clip.extent, command.new_length)?;
-            }
+            region::trimmed(command, project)?;
         }
         Command::SetFade(command) => {
             let (_, clip) = require_clip(project, command.clip)?;
+            if command.edge == Edge::LoopEnd {
+                return Err(CommandError::FadeOutOfBounds);
+            }
             if let Some(fade) = command.fade {
                 fade.validate()?;
                 if !duration_fits_extent(clip.extent, fade.len) {
@@ -5857,14 +5908,6 @@ fn validate_split(extent: ClipExtent, at: DurationValue) -> Result<(), CommandEr
     Ok(())
 }
 
-fn validate_trim(extent: ClipExtent, length: DurationValue) -> Result<(), CommandError> {
-    let (total, requested) = matching_lengths(extent, length)?;
-    if requested > total {
-        return Err(CommandError::TrimOutOfBounds);
-    }
-    Ok(())
-}
-
 fn duration_fits_extent(extent: ClipExtent, duration: DurationValue) -> bool {
     matching_lengths(extent, duration).is_ok_and(|(total, value)| value <= total)
 }
@@ -5896,46 +5939,32 @@ fn extent_from_duration(duration: DurationValue) -> ClipExtent {
     }
 }
 
-fn duration_difference(
-    extent: ClipExtent,
-    new_length: DurationValue,
-) -> Result<DurationValue, CommandError> {
-    match (extent, new_length) {
-        (ClipExtent::Musical { len }, DurationValue::Musical(new_len)) => Ok(
-            DurationValue::Musical(BeatTick::new(len.get() - new_len.get())?),
-        ),
-        (ClipExtent::Samples { len }, DurationValue::Samples(new_len)) => {
-            Ok(DurationValue::Samples(len - new_len))
-        }
-        _ => Err(CommandError::DurationDomainMismatch),
-    }
-}
-
-fn advance_placement(
+fn shift_placement(
     placement: ClipPlacement,
-    amount: DurationValue,
+    extent: ClipExtent,
+    delta: i64,
     project: &Project,
 ) -> Result<ClipPlacement, CommandError> {
     let tempo_map = project.meta().tempo_map();
-    match (placement, amount) {
-        (ClipPlacement::Musical { start }, DurationValue::Musical(delta)) => {
+    match (placement, extent) {
+        (ClipPlacement::Musical { start }, ClipExtent::Musical { .. }) => {
             Ok(ClipPlacement::Musical {
-                start: start.checked_add(delta.get())?,
+                start: start.checked_add(delta)?,
             })
         }
-        (ClipPlacement::Absolute { start }, DurationValue::Samples(delta)) => {
+        (ClipPlacement::Absolute { start }, ClipExtent::Samples { .. }) => {
             Ok(ClipPlacement::Absolute {
                 start: start.checked_add(delta)?,
             })
         }
-        (ClipPlacement::Musical { start }, DurationValue::Samples(delta)) => {
+        (ClipPlacement::Musical { start }, ClipExtent::Samples { .. }) => {
             let advanced = tempo_map.beat_to_sample(start).checked_add(delta)?;
             Ok(ClipPlacement::Musical {
                 start: tempo_map.sample_to_beat(advanced),
             })
         }
-        (ClipPlacement::Absolute { start }, DurationValue::Musical(delta)) => {
-            let beat = tempo_map.sample_to_beat(start).checked_add(delta.get())?;
+        (ClipPlacement::Absolute { start }, ClipExtent::Musical { .. }) => {
+            let beat = tempo_map.sample_to_beat(start).checked_add(delta)?;
             Ok(ClipPlacement::Absolute {
                 start: tempo_map.beat_to_sample(beat),
             })
@@ -5975,13 +6004,39 @@ fn apply_move_clip(command: &MoveClip, project: &mut Project) -> Result<(), Comm
 fn apply_split_clip(command: &SplitClip, project: &mut Project) -> Result<(), CommandError> {
     let (track_id, original) = require_clip(project, command.clip)?;
     let mut left = original.clone();
-    let mut right = original.clone();
-    right.id = command.right_clip;
-    right.placement = advance_placement(original.placement, command.at, project)?;
     let (total, split) = matching_lengths(original.extent, command.at)?;
     left.extent = extent_from_duration(command.at);
-    right.extent = extent_with_raw_length(original.extent, total - split)?;
-    split_content(&mut left.content, &mut right.content, split, total)?;
+    let mut right = if matches!(&original.content, ClipContent::Audio(a) if a.looped) {
+        // Both halves still read a full pass. A left trim advances the right
+        // half's phase, including when the original already starts mid-pass.
+        let new_length = match original.extent {
+            ClipExtent::Samples { .. } => DurationValue::Samples(total - split),
+            ClipExtent::Musical { .. } => DurationValue::Musical(BeatTick::new(total - split)?),
+        };
+        region::trimmed(
+            &TrimClip {
+                clip: command.clip,
+                edge: Edge::Start,
+                new_length,
+            },
+            project,
+        )?
+    } else {
+        let mut right = original.clone();
+        left.region_edit = None;
+        right.region_edit = None;
+        right.placement = shift_placement(original.placement, original.extent, split, project)?;
+        right.extent = extent_with_raw_length(original.extent, total - split)?;
+        split_content(
+            &mut left.content,
+            &mut right.content,
+            split,
+            total,
+            original.reversed,
+        )?;
+        right
+    };
+    right.id = command.right_clip;
     left.fades.fade_out = None;
     right.fades.fade_in = None;
 
@@ -5998,54 +6053,6 @@ fn apply_split_clip(command: &SplitClip, project: &mut Project) -> Result<(), Co
     Ok(())
 }
 
-fn apply_trim_clip(command: &TrimClip, project: &mut Project) -> Result<(), CommandError> {
-    let (_, original) = require_clip(project, command.clip)?;
-    let old_extent = original.extent;
-    let looped_end = command.edge == Edge::End
-        && matches!(&original.content, ClipContent::Audio(audio) if audio.looped);
-    if looped_end {
-        let (_, clip) = project
-            .clip_mut(command.clip)
-            .ok_or(CommandError::ClipNotFound(command.clip))?;
-        clip.extent = extent_from_duration(command.new_length);
-        return Ok(());
-    }
-    let removed = duration_difference(old_extent, command.new_length)?;
-    let old_length = extent_raw_length(old_extent);
-    let new_length = duration_raw_length(command.new_length);
-    let new_placement = if command.edge == Edge::Start {
-        Some(advance_placement(original.placement, removed, project)?)
-    } else {
-        None
-    };
-
-    let (_, clip) = project
-        .clip_mut(command.clip)
-        .ok_or(CommandError::ClipNotFound(command.clip))?;
-    if command.edge == Edge::Start {
-        trim_content_start(&mut clip.content, old_length - new_length, old_length)?;
-        clip.placement = new_placement.expect("start trim computes a placement");
-    } else {
-        trim_content_end(&mut clip.content, new_length, old_length)?;
-    }
-    clip.extent = extent_from_duration(command.new_length);
-    Ok(())
-}
-
-fn extent_raw_length(extent: ClipExtent) -> i64 {
-    match extent {
-        ClipExtent::Musical { len } => len.get(),
-        ClipExtent::Samples { len } => len,
-    }
-}
-
-fn duration_raw_length(duration: DurationValue) -> i64 {
-    match duration {
-        DurationValue::Musical(len) => len.get(),
-        DurationValue::Samples(len) => len,
-    }
-}
-
 fn extent_with_raw_length(template: ClipExtent, length: i64) -> Result<ClipExtent, CommandError> {
     match template {
         ClipExtent::Musical { .. } => Ok(ClipExtent::Musical {
@@ -6060,48 +6067,24 @@ fn split_content(
     right: &mut ClipContent,
     split: i64,
     total: i64,
+    reversed: bool,
 ) -> Result<(), CommandError> {
     match (left, right) {
         (ClipContent::Audio(left), ClipContent::Audio(right)) => {
-            let source_split = proportional_length(left.source_len, split, total);
-            left.source_len = source_split;
-            right.source_start = right.source_start.checked_add(source_split)?;
-            right.source_len -= source_split;
+            let left_len = proportional_length(left.source_len, split, total);
+            left.source_len = left_len;
+            right.source_len -= left_len;
+            // The timeline's left half starts at the high end of reversed audio.
+            if reversed {
+                left.source_start = left.source_start.checked_add(right.source_len)?;
+            } else {
+                right.source_start = right.source_start.checked_add(left.source_len)?;
+            }
         }
         (ClipContent::Midi(left), ClipContent::Midi(right)) => {
             split_midi(left, right, split)?;
         }
         _ => unreachable!("left and right are cloned from the same content"),
-    }
-    Ok(())
-}
-
-fn trim_content_start(
-    content: &mut ClipContent,
-    removed: i64,
-    total: i64,
-) -> Result<(), CommandError> {
-    match content {
-        ClipContent::Audio(audio) => {
-            let source_removed = proportional_length(audio.source_len, removed, total);
-            audio.source_start = audio.source_start.checked_add(source_removed)?;
-            audio.source_len -= source_removed;
-        }
-        ClipContent::Midi(midi) => trim_midi_start(midi, removed)?,
-    }
-    Ok(())
-}
-
-fn trim_content_end(
-    content: &mut ClipContent,
-    retained: i64,
-    total: i64,
-) -> Result<(), CommandError> {
-    match content {
-        ClipContent::Audio(audio) => {
-            audio.source_len = proportional_length(audio.source_len, retained, total);
-        }
-        ClipContent::Midi(midi) => trim_midi_end(midi, retained)?,
     }
     Ok(())
 }
@@ -6194,69 +6177,6 @@ fn split_midi(
     Ok(())
 }
 
-fn trim_midi_start(midi: &mut MidiClipContent, removed: i64) -> Result<(), CommandError> {
-    let mut notes = Vec::new();
-    for note in &midi.notes {
-        let start = note.start.get().checked_sub(midi.local_start.get()).ok_or(
-            TimeModelError::ArithmeticOverflow {
-                kind: "MIDI local position",
-            },
-        )?;
-        let end = start.saturating_add(note.len.get());
-        if end > removed {
-            notes.push(Note {
-                start: BeatTick::new(start.max(removed) - removed)?,
-                len: BeatTick::new(end - start.max(removed))?,
-                key: note.key,
-                velocity: note.velocity,
-                channel: note.channel,
-            });
-        }
-    }
-    midi.notes = notes;
-    let mut events = Vec::new();
-    for event in &midi.events {
-        let at = event.at.get().checked_sub(midi.local_start.get()).ok_or(
-            TimeModelError::ArithmeticOverflow {
-                kind: "MIDI local position",
-            },
-        )?;
-        if at >= removed {
-            events.push(MidiEvent {
-                at: BeatTick::new(at - removed)?,
-                kind: event.kind,
-                channel: event.channel,
-            });
-        }
-    }
-    midi.events = events;
-    // Notes and events were shifted to the trimmed clip's zero origin.
-    midi.local_start = BeatTick::ZERO;
-    midi.local_len = BeatTick::new(midi.local_len.get().saturating_sub(removed))?;
-    Ok(())
-}
-
-fn trim_midi_end(midi: &mut MidiClipContent, retained: i64) -> Result<(), CommandError> {
-    let mut notes = Vec::new();
-    for note in &midi.notes {
-        let start = note.start.get();
-        let end = start.saturating_add(note.len.get());
-        if start < retained {
-            notes.push(Note {
-                start: note.start,
-                len: BeatTick::new(end.min(retained) - start)?,
-                key: note.key,
-                velocity: note.velocity,
-                channel: note.channel,
-            });
-        }
-    }
-    midi.notes = notes;
-    midi.events.retain(|event| event.at.get() < retained);
-    midi.local_len = BeatTick::new(midi.local_len.get().min(retained))?;
-    Ok(())
-}
-
 fn read_track_param(track: &Track, template: TrackParam) -> TrackParam {
     match template {
         TrackParam::Volume(_) => TrackParam::Volume(track.volume()),
@@ -6307,7 +6227,7 @@ fn meter_map_change(
 fn fade_at(clip: &Clip, edge: Edge) -> Option<Fade> {
     match edge {
         Edge::Start => clip.fades.fade_in,
-        Edge::End => clip.fades.fade_out,
+        Edge::End | Edge::LoopEnd => clip.fades.fade_out,
     }
 }
 

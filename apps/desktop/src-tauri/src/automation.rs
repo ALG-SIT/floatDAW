@@ -474,10 +474,17 @@ fn param_with_legacy_alias<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn duplicate_tracks_params(params: &Value) -> Result<(Vec<TrackId>, u64), RpcError> {
+fn duplicate_tracks_params(params: &Value) -> Result<(Vec<TrackId>, u64, bool), RpcError> {
+    let include_clips =
+        if params.get("include_clips").is_some() || params.get("includeClips").is_some() {
+            param_with_legacy_alias(params, "include_clips", "includeClips")?
+        } else {
+            false
+        };
     Ok((
         param_with_legacy_alias(params, "track_ids", "trackIds")?,
         param_with_legacy_alias(params, "base_revision", "baseRevision")?,
+        include_clips,
     ))
 }
 
@@ -546,7 +553,7 @@ fn method_params() -> Value {
     ]);
     params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
     params["set_plugin_editor_enabled"] = json!(["instance_id", "enabled", "base_revision"]);
-    params["duplicate_tracks"] = json!(["track_ids", "base_revision"]);
+    params["duplicate_tracks"] = json!(["track_ids", "base_revision", "include_clips?"]);
     params["confirm_destructive"] =
         json!(["batch", "approve", "source?", "action_id?", "base_revision"]);
     params["undo"] = json!(["approve?", "base_revision?"]);
@@ -940,8 +947,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             }))
         }
         "duplicate_tracks" => {
-            let (track_ids, base_revision) = duplicate_tracks_params(params)?;
-            ok(facade.duplicate_tracks(track_ids, base_revision)?)
+            let (track_ids, base_revision, include_clips) = duplicate_tracks_params(params)?;
+            ok(facade.duplicate_tracks(track_ids, base_revision, include_clips)?)
         }
         "apply_batch" => {
             let batch: Batch = param(params, "batch")?;
@@ -2425,7 +2432,7 @@ mod method_params_tests {
         assert!(METHODS.contains(&"duplicate_tracks"));
         assert_eq!(
             method_params()["duplicate_tracks"],
-            json!(["track_ids", "base_revision"])
+            json!(["track_ids", "base_revision", "include_clips?"])
         );
     }
 

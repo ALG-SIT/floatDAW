@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
+/// Before non-destructive edge edits: `Clip.region_edit` defaults to absent.
+const PRE_REGION_EDIT_SCHEMA_VERSION: u32 = 13;
 /// Schema before project harmony (key signatures and chord track).
 const PRE_HARMONY_SCHEMA_VERSION: u32 = 12;
 const PRE_PITCH_BEND_RANGE_SCHEMA_VERSION: u32 = 10;
@@ -43,6 +45,7 @@ pub(crate) fn supported_schema(version: u32) -> bool {
             | PRE_PITCH_BEND_RANGE_SCHEMA_VERSION
             | PRE_TRACK_GROUP_SCHEMA_VERSION
             | PRE_HARMONY_SCHEMA_VERSION
+            | PRE_REGION_EDIT_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }

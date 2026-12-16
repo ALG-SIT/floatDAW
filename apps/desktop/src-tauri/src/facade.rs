@@ -2713,6 +2713,7 @@ impl DesktopFacade {
         &self,
         track_ids: Vec<TrackId>,
         base_revision: u64,
+        include_clips: bool,
     ) -> Result<CommitView, DesktopError> {
         self.apply_batch_with_metadata(
             Batch::new(
@@ -2720,6 +2721,7 @@ impl DesktopFacade {
                 vec![Command::DuplicateTracks(float_core::DuplicateTracks {
                     tracks: track_ids,
                     seed: uuid::Uuid::new_v4(),
+                    include_clips,
                 })],
             ),
             ActionSource::Ui,

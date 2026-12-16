@@ -84,6 +84,306 @@ fn audio_clip(id: u128, media: MediaId, timeline_start: i64, source_start: i64, 
 }
 
 #[test]
+fn region_edges_repeat_source_preserve_phase_and_stop_at_fractional_end() {
+    use float_core::{Edge, TrimClip};
+    let media = media_id(57_123);
+    let clip = audio_clip(57_123, media, 0, 0, 6);
+    let trim = |edge, n| {
+        Command::TrimClip(TrimClip {
+            clip: clip.id,
+            edge,
+            new_length: DurationValue::Samples(n),
+        })
+    };
+    let batch = Batch::new(
+        "repeat",
+        vec![
+            trim(Edge::Start, 5),
+            trim(Edge::End, 4),
+            trim(Edge::LoopEnd, 10),
+            trim(Edge::Start, 9),
+        ],
+    );
+    let track = Track::with_clips(
+        track_id(57_123),
+        TrackKind::Audio,
+        "Region",
+        vec![clip],
+        TrackMixState::default(),
+    );
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        batch,
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        ),
+    )
+    .unwrap();
+    let playback = media_map(&[(media, 1, &[0.9, 0.1, 0.2, 0.3, 0.4, 0.9])]);
+    let graph = GraphCompiler::new()
+        .compile(bus.project(), &playback, 1)
+        .unwrap();
+    let mut offline = [0.0_f32; 256];
+    graph.render_offline_block(0, &mut offline);
+    let expected = [0.0, 0.0, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.0];
+    for (frame, value) in offline.chunks_exact(2).zip(expected) {
+        assert!((frame[0] - value).abs() < 1e-6);
+    }
+    let mut service = build_service(bus.project().clone(), playback);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    assert_eq!(output, offline);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+fn musical_region(stretch: StretchMode, source_len: i64, change_beat: i64) -> (Project, MediaId) {
+    musical_region_ticks(
+        stretch,
+        source_len,
+        change_beat * float_core::TICKS_PER_QUARTER,
+        6,
+    )
+}
+
+fn musical_region_ticks(
+    stretch: StretchMode,
+    source_len: i64,
+    change_tick: i64,
+    repeats_end: i64,
+) -> (Project, MediaId) {
+    use float_core::{Edge, TICKS_PER_QUARTER, TrimClip};
+    let beat = |n| BeatTick::new(n * TICKS_PER_QUARTER).unwrap();
+    let media = media_id(57_124);
+    let tempo = float_core::TempoMap::constant(SAMPLE_RATE, 120.0)
+        .unwrap()
+        .add_change(
+            float_core::TempoChangeId::from_uuid(Uuid::from_u128(57_125)),
+            BeatTick::new(change_tick).unwrap(),
+            60.0,
+        )
+        .unwrap();
+    let mut clip = audio_clip(57_124, media, 0, 0, source_len);
+    clip.placement = ClipPlacement::Musical { start: beat(0) };
+    clip.extent = ClipExtent::Musical { len: beat(2) };
+    let ClipContent::Audio(audio) = &mut clip.content else {
+        unreachable!()
+    };
+    audio.stretch = stretch;
+    let repeat = Command::TrimClip(TrimClip {
+        clip: clip.id,
+        edge: Edge::LoopEnd,
+        new_length: DurationValue::Musical(beat(repeats_end)),
+    });
+    let project = Project::new(
+        ProjectMeta::new(
+            2,
+            project_id(57_124),
+            SAMPLE_RATE,
+            tempo,
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![audio_track(57_124, vec![clip], TrackMixState::default())],
+        MixerState::default(),
+        vec![media_asset(media)],
+    )
+    .unwrap();
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new("repeat musical audio", vec![repeat]),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        ),
+    )
+    .unwrap();
+    (bus.project().clone(), media)
+}
+
+#[test]
+fn region_edges_reject_a_saved_cycle_outside_its_audio_source() {
+    let (project, _) = musical_region(StretchMode::FitMusicalLength, 4, 2);
+    let clip = &project.tracks()[0].clips()[0];
+    let mut saved = serde_json::to_value(clip).unwrap();
+    saved["region_edit"]["cycle"]["period"] = serde_json::json!(i64::MAX);
+    let invalid: Clip = serde_json::from_value(saved).unwrap();
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn region_edges_musical_repeats_follow_tempo_in_offline_and_rt() {
+    for stretch in [StretchMode::FitMusicalLength, StretchMode::None] {
+        let (project, media) = musical_region(stretch, 4, 2);
+        // A short impulse makes every restart observable, even after a seek.
+        let playback = media_map(&[(media, 1, &[0.5, 0.0, 0.0, 0.0])]);
+        let graph = GraphCompiler::new()
+            .compile(&project, &playback, 1)
+            .unwrap();
+        let mut service = build_service(project, playback);
+        service.transport().play();
+        let mut rt = service.take_rt_processor().unwrap();
+        for (at, expected) in [
+            (0, 0.5),
+            (24_000, 0.0),
+            (48_000, 0.5),
+            (96_000, 0.0),
+            (144_000, 0.5),
+            (192_000, 0.0),
+            (240_000, 0.0),
+        ] {
+            let mut offline = [0.0_f32; 256];
+            graph.render_offline_block(at, &mut offline);
+            assert_eq!(offline[0], expected, "{stretch:?} at {at}");
+            service.transport().seek(at);
+            let mut output = [0.0_f32; 256];
+            assert_no_alloc::reset_violation_count();
+            assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            assert_eq!(output, offline, "{stretch:?} RT at {at}");
+        }
+        drop(rt);
+        service.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn region_edges_reject_oversized_fit_before_dsp_even_for_a_short_visible_clip() {
+    let (project, media) = musical_region(StretchMode::FitMusicalLength, 4, 2);
+    let mut saved = serde_json::to_value(&project.tracks()[0].clips()[0]).unwrap();
+    // Internally consistent but the chosen pass would require billions of samples.
+    let huge = serde_json::json!(i64::MAX);
+    saved["region_edit"]["source_extent"] = huge.clone();
+    saved["region_edit"]["cycle"]["period"] = huge.clone();
+    saved["region_edit"]["cycle"]["end"] = huge;
+    let clip: Clip = serde_json::from_value(saved).unwrap();
+    clip.validate().unwrap();
+    let project = build_project(
+        vec![audio_track(57_124, vec![clip], TrackMixState::default())],
+        &[media],
+    );
+    let playback = media_map(&[(media, 1, &[0.5, 0.0, 0.0, 0.0])]);
+    assert!(matches!(
+        GraphCompiler::new().compile(&project, &playback, 1),
+        Err(GraphCompileError::InvalidTimelineRange)
+    ));
+}
+
+#[test]
+fn region_edges_move_trimmed_repeat_to_zero_keeps_phase_across_tempo_change() {
+    use float_core::{Edge, MoveClip, TICKS_PER_QUARTER, TrimClip};
+    let mut source = vec![0.25; 48_000];
+    source[24_000..].fill(-0.25);
+    for stretch in [StretchMode::None, StretchMode::FitMusicalLength] {
+        // The first visible beat slows halfway through, before the first restart.
+        let (project, media) = musical_region_ticks(stretch, 48_000, TICKS_PER_QUARTER / 2, 4);
+        let clip = project.tracks()[0].clips()[0].id;
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(
+            Batch::new(
+                "trim and move",
+                vec![
+                    Command::TrimClip(TrimClip {
+                        clip,
+                        edge: Edge::Start,
+                        new_length: DurationValue::Musical(
+                            BeatTick::new(3 * TICKS_PER_QUARTER).unwrap(),
+                        ),
+                    }),
+                    Command::MoveClip(MoveClip {
+                        clip,
+                        to: ClipPlacement::Musical {
+                            start: BeatTick::ZERO,
+                        },
+                        track: None,
+                    }),
+                ],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(2),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+        let playback = media_map(&[(media, 1, &source)]);
+        let graph = GraphCompiler::new()
+            .compile(bus.project(), &playback, 1)
+            .unwrap();
+        let fit = stretch == StretchMode::FitMusicalLength;
+        for (at, expected) in [
+            (0, -0.25),
+            (12_000, -0.25),
+            (18_000, -0.25),
+            (30_000, if fit { -0.25 } else { 0.0 }),
+            (36_000, 0.25),
+            (72_000, if fit { 0.25 } else { -0.25 }),
+            (108_000, if fit { -0.25 } else { 0.0 }),
+            (132_000, 0.0),
+        ] {
+            let mut frame = [0.0_f32; 2];
+            graph.render_offline_block(at, &mut frame);
+            assert!(
+                (frame[0] - expected).abs() < 1e-6,
+                "{stretch:?} at {at}: {frame:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn region_edges_tempo_change_inside_a_pass_does_not_restart_it() {
+    let (project, media) = musical_region(StretchMode::FitMusicalLength, 4, 3);
+    let playback = media_map(&[(media, 1, &[0.5, 0.0, 0.0, 0.0])]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &playback, 1)
+        .unwrap();
+    for (at, expected) in [
+        (48_000, 0.5),
+        (72_000, 0.0),
+        (96_000, 0.0),
+        (120_000, 0.5),
+        (216_000, 0.0),
+    ] {
+        let mut offline = [0.0_f32; 2];
+        graph.render_offline_block(at, &mut offline);
+        assert_eq!(offline[0], expected, "at {at}");
+    }
+}
+
+#[test]
+fn region_edges_fit_keeps_both_beats_audible_across_tempo_changes() {
+    let (project, media) = musical_region(StretchMode::FitMusicalLength, 48_000, 2);
+    // Opposite polarity in the two beats distinguishes a stretched second
+    // beat from both silence and an early restart of the first beat.
+    let mut source = vec![0.25; 48_000];
+    source[24_000..].fill(-0.25);
+    let playback = media_map(&[(media, 1, &source)]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &playback, 1)
+        .unwrap();
+    for (at, expected) in [
+        (12_000, 0.25),
+        (36_000, -0.25),
+        (72_000, 0.25),
+        (120_000, -0.25),
+        (168_000, 0.25),
+        (216_000, -0.25),
+    ] {
+        let mut frame = [0.0_f32; 2];
+        graph.render_offline_block(at, &mut frame);
+        assert!((frame[0] - expected).abs() < 1e-6, "at {at}: {frame:?}");
+    }
+}
+
+#[test]
 fn looped_precompiled_clip_repeats_and_rt_callback_does_not_allocate() {
     let media = media_id(57_000);
     let mut clip = audio_clip(57_000, media, 0, 0, 4);

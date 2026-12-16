@@ -1197,12 +1197,14 @@ fn duplicate_tracks_facade_copies_one_selection_with_revision_fence_and_one_undo
         (vec![a, TrackId::from_uuid(Uuid::new_v4())], revision),
         (vec![], revision),
     ] {
-        assert!(facade.duplicate_tracks(ids, base).is_err());
+        assert!(facade.duplicate_tracks(ids, base, true).is_err());
         let after = service.snapshot().unwrap();
         assert_eq!(after.project(), before.project());
         assert_eq!(after.revision().get(), revision);
     }
-    let commit = facade.duplicate_tracks(vec![a, b], revision).unwrap();
+    let commit = facade
+        .duplicate_tracks(vec![a, b], revision, false)
+        .unwrap();
     assert_eq!(commit.revision, revision + 1);
     assert_eq!(commit.action.action_id.as_str(), "command.duplicate_tracks");
     let after = service.snapshot().unwrap();
