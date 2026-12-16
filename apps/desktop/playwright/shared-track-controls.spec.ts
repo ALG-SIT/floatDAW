@@ -90,7 +90,11 @@ test("Inspector and Mixer share track controls and keep the selected channel in 
 
   const addEffect = bassStrip.locator(".inserts-add-btn");
   await expect(addEffect).toHaveAccessibleName("+ Add Effect");
-  await addEffect.scrollIntoViewIfNeeded();
+  // Clicking Mute scrolls down; the Bass name remains clickable because it is
+  // sticky. Tabbing from the name must reveal the inserts under that header.
+  await page.keyboard.press("Tab"); // Add Instrument
+  await page.keyboard.press("Tab"); // Add Effect
+  await expect(addEffect).toBeFocused();
   await expect.poll(() => addEffect.evaluate(element => {
     const rect = element.getBoundingClientRect();
     return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) === element;

@@ -23,8 +23,10 @@ export async function subscribeFileDrag(handler: (event: FileDragEvent) => void)
         handler({ type: "leave" });
         return;
       }
-      // Tauri reports physical pixels; layout works in CSS pixels.
-      const scale = window.devicePixelRatio || 1;
+      // wry 0.55.1 wkwebview/drag_drop.rs forwards draggingLocation in NSPoints.
+      // tauri-runtime-wry wraps those values in PhysicalPosition without scaling.
+      // WebView2, in contrast, supplies physical client pixels.
+      const scale = navigator.platform.startsWith("Mac") ? 1 : window.devicePixelRatio || 1;
       const x = payload.position.x / scale;
       const y = payload.position.y / scale;
       if (payload.type === "over") handler({ type: "over", x, y });

@@ -1,0 +1,8 @@
+.export-audio-dialog > .export-feedback-slot { height: clamp(0px, 100dvh - 500px, 112px); min-height: min-content; max-height: min(144px, 30dvh); }
+.export-audio-dialog .export-field { min-width: 0; margin-bottom: 8px; }
+.export-audio-dialog .export-error { margin: 3px 0; }
+.export-audio-dialog .export-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
+.export-audio-dialog .export-fields > .export-field:first-child,
+.export-audio-dialog .export-fields > .checkbox-field,
+.export-audio-dialog .export-fields > .export-field:last-child { grid-column: 1 / -1; }
+.export-audio-dialog .path-row input { min-width: 0; }

@@ -6,7 +6,7 @@ import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
-import { draggedKinds, subscribeFileDrag, type FileDragEvent } from "./fileDrop";
+import { FileDropPreview } from "./components/FileDropPreview";
 import { ClipStretchBadge } from "./components/LoopTempoMatch";
 import { useLoopDrop, LoopDropPreview } from "./components/LoopDropPreview";
 import type { SongSection } from "./songMap";
@@ -32,6 +32,7 @@ import {
   clipEndSample,
   clipLengthSamples,
   clipStartSample,
+  clipStartTick,
   clipToPixels,
   durationFromSamples,
   nearestBarTick,
@@ -49,6 +50,8 @@ import { clipBodyColor, clipTitleColors, MUTED_CLIP_SATURATION } from "./clipTit
 import { loopedPeakQueryPlan, peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
+import { edgeEdit, repeatBoundaries, repeatPreview, type ClipEdge } from "./timelineClipEdge";
+import "./timelineClipEdge.css";
 import { scheduleRaf } from "./rafLoop";
 import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
@@ -151,9 +154,10 @@ export function timelineLoopPixels(start: number, end: number, view: ViewState, 
 }
 
 interface PeakQueryResponse { data: number[]; start_frame: number; end_frame: number; clamped: boolean }
-type DragKind = "move" | "trim-start" | "trim-end";
+type DragKind = "move" | ClipEdge;
 interface DragState {
   kind: DragKind;
+  pointerId: number;
   primary: LocatedClip;
   clips: LocatedClip[];
   pointerStartX: number;
@@ -181,7 +185,7 @@ export interface TimelineRef {
 }
 
 const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const {
     tracks,
     projectTracks = tracks,
@@ -256,9 +260,37 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const tracksRef = useRef(projectTracks);
   const clipboardRef = useRef<LocatedClip[]>([]);
   const dragRef = useRef<DragState | null>(null);
+  const [dragVersion, setDragVersion] = useState(0);
+  const [hoverEdge, setHoverEdge] = useState<{ id: string; kind: ClipEdge } | null>(null);
+  const clearHover = useCallback(() => {
+    setHoverEdge(null);
+    if (containerRef.current) containerRef.current.style.cursor = "";
+  }, []);
+  const cancelClipDrag = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    clearHover();
+    setDragVersion(n => n + 1);
+    const container = containerRef.current;
+    if (container?.hasPointerCapture?.(drag.pointerId)) container.releasePointerCapture(drag.pointerId);
+  }, [clearHover]);
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && dragRef.current) {
+        event.preventDefault();
+        cancelClipDrag();
+      }
+    };
+    window.addEventListener("keydown", escape, true);
+    window.addEventListener("blur", cancelClipDrag);
+    return () => {
+      window.removeEventListener("keydown", escape, true);
+      window.removeEventListener("blur", cancelClipDrag);
+    };
+  }, [cancelClipDrag]);
   const seekingRef = useRef(false);
   const [view, setView] = useState<ViewState>({ startSample: 0, samplesPerPixel: sampleRate / 100 });
-  const [dragVersion, setDragVersion] = useState(0);
   const [rubberBand, setRubberBand] = useState<RubberBand | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -291,7 +323,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       window.removeEventListener("resize", dismissOnScroll);
     };
   }, [menuOpen]);
-  const [dropTarget, setDropTarget] = useState<{ top: number; height: number; trackId: string | null; count: number } | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(() => readEditorPreferences().followPlayhead);
   useEffect(() => subscribeEditorPreferences(preferences => setFollowPlayhead(preferences.followPlayhead)), []);
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
@@ -339,45 +370,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return previews;
   }, [projectTracks, trackGroups, timebase]);
   const projectEnd = Math.max(sampleRate, projectEndSample(projectTracks, timebase));
-
-  // Read by the long-lived drag subscription below, which must not resubscribe on every
-  // playhead tick.
-  const fileDragRef = useRef<{ kinds: { audio: boolean; midi: boolean }; count: number } | null>(null);
-  const resolveDropRef = useRef<(x: number, y: number) => { inside: boolean; trackId: string | null; sample: number; layout: { top: number; height: number } | null }>(() => ({ inside: false, trackId: null, sample: 0, layout: null }));
-  const onDroppedFilesRef = useRef(props.onDroppedFiles);
-  onDroppedFilesRef.current = props.onDroppedFiles;
-
-  useEffect(() => {
-    let disposed = false;
-    let unsubscribe: (() => void) | null = null;
-    // OS files dropped outside the timeline still import at the playhead.
-    const handleDrag = (event: FileDragEvent) => {
-      if (event.type === "leave") {
-        fileDragRef.current = null;
-        setDropTarget(null);
-        return;
-      }
-      if (event.type === "enter") fileDragRef.current = { kinds: draggedKinds(event.paths), count: event.paths.length };
-      const drop = resolveDropRef.current(event.x, event.y);
-      if (event.type === "drop") {
-        fileDragRef.current = null;
-        setDropTarget(null);
-        if (event.paths.length > 0) onDroppedFilesRef.current?.(event.paths, drop.trackId, drop.sample);
-        return;
-      }
-      setDropTarget(drop.inside
-        ? { top: drop.layout?.top ?? RULER_HEIGHT_PX, height: drop.layout?.height ?? Math.max(0, (containerRef.current?.clientHeight ?? 0) - RULER_HEIGHT_PX), trackId: drop.trackId, count: fileDragRef.current?.count ?? 1 }
-        : null);
-    };
-    void subscribeFileDrag(handleDrag).then((fn) => {
-      if (disposed) fn();
-      else unsubscribe = fn;
-    });
-    return () => {
-      disposed = true;
-      unsubscribe?.();
-    };
-  }, []);
 
   const buildViewport = useCallback((): Viewport | null => {
     const canvas = glRef.current;
@@ -506,8 +498,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const geometry = clipToPixels(clip, ti, vp);
         if (!geometry) continue;
         const source = clip.content.value;
-        const sourcePass = source.stretch.type === "rate"
-          ? source.source_len * source.stretch.value : source.source_len;
+        const period = clip.region_window?.period;
+        const sourcePass = period && clip.extent.type === "musical"
+          ? beatTickToSample(clipStartTick(clip, vp) + period, vp) - clipStartSample(clip, vp)
+          : period ?? (source.stretch.type === "rate" ? source.source_len * source.stretch.value : source.source_len);
         const clipSamples = clipLengthSamples(clip, vp);
         const isRepeated = source.looped === true && sourcePass > 0 && clipSamples > 0;
         const periodWidthPx = isRepeated ? geometry.fullW * sourcePass / clipSamples : 0;
@@ -566,9 +560,24 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
   }, [tracks, groupPreviews, peakVersion]);
 
+  const edgePreview = useMemo(() => {
+    const drag = dragRef.current;
+    if (!drag || drag.kind === "move" || Math.abs(drag.deltaSamples) < 4) return null;
+    const source = drag.primary.clip;
+    const edit = edgeEdit(source, drag.kind, drag.deltaSamples, s => quantize(s, drag.altPressed), timebase);
+    if (!edit) return null;
+    return { clip: drag.kind === "loop-end" ? repeatPreview(source, edit.preview, timebase) : edit.preview,
+      limited: edit.limited };
+  }, [dragVersion, quantize, timebase]);
   const previewTracks = useMemo(() => {
     const drag = dragRef.current;
-    if (!drag || drag.kind !== "move") return tracks;
+    if (!drag) return tracks;
+    if (drag.kind !== "move") {
+      if (!edgePreview) return tracks;
+      return tracks.map((track, i) => i !== drag.primary.trackIndex ? track : {
+        ...track, clips: track.clips.map(c => c.clip_id === edgePreview.clip.clip_id ? edgePreview.clip : c),
+      });
+    }
     const moved = new Map<string, ClipDetail>();
     for (const item of drag.clips) {
       moved.set(item.clip.clip_id, {
@@ -664,7 +673,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         clips: [...existingIntervals.map((item) => item.clip), ...trackActiveClips],
       };
     });
-  }, [tracks, dragVersion, quantize, timebase]);
+  }, [tracks, dragVersion, quantize, timebase, edgePreview]);
   const magicClipIds = useMemo(() => magicCommit?.clipIds.filter((id) =>
     previewTracks.some((track) => track.clips.some((clip) => clip.clip_id === id)),
   ) ?? [], [magicCommit, previewTracks]);
@@ -821,8 +830,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         px.h = (LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX) * vp.dpr;
         if (x < px.x || x > px.x + px.w || y < px.y || y > px.y + px.h) continue;
         // Keep a central move area even when the clip is shorter than both handles.
-        const edge = Math.min(RESIZE_EDGE_PX * vp.dpr, px.w / 3);
-        const kind: DragKind = x - px.x < edge ? "trim-start" : px.x + px.w - x < edge ? "trim-end" : "move";
+        const edge = Math.min(RESIZE_EDGE_PX * vp.dpr, px.fullW / 3);
+        // A viewport cut is not an editable edge.
+        const right = px.fullX + px.fullW;
+        let kind: DragKind = "move";
+        if (px.fullX >= 0 && x - px.fullX < edge) kind = "trim-start";
+        else if (right <= vp.widthPx && right - x < edge) {
+          kind = y < px.y + px.h / 2 ? "loop-end" : "trim-end";
+        }
         return { ...located.get(clip.clip_id)!, kind };
       }
     }
@@ -830,6 +845,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, [buildViewport, located, tracks, trackLayouts]);
 
   const onPointerDown = useCallback((event: React.PointerEvent) => {
+    if (event.button !== 0 || dragRef.current) return;
+    clearHover();
     setMenu(null);
     const { x, y } = pointerPosition(event);
     if (y < RULER_HEIGHT_PX) {
@@ -860,11 +877,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     onSelectionChange(ids, ids.has(hit.clip.clip_id) ? hit.clip.clip_id : null);
     if (!ids.has(hit.clip.clip_id)) return;
     const clips = [...ids].map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item));
-    dragRef.current = { kind: hit.kind, primary: hit, clips, pointerStartX: event.clientX,
+    if (hit.kind !== "move" && event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.style.cursor = hit.kind === "loop-end" ? "alias" : "ew-resize";
+    }
+    dragRef.current = { kind: hit.kind, pointerId: event.pointerId, primary: hit, clips, pointerStartX: event.clientX,
       pointerStartY: event.clientY, deltaSamples: 0, trackDelta: 0, duplicate: event.altKey };
     event.currentTarget.setPointerCapture(event.pointerId);
     setDragVersion((n) => n + 1);
-  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds, loopStart, loopEnd]);
+  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds, loopStart, loopEnd, clearHover]);
 
   const onPointerMove = useCallback((event: React.PointerEvent) => {
     const { x, y } = pointerPosition(event);
@@ -891,10 +911,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (!drag) {
       // Hover affordance: resize cursor on clip edges, grab cursor over clip bodies.
       const hover = hitTest(x, y);
-      const cursor = !hover ? "" : hover.kind === "move" ? "grab" : "ew-resize";
+      const next = hover && hover.kind !== "move" ? { id: hover.clip.clip_id, kind: hover.kind } : null;
+      setHoverEdge(old => old?.id === next?.id && old?.kind === next?.kind ? old : next);
+      const cursor = !hover ? "" : hover.kind === "move" ? "grab" : hover.kind === "loop-end" ? "alias" : "ew-resize";
       if (event.currentTarget instanceof HTMLElement && event.currentTarget.style.cursor !== cursor) event.currentTarget.style.cursor = cursor;
       return;
     }
+    if (drag.pointerId !== event.pointerId) return;
     drag.deltaSamples = Math.round((event.clientX - drag.pointerStartX) * view.samplesPerPixel);
     drag.altPressed = event.altKey;
     if (drag.kind === "move") {
@@ -978,9 +1001,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
     if (rubberBand) { finishRubberBand(rubberBand); setRubberBand(null); return; }
     const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
     dragRef.current = null;
+    clearHover();
     setDragVersion((n) => n + 1);
-    if (!drag || (Math.abs(drag.deltaSamples) < 4 && drag.trackDelta === 0)) return;
+    if (Math.abs(drag.deltaSamples) < 4 && drag.trackDelta === 0) return;
     if (drag.kind === "move") {
       const activeClips: ClipDetail[] = drag.clips.map((item) => {
         const start = quantize(clipStartSample(item.clip, timebase) + drag.deltaSamples, drag.altPressed);
@@ -1022,25 +1047,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       return;
     }
     const clip = drag.primary.clip;
-    const delta = drag.deltaSamples;
-    const clipStart = clipStartSample(clip, timebase);
-    const clipEnd = clipEndSample(clip, timebase);
-    let newLength: number;
-    let anchorSample: number;
-    if (drag.kind === "trim-start") {
-      const snappedStart = quantize(clipStart + delta, drag.altPressed);
-      newLength = Math.max(1, clipEnd - snappedStart);
-      anchorSample = snappedStart;
-    } else {
-      const snappedEnd = quantize(clipEnd + delta, drag.altPressed);
-      newLength = Math.max(1, snappedEnd - clipStart);
-      anchorSample = clipStart;
-    }
+    const edit = edgeEdit(clip, drag.kind, drag.deltaSamples, s => quantize(s, drag.altPressed), timebase);
+    if (!edit || edit.length.value === clip.extent.len) return;
+    const edge = drag.kind === "loop-end" ? "loop_end" : drag.kind === "trim-start" ? "start" : "end";
     onApplyBatch({ label: t("cmd.trimClip"), commands: [{ kind: "trim_clip", payload: {
-      clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
-      new_length: durationFromSamples(newLength, anchorSample, clip, timebase),
+      clip: clip.clip_id, edge, new_length: edit.length,
     }}] });
-  }, [buildViewport, seekAt, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
+  }, [buildViewport, seekAt, clearHover, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
@@ -1219,21 +1232,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const playheadLeft = (playheadSample - view.startSample) / view.samplesPerPixel;
   const playheadVisible = playheadLeft >= 0 && playheadLeft <= (glRef.current?.clientWidth ?? 0);
 
-  resolveDropRef.current = (clientX, clientY) => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    const inside = !!rect && clientX >= rect.left && clientX < rect.right && clientY >= rect.top && clientY < rect.bottom;
-    if (!rect || !inside) return { inside: false, trackId: null, sample: quantize(playheadSample), layout: null };
-    const y = clientY - rect.top;
-    const layout = trackLayouts.find((item) => y >= item.top && y < item.top + item.height) ?? null;
-    const track = layout ? tracks.find((item) => item.track_id === layout.trackId) : null;
-    // Only highlight a track the dragged files can actually land on.
-    const kinds = fileDragRef.current?.kinds ?? { audio: true, midi: false };
-    const accepts = (track?.kind === "audio" && kinds.audio) || (track?.kind === "midi" && kinds.midi);
-    const vp = buildViewport();
-    const sample = vp ? quantize(Math.max(0, Math.round(xToSample((clientX - rect.left) * vp.dpr, vp)))) : 0;
-    return { inside: true, trackId: accepts && track ? track.track_id : null, sample, layout: accepts && layout ? layout : null };
-  };
-
   const loopDrop = useLoopDrop((x, y) => {
     const container = containerRef.current;
     const target = document.elementFromPoint(x, y);
@@ -1253,6 +1251,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return { sample, track, targetBpm, top: track && layout ? layout.top : newTrackTop };
   }, props.onDroppedLoop);
 
+  const activeDrag = dragRef.current;
+  const edgeHint = !activeDrag ? hoverEdge : activeDrag.kind === "move" ? null
+    : { id: activeDrag.primary.clip.clip_id, kind: activeDrag.kind };
+  const cancelPointer = (event: React.PointerEvent) => {
+    if (dragRef.current?.pointerId === event.pointerId) cancelClipDrag();
+  };
+  const rulerHint = t("transport.loopRangeHint");
+  const repeatViewport = { ...timebase, endSample: view.startSample + visibleWidth * view.samplesPerPixel };
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
       <button type="button" onClick={fit} aria-label={t("timeline.fit")} title={`${t("timeline.fit")} (${shortcutHint("fit")})`}><Icon name="expand" /></button>
@@ -1266,6 +1272,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     </div>
     <div ref={containerRef} className="timeline-container" tabIndex={-1} style={{ position: "relative", height: totalHeight, overflow: "clip" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+      onPointerCancel={cancelPointer} onLostPointerCapture={cancelPointer}
+      onPointerLeave={() => { if (!dragRef.current) clearHover(); }}
       onContextMenu={(event) => {
         event.preventDefault();
         const p = pointerPosition(event as unknown as React.PointerEvent);
@@ -1283,11 +1291,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       </button>}
       {loopDrop && <LoopDropPreview drop={loopDrop} view={view} timebase={timebase} meterSegments={meterSegments}
         laneHeight={LANE_HEIGHT_PX} width={visibleWidth} sections={props.loopSections} />}
-      {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{
-        dropTarget.trackId
-          ? (dropTarget.count > 1 ? t("timeline.dropOnTrackAndNew", { count: dropTarget.count }) : t("timeline.dropOnTrack"))
-          : (dropTarget.count > 1 ? t("timeline.dropNewTracks", { count: dropTarget.count }) : t("timeline.dropNewTrack"))
-      }</strong></div>}
+      <FileDropPreview containerRef={containerRef} tracks={tracks} trackLayouts={trackLayouts} view={view}
+        laneHeight={LANE_HEIGHT_PX} rulerHeight={RULER_HEIGHT_PX} playheadSample={playheadSample}
+        quantize={quantize} onDroppedFiles={props.onDroppedFiles} />
 
       <canvas
         ref={stickyRulerRef}
@@ -1297,7 +1303,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       />
 
       {/* Marker Lane */}
-      <div className="timeline-marker-lane"
+      <div className="timeline-marker-lane" title={rulerHint.includes("Shift") ? rulerHint : `Shift + ${rulerHint}`}
         onPointerDown={event => { event.stopPropagation(); onPointerDown(event); }}
         onPointerMove={event => { event.stopPropagation(); onPointerMove(event); }}
         onPointerUp={event => { event.stopPropagation(); onPointerUp(event); }}
@@ -1432,6 +1438,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const trackColor = resolveTrackColor(track.track_id, props.trackColors);
         const layout = trackLayouts[trackIndex];
         const magicDelay = magicArrival.get(clip.clip_id);
+        const hint = edgeHint?.id === clip.clip_id ? edgeHint.kind : null;
+        const boundaries = repeatBoundaries(clip, repeatViewport);
+        const limited = hint && edgePreview?.limited && edgePreview.clip.clip_id === clip.clip_id;
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${muted ? " muted" : ""}${magicDelay !== undefined ? " partner-magic-arrival" : ""}`}
           style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + CLIP_BODY_INSET_PX, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX,
             "--region-track-color": trackColor, borderColor: muted ? `color-mix(in srgb, ${baseColor} 48%, transparent)` : baseColor, backgroundColor: "transparent",
@@ -1443,6 +1452,17 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                 ? <ClipStretchBadge factor={clip.content.value.stretch.value} />
                 : <span>{clip.content.type.toUpperCase()}</span>}
             </div>
+            {boundaries.map(at => <div key={at} className="timeline-repeat-boundary"
+              style={{ left: (at - view.startSample) / view.samplesPerPixel - Math.max(0, left) - 1 }} />)}
+            {limited && <div className="timeline-source-limit" style={hint === "trim-start" ? { left: 22 } : { right: 22 }}>
+              {hint === "trim-start" ? (language === "ja" ? "素材の先頭" : "Source start")
+                : (language === "ja" ? "素材の末尾" : "Source end")}
+            </div>}
+            {hint && <div className="timeline-clip-edge" data-clip-edge={hint}
+              style={{ left: hint === "trim-start" ? 0 : undefined, right: hint !== "trim-start" ? 0 : undefined,
+                top: hint === "trim-end" ? "50%" : 0, height: hint === "trim-start" ? "100%" : "50%" }}>
+              {hint === "loop-end" ? "↻" : "↔"}
+            </div>}
           </div>;
       }))}</div>
 

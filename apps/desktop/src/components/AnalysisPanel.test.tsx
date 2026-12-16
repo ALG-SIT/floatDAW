@@ -213,7 +213,66 @@ describe("AnalysisPanel", () => {
     expect(container.querySelector(".analysis-result-meta [role=status]")?.getAttribute("aria-label")).toContain("The project changed after this analysis");
   });
 
-  it("explains silent renders instead of showing numbers", async () => {
+  it("does not invalidate a whole-song measurement for a proven loop-only revision", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render({ ...baseProps, history: [] });
+    await click(button("Analyze"));
+    const change = { target: { type: "project" }, operation: "set", before: { type: "loop_region" }, after: { type: "loop_region" }, quantize_error_samples: null } as const;
+    const history = [{ base_snapshot_id: "7", resulting_snapshot_id: "8", diff: { changes: [change], impact: { affected_entities: 1, destructive_effects: 0 } } }];
+    await render({ ...baseProps, revision: 8, history });
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Playback range only changed");
+    await render({ ...baseProps, revision: 9, history });
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Changed");
+    const gainChange = { ...change, before: { type: "gain", value: -3 }, after: { type: "gain", value: 0 } };
+    const mixed = [{ ...history[0], diff: { ...history[0].diff, changes: [change, gainChange] } }];
+    await render({ ...baseProps, revision: 8, history: mixed });
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Changed");
+  });
+
+  it("marks changed loop bounds, even if the loop is then disabled", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult()));
+    await render({ ...baseProps, loop: { enabled: true, start: 0, end: 480_000 } });
+    await click(button("Loop range"));
+    await click(button("Analyze"));
+    await render({ ...baseProps, loop: { enabled: true, start: 48_000, end: 480_000 } });
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Analysis range changed");
+    await render(baseProps);
+    expect(container.querySelector(".analysis-result-meta [role=status]")?.textContent).toBe("Analysis range changed");
+    expect(button("Analyze").disabled).toBe(true);
+  });
+
+  it("explains why a 2 s render has no 3 s maximum", async () => {
+    const fixture = makeResult();
+    mockAnalyze(() => Promise.resolve(makeResult({ analysis: { ...fixture.analysis, frames: 96_000,
+      loudness: { ...fixture.analysis.loudness!, max_short_term_lufs: null } } })));
+    await render();
+    await click(button("Analyze"));
+    expect(container.querySelector(".analysis-hero")?.textContent).toContain("— (range is under 3 seconds)");
+  });
+
+  it("does not call an audible 0.2 s render silent just because integrated LUFS is missing", async () => {
+    const fixture = makeResult();
+    mockAnalyze(() => Promise.resolve(makeResult({ analysis: { ...fixture.analysis, frames: 9_600,
+      loudness: { ...fixture.analysis.loudness!, integrated_lufs: null, max_short_term_lufs: null } } })));
+    await render();
+    await click(button("Analyze"));
+    expect(container.querySelector(".analysis-banner.info")?.textContent).toContain("range is under 0.4 seconds");
+    expect(container.querySelector('[data-chip="peak"] .analysis-check-value')?.textContent).toBe("0.4 dBTP");
+    expect(container.textContent).not.toContain("is silent");
+  });
+
+  it("still shows measured peak and 3 s maximum for a quiet signal below the integrated gate", async () => {
+    const fixture = makeResult();
+    mockAnalyze(() => Promise.resolve(makeResult({ analysis: { ...fixture.analysis, frames: 144_000,
+      loudness: { integrated_lufs: null, max_short_term_lufs: -84, true_peak_dbtp: -81 } } })));
+    await render();
+    await click(button("Analyze"));
+    expect(container.querySelector(".analysis-banner.info")?.textContent).toContain("below the threshold");
+    expect(container.querySelector(".analysis-hero")?.textContent).toContain("Max (3 s) −84.0");
+    expect(container.querySelector('[data-chip="peak"] .analysis-check-value')?.textContent).toBe("−81.0 dBTP");
+  });
+
+  it("explains silent renders separately from a missing window", async () => {
     mockAnalyze(() => Promise.resolve(
       makeResult({
         analysis: {

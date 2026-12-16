@@ -8,7 +8,8 @@
 .dock-content > .mixer-strips {
   --strip-w: 140px;
   --fader-row-min: 88px;
-  --master-w: var(--strip-w);
+  --strip-inset: 6px;
+  --strip-header-h: 29px;
   display: flex;
   flex: 1 1 0;
   align-items: stretch;
@@ -23,43 +24,48 @@
   width: var(--strip-w);
   min-width: var(--strip-w);
   max-width: var(--strip-w);
-  /* Rows (inserts shrink first) + gaps 18px + padding 12px + top border 3px: a dock of 440px+ fits the whole strip. */
-  height: max(100%, 420px);
-  min-height: 420px;
+  height: max(100%, 375px);
+  min-height: 375px;
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(64px, 168px) 54px 18px 56px minmax(150px, 1fr) 24px 20px;
+  grid-template-rows: var(--strip-header-h) minmax(40px, 168px) 100px 18px 48px minmax(var(--fader-row-min), 1fr) 24px;
   column-gap: 0;
   row-gap: 3px;
   align-items: stretch;
-  padding: 6px;
+  padding: 0 var(--strip-inset) 4px;
+  border-top-width: 0;
+  border-right: 1px solid var(--line);
   overflow: visible;
   background: var(--surface-1);
   color: var(--text-primary);
 }
 .dock-content .mixer-strips .channel-strip.selected { background: var(--surface-2); }
-.dock-content .mixer-strips .channel-strip.master-strip {
-  flex-basis: var(--master-w);
-  width: var(--master-w);
-  min-width: var(--master-w);
-  max-width: var(--master-w);
-}
-
 /* Name */
-.dock-content .mixer-strips .channel-strip > strong,
-.dock-content .mixer-strips .channel-strip > .strip-name,
-.dock-content .mixer-strips .channel-strip > .strip-rename {
-  grid-column: 1; grid-row: 7;
-  min-width: 0; min-height: 20px; line-height: 20px;
+.dock-content .mixer-strips .strip-header {
+  grid-column: 1; grid-row: 1;
+  position: sticky; top: 0; z-index: 10;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-inline: calc(-1 * var(--strip-inset));
+  padding-inline: var(--strip-inset);
+  border-top: 3px solid;
+  border-top-color: inherit;
+  background: inherit;
+}
+.dock-content .mixer-strips .strip-name,
+.dock-content .mixer-strips .strip-rename {
+  box-sizing: border-box;
+  width: 100%; min-width: 0; padding-block: 0; color: inherit;
   font-size: var(--font-sm); font-weight: 650; text-align: center;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.dock-content .mixer-strips .channel-strip > small { display: none; }
+.dock-content .mixer-strips .strip-name { background: transparent; border: 0; padding-inline: 0; cursor: text; }
+.dock-content .mixer-strips .strip-name:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* Inserts */
 .dock-content .mixer-strips .channel-strip .channel-strip-inserts {
-  grid-column: 1; grid-row: 1;
+  grid-column: 1; grid-row: 2;
   width: 100%; min-width: 0; height: 100%; max-height: 168px; min-height: 0; margin: 0;
   display: flex; flex-direction: column; overflow: hidden; font-size: var(--font-xs);
 }
@@ -67,6 +73,11 @@
 .dock-content .mixer-strips .inserts-header { flex: 0 0 auto; min-width: 0; }
 .dock-content .mixer-strips .inserts-title { font-size: var(--font-2xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .dock-content .mixer-strips .inserts-add-controls { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+/* Reserve clearance only for the add controls. Giving the entire scrollport
+   padding would also move it when the sticky name editor receives focus. */
+.dock-content .mixer-strips .channel-strip-inserts :is(.instrument-add > button, .inserts-add-btn) {
+  scroll-margin-block-start: var(--strip-header-h);
+}
 .dock-content .mixer-strips .inserts-add-controls > .instrument-add > button,
 .dock-content .mixer-strips .inserts-add-controls .inserts-add-btn { width: 18px; height: 16px; min-height: 16px; padding: 0; line-height: 14px; font-size: var(--font-2xs); }
 .dock-content .mixer-strips .insert-slot { position: relative; display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; grid-template-rows: 16px; gap: 1px 2px; min-width: 0; font-size: var(--font-xs); line-height: 16px; padding: 1px 2px; cursor: default; }
@@ -93,8 +104,8 @@
 }
 
 .dock-content .mixer-strips .track-channel-controls-compact {
-  grid-column: 1; grid-row: 4 / 7;
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(150px, 1fr) 24px;
+  grid-column: 1; grid-row: 5 / 8;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 48px minmax(var(--fader-row-min), 1fr) 24px;
   align-self: stretch; height: 100%; min-height: 0;
   column-gap: 0; row-gap: 3px; min-width: 0;
 }
@@ -132,6 +143,12 @@
   .fader-scale i:first-child { display: none; }
 }
 .dock-content .mixer-strips .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
+.dock-content .mixer-strips .fader-readout-labelled {
+  display: flex; align-items: center; justify-self: center;
+  width: max-content; gap: 4px; white-space: nowrap;
+  color: var(--text-secondary); font-size: var(--font-2xs);
+}
+.dock-content .mixer-strips .fader-readout-labelled :is(.fader-value, .fader-value-input) { width: 46px; }
 .dock-content .mixer-strips .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
 .dock-content .mixer-strips .fader-scale i.fader-tick-unity { font-weight: 700; color: var(--text-primary); }
 .dock-content .mixer-strips .fader-scale i.fader-tick-end { font-weight: 600; }
@@ -164,11 +181,11 @@
 
 /* Send/routing details occupy the same fixed row on every strip. */
 .dock-content .mixer-strips .mixer-routing {
-  grid-column: 1; grid-row: 2; width: 100%; min-width: 0; height: 54px; max-height: 54px; min-height: 0;
+  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: auto; max-height: 100px; min-height: 0;
   overflow-x: hidden; overflow-y: auto; font-size: var(--font-xs); box-sizing: border-box;
 }
 .dock-content .mixer-strips .master-detail-dock {
-  grid-column: 1; grid-row: 2; width: 100%; min-width: 0; height: 54px; max-height: 54px; min-height: 0;
+  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: 30px; max-height: 30px; min-height: 0;
   overflow-x: hidden; overflow-y: auto; font-size: var(--font-2xs); box-sizing: border-box;
 }
 .dock-content .mixer-strips .master-detail-dock > summary { display: block; padding: 3px 4px; color: var(--text-secondary); cursor: pointer; }
@@ -201,7 +218,7 @@
 .dock-content .mixer-strips .spectrum-analyzer-wrapper.fluid canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
 
 .dock-content .mixer-strips .mixer-output-row {
-  grid-column: 1; grid-row: 3; display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  grid-column: 1; grid-row: 4; display: flex; align-items: center; justify-content: space-between; gap: 4px;
   min-width: 0; padding: 0 4px; border: 1px solid var(--line-soft); border-radius: var(--radius-xs); box-sizing: border-box;
   color: var(--text-secondary); font-size: var(--font-2xs); line-height: 16px; font-variant-numeric: tabular-nums;
 }
@@ -223,17 +240,6 @@
 .ai-pane .context-header .context-tabs { position: static; flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; background: transparent; }
 .dock-content .mixer-strips .insert-extra:empty { display: none; }
 
-/* Keep the mixer usable in a short dock while preserving aligned strip rows. */
-.dock-content .mixer-strips .channel-strip {
-  height: max(100%, 300px);
-  min-height: 300px;
-  grid-template-rows: minmax(40px, 168px) 100px 18px 48px minmax(var(--fader-row-min), 1fr) 24px 20px;
-}
-.dock-content .mixer-strips .track-channel-controls-compact {
-  grid-template-rows: 48px minmax(var(--fader-row-min), 1fr) 24px;
-}
-.dock-content .mixer-strips .mixer-routing { height: auto; max-height: 100px; }
-.dock-content .mixer-strips .master-detail-dock { height: 30px; max-height: 30px; }
 
 /*
  * Height contract: inserts and routing rows take the tallest content of any
@@ -246,8 +252,7 @@
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: var(--strip-w);
-    /* Edge rows include the strip's own border and padding. */
-    grid-template-rows: min-content min-content 18px 36px minmax(var(--fader-row-min), 1fr) 24px 24px;
+    grid-template-rows: var(--strip-header-h) min-content min-content 18px 36px minmax(var(--fader-row-min), 1fr) 27px;
     row-gap: 2px;
     justify-content: start;
   }
@@ -258,15 +263,10 @@
     max-width: var(--strip-w);
     height: auto;
     min-height: 0;
-    padding-block: 4px;
     grid-template-rows: subgrid;
     row-gap: 2px;
   }
-  .dock-content .mixer-strips .channel-strip.master-strip {
-    width: var(--master-w);
-    min-width: var(--master-w);
-    max-width: var(--master-w);
-  }
+
   .dock-content .mixer-strips .channel-strip .channel-strip-inserts { min-height: 40px; padding-block: 2px; }
   .dock-content .mixer-strips .plugin-insert-group + .plugin-insert-group { margin-top: 2px; padding-top: 2px; }
   .dock-content .mixer-strips .plugin-insert-list:empty { display: none; }

@@ -60,6 +60,8 @@ for (const [id, params] of Object.entries(parameters)) {
     const narrow = await host.evaluate(element => ({
       pageWidth: document.documentElement.scrollWidth,
       below: [...element.querySelectorAll("button,input,select,[tabindex='0']")].flatMap(e => {
+        // Synth controls deliberately scroll vertically in the minimum window.
+        if (e.closest(".device-synth > .device-controls-row")) return [];
         const r = e.getBoundingClientRect();
         return r.height && r.bottom > innerHeight + 1 ? [e.getAttribute("aria-label") ?? e.textContent] : [];
       }),

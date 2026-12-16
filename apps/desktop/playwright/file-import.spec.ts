@@ -3,6 +3,8 @@ import { installTauriFixture } from "./tauriFixture";
 
 type Call = { command: string; args: Record<string, unknown> };
 
+test.use({ deviceScaleFactor: 2 });
+
 /**
  * Wraps the fixture backend so the test can see import calls, answer them, and emit the
  * Tauri events (import progress, OS file drags) the real backend would send.
@@ -59,7 +61,7 @@ async function installImportBackend(page: Page, inspect: unknown[], anchorAfterT
 
 const importCalls = (page: Page) => page.evaluate(() => (window as unknown as { __importCalls: Call[] }).__importCalls);
 
-test("a declared tempo is offered once and adopted before the files land on the dropped bar", async ({ page }) => {
+test("a declared tempo is offered once and adopted before the files land on the dropped bar", async ({ page }, testInfo) => {
   await installImportBackend(page, [
     { path: "/tmp/Loop 128bpm.wav", file_name: "Loop 128bpm.wav", kind: "audio", midi_parts: [], error: null,
       tempo: { bpm: 128, numerator: null, denominator: null, later_tempo_changes: 0, later_meter_changes: 0, source: "file_name", matches_project: false } },
@@ -77,7 +79,7 @@ test("a declared tempo is offered once and adopted before the files land on the 
   await expect(dialog).toContainText("128 BPM");
   await expect(dialog).toContainText("90 BPM · 3/4");
   await expect(dialog).toContainText("song.mid · MIDI tempo map · later changes: 1");
-  await page.screenshot({ path: "../../artifacts/ux-import/tempo-dialog.png" });
+  await page.screenshot({ path: testInfo.outputPath("tempo-dialog.png") });
   await dialog.getByRole("radio").nth(1).check();
   await dialog.getByRole("button", { name: "Use this tempo" }).click();
   await expect(dialog).toHaveCount(0);
@@ -113,30 +115,41 @@ test("keeping the project tempo imports without a tempo change, and cancel impor
   ]);
 });
 
-test("dropping several files from the OS shows the stem hint and imports each on its own track", async ({ page }) => {
+test("dropping several files from the OS shows the stem hint and imports each on its own track", async ({ page }, testInfo) => {
   await installImportBackend(page, [
     { path: "/tmp/kick.wav", file_name: "kick.wav", kind: "audio", midi_parts: [], error: null, tempo: null },
     { path: "/tmp/snare.wav", file_name: "snare.wav", kind: "audio", midi_parts: [], error: null, tempo: null },
   ]);
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  const timeline = (await page.locator(".timeline-container").boundingBox())!;
-  const scale = await page.evaluate(() => window.devicePixelRatio || 1);
-  // Tauri reports physical pixels relative to the webview.
-  const position = { x: (timeline.x + timeline.width / 2) * scale, y: (timeline.y + timeline.height / 2) * scale };
+  const importButton = page.getByTestId("empty-timeline-import");
+  await expect(importButton).toBeVisible();
+  const position = await importButton.evaluate((button, mac) => {
+    const rect = button.getBoundingClientRect();
+    const x = rect.x + rect.width / 2;
+    const y = rect.y + rect.height / 2;
+    if (!button.contains(document.elementFromPoint(x, y))) throw new Error("Empty-project import action is not at the drag point");
+    // Wry sends view points on macOS and physical client pixels on Windows.
+    const scale = mac ? 1 : window.devicePixelRatio || 1;
+    return { x: x * scale, y: y * scale };
+  }, process.platform === "darwin");
   const paths = ["/tmp/kick.wav", "/tmp/snare.wav"];
   const emit = (event: string, payload: unknown) => page.evaluate(([event, payload]) =>
     (window as unknown as { __emit: (event: string, payload: unknown) => void }).__emit(event as string, payload), [event, payload] as const);
 
   await emit("tauri://drag-enter", { paths, position });
   await emit("tauri://drag-over", { position });
-  await expect(page.locator(".timeline-drop-target")).toContainText("Import 2 files as new tracks");
-  await page.screenshot({ path: "../../artifacts/ux-import/drop-hint.png" });
+  const hint = page.locator(".timeline-drop-target");
+  await expect(hint).toBeInViewport();
+  await expect(hint).toContainText("Import 2 files as new tracks");
+  await expect(hint).toContainText("kick.wav");
+  await page.screenshot({ path: testInfo.outputPath("drop-hint.png") });
   await emit("tauri://drag-drop", { paths, position });
   await expect(page.locator(".timeline-drop-target")).toHaveCount(0);
 
   await expect.poll(async () => (await importCalls(page)).filter((call) => call.command === "import_media_new_track").length).toBe(2);
   const imports = (await importCalls(page)).filter((call) => call.command === "import_media_new_track");
   expect(imports.map((call) => call.args.path)).toEqual(paths);
+  expect(imports[0].args.startSample).toBeGreaterThan(0); // Not the empty project's playhead.
   expect(imports[0].args.startSample).toBe(imports[1].args.startSample);
 });

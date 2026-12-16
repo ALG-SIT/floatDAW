@@ -79,6 +79,43 @@ const button = (parent: Element, label: string) => Array.from(parent.querySelect
 const click = async (element: Element, modifiers = {}) => { expect(element).toBeTruthy(); await act(async () => element.dispatchEvent(new MouseEvent("click", { bubbles: true, ...modifiers }))); };
 const select = (name: string, modifiers = {}) => click(header(name).querySelector("strong")!, modifiers);
 
+it.each([{ metaKey: true }, { ctrlKey: true }])("selects visible non-master tracks only in the header and duplicates them in one request: %j", async modifier => {
+  project.track_groups = [{ bus: "Return", members: ["C"], collapsed: true }];
+  await select("C");
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+  project.revision++;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(header("C")).toBeUndefined();
+  const key = async (element: Element, options = {}) => {
+    const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "a", ...modifier, ...options });
+    await act(async () => { element.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(await key(host)).toBe(false);
+  expect(await key(header("B"), { isComposing: true })).toBe(false);
+  expect(await key(header("B"), { shiftKey: true })).toBe(false);
+  expect(await key(header("B"))).toBe(true);
+  expect(header("B").getAttribute("aria-current")).toBe("true");
+  expect(header("Master").classList.contains("selected")).toBe(false);
+  await act(async () => header("B").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  await click(button(document.body.querySelector('[role="menu"][aria-label="B, more actions"]')!, "Duplicate with clips"));
+  expect(edits).toEqual([{ command: "duplicate_tracks", args: { trackIds: ["Return", "A", "B"], baseRevision: 1, includeClips: true } }]);
+});
+
+it("leaves unhandled piano roll keys to the editor even with a track selected", async () => {
+  await select("B");
+  const editor = document.createElement("section");
+  editor.className = "piano-roll-container";
+  host.append(editor);
+  for (const key of ["a", "d"]) {
+    const event = new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => { editor.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(false);
+  }
+  expect(host.querySelectorAll(".track-header.selected")).toHaveLength(1);
+  expect(edits).toEqual([]);
+});
+
 it("only mounts the library search on the Loops tab", async () => {
   const browser = host.querySelector(".browser-pane")!;
   const tab = (id: string) => browser.querySelector(`#browser-tab-${id}`)!;
@@ -107,7 +144,7 @@ it("opens the browser on Loops and focuses its search on Command+F", async () =>
 it("duplicates selected non-master tracks through the exact IPC, refreshes opaque results, preserves focus, and protects typing", async () => {
   await select("A"); await select("Master", { ctrlKey: true }); await select("B", { metaKey: true });
   await act(async () => header("B").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
-  await click(button(document.body.querySelector('[role="menu"][aria-label="B, more actions"]')!, "Duplicate selected tracks"));
+  await click(button(document.body.querySelector('[role="menu"][aria-label="B, more actions"]')!, "Duplicate settings only"));
   expect(edits).toEqual([{ command: "duplicate_tracks", args: { trackIds: ["A", "B"], baseRevision: 0 } }]);
   expect(host.querySelectorAll(".track-header").length).toBe(7);
   expect(host.querySelectorAll(".track-header.selected").length).toBe(3);

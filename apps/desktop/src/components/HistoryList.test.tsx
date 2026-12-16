@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { HistoryList } from "./HistoryList";
+import { I18nProvider } from "../i18n";
 import type { HistoryEntry } from "../types";
 
 function entry(id: number, grouped = false): HistoryEntry {
@@ -16,6 +17,37 @@ function entry(id: number, grouped = false): HistoryEntry {
     diff: { changes: [], impact: { affected_entities: 0, destructive_effects: 0 } },
   };
 }
+
+it("renders Japanese effect operations without altering AI text or stored labels", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const target = { type: "effect", id: "instance" } as const;
+  const pluginId = { backend: "built_in", id: "float.eq" } as const;
+  const effect = (enabled: boolean) => ({ type: "effect", value: { id: "instance", plugin_id: pluginId, enabled } });
+  const param = (value: number) => ({ type: "effect_param", value });
+  const make = (id: number, label: string, before: unknown, after: unknown): HistoryEntry => ({
+    ...entry(id), label, diff: { ...entry(id).diff, changes: [{ target, operation: "set", before, after, quantize_error_samples: null }] },
+  });
+  const bypass = make(3, "float.eqをバイパス", effect(true), effect(false));
+  const enable = make(4, "Enable plugin", effect(false), effect(true));
+  const adjust = make(5, "Adjust plugin parameters", param(0), param(1));
+  const ai = { ...make(6, "Enable plugin", effect(false), effect(true)), actor: { type: "ai", session_id: "session" } as const, source: "ai" as const };
+  const project = { history: [ai, adjust, bypass], redo_history: [enable], tracks: [],
+    prior_history: [], prior_history_truncated: false, can_undo: true, can_redo: true };
+  try {
+    await act(async () => root.render(<I18nProvider initialLanguage="ja"><HistoryList project={project} busy={false}
+      effectName={id => id.id === pluginId.id ? "Float EQ" : id.id} onUndo={() => {}} onRedo={() => {}} /></I18nProvider>));
+    expect([...host.querySelectorAll(".hist-text strong")].map(node => node.textContent)).toEqual([
+      "Float EQ を有効化", "Enable plugin", "プラグインのパラメーターを調整", "Float EQ をバイパス",
+    ]);
+    expect(enable.label).toBe("Enable plugin");
+    expect(bypass.label).toBe("float.eqをバイパス");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("projects replay order as newest first and plans one redo per group through the target", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

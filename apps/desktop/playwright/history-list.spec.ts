@@ -16,6 +16,39 @@ const volume = (id: number, before: number, after: number, group?: string): Hist
   }] },
 });
 
+test("Japanese history displays a built-in effect by name while preserving free text", async ({ page }, testInfo) => {
+  const value = (enabled: boolean) => ({ type: "effect", value: { id: "eq1", plugin_id: { backend: "built_in", id: "float.eq" }, enabled } });
+  const change = { target: { type: "effect", id: "eq1" }, operation: "set", quantize_error_samples: null,
+    before: value(false), after: value(true) } as const;
+  const edit = (id: number, ai = false): HistoryEntry => ({ ...volume(id, 0, 1, ai ? "ai" : undefined),
+    label: "Enable plugin", diff: { changes: [change], impact: { affected_entities: 1, destructive_effects: 0 } } });
+  await installTauriFixture(page, { history: [edit(2), edit(1, true)], tracks: [{
+    track_id: "bass", name: "Bass", kind: "audio", gain_db: 0, pan: 0, mute: false, solo: false,
+    automation: [], clips: [], plugin_health: [], effects: [{ id: "eq1", plugin_id: { backend: "built_in", id: "float.eq" },
+      enabled: true, stable_slot_id: "eq1", params: {}, state_ref: null, latency_samples: 0 }],
+  }] });
+  await page.addInitScript(() => {
+    const ipc = window.__TAURI_INTERNALS__!;
+    const original = ipc.invoke;
+    ipc.invoke = async (command, args) => {
+      const response = await original(command, args);
+      if (command === "get_app_settings") (response as { general: { language: string } }).general.language = "ja";
+      return response;
+    };
+  });
+  await page.goto("/");
+  await page.locator(".context-toggle").click();
+  await page.getByRole("tab", { name: "履歴", exact: true }).click();
+  const panel = page.locator("#context-panel-history");
+  await expect(panel.getByText("Float EQ を有効化", { exact: true })).toBeVisible();
+  await expect(panel.getByText("Enable plugin", { exact: true })).toBeVisible();
+  const aiRow = panel.locator(".hist-row").filter({ hasText: "Enable plugin" });
+  await aiRow.hover();
+  await expect(aiRow.locator(".hist-return")).toHaveCSS("opacity", "0");
+  await expect(aiRow.locator(".hist-time")).toBeVisible();
+  await panel.screenshot({ path: testInfo.outputPath("history-ja.png") });
+});
+
 test("redoing to a filtered row reapplies hidden groups without overshooting", async ({ page }) => {
   const redo_history = [volume(2, 1, 2, "ai"), volume(3, 2, 3, "ai"), volume(4, 3, 4), volume(5, 4, 5)];
   await installTauriFixture(page, { tracks: [{ track_id: "bass", name: "Bass", kind: "audio", gain_db: 1, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [] }], history: [volume(1, 0, 1)], redo_history, revision: 9, can_undo: true, can_redo: true });

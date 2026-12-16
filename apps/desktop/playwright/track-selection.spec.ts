@@ -129,13 +129,33 @@ test("mixer effect insert is atomic, uses independent IDs, preserves selection a
   await expect(page.locator(".channel-strip .plugin-insert-row")).toHaveCount(2);
 });
 
+test("header select-all skips Master, does not steal rename selection and sends one clip-inclusive edit", async ({ page }) => {
+  await setup(page);
+  await selectHeader(page, "A");
+  await page.keyboard.press("ControlOrMeta+a");
+  await expect(page.locator(".track-header.selected")).toHaveCount(4);
+  await expect(header(page, "Master")).not.toHaveClass(/selected/);
+  await header(page, "A").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Duplicate with clips", exact: true }).click();
+  await expect.poll(() => calls(page)).toEqual([{ command: "duplicate_tracks", args: {
+    trackIds: ["Return", "A", "B", "C"], baseRevision: 0, includeClips: true,
+  } }]);
+  await header(page, "B").locator("strong").dblclick();
+  const rename = header(page, "B").getByRole("textbox", { name: "Track name" });
+  await rename.fill("Edit only this name");
+  await rename.press("ControlOrMeta+a");
+  await page.keyboard.type("B");
+  await expect(rename).toHaveValue("B");
+  await expect(page.locator(".track-header.selected")).toHaveCount(1);
+});
+
 test("duplicate menu and primary shortcut use exact IPC arguments, retain source selection and ignore typing", async ({ page }) => {
   await setup(page);
   await selectHeader(page, "A"); await selectHeader(page, "Master", ["ControlOrMeta"]); await selectHeader(page, "B", ["ControlOrMeta"]);
   await expect(page.locator(".track-header.selected")).toHaveCount(3);
   for (const name of ["A", "Master", "B"]) await expect(header(page, name)).toHaveClass(/selected/);
   await header(page, "B").click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Duplicate selected tracks", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Duplicate settings only", exact: true }).click();
   await expect(page.locator(".track-header")).toHaveCount(7);
   expect((await calls(page))[0]).toEqual({ command: "duplicate_tracks", args: { trackIds: ["A", "B"], baseRevision: 0 } });
   await expect(page.locator(".track-header.selected")).toHaveCount(3);

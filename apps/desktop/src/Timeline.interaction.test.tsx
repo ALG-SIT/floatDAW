@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Timeline, { type TimelineRef } from "./Timeline";
+import { edgeEdit, repeatBoundaries, repeatPasses, repeatPreview } from "./timelineClipEdge";
 import { I18nProvider } from "./i18n";
 import type { ClipDetail, TrackDetail } from "./types";
 import { invoke } from "@tauri-apps/api/core";
@@ -103,6 +104,175 @@ it("offers one batch for joining selected MIDI regions and disables audio with a
   const disabled = Array.from(document.querySelectorAll(".timeline-context-menu button")).find(button => button.textContent === "Join MIDI regions") as HTMLButtonElement;
   expect(disabled.disabled).toBe(true);
   expect(disabled.title).toContain("Audio regions cannot be joined");
+});
+
+it("projects only the visible MIDI window and clips its last repetition without changing the source", () => {
+  const vp = { startSample: 0, endSample: 144000, widthPx: 300, heightPx: 200,
+    laneHeightPx: 80, trackCount: 1, dpr: 1, sampleRate: 48000, tempoBpm: 120 };
+  const source = audioClip("source");
+  source.extent = { type: "musical", len: 1920000 };
+  source.content = { type: "midi", value: { local_start: 480000, local_len: 1920000,
+    notes: [{ start: 480000, len: 960000, key: 60, velocity: 100 }] } };
+  const edit = edgeEdit(source, "loop-end", 60000, x => x, vp)!;
+  const clip = repeatPreview(source, edit.preview, vp);
+  const boundaries = repeatBoundaries(clip, vp);
+  expect(boundaries).toEqual([48000, 96000]);
+  expect(clip.content.type === "midi" && clip.content.value.notes.map(n => [n.start, n.len]))
+    .toEqual([[480000, 960000], [2400000, 960000], [4320000, 480000]]);
+  expect(source.content.value.notes).toHaveLength(1);
+  expect(edgeEdit(source, "loop-end", 10, () => 48000, vp)).toBeNull();
+});
+
+async function edgeFixture(midi = false, window?: ClipDetail["region_window"]) {
+  const clip = audioClip("edge", 48000);
+  clip.region_window = window;
+  if (midi) {
+    clip.extent = { type: "musical", len: 1920000 };
+    clip.content = { type: "midi", value: { local_start: 0, local_len: 1920000,
+      notes: [{ start: 0, len: 960000, key: 60, velocity: 100 }] } };
+  }
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("track", [clip, audioClip("tail", 432000)])]} markers={[]} sampleRate={48000} tempoBpm={120}
+    revision={0} playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
+    snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+    onApplyBatch={apply} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  const region = document.querySelector<HTMLElement>('[data-clip-id="edge"]')!;
+  const left = parseFloat(region.style.left), width = parseFloat(region.style.width);
+  const pointer = async (type: string, x: number, y: number) => {
+    await act(async () => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: y })));
+  };
+  return { pointer, region, left, width, right: left + width - 2 };
+}
+
+it("shows the saved phase on remount, left trim and cancel", async () => {
+  const { region, width, left, pointer } = await edgeFixture(true, {
+    period: 960000, offset: 240000, extend_left: null, max_length: null,
+  });
+  const lines = () => Array.from(region.querySelectorAll<HTMLElement>(".timeline-repeat-boundary"),
+    line => Math.round((parseFloat(line.style.left) + 1) / width * 1000));
+  expect(lines()).toEqual([375, 875]);
+  await pointer("pointerdown", left + 1, 60);
+  await pointer("pointermove", left + 1 + width / 4, 60);
+  expect(lines()).toEqual([125, 625]);
+  await pointer("pointercancel", left, 60);
+  expect(lines()).toEqual([375, 875]);
+});
+
+it("reuses one complete MIDI pass, not the already projected repetitions", () => {
+  const vp = { startSample: 0, endSample: 144000, widthPx: 300, heightPx: 200,
+    laneHeightPx: 80, trackCount: 1, dpr: 1, sampleRate: 48000, tempoBpm: 120 };
+  const source = audioClip("source");
+  source.extent = { type: "musical", len: 1920000 };
+  source.region_window = { period: 960000, offset: 240000, extend_left: null, max_length: null };
+  source.content = { type: "midi", value: { local_start: 0, local_len: 1920000,
+    notes: [[0, 240000], [720000, 480000], [1680000, 240000]].map(([start, len]) => ({ start, len, key: 60, velocity: 90 })) } };
+  const edit = edgeEdit(source, "loop-end", 30000, x => x, vp)!;
+  const clip = repeatPreview(source, edit.preview, vp);
+  const boundaries = repeatBoundaries(clip, vp);
+  expect(boundaries).toEqual([18000, 42000, 66000]);
+  expect(clip.content.type === "midi" && clip.content.value.notes.map(n => [n.start, n.len]))
+    .toEqual([[0, 240000], [720000, 480000], [1680000, 480000], [2640000, 480000]]);
+});
+
+it("keeps a full audio pass and its phase through normal resizing, repeat and scroll", () => {
+  const vp = { startSample: 0, endSample: 144000, widthPx: 300, heightPx: 200,
+    laneHeightPx: 80, trackCount: 1, dpr: 1, sampleRate: 48000, tempoBpm: 120 };
+  const clip = audioClip("phase", 48000);
+  clip.region_window = { period: 24000, offset: 30000, extend_left: 30000, max_length: 60000 };
+  if (clip.content.type !== "audio") throw new Error("audio fixture");
+  clip.content.value.looped = true;
+  clip.content.value.source_len = 24000;
+  const left = edgeEdit(clip, "trim-start", 6000, x => x, vp)!;
+  expect(left.preview.content).toEqual(clip.content);
+  expect(repeatBoundaries(left.preview, vp)).toEqual([66000, 90000]);
+  const right = edgeEdit(clip, "trim-end", 36000, x => x, vp)!;
+  expect(right.length.value).toBe(60000);
+  expect(right.preview.content).toEqual(clip.content);
+  const repeat = edgeEdit(clip, "loop-end", 36000, x => x, vp)!;
+  expect(repeat.length.value).toBe(84000);
+  expect(repeatPasses(repeat.preview, { ...vp, startSample: 95000 })).toEqual([
+    { start: 90000, end: 114000 }, { start: 114000, end: 138000 },
+  ]);
+  delete clip.region_window;
+  expect(edgeEdit(clip, "trim-end", 36000, x => x, vp)?.length.value).toBe(84000);
+});
+
+it("projects musical period and negative offset through tempo changes without backwards repeats", () => {
+  const vp = { startSample: 0, endSample: 180000, widthPx: 300, heightPx: 200,
+    laneHeightPx: 80, trackCount: 1, dpr: 1, sampleRate: 48000, tempoBpm: 120,
+    tempoChanges: [
+      { id: "origin", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" as const },
+      { id: "slow", start_beat: 1920000, start_sample: 48000, bpm: 60, curve: "constant" as const },
+    ] };
+  const clip = audioClip("tempo");
+  clip.extent = { type: "musical", len: 4320000 };
+  clip.region_window = { period: 960000, offset: -1440000, extend_left: null, max_length: null };
+  expect(repeatBoundaries(clip, vp)).toEqual([36000, 72000, 120000]);
+});
+
+it("stops unedited audio at the source without issuing a no-op trim", async () => {
+  const { pointer, region, right, width } = await edgeFixture();
+  await pointer("pointerdown", right, 110);
+  await pointer("pointermove", right + width, 110);
+  expect(parseFloat(region.style.width)).toBe(width);
+  expect(region.querySelector(".timeline-source-limit")).not.toBeNull();
+  await pointer("pointerup", right + width, 110);
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("clamps restored audio to the recorded source, left=%s", async start => {
+  const { pointer, left, right, width } = await edgeFixture(false,
+    { period: null, offset: 12000, extend_left: 12000, max_length: 72000 });
+  const x = start ? left + 1 : right;
+  const to = x + (start ? -width : width);
+  await pointer("pointerdown", x, 110);
+  await pointer("pointermove", to, 110);
+  await pointer("pointerup", to, 110);
+  expect(apply.mock.calls[0][0].commands[0].payload.new_length.value).toBe(start ? 60000 : 72000);
+});
+
+it.each([true, false])("locks upper-right repeat across the midline, MIDI=%s", async midi => {
+  const { pointer, region, right, width } = await edgeFixture(midi);
+  expect(container.querySelector(".timeline-marker-lane")?.getAttribute("title")).toContain("Shift");
+  expect(container.querySelector("[data-clip-edge]")).toBeNull();
+  await pointer("pointermove", right, 60);
+  expect(container.querySelectorAll('[data-clip-edge="loop-end"]')).toHaveLength(1);
+  await pointer("pointerdown", right, 60);
+  await pointer("pointermove", right + width * 1.5, 110);
+  expect(region.querySelectorAll(".timeline-repeat-boundary")).toHaveLength(2);
+  await pointer("pointerup", right + width * 1.5, 110);
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "trim_clip", payload: {
+    clip: "edge", edge: "loop_end", new_length: {
+      type: midi ? "musical" : "samples", value: midi ? 4800000 : 120000,
+    },
+  } }]);
+  expect(region.querySelector(".timeline-repeat-boundary")).toBeNull();
+});
+
+it.each([[true, 60], [true, 110], [false, 110]] as const)("trims left=%s at y=%s", async (start, y) => {
+  const { pointer, right, left } = await edgeFixture(false, { period: null, offset: 0, extend_left: 0, max_length: 96000 });
+  const x = start ? left + 2 : right;
+  await pointer("pointermove", x, y);
+  expect(container.querySelector("[data-clip-edge]")?.textContent).toBe("↔");
+  await pointer("pointerdown", x, y);
+  await pointer("pointermove", x + 20, 60);
+  await pointer("pointerup", x + 20, 60);
+  expect(apply.mock.calls[0][0].commands[0]).toMatchObject({ kind: "trim_clip", payload: { edge: start ? "start" : "end" } });
+});
+
+it.each(["Escape", "pointercancel", "lostpointercapture"])("discards repeat on %s", async event => {
+  const { pointer, right, region } = await edgeFixture();
+  await pointer("pointerdown", right, 60);
+  await pointer("pointermove", right + 50, 60);
+  expect(region.querySelector(".timeline-repeat-boundary")).not.toBeNull();
+  if (event === "Escape") await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: event })));
+  else await pointer(event, right + 50, 60);
+  expect(region.querySelector(".timeline-repeat-boundary")).toBeNull();
+  await pointer("pointerup", right + 50, 60);
+  expect(apply).not.toHaveBeenCalled();
 });
 
 it("keeps a move region at the centre of a clip narrower than both trim handles", async () => {

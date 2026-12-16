@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { installTauriFixture } from './tauriFixture';
-import type { TrackDetail } from '../src/types';
+import type { DesktopState, TrackDetail } from '../src/types';
 
 test.use({ viewport: { width: 1488, height: 1058 }, launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] } });
 const bar = 3840000;
@@ -23,11 +23,33 @@ async function openSong(page: import('@playwright/test').Page) {
     const original = ipc.invoke;
     const calls: Array<{ command: string; kinds?: string[]; payloads?: unknown[]; action?: unknown }> = [];
     (window as unknown as { __sectionCalls: typeof calls }).__sectionCalls = calls;
+    let projected: DesktopState | undefined;
     ipc.invoke = async (command, args) => {
       if (command === 'apply_batch') {
-        const commands = ((args as { batch?: { commands?: Array<{ kind: string; payload: unknown }> } }).batch?.commands) ?? [];
+        const input = args as { actionId?: string; batch?: { label: string; commands?: Array<{ kind: string; payload: unknown }> } };
+        const commands = input.batch?.commands ?? [];
         calls.push({ command, kinds: commands.map(entry => entry.kind), payloads: commands.map(entry => entry.payload) });
+        if (commands[0]?.kind === 'set_loop_region') {
+          projected ??= await original('query_state') as DesktopState;
+          const payload = commands[0].payload as { enabled: boolean; start_sample: number; end_sample: number };
+          const region = () => ({ loop_enabled: projected!.transport.loop_enabled,
+            loop_start: projected!.transport.loop_start, loop_end: projected!.transport.loop_end });
+          const before = region();
+          const base = projected.revision++;
+          Object.assign(projected.transport, { loop_enabled: payload.enabled, loop_start: payload.start_sample, loop_end: payload.end_sample });
+          const label = input.batch?.label ?? '';
+          projected.history.unshift({
+            history_entry_id: projected.revision, actor: { type: 'user' }, label, timestamp: 0,
+            source: 'ui', action_id: input.actionId ?? '', undo_label: label,
+            base_snapshot_id: String(base), resulting_snapshot_id: String(projected.revision),
+            diff_summary: { change_count: 1, affected_entities: 1, destructive_effects: 0, operations: ['set'] },
+            diff: { changes: [{ target: { type: 'project' }, operation: 'set', before: { type: 'loop_region', value: before },
+              after: { type: 'loop_region', value: region() }, quantize_error_samples: null }], impact: { affected_entities: 1, destructive_effects: 0 } },
+          });
+          return { revision: projected.revision };
+        }
       } else if (command === 'transport_control') calls.push({ command, action: (args as { action?: unknown }).action });
+      if (command === 'query_state' && projected) return structuredClone(projected);
       return original(command, args);
     };
   });
@@ -37,19 +59,17 @@ async function openSong(page: import('@playwright/test').Page) {
   await expect(page.locator('.song-overview')).toHaveCount(0);
   await page.getByRole('tab', { name: 'Sections', exact: true }).click();
   await expect(page.locator('.browser-pane .song-sections')).toBeVisible();
-  await page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: 'Chorus', exact: false }).click();
+  await page.getByRole('navigation', { name: 'Sections', exact: true }).locator('.song-section-name').filter({ hasText: 'Chorus' }).click();
 }
 
-test('section navigation reveals the real range without editing, with optional contextual panels', async ({ page }) => {
+test('section navigation reveals the real range without editing, with optional contextual panels', async ({ page }, testInfo) => {
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   await openSong(page);
   await expect(page.locator('.ai-pane')).toBeHidden();
   await expect(page.locator('.browser-pane')).toBeVisible();
-  const section = page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: /Chorus/ });
+  const section = page.getByRole('navigation', { name: 'Sections', exact: true }).locator('.song-section-name').filter({ hasText: 'Chorus' });
   await expect(section).toHaveAttribute('aria-current', 'location');
-  // Choosing a section sets the loop to exactly that range (one command batch) and then seeks to its start.
   await expect.poll(() => page.evaluate(() => (window as unknown as { __sectionCalls: unknown[] }).__sectionCalls)).toEqual([
-    { command: 'apply_batch', kinds: ['set_loop_region'], payloads: [{ enabled: true, start_sample: 16 * sampleBar, end_sample: 32 * sampleBar }] },
     { command: 'transport_control', action: { action: 'seek', sample: 16 * sampleBar } },
   ]);
   const region = page.locator('[data-clip-id="Keys-2"]');
@@ -62,7 +82,7 @@ test('section navigation reveals the real range without editing, with optional c
   await expect(page.locator('.library-toggle')).toBeVisible();
   await expect(page.locator('.dock-toggle')).toBeVisible();
   await expect(page.locator('.ai-pane')).toBeHidden();
-  await page.screenshot({ path: '../../artifacts/song-map/desktop.png' });
+  await page.screenshot({ path: testInfo.outputPath('desktop.png') });
   const before = await page.locator('.timeline-viewport').boundingBox();
   await page.locator('.context-toggle').click();
   await expect(page.locator('.ai-pane')).toBeVisible();
@@ -73,12 +93,12 @@ test('section navigation reveals the real range without editing, with optional c
   await page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: 'Whole song' }).click();
   await expect(section).not.toHaveAttribute('aria-current', 'location');
   // "Whole song" only zooms: no further command or seek is issued, and the project revision is untouched.
-  expect(await page.evaluate(() => (window as unknown as { __sectionCalls: unknown[] }).__sectionCalls)).toHaveLength(2);
+  expect(await page.evaluate(() => (window as unknown as { __sectionCalls: unknown[] }).__sectionCalls)).toHaveLength(1);
   await expect(page.getByTestId('statusbar-tracks')).toHaveAttribute('data-revision', '0');
   expect(errors).toEqual([]);
 });
 
-test('compact and reduced-motion layouts keep playback, sections and edit controls reachable', async ({ page }) => {
+test('compact and reduced-motion layouts keep playback, sections and edit controls reachable', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 760, height: 740 }); await page.emulateMedia({ reducedMotion: 'reduce' });
   await openSong(page);
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeInViewport();
@@ -86,7 +106,31 @@ test('compact and reduced-motion layouts keep playback, sections and edit contro
   await expect(page.locator('.context-toggle')).toBeInViewport();
   const metrics = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth }));
   expect(metrics.width).toBeLessThanOrEqual(metrics.viewport);
-  await page.screenshot({ path: '../../artifacts/song-map/compact.png' });
+  await page.screenshot({ path: testInfo.outputPath('compact.png') });
+});
+
+test('Repeat toggles the exact section loop, and Whole song clears it without seeking', async ({ page }, testInfo) => {
+  await openSong(page);
+  const repeat = page.getByRole('button', { name: 'Repeat Chorus', exact: true });
+  const row = repeat.locator('..');
+  const geometry = await row.evaluate(node => [...node.querySelectorAll('button')].map(button => {
+    const box = button.getBoundingClientRect();
+    return { height: box.height, width: box.width, centerY: box.y + box.height / 2 };
+  }));
+  expect(geometry.slice(1).map(({ width, height }) => [width, height])).toEqual([[30, 30], [30, 30]]);
+  expect(geometry.map(button => button.centerY)).toEqual(Array(3).fill(geometry[0].centerY));
+  await repeat.click();
+  await expect(repeat).toHaveAttribute('aria-pressed', 'true');
+  await row.screenshot({ path: testInfo.outputPath('section-loop.png') });
+  await repeat.click();
+  await expect(repeat).toHaveAttribute('aria-pressed', 'false');
+  await repeat.click();
+  await expect(repeat).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Whole song', exact: true }).click();
+  await expect(repeat).toHaveAttribute('aria-pressed', 'false');
+  const calls = await page.evaluate(() => (window as unknown as { __sectionCalls: unknown[] }).__sectionCalls);
+  expect(calls.slice(1)).toEqual([true, false, true, false].map(enabled => ({ command: 'apply_batch',
+    kinds: ['set_loop_region'], payloads: [{ enabled, start_sample: 16 * sampleBar, end_sample: 32 * sampleBar }] })));
 });
 
 test('a rejected section command keeps the name and position, and repeated submit cannot duplicate work', async ({ page }) => {

@@ -98,7 +98,7 @@ describe("multi-region piano timeline", () => {
   });
   it("shows the active track's pitch bend range when switching regions", async () => {
     const s = await setup();
-    const select = s.host.querySelector<HTMLSelectElement>('select[title="Lane type"]')!;
+    const select = s.host.querySelector<HTMLSelectElement>('select[aria-label="Lane type"]')!;
     await act(async () => { select.value = "pitch_bend"; select.dispatchEvent(new Event("change", { bubbles: true })); });
     expect(s.host.querySelector(".piano-pitch-axis")?.textContent).toContain("+2 st");
     await s.mouse("mousedown", 904); await s.mouse("mouseup", 904);
@@ -118,7 +118,7 @@ describe("multi-region piano timeline", () => {
     const lane = s.host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
     Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, height: 100 }) });
     for (const [type, y] of [["mousedown", 40], ["mousemove", 30], ["mouseup", 30]] as const) {
-      await act(async () => lane.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, clientX: 926, clientY: y })));
+      await act(async () => lane.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, clientX: 900, clientY: y })));
     }
     expect(s.apply.mock.calls[0]?.[0].commands[0]).toMatchObject({ kind: "set_note_velocity", payload: { clip: "b", from: [expect.objectContaining({ start: 3 * Q, velocity: 96 })], velocity: 109 } });
     expect(s.host.querySelector(".piano-expression-lane-heading output")?.textContent).toBe("96");

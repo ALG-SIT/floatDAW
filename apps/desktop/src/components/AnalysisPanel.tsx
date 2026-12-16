@@ -1,13 +1,9 @@
 import { LoudnessTrend } from "./LoudnessTrend";
 import type { TrendSection } from "../loudnessTrendModel";
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
-import {
-  type createAnalysisStore,
-  emptyAnalysis,
-  type AnalysisScope,
-} from "../analysisStore";
+import { useAnalysisResult, type AnalysisChange, type AnalysisResultOptions } from "../useAnalysisResult";
 import type { ProjectAnalysisResult } from "../types";
 import "./analysis-panel-ux.css";
 import {
@@ -23,21 +19,11 @@ import {
   type Severity,
 } from "../analysisModel";
 
-type AnalysisSection = { id: string; name: string; start: number; end: number };
-
-export interface AnalysisPanelProps {
-  store: ReturnType<typeof createAnalysisStore>;
-  /** Current project revision; a different revision than the analysed one marks the result stale. */
-  revision: number;
-  section?: AnalysisSection;
+export interface AnalysisPanelProps extends AnalysisResultOptions {
   sections?: readonly TrendSection[];
   onPlaySection?: (section: TrendSection) => void;
   onLocate?: (start: number, end: number) => void;
-  /** Loop region in samples, when the transport has one. */
-  loop: { enabled: boolean; start: number; end: number } | null;
 }
-
-type Scope = AnalysisScope;
 
 const BAND_KEYS = [
   ["low_db", "analysis.bandLow"],
@@ -74,21 +60,11 @@ function displayDb(value: number | null | undefined, digits = 1) {
 }
 
 /** Context-panel "Analysis" tab: offline mix analysis with delivery-target guidance. */
-export function AnalysisPanel({ store, revision, loop, section, sections, onPlaySection, onLocate }: AnalysisPanelProps) {
+export function AnalysisPanel({ sections, onPlaySection, onLocate, ...options }: AnalysisPanelProps) {
   const { t, language } = useI18n();
-  const { scope, entries } = useSyncExternalStore(store.subscribe, store.snapshot);
-  const loopUsable = Boolean(loop && loop.enabled && loop.end > loop.start);
-
-  const effectiveScope: Scope = scope === "loop" && !loopUsable || scope === "section" && !section ? "project" : scope;
-  const selectedRange = effectiveScope === "section" ? section : effectiveScope === "loop" ? loop : null;
-  const key = effectiveScope === "section" && section ? `section:${section.id}`
-    : effectiveScope === "loop" && loop ? `loop:${loop.start}-${loop.end}` : "project";
-  const { status, result, error, measuredAt } = entries.get(key) ?? emptyAnalysis;
-  const analyze = () => {
-    void store.analyze(key, selectedRange ? { start_sample: selectedRange.start, end_sample: selectedRange.end } : null);
-  };
-
-  const stale = result !== null && status !== "loading" && result.revision !== revision;
+  const { store, section } = options;
+  const { effectiveScope, loopUsable, sectionUsable, status, result, error, measuredAt, analyze, canAnalyze, change } = useAnalysisResult(options);
+  const stale = change === "mix" || change === "range";
 
   return (
     <section
@@ -118,11 +94,11 @@ export function AnalysisPanel({ store, revision, loop, section, sections, onPlay
           >
             {t("partF.loopRange")}
           </button>
-          {(section || Boolean(sections?.length)) && <button
+          {(section || Boolean(sections?.length) || effectiveScope === "section") && <button
             type="button"
             className={effectiveScope === "section" ? "active" : ""}
             aria-pressed={effectiveScope === "section"}
-            disabled={!section}
+            disabled={!sectionUsable}
             title={section?.name}
             onClick={() => store.select("section")}
           >
@@ -132,7 +108,7 @@ export function AnalysisPanel({ store, revision, loop, section, sections, onPlay
         <button
           type="button"
           className="analysis-run"
-          disabled={status === "loading"}
+          disabled={!canAnalyze}
           onClick={analyze}
         >
           {status === "loading" ? t("analysis.analyzing") : t("partF.analyze")}
@@ -157,10 +133,10 @@ export function AnalysisPanel({ store, revision, loop, section, sections, onPlay
       {result && <AnalysisResults
         result={result}
         measuredTime={measuredAt === null ? null : new Date(measuredAt).toLocaleTimeString(language, { hour: "2-digit", minute: "2-digit" })}
-        stale={stale}
+        change={change}
         sections={sections}
-        onReanalyze={status === "loading" ? undefined : analyze}
-        onLocate={result.revision === revision ? onLocate : undefined}
+        onReanalyze={canAnalyze ? analyze : undefined}
+        onLocate={!stale ? onLocate : undefined}
         onPlaySection={status === "done" && !stale ? onPlaySection : undefined}
       />}
 
@@ -177,10 +153,10 @@ interface SummaryChip {
 
 const CHIP_GLYPH: Record<Severity, string> = { ok: "✓", info: "i", warn: "!", danger: "✕" };
 
-function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, onPlaySection, onLocate }: {
+function AnalysisResults({ result, measuredTime, change, sections, onReanalyze, onPlaySection, onLocate }: {
   result: ProjectAnalysisResult;
   measuredTime: string | null;
-  stale: boolean;
+  change: AnalysisChange;
   sections?: AnalysisPanelProps["sections"];
   onReanalyze?: () => void;
   onPlaySection?: AnalysisPanelProps["onPlaySection"];
@@ -189,6 +165,8 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
   const { t } = useI18n();
   const [openCheck, setOpenCheck] = useState<SummaryChip["id"] | null>(null);
   const { analysis, stereo } = result;
+  const stale = change === "mix" || change === "range";
+  const changeText = change === "mix" ? t("partF.stale") : change === "range" ? t("analysis.rangeChanged") : t("analysis.playbackOnlyChanged");
   const sampleRate = analysis.sample_rate || 48_000;
   const { start_sample: start, end_sample: end } = result.range;
   const { loudness, spectrum } = analysis;
@@ -197,7 +175,8 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
   const metadata = <p className="analysis-meta analysis-result-meta">
     <span>{clock(start)}–{clock(end)}</span>
     {measuredTime && <span>{t("partF.measuredAt", { time: measuredTime })}</span>}
-    {stale && <span className="sev-warn" role="status" title={t("analysis.stale")} aria-label={t("analysis.stale")}>{t("partF.stale")}</span>}
+    {change !== "none" && <span className={stale ? "sev-warn" : "sev-info"} role="status"
+      title={change === "mix" ? t("analysis.stale") : undefined} aria-label={change === "mix" ? t("analysis.stale") : undefined}>{changeText}</span>}
     {onReanalyze && <button type="button" className="analysis-reanalyze" onClick={onReanalyze}>{t("partF.reanalyze")}</button>}
   </p>;
   const fidelity = <>
@@ -206,36 +185,34 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
   </>;
 
   const integrated = loudness?.integrated_lufs;
-  if (integrated == null || !loudness) {
-    return <div className="analysis-results">
-      {metadata}{fidelity}
-      <div className="analysis-banner info" role="status">{t("analysis.silent")}</div>
-    </div>;
-  }
-
-  const peak = loudness.true_peak_dbtp;
-  const peakVerdict = truePeakVerdict(peak);
-  const findings = spectrum ? balanceFindings(spectrum.bands) : [];
-  const stereoKind = stereo ? stereoVerdict(stereo.correlation) : null;
+  const peak = loudness?.true_peak_dbtp;
+  const peakVerdict = typeof peak === "number" && Number.isFinite(peak) ? truePeakVerdict(peak) : null;
+  // The IPC JSON encodes -Infinity as null. A missing integrated value alone
+  // also occurs below the loudness gate or without a full 400 ms window.
+  const silent = !!loudness && analysis.frames > 0 && integrated == null && (peak == null || peak === -Infinity);
+  const duration = analysis.frames / sampleRate;
+  const max3 = duration < 3 ? `— (${t("analysis.under3Seconds")})`
+    : loudness?.max_short_term_lufs == null && !silent ? "—" : displayDb(loudness?.max_short_term_lufs);
+  const findings = spectrum && !silent ? balanceFindings(spectrum.bands) : [];
+  const stereoKind = stereo && !silent ? stereoVerdict(stereo.correlation) : null;
   const streamingTarget = LOUDNESS_TARGETS[0].lufs;
-  const streaming = targetVerdict(integrated, streamingTarget);
-  const targetDelta = streaming.kind === "on" ? "✓"
+  const streaming = typeof integrated === "number" && Number.isFinite(integrated) ? targetVerdict(integrated, streamingTarget) : null;
+  const targetDelta = !streaming ? null : streaming.kind === "on" ? "✓"
     : `${streaming.kind === "louder" ? "+" : "−"}${formatDb(streaming.db)} dB`;
   const correlation = stereo ? `${t("analysis.correlation")} ${stereo.correlation.toFixed(2)}` : "";
-  const checks: (SummaryChip & { value: string })[] = [
-    {
-      id: "loudness", label: "partF.loudness", value: `${displayDb(integrated)} LUFS`,
-      severity: streaming.kind === "on" ? "ok" : "warn",
-      message: t(`analysis.sum.loudness.${streaming.kind}`, { db: streaming.db.toFixed(1) }),
-    },
-    {
-      id: "peak", label: "analysis.chip.peak", value: `${displayDb(peak)} dBTP`, severity: peakVerdict,
-      message: peakVerdict === "warn"
-        ? t("partF.peakWarning", { ceiling: displayDb(TRUE_PEAK_CEILING_DBTP) })
-        : t(`analysis.sum.peak.${peakVerdict}`),
-    },
-  ];
-  if (spectrum) checks.push({
+  const checks: (SummaryChip & { value: string })[] = [];
+  if (streaming) checks.push({
+    id: "loudness", label: "partF.loudness", value: `${displayDb(integrated)} LUFS`,
+    severity: streaming.kind === "on" ? "ok" : "warn",
+    message: t(`analysis.sum.loudness.${streaming.kind}`, { db: streaming.db.toFixed(1) }),
+  });
+  if (peakVerdict) checks.push({
+    id: "peak", label: "analysis.chip.peak", value: `${displayDb(peak)} dBTP`, severity: peakVerdict,
+    message: peakVerdict === "warn"
+      ? t("partF.peakWarning", { ceiling: displayDb(TRUE_PEAK_CEILING_DBTP) })
+      : t(`analysis.sum.peak.${peakVerdict}`),
+  });
+  if (spectrum && !silent) checks.push({
     id: "balance", label: "partF.tonalBalance", severity: findings.length ? "warn" : "ok",
     value: t(findings.length ? "partF.review" : "partF.balanced"),
     message: t(`analysis.sum.balance.${findings[0] ?? "ok"}`),
@@ -245,7 +222,7 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
     severity: stereoKind === "healthy" ? "ok" : stereoKind === "phase" ? "danger" : "warn",
     message: t(`analysis.sum.stereo.${stereoKind}`),
   });
-  if (analysis.diagnostics) checks.push({
+  if (analysis.diagnostics && !silent) checks.push({
     id: "clipping", label: "analysis.chip.clipping", severity: clipping.length ? "danger" : "ok",
     value: clipping.length ? String(clipping.length) : t("partF.none"),
     message: clipping.length ? t("analysis.sum.clipping.found", { count: clipping.length }) : t("analysis.sum.clipping.none"),
@@ -254,14 +231,17 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
   return (
     <div className="analysis-results">
       <div className="analysis-hero">
-        <div><strong>{displayDb(integrated)}</strong><span>{t(start === 0 && end === result.project_end_sample
+        <div><strong>{streaming || silent ? displayDb(integrated) : "—"}</strong><span>{t(start === 0 && end === result.project_end_sample
           ? "partF.songAverage" : "partF.rangeAverage")}</span></div>
-        <div><span>{t("partF.streamingTarget")} {displayDb(streamingTarget, 0)} <b className={streaming.kind === "on" ? "sev-ok" : "sev-warn"}>{targetDelta}</b></span>
-          <span>{t("partF.max3")} {displayDb(loudness.max_short_term_lufs)} · {t("analysis.chip.peak")} {displayDb(peak)}</span></div>
+        <div>{streaming && <span>{t("partF.streamingTarget")} {displayDb(streamingTarget, 0)} <b className={streaming.kind === "on" ? "sev-ok" : "sev-warn"}>{targetDelta}</b></span>}
+          <span>{t("partF.max3")} {max3} · {t("analysis.chip.peak")} {peakVerdict || silent ? displayDb(peak) : "—"}</span></div>
       </div>
       {metadata}{fidelity}
-      {!stale && <LoudnessTrend result={result} sections={sections ?? []} target={LOUDNESS_TARGETS[0].lufs} onPlay={onPlaySection} />}
-      <ul className="analysis-checks" aria-label={t("analysis.summary")}>
+      {!streaming && <div className="analysis-banner info" role="status">{t(silent ? "analysis.silent"
+        : duration < 0.4 && analysis.frames > 0 ? "analysis.underGatingWindow"
+        : peakVerdict ? "analysis.belowLoudnessGate" : "analysis.loudnessUnavailable")}</div>}
+      {!stale && !silent && <LoudnessTrend result={result} sections={sections ?? []} target={LOUDNESS_TARGETS[0].lufs} onPlay={onPlaySection} />}
+      {checks.length > 0 && <ul className="analysis-checks" aria-label={t("analysis.summary")}>
         {checks.map(check => (
           <li key={check.id} data-chip={check.id} data-severity={check.severity}>
             <button type="button" className="analysis-check" aria-expanded={openCheck === check.id} aria-controls={`analysis-check-${check.id}`} onClick={() => setOpenCheck(openCheck === check.id ? null : check.id)}>
@@ -281,8 +261,8 @@ function AnalysisResults({ result, measuredTime, stale, sections, onReanalyze, o
             </div>
           </li>
         ))}
-      </ul>
-      {(spectrum || stereo) && <div className="analysis-charts">
+      </ul>}
+      {!silent && (spectrum || stereo) && <div className="analysis-charts">
         {spectrum && <section>
           <h3>{t("partF.bandsGuide")}</h3>
           <SpectrumChart bands={spectrum.bands} flagged={new Set(findings.map(finding => FINDING_BAND[finding]))} />

@@ -5,6 +5,7 @@ import { songMap, type SongSection } from '../songMap';
 import { useI18n } from '../i18n';
 import { trackColor } from './trackColors';
 import { Icon } from './Icon';
+import { isSectionRepeating, type SectionLoop } from '../sectionSelection';
 
 interface Props {
   project: DesktopState;
@@ -38,7 +39,14 @@ export function SongOverview({ project, selectedId, onSelect }: Props) {
   </section>;
 }
 
-export function SectionNavigator({ project, selectedId, onSelect, busy, onAdd }: Props & { busy: boolean; onAdd: (name: string) => Promise<boolean> }) {
+export function SectionNavigator({ project, selectedId, onSelect, busy, onAdd, onPlay, onRepeat, ownedLoop, transportDisabled }: Props & {
+  busy: boolean;
+  onAdd: (name: string) => Promise<boolean>;
+  onPlay: (section: SongSection) => void;
+  onRepeat: (section: SongSection) => void;
+  ownedLoop: SectionLoop | null;
+  transportDisabled: boolean;
+}) {
   const { t } = useI18n();
   const { sections } = songMap(project);
   const [adding, setAdding] = useState(false);
@@ -61,10 +69,20 @@ export function SectionNavigator({ project, selectedId, onSelect, busy, onAdd }:
     </form>}
     <div className="song-section-list">
       <button className="song-section-all" aria-current={!selectedId ? 'location' : undefined} onClick={() => onSelect(null)}><Icon name="audio" /><span>{t('song.whole')}</span></button>
-      {sections.map((section, index) => <button key={section.id} aria-current={selectedId === section.id ? 'location' : undefined} onClick={() => onSelect(section)} title={section.name}>
-        <span className="song-section-dot" style={{ backgroundColor: trackColor(index) }} />
-        <span><strong>{section.name}</strong><small>{section.startLabel} – {section.endLabel}</small></span>
-      </button>)}
+      {sections.map((section, index) => {
+        const playLabel = t('song.playSection', { name: section.name });
+        const repeatLabel = t('song.repeatSection', { name: section.name });
+        return <div className="song-section-row" key={section.id}>
+          <button className="song-section-name" aria-current={selectedId === section.id ? 'location' : undefined} onClick={() => onSelect(section)} title={section.name}>
+            <span className="song-section-dot" style={{ backgroundColor: trackColor(index) }} />
+            <span><strong>{section.name}</strong><small>{section.startLabel} – {section.endLabel}</small></span>
+          </button>
+          <button type="button" className="song-section-action" disabled={transportDisabled || section.start >= section.end}
+            title={playLabel} aria-label={playLabel} onClick={() => onPlay(section)}><Icon name="play" size={14} /></button>
+          <button type="button" className="song-section-action" disabled={transportDisabled || section.start >= section.end}
+            title={repeatLabel} aria-label={repeatLabel} aria-pressed={isSectionRepeating(section, ownedLoop)} onClick={() => onRepeat(section)}><Icon name="loop" size={14} /></button>
+        </div>;
+      })}
     </div>
     {!sections.length && <p className="song-sections-empty">{t('song.empty')}</p>}
   </nav>;

@@ -23,6 +23,7 @@ import {
   xToSample,
 } from "./renderer";
 import { visibleWaveformColumns } from "./waveform";
+import { repeatPasses } from "./timelineClipEdge";
 import { timelinePalette } from "./timelinePalette";
 
 // Each vertex: x, y (NDC), r, g, b, a
@@ -366,23 +367,28 @@ export class WebGL2Renderer implements TimelineRenderer {
             const clipSamples = clipLengthSamples(clip, vp);
             const periodW = looped && clipSamples > 0 ? px.fullW * sourcePass / clipSamples : px.fullW;
             const repeats = looped ? Math.max(1, Math.ceil(px.fullW / periodW)) : 1;
-            const firstRepeat = preview ? Math.max(0, Math.floor((px.x - px.fullX) / periodW)) : 0;
-            const lastRepeat = preview ? Math.min(repeats, Math.ceil((px.x + px.w - px.fullX) / periodW)) : repeats;
+            // Region windows keep a full source pass after a left trim. Use
+            // the same phase and tempo map as Timeline's dashed boundaries.
+            const passes = clip.region_window?.period ? repeatPasses(clip, vp) : null;
+            const firstRepeat = !passes && preview ? Math.max(0, Math.floor((px.x - px.fullX) / periodW)) : 0;
+            const lastRepeat = passes?.length ?? (preview ? Math.min(repeats, Math.ceil((px.x + px.w - px.fullX) / periodW)) : repeats);
             const columnsPerRepeat = Math.max(1, Math.floor(
               (preview ? previewDetailsLeft : waveformColumnLimit) / (lastRepeat - firstRepeat)));
             const repeatStep = preview ? Math.max(1, Math.ceil((lastRepeat - firstRepeat) / previewDetailsLeft)) : 1;
             for (let repeat = firstRepeat; repeat < lastRepeat; repeat += repeatStep) {
               const columns = preview ? Math.min(columnsPerRepeat, previewDetailsLeft - (this.quadCount - beforeDetails)) : columnsPerRepeat;
               if (columns <= 0) break;
-              const repeatX = px.fullX + repeat * periodW;
-              const repeatW = Math.min(periodW, px.fullX + px.fullW - repeatX);
+              const pass = passes?.[repeat];
+              const repeatX = pass ? sampleToX(pass.start, vp) : px.fullX + repeat * periodW;
+              const passWidth = pass ? sampleToX(pass.end, vp) - repeatX : periodW;
+              const repeatW = Math.min(passWidth, px.fullX + px.fullW - repeatX);
               if (repeatW <= 0) break;
               const titleInset = preview ? (CLIP_TITLE_HEIGHT_PX + 4) * vp.dpr : 0;
               const bottomInset = preview ? 4 * vp.dpr : 0;
-              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, bodyY + titleInset, periodW,
+              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, bodyY + titleInset, passWidth,
                 Math.max(1, bodyH - titleInset - bottomInset), px.x, Math.min(px.x + px.w, repeatX + repeatW), columns, vp,
                 palette.waveform);
-              if (!preview && repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
+              if (!passes && !preview && repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
                 this.pushQuad(repeatX, bodyY, Math.max(1, vp.dpr), bodyH,
                   palette.loopBoundary, vp);
               }

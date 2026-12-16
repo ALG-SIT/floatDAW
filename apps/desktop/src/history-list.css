@@ -17,8 +17,9 @@
 .hist-text small, .hist-time, .hist-panel .history-empty { color: var(--text-secondary); font-size: var(--font-2xs); }
 .hist-time { grid-column: 3; grid-row: 1; justify-self: end; font-variant-numeric: tabular-nums; }
 .hist-return { grid-column: 3; grid-row: 1; opacity: 0; pointer-events: none; }
-.hist-row:hover .hist-return, .hist-row:focus-within .hist-return { opacity: 1; pointer-events: auto; }
-.hist-row:has(.hist-return):is(:hover, :focus-within) .hist-time { visibility: hidden; }
+.hist-panel .hist-return:disabled { opacity: 0; }
+.hist-row:is(:hover, :focus-within) .hist-return:enabled { opacity: 1; pointer-events: auto; }
+.hist-row:has(.hist-return:enabled):is(:hover, :focus-within) .hist-time { visibility: hidden; }
 .hist-group { border: 1px solid var(--line); border-radius: var(--radius-md); background: color-mix(in srgb, var(--accent) 7%, var(--surface-1)); margin-block: 4px; }
 .hist-group-head { flex-wrap: wrap; padding: 4px 5px; }
 .hist-group-head strong { flex: 1; min-width: 0; }
