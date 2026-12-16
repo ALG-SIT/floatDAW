@@ -94,8 +94,12 @@ input[type=range] { accent-color: var(--accent); }
 .song-sections-heading h2 { font-size: var(--font-body); margin: 0; }
 .song-sections-heading button { border: 0; padding: 5px; min-width: 30px; background: var(--surface-2); }
 .song-section-list { display: flex; flex-direction: column; gap: 5px; }
-.song-section-list > button { display: flex; align-items: center; gap: 10px; padding: 11px 8px; text-align: left; border: 0; background: transparent; min-height: 45px; }
-.song-section-list > button > span:last-child { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.song-section-list > button, .song-section-name { display: flex; align-items: center; gap: 10px; padding: 11px 8px; text-align: left; border: 0; background: transparent; min-height: 45px; }
+.song-section-list > button > span:last-child, .song-section-name > span:last-child { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.song-section-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(2, 30px); align-items: center; gap: 2px; }
+.song-section-action { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; background: transparent; }
+.song-section-action:hover:enabled { background: var(--surface-2); }
+.song-section-action[aria-pressed=true], .song-section-name[aria-current=location] { background: var(--accent-soft); color: var(--selected-fg); }
 .song-section-list strong { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .song-section-list small { font-size: var(--font-sm); color: var(--text-secondary); }
 .song-section-list > button[aria-current=location] { background: var(--accent-soft); color: var(--selected-fg); }
@@ -202,7 +206,8 @@ input[type=range] { accent-color: var(--accent); }
   .song-sections-heading { margin: 0; gap: 6px; }
   .song-sections-heading h2 { font-size: var(--font-sm); }
   .song-section-list { flex-direction: row; gap: 4px; }
-  .song-section-list > button { min-width: 90px; padding: 4px 8px; }
+  .song-section-list > button, .song-section-name { min-width: 90px; padding: 4px 8px; }
+  .song-section-row { grid-template-columns: minmax(90px, 1fr) repeat(2, 30px); }
   .song-section-list small { font-size: var(--font-2xs); }
   /* In-flow inside the section strip, so it can never float over unrelated UI. */
   .song-section-form { flex: 0 0 220px; margin: 0; background: var(--surface-1); padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-lg); }

@@ -8,9 +8,26 @@ fn duplicate_aliases_reject_conflicts_even_when_both_values_are_valid() {
     for params in [
         json!({"track_ids":[a],"trackIds":[b],"base_revision":42}),
         json!({"track_ids":[a],"base_revision":42,"baseRevision":43}),
+        json!({"track_ids":[a],"base_revision":42,"include_clips":true,"includeClips":false}),
     ] {
         let error = duplicate_tracks_params(&params).unwrap_err();
         assert!(error.message.contains("conflicting"), "{error:?}");
+    }
+}
+
+#[test]
+fn duplicate_tracks_include_clips_requires_a_boolean_in_either_spelling() {
+    let id = Uuid::from_u128(1);
+    for key in ["include_clips", "includeClips"] {
+        let mut params = json!({"track_ids":[id],"base_revision":1});
+        for value in [true, false] {
+            params[key] = json!(value);
+            assert_eq!(duplicate_tracks_params(&params).unwrap().2, value);
+        }
+        for invalid in [json!(null), json!(1), json!("true")] {
+            params[key] = invalid;
+            assert!(duplicate_tracks_params(&params).is_err());
+        }
     }
 }
 
@@ -22,7 +39,8 @@ fn duplicate_revision_is_strict_and_aliases_accept_identical_values() {
         json!({"trackIds":[id],"baseRevision":u64::MAX}),
         json!({"track_ids":[id],"trackIds":[id],"base_revision":u64::MAX,"baseRevision":u64::MAX}),
     ] {
-        let (tracks, revision) = duplicate_tracks_params(&params).unwrap();
+        let (tracks, revision, include_clips) = duplicate_tracks_params(&params).unwrap();
+        assert!(!include_clips);
         assert_eq!(tracks, vec![TrackId::from_uuid(id)]);
         assert_eq!(revision, u64::MAX);
     }

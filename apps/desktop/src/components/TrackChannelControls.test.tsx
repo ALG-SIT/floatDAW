@@ -3,7 +3,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TrackDetail } from "../types";
+import type { AutomationLane, TrackDetail } from "../types";
 import { I18nProvider } from "../i18n";
 import { resetMeteringForTest, updateMetering } from "../meteringStore";
 import { TrackChannelControls, type TrackChannelControlsProps } from "./TrackChannelControls";
@@ -83,6 +83,38 @@ describe("TrackChannelControls", () => {
     expect([...controls.children].map(child => child.className)).toEqual(["channel-pan", "channel-fader", "channel-buttons"]);
     expect(controls.querySelector(".channel-pan-label")?.textContent).toBe("Pan");
     expect(controls.querySelector(".channel-pan .knob-value")?.textContent).toBe("R25");
+  });
+
+  it("does not substitute curve or meter values for the Mixer live gain", () => {
+    const lane: AutomationLane = {
+      id: "volume", target: { kind: "track_fader", track: track.track_id },
+      timebase: "musical", state: { state: "active" },
+      points: [{ at: { type: "musical", start: 0 }, value: -12 }],
+    };
+    const automatedTrack = { ...track, automation: [lane] };
+    updateMetering({ tracks: { [track.track_id]: [0.25, 0.5] } });
+    const fader = () => container.querySelector(".fader-travel");
+    const readout = () => container.querySelector(".fader-value");
+    const live = () => container.querySelector(".mixer-live-gain");
+    render({ track: automatedTrack });
+    expect(fader()?.getAttribute("aria-label")).toBe("Base");
+    expect(live()).toBeNull();
+
+    render({ track: automatedTrack, mixerPlaying: true, meter: true });
+    expect(readout()?.textContent).toBe("-3.0 dB");
+    expect(fader()?.getAttribute("aria-valuenow")).toBe("-3");
+    expect(live()?.textContent).toBe("Live —");
+    expect(container.querySelector(".peak-meter")).not.toBeNull();
+
+    for (const ignored of [
+      { ...lane, state: { state: "suspended_by_user" } } as const,
+      { ...lane, points: [] },
+      { ...lane, target: { kind: "track_pan", track: track.track_id } } as const,
+    ]) {
+      render({ track: { ...track, automation: [ignored] }, mixerPlaying: true });
+      expect(fader()?.getAttribute("aria-label")).toBe("Gain");
+      expect(live()).toBeNull();
+    }
   });
 
   it("uses the real track meter and dispatches mute/solo actions", () => {

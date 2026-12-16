@@ -64,13 +64,17 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
         container: { top: c.top, bottom: c.bottom }, scrollTop: box.scrollTop, scrollable: box.scrollHeight > box.clientHeight + 1,
         viewport: window.innerHeight,
         travel: rect(".fader-travel"), readout: rect(".fader-value"),
-        name: rect(":scope > .strip-name, :scope > strong"), buttons: rect(".channel-buttons"),
+        name: rect(":scope > .strip-header > .strip-name"), buttons: rect(".channel-buttons"),
       };
     });
     await testInfo.attach("clip-geometry", { body: JSON.stringify(clip, null, 2), contentType: "application/json" });
     for (const part of [clip.travel, clip.readout, clip.buttons, clip.name]) {
       expect(part.top).toBeGreaterThanOrEqual(clip.container.top - 1);
       expect(part.bottom).toBeLessThanOrEqual(Math.min(clip.container.bottom, clip.viewport) + 1);
+    }
+    for (const tick of visible) {
+      expect(tick.top).toBeGreaterThanOrEqual(clip.container.top);
+      expect(tick.bottom).toBeLessThanOrEqual(Math.min(clip.container.bottom, clip.viewport));
     }
     expect(clip.scrollable).toBe(false);
     await page.screenshot({ path: `${SHOTS}/mixer-${size.width}x${size.height}.png` });

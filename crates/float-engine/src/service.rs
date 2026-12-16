@@ -17566,6 +17566,7 @@ mod plugin_state_transaction_tests {
         let before = states(&service);
         let revision = service.revision();
         let command = Command::DuplicateTracks(float_core::DuplicateTracks {
+            include_clips: false,
             tracks: vec![tid(1), tid(2)],
             seed: uuid::Uuid::new_v4(),
         });
@@ -17647,6 +17648,7 @@ mod plugin_state_transaction_tests {
             Batch::new(
                 "Duplicate",
                 vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+                    include_clips: false,
                     tracks,
                     seed: uuid::Uuid::new_v4(),
                 })],
@@ -17853,6 +17855,7 @@ mod plugin_state_transaction_tests {
             "Missing playback media",
             vec![
                 Command::DuplicateTracks(float_core::DuplicateTracks {
+                    include_clips: false,
                     tracks: vec![tid(1), tid(2)],
                     seed: uuid::Uuid::new_v4(),
                 }),
@@ -17997,6 +18000,7 @@ mod track_duplication_degrade_tests {
                 Batch::new(
                     "Copy unavailable",
                     vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+                        include_clips: false,
                         tracks: vec![track],
                         seed: uuid::Uuid::new_v4(),
                     })],

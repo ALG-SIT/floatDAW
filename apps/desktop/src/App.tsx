@@ -4,6 +4,7 @@ import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
+import "./export-audio.css";
 import { TempoLane } from "./components/TempoLane";
 import { ChordLane } from "./components/ChordLane";
 import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from "./harmony";
@@ -25,8 +26,9 @@ import "./workspace-functional.css";
 import { PanelTabs } from "./components/PanelTabs";
 import { PanelSplitter } from "./components/PanelSplitter";
 import { SectionNavigator } from "./components/SongMap";
-import { songMap, type SongSection } from "./songMap";
-import { applySectionSelection } from "./sectionSelection";
+import { songMap } from "./songMap";
+import { SECTION_REPEAT_ACTION } from "./sectionSelection";
+import { useSectionNavigation } from "./useSectionNavigation";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
 import { createAnalysisStore } from "./analysisStore";
@@ -342,14 +344,6 @@ function newJobId(): string {
   }
   return `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
-
-/** Who made a history edit, in words a person recognises (ids go in tooltips). */
-const TRACK_KIND_KEYS = {
-  audio: "track.kindAudio",
-  midi: "track.kindMidi",
-  bus: "track.kindBus",
-  master: "track.kindMaster",
-} as const satisfies Record<TrackDetail["kind"], MessageKey>;
 
 /** Elapsed recording time as mm:ss.s. */
 function formatRecordingElapsed(frames: number, sampleRate: number): string {
@@ -867,7 +861,7 @@ export function isEffectRoleKnown(effect: TrackDetail["effects"][number], catalo
 
 /** Get localized or clean display name for any effect (built-in instrument, built-in effect, catalog plugin, or AU/VST3) */
 export function getEffectDisplayName(
-  effect: TrackDetail["effects"][number],
+  effect: Pick<TrackDetail["effects"][number], "plugin_id">,
   pluginNames: { id: string; name: string }[],
   t: (key: MessageKey, vars?: Record<string, string | number>) => string,
 ): string {
@@ -1727,7 +1721,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     choices: TempoChoice[];
     resolve: (decision: ImportTempoDecision) => void;
   }>(null);
-  const trackSelection = useTrackSelection(tracks, ui.project?.project_path);
+  const trackSelection = useTrackSelection(tracks, ui.project?.project_path, lastSelectedClipId);
   const selectedTrackId = trackSelection.active;
   const selectedTrackIds = trackSelection.ids;
   const trackGroups = ui.project?.track_groups ?? [];
@@ -2721,7 +2715,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     if (batch.commands.length) void applyBatch(batch, source, "command.set_track_param", ui.project.revision);
   }, [ui.busy, ui.project, tracks, selectedTrackIds, applyBatch, t]);
   const duplicatePending = useRef(false);
-  const duplicateTracks = useCallback(async (clickedId?: string) => {
+  const duplicateTracks = useCallback(async (clickedId?: string, includeClips = false) => {
     if (!ui.project || ui.busy || duplicatePending.current) return;
     const targets = clickedId ? bulkTrackTargets(tracks, selectedTrackIds, clickedId) : tracks.filter(track => selectedTrackIds.has(track.track_id));
     const trackIds = targets.filter(track => track.kind !== "master").map(track => track.track_id);
@@ -2731,7 +2725,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     try {
       // Like other edit IPCs, run() accepts an opaque response and refreshes the
       // authoritative snapshot. Keep source selection/focus; do not infer new IDs.
-      await run(() => invoke("duplicate_tracks", { trackIds, baseRevision }));
+      await run(() => invoke("duplicate_tracks", { trackIds, baseRevision, ...(includeClips && { includeClips }) }));
     } finally { duplicatePending.current = false; }
   }, [ui.project, ui.busy, tracks, selectedTrackIds, run]);
 
@@ -2992,6 +2986,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   // new project and never touch state) and retires the ticket; the next project registers its own.
   const projectSessionKey = ui.project?.project_path ?? "";
   const analysisStore = useMemo(createAnalysisStore, [projectSessionKey]);
+  const playbackLoop = transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null;
+  const canMoveSection = !isCaptureActive && !ui.project?.recording.recording;
+  const sectionNavigation = useSectionNavigation({
+    loop: playbackLoop, history: ui.project?.history ?? [], onSelect: setSelectedSectionId,
+    applyBatch: batch => applyBatch(batch, "ui", SECTION_REPEAT_ACTION, ui.project?.revision),
+    seek: sample => invoke("transport_control", { action: { action: "seek", sample } }),
+    play: () => invoke("transport_control", { action: { action: "play" } }),
+    focusRange: (start, end) => timelineRef.current?.focusRange(start, end),
+    fit: () => timelineRef.current?.fit(),
+    loopLabel: target => t("cmd.loopSection", { name: target.name }),
+    disableLabel: t("cmd.disableLoop"), canMove: canMoveSection,
+    onError: error => dispatch({ type: "error", error: errorMessage(error) }),
+  });
   const transportClient = useRef<TransportToggleClient<TransportAck> | null>(null);
   useEffect(() => {
     const client = new TransportToggleClient<TransportAck>({
@@ -3106,6 +3113,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       }
 
       if (isCmdOrCtrl && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "d") {
+        if (event.defaultPrevented || target?.closest(".piano-roll-container")) return;
         event.preventDefault();
         pendingTimelineSource.current = "keyboard";
         if (selectedClipIds.size > 0) timelineRef.current?.duplicate();
@@ -4183,6 +4191,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     paletteItem("edit", "transport.undo", "undo", () => void run(() => invokeHistoryMove("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
     paletteItem("edit", "transport.redo", "redo", () => void run(() => invokeHistoryMove("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
     paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
+    paletteItem("edit", "trackBulk.duplicateWithClips", "copy", () => void duplicateTracks(undefined, true), { disabled: ui.busy || !tracks.some(track => selectedTrackIds.has(track.track_id) && track.kind !== "master") }),
     paletteItem("edit", "trackBulk.duplicate", "copy", () => void duplicateTracks(), { shortcut: shortcutHint("duplicate"), disabled: ui.busy || !tracks.some(track => selectedTrackIds.has(track.track_id) && track.kind !== "master") }),
     paletteItem("edit", "shortcuts.duplicate", "copy", () => timelineRef.current?.duplicate(), { shortcut: shortcutHint("duplicate"), disabled: selectedClipIds.size === 0 }),
     paletteItem("edit", "shortcuts.delete", "delete", () => timelineRef.current?.remove(), { shortcut: shortcutHint("delete"), disabled: selectedClipIds.size === 0 }),
@@ -4277,18 +4286,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const showRightResizer = contextDockVisible;
   const sections = songMap(ui.project).sections;
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
-  const selectSection = (section: Pick<SongSection, "id" | "name" | "start" | "end"> | null, play = false) => {
-    setSelectedSectionId(section?.id ?? null);
-    void applySectionSelection(section, {
-      applyBatch: batch => applyBatch(batch, "ui", "command.set_loop_region", ui.project?.revision),
-      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }),
-      play: play ? () => invoke("transport_control", { action: { action: "play" } }) : undefined,
-      focusRange: (start, end) => timelineRef.current?.focusRange(start, end),
-      fit: () => timelineRef.current?.fit(),
-      label: target => t("cmd.loopSection", { name: target.name }),
-      canMove: !isCaptureActive && !ui.project?.recording.recording,
-    }).catch(error => dispatch({ type: "error", error: errorMessage(error) }));
-  };
+
   const detailVisible = bottomOpen && activeBottomTab !== null;
 
   return (
@@ -4457,7 +4455,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </label>
         </div>}
         <div id="browser-results" className={`browser-tree browser-content-${browserTab}`} role={browserTab === "inspector" ? undefined : "tabpanel"} aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "inspector" ? t("context.tabInspector") : browserTab === "sections" ? t("song.sections") : t("browser.loops")}>
-          {browserTab === "sections" && <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
+          {browserTab === "sections" && <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={sectionNavigation.select} busy={ui.busy}
+            onPlay={section => sectionNavigation.select(section, true)} onRepeat={sectionNavigation.toggleRepeat}
+            ownedLoop={sectionNavigation.ownedLoop} transportDisabled={!canMoveSection || sectionNavigation.pending || ui.busy}
             onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
         {browserTab === "inspector" && (
           <div id="browser-panel-inspector" role="tabpanel" aria-labelledby="browser-tab-inspector"><ContextInspector
@@ -4594,7 +4594,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <div className={`arrangement-grid${tempoMapOpen ? " has-tempo-lane" : ""}${chordLaneOpen ? " has-chord-lane" : ""}`} style={{ position: "relative" }}>
               <div className="track-headers">
                 <div className="track-header-ruler">{tempoMapOpen && <span className="track-tempo-label">{t("tempomap.title")}<small>BPM</small></span>}{chordLaneOpen && <span className="track-chord-label">{t("chords.trackName")}</span>}<div className="track-ruler-controls"><span className="track-ruler-title">{t("arrangement.tracksHeader")}</span><TimelineLaneToggles tempoOpen={tempoMapOpen} chordOpen={chordLaneOpen} onToggleTempo={() => setTempoMapOpen(open => !open)} onToggleChord={() => setChordLaneOpen(open => !open)} /></div></div>
-                {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={() => void duplicateTracks(track.track_id)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
+                {arrangementTracks.map((track) => <TrackHeader key={track.track_id} track={track} index={tracks.findIndex(item => item.track_id === track.track_id)} selected={selectedTrackIds.has(track.track_id)} active={selectedTrackId === track.track_id} busy={ui.busy} onDuplicate={includeClips => void duplicateTracks(track.track_id, includeClips)} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={tracks.findIndex(item => item.track_id === track.track_id) === tracks.length - 1}
                   groupMember={trackGroups.some(group => group.members.includes(track.track_id))}
                   groupCollapsed={trackGroups.find(group => group.bus === track.track_id)?.collapsed}
@@ -4610,6 +4610,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   onArm={() => void armTrack(track)}
                   onInputSource={source => void armTrack(track, source)}
                   onSelect={event => selectTrackOnSurface(track.track_id, event, arrangementTracks)}
+                  onSelectAll={() => {
+                    trackSelection.selectAll(arrangementTracks, track.track_id);
+                    setSelectedClipIds(new Set());
+                    setLastSelectedClipId(null);
+                  }}
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={(type, value) => commitMix(track, type, value)}
                   onCancel={type => cancelMix(track, type)}
@@ -4776,6 +4781,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               tabIndex={0} aria-current={selectedTrackId === track.track_id ? "true" : undefined}
               onClick={event => { if (!isTrackControl(event.target)) selectTrackOnSurface(track.track_id, event, mixerTracks); }}
               onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); selectTrackOnSurface(track.track_id, event, mixerTracks); } }}>
+              <div className="strip-header">
+                {renamingStripId === track.track_id
+                  ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
+                      onClick={event => event.stopPropagation()}
+                      onKeyDown={event => {
+                        if (event.key === "Enter") event.currentTarget.blur();
+                        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
+                      }}
+                      onBlur={event => {
+                        const name = event.currentTarget.value.trim();
+                        setRenamingStripId(null);
+                        if (name && name !== track.name) renameTrack(track, name);
+                      }} />
+                  : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(track.track_id)} onKeyDown={event => {
+                      if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(track.track_id); }
+                    }}>{track.name}</button>}
+              </div>
               <ChannelStripInserts
                 track={track}
                 busy={ui.busy}
@@ -4880,6 +4902,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               <TrackChannelControls
                 track={track}
                 variant="compact"
+                mixerPlaying={transport?.playing ?? false}
                 gain={pendingMix[track.track_id]?.gain ?? track.gain_db}
                 pan={pendingMix[track.track_id]?.pan ?? track.pan}
                 mute={track.mute}
@@ -4895,21 +4918,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 onToggleMute={() => toggleTracks(track, "mute")}
                 onToggleSolo={() => toggleTracks(track, "solo")}
               />
-              {renamingStripId === track.track_id
-                ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
-                    onClick={event => event.stopPropagation()}
-                    onKeyDown={event => {
-                      if (event.key === "Enter") event.currentTarget.blur();
-                      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
-                    }}
-                    onBlur={event => {
-                      const name = event.currentTarget.value.trim();
-                      setRenamingStripId(null);
-                      if (name && name !== track.name) renameTrack(track, name);
-                    }} />
-                : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(track.track_id)} onKeyDown={event => {
-                    if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(track.track_id); }
-                  }}>{track.name}</button>}<small>{t(TRACK_KIND_KEYS[track.kind])}</small>
             </article>)}
           </div>}
           {activeBottomTab === "piano" && (pianoClip?.clip.content.type === "midi" ? (
@@ -4962,15 +4970,16 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </div>
 {contextTab === "analysis" && <AnalysisPanel store={analysisStore}
           revision={ui.project?.revision ?? 0}
+          history={ui.project.history}
           onLocate={!isCaptureActive && !ui.project?.recording.recording ? (start, end) => {
             timelineRef.current?.focusRange(start, end);
             void invoke("transport_control", { action: { action: "seek", sample: start } })
               .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
           } : undefined}
-          onPlaySection={!ui.busy && !isCaptureActive && !ui.project.recording.recording ? section => selectSection(section, true) : undefined}
+          onPlaySection={!ui.busy && canMoveSection ? section => sectionNavigation.select(section, true) : undefined}
           section={sections.find(section => section.id === visibleSectionId)}
           sections={sections}
-          loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
+          loop={playbackLoop}
         />}
 
         <section hidden={contextTab !== "partner"} id="context-panel-partner" className="partner-panel partner-panel-acp" role="tabpanel">
@@ -5165,7 +5174,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           </>}
         </section>
 
-        {contextTab === "history" && <HistoryList key={ui.project.project_path} project={ui.project} busy={ui.busy} onUndo={plan => moveHistory("undo", plan)} onRedo={plan => moveHistory("redo", plan)} />}
+        {contextTab === "history" && <HistoryList key={ui.project.project_path} project={ui.project} busy={ui.busy}
+          effectName={plugin_id => getEffectDisplayName({ plugin_id }, pluginNames, t)}
+          onUndo={plan => moveHistory("undo", plan)} onRedo={plan => moveHistory("redo", plan)} />}
       </aside>
       <footer className="status-bar">
         <div className="session-notices">

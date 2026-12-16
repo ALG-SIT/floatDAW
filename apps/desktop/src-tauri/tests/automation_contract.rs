@@ -1331,16 +1331,22 @@ fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
             ctx,
             "apply_batch",
             &json!({"batch":{"label":"Duplicate fixture","commands":[
-                {"kind":"add_track","payload":{"id":a,"kind":"audio","name":"A"}},
+                {"kind":"add_track","payload":{"id":a,"kind":"midi","name":"A"}},
                 {"kind":"add_track","payload":{"id":b,"kind":"bus","name":"B"}}
             ]}}),
+        )
+        .unwrap();
+        dispatch(
+            ctx,
+            "create_midi_clip",
+            &json!({"track_id":a,"clip_id":uuid::Uuid::new_v4(),"start_sample":0,"bars":1}),
         )
         .unwrap();
         let before = facade.query_state().unwrap();
         let revision = before.revision;
         let count = before.tracks.len();
         for params in [
-            json!({"trackIds":[a,b],"baseRevision":revision-1}),
+            json!({"trackIds":[a,b],"baseRevision":revision-1,"includeClips":true}),
             json!({"trackIds":[a,uuid::Uuid::new_v4()],"baseRevision":revision}),
             json!({"trackIds":[a,a],"baseRevision":revision}),
             json!({"trackIds":[master],"baseRevision":revision}),
@@ -1355,13 +1361,21 @@ fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
         let result = dispatch(
             ctx,
             "duplicate_tracks",
-            &json!({"trackIds":[a,b],"baseRevision":revision}),
+            &json!({"track_ids":[a,b],"base_revision":revision,"include_clips":true}),
         )
         .unwrap();
         let commit: float_tools::CommitView = serde_json::from_value(result).unwrap();
         assert_eq!(commit.revision, revision + 1);
         assert_eq!(commit.action.action_id.as_str(), "command.duplicate_tracks");
-        assert_eq!(facade.query_state().unwrap().tracks.len(), count + 2);
+        let state = facade.query_state().unwrap();
+        let clips = state
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .collect::<Vec<_>>();
+        assert_eq!(clips.len(), 2);
+        assert_ne!(clips[0].clip_id, clips[1].clip_id);
+        assert_eq!(state.tracks.len(), count + 2);
         dispatch(ctx, "undo", &json!({})).unwrap();
         assert_eq!(facade.query_state().unwrap().tracks.len(), count);
         dispatch(ctx, "redo", &json!({})).unwrap();
@@ -1369,7 +1383,7 @@ fn duplicate_tracks_rpc_is_revision_fenced_atomic_and_returns_commit_view() {
         let description = dispatch(ctx, "describe", &json!({})).unwrap();
         assert_eq!(
             description["params"]["duplicate_tracks"],
-            json!(["track_ids", "base_revision"])
+            json!(["track_ids", "base_revision", "include_clips?"])
         );
     });
 }

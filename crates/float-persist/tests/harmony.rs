@@ -64,7 +64,7 @@ fn harmony_survives_save_and_load() {
     let bytes = serialize_project_json(&with_harmony, ProjectRevision::new(3), "test").unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["schema_version"], SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     assert_eq!(json["harmony"]["chords"][1]["symbol"]["bass"], 11);
     let loaded = deserialize_project_json(&bytes).unwrap();
     assert_eq!(loaded.project().harmony(), with_harmony.harmony());

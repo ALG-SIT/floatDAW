@@ -1,6 +1,7 @@
 import { useId, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { groupHistory } from "../historyGroups";
+import { historyDisplayLabel, priorHistoryDisplayLabel, type EffectName } from "../historyDisplayLabel";
 import { formatPan } from "../panUnits";
 import type { DesktopState, DiffChange, HistoryEntry } from "../types";
 import { Icon, type IconName } from "./Icon";
@@ -60,11 +61,12 @@ function changeIcon(change?: DiffChange): IconName {
   return "draw";
 }
 
-export function HistoryList({ project, busy, onUndo, onRedo }: {
+export function HistoryList({ project, busy, onUndo, onRedo, effectName = plugin => plugin.id }: {
   project: Pick<DesktopState, "history" | "redo_history" | "prior_history" | "prior_history_truncated" | "can_undo" | "can_redo" | "tracks">;
   busy: boolean;
   onUndo: (plan: HistoryMovePlan) => void;
   onRedo: (plan: HistoryMovePlan) => void;
+  effectName?: EffectName;
 }) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<Filter>("all");
@@ -112,15 +114,16 @@ export function HistoryList({ project, busy, onUndo, onRedo }: {
   const renderRow = (entry: HistoryEntry, oldest = entry, count = 1, undoUntil?: number) => {
     const time = historyClock(entry.timestamp);
     const actor = entry.actor.type === "user" ? t("history.actorYou") : entry.source === "mcp" ? t("history.actorExternal") : t("history.actorAi");
+    const label = historyDisplayLabel(entry, project.tracks, effectName, t);
     return <div className="hist-row" key={entry.history_entry_id}>
       <span className="hist-icon"><Icon name={changeIcon(entry.diff.changes[0])} size={13} /></span>
       <div className="hist-text">
-        <strong title={`${entry.label} · ${actor}`}>{entry.label}</strong>
+        <strong title={`${label} · ${actor}`}>{label}</strong>
         <small title={describe(entry, oldest)}>{describe(entry, oldest)}{count > 1 && ` · ${t("inspC.repeats", { count })}`}</small>
       </div>
       {time && <time className="hist-time" dateTime={new Date(entry.timestamp).toISOString()}>{time}</time>}
       {!!undoUntil && <button className="hist-return" type="button" disabled={busy || !project.can_undo}
-        aria-label={`${t("inspC.undoTo")} · ${entry.label}`} onClick={() => onUndo(steps.slice(0, undoUntil))}>{t("inspC.undoTo")}</button>}
+        aria-label={`${t("inspC.undoTo")} · ${label}`} onClick={() => onUndo(steps.slice(0, undoUntil))}>{t("inspC.undoTo")}</button>}
     </div>;
   };
 
@@ -140,7 +143,7 @@ export function HistoryList({ project, busy, onUndo, onRedo }: {
       </div>
       {redoRows.map(({ entries, index }) => {
         const entry = entries[entries.length - 1];
-        const label = entry.undo_group?.label ?? entry.label;
+        const label = entry.undo_group?.label ?? historyDisplayLabel(entry, project.tracks, effectName, t);
         const detail = entries.length > 1 ? t("redoV5.undone", { count: entries.length }) : describe(entry, entry, false);
         const time = historyClock(entry.timestamp);
         const action = t("redoV5.toHere");
@@ -180,12 +183,15 @@ export function HistoryList({ project, busy, onUndo, onRedo }: {
       <div id={priorId} hidden={!priorOpen} data-testid="history-prior-list">
         <p className="history-empty">{t("history.priorSubtitle")}</p>
         {project.prior_history_truncated && <p className="history-empty">{t("history.priorTruncated")}</p>}
-        {visiblePrior.map((entry, index) => <div key={`${index}-${entry.history_entry_id}`} className="hist-row">
-          <span className="hist-icon"><Icon name={entry.actor === "ai" ? "partner" : "user"} size={13} /></span>
-          <div className="hist-text"><strong title={entry.label}>{entry.label}</strong>
-            <small title={entry.command_kinds.join(", ")}>{t("history.revisionLabel", { revision: entry.revision })}</small></div>
-          <span className="hist-time">{historyClock(entry.timestamp)}</span>
-        </div>)}
+        {visiblePrior.map((entry, index) => {
+          const label = priorHistoryDisplayLabel(entry, t);
+          return <div key={`${index}-${entry.history_entry_id}`} className="hist-row">
+            <span className="hist-icon"><Icon name={entry.actor === "ai" ? "partner" : "user"} size={13} /></span>
+            <div className="hist-text"><strong title={label}>{label}</strong>
+              <small title={entry.command_kinds.join(", ")}>{t("history.revisionLabel", { revision: entry.revision })}</small></div>
+            <span className="hist-time">{historyClock(entry.timestamp)}</span>
+          </div>;
+        })}
       </div>
     </>}
   </section>;

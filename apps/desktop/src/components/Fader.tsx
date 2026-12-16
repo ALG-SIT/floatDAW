@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
 import { useI18n } from "../i18n";
 
@@ -9,6 +9,8 @@ interface Props {
   onCommit: (value: number) => void;
   onCancel?: () => void;
   readoutPosition?: "below" | "above";
+  readoutLabel?: string;
+  readoutAside?: ReactNode;
 }
 
 const WHEEL_COMMIT_DELAY_MS = 120;
@@ -37,8 +39,9 @@ const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 /** Longest gap treated as a double-click (macOS allows up to ~0.5 s; most users are faster). */
 const DOUBLE_CLICK_MS = 400;
 
-export default function Fader({ value, onChange, onCommit, onCancel, readoutPosition = "below" }: Props) {
+export default function Fader({ value, onChange, onCommit, onCancel, readoutPosition = "below", readoutLabel, readoutAside }: Props) {
   const { t } = useI18n();
+  const gainLabel = readoutLabel ?? t("track.gain");
   const [editing, setEditing] = useState(false);
   const travelRef = useRef<HTMLDivElement | null>(null);
   // Events fire faster than the parent re-renders, so gesture math must read
@@ -227,7 +230,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     }
   };
 
-  const readout = editing ? <input className="fader-value-input" type="text" inputMode="decimal" aria-label={t("track.gain")} autoFocus defaultValue={value.toFixed(1)} onFocus={event => event.currentTarget.select()}
+  const readout = editing ? <input className="fader-value-input" type="text" inputMode="decimal" aria-label={gainLabel} autoFocus defaultValue={value.toFixed(1)} onFocus={event => event.currentTarget.select()}
       onBlur={(e) => {
         const raw = e.target.value.trim();
         const escaped = editEscapedRef.current;
@@ -255,15 +258,17 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
           onCancel?.();
           setEditing(false);
         }
-      }} /> : <button type="button" className="fader-value" title={`${t("track.gain")}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); flushJump(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>;
+      }} /> : <button type="button" className="fader-value" title={`${gainLabel}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); flushJump(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>;
 
   return <div className={`fader-control${readoutPosition === "above" ? " fader-readout-first" : ""}`}>
-    {readoutPosition === "above" && <div className="fader-readout-above">{readout}</div>}
+    {readoutPosition === "above" && <div className={`fader-readout-above${readoutLabel ? " fader-readout-labelled" : ""}`}>
+      {readoutLabel && <span aria-hidden="true">{readoutLabel}</span>}{readout}{readoutAside}
+    </div>}
     <div className="fader-scale" aria-hidden="true">{/* Max (+6), unity (0), two reference depths and the bottom stop (-inf) so the whole travel is readable. */}
       {FADER_TICKS.map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
     </div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
-      aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
+      aria-label={gainLabel} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
       onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); discardJump(); editEscapedRef.current = false; setEditing(true); }}
       onPointerDown={(event) => {

@@ -27,7 +27,8 @@ interface Props {
   onInputSource?: (id: string | null) => void;
   onSelect: (modifiers: TrackSelectionModifiers) => void;
   active?: boolean;
-  onDuplicate?: () => void;
+  onSelectAll?: () => void;
+  onDuplicate?: (includeClips: boolean) => void;
   onCreateGroup?: () => void;
   onUngroup?: () => void;
   groupCollapsed?: boolean;
@@ -76,6 +77,7 @@ export default function TrackHeader({
   index,
   selected,
   active = selected,
+  onSelectAll,
   onDuplicate,
   onCreateGroup, onUngroup, groupCollapsed, onToggleGroup, groupMember,
   busy = false,
@@ -358,8 +360,21 @@ export default function TrackHeader({
       aria-haspopup="menu"
       aria-expanded={menu}
       tabIndex={0}
-      onClick={event => { if (!isTrackControl(event.target)) onSelect(event); }}
+      onClick={event => {
+        if (isTrackControl(event.target)) return;
+        // Reorder pointer capture may cancel the native focus change.
+        event.currentTarget.focus({ preventScroll: true });
+        onSelect(event);
+      }}
       onKeyDown={event => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+        if (onSelectAll && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
+          && event.key.toLowerCase() === "a" && !isTrackControl(event.target)) {
+          event.preventDefault();
+          event.stopPropagation();
+          onSelectAll();
+          return;
+        }
         if (event.target !== event.currentTarget) return;
         if (event.key === "Enter") { event.preventDefault(); onSelect(event); }
         else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenuPoint(null); setPickerOpen(false); setMenu(true); }
@@ -619,8 +634,12 @@ export default function TrackHeader({
             >
               {t("track.changeColor")}
             </button>
-            {onDuplicate && track.kind !== "master" && <button type="button" role="menuitem" disabled={busy}
-              onClick={() => { setMenu(false); onDuplicate(); }}>{t("trackBulk.duplicate")}</button>}
+            {onDuplicate && track.kind !== "master" && <>
+              <button type="button" role="menuitem" disabled={busy}
+                onClick={() => { setMenu(false); onDuplicate(true); }}>{t("trackBulk.duplicateWithClips")}</button>
+              <button type="button" role="menuitem" disabled={busy}
+                onClick={() => { setMenu(false); onDuplicate(false); }}>{t("trackBulk.duplicate")}</button>
+            </>}
             {onCreateGroup && <button type="button" role="menuitem" disabled={busy} onClick={() => { setMenu(false); onCreateGroup(); }}>{t("trackGroup.create")}</button>}
             {onUngroup && <button type="button" role="menuitem" disabled={busy} onClick={() => {
               setMenu(false); onUngroup();

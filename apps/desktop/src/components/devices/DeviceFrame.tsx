@@ -27,7 +27,7 @@ export function DeviceFrame({ name, instrument, enabled, powerPending, onSetEnab
 }) {
   const { t } = useI18n();
   const [slot, setSlot] = useState<HTMLDivElement | null>(null);
-  const [menu, setMenu] = useState(false);
+
   const content = useRef<HTMLDivElement>(null);
   useUndistortedSvgs(content);
   const action = t(enabled ? "cmd.bypassEffectNamed" : "cmd.enableEffectNamed", { effect: name });
@@ -39,10 +39,7 @@ export function DeviceFrame({ name, instrument, enabled, powerPending, onSetEnab
       <span className="device-frame-kind">{t(instrument ? "plugins.roleInstrument" : "plugins.roleEffect")}</span>
       {!enabled && <span className="device-frame-bypass-badge" role="status">{t("device.bypassed")}</span>}
       <div className="device-frame-actions" ref={setSlot} />
-      <div className="device-frame-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false); }} onKeyDown={event => { if (event.key === "Escape" && menu) { event.stopPropagation(); setMenu(false); event.currentTarget.querySelector("button")?.focus(); } }}>
-        <button type="button" className="device-frame-more" aria-label={t("track.moreActionsAriaLabel", { name })} aria-expanded={menu} onClick={() => setMenu(open => !open)}><Icon name="more" size={16} /></button>
-        {menu && <button type="button" className="device-frame-close" onClick={() => { setMenu(false); onClose(); }}>{t("common.close")}</button>}
-      </div>
+      <button type="button" className="device-frame-close" aria-label={t("common.close")} title={t("common.close")} onClick={onClose}><Icon name="close" size={16} /></button>
     </header>
     <div className="device-frame-content" ref={content}>
       <HeaderSlot.Provider value={slot}>{children}</HeaderSlot.Provider>

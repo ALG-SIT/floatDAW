@@ -4,6 +4,12 @@ use uuid::Uuid;
 
 #[test]
 fn duplicated_tracks_roundtrip_media_state_routing_and_automation() {
+    for include_clips in [false, true] {
+        roundtrip_duplicate_tracks(include_clips);
+    }
+}
+
+fn roundtrip_duplicate_tracks(include_clips: bool) {
     let dir = tempfile::tempdir().unwrap();
     let track_id = TrackId::from_uuid(Uuid::new_v4());
     let bus_id = TrackId::from_uuid(Uuid::new_v4());
@@ -92,6 +98,7 @@ fn duplicated_tracks_roundtrip_media_state_routing_and_automation() {
             "Duplicate",
             vec![Command::DuplicateTracks(DuplicateTracks {
                 tracks: vec![track_id, bus_id],
+                include_clips,
                 seed: Uuid::new_v4(),
             })],
         ),
@@ -106,7 +113,11 @@ fn duplicated_tracks_roundtrip_media_state_routing_and_automation() {
     assert_eq!(loaded.project(), &after);
     let original = &loaded.project().tracks()[0];
     let copied = &loaded.project().tracks()[1];
-    assert!(copied.clips().is_empty());
+    assert_eq!(copied.clips().len(), usize::from(include_clips));
+    if include_clips {
+        assert_ne!(original.clips()[0].id, copied.clips()[0].id);
+        assert_eq!(original.clips()[0].content, copied.clips()[0].content);
+    }
     assert_eq!(original.clips().len(), 1);
     assert_eq!(original.volume().get(), 12.0);
     assert_eq!(copied.volume().get(), 12.0);

@@ -823,16 +823,59 @@ impl CommandBus {
         })
     }
 
+    // Resolve before the dry run so every paste in a batch sees the same
+    // unmodified source, including the first edit after an Undo. Never fall
+    // back to a changed live clip if the copied revision has been discarded.
+    fn clipboard_project(&self, revision: u64) -> Result<&Project, CommandError> {
+        if self.revision.get() == revision {
+            return Ok(&self.project);
+        }
+        self.history
+            .iter()
+            .rev()
+            .find_map(|entry| {
+                let UndoStrategy::Snapshot { before, after } = entry.undo_strategy() else {
+                    return None;
+                };
+                if entry.base_revision().get() == revision {
+                    Some(before.project())
+                } else if entry.resulting_revision().get() == revision {
+                    Some(after.project())
+                } else {
+                    None
+                }
+            })
+            .ok_or(CommandError::StaleDraft {
+                base: revision,
+                current: self.revision.get(),
+            })
+    }
+
     /// v3 §4: validate → dry-run → diff → permission → commit/propose.
     pub fn apply_batch(
         &mut self,
-        batch: Batch,
+        mut batch: Batch,
         context: ApplyContext,
     ) -> Result<ApplyBatchResult, CommandError> {
         let proposing = context.mode == ApplyMode::Propose;
 
         // 1. Validate availability and command-local structure without resolving entities.
         validate_all(&batch, proposing)?;
+        for command in &mut batch.commands {
+            if let Command::DuplicateClip(duplicate) = command
+                && let Some(copy) = &mut duplicate.clipboard
+            {
+                if context.actor != Actor::User || context.source != ActionSource::Ui {
+                    return Err(CommandError::ExecuteNotAllowed);
+                }
+                let source = self
+                    .clipboard_project(copy.revision)?
+                    .clip(duplicate.source_clip_id)
+                    .ok_or(CommandError::ClipNotFound(duplicate.source_clip_id))?
+                    .1;
+                copy.source = Some(Box::new(source.clone()));
+            }
+        }
 
         // 2. Apply only to a structurally shared draft snapshot.
         let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;

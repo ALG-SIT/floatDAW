@@ -38,6 +38,87 @@ fn context(level: PermissionLevel) -> ApplyContext {
     )
 }
 #[test]
+fn duplicate_tracks_with_regions_preserves_repeat_source_and_replays_atomically() {
+    let mut project = fixture();
+    let len = BeatTick::new(960).unwrap();
+    let clip = Clip::new(
+        ClipId::from_uuid(Uuid::from_u128(40)),
+        ClipPlacement::Musical {
+            start: BeatTick::ZERO,
+        },
+        ClipExtent::Musical { len },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![Note::new(BeatTick::ZERO, len, 60, 90)],
+            events: vec![],
+            local_start: BeatTick::ZERO,
+            local_len: len,
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    project.tracks_mut()[0] = Track::from_parts(
+        id(1),
+        TrackKind::Midi,
+        "A",
+        vec![clip],
+        vec![],
+        vec![],
+        TrackMixState::default(),
+    );
+    let mut bus = CommandBus::new(project);
+    let repeat = serde_json::from_value(serde_json::json!({
+        "kind":"trim_clip", "payload":{"clip":clip_id,"edge":"loop_end",
+        "new_length":{"type":"musical","value":2100}}
+    }))
+    .unwrap();
+    bus.apply_batch(
+        Batch::new("Repeat", vec![repeat]),
+        context(PermissionLevel::ExecuteSafe),
+    )
+    .unwrap();
+    let before = bus.project().clone();
+    let mut json = serde_json::to_value(command(&[id(1), id(2)])).unwrap();
+    assert!(json["payload"].get("include_clips").is_none());
+    json["payload"]["include_clips"] = true.into();
+    let cmd: Command = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&cmd).unwrap(), json);
+    let batch = Batch::new("Copy with regions", vec![cmd]);
+    for denied in [
+        context(PermissionLevel::ReadOnly),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 2),
+        ),
+    ] {
+        assert!(bus.apply_batch(batch.clone(), denied).is_err());
+        assert_eq!(bus.project(), &before);
+    }
+    bus.apply_batch(batch.clone(), context(PermissionLevel::ExecuteSafe))
+        .unwrap();
+    let after = bus.project().clone();
+    let mut expected = before.tracks()[0].clips()[0].clone();
+    assert_eq!(expected.region_window().unwrap().period, Some(960));
+    assert_eq!(&after.tracks()[0].clips()[0], &expected);
+    let copied = &after.tracks()[1].clips()[0];
+    assert_ne!(copied.id, expected.id);
+    expected.id = copied.id;
+    assert_eq!(copied, &expected);
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64);
+    bus.undo(&policy, false).unwrap();
+    assert_eq!(bus.project(), &before);
+    bus.redo(&policy, false).unwrap();
+    assert_eq!(bus.project(), &after);
+    let mut replay = CommandBus::new(before);
+    replay
+        .apply_batch(batch, context(PermissionLevel::ExecuteSafe))
+        .unwrap();
+    assert_eq!(replay.project(), &after);
+}
+
+#[test]
 fn duplicate_tracks_atomic_history_and_serialization() {
     let before = fixture();
     let mut bus = CommandBus::new(before.clone());
@@ -465,6 +546,11 @@ fn duplication_is_safe_discoverable_and_rejects_seed_collisions_and_impact_overf
     let mut bus = CommandBus::new(project);
     let cmd = command(&[id(1), id(2)]);
     assert_eq!(cmd.kind(), CommandKind::DuplicateTracks);
+    assert!(
+        serde_json::to_string(&schemars::schema_for!(Command))
+            .unwrap()
+            .contains("include_clips")
+    );
     assert!(COMMAND_KINDS.contains(&CommandKind::DuplicateTracks));
     assert_eq!(
         command_capability(cmd.kind()).permission_class(),

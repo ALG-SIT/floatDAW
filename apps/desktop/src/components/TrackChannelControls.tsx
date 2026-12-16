@@ -16,6 +16,7 @@ export interface TrackChannelControlsProps {
   mute: boolean;
   solo: boolean;
   meter?: boolean;
+  mixerPlaying?: boolean;
   busy: boolean;
   onPreviewGain: (value: number) => void;
   onCommitGain: (value: number) => void;
@@ -39,6 +40,7 @@ export function TrackChannelControls({
   mute,
   solo,
   meter = true,
+  mixerPlaying = false,
   busy,
   onPreviewGain,
   onCommitGain,
@@ -53,6 +55,10 @@ export function TrackChannelControls({
   const { t } = useI18n();
   const header = variant === "header";
   const inspector = variant === "inspector";
+  const automatedGain = variant === "compact" && track.automation?.some(lane =>
+    lane.target.kind === "track_fader" && lane.target.track === track.track_id &&
+    lane.state.state === "active" && lane.points.length > 0,
+  );
   const panKnob = <Knob
     size={header ? "small" : undefined}
     hideValue={header}
@@ -78,7 +84,11 @@ export function TrackChannelControls({
         format={value => `${formatDb(value)} dB`} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} />}
       {inspector ? <div className="channel-pan">{panKnob}<span className="channel-pan-label">{t("track.panLabel")}</span></div> : panKnob}
       {!header && <div className="channel-fader">
-        <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above" />
+        <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above"
+          readoutLabel={automatedGain ? t("mixer.baseGain") : undefined}
+          // Peak meters report signal level, not applied fader gain. No IPC readout exposes the latter.
+          readoutAside={automatedGain && mixerPlaying && <span className="mixer-live-gain" title={t("mixer.liveGainUnavailable")}>{t("mixer.liveGain")} —</span>}
+        />
         {meter && <PeakMeter trackId={track.track_id} />}
       </div>}
       <div className="channel-buttons">

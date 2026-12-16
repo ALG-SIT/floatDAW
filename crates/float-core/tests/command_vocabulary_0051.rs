@@ -284,6 +284,7 @@ fn all_twelve_new_commands_apply_undo_and_redo() {
         &mut bus,
         Command::DuplicateClip(DuplicateClip {
             source_clip_id: clip_id(10),
+            clipboard: None,
             new_clip_id: clip_id(11),
             target_track_id: track_id(3),
             at: ClipPlacement::Musical {

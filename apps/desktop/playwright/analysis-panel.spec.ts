@@ -17,17 +17,19 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
       if (command === "analyze_project") {
         analyses++;
         const state = await original("query_state", {}) as { revision: number };
+        const range = (Reflect.get(args, "range") as { start_sample: number; end_sample: number } | null) ?? { start_sample: 0, end_sample: 480_000 };
+        const frames = range.end_sample - range.start_sample;
         return {
           revision: state.revision,
-          range: Reflect.get(args, "range") ?? { start_sample: 0, end_sample: 480_000 },
+          range,
           project_end_sample: 480_000,
           truncated: false,
           fidelity: { status: "full" },
           analysis: {
             sample_rate: 48_000,
             channels: 2,
-            frames: 480_000,
-            loudness: { integrated_lufs: -9.2, max_short_term_lufs: -7.5, true_peak_dbtp: 0.4 },
+            frames,
+            loudness: { integrated_lufs: -9.2, max_short_term_lufs: frames < 144_000 ? null : -7.5, true_peak_dbtp: 0.4 },
             spectrum: { bands: { low_db: -12, low_mid_db: -18, mid_db: -22, high_mid_db: -28, high_db: -36 }, centroid_hz: 1800, crest_factor_db: 9.5 },
             diagnostics: { silence: [], clipping: [{ start_frame: 96_000, end_frame: 96_010 }] },
           },
@@ -70,6 +72,7 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
   await expect(panel.locator(".analysis-results")).toHaveCount(0);
   await panel.getByRole("button", { name: "Analyze this range" }).click();
   await expect(panel.locator(".analysis-result-meta")).toContainText("0:01–0:02");
+  await expect(panel.locator(".analysis-hero")).toContainText("— (range is under 3 seconds)");
   await panel.getByRole("button", { name: "Whole song", exact: true }).click();
   await expect(panel.locator(".analysis-result-meta")).toContainText("0:00–0:10");
   await loop.click();
@@ -91,7 +94,7 @@ test("mix analysis is visual and survives leaving and returning to the tab", asy
 });
 
 
-test("short-term LUFS highlights the measured section and loops that range on click", async ({ page }, testInfo) => {
+test("short-term LUFS highlights and plays the measured section without changing the loop", async ({ page }, testInfo) => {
   await installTauriFixture(page, {
     markers: [
       { id: "intro", name: "Intro", position: { type: "absolute", start: 0 } },
@@ -140,9 +143,6 @@ test("short-term LUFS highlights the measured section and loops that range on cl
   await page.locator(".loudness-trend").screenshot({ path: testInfo.outputPath("fixture-highlight.png") });
   await page.getByRole("button", { name: /Bridge is 8.0 LU louder/ }).click();
   await expect.poll(() => page.evaluate(() => Reflect.get(window, "loudnessRequests"))).toEqual([
-    { command: "apply_batch", args: expect.objectContaining({ batch: expect.objectContaining({ commands: [
-      { kind: "set_loop_region", payload: { enabled: true, start_sample: 240_000, end_sample: 456_000 } },
-    ] }) }) },
     { command: "transport_control", args: { action: { action: "seek", sample: 240_000 } } },
     { command: "transport_control", args: { action: { action: "play" } } },
   ]);

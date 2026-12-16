@@ -49,7 +49,7 @@ async function webkitPress(button: HTMLButtonElement) {
   });
 }
 
-it.each(["Rename", "Change color", "Duplicate selected tracks", "Delete track"])("survives WebKit ancestor focus until primary click: %s", async label => {
+it.each(["Rename", "Change color", "Duplicate settings only", "Duplicate with clips", "Delete track"])("survives WebKit ancestor focus until primary click: %s", async label => {
   await open();
   const items = [...menu()!.querySelectorAll<HTMLButtonElement>('button')];
   // Match the translated labels supplied by the real component.
@@ -65,7 +65,7 @@ it.each(["Rename", "Change color", "Duplicate selected tracks", "Delete track"])
     });
     expect(onRename).toHaveBeenCalledExactlyOnceWith("Renamed");
   } else if (label === "Change color") expect(document.querySelector('.track-color-palette')).not.toBeNull();
-  else if (label === "Duplicate selected tracks") expect(onDuplicate).toHaveBeenCalledExactlyOnceWith();
+  else if (label.startsWith("Duplicate")) expect(onDuplicate).toHaveBeenCalledExactlyOnceWith(label === "Duplicate with clips");
   else expect(onDelete).toHaveBeenCalledExactlyOnceWith();
   expect(onSelect).not.toHaveBeenCalled();
 });
@@ -100,7 +100,7 @@ it("retains Arrow/Home/End navigation and Escape trigger focus", async () => {
   await open();
   const buttons = [...menu()!.querySelectorAll<HTMLButtonElement>('button')];
   expect(document.activeElement).toBe(buttons[0]);
-  for (const [key, index] of [["End", 3], ["ArrowDown", 0], ["ArrowUp", 3], ["Home", 0]] as const) {
+  for (const [key, index] of [["End", 4], ["ArrowDown", 0], ["ArrowUp", 4], ["Home", 0]] as const) {
     await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
     expect(document.activeElement).toBe(buttons[index]);
   }
@@ -152,12 +152,13 @@ it("keeps busy Duplicate disabled and skips it while navigating", async () => {
   await renderHeader(true); await open();
   const items = [...menu()!.querySelectorAll<HTMLButtonElement>('button')];
   expect(items[2].disabled).toBe(true);
+  expect(items[3].disabled).toBe(true);
   await webkitPress(items[2]);
   expect(onDuplicate).not.toHaveBeenCalled(); expect(menu()).not.toBeNull();
   for (let i = 0; i < 2; i++) {
     await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
   }
-  expect(document.activeElement).toBe(items[3]);
+  expect(document.activeElement).toBe(items.find(item => item.textContent === "Delete track"));
   expect(onSelect).not.toHaveBeenCalled();
 });
 
@@ -251,6 +252,6 @@ it("retains keyboard focus when WebKit presses a disabled item without mousedown
   for (const key of ['Home', 'ArrowDown', 'ArrowDown']) {
     await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
   }
-  expect(document.activeElement).toBe(items[3]);
+  expect(document.activeElement).toBe(items.find(item => item.textContent === "Delete track"));
   expect(onDuplicate).not.toHaveBeenCalled(); expect(menu()).not.toBeNull();
 });

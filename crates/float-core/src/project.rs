@@ -2263,6 +2263,66 @@ impl Project {
                 new_clip.muted = clip.muted;
                 new_clip.color = clip.color.clone();
                 new_clip.reversed = clip.reversed;
+                new_clip.region_edit = clip.region_edit.clone();
+                if let Some(edit) = new_clip.region_edit.as_deref_mut()
+                    && let ClipContent::Audio(source) = &mut edit.source
+                {
+                    clip.validate()?;
+                    let scale = |v| rescale_sample_i64(v, old_sample_rate, new_sample_rate);
+                    source.source_start = SampleTime::new(scale(source.source_start.get())?)?;
+                    source.source_len = scale(source.source_len)?;
+                    if let Some(cycle) = &mut edit.cycle {
+                        cycle.frame_offset = cycle.frame_offset.map(scale).transpose()?;
+                    }
+                    if let ClipExtent::Samples { len } = new_extent {
+                        edit.source_extent = scale(edit.source_extent)?;
+                        if let Some(cycle) = &mut edit.cycle {
+                            // Convert the two ends of one pass on the same grid. Rounding
+                            // the duration independently can put its end past the source.
+                            use ClipModelError::InvalidRegionEdit as Invalid;
+                            let start = scale(cycle.start)?;
+                            let end = scale(cycle.start.checked_add(cycle.period).ok_or(Invalid)?)?;
+                            let period = end - start;
+                            if period <= 0 {
+                                return Err(Invalid.into());
+                            }
+                            // Keep whole passes aligned even after a left trim. The
+                            // visible timeline duration still scales independently.
+                            let offset = edit.offset - cycle.start;
+                            let phase = scale(cycle.start + offset % cycle.period)? - start;
+                            edit.offset = (offset / cycle.period)
+                                .checked_mul(period)
+                                .and_then(|v| v.checked_add(start + phase))
+                                .ok_or(Invalid)?;
+                            cycle.start = start;
+                            cycle.period = period;
+                            cycle.end = scale(cycle.end)?.max(end);
+                            if !source.looped {
+                                cycle.end =
+                                    cycle.end.max(edit.offset.checked_add(len).ok_or(Invalid)?);
+                            }
+                        } else {
+                            edit.offset = scale(edit.offset)?;
+                        }
+                    }
+                    if let Some(cycle) = edit.cycle
+                        && let ClipContent::Audio(audio) = &mut new_clip.content
+                    {
+                        // Match TrimClip's projection, including stretched and reversed passes.
+                        let frame = |at: i64| {
+                            (i128::from(source.source_len) * i128::from(at)
+                                / i128::from(edit.source_extent)) as i64
+                        };
+                        let low = frame(cycle.start);
+                        let high = frame(cycle.start + cycle.period);
+                        audio.source_start = source.source_start.checked_add(if clip.reversed {
+                            source.source_len - high
+                        } else {
+                            low
+                        })?;
+                        audio.source_len = high - low;
+                    }
+                }
                 new_clips.push(new_clip);
             }
 
@@ -2525,7 +2585,14 @@ impl Project {
             let mut copy = self.track(*id).expect("validated source").clone();
             copy.id = track_ids[id];
             copy.name = format!("{} (copy)", copy.name);
-            copy.clips_mut().clear();
+            if command.include_clips {
+                // Keep the full source and repeat window, not just the visible events.
+                for clip in copy.clips_mut() {
+                    clip.id = ClipId::from_uuid(remap(clip.id.as_uuid(), 0x636c6970));
+                }
+            } else {
+                copy.clips_mut().clear();
+            }
             for effect in copy.chain_mut() {
                 effect.id = instance_ids[&effect.id];
                 effect.stable_slot_id = slot(effect.id);
@@ -2741,6 +2808,9 @@ pub(crate) fn track_accepts_clip(kind: TrackKind, content: &ClipContent) -> bool
         (TrackKind::Audio, ClipContent::Audio(_)) | (TrackKind::Midi, ClipContent::Midi(_))
     )
 }
+
+#[cfg(test)]
+mod region_resample;
 
 #[cfg(test)]
 mod phase3_compatibility_tests {

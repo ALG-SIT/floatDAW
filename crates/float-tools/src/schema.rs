@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{ToolError, ToolErrorCode};
 
 /// v3 §6 command envelope schema version.
-pub const COMMAND_SCHEMA_VERSION: u32 = 15;
+pub const COMMAND_SCHEMA_VERSION: u32 = 16;
 
 /// Returns the Batch-visible command schema containing no Planned commands.
 pub fn published_command_schema() -> Value {
@@ -161,7 +161,6 @@ mod tests {
         assert!(serde_json::to_vec(&schema).unwrap().len() < 4000);
         assert!(schema["$defs"].get("MidiClipContent").is_none());
         assert!(schema["$defs"].get("SetTrackParam").is_some());
-        assert_eq!(COMMAND_SCHEMA_VERSION, 15);
         let volume = &schema["$defs"]["TrackParam"]["oneOf"];
         let volume = volume
             .as_array()
@@ -171,6 +170,16 @@ mod tests {
             .unwrap();
         assert_eq!(volume["properties"]["value"]["minimum"], -90.0);
         assert_eq!(volume["properties"]["value"]["maximum"], 6.0);
+    }
+
+    #[test]
+    fn duplicate_tracks_schema_allows_legacy_payloads_and_optional_regions() {
+        assert_eq!(COMMAND_SCHEMA_VERSION, 16);
+        let schema = command_schema(CommandKind::DuplicateTracks).unwrap();
+        let payload = &schema["$defs"]["DuplicateTracks"];
+        assert_eq!(payload["properties"]["include_clips"]["type"], "boolean");
+        let required = payload["required"].as_array().unwrap();
+        assert!(!required.iter().any(|key| key == "include_clips"));
     }
 
     #[test]

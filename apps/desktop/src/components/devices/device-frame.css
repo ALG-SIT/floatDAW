@@ -12,7 +12,7 @@
 .device-frame-actions button, .device-frame-more, .device-frame-close { border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--text-primary); min-height: 26px; padding: 2px 8px; }
 .device-frame-menu { position: relative; z-index: 2; }
 .device-frame-more { display: grid; place-items: center; width: 28px; padding: 0; }
-.device-frame-close { position: absolute; right: 0; top: calc(100% + 4px); white-space: nowrap; }
+.device-frame-close { display: grid; place-items: center; flex: 0 0 28px; width: 28px; height: 28px; padding: 0; }
 .device-frame-content { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 10px 12px 12px; flex: 1; min-height: 0; }
 .device-frame-meters { display: flex; gap: 4px; min-height: 0; }
 .device-frame-meters .device-meter { width: 22px; min-height: 0; padding: 0; }
@@ -169,4 +169,14 @@
   transform-box: fill-box;
   transform-origin: center;
   transform: scale(1, var(--svg-undistort-y, 1));
+}
+
+/* At the minimum window size, reveal whole synth groups by vertical scrolling. */
+@media (max-width: 620px) {
+  .device-frame .device-synth > .device-controls-row { flex: 1 1 0; min-height: 0; overflow: hidden auto; flex-direction: column; align-items: stretch; }
+  .device-frame .device-synth > .device-controls-row > .device-knob-group { flex: none; flex-wrap: wrap; }
+}
+@media (max-width: 620px) and (max-height: 440px) {
+  /* The envelope and filter have equivalent knobs below; avoid clipping their graph handles. */
+  .device-frame .device-synth > .synth-stage { display: none; }
 }

@@ -45,6 +45,9 @@ pub enum ClipModelError {
         /// Inclusive maximum.
         maximum: u16,
     },
+    /// Stored source and playback window cannot describe the same clip.
+    #[error("invalid region edit source or repeat window")]
+    InvalidRegionEdit,
     /// A sample nudge was requested for a musical placement.
     #[error("sample nudge requires an absolute clip placement")]
     SampleNudgeRequiresAbsolutePlacement,
@@ -687,6 +690,42 @@ impl ClipContent {
     }
 }
 
+// Only edge-edited clips carry this backing store. `Clip.content` stays the
+// playable projection consumed by the piano roll, graph and SMF exporter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct RegionEdit {
+    pub source: ClipContent,
+    pub source_extent: i64,
+    // Signed: MIDI can grow into silence before its original first beat.
+    pub offset: i64,
+    pub cycle: Option<RegionCycle>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct RegionCycle {
+    pub start: i64,
+    pub period: i64,
+    pub end: i64,
+    // Rendered frames, independent of the tick grid used for edge previews.
+    // Extending left after a move can advance backwards past frame zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_offset: Option<i64>,
+}
+
+/// Edge-preview information in the same units as the clip extent. Never
+/// includes hidden MIDI or another copy of the audio source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RegionWindow {
+    /// Duration of one complete repeat, if selected by the repeat handle.
+    pub period: Option<i64>,
+    /// Distance from the first repeat to the current left edge.
+    pub offset: i64,
+    /// Additional source available before an audio region, or unlimited for MIDI.
+    pub extend_left: Option<i64>,
+    /// Maximum normal length at the current left edge, or unlimited for MIDI.
+    pub max_length: Option<i64>,
+}
+
 /// v3.3 §1.2: complete clip model with timeline and source domains kept separate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Clip {
@@ -711,6 +750,8 @@ pub struct Clip {
     /// Whether the audio playback is reversed.
     #[serde(default)]
     pub reversed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) region_edit: Option<Box<RegionEdit>>,
 }
 
 impl Clip {
@@ -733,9 +774,67 @@ impl Clip {
             muted: false,
             color: None,
             reversed: false,
+            region_edit: None,
         };
         clip.validate()?;
         Ok(clip)
+    }
+
+    /// Rendered offset for a source-sized loop with musical bounds. Older
+    /// windows stored only ticks: resolve those at the pre-edit placement.
+    pub fn source_loop_frames(&self, tempo: &TempoMap) -> Result<Option<i64>, TimeModelError> {
+        let Some(edit) = self.region_edit.as_deref() else {
+            return Ok(None);
+        };
+        let Some(cycle) = edit.cycle else {
+            return Ok(None);
+        };
+        if !matches!(self.extent, ClipExtent::Musical { .. })
+            || !matches!(&edit.source, ClipContent::Audio(a) if a.looped && a.stretch != StretchMode::FitMusicalLength)
+        {
+            return Ok(None);
+        }
+        if let Some(frames) = cycle.frame_offset {
+            return Ok(Some(frames));
+        }
+        let offset = edit.offset.saturating_sub(cycle.start);
+        let origin = self
+            .placement
+            .resolve_to_beat(tempo)
+            .get()
+            .checked_sub(offset)
+            .ok_or(TimeModelError::ArithmeticOverflow {
+                kind: "loop origin",
+            })?;
+        let start = self.placement.resolve_to_sample(tempo);
+        let frames = if origin < 0 {
+            let initial = TempoMap::constant(tempo.sample_rate(), tempo.segments()[0].bpm())?;
+            start
+                .checked_add(initial.beat_to_sample(BeatTick::new(-origin)?).get())?
+                .get()
+        } else {
+            start.get() - tempo.beat_to_sample(BeatTick::new(origin)?).get()
+        };
+        Ok(Some(frames))
+    }
+
+    /// Returns source bounds and the original repeat grid for edge previews.
+    pub fn region_window(&self) -> Option<RegionWindow> {
+        let edit = self.region_edit.as_deref()?;
+        let audio = matches!(self.content, ClipContent::Audio(_));
+        let offset = edit
+            .offset
+            .saturating_sub(edit.cycle.map_or(0, |c| c.start));
+        Some(RegionWindow {
+            period: edit.cycle.map(|c| c.period),
+            offset,
+            extend_left: audio.then_some(offset),
+            max_length: matches!(&edit.source, ClipContent::Audio(a) if !a.looped).then(|| {
+                edit.cycle
+                    .map_or(edit.source_extent, |c| c.end)
+                    .saturating_sub(edit.offset)
+            }),
+        })
     }
 
     /// Resolves the visual end of this clip in project musical time.
@@ -750,10 +849,79 @@ impl Clip {
         }
     }
 
+    fn valid_audio_cycle(
+        &self,
+        edit: &RegionEdit,
+        cycle: RegionCycle,
+        audio: &AudioClipContent,
+        source: &AudioClipContent,
+    ) -> bool {
+        // The complete pass must fit the original window even if the visible
+        // clip ends partway through it. Only legacy loops have an open end.
+        let len = match self.extent {
+            ClipExtent::Samples { len } => len,
+            ClipExtent::Musical { len } => len.get(),
+        };
+        let Some(end) = edit.offset.checked_add(len) else {
+            return false;
+        };
+        let Some(pass_end) = cycle.start.checked_add(cycle.period) else {
+            return false;
+        };
+        if cycle.start < 0
+            || edit.offset < cycle.start
+            || pass_end > edit.source_extent
+            || (!source.looped && cycle.end < end.max(pass_end))
+            || !audio.looped
+            || audio.stretch != source.stretch
+            || audio.source_len == 0
+        {
+            return false;
+        }
+        // Ticks and stretched durations are not source frame counts. Validate
+        // containment in both domains without re-rounding resampled offsets.
+        let Some(source_end) = source.source_start.get().checked_add(source.source_len) else {
+            return false;
+        };
+        let native = matches!(self.extent, ClipExtent::Samples { .. })
+            && source.stretch == StretchMode::None;
+        audio.source_start >= source.source_start
+            && audio
+                .source_start
+                .get()
+                .checked_add(audio.source_len)
+                .is_some_and(|end| end <= source_end)
+            && (!native
+                || (edit.source_extent == source.source_len && cycle.period == audio.source_len))
+    }
+
     /// Validates all duration, source, fade, and gain invariants.
     pub fn validate(&self) -> Result<(), ClipModelError> {
         self.extent.validate()?;
         self.content.validate()?;
+        if let Some(edit) = self.region_edit.as_deref() {
+            edit.source.validate()?;
+            if edit.source_extent < 0
+                || edit.cycle.is_some_and(|cycle| {
+                    cycle.period <= 0
+                        || cycle.end <= cycle.start
+                        || cycle.start.checked_add(cycle.period).is_none()
+                })
+                || !match (&self.content, &edit.source) {
+                    (ClipContent::Midi(_), ClipContent::Midi(_)) => true,
+                    (ClipContent::Audio(audio), ClipContent::Audio(source)) => {
+                        edit.offset >= 0
+                            && audio.media_id == source.media_id
+                            && edit.cycle.is_none_or(|cycle| {
+                                self.valid_audio_cycle(edit, cycle, audio, source)
+                            })
+                    }
+                    _ => false,
+                }
+            {
+                return Err(ClipModelError::InvalidRegionEdit);
+            }
+        }
         self.fades.validate()?;
         Db::new(self.gain.get())?;
         Ok(())

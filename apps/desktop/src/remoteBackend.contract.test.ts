@@ -21,6 +21,7 @@ describe("remote duplicate argument contract", () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ track_ids: ["a", "b"], base_revision: 42 });
   });
   it.each([
+    { trackIds: ["a"], baseRevision: 42, includeClips: true, include_clips: false },
     { trackIds: ["a"], track_ids: ["b"], baseRevision: 42 },
     { track_ids: ["b"], trackIds: ["a"], baseRevision: 42 },
     { trackIds: ["a"], baseRevision: 42, base_revision: 43 },
@@ -28,6 +29,10 @@ describe("remote duplicate argument contract", () => {
   ])("does not erase conflicting aliases before dispatch: %j", async (args) => {
     await expect(window.__TAURI_INTERNALS__!.invoke("duplicate_tracks", args)).rejects.toThrow("conflicting");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it("forwards the opt-in clip mode without changing the revision", async () => {
+    await window.__TAURI_INTERNALS__!.invoke("duplicate_tracks", { trackIds: ["a"], baseRevision: 42, includeClips: true });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ track_ids: ["a"], base_revision: 42, include_clips: true });
   });
   it("accepts identical aliases", async () => {
     await window.__TAURI_INTERNALS__!.invoke("duplicate_tracks", { trackIds: ["a"], track_ids: ["a"], baseRevision: 42, base_revision: 42 });

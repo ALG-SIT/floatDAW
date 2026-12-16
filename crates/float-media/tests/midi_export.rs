@@ -179,6 +179,70 @@ fn assert_bend_range_rpn(range: MidiExportRangeKind) {
 }
 
 #[test]
+fn region_edges_export_partial_repeats_with_cc_at_the_same_ticks() {
+    use float_core::{
+        Actor, ApplyContext, Batch, Command, CommandBus, CommandPolicy, DurationValue, Edge,
+        PermissionLevel, Timestamp, TrimClip,
+    };
+    let source = track(1, 0, false, false, false);
+    let mut clip = source.clips()[0].clone();
+    let ClipContent::Midi(midi) = &mut clip.content else {
+        unreachable!()
+    };
+    midi.events[0].kind = MidiEventKind::ControlChange {
+        controller: 11,
+        value: 70,
+    };
+    let command = Command::TrimClip(TrimClip {
+        clip: clip.id,
+        edge: Edge::LoopEnd,
+        new_length: DurationValue::Musical(beat(9)),
+    });
+    let mut bus = CommandBus::new(fixture(vec![with_clips(&source, vec![clip])]));
+    bus.apply_batch(
+        Batch::new("repeat", vec![command]),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let result = export_midi(
+        bus.project(),
+        "Region",
+        ProjectRevision::new(1),
+        &args(&dir.path().join("region.mid")),
+        true,
+    )
+    .unwrap();
+    let parsed = MidiFile::read(&result.path).unwrap();
+    let part = &parsed.tracks[1];
+    assert_eq!(
+        part.notes
+            .iter()
+            .map(|n| (n.tick, n.len))
+            .collect::<Vec<_>>(),
+        [(0, 3840), (3840, 3840), (7680, 960)]
+    );
+    assert_eq!(
+        part.events
+            .iter()
+            .filter(|e| matches!(
+                e.kind,
+                MidiEventKind::ControlChange {
+                    controller: 11,
+                    value: 70
+                }
+            ))
+            .map(|e| e.tick)
+            .collect::<Vec<_>>(),
+        [1920, 5760]
+    );
+}
+
+#[test]
 fn loop_clips_notes_and_carries_tempo_and_meter() {
     let project = fixture(vec![track(1, 0, false, false, false)]);
     let dir = tempfile::tempdir().unwrap();

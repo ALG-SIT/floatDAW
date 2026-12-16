@@ -1,0 +1,30 @@
+.timeline-region:has([data-clip-edge="trim-start"]) .timeline-region-title { padding-left: 26px; }
+.timeline-region:has([data-clip-edge="loop-end"]) .timeline-region-title { padding-right: 26px; }
+/* Overlay only; Timeline owns hit-testing and pointer capture. */
+.timeline-clip-edge {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  width: 20px;
+  border-radius: 3px;
+  background: #ffb384;
+  color: #212123;
+  font: 600 17px/1 system-ui, sans-serif;
+  z-index: 2;
+}
+.timeline-source-limit {
+  position: absolute;
+  bottom: 3px;
+  padding: 2px 4px;
+  border-radius: 3px;
+  color: white;
+  background: rgb(0 0 0 / 80%);
+  pointer-events: none;
+}
+.timeline-repeat-boundary {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px dashed currentColor;
+  pointer-events: none;
+}

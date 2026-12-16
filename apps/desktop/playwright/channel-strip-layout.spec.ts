@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
+import { writeFile } from "node:fs/promises";
 import { installTauriFixture } from "./tauriFixture";
-import type { TrackDetail } from "../src/types";
+import type { DesktopState, TrackDetail } from "../src/types";
 
 test.use({ viewport: { width: 1280, height: 1200 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
@@ -35,6 +36,114 @@ const layoutTracks = [
   makeTrack("long", "A Track Name That Is Much Longer Than The Mixer Strip", 1),
   makeTrack("master", "Master", 0, "master"),
 ];
+
+for (const theme of ["dark", "light"] as const) {
+  test(`narrow Mixer keeps names and color lines with their columns (${theme})`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1024, height: 664 });
+    await page.emulateMedia({ colorScheme: theme });
+    const automated = makeTrack("six", "Six effects", 6);
+    automated.automation = [{
+      id: "fader-auto", target: { kind: "track_fader", track: "six" }, timebase: "musical",
+      state: { state: "active" }, points: [{ at: { type: "musical", start: 0 }, value: -6 }],
+    }];
+    await installTauriFixture(page, {
+      tracks: [...layoutTracks.slice(0, 2), automated, layoutTracks[3],
+        ...Array.from({ length: 6 }, (_, i) => makeTrack(`extra-${i}`, `Track ${i + 5}`, 0)), layoutTracks[4]],
+      transport: { playing: true, position_sample: 0, musical: { bar: 1, beat: 1, tick: 0 },
+        loop_enabled: false, loop_start: 0, loop_end: 0, metronome_enabled: false, metronome_volume: 0.7 },
+    });
+    await page.addInitScript(() => {
+      const ipc = window.__TAURI_INTERNALS__!;
+      const invoke = ipc.invoke;
+      const names = new Map<string, string>();
+      ipc.invoke = async (command, args = {}) => {
+        if (command === "query_state") {
+          const state = await invoke(command, args) as DesktopState;
+          return { ...state, revision: state.revision + names.size,
+            tracks: state.tracks.map(track => ({ ...track, name: names.get(track.track_id) ?? track.name })) };
+        }
+        if (command === "apply_batch") {
+          const batch = args.batch as { commands?: Array<{ kind: string; payload: { track: string; name: string } }> };
+          for (const entry of batch.commands ?? []) {
+            if (entry.kind === "rename_track") names.set(entry.payload.track, entry.payload.name);
+          }
+          const result = await invoke(command, args) as { revision: number };
+          return { ...result, revision: result.revision + names.size };
+        }
+        if (command === "query_track_meters") return [{ track_id: "six", peak_l: 0.1, peak_r: 0.08 }];
+        return invoke(command, args);
+      };
+    });
+    await page.goto("/");
+    const trackHeader = page.locator('.track-header[data-track-id="six"]');
+    await trackHeader.locator(".track-color-chip").click();
+    const colorButton = page.locator(".track-color-palette button").nth(2);
+    const color = await colorButton.evaluate(node => getComputedStyle(node).backgroundColor);
+    await colorButton.click();
+    await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+
+    const strips = page.locator(".mixer-strips");
+    const card = strips.locator(".channel-strip").nth(2);
+    const header = card.locator(".strip-header");
+    await expect(header).toHaveCSS("border-top-color", color);
+    const measure = () => strips.evaluate(node => {
+      const frame = node.getBoundingClientRect();
+      const cards = Array.from(node.querySelectorAll(".channel-strip"), strip => {
+        const card = strip.getBoundingClientRect();
+        const title = strip.querySelector(".strip-header")!;
+        const h = title.getBoundingClientRect();
+        const name = title.firstElementChild!.getBoundingClientRect();
+        const inserts = strip.querySelector(".channel-strip-inserts")!.getBoundingClientRect();
+        return { x: card.x, w: card.width, gapLeft: h.left - card.left, gapRight: card.right - h.right,
+          headerY: h.y - frame.y, nameOffset: name.y - h.y, insertOffset: inserts.x - h.x,
+          gapAfterHeader: inserts.y - h.bottom, headerHeight: h.height, background: getComputedStyle(title).backgroundColor };
+      });
+      return { cards, x: node.scrollLeft, y: node.scrollTop, clientW: node.clientWidth, clientH: node.clientHeight,
+        scrollW: node.scrollWidth, scrollH: node.scrollHeight };
+    });
+    const start = await measure();
+    expect(start.scrollW).toBeGreaterThan(start.clientW);
+    expect(start.scrollH).toBeGreaterThan(start.clientH);
+    await strips.screenshot({ path: testInfo.outputPath(`mixer-${theme}-initial.png`) });
+    const viewport = (await strips.boundingBox())!;
+    await page.mouse.move(viewport.x + 70, viewport.y + 12);
+    await page.mouse.wheel(165, 0);
+    await expect.poll(async () => (await measure()).x).toBeGreaterThan(0);
+    await page.mouse.wheel(0, 200);
+    await expect.poll(async () => (await measure()).y).toBeGreaterThan(0);
+    const scrolled = await measure();
+    for (const [index, after] of scrolled.cards.entries()) {
+      const before = start.cards[index];
+      expect(after.w).toBe(140);
+      expect(after.gapLeft).toBe(0);
+      expect(after.gapRight).toBe(1);
+      expect(after.headerY).toBeCloseTo(0, 0);
+      expect(after.nameOffset).toBeCloseTo(3, 0);
+      expect(after.insertOffset).toBe(6);
+      expect(before.gapAfterHeader).toBeGreaterThanOrEqual(0);
+      expect(after.x - before.x).toBeCloseTo(-scrolled.x, 0);
+    }
+    const name = header.getByRole("button", { name: "Six effects", exact: true });
+    await name.dblclick();
+    const input = header.getByRole("textbox");
+    await input.fill("Do not save");
+    await input.press("Escape");
+    await expect(name).toBeInViewport();
+    await name.press("F2");
+    await input.fill("Renamed while scrolled");
+    await input.press("Enter");
+    await expect(header.getByRole("button", { name: "Renamed while scrolled" })).toBeInViewport();
+    await expect(header).toHaveCSS("border-top-color", color);
+    await expect(card.locator(".fader-value")).toHaveText("0.0 dB");
+    await expect(card.locator(".mixer-live-gain")).toHaveText("Live —");
+    await expect(card.locator(".peak-meter.vertical")).toBeInViewport();
+    await strips.screenshot({ path: testInfo.outputPath(`mixer-${theme}-scrolled.png`) });
+    const geometryPath = testInfo.outputPath("mixer-scroll-geometry.json");
+    await writeFile(geometryPath, JSON.stringify({ theme, start, scrolled }, null, 2));
+    await testInfo.attach("mixer-scroll-geometry", { path: geometryPath, contentType: "application/json" });
+  });
+}
 
 test("short Mixer dock scrolls through the full strip and keeps control rows aligned", async ({ page }) => {
   await installTauriFixture(page, { tracks: layoutTracks });
@@ -95,6 +204,7 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
 
   const firstStrip = cards.nth(0);
   const ordered = [
+    ".strip-name",
     ".channel-strip-inserts",
     ".mixer-routing, .master-detail-dock",
     ".mixer-output-row",
@@ -102,7 +212,6 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
     ".fader-readout-above",
     ".fader-travel",
     ".channel-buttons",
-    ".strip-name",
   ];
   let previousBottom = -Infinity;
   for (const selector of ordered) {
@@ -129,6 +238,7 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
   await travel.scrollIntoViewIfNeeded();
   const travelBox = (await travel.boundingBox())!;
   const containerBox = (await strips.boundingBox())!;
+  expect((await firstStrip.locator(".strip-header").boundingBox())!.y).toBeCloseTo(containerBox.y, 0);
   expect(travelBox.y).toBeGreaterThanOrEqual(containerBox.y);
   expect(travelBox.y + travelBox.height).toBeLessThanOrEqual(containerBox.y + containerBox.height);
   const x = travelBox.x + travelBox.width / 2;

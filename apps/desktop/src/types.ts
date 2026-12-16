@@ -143,6 +143,7 @@ export interface MidiClipContent {
 }
 
 export interface ClipDetail {
+  region_window?: { period: number | null; offset: number; extend_left: number | null; max_length: number | null };
   clip_id: string;
   placement: ClipPlacement;
   extent: ClipExtent;
@@ -726,10 +727,10 @@ export type Command =
     }
   | {
       kind: "trim_clip";
-      // clip: ClipId, edge: "start"|"end", new_length: duration in extent domain
+      // clip: ClipId, edge: "start"|"end"|"loop_end", new_length: duration in extent domain
       payload: {
         clip: string;
-        edge: "start" | "end";
+        edge: "start" | "end" | "loop_end";
         new_length: DurationValue;
       };
     }
@@ -868,6 +869,7 @@ export type Command =
       kind: "duplicate_clip";
       payload: {
         source_clip_id: string;
+        clipboard?: { revision: number };
         new_clip_id: string;
         target_track_id: string;
         at: ClipPlacement;

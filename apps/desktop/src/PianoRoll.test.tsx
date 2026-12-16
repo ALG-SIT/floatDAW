@@ -864,7 +864,7 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => root.unmount()); host.remove();
     });
 
-    it("maps the velocity stem hit target after reserving the value axis", async () => {
+    it("maps the velocity stem hit target from the chart viewport origin", async () => {
       const host = document.createElement("div"); document.body.append(host);
       const root = createRoot(host);
       await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
@@ -874,8 +874,8 @@ describe("PianoRoll Coordinates and Helpers", () => {
       /></I18nProvider>));
       const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
       Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
-      // The first stem is at x=0 within the chart, after the 26px value axis.
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 26, clientY: 40 })));
+      // The chart viewport starts at the time origin; its value axis is outside it.
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 40 })));
       expect(host.querySelector(".velocity-bar.selected")).not.toBeNull();
       await act(async () => root.unmount()); host.remove();
     });
@@ -893,10 +893,10 @@ describe("PianoRoll Coordinates and Helpers", () => {
       const initialColor = noteElement.style.backgroundColor;
       const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
       Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 26, clientY: 40 })));
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 26, clientY: 30 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 40 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 0, clientY: 30 })));
       expect(noteElement.style.backgroundColor).not.toBe(initialColor);
-      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 26, clientY: 30 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 0, clientY: 30 })));
       expect(noteElement.style.backgroundColor).toBe(initialColor);
       expect(apply).toHaveBeenCalledTimes(1);
       expect(host.querySelector(".piano-ux-velocity-lane .piano-expression-lane-heading output")?.textContent).toBe("72");
@@ -1051,11 +1051,11 @@ describe("PianoRoll Coordinates and Helpers", () => {
       /></I18nProvider>));
       const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
       Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 27, clientY: 80 })));
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 27, clientY: 70 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1, clientY: 80 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 1, clientY: 70 })));
       const previewHeights = [...host.querySelectorAll<HTMLElement>(".velocity-bar")].map((bar) => Number.parseFloat(bar.style.height));
       expect(previewHeights[1] - previewHeights[0]).toBeCloseTo((30 / 127) * 100, 1);
-      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 27, clientY: 70 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 1, clientY: 70 })));
       const velocityCommands = apply.mock.calls.at(-1)?.[0].commands.filter((command: Command) => command.kind === "set_note_velocity");
       expect(velocityCommands).toHaveLength(2);
       if (velocityCommands?.length === 2) expect(velocityCommands[0].payload.velocity - velocityCommands[1].payload.velocity).toBe(-30);
@@ -1088,13 +1088,13 @@ describe("PianoRoll Coordinates and Helpers", () => {
 
       const lane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
       Object.defineProperty(lane, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 27, clientY: 80 })));
-      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 27, clientY: 70 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 1, clientY: 80 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 1, clientY: 70 })));
       const previewHeights = [...host.querySelectorAll<HTMLElement>(".velocity-bar")].map((bar) => Number.parseFloat(bar.style.height));
       expect(previewHeights[0]).toBeGreaterThan((70 / 127) * 100);
       expect(previewHeights[1]).toBeGreaterThan((90 / 127) * 100);
       expect(previewHeights[2]).toBeCloseTo((127 / 127) * 100, 1);
-      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 27, clientY: 70 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 1, clientY: 70 })));
       const velocityCommands = apply.mock.calls.at(-1)?.[0].commands.filter((command: Command) => command.kind === "set_note_velocity");
       expect(velocityCommands).toHaveLength(2);
       await act(async () => root.unmount()); host.remove();

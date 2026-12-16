@@ -343,7 +343,7 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
 
       // Standard command dispatch over HTTP
       if (cmd === "duplicate_tracks") {
-        for (const [canonical, legacy] of [["track_ids", "trackIds"], ["base_revision", "baseRevision"]]) {
+        for (const [canonical, legacy] of [["track_ids", "trackIds"], ["base_revision", "baseRevision"], ["include_clips", "includeClips"]]) {
           if (Object.hasOwn(args, canonical) && Object.hasOwn(args, legacy)
             && JSON.stringify(args[canonical]) !== JSON.stringify(args[legacy])) {
             throw new Error(`conflicting params ${canonical} and ${legacy}`);
