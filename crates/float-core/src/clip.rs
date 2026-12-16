@@ -706,6 +706,10 @@ pub(crate) struct RegionCycle {
     pub start: i64,
     pub period: i64,
     pub end: i64,
+    // Rendered frames, independent of the tick grid used for edge previews.
+    // Extending left after a move can advance backwards past frame zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_offset: Option<i64>,
 }
 
 /// Edge-preview information in the same units as the clip extent. Never
@@ -774,6 +778,44 @@ impl Clip {
         };
         clip.validate()?;
         Ok(clip)
+    }
+
+    /// Rendered offset for a source-sized loop with musical bounds. Older
+    /// windows stored only ticks: resolve those at the pre-edit placement.
+    pub fn source_loop_frames(&self, tempo: &TempoMap) -> Result<Option<i64>, TimeModelError> {
+        let Some(edit) = self.region_edit.as_deref() else {
+            return Ok(None);
+        };
+        let Some(cycle) = edit.cycle else {
+            return Ok(None);
+        };
+        if !matches!(self.extent, ClipExtent::Musical { .. })
+            || !matches!(&edit.source, ClipContent::Audio(a) if a.looped && a.stretch != StretchMode::FitMusicalLength)
+        {
+            return Ok(None);
+        }
+        if let Some(frames) = cycle.frame_offset {
+            return Ok(Some(frames));
+        }
+        let offset = edit.offset.saturating_sub(cycle.start);
+        let origin = self
+            .placement
+            .resolve_to_beat(tempo)
+            .get()
+            .checked_sub(offset)
+            .ok_or(TimeModelError::ArithmeticOverflow {
+                kind: "loop origin",
+            })?;
+        let start = self.placement.resolve_to_sample(tempo);
+        let frames = if origin < 0 {
+            let initial = TempoMap::constant(tempo.sample_rate(), tempo.segments()[0].bpm())?;
+            start
+                .checked_add(initial.beat_to_sample(BeatTick::new(-origin)?).get())?
+                .get()
+        } else {
+            start.get() - tempo.beat_to_sample(BeatTick::new(origin)?).get()
+        };
+        Ok(Some(frames))
     }
 
     /// Returns source bounds and the original repeat grid for edge previews.

@@ -2271,6 +2271,9 @@ impl Project {
                     let scale = |v| rescale_sample_i64(v, old_sample_rate, new_sample_rate);
                     source.source_start = SampleTime::new(scale(source.source_start.get())?)?;
                     source.source_len = scale(source.source_len)?;
+                    if let Some(cycle) = &mut edit.cycle {
+                        cycle.frame_offset = cycle.frame_offset.map(scale).transpose()?;
+                    }
                     if let ClipExtent::Samples { len } = new_extent {
                         edit.source_extent = scale(edit.source_extent)?;
                         if let Some(cycle) = &mut edit.cycle {

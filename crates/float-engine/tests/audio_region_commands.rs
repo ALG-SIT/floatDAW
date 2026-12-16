@@ -114,10 +114,10 @@ fn check(len: i64, mode: StretchMode, steps: Vec<(Command, &str)>) {
     }
 }
 
-fn check_legacy_musical_loop(mode: StretchMode, period: i64) {
+fn legacy_loop(mode: StretchMode) -> (CommandBus, PlaybackMedia) {
     let beat = |ticks| BeatTick::new(ticks).unwrap();
     let q = TICKS_PER_QUARTER;
-    let (mut bus, media) = fixture(24_000, mode, |clip| {
+    fixture(24_000, mode, |clip| {
         clip.placement = ClipPlacement::Musical {
             start: BeatTick::ZERO,
         };
@@ -126,7 +126,108 @@ fn check_legacy_musical_loop(mode: StretchMode, period: i64) {
             unreachable!()
         };
         audio.looped = true;
-    });
+    })
+}
+
+#[test]
+fn legacy_musical_loop_keeps_frames_across_tempo_change() {
+    let q = TICKS_PER_QUARTER;
+    let beat = |ticks| BeatTick::new(ticks).unwrap();
+    let to = ClipPlacement::Musical { start: beat(5 * q) };
+    for mode in [StretchMode::None, StretchMode::Rate(0.75)] {
+        let (mut bus, media) = legacy_loop(mode);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let context = || ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone());
+        let render = |bus: &CommandBus, start| {
+            let graph = GraphCompiler::new()
+                .compile(bus.project(), &media, 1)
+                .unwrap();
+            let mut out = vec![0.0; 24_000 * 2];
+            graph.render_offline_block(start, &mut out);
+            out
+        };
+        let expected = render(&bus, 12_000);
+        bus.apply_batch(
+            Batch::new(
+                "trim",
+                vec![
+                    Command::AddTempoChange(AddTempoChange {
+                        id: TempoChangeId::from_uuid(Uuid::from_u128(7)),
+                        position: beat(4 * q),
+                        bpm: 60.0,
+                    }),
+                    Command::TrimClip(TrimClip {
+                        clip: id(),
+                        edge: Edge::Start,
+                        new_length: DurationValue::Musical(beat(5 * q / 2)),
+                    }),
+                ],
+            ),
+            context(),
+        )
+        .unwrap();
+        let right = ClipId::from_uuid(Uuid::from_u128(5));
+        let track = bus.project().clip(id()).unwrap().0;
+        for command in [
+            Command::MoveClip(MoveClip {
+                clip: id(),
+                to,
+                track: None,
+            }),
+            Command::DuplicateClip(DuplicateClip {
+                source_clip_id: id(),
+                new_clip_id: right,
+                target_track_id: track,
+                clipboard: None,
+                at: to,
+            }),
+        ] {
+            bus.apply_batch(Batch::new("relocate", vec![command]), context())
+                .unwrap();
+            let actual = render(&bus, 144_000);
+            assert_eq!(actual[0], expected[0], "{mode:?}");
+            assert!(actual == expected);
+            let moved = if bus.project().clip(right).is_some() {
+                right
+            } else {
+                id()
+            };
+            let clip = bus.project().clip(moved).unwrap().1;
+            let mut saved = serde_json::to_value(clip).unwrap();
+            let restored: Clip = serde_json::from_value(saved.clone()).unwrap();
+            let tempo = bus.project().meta().tempo_map();
+            assert_eq!(restored.source_loop_frames(tempo).unwrap(), Some(12_000));
+            // Older snapshots only have ticks, interpreted at their saved position.
+            saved["region_edit"]["cycle"]
+                .as_object_mut()
+                .unwrap()
+                .remove("frame_offset");
+            let legacy: Clip = serde_json::from_value(saved).unwrap();
+            assert_eq!(legacy.source_loop_frames(tempo).unwrap(), Some(24_000));
+            bus.apply_batch(
+                Batch::new(
+                    "split",
+                    vec![Command::SplitClip(SplitClip {
+                        clip: moved,
+                        right_clip: ClipId::from_uuid(Uuid::from_u128(8)),
+                        at: DurationValue::Musical(beat(q / 4)),
+                    })],
+                ),
+                context(),
+            )
+            .unwrap();
+            assert!(render(&bus, 144_000) == expected);
+            bus.undo(&policy, false).unwrap();
+            bus.undo(&policy, false).unwrap();
+            assert!(render(&bus, 12_000) == expected);
+        }
+    }
+}
+
+fn check_legacy_musical_loop(mode: StretchMode, period: i64) {
+    let beat = |ticks| BeatTick::new(ticks).unwrap();
+    let q = TICKS_PER_QUARTER;
+    let (mut bus, media) = legacy_loop(mode);
     let render = |bus: &CommandBus| {
         let graph = GraphCompiler::new()
             .compile(bus.project(), &media, 1)

@@ -3114,7 +3114,8 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
         Command::DuplicateClip(command) => {
             let mut new_clip = command.source(project)?.clone();
             new_clip.id = command.new_clip_id;
-            new_clip.placement = command.at;
+            let frames = new_clip.source_loop_frames(project.meta().tempo_map())?;
+            place_clip(&mut new_clip, command.at, frames);
             project
                 .track_mut(command.target_track_id)
                 .ok_or(CommandError::TrackNotFound(command.target_track_id))?
@@ -6002,14 +6003,26 @@ fn shift_placement(
     }
 }
 
+fn place_clip(clip: &mut Clip, to: ClipPlacement, frames: Option<i64>) {
+    if let Some(cycle) = clip
+        .region_edit
+        .as_mut()
+        .and_then(|edit| edit.cycle.as_mut())
+    {
+        cycle.frame_offset = frames;
+    }
+    clip.placement = to;
+}
+
 fn apply_move_clip(command: &MoveClip, project: &mut Project) -> Result<(), CommandError> {
-    let (source_track, _) = require_clip(project, command.clip)?;
+    let (source_track, original) = require_clip(project, command.clip)?;
+    let frames = original.source_loop_frames(project.meta().tempo_map())?;
     let target_track = command.track.unwrap_or(source_track);
     if source_track == target_track {
         let (_, clip) = project
             .clip_mut(command.clip)
             .ok_or(CommandError::ClipNotFound(command.clip))?;
-        clip.placement = command.to;
+        place_clip(clip, command.to, frames);
         return Ok(());
     }
 
@@ -6022,7 +6035,7 @@ fn apply_move_clip(command: &MoveClip, project: &mut Project) -> Result<(), Comm
         .position(|clip| clip.id == command.clip)
         .ok_or(CommandError::ClipNotFound(command.clip))?;
     let mut clip = source.clips_mut().remove(index);
-    clip.placement = command.to;
+    place_clip(&mut clip, command.to, frames);
     project
         .track_mut(target_track)
         .ok_or(CommandError::TrackNotFound(target_track))?

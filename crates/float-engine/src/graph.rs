@@ -3741,8 +3741,11 @@ impl GraphCompiler {
                         };
                         let loop_phase = match cycle {
                             Some((_, offset)) if source_loop => {
-                                source_loop_offset(clip, project.meta().tempo_map(), offset)?
-                                    % source_len.max(1)
+                                let frames = clip
+                                    .source_loop_frames(project.meta().tempo_map())
+                                    .map_err(|_| GraphCompileError::InvalidTimelineRange)?
+                                    .unwrap_or(offset);
+                                i128::from(frames).rem_euclid(source_len.max(1) as i128) as usize
                             }
                             Some((period, offset)) => {
                                 ((offset.rem_euclid(period) as u128 * source_len as u128)
@@ -14280,32 +14283,6 @@ fn musical_span_at(spans: &[MusicalSpan], sample: i64) -> Option<(&MusicalSpan, 
     let span = &spans[index];
     let elapsed = usize::try_from(sample - span.start).ok()?;
     Some((span, span.phase.saturating_add(elapsed)))
-}
-
-// Convert the entire hidden prefix before taking the frame remainder. A
-// change of tempo inside that prefix need not coincide with a source wrap.
-fn source_loop_offset(
-    clip: &float_core::Clip,
-    tempo: &TempoMap,
-    offset: i64,
-) -> Result<usize, GraphCompileError> {
-    use GraphCompileError::InvalidTimelineRange as Invalid;
-    if matches!(clip.extent, ClipExtent::Samples { .. }) {
-        return usize::try_from(offset).map_err(|_| Invalid);
-    }
-    let origin = clip.placement.resolve_to_beat(tempo).get() - offset;
-    let start = clip.placement.resolve_to_sample(tempo).get();
-    let frames = if origin < 0 {
-        start
-            .checked_add(initial_tempo_frames(tempo, -origin)?)
-            .ok_or(Invalid)?
-    } else {
-        start
-            - tempo
-                .beat_to_sample(BeatTick::new(origin).map_err(|_| Invalid)?)
-                .get()
-    };
-    usize::try_from(frames).map_err(|_| Invalid)
 }
 
 fn initial_tempo_frames(tempo: &TempoMap, ticks: i64) -> Result<i64, GraphCompileError> {

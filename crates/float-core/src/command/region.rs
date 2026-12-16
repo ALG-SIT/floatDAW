@@ -75,6 +75,7 @@ pub(super) fn trimmed(command: &TrimClip, project: &Project) -> Result<Clip, Com
                 start: 0,
                 period: source_extent,
                 end: old,
+                frame_offset: None,
             }),
         })
     };
@@ -97,6 +98,7 @@ pub(super) fn trimmed(command: &TrimClip, project: &Project) -> Result<Clip, Com
             start: state.offset,
             period: old,
             end,
+            frame_offset: None,
         });
         if end <= cycle.start {
             return Err(Bounds);
@@ -109,6 +111,19 @@ pub(super) fn trimmed(command: &TrimClip, project: &Project) -> Result<Clip, Com
         }
         (ClipContent::Audio(source), ClipContent::Audio(audio)) => {
             let (from, to) = if let Some(cycle) = state.cycle {
+                if source.looped
+                    && source.stretch != StretchMode::FitMusicalLength
+                    && matches!(clip.extent, ClipExtent::Musical { .. })
+                {
+                    let tempo = project.meta().tempo_map();
+                    let advance = clip.placement.resolve_to_sample(tempo).get()
+                        - original.placement.resolve_to_sample(tempo).get();
+                    let frames = original.source_loop_frames(tempo)?.unwrap_or(0);
+                    state.cycle = Some(RegionCycle {
+                        frame_offset: Some(frames.checked_add(advance).ok_or(Bounds)?),
+                        ..cycle
+                    });
+                }
                 // Keep a complete pass, even when the visible end is partial.
                 if state.offset < cycle.start || (!source.looped && end > cycle.end) {
                     return Err(Bounds);
