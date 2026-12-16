@@ -7,7 +7,8 @@
  */
 .dock-content > .mixer-strips {
   --strip-w: 140px;
-  --fader-row-min: 88px;
+  /* Let the flexible fader absorb font differences in a 272px dock. */
+  --fader-row-min: 86px;
   --strip-inset: 6px;
   --strip-header-h: 29px;
   display: flex;
