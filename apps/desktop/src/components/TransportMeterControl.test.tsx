@@ -51,9 +51,10 @@ it("leaves Space on a time signature preset to the menu", () => {
   } finally { uninstall(); }
 });
 
-it("keeps the trigger numeric-only; checks and focuses the selected preset", () => {
+it("keeps the number and label in one arrowless trigger; focuses the selected preset", () => {
   const { trigger, onCommit } = setup();
-  expect(trigger.textContent).toBe("4/4");
+  expect(Array.from(trigger.children, child => child.textContent)).toEqual(["4/4", "Meter"]);
+  expect(trigger.querySelector("svg")).toBeNull();
   click(trigger);
   expect(items().map(item => item.textContent)).toEqual(["3/4", "4/4", "5/4", "6/8", "7/8", "12/8", "Custom…"]);
   expect(items().filter(item => item.getAttribute("aria-checked") === "true")).toEqual([items()[1]]);

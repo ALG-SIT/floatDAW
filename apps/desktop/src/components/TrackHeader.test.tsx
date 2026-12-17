@@ -879,7 +879,7 @@ it("resizes an automation lane with keyboard and keeps header geometry aligned",
   const host = document.createElement("div"); document.body.append(host); const root = createRoot(host); const resize = vi.fn();
   const lane: TrackDetail["automation"][number] = { id: "lane", target: { kind: "track_fader", track: "audio-1" }, timebase: "musical", state: { state: "active" }, points: [] };
   await act(async () => root.render(<I18nProvider><TrackHeader {...defaultProps} track={{ ...track, automation: [lane] }} expanded automationLaneHeights={{ lane: 120 }} onResizeAutomationLane={resize} /></I18nProvider>));
-  expect(host.querySelector<HTMLElement>(".track-header")?.style.height).toBe("240px");
+  expect(host.querySelector<HTMLElement>(".track-header")?.style.height).toBe("217px");
   expect(host.querySelector<HTMLElement>(".automation-lane-header")?.style.height).toBe("120px");
   const separator = host.querySelector<HTMLElement>('[role="separator"]')!;
   await act(async () => separator.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));

@@ -10,7 +10,7 @@ interface Props {
   tickValue?: number;
   format?: (value: number) => string;
   /** Typed-entry unit boundary (e.g. pan shown/typed as integer -100..100 while the value stays -1..1). Returns null to ignore the entry. */
-  entry?: { toEntry: (value: number) => string; fromEntry: (raw: string) => number | null };
+  entry?: { toEntry: (value: number) => string; fromEntry: (raw: string) => number | null; exact?: boolean };
   /** `dial` (default) is the round knob; `fader` is a horizontal slider dragged left/right. */
   variant?: "dial" | "fader";
   /** Decorative content drawn behind a fader's thumb (e.g. the track level meter). */
@@ -45,12 +45,15 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
     ? taper.fromUnit(taper.toUnit(min) + next * (taper.toUnit(max) - taper.toUnit(min)))
     : logarithmic && min > 0 ? min * (max / min) ** next : min + next * (max - min);
   const clamp = (next: number) => Math.max(min, Math.min(max, next));
-  const update = (next: number, precision = step) => {
+  const update = (next: number, precision: number | null = step) => {
     if (disabled || !Number.isFinite(next)) return;
     if (!dirty.current) anchor.current = latest.current;
-    const centered = centerSnap && Math.abs(next) < precision / 2 ? 0 : next;
-    const rounded = min + Math.round((centered - min) / precision) * precision;
-    latest.current = clamp(Number(rounded.toPrecision(12)));
+    if (precision !== null) {
+      const centered = centerSnap && Math.abs(next) < precision / 2 ? 0 : next;
+      const rounded = min + Math.round((centered - min) / precision) * precision;
+      next = Number(rounded.toPrecision(12));
+    }
+    latest.current = clamp(next);
     dirty.current = true;
     onChange(latest.current);
   };
@@ -67,7 +70,11 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
     if (editDone.current) return;
     editDone.current = true;
     const typed = entry ? entry.fromEntry(raw) : /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) && Number.isFinite(Number(raw)) ? Number(raw) : null;
-    if (typed !== null) { update(typed); commit(); }
+    // A rounded readout is not an edit. Explicit positions need not fall on a drag step.
+    if (typed !== null && (!entry?.exact || raw !== entry.toEntry(value))) {
+      update(typed, entry?.exact ? null : step);
+      commit();
+    }
     setEditing(false); if (refocus) input.current?.focus();
   };
   const unit = Math.max(0, Math.min(1, normalized(value)));

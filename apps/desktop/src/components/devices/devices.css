@@ -544,35 +544,22 @@
 .sampler-range { display: block; }
 
 .sampler-range-bar {
-  stroke-width: 6;
+  stroke-width: 2;
   stroke-linecap: round;
   opacity: 0.85;
 }
 
-.sampler-range-other {
-  stroke-width: 3;
-  stroke-linecap: round;
-  opacity: 0.4;
-}
-
 .sampler-keys { display: block; }
 
-.sampler-key.white .sampler-key-face { fill: #f6f2ec; stroke: #2a2d31; stroke-width: 0.6; }
+.sampler-key.white .sampler-key-face { fill: #fbfaf8; stroke: #2a2d31; stroke-width: 0.8; }
 .sampler-key.black .sampler-key-face { fill: #23262a; stroke: #14171a; stroke-width: 0.6; }
 .sampler-key-zone { pointer-events: none; }
-.sampler-key-root { pointer-events: none; stroke: #fff; stroke-width: 1; }
+.sampler-key text { pointer-events: none; }
 .sampler-key-hit { fill: transparent; cursor: pointer; }
 .sampler-key-hit:hover { fill: rgb(255 255 255 / 18%); }
 .sampler-key-hit:active { fill: rgb(255 255 255 / 34%); }
 
-.sampler-empty {
-  margin: 0;
-  padding: 8px 10px;
-  text-align: center;
-  font-size: var(--font-sm);
-  color: var(--device-handle, #fff4ec);
-  background: rgb(0 0 0 / 35%);
-}
+.sampler-empty { flex-basis: 100%; font-size: var(--font-xs); color: var(--text-secondary); }
 
 /* A zone chip carries its own colour so the chip, the bar and the keys agree. */
 .device-pad.sampler-zone {

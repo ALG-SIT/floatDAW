@@ -69,6 +69,8 @@ for (const [id, params] of Object.entries(parameters)) {
     }));
     expect(narrow).toEqual({ pageWidth: 360, below: [] });
     if (id === "float.sampler") {
+      await host.locator(".sampler-more > button").click();
+      await expect(host.locator('[data-param="velocity_sensitivity"]')).toBeVisible();
       const last = host.locator(".sampler-deck input.knob").last();
       await last.scrollIntoViewIfNeeded();
       await expect(last).toBeInViewport();

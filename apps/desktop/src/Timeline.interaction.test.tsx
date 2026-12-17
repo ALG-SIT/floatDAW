@@ -176,7 +176,11 @@ async function edgeFixture(midi = false, window?: ClipDetail["region_window"]) {
   const pointer = async (type: string, x: number, y: number) => {
     await act(async () => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: y })));
   };
-  return { pointer, region, left, width, right: left + width - 2 };
+  return { pointer, region, left, width, right: left + width - 2, upperY: clipY(region, 0.25), lowerY: clipY(region, 0.75) };
+}
+
+function clipY(clip: HTMLElement, fraction: number) {
+  return Math.round(parseFloat(clip.style.top) + parseFloat(clip.style.height) * fraction);
 }
 
 it("shows the saved phase on remount, left trim and cancel", async () => {
@@ -246,36 +250,36 @@ it("projects musical period and negative offset through tempo changes without ba
 });
 
 it("stops unedited audio at the source without issuing a no-op trim", async () => {
-  const { pointer, region, right, width } = await edgeFixture();
-  await pointer("pointerdown", right, 110);
-  await pointer("pointermove", right + width, 110);
+  const { pointer, region, right, width, lowerY } = await edgeFixture();
+  await pointer("pointerdown", right, lowerY);
+  await pointer("pointermove", right + width, lowerY);
   expect(parseFloat(region.style.width)).toBe(width);
   expect(region.querySelector(".timeline-source-limit")).not.toBeNull();
-  await pointer("pointerup", right + width, 110);
+  await pointer("pointerup", right + width, lowerY);
   expect(apply).not.toHaveBeenCalled();
 });
 
 it.each([true, false])("clamps restored audio to the recorded source, left=%s", async start => {
-  const { pointer, left, right, width } = await edgeFixture(false,
+  const { pointer, left, right, width, lowerY } = await edgeFixture(false,
     { period: null, offset: 12000, extend_left: 12000, max_length: 72000 });
   const x = start ? left + 1 : right;
   const to = x + (start ? -width : width);
-  await pointer("pointerdown", x, 110);
-  await pointer("pointermove", to, 110);
-  await pointer("pointerup", to, 110);
+  await pointer("pointerdown", x, lowerY);
+  await pointer("pointermove", to, lowerY);
+  await pointer("pointerup", to, lowerY);
   expect(apply.mock.calls[0][0].commands[0].payload.new_length.value).toBe(start ? 60000 : 72000);
 });
 
 it.each([true, false])("locks upper-right repeat across the midline, MIDI=%s", async midi => {
-  const { pointer, region, right, width } = await edgeFixture(midi);
+  const { pointer, region, right, width, upperY, lowerY } = await edgeFixture(midi);
   expect(container.querySelector(".timeline-marker-lane")?.getAttribute("title")).toContain("Shift");
   expect(container.querySelector("[data-clip-edge]")).toBeNull();
-  await pointer("pointermove", right, 60);
+  await pointer("pointermove", right, upperY);
   expect(container.querySelectorAll('[data-clip-edge="loop-end"]')).toHaveLength(1);
-  await pointer("pointerdown", right, 60);
-  await pointer("pointermove", right + width * 1.5, 110);
+  await pointer("pointerdown", right, upperY);
+  await pointer("pointermove", right + width * 1.5, lowerY);
   expect(region.querySelectorAll(".timeline-repeat-boundary")).toHaveLength(2);
-  await pointer("pointerup", right + width * 1.5, 110);
+  await pointer("pointerup", right + width * 1.5, lowerY);
   expect(apply).toHaveBeenCalledTimes(1);
   expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "trim_clip", payload: {
     clip: "edge", edge: "loop_end", new_length: {
@@ -285,14 +289,15 @@ it.each([true, false])("locks upper-right repeat across the midline, MIDI=%s", a
   expect(region.querySelector(".timeline-repeat-boundary")).toBeNull();
 });
 
-it.each([[true, 60], [true, 110], [false, 110]] as const)("trims left=%s at y=%s", async (start, y) => {
-  const { pointer, right, left } = await edgeFixture(false, { period: null, offset: 0, extend_left: 0, max_length: 96000 });
+it.each([[true, "upperY"], [true, "lowerY"], [false, "lowerY"]] as const)("trims left=%s at %s", async (start, half) => {
+  const { pointer, right, left, ...vertical } = await edgeFixture(false, { period: null, offset: 0, extend_left: 0, max_length: 96000 });
+  const y = vertical[half];
   const x = start ? left + 2 : right;
   await pointer("pointermove", x, y);
   expect(container.querySelector("[data-clip-edge]")?.textContent).toBe("↔");
   await pointer("pointerdown", x, y);
-  await pointer("pointermove", x + 20, 60);
-  await pointer("pointerup", x + 20, 60);
+  await pointer("pointermove", x + 20, vertical.upperY);
+  await pointer("pointerup", x + 20, vertical.upperY);
   expect(apply.mock.calls[0][0].commands[0]).toMatchObject({ kind: "trim_clip", payload: { edge: start ? "start" : "end" } });
 });
 
@@ -367,7 +372,7 @@ it.each(["Alt-drag", "Copy", "Cut"])("duplicates the complete repeat on %s", asy
 });
 
 it("moves a clip to the track under the pointer across expanded automation lanes", async () => {
-  const tracks = [audioTrack("top"), audioTrack("expanded", [], [{
+  const tracks = [audioTrack("top"), audioTrack("expanded", [audioClip("target-position")], [{
     id: "automation", target: { instance_id: "plugin", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:test" }, param_id: "gain" },
     timebase: "musical", state: { state: "active" }, points: [],
   }]), audioTrack("source", [audioClip("clip")])];
@@ -381,10 +386,11 @@ it("moves a clip to the track under the pointer across expanded automation lanes
   /></I18nProvider>));
   container = document.querySelector<HTMLElement>(".timeline-container")!;
 
-  // The source clip is on track 2. Track 1 is taller because its automation lane is expanded.
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 50, clientY: 311 })));
-  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 144 })));
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 50, clientY: 144 })));
+  const sourceY = clipY(container.querySelector<HTMLElement>('[data-clip-id="clip"]')!, 0.5);
+  const targetY = clipY(container.querySelector<HTMLElement>('[data-clip-id="target-position"]')!, 0.5);
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 50, clientY: sourceY })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: targetY })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 50, clientY: targetY })));
 
   expect(internalApply).toHaveBeenCalledTimes(1);
   expect(internalApply.mock.calls[0][0].commands[0].payload).toMatchObject({ clip: "clip", track: "expanded" });
@@ -404,10 +410,11 @@ it("rubber-band selects clips at their visible position below expanded tracks", 
   /></I18nProvider>));
   container = document.querySelector<HTMLElement>(".timeline-container")!;
 
-  // Track 2 starts at y=268. The band intersects the newly visible bottom of its clip (y=270..346).
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 400, clientY: 344 })));
-  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 900, clientY: 345 })));
-  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 900, clientY: 345 })));
+  // The band intersects the bottom of the clip below the expanded row.
+  const y = clipY(container.querySelector<HTMLElement>('[data-clip-id="clip"]')!, 1) - 2;
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 400, clientY: y })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 900, clientY: y + 1 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 900, clientY: y + 1 })));
 
   expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(["clip"]), "clip");
 });

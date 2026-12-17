@@ -2,6 +2,7 @@ import { editConfirmationRequired, historyConfirmationCopy, type HistoryDirectio
 import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
+import { TIMELINE_RULER_HEIGHT } from "./arrangementLayout";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import "./export-audio.css";
@@ -1576,7 +1577,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return Math.max(150, Math.min(400, parsed));
       }
     }
-    return 300;
+    return 205;
   });
   const [contextWidth, setContextWidth] = useState(() => {
     const saved = localStorage.getItem("float-context-width");
@@ -4793,7 +4794,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
-          <div className="timeline-viewport" style={{ position: "relative" }}>
+          <div className="timeline-viewport" style={{ position: "relative", "--timeline-ruler-height": `${TIMELINE_RULER_HEIGHT}px` } as React.CSSProperties}>
               {tracks.length === 0 && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}

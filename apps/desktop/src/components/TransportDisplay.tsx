@@ -32,13 +32,10 @@ export function TransportDisplay({ project, transport, tempoInput, onRevealKeyLa
     </div>
     <div className="transport-readout"><strong>{Math.floor(tenths / 600)}:{seconds}.{tenths % 10}</strong><span>{t("propG.time")}</span></div>
     <label className="transport-readout transport-bpm">{tempoInput}<span>{t("transport.tempo")}</span></label>
-    {(meter || key) && <div className="transport-readout transport-meter">
-      {meter && <TransportMeterControl key={project.project_path} segment={meter} revision={project.revision}
-        disabled={meterDisabled} onCommit={onMeterCommit} />}
-      {key ? <button type="button" className="transport-key" title={t("chords.editKey")}
+    {meter && <TransportMeterControl key={project.project_path} segment={meter} revision={project.revision}
+      disabled={meterDisabled} onCommit={onMeterCommit} />}
+    {key && <button type="button" className="transport-key" title={t("chords.editKey")}
         aria-label={`${pitchClassName(key.tonic, keyPrefersFlats(key))} ${t(`chords.mode.${key.mode}`)} · ${t("chords.editKey")}`}
-        onClick={onRevealKeyLane}>{pitchClassName(key.tonic, keyPrefersFlats(key))}{keyMode}</button>
-        : meter && <span>{t("propG.meter")}</span>}
-    </div>}
+        onClick={onRevealKeyLane}>{pitchClassName(key.tonic, keyPrefersFlats(key))}{keyMode}</button>}
   </div>;
 }

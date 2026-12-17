@@ -7,7 +7,7 @@
  */
 :is(.dock-content, .inspector-strips) > .strip-bank {
   --strip-w: 98px;
-  --fader-h: 223px;
+  --fader-h: 259px; /* readout 21 + gap 20 + travel 202 + thumb clearance 16 */
   --strip-inset: 4px;
   --strip-header-h: 31px;
   display: flex;
@@ -25,8 +25,8 @@
   width: var(--strip-w);
   min-width: var(--strip-w);
   max-width: var(--strip-w);
-  height: max(100%, 570px);
-  min-height: 570px;
+  height: max(100%, calc(347px + var(--fader-h)));
+  min-height: calc(347px + var(--fader-h));
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -115,10 +115,13 @@
 }
 .strip-bank .track-channel-controls-compact > .knob-control {
   grid-column: 1; grid-row: 1; align-self: center; justify-self: center;
-  min-width: 0; width: 100%; max-width: 88px; gap: 4px;
-  display: grid; grid-template-columns: 36px minmax(0, 1fr); align-items: center;
+  min-width: 0; width: 65px; gap: 6px;
+  display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center;
 }
-.strip-bank .track-channel-controls-compact > .knob-control .knob-body { width: 36px; height: 36px; }
+.strip-bank .track-channel-controls-compact > .knob-control .knob-body { width: 34px; height: 34px; }
+.strip-bank .track-channel-controls-compact > .knob-control .knob-face i {
+  background: var(--text-primary); top: 0; height: 10px; transform-origin: 50% 12.5px;
+}
 .strip-bank .track-channel-controls-compact > .knob-control .knob-label,
 .strip-bank .track-channel-controls-compact > .knob-control > span {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-2xs); text-align: center; color: var(--text-secondary);
@@ -129,50 +132,76 @@
 }
 .strip-bank .track-channel-controls-compact > .knob-control input.knob-value-input { width: 100%; box-sizing: border-box; }
 
-/* Fader + meter */
+/* The scale is visible through the hit area. The output has a separate dBFS law. */
 .strip-bank .track-channel-controls-compact > .channel-fader {
-  grid-column: 1; grid-row: 2; align-self: stretch; justify-self: stretch;
-  display: grid; grid-template-columns: 56px 12px; justify-content: center; align-items: stretch; gap: 8px; height: 100%; min-height: 0; min-width: 0; width: 100%;
+  grid-column: 1; grid-row: 2; align-self: stretch; justify-self: center;
+  display: grid; grid-template-columns: 42px 3px 25px 4px 13px; grid-template-rows: 21px 20px 202px;
+  gap: 0; height: 100%; min-height: 0; width: 87px; position: relative;
+  font-variant-numeric: tabular-nums;
 }
-.strip-bank .fader-control {
-  flex: 0 0 auto;
-  display: grid; grid-template-columns: 29px 27px; grid-template-rows: 20px minmax(0, 1fr);
-  height: 100%; min-height: 0; width: 56px;
-
+.strip-bank .channel-fader .fader-control {
+  grid-area: 1 / 1 / 4 / -1; width: 100%; height: 100%; min-height: 0;
+  display: grid; grid-template-columns: 42px 1fr; grid-template-rows: 21px 20px 202px;
 }
-.strip-bank .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
-.strip-bank .fader-readout-labelled {
-  display: grid; grid-template-columns: 46px 1fr; grid-template-rows: repeat(2, 10px);
-  align-items: center; justify-self: center; width: 86px; transform: translateX(10px);
-  color: var(--text-secondary); font-size: 9px; line-height: 10px; text-align: center;
+.strip-bank .fader-readout-above { grid-area: 1 / 1; min-width: 0; }
+.strip-bank .fader-readout-labelled > span {
+  position: absolute; top: 22px; left: 0; width: 42px; white-space: nowrap;
+  color: var(--text-secondary); font-size: 9px; line-height: 12px; text-align: center;
 }
-.strip-bank .fader-readout-labelled > span { grid-column: 2; white-space: nowrap; }
-.strip-bank .fader-readout-labelled > :is(.fader-value, .fader-value-input) {
-  grid-column: 1; grid-row: 1 / -1;
+.strip-bank .fader-readout-labelled > .mixer-live-gain { left: 45px; }
+.strip-bank .channel-fader :is(.fader-value, .fader-value-input, .strip-peak) {
+  display: block; width: 42px; min-width: 0; box-sizing: border-box; border-radius: 4px;
+  height: 21px; min-height: 21px; line-height: 21px; padding: 0; text-align: center;
+  font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; background: var(--surface-2);
 }
-.strip-bank .fader-readout-labelled :is(.fader-value, .fader-value-input) { width: 46px; }
-.strip-bank .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
-.strip-bank .fader-scale i.fader-tick-unity { font-weight: 700; color: var(--text-primary); }
-.strip-bank .fader-scale i.fader-tick-end { font-weight: 600; }
+.strip-bank .channel-fader .strip-peak { grid-area: 1 / 3 / 2 / -1; color: var(--tag-green-fg); font-size: 11px; }
+.strip-bank .channel-fader .fader-value:hover { background: var(--surface-0); }
+.strip-bank .fader-scale, .strip-bank .fader-travel {
+  grid-area: 3 / 1 / 4 / -1; margin: 0 0 0 -4px; width: 48px; height: 202px;
+}
+.strip-bank .fader-scale { pointer-events: none; }
+.strip-bank .channel-fader .fader-scale i, .strip-bank .strip-meter-scale i {
+  font-size: 9px; font-style: normal; line-height: 1; white-space: nowrap; color: var(--text-secondary);
+}
+.strip-bank .channel-fader .fader-scale i { right: 28px; }
+.strip-bank .fader-scale::before {
+  content: ""; position: absolute; inset: 0 11px 0 auto; width: 7px;
+  background: repeating-linear-gradient(to bottom, var(--text-secondary) 0 1px, transparent 1px 5.05px);
+  opacity: .4;
+}
 .strip-bank .fader-scale i::after {
-  content: ""; position: absolute; left: 100%; top: 50%; width: 3px; height: 1px; margin-left: 1px; background: currentColor; opacity: .6;
+  content: ""; position: absolute; left: calc(100% + 2px); top: 50%; width: 15px; height: 1px;
+  background: currentColor; opacity: .55;
 }
-.strip-bank .fader-scale i {
-  right: 3px; font-size: var(--font-2xs); line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-secondary);
+.strip-bank .channel-fader .fader-scale .fader-tick-unity { color: var(--text-primary); }
+.strip-bank .fader-travel { border: none; background: transparent; touch-action: none; cursor: ns-resize; }
+.strip-bank .fader-travel:focus-visible { outline: none; }
+.strip-bank .fader-travel:focus-visible span { outline: 2px solid var(--info); outline-offset: 1px; }
+.strip-bank .fader-travel::before {
+  content: ""; position: absolute; inset: 0 auto 0 37px; width: 3px; border-radius: 2px;
+  background: var(--text-primary);
 }
-.strip-bank .fader-travel {
-  grid-column: 2; grid-row: 2; min-width: 10px; margin: 4px 7px;
-  border: 1px solid var(--line); border-radius: var(--radius-xs); background: var(--surface-2);
-  box-shadow: inset 0 0 0 2px var(--surface-0);
+.strip-bank .fader-travel span {
+  left: 30px; width: 18px; height: 35px; box-sizing: border-box; border: 1px solid var(--fader-thumb-ring);
+  background: linear-gradient(var(--dial-cap-lo), var(--dial-cap-hi) 45%, var(--text-primary) 49% 51%, var(--dial-cap-hi) 55%, var(--dial-cap-lo));
+  box-shadow: 0 2px 3px var(--shadow-color); border-radius: 4px;
 }
-.strip-bank .fader-travel span { left: -8px; width: 24px; }
-.strip-bank .fader-value,
-.strip-bank .fader-value-input {
-  grid-column: 1 / -1; grid-row: 1; width: 100%; min-width: 0; box-sizing: border-box;
-  height: 20px; min-height: 20px; line-height: 20px; padding: 0; text-align: center;
-  font-size: var(--font-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+.strip-bank .strip-meter-scale {
+  grid-area: 3 / 3; display: flex; flex-direction: column; justify-content: space-between;
+  text-align: right; pointer-events: none;
 }
-.strip-bank .peak-meter.vertical { flex: 0 0 12px; width: 12px; height: auto; min-height: 0; align-self: stretch; margin: 24px 0 4px; }
+.strip-bank .strip-meter-scale i { line-height: 0; }
+.strip-bank .channel-fader :is(.peak-meter.vertical, .strip-meter-empty) {
+  grid-area: 3 / 5; width: 13px; height: 202px; margin: 0; padding: 0; border: 0; border-radius: 2px;
+  background: #313438; overflow: hidden;
+}
+.strip-bank .channel-fader .peak-meter.vertical i {
+  width: 6px; min-height: 0;
+  background: repeating-linear-gradient(to top, #21232677 0 1px, transparent 1px 4px),
+    linear-gradient(to bottom, #d7634b 4%, #eac65f 9% 16%, #6ec58d 28%, #387955);
+  background-size: 100% 202px; background-position: bottom;
+}
+.strip-bank .channel-fader .peak-meter-hold { background: var(--fader-meter-hold); }
 
 /* M / S */
 .strip-bank .track-channel-controls-compact > .channel-buttons {

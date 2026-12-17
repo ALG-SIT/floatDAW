@@ -196,6 +196,30 @@ describe("PluginEditorPage", () => {
     expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "set_plugin_editor_parameters").map(([,args]) => args.baseRevision)).toEqual([1,2,3,4,5,6]);
   });
 
+  it("opens the product bank sideways without mixing library settings into the factory choices", async () => {
+    const current = { ...defaultState, plugin_id: { backend: "vst3", id: "test" } };
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_plugin_editor_state") return current;
+      if (cmd === "plugin_editor_setting" && args.request.action === "list") return { presets: [
+        { preset_id: "personal", name: "Desk", source: "library" },
+        { preset_id: "factory", name: "Glass", source: "nks", bank: ["Keys", "Soft"] },
+      ] };
+      return { outcome: "committed", revision: current.revision };
+    });
+    await renderPage();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".setting-name")!.click(); });
+    const bank = container.querySelector("summary")!;
+    expect(bank.textContent).toBe("Keys / Soft");
+    await act(async () => { bank.click(); });
+    const choices = container.querySelectorAll<HTMLButtonElement>("details[open] button");
+    expect(Array.from(choices, choice => choice.textContent)).toEqual(["Glass"]);
+    await act(async () => { choices[0].click(); });
+    expect(mockInvoke).toHaveBeenCalledWith("plugin_editor_setting", {
+      instanceId: "inst-123", baseRevision: 1, request: { action: "load", preset_id: "factory" },
+    });
+    expect(container.querySelector(".setting-name")?.textContent).toContain("Glass");
+  });
+
   it.each(["au", "vst3"])("uses the scoped %s library, not the vendor's projected defaults", async backend => {
     const current = { ...defaultState, plugin_id: { backend, id: "test" } };
     mockInvoke.mockImplementation(async (cmd, args) => {
@@ -936,6 +960,24 @@ describe("PluginEditorPage", () => {
     expect(container.querySelector(".plugin-editor-param-unit")?.textContent).toBe("0–1");
     // External plugin fallback banner
     expect(container.querySelector(".plugin-editor-fallback-banner")).toBeNull();
+  });
+
+  it.each(["au", "vst3"])("requests the same %s processor and retains generic controls on fallback", async backend => {
+    let kind = "generic";
+    mockInvoke.mockImplementation(async cmd => {
+      if (cmd === "get_plugin_editor_state") return { ...defaultState, plugin_id: { backend, id: "test" } };
+      if (cmd === "open_plugin_editor") return { kind };
+      return null;
+    });
+    await renderPage();
+    const vendor = container.querySelector<HTMLButtonElement>(".vendor-editor")!;
+    await act(async () => vendor.click());
+    expect(mockInvoke).toHaveBeenCalledWith("open_plugin_editor", { instanceId: "inst-123" });
+    expect(container.querySelector(".setting-error")).not.toBeNull();
+    expect(container.querySelector(".plugin-editor-param-unit")).not.toBeNull();
+    kind = "native";
+    await act(async () => vendor.click());
+    expect(container.querySelector(".setting-error")).toBeNull();
   });
 
   it("uses honest ordinal labels only when an external provider lacks a readable parameter name", async () => {

@@ -110,7 +110,6 @@ input[type=range] { accent-color: var(--accent); }
 .song-section-form input { width: 100%; margin-top: 5px; padding: 6px; }
 .song-section-form small { font-size: var(--font-xs); color: var(--text-secondary); }
 .timeline-viewport { border: 1px solid var(--line-soft); border-radius: var(--island-radius); background: var(--surface-1); overflow: auto; }
-.arrangement-grid { grid-template-columns: 180px minmax(0,1fr); }
 .timeline-container { background: var(--surface-1) !important; }
 .track-header-ruler { height: 54px; padding: 31px 12px 0; color: var(--text-secondary); font-size: var(--font-2xs); border-color: var(--line-soft); }
 .track-header { background: var(--surface-1); border-bottom: 1px solid var(--line-soft); color: var(--text-primary); padding: 12px 10px; }
@@ -176,7 +175,7 @@ input[type=range] { accent-color: var(--accent); }
 .empty-timeline-inner { background: color-mix(in srgb, var(--surface-1) 93%, transparent); border-color: var(--line); box-shadow: 0 8px 24px var(--shadow-soft); }
 .empty-timeline-heading { color: var(--text-primary); }
 .empty-action-btn { background: var(--surface-1); border-color: var(--line); color: var(--text-primary); }
-.timeline-viewport > .empty-timeline-prompt { left: 180px; }
+
 .notice, .error { background: var(--notice-bg); border-color: var(--notice-border); color: var(--notice-fg); }
 .error { background: var(--error-bg); color: var(--error-fg); }
 .progress-indicator { color: var(--accent); }
@@ -187,8 +186,6 @@ input[type=range] { accent-color: var(--accent); }
   .editor-pane > .timeline-section { grid-template-columns: 128px minmax(0,1fr); gap: 8px; }
   .song-overview { grid-template-columns: 128px minmax(0,1fr); gap: 8px; }
   .song-map-shell > .editor-pane { padding: 0 10px; }
-  .arrangement-grid { grid-template-columns: 166px minmax(0,1fr); }
-  .timeline-viewport > .empty-timeline-prompt { left: 166px; }
 }
 @media (max-width: 760px) {
   .workspace-toolbar { min-height: 112px; }
@@ -213,8 +210,6 @@ input[type=range] { accent-color: var(--accent); }
   .song-section-form { flex: 0 0 220px; margin: 0; background: var(--surface-1); padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-lg); }
   .song-sections-empty { display: none; }
   .selection-toolbar small { display: none; }
-  .arrangement-grid { grid-template-columns: 150px minmax(0,1fr); }
-  .timeline-viewport > .empty-timeline-prompt { left: 150px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0s !important; transition-duration: 0s !important; } }
 body { min-width: 0; }
@@ -326,9 +321,9 @@ body { min-width: 0; }
 
 /* A project-wide tempo lane shares the arrangement's sample viewport. */
 .arrangement-grid.has-tempo-lane { --timeline-tempo-height: 110px; }
-.timeline-viewport .has-tempo-lane .track-header-ruler { height: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height) + 48px); padding-top: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height) + 6px); }
-.track-tempo-label { position: absolute; top: calc(var(--timeline-toolbar-height) + 48px + 8px); left: 12px; font-size: var(--font-sm); font-weight: 600; letter-spacing: normal; }
+.timeline-viewport .has-tempo-lane .track-header-ruler { height: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height) + var(--timeline-ruler-height)); padding-top: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height) + 6px); }
+.track-tempo-label { position: absolute; top: calc(var(--timeline-toolbar-height) + var(--timeline-ruler-height) + 8px); left: 12px; font-size: var(--font-sm); font-weight: 600; letter-spacing: normal; }
 .track-tempo-label small { display: block; margin-top: 8px; color: var(--text-secondary); font-size: var(--font-2xs); font-weight: 400; }
-.timeline-tempo-lane { position: sticky; top: calc(var(--timeline-toolbar-height) + 48px); z-index: 5; height: 110px; background: var(--surface-1); overflow: hidden; }
+.timeline-tempo-lane { position: sticky; top: calc(var(--timeline-toolbar-height) + var(--timeline-ruler-height)); z-index: 5; height: 110px; background: var(--surface-1); overflow: hidden; }
 .timeline-tempo-lane .tempo-lane { border: 0; border-bottom: 1px solid var(--line-soft); border-radius: 0; }
 .timeline-tempo-lane .tempo-lane-axis, .timeline-tempo-lane .tempo-lane-ruler-axis { visibility: hidden; }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
+import { STRIP_TICKS, stripDbToUnit, stripUnitToDb, dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
 import { useI18n } from "../i18n";
 
 interface Props {
@@ -15,8 +15,7 @@ interface Props {
 }
 
 const WHEEL_COMMIT_DELAY_MS = 120;
-/** Labelled scale stops, top to bottom. Spacing follows dbToUnit so no two labels collide at the compact height. */
-const STRIP_TICKS = [FADER_MAX_DB, 3, 0, -15, -30, -45, -60, -75, -85, FADER_MIN_DB] as const;
+
 const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 
 /**
@@ -43,6 +42,8 @@ const DOUBLE_CLICK_MS = 400;
 
 export default function Fader({ value, onChange, onCommit, onCancel, detailedScale, readoutPosition = "below", readoutLabel, readoutAside }: Props) {
   const { t } = useI18n();
+  const toUnit = detailedScale ? stripDbToUnit : dbToUnit;
+  const fromUnit = detailedScale ? stripUnitToDb : unitToDb;
   const gainLabel = readoutLabel ?? t("track.gain");
   const [editing, setEditing] = useState(false);
   const travelRef = useRef<HTMLDivElement | null>(null);
@@ -156,7 +157,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
     const rect = element.getBoundingClientRect();
     gesture.current = {
       scale,
-      startRaw: unitToDb(1 - (clientY - rect.top) / rect.height),
+      startRaw: 1 - (clientY - rect.top) / rect.height,
       // Absorb an uncommitted wheel preview so starting a drag right after a
       // wheel gesture does not discard it.
       startValue: wheelPendingRef.current ?? valueRef.current,
@@ -165,17 +166,21 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
   };
   const setFromPointer = (element: HTMLElement, clientY: number, fine: boolean) => {
     const rect = element.getBoundingClientRect();
-    const raw = unitToDb(1 - (clientY - rect.top) / rect.height);
+    const raw = 1 - (clientY - rect.top) / rect.height;
     if (fine || gesture.current?.scale === 1) {
       const scale = fine ? .15 : 1;
       // Rebase when Shift toggles mid-drag so the thumb does not jump.
       if (gesture.current && gesture.current.scale !== scale) gesture.current = { scale, startRaw: raw, startValue: lastSentRef.current };
       if (!gesture.current) beginFineGesture(element, clientY);
       const g = gesture.current!;
-      send(snapDb(g.startValue + (raw - g.startRaw) * g.scale, g.scale === 1 ? .7 : .15));
+      // Offset the grabbed thumb in screen space, even across changes in strip taper.
+      const db = detailedScale
+        ? fromUnit(toUnit(g.startValue) + (raw - g.startRaw) * g.scale)
+        : g.startValue + (fromUnit(raw) - fromUnit(g.startRaw)) * g.scale;
+      send(snapDb(db, g.scale === 1 ? .7 : .15));
     } else {
       gesture.current = null;
-      send(snapDb(raw, .7));
+      send(snapDb(fromUnit(raw), .7));
     }
     gestureDirtyRef.current = true;
   };
@@ -238,7 +243,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
         const escaped = editEscapedRef.current;
         editEscapedRef.current = false;
         // Escape or an empty/cleared field abandons the edit: never coerce "" to 0.
-        if (!escaped && raw !== "" && Number.isFinite(Number(raw))) {
+        if (!escaped && raw !== "" && (!detailedScale || raw !== e.target.defaultValue) && Number.isFinite(Number(raw))) {
           const next = Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, Number(raw)));
           dropWheel();
           send(next);
@@ -260,14 +265,14 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
           onCancel?.();
           setEditing(false);
         }
-      }} /> : <button type="button" className="fader-value" title={`${gainLabel}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); flushJump(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>;
+      }} /> : <button type="button" className="fader-value" title={`${gainLabel}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); flushJump(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)}{detailedScale ? <span className="sr-only"> dB</span> : " dB"}</button>;
 
   return <div className={`fader-control${readoutPosition === "above" ? " fader-readout-first" : ""}`}>
     {readoutPosition === "above" && <div className={`fader-readout-above${readoutLabel ? " fader-readout-labelled" : ""}`}>
       {readoutLabel && <span aria-hidden="true">{readoutLabel}</span>}{readout}{readoutAside}
     </div>}
     <div className="fader-scale" aria-hidden="true">
-      {(detailedScale ? STRIP_TICKS : FADER_TICKS).map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
+      {(detailedScale ? STRIP_TICKS : FADER_TICKS).map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${toUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
     </div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={gainLabel} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
@@ -320,7 +325,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
           onCommit(lastSentRef.current);
         }
       }}>
-      <span style={{ bottom: `calc(${dbToUnit(value) * 100}% - 7px)` }} />
+      <span style={{ bottom: `calc(${toUnit(value) * 100}% - ${detailedScale ? 17.5 : 7}px)` }} />
     </div>
     {readoutPosition === "below" && readout}
   </div>;

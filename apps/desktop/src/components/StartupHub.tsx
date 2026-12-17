@@ -1,6 +1,6 @@
 import { AppIcon } from "./AppIcon";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
 import SettingsModal from "./SettingsModal";
 import { applyThemePreference } from "../theme";
 import { formatMessage, useI18n } from "../i18n";
@@ -22,6 +22,8 @@ import type { LoopLibraryIndexStatus } from "./LoopLibrary";
 import { CloseButton } from "./CloseButton";
 
 export type StartupHubTab = "home" | "recent" | "templates" | "samples";
+
+const factoryTileIcon: Record<string, IconName | undefined> = { recording: "audio", beat: "tempoLane", mixing: "mix" };
 
 export interface StartupHubProps {
   startupState?: StartupState;
@@ -321,13 +323,17 @@ export function StartupHub({
           <span className="startup-hub-brand-title">Float</span>
         </div>
         <div className="startup-hub-search-bar">
-          <Icon name="search" size={16} />
           <input type="search" value={searchQuery} placeholder={t("hub.recentSearchPlaceholder")}
             aria-label={t("hub.recentSearchPlaceholder")}
             onChange={(event) => { setSearchQuery(event.target.value); setShowSamples(false); }} />
         </div>
+        <button type="button" className="startup-hub-btn startup-hub-open-btn" disabled={busy}
+          data-testid="action-open-project" aria-label={t("hub.openProject")} aria-keyshortcuts="Meta+O Control+O"
+          title={`${t("hub.openProject")} (⌘O)`} onClick={() => onChooseProject({ kind: "open" })}>
+          <Icon name="folderOpen" size={16} />
+        </button>
         <button type="button" className="startup-hub-btn startup-hub-settings-btn" onClick={openSettings}>
-          <Icon name="settings" size={16} />{t("hub.settings")}
+          {t("hub.settings")}
         </button>
       </header>
 
@@ -365,36 +371,35 @@ export function StartupHub({
           <section aria-labelledby="hub-start-title">
             <h1 className="hub-section-title" id="hub-start-title">{t("hubS.start")}</h1>
             <div className="hub-tiles">
-              <button className="hub-tile hub-tile-blank" disabled={busy} data-testid="action-new-project"
+              <button type="button" className="hub-tile" disabled={busy} data-testid="action-new-project"
+                aria-keyshortcuts="Meta+N Control+N" title={`${t("factory.empty.name")} (⌘N)`}
                 onClick={() => onChooseProject({ kind: "new" })}>
-                <span className="hub-tile-art"><Icon name="plus" size={24} /></span>
-                <strong>{t("factory.empty.name")}</strong><kbd>⌘N</kbd>
+                <span className="hub-tile-art"><Icon name="plus" size={20} /></span>
+                <strong>{t("factory.empty.name")}</strong>
               </button>
               {templateList.map((template) => {
                 const count = "tracks" in template ? template.tracks : undefined;
                 const requirements = getPluginRequirements("required_plugins" in template ? template.required_plugins : undefined);
                 const desc = getTemplateDisplayDesc(template, t);
-                return <button key={template.id} className="hub-tile" disabled={busy || !onCreateFromTemplate}
-                  title={desc || undefined} onClick={() => onCreateFromTemplate?.(template.id)}>
-                  <span className="hub-tile-art"><Icon name="template" size={22} /></span>
+                const factoryIcon = "factory_key" in template && template.factory_key ? factoryTileIcon[template.factory_key] : undefined;
+                const metadata = [count != null ? t("hubS.trackCount", { count }) : desc,
+                  "user_created" in template && template.user_created ? t("template.userBadge") : undefined,
+                  "badge" in template ? template.badge : undefined,
+                  "bpm" in template && template.bpm != null ? `${template.bpm} BPM` : undefined,
+                  requirements.externalCount > 0 ? t("template.pluginsRequired", { count: requirements.externalCount })
+                    : requirements.hasBuiltin ? t("template.builtinIncluded") : undefined,
+                ].filter(Boolean);
+                const detail = [...new Set([desc, ...metadata].filter(Boolean))].join(" · ");
+                return <button type="button" key={template.id} className="hub-tile" disabled={busy || !onCreateFromTemplate}
+                  title={detail || undefined} aria-description={detail || undefined} onClick={() => onCreateFromTemplate?.(template.id)}>
+                  <span className="hub-tile-art"><Icon name={factoryIcon || "template"} size={20} /></span>
                   <strong>{getTemplateDisplayName(template, t)}</strong>
-                  {count != null ? <small>{t("hubS.trackCount", { count })}</small> : desc && <small>{desc}</small>}
-                  {"user_created" in template && template.user_created && <small>{t("template.userBadge")}</small>}
-                  {"badge" in template && template.badge && <small>{template.badge}</small>}
-                  {"bpm" in template && template.bpm != null && <small>{template.bpm} BPM</small>}
-                  {requirements.externalCount > 0
-                    ? <small>{t("template.pluginsRequired", { count: requirements.externalCount })}</small>
-                    : requirements.hasBuiltin && <small>{t("template.builtinIncluded")}</small>}
+                  {!factoryIcon && metadata.length > 0 && <small className="hub-tile-detail" aria-hidden="true">{metadata.join(" · ")}</small>}
                 </button>;
               })}
-              <button className="hub-tile" disabled={busy} onClick={() => setShowSamples(true)}>
-                <span className="hub-tile-art"><Icon name="play" size={22} /></span>
+              <button type="button" className="hub-tile" disabled={busy} onClick={() => setShowSamples(true)}>
+                <span className="hub-tile-art"><Icon name="play" size={20} /></span>
                 <strong>{t("hub.samples")}</strong>
-              </button>
-              <button className="hub-tile" disabled={busy} data-testid="action-open-project"
-                onClick={() => onChooseProject({ kind: "open" })}>
-                <span className="hub-tile-art"><Icon name="folderOpen" size={22} /></span>
-                <strong>{t("hub.openProject")}</strong><kbd>⌘O</kbd>
               </button>
             </div>
           </section>

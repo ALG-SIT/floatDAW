@@ -82,73 +82,38 @@ const KEY_VELOCITY = 100;
 const MIN_POINTER_VELOCITY = 24;
 
 // ---------------------------------------------------------------------------
-// Key map geometry: the 88 keys of a piano, A0 to C8.
-
-const KEY_LOW = 21;
-const KEY_HIGH = 108;
+// The rail always maps the entire MIDI domain; only the playable keys page.
 const W = 720;
 const BAR_H = 34;
-const KB_H = 104;
-const BLACK_H = 64;
-/** Height of the coloured band that marks which zone answers a key. */
-const ZONE_BAND_H = 12;
+const KB_H = 108;
+const BLACK_H = 67;
+const ZONE_BAND_H = 2;
+const KEY_COUNT = 48;
+const LAST_START = 128 - KEY_COUNT;
+const MIDI_NOTES = Array.from({ length: 128 }, (_, i) => i);
+const keyCentre = (note: number) => 8 + note * (W - 16) / 127;
+const noteAtX = (x: number) => Math.round((x - 8) * 127 / (W - 16));
+const startForRoot = (root: number) => clamp(Math.floor(root / 12) * 12 - 12, 0, LAST_START);
 
-interface KeyGeometry {
-  note: number;
-  black: boolean;
-  x: number;
-  width: number;
-  centre: number;
-}
-
-const WHITE_COUNT = (() => {
-  let count = 0;
-  for (let note = KEY_LOW; note <= KEY_HIGH; note += 1) if (!isBlackKey(note)) count += 1;
-  return count;
-})();
-const WHITE_W = W / WHITE_COUNT;
-const BLACK_W = WHITE_W * 0.62;
-
-/** Every drawn key, with the rectangle it occupies in viewBox units. */
-export const KEYS: readonly KeyGeometry[] = (() => {
-  const keys: KeyGeometry[] = [];
-  let whites = 0;
-  for (let note = KEY_LOW; note <= KEY_HIGH; note += 1) {
-    if (isBlackKey(note)) {
-      // A black key straddles the boundary after the white keys below it.
-      const centre = whites * WHITE_W;
-      keys.push({ note, black: true, x: centre - BLACK_W / 2, width: BLACK_W, centre });
-    } else {
-      const x = whites * WHITE_W;
-      keys.push({ note, black: false, x, width: WHITE_W, centre: x + WHITE_W / 2 });
-      whites += 1;
-    }
-  }
-  return keys;
-})();
-
-const CENTRES = new Map(KEYS.map((key) => [key.note, key.centre]));
-
-/** Horizontal centre of one key, clamped to the drawn range for notes outside it. */
-export function keyCentre(note: number): number {
-  const clamped = clamp(Math.round(note), KEY_LOW, KEY_HIGH);
-  return CENTRES.get(clamped) ?? 0;
-}
-
-/** Key nearest a horizontal position, for dragging a zone's range or root. */
-export function noteAtX(x: number): number {
-  let best = KEYS[0];
-  for (const key of KEYS) {
-    if (Math.abs(key.centre - x) < Math.abs(best.centre - x)) best = key;
-  }
-  return best.note;
+function keyboard(start: number) {
+  // The final page starts on G♯. Leave room for its full hit target.
+  const inset = isBlackKey(start) ? 0.31 : 0;
+  const whiteWidth = W / (28 + inset);
+  let whites = inset;
+  return MIDI_NOTES.slice(start, start + KEY_COUNT).map(note => {
+    const black = isBlackKey(note);
+    const width = whiteWidth * (black ? 0.62 : 1);
+    const centre = (whites + (black ? 0 : 0.5)) * whiteWidth;
+    if (!black) whites++;
+    return { note, black, width, centre, x: centre - width / 2 };
+  }).sort((a, b) => Number(a.black) - Number(b.black));
 }
 
 /**
  * Velocity from where in a key the pointer landed: pressing deeper is harder.
  *
  * A mouse has no velocity of its own, so the key's height stands in for how
- * hard it was played. The readout under the map names the value while hovering,
+ * hard it was played. The readout above the map names the value while hovering,
  * so the mapping is visible rather than something to be discovered.
  */
 export function velocityFromKey(offsetY: number, height: number): number {
@@ -164,6 +129,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
   const { t } = useI18n();
   const [selected, setSelected] = useState(0);
   const [assignRoot, setAssignRoot] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [hovered, setHovered] = useState<{ note: number; velocity: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const held = useRef<Set<number>>(new Set());
@@ -187,7 +153,8 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
     [mediaSlots, ctl],
   );
   const loaded = zones.some((zone) => zone.hasSample);
-  const owners = useMemo(() => KEYS.map((key) => samplerZoneForNote(zones, key.note)), [zones]);
+  const [start, setStart] = useState(() => startForRoot(zones[0].rootNote));
+  const keys = useMemo(() => keyboard(start), [start]);
 
   const release = useCallback(
     (note: number) => {
@@ -210,6 +177,12 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
     for (const note of [...held.current]) release(note);
   }, [release]);
   useEffect(() => releaseAll, [releaseAll]);
+
+  const showRange = (first: number) => {
+    releaseAll();
+    setHovered(null);
+    setStart(first);
+  };
 
   const playKey = (note: number, velocity: number) => {
     // Playing a key selects whichever zone answered it, so the controls below
@@ -241,6 +214,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
     // A starter instrument always lands in the first zone, so that is the one
     // whose controls should be in front of the person afterwards.
     setSelected(0);
+    setAssignRoot(false);
   });
 
   // ---------------------------------------------------------------------------
@@ -249,13 +223,22 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
   const low = Math.round(zoneParam(selected, "low_note"));
   const high = Math.round(zoneParam(selected, "high_note"));
   const root = Math.round(zoneParam(selected, "root_note"));
+  // Follow root edits and preset changes, but leave manual paging and audition alone.
+  const previousZone = useRef({ selected, root });
+  useEffect(() => {
+    const before = previousZone.current;
+    previousZone.current = { selected, root };
+    if (before.selected !== selected || before.root === root || (root >= start && root < start + KEY_COUNT)) return;
+    releaseAll();
+    setHovered(null);
+    setStart(startForRoot(root));
+  }, [selected, root, start, releaseAll]);
   const prefix = samplerZoneId(selected);
   const colour = ZONE_COLORS[selected % ZONE_COLORS.length];
 
   const rangeValues = (handle: Handle, note: number): ParamValues => {
     const target = clamp(note, 0, 127);
-    // The handles cannot cross: dragging one past the other pushes it instead,
-    // so a zone can never be left with an empty range.
+    // Stop each range handle at its opposite so the zone never becomes empty.
     if (handle === "low") return { [`${prefix}_low_note`]: Math.min(target, high) };
     if (handle === "high") return { [`${prefix}_high_note`]: Math.max(target, low) };
     return { [`${prefix}_root_note`]: target };
@@ -265,8 +248,9 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
     start: (point) => {
       const distance = (note: number) => Math.abs(keyCentre(note) - point.x);
       let handle: Handle = "root";
-      if (distance(low) < distance(root) && distance(low) <= distance(high)) handle = "low";
-      else if (distance(high) < distance(root)) handle = "high";
+      // The rail moves the root except on the two range end handles.
+      if (distance(low) <= 10 && distance(low) < distance(root) && distance(low) <= distance(high)) handle = "low";
+      else if (distance(high) <= 10 && distance(high) < distance(root)) handle = "high";
       return handle;
     },
     move: (handle, { point }) => rangeValues(handle, noteAtX(point.x)),
@@ -303,28 +287,34 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
   return (
     <div className="device-layout device-sampler">
       <div className="device-stage">
-        <DeviceScreen
-          label={t("device.sampler.map")}
-          hint={t("device.sampler.mapHint")}
-          footer={<span className="device-readout-chip">{readout}</span>}
-        >
+        <DeviceScreen label={t("device.sampler.map")}>
+          <div className="sampler-toolbar">
+            <span title={readout}>
+              {hovered ? readout : <>{t("sampler.zone", { zone: selected + 1 })}　<b>{t("sampler.root")} {noteName(root)}</b></>}
+            </span>
+            <button type="button" className="sampler-root-mode" aria-pressed={assignRoot}
+              disabled={!ctl.spec(`${prefix}_root_note`)} onClick={() => setAssignRoot(!assignRoot)}>
+              {t(assignRoot ? "sampler.chooseKey" : "sampler.setRoot")}
+            </button>
+            <button type="button" className="sampler-octave" aria-label={t("sampler.down")} disabled={!start}
+              onClick={() => showRange(Math.floor((start - 1) / 12) * 12)}>‹</button>
+            {noteName(start)} – {noteName(start + KEY_COUNT - 1)}
+            <button type="button" className="sampler-octave" aria-label={t("sampler.up")} disabled={start === LAST_START}
+              onClick={() => showRange(Math.min(start + 12, LAST_START))}>›</button>
+          </div>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${W} ${BAR_H}`} className="device-svg sampler-range" data-testid="sampler-range" {...drag}>
-            {zones.map((zone, index) =>
-              zone.hasSample && index !== selected ? (
-                <line
-                  key={index}
-                  x1={keyCentre(zone.lowNote)}
-                  x2={keyCentre(zone.highNote)}
-                  y1={BAR_H - 6}
-                  y2={BAR_H - 6}
-                  className="sampler-range-other"
-                  stroke={ZONE_COLORS[index % ZONE_COLORS.length]}
-                />
-              ) : null,
-            )}
+            <title>{t("device.sampler.mapHint")} {readout}</title>
+            <rect y={5} width={W} height={22} fill="#53555a" />
+            {zones.map((zone, index) => zone.hasSample && index !== selected && (
+              <g key={index} opacity={0.55}>
+                <line x1={keyCentre(zone.lowNote)} x2={keyCentre(zone.highNote)} y1={25} y2={25}
+                  stroke={ZONE_COLORS[index]} />
+                <rect x={keyCentre(zone.rootNote) - 4} y={6} width={8} height={20} fill={ZONE_COLORS[index]} />
+              </g>
+            ))}
             <line
-              x1={low < KEY_LOW ? 0 : keyCentre(low)}
-              x2={high > KEY_HIGH ? W : keyCentre(high)}
+              x1={keyCentre(low)}
+              x2={keyCentre(high)}
               y1={16}
               y2={16}
               className="sampler-range-bar"
@@ -334,7 +324,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               [
                 { id: "low" as Handle, note: low, keys: lowKeys, shape: "circle" },
                 { id: "high" as Handle, note: high, keys: highKeys, shape: "circle" },
-                { id: "root" as Handle, note: root, keys: rootKeys, shape: "diamond" },
+                { id: "root" as Handle, note: root, keys: rootKeys, shape: "marker" },
               ]
             ).map((handle) => (
               <g
@@ -344,20 +334,17 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
                 className="device-handle"
                 data-handle={handle.id}
                 aria-label={handleLabel(handle.id, handle.note)}
+                aria-valuemin={0}
+                aria-valuemax={127}
+                aria-valuenow={handle.note}
                 aria-valuetext={noteName(handle.note)}
                 {...handle.keys}
               >
-                {handle.shape === "diamond" ? (
-                  <rect
-                    x={keyCentre(handle.note) - 6}
-                    y={10}
-                    width={12}
-                    height={12}
-                    transform={`rotate(45 ${keyCentre(handle.note)} 16)`}
-                    className="device-handle-dot"
-                  />
+                {handle.shape === "marker" ? (
+                  <rect x={keyCentre(handle.note) - 4} y={6} width={8} height={20}
+                    className="device-handle-dot" style={{ fill: colour }} />
                 ) : (
-                  <circle cx={keyCentre(handle.note)} cy={16} r={7} className="device-handle-dot" />
+                  <circle cx={keyCentre(handle.note)} cy={16} r={5} className="device-handle-dot" />
                 )}
               </g>
             ))}
@@ -372,12 +359,14 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               releaseAll();
             }}
           >
-            {KEYS.map((key, index) => {
-              const owner = owners[index];
+            <title>{t("sampler.hint")}</title>
+            {keys.map((key) => {
+              const owner = samplerZoneForNote(zones, key.note);
               const height = key.black ? BLACK_H : KB_H;
               return (
                 <g key={key.note} className={key.black ? "sampler-key black" : "sampler-key white"}>
-                  <rect x={key.x} y={0} width={key.width} height={height} rx={2} className="sampler-key-face" />
+                  <rect x={key.x} y={0} width={key.width} height={height} rx={2} className="sampler-key-face"
+                    style={root === key.note ? { fill: colour } : undefined} />
                   {owner !== null && (
                     // A band along the foot of the key rather than a wash over
                     // it: coverage has to be legible without the keyboard
@@ -392,8 +381,9 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
                       opacity={owner === selected ? 1 : 0.45}
                     />
                   )}
-                  {owner !== null && zones[owner].rootNote === key.note && (
-                    <circle cx={key.centre} cy={height - ZONE_BAND_H - 7} r={4} className="sampler-key-root" fill={ZONE_COLORS[owner % ZONE_COLORS.length]} />
+                  {(key.note % 12 === 0 || root === key.note) && (
+                    <text x={key.centre} y={height - 11} textAnchor="middle" fontSize={8}
+                      fill={root === key.note ? "white" : "#444"}>{noteName(key.note)}</text>
                   )}
                   <rect
                     x={key.x}
@@ -402,6 +392,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
                     height={height}
                     className="sampler-key-hit"
                     data-key={key.note}
+                    aria-label={noteName(key.note)}
                     onPointerDown={(event) => {
                       const rect = event.currentTarget.getBoundingClientRect();
                       if (event.button !== 0) return;
@@ -425,12 +416,12 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               );
             })}
           </svg>
-          {!loaded && <p className="sampler-empty">{t("sampler.emptyInstrument")}</p>}
         </DeviceScreen>
       </div>
 
       <div className="sampler-deck"><div className="sampler-deck-content">
       <div className={`sampler-factory ${loaded ? "" : "inviting"}`}>
+        {!loaded && <span className="sampler-empty">{t("sampler.emptyInstrument")}</span>}
         <span className="device-sample-label">{t("sampler.factory")}</span>
         {FACTORY_INSTRUMENTS.map((instrument) => (
           <button
@@ -458,7 +449,11 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               aria-pressed={zone === selected}
               className={`device-pad sampler-zone ${zone === selected ? "active" : ""}`}
               style={{ ["--zone-color" as string]: ZONE_COLORS[zone % ZONE_COLORS.length] }}
-              onClick={() => setSelected(zone)}
+              title={sample?.name}
+              onClick={() => {
+                setSelected(zone);
+                showRange(startForRoot(zones[zone].rootNote));
+              }}
             >
               <span className="device-pad-name">{t("sampler.zone", { zone: zone + 1 })}</span>
               <span className="device-pad-meta">
@@ -469,21 +464,19 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
         })}
       </div>
 
-      <p className="device-pad-hint">{t("sampler.hint")}</p>
-
       <div className="device-sample-strip">
         <span className="device-sample-label">{t("sampler.zoneSource", { zone: selected + 1 })}</span>
         <span className="device-sample-name" data-testid="sampler-sample-name">
           {selectedSample ? selectedSample.name : t("sampler.zoneEmpty")}
         </span>
-        <button
-          type="button"
-          className="sampler-root-mode"
-          aria-pressed={assignRoot}
-          onClick={() => setAssignRoot(!assignRoot)}
-        >
-          {t("sampler.root")} · {noteName(root)}
-        </button>
+        <label>{t("sampler.root")} <select value={root} disabled={!ctl.spec(`${prefix}_root_note`)}
+          onChange={event => {
+            const note = Number(event.target.value);
+            setAssignRoot(false);
+            void ctl.commit(rangeValues("root", note));
+          }}>
+          {MIDI_NOTES.map(note => <option key={note} value={note}>{noteName(note)}</option>)}
+        </select></label>
         <button type="button" disabled={!selectedSample} onPointerDown={() => playKey(root, KEY_VELOCITY)} onPointerUp={() => release(root)} onPointerLeave={() => release(root)}>
           {t("sampler.audition")}
         </button>
@@ -493,26 +486,26 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
         <button type="button" onClick={clearSample} disabled={busy || !selectedSample}>{t("sampler.clearSample")}</button>
       </div>
 
-      <div className="device-controls-row">
-        <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id={`${prefix}_root_note`} label={t("sampler.root")} format={noteName} step={1} fallback={ZONE_DEFAULTS.root_note} />
-          <DeviceKnob ctl={ctl} id={`${prefix}_tune`} label={t("device.tune")} format={formatSemitones} centerSnap step={0.1} />
-          <DeviceKnob ctl={ctl} id={`${prefix}_gain_db`} label={t("device.gain")} format={(v) => formatDb(v)} step={0.1} />
-          <DeviceKnob ctl={ctl} id={`${prefix}_pan`} label={t("device.pan")} format={formatPan} entry={PAN_ENTRY} centerSnap step={0.01} />
+      <div className="device-controls-row sampler-main">
+        <DeviceKnob ctl={ctl} id={`${prefix}_tune`} label={t("device.tune")} format={formatSemitones} centerSnap step={0.1} />
+        <DeviceKnob ctl={ctl} id={`${prefix}_gain_db`} label={t("device.gain")} format={(v) => formatDb(v)} step={0.1} />
+        <DeviceKnob ctl={ctl} id={`${prefix}_pan`} label={t("device.pan")} format={formatPan} entry={PAN_ENTRY} centerSnap step={0.01} />
+        <DeviceKnob ctl={ctl} id="attack_ms" label={t("device.attack")} format={formatMs} logarithmic fallback={DEFAULTS.attack_ms} />
+        <DeviceKnob ctl={ctl} id="decay_ms" label={t("device.decay")} format={formatMs} logarithmic fallback={DEFAULTS.decay_ms} />
+        <DeviceKnob ctl={ctl} id="sustain" label={t("device.sustain")} format={formatPercent} step={0.01} fallback={DEFAULTS.sustain} />
+        <DeviceKnob ctl={ctl} id="release_ms" label={t("device.release")} format={formatMs} logarithmic fallback={DEFAULTS.release_ms} />
+        <DeviceKnob ctl={ctl} id="gain_db" label={t("device.output")} format={(v) => formatDb(v)} step={0.1} fallback={DEFAULTS.gain_db} />
+      </div>
+      <div className="sampler-more">
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {t("sampler.loop")} · {t("device.cutoff")} · {t("device.resonance")} · {t("device.velocity")}
+        </button>
+        {expanded && <div className="device-controls-row">
           <DeviceSwitch ctl={ctl} id={`${prefix}_loop`} label={t("sampler.loop")} />
-        </div>
-        <div className="device-knob-group">
-          <DeviceKnob ctl={ctl} id="attack_ms" label={t("device.attack")} format={formatMs} logarithmic fallback={DEFAULTS.attack_ms} size="small" />
-          <DeviceKnob ctl={ctl} id="decay_ms" label={t("device.decay")} format={formatMs} logarithmic fallback={DEFAULTS.decay_ms} size="small" />
-          <DeviceKnob ctl={ctl} id="sustain" label={t("device.sustain")} format={formatPercent} step={0.01} fallback={DEFAULTS.sustain} size="small" />
-          <DeviceKnob ctl={ctl} id="release_ms" label={t("device.release")} format={formatMs} logarithmic fallback={DEFAULTS.release_ms} size="small" />
-        </div>
-        <div className="device-knob-group">
           <DeviceKnob ctl={ctl} id="filter_cutoff_hz" label={t("device.cutoff")} format={formatHz} logarithmic step={1} fallback={DEFAULTS.filter_cutoff_hz} size="small" />
           <DeviceKnob ctl={ctl} id="filter_resonance" label={t("device.resonance")} format={formatPercent} step={0.01} fallback={DEFAULTS.filter_resonance} size="small" />
           <DeviceKnob ctl={ctl} id="velocity_sensitivity" label={t("device.velocity")} format={formatPercent} step={0.01} fallback={DEFAULTS.velocity_sensitivity} size="small" />
-          <DeviceKnob ctl={ctl} id="gain_db" label={t("device.output")} format={(v) => formatDb(v)} size="large" step={0.1} fallback={DEFAULTS.gain_db} />
-        </div>
+        </div>}
       </div>
       </div></div>
     </div>

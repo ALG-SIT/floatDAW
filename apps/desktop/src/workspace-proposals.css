@@ -7,6 +7,7 @@
   padding-block: 5px;
 }
 .workspace-toolbar .topbar > div { grid-area: brand; }
+.song-map-shell .workspace-toolbar:has(.transport-meter-trigger) { padding-block: 1px; }
 .workspace-toolbar > .transport { grid-area: transport; justify-self: center; margin: 0; gap: 8px; }
 .workspace-toolbar > .toolbar-actions { grid-area: actions; justify-self: end; display: flex; align-items: center; gap: 8px; }
 .workspace-toolbar .topbar-actions { margin: 0; }

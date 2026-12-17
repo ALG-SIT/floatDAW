@@ -10,6 +10,11 @@
   background: var(--surface-1);
 }
 .settings-modal-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); height: 100%; }
+.settings-dialog.settings-modal-shell.settings-roomy {
+  /* Keep the full settings navigation and reserve 786px for the approved content. */
+  width: min(1042px, calc(100vw - 32px));
+}
+.settings-roomy .settings-content { padding-inline: 22px; }
 .settings-sidebar { padding: 14px 10px; overflow: auto; background: var(--surface-2); border-inline-end: 1px solid var(--line-soft); }
 .settings-sidebar #settings-dialog-title { margin: 0; padding: 0 8px 12px; font-size: 15px; font-weight: 800; border: none; }
 .settings-search { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface-1); color: var(--text-secondary); box-sizing: border-box; }
@@ -47,7 +52,7 @@
 .settings-content .export-field select, .settings-content .export-field input:not([type="checkbox"]):not([type="range"]) { min-width: 0; max-width: 100%; box-sizing: border-box; }
 @media (max-width: 640px) {
   .settings-modal-layout { grid-template-columns: minmax(136px, 30%) minmax(0, 1fr); }
-  .settings-content { padding: 12px; }
+  .settings-content, .settings-roomy .settings-content { padding: 12px; }
   .settings-row { flex-wrap: wrap; gap: 6px; }
   .settings-row-copy { min-width: min(108px, 100%); }
   .settings-row-control { max-width: 100%; margin-inline-start: auto; }

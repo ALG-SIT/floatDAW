@@ -30,25 +30,46 @@
 .device-frame .device-pad { min-height: 38px; }
 .device-frame .sampler-factory { padding-block: 4px; gap: 4px; }
 .device-frame .sampler-factory-hint { display: none; }
-/* The range and keys share a pitch axis, not equal shares of leftover height.
-   Scroll the controls independently when the window cannot fit both. */
-.device-frame .device-sampler > .device-stage { flex: 1 0 196px; overflow-x: auto; }
-.device-frame .device-sampler .device-screen { min-width: 560px; }
-.device-frame .device-sampler .sampler-range { flex: none; height: 34px; }
+/* Keep the full-range rail and four-octave keyboard above a scrollable deck. */
+.device-frame-content:has(.device-sampler) { padding: 14px; }
+.device-frame .device-sampler { gap: 10px; }
+.device-frame .device-sampler > .device-stage { flex: 0 0 174px; }
+.device-frame .device-sampler .device-screen { padding: 5px; background: #22252a; border-radius: 10px; }
+.sampler-toolbar { display: flex; align-items: center; gap: 7px; height: 29px; flex: none; color: #fbfaf8; font-size: 13px; }
+.sampler-toolbar span { flex: 1; padding-left: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sampler-toolbar button { color: inherit; background: #393c41; border: 1px solid #55585d; border-radius: 6px; height: 28px; min-width: 22px; cursor: pointer; font-size: 12px; }
+.sampler-toolbar button:hover:enabled { background: #505358; }
+.sampler-toolbar button:disabled { opacity: .45; cursor: default; }
+.sampler-toolbar .sampler-root-mode[aria-pressed="true"] { background: var(--accent); color: var(--surface-0); }
+.device-frame .device-sampler .sampler-range { flex: none; height: 25px; }
 .device-frame .device-sampler .sampler-keys { flex: 1 0 80px; }
-.device-frame .device-sampler .sampler-deck { flex: 0 1 auto; min-height: 0; overflow: auto; }
-.device-frame .sampler-factory button { padding: 3px 5px; }
-.device-frame .sampler-deck-content { gap: 5px; }
-.device-frame .sampler-deck :is(.device-pad-row, .device-sample-strip) { padding: 4px 6px; }
-.device-frame .sampler-deck .device-controls-row { padding: 4px; gap: 4px; }
-.device-frame .sampler-deck .device-knob-group { padding-inline: 4px; gap: 2px; }
-.device-frame .sampler-deck .device-knob { min-width: 43px; }
-.device-frame .sampler-deck .device-knob-label { font-size: 10.5px; }
-.device-frame .sampler-deck .device-switch { padding-inline: 5px; }
-.device-frame .sampler-root-mode[aria-pressed="true"] { background: var(--accent); color: var(--surface-0); }
-@media (max-height: 390px) {
-  .device-frame .device-sampler > .device-stage { flex-basis: 120px; }
-  .device-frame .device-sampler :is(.sampler-empty, .device-screen-caption) { display: none; }
+.device-frame .device-sampler .sampler-deck { flex: 1; min-height: 0; overflow: auto; }
+.device-frame .sampler-factory button { padding: 2px 5px; min-height: 26px; }
+.device-frame .sampler-factory:not(.inviting) { order: 1; }
+.device-frame .sampler-deck-content:has(.inviting) { gap: 6px; }
+.device-frame .sampler-deck-content:has(.inviting) .sampler-main { min-height: 96px; padding-block: 6px; }
+.device-frame .sampler-deck-content { gap: 4px; min-width: 620px; }
+.device-frame .sampler-deck-content:not(:has(.inviting)) :is(.sampler-zones, .device-sample-strip) { margin-bottom: 6px; }
+.device-frame .sampler-deck .sampler-zones { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 5px; padding: 0; background: none; border: 0; }
+.device-frame .sampler-zones .device-pad { min-width: 0; height: 55px; align-content: center; gap: 4px; padding: 6px; }
+.device-frame .sampler-zones .device-pad-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-frame .sampler-deck .device-sample-strip { min-height: 55px; padding: 6px 12px; }
+.device-sampler .device-sample-strip label { font-size: var(--font-xs); color: var(--text-secondary); }
+.device-sampler .device-sample-strip select { min-width: 76px; height: 31px; margin-left: 6px; font-size: 13px; }
+.device-frame .sampler-deck .device-controls-row { align-items: center; padding: 10px; gap: 4px; }
+.device-frame .sampler-deck .sampler-main { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); min-height: 112px; }
+.device-frame .sampler-deck .device-knob { min-width: 0; gap: 6px; }
+.device-frame .sampler-deck .knob-control .knob-body { width: 34px; height: 34px; }
+.sampler-more > button { display: block; cursor: pointer; font-size: var(--font-xs); color: var(--text-secondary); background: none; padding: 0; border: none; line-height: 18px; min-height: 18px; }
+.sampler-more > button::before { content: "›"; display: inline-block; margin-inline: 4px; }
+.sampler-more > button[aria-expanded=true]::before { transform: rotate(90deg); }
+.sampler-more > button:hover { color: var(--text-primary); }
+@media (max-width: 540px) {
+  .sampler-toolbar { font-size: 11px; gap: 3px; }
+  .sampler-toolbar button { padding-inline: 4px; font-size: 11px; }
+}
+@media (max-height: 440px) {
+  .device-frame .device-sampler > .device-stage { flex-basis: 146px; }
 }
 .device-frame .preamp-stages { flex: 1; }
 .device-frame .preamp-section { align-content: center; gap: 12px; }
@@ -138,24 +159,6 @@
   .device-frame .synth-waveforms button { min-width: 0; padding: 2px 4px; }
   .device-frame .preamp-header, .device-frame .preamp-clean-hint { display: none; }
   .device-frame .preamp-section { min-height: 0; }
-  .device-frame .sampler-deck { overflow: auto hidden; }
-  .device-frame .sampler-deck-content { min-width: 720px; gap: 4px; }
-  .device-frame .sampler-deck .device-pad-hint { display: none; }
-  .device-frame .sampler-deck .device-controls-row { overflow: visible; }
-  .device-frame .sampler-deck :is(.device-pad-row, .device-sample-strip) { padding: 3px 6px; }
-  .device-frame .sampler-deck .device-pad { min-height: 30px; padding-block: 2px; }
-  .device-frame .sampler-deck .device-controls-row { padding: 3px; }
-  .device-frame .sampler-deck .device-knob .knob-body { width: 27px; height: 27px; }
-  .device-frame .sampler-deck .device-knob-group { padding-bottom: 1px; }
-  .device-frame .device-sampler .sampler-empty { display: none; }
-}
-
-@media (max-width: 620px) and (max-height: 440px) {
-  .device-frame .sampler-deck-content { min-width: 780px; }
-  .device-frame .sampler-deck :is(.sampler-factory, .sampler-zones, .device-sample-strip) { flex-wrap: nowrap; }
-  .device-frame .sampler-deck .sampler-factory button { white-space: nowrap; flex: none; padding: 2px 6px; }
-  .device-frame .sampler-deck .sampler-zones .device-pad { flex: 1 1 0; min-width: 0; }
-  .device-frame .sampler-deck .sampler-zones .device-pad-name { white-space: nowrap; }
   .device-frame .synth-stage .device-screen-caption { display: none; }
   .device-frame .preamp-section .preamp-scale { padding: 0; }
   .device-frame .preamp-section { gap: 3px; }

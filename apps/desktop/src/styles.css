@@ -198,15 +198,17 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .timeline-context-menu { position:absolute; z-index:8; display:grid; min-width:145px; border:1px solid var(--line); border-radius:var(--radius-xs); padding:4px; background:var(--surface-1); box-shadow:0 8px 24px var(--shadow-color); }
 .timeline-context-menu button { border:0; border-radius:var(--radius-xs); padding:5px 8px; text-align:left; background:transparent; font-size:var(--font-2xs); }
 .timeline-context-menu button:hover:not(:disabled) { background:var(--surface-2); }
-.arrangement-grid { display:grid; grid-template-columns:200px minmax(0,1fr); min-width:720px; }
-.track-headers { position:relative; z-index:3; border-right:1px solid var(--line); background:var(--surface-1); }
-.track-header-ruler { position:sticky; top:0; z-index:4; height:48px; padding:30px 8px 6px; border-bottom:1px solid var(--line); color:var(--text-secondary); background:var(--surface-1); font-size:var(--font-2xs); letter-spacing:.12em; }
+.timeline-viewport { --track-header-width:135px; }
+.arrangement-grid { display:grid; grid-template-columns:var(--track-header-width) minmax(0,1fr); min-width:720px; }
+.track-headers { position:relative; z-index:3; background:var(--surface-1); }
+.track-headers > :is(.track-header, .track-header-ruler, .add-track-row) { border-right:1px solid var(--line); }
+.track-header-ruler { position:sticky; top:0; z-index:4; padding:30px 8px 6px; border-bottom:1px solid var(--line); color:var(--text-secondary); background:var(--surface-1); font-size:var(--font-2xs); letter-spacing:.12em; }
 /* −1px: exclude the timeline toolbar bottom border, so both rows centre on the same line. */
 .track-ruler-controls { position:absolute; inset:0 8px auto; height:calc(var(--timeline-toolbar-height) - 1px); display:flex; align-items:center; gap:6px; }
 .track-lane-toggles { display:flex; gap:3px; margin-left:auto; letter-spacing:normal; }
 .track-lane-toggles button { display:grid; place-items:center; width:20px; height:20px; min-height:0; padding:0; border:1px solid var(--line); border-radius:4px; background:transparent; color:var(--text-secondary); font-size:11px; }
 .track-lane-toggles button.active { border-color:var(--success); background:var(--surface-2); color:var(--text-primary); }
-.timeline-viewport .track-header-ruler { height:calc(var(--timeline-toolbar-height) + 48px); }
+.timeline-viewport .track-header-ruler { height:calc(var(--timeline-toolbar-height) + var(--timeline-ruler-height)); }
 .timeline-sticky-ruler { background:var(--surface-1); }
 .track-header { position:relative; height:96px; overflow:visible; border-bottom:1px solid var(--line); border-left:4px solid; padding:4px 6px; background:var(--surface-1); display:flex; flex-direction:column; gap:4px; }
 .track-header.selected,.channel-strip.selected { background:var(--surface-2); box-shadow:inset 0 0 0 1px var(--shadow-color); }
@@ -234,9 +236,9 @@ kbd { border: 1px solid var(--line); border-radius: var(--radius-xs); padding: 1
 .track-headers .track-header-title input { flex:1; text-align:left; }
 .track-headers .track-header-title small { flex:none; }
 .track-header[data-group-member] .track-header-title { padding-left:10px; }
-.track-headers .track-header-title:has(.track-group-toggle) { flex-basis:24px; height:24px; min-height:24px; max-height:24px; cursor:pointer; }
+.track-headers .track-header-title:has(.track-group-toggle) { cursor:pointer; }
 .track-headers .track-header-title:has(.track-group-toggle) > strong { flex:0 1 auto; cursor:default; }
-.track-headers .track-header-title .track-group-toggle { display:grid; place-items:center; flex:0 0 24px; width:24px; height:24px; min-height:24px; padding:0; border:0; border-radius:6px; background:color-mix(in srgb, var(--text-primary) 10%, transparent); }
+.track-headers .track-header-title .track-group-toggle { display:grid; place-items:center; flex:0 0 18px; width:18px; height:18px; min-height:18px; padding:0; border:0; border-radius:4px; background:color-mix(in srgb, var(--text-primary) 10%, transparent); }
 .track-headers .track-header-title .track-group-toggle:hover:not(:disabled) { background:color-mix(in srgb, var(--text-primary) 18%, transparent); }
 .track-group-toggle[aria-expanded="false"] svg { transform:rotate(-90deg); }
 /* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */
@@ -2934,7 +2936,7 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .session-notices span { white-space: pre-wrap; }
 
 /* Anchor empty-project actions to the visible viewport, even with a tall mixer. */
-.timeline-viewport > .empty-timeline-prompt { left: 200px; }
+.timeline-viewport > .empty-timeline-prompt { left: var(--track-header-width); }
 .empty-timeline-inner { box-sizing: border-box; max-width: calc(100% - 24px); }
 .empty-timeline-inner > * { flex-shrink: 0; }
 

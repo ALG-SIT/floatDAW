@@ -38,6 +38,37 @@ const layoutTracks = [
 ];
 
 for (const theme of ["dark", "light"] as const) {
+  test(`shared strip shows independent gain and peak scales (${theme})`, async ({ page }, testInfo) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await installTauriFixture(page, { tracks: layoutTracks });
+    await page.addInitScript(() => {
+      const ipc = window.__TAURI_INTERNALS__!;
+      const invoke = ipc.invoke;
+      ipc.invoke = async (command, args = {}) => command === "query_track_meters"
+        ? [{ track_id: "zero", peak_l: 0.5, peak_r: 0.125 }] : invoke(command, args);
+    });
+    await page.goto("/");
+    await page.locator("#bottom-tab-mixer").click();
+    const card = page.locator(".mixer-strips .channel-strip").first();
+    await card.locator(".fader-travel").focus();
+    await page.keyboard.down("ArrowDown");
+    await expect(card.locator(".fader-value")).toHaveText("-0.5 dB");
+    await expect(card.locator(".strip-peak")).toHaveText("-6.0");
+    await expect(card.locator(".strip-meter-scale i")).toHaveText(["0", "3", "6", "9", "12", "15", "18", "21", "24", "30", "35", "40", "50", "60"]);
+    await card.locator(".knob-body").evaluate(el => {
+      const bank = el.closest(".mixer-strips")!;
+      bank.scrollTop += el.getBoundingClientRect().top - bank.querySelector(".strip-header")!.getBoundingClientRect().bottom - 6;
+    });
+    const geometry = await card.evaluate(el => Object.fromEntries([
+      ".knob-body", ".fader-value", ".strip-peak", ".fader-travel", ".fader-travel span", ".peak-meter.vertical",
+    ].map(selector => [selector, el.querySelector(selector)!.getBoundingClientRect().toJSON()])));
+    await writeFile(testInfo.outputPath(`strip-${theme}.json`), JSON.stringify(geometry, null, 2));
+    expect(geometry[".strip-peak"].y).toBe(geometry[".fader-value"].y);
+    expect(geometry[".fader-travel"].y).toBe(geometry[".peak-meter.vertical"].y);
+    await page.screenshot({ path: testInfo.outputPath(`strip-${theme}.png`) });
+    await page.keyboard.up("ArrowDown");
+  });
+
   test(`narrow Mixer keeps names and color lines with their columns (${theme})`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 1024, height: 664 });
     await page.emulateMedia({ colorScheme: theme });
@@ -238,7 +269,8 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
     const [faderBox, meterBox] = await Promise.all([fader.boundingBox(), meter.boundingBox()]);
     expect(faderBox).not.toBeNull();
     expect(meterBox).not.toBeNull();
-    expect(faderBox!.height).toBeGreaterThanOrEqual(190);
+    expect(faderBox).toMatchObject({ width: 48, height: 202 });
+    expect(meterBox).toMatchObject({ width: 13, height: 202 });
     // Usability is checked below by scrolling and operating both travel endpoints.
     expect(Math.abs((faderBox!.y + faderBox!.height) - (meterBox!.y + meterBox!.height))).toBeLessThan(2);
   }
@@ -253,9 +285,14 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
   const containerBox = (await strips.boundingBox())!;
   expect((await firstStrip.locator(".strip-header").boundingBox())!.y).toBeCloseTo(containerBox.y, 0);
   expect(travelBox.y).toBeGreaterThanOrEqual(containerBox.y);
-  expect(travelBox.y + travelBox.height).toBeLessThanOrEqual(containerBox.y + containerBox.height);
   const x = travelBox.x + travelBox.width / 2;
-  for (const [y, bound] of [[travelBox.y + 1, "max"], [travelBox.y + travelBox.height - 2, "min"]] as const) {
+  for (const bound of ["max", "min"]) {
+    // A 280px dock has only 200px below its sticky header. Scroll to each end.
+    if (bound === "min") await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    const box = (await travel.boundingBox())!;
+    const y = bound === "max" ? box.y + 1 : box.y + box.height - 2;
+    expect(y).toBeGreaterThanOrEqual((await firstStrip.locator(".strip-header").boundingBox())!.y);
+    expect(y).toBeLessThan(containerBox.y + containerBox.height);
     expect(await page.evaluate(([px, py]) => !!document.elementFromPoint(px, py)?.closest(".fader-travel"), [x, y])).toBe(true);
     await page.mouse.click(x, y);
     await expect.poll(async () => {
@@ -289,9 +326,9 @@ test("Inspector keeps identity above the inserts and separates the fader from it
   const panBody = (await strip.locator(".track-channel-controls-compact > .knob-control .knob-body").boundingBox())!;
   const pan = strip.locator(".track-channel-controls-compact > .knob-control input.knob");
   const panHit = (await pan.boundingBox())!;
-  expect(panBody.width).toBe(36);
-  expect(panBody.height).toBe(36);
-  expect(panHit).toMatchObject({ x: panBody.x, y: panBody.y, width: 36, height: 36 });
+  expect(panBody.width).toBe(34);
+  expect(panBody.height).toBe(34);
+  expect(panHit).toMatchObject({ x: panBody.x, y: panBody.y, width: 34, height: 34 });
   const edge = { x: panBody.x + panBody.width - 2, y: panBody.y + panBody.height / 2 };
   expect(await pan.evaluate((input, { x, y }) => [
     document.elementFromPoint(x, y) === input,
@@ -300,7 +337,7 @@ test("Inspector keeps identity above the inserts and separates the fader from it
   await page.mouse.move(edge.x, edge.y);
   await page.mouse.down();
   await page.mouse.move(edge.x, edge.y - 24);
-  await expect(pan).toHaveAttribute("aria-valuetext", "R30");
+  await expect(pan).toHaveAttribute("aria-valuetext", "R19");
   await page.mouse.up();
   await expect(strip.locator(".knob-value")).toBeVisible();
   const channelButtons = await strip.locator(".channel-buttons > button").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
@@ -324,7 +361,7 @@ test("Inspector keeps identity above the inserts and separates the fader from it
   const peakMeter = strip.locator(".peak-meter.vertical");
   await expect(peakMeter).toBeVisible();
   expect(await slider.boundingBox()).toEqual(idleTravel);
-  expect(idleTravel.height).toBeGreaterThan(190);
+  expect(idleTravel).toMatchObject({ width: 48, height: 202 });
   const unityTick = (await strip.locator(".fader-tick-unity").boundingBox())!;
   for (const [y, value] of [
     [idleTravel.y - 10, "6"],
@@ -577,10 +614,10 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
         return { labels, controlHeight: control.height, dockHeight: dock.height, clientHeight: strip.clientHeight, scrollHeight: strip.scrollHeight };
       });
       await testInfo.attach("mixer-geometry", { body: JSON.stringify({ viewport, theme, geometry }, null, 2), contentType: "application/json" });
-      expect(geometry.labels.map(label => label.text)).toEqual(["+6", "+3", "0", "-15", "-30", "-45", "-60", "-75", "-85", "−∞"]);
+      expect(geometry.labels.map(label => label.text)).toEqual(["+6", "+3", "0", "-3", "-6", "-10", "-15", "-20", "-30", "-40", "−∞"]);
       expect(geometry.dockHeight).toBeLessThanOrEqual(viewport.height * 0.4);
       expect(geometry.scrollHeight).toBeGreaterThan(geometry.clientHeight);
-      expect(geometry.controlHeight).toBe(223);
+      expect(geometry.controlHeight).toBe(243);
       for (let i = 1; i < geometry.labels.length; i++) {
         expect(geometry.labels[i].top, JSON.stringify(geometry.labels)).toBeGreaterThanOrEqual(geometry.labels[i - 1].bottom);
       }
