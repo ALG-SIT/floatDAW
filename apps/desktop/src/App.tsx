@@ -4481,7 +4481,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {(track.kind === "audio" || track.kind === "midi") && <button type="button"
             className={`track-channel-button record-arm${armed ? " active" : ""}`} disabled={inputLocked}
             aria-pressed={armed} aria-label={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
-            onClick={event => { event.stopPropagation(); void run(() => armTrack(track), false); }}><Icon name="record" size={10} /></button>}
+            title={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
+            onClick={event => { event.stopPropagation(); void run(() => armTrack(track), false); }}>R</button>}
+          {track.kind === "audio" && <button type="button" className="track-channel-button input-monitor" disabled
+            aria-label={t("track.monitorUnavailable")} title={t("track.monitorUnavailable")}>I</button>}
         </TrackChannelControls>
       </article>
     );

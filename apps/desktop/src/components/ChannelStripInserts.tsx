@@ -230,7 +230,7 @@ export function ChannelStripInserts({
                 : `${t("pluginEditor.openInWindow")}: ${effectName}`
             }
           >
-            {effectName}
+            {effect.plugin_id.backend === "built_in" ? effectName.replace(/^Float\s+(?=\S)/, "") : effectName}
           </button>
           <div className="insert-slot-actions plugin-insert-actions">
             {onReplace && pointerReorder && (!isInstrument(effect) || track.kind === "midi") ? <>
@@ -336,9 +336,6 @@ export function ChannelStripInserts({
         className="plugin-insert-group effect-insert-group"
         aria-label={t("device.kindEffect")}
       >
-        <div className="plugin-insert-group-header">
-          <span className="inserts-title">{t("device.kindEffect")}</span>
-        </div>
         <div
           className="inserts-list plugin-insert-list"
           ref={effectPointerReorder.containerRef}

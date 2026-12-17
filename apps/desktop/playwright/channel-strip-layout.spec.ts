@@ -87,6 +87,14 @@ for (const theme of ["dark", "light"] as const) {
     const card = strips.locator(".channel-strip").nth(2);
     const header = card.locator(".strip-header");
     await expect(header).toHaveCSS("border-top-color", color);
+    const fx = card.locator(".effect-insert-group .inserts-list");
+    expect(await fx.evaluate(el => el.getBoundingClientRect().top - el.closest(".strip-channel")!.getBoundingClientRect().top)).toBeCloseTo(66, 0);
+    await expect(card.locator(".strip-name")).toHaveCSS("font-size", "11px");
+    await expect(card.locator(".strip-input button")).toHaveCSS("width", "28px");
+    await expect(fx.locator(".insert-name").first()).toHaveCSS("color", "rgb(255, 255, 255)");
+    const arm = card.locator(".record-arm");
+    await expect(arm).toHaveText("R");
+    expect(await arm.evaluate(el => el.getBoundingClientRect().bottom < el.closest(".channel-buttons")!.querySelector("button:not(.record-arm)")!.getBoundingClientRect().top)).toBe(true);
     const measure = () => strips.evaluate(node => {
       const frame = node.getBoundingClientRect();
       const cards = Array.from(node.querySelectorAll(".channel-strip"), strip => {
@@ -296,10 +304,15 @@ test("Inspector keeps identity above the inserts and separates the fader from it
   await page.mouse.up();
   await expect(strip.locator(".knob-value")).toBeVisible();
   const channelButtons = await strip.locator(".channel-buttons > button").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
-  expect(channelButtons).toHaveLength(3);
-  expect(new Set(channelButtons.map(box => box.y)).size).toBe(1);
+  expect(channelButtons).toHaveLength(4);
+  await expect(strip.locator(".input-monitor")).toBeDisabled();
+  expect(channelButtons[0].y).toBe(channelButtons[1].y);
+  expect(channelButtons[2].y).toBe(channelButtons[3].y);
+  expect(channelButtons[2].bottom).toBeLessThan(channelButtons[0].top);
   expect(channelButtons[0].x).toBeLessThan(channelButtons[1].x);
-  expect(channelButtons[1].x).toBeLessThan(channelButtons[2].x);
+  expect(channelButtons[0].x).toBe(channelButtons[2].x);
+  expect(channelButtons[1].x).toBe(channelButtons[3].x);
+  for (const button of channelButtons) expect([button.width, button.height]).toEqual([24, 21]);
   const slider = strip.locator(".fader-travel");
   await slider.scrollIntoViewIfNeeded();
   const idleTravel = (await slider.boundingBox())!;

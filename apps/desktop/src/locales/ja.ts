@@ -567,6 +567,7 @@ export const ja: Record<MessageKey, string> = {
   "track.selectTrackPrompt": "トラックを選択してください",
   "track.disarmAriaLabel": "{name}の録音待機を解除",
   "track.armAriaLabel": "{name} を録音待機",
+  "track.monitorUnavailable": "入力モニタリングは未対応です",
   "track.inputAriaLabel": "{name} の入力元",
   "device.bypassed": "バイパス中",
   "device.enabled": "有効",

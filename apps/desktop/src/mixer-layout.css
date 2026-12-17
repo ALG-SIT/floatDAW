@@ -30,7 +30,8 @@
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: var(--strip-header-h) 119px 90px 20px 45px var(--fader-h) 26px;
+  --strip-buttons-h: 44px;
+  grid-template-rows: var(--strip-header-h) 101px 90px 20px 45px var(--fader-h) var(--strip-buttons-h);
   column-gap: 0;
   row-gap: 2px;
   align-items: stretch;
@@ -59,7 +60,7 @@
 .strip-bank .strip-rename {
   box-sizing: border-box;
   width: 100%; min-width: 0; padding-block: 0; color: inherit;
-  font-size: var(--font-sm); font-weight: 650; text-align: center;
+  font-size: 11px; font-weight: 700; text-align: center;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .strip-bank .strip-name { background: transparent; border: 0; padding-inline: 0; cursor: text; }
@@ -108,7 +109,7 @@
 
 .strip-bank .track-channel-controls-compact {
   grid-column: 1; grid-row: 5 / 8;
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 45px var(--fader-h) 26px;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 45px var(--fader-h) var(--strip-buttons-h);
   align-self: stretch; height: 100%; min-height: 0;
   column-gap: 0; row-gap: 2px; min-width: 0;
 }
@@ -176,9 +177,13 @@
 /* M / S */
 .strip-bank .track-channel-controls-compact > .channel-buttons {
   grid-column: 1; grid-row: 3; align-self: center;
-  display: flex; justify-content: center; gap: 6px; min-width: 0;
+  display: grid; grid-template-columns: repeat(2, 24px); grid-template-rows: repeat(2, 21px);
+  justify-content: center; gap: 2px 4px; min-width: 0;
 }
-.strip-bank .track-channel-controls-compact .channel-buttons > button { min-width: 24px; width: 24px; height: 22px; min-height: 22px; padding: 0; font-size: var(--font-xs); }
+.strip-bank .track-channel-controls-compact .channel-buttons > button { grid-row: 2; min-width: 24px; width: 24px; height: 21px; min-height: 21px; padding: 0; font-size: var(--font-xs); }
+.strip-bank .track-channel-controls-compact .channel-buttons > :is(.record-arm, .input-monitor) { grid-row: 1; }
+
+.strip-bank .channel-buttons .record-arm:last-child { grid-column: 1 / -1; justify-self: center; }
 
 /* Send/routing details occupy the same fixed row on every strip. */
 .strip-bank .mixer-routing {
@@ -246,7 +251,7 @@
 .inspector-strips { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; }
 .inspector-strips > .strip-bank { justify-content: safe center; display: flex; }
 .inspector-strip .strip-header .ci-track-identity { width: 100%; min-width: 0; display: grid; }
-.inspector-strip .strip-header .ci-track-identity > input.ci-track-name-input { padding: 0; font-size: var(--font-sm); text-align: center; }
+.inspector-strip .strip-header .ci-track-identity > input.ci-track-name-input { padding: 0; font-size: 11px; font-weight: 700; text-align: center; }
 .strip-bank .strip-channel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .strip-bank .strip-channel .strip-header { align-self: stretch; }
 .strip-bank :is(button, input, select, [tabindex]) { scroll-margin-block-start: var(--strip-header-h); }
@@ -257,11 +262,12 @@
 }
 .strip-bank .inserts-list .effect-add { flex: 1 0 21px; display: flex; }
 .strip-bank .effect-add > .inserts-add-btn {
-  display: block; flex: 1; width: 100%; height: auto; min-height: 21px; padding: 0; border: 1px dashed var(--line);
+  display: block; flex: 1; width: 100%; height: auto; min-height: 21px; padding: 0; border: 1px solid var(--line);
   border-radius: var(--radius-xs); background: var(--surface-0); color: var(--text-secondary);
 }
 .strip-bank .effect-add > .inserts-add-btn > span { opacity: 0; pointer-events: none; font-size: var(--font-2xs); }
 .strip-bank .effect-add > .inserts-add-btn:is(:hover, :focus-visible) > span { opacity: 1; }
+
 .strip-bank .strip-channel .plugin-insert-row:not(:hover, :focus-within) :is(.plugin-insert-power, .plugin-insert-actions) { opacity: 0; }
 .strip-bank .strip-channel .plugin-insert-row:not(:hover, :focus-within) .plugin-insert-name { grid-column: 1 / -1; text-align: center; }
 .strip-bank .strip-channel .plugin-insert-row:is(:hover, :focus-within) .plugin-insert-name { text-align: center; }
@@ -273,9 +279,9 @@
 .strip-bank .instrument-insert-group .plugin-insert-list:empty { display: none; }
 .strip-bank .instrument-insert-group .plugin-insert-list { width: 100%; }
 .strip-bank .strip-input > :is(button, select) {
-  height: 22px; min-height: 0; min-width: 0; padding: 0 2px; font: inherit;
+  height: 21px; min-height: 0; min-width: 0; padding: 0 2px; font: inherit;
 }
-.strip-bank .strip-input button { flex: none; display: grid; place-items: center; }
+.strip-bank .strip-input button { flex: none; width: 28px; display: grid; place-items: center; }
 .strip-bank .strip-input select { flex: 1; text-overflow: ellipsis; }
 .strip-bank .mixer-output-row > span { display: none; }
 .strip-bank .mixer-output-row { justify-content: center; }

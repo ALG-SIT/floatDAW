@@ -560,6 +560,7 @@ export const en = {
   "track.selectTrackPrompt": "Select a track",
   "track.disarmAriaLabel": "Disarm {name}",
   "track.armAriaLabel": "Arm {name}",
+  "track.monitorUnavailable": "Input monitoring is not supported",
   "track.inputAriaLabel": "Input for {name}",
   "track.headerAriaLabel": "{name}, {kind} track",
   "track.chooseColor": "Choose color",
