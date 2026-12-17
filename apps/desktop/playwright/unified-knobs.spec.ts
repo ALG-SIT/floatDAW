@@ -7,7 +7,7 @@ import type { PluginEditorState } from "../src/types";
 test.use({ viewport: { width: 1440, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 test.setTimeout(60_000);
 
-async function expectDial(body: Locator, diameter: number) {
+async function expectDial(body: Locator, diameter: number, strip = false) {
   await expect(body).toBeVisible();
   const style = await body.evaluate(node => {
     const face = node.querySelector(".knob-face")!;
@@ -32,7 +32,8 @@ async function expectDial(body: Locator, diameter: number) {
   for (const inset of style.insets) expect(inset / diameter).toBeCloseTo(3 / 28, 3);
   expect(style.innerRing).toBe(false);
   expect(style.needleWidth).toBe("2px");
-  expect(style.needleHeight / (style.capHeight - 2 * style.capBorderWidth)).toBeCloseTo(0.4, 3);
+  if (strip) expect(style.needleHeight).toBe(10);
+  else expect(style.needleHeight / (style.capHeight - 2 * style.capBorderWidth)).toBeCloseTo(0.4, 3);
   expect(style.hitWidth).toBe(style.width);
   expect(style.hitHeight).toBe(style.height);
   // Normalize the theme token the same way the browser serializes background colors.
@@ -44,7 +45,6 @@ async function expectDial(body: Locator, diameter: number) {
     probe.remove();
     return result;
   }, style.accent);
-  expect(style.needleColor).toBe(accent);
   expect(style.ring).toContain(accent);
   const tokens = await body.evaluate(node => {
     const resolve = (token: string) => {
@@ -57,10 +57,12 @@ async function expectDial(body: Locator, diameter: number) {
     };
     return {
       theme: document.documentElement.dataset.theme,
+      primary: resolve("--text-primary"),
       ring: resolve("--dial-ring"), capEdge: resolve("--dial-cap-edge"),
       groove: resolve("--fader-track-bg"), grooveEdge: resolve("--fader-track-edge"),
     };
   });
+  expect(style.needleColor).toBe(strip ? tokens.primary : accent);
   if (tokens.theme === "dark") {
     expect(tokens.ring).toBe("rgb(10, 10, 11)");
     expect(tokens.capEdge).toBe("rgb(44, 44, 48)");
@@ -86,11 +88,11 @@ for (const theme of ["light", "dark"]) {
     await page.locator("#bottom-tab-mixer").click();
     const header = page.locator(".track-channel-controls-header");
     const dial = header.locator(".knob-control:not(.fader)");
-    const pan = await expectDial(dial.locator(".knob-body"), 28);
+    const pan = await expectDial(dial.locator(".knob-body"), 24);
     expect(pan.ring).toContain(`${pan.needleColor} 67.5deg, ${pan.needleColor} 135deg`);
     // Inspector and mixer share the same fixed pan geometry.
-    await expectDial(page.locator(".inspector-strip:first-child .track-channel-controls-compact .knob-body"), 36);
-    await expectDial(page.locator(".mixer-strips .track-channel-controls-compact .knob-body").first(), 36);
+    await expectDial(page.locator(".inspector-strip:first-child .track-channel-controls-compact .knob-body"), 34, true);
+    await expectDial(page.locator(".mixer-strips .track-channel-controls-compact .knob-body").first(), 34, true);
     await expect(header.locator(".fader .knob-body")).toHaveCSS("background-image", "none");
 
     const slider = dial.getByRole("slider");
@@ -100,7 +102,7 @@ for (const theme of ["light", "dark"]) {
     await slider.dblclick();
     const entry = dial.getByRole("textbox");
     await expect(entry).toBeFocused();
-    await expect(entry).toHaveCSS("width", "36px");
+    await expect(entry).toHaveCSS("width", "28px");
     await entry.press("Escape");
     await expect(slider).toHaveValue("-0.5");
 

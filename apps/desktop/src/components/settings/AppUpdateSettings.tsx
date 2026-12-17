@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
+import { AppIcon } from "../AppIcon";
+import { CloseButton } from "../CloseButton";
 import "./app-update.css";
 
 type UpdateStatus = {
@@ -11,7 +13,7 @@ type UpdateStatus = {
 type Action = "check" | "download" | "apply";
 
 /** Manual application update; separate from ACP adapter maintenance. */
-export function AppUpdateSettings({ disabled }: { disabled?: boolean }) {
+export function AppUpdateSettings({ disabled, onClose }: { disabled?: boolean; onClose?: () => void }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<UpdateStatus>();
   const [action, setAction] = useState<Action>();
@@ -66,7 +68,7 @@ export function AppUpdateSettings({ disabled }: { disabled?: boolean }) {
     : action === "download" ? t("appUpdate.downloading")
     : offer?.verified ? t("appUpdate.ready")
     : offer ? t("appUpdate.available", { version: offer.version })
-    : checked && !error ? t("appUpdate.current") : t("appUpdate.check");
+    : checked && !error ? t("appUpdate.current") : t("appUpdate.checkTitle");
   const errorMessage = error === "signature_failed" ? t("appUpdate.signatureFailed")
     : error === "project_busy" ? t("appUpdate.projectBusy")
     : error === "save_failed" ? t("appUpdate.saveFailed")
@@ -76,10 +78,11 @@ export function AppUpdateSettings({ disabled }: { disabled?: boolean }) {
     : error ? t("appUpdate.unavailable") : null;
 
   return <div className="settings-section app-update" id="settings-update-panel" role="tabpanel" aria-labelledby="settings-tab-update">
-    <div className="app-update-version">
-      <strong>Float DAW</strong>
+    <header className="app-update-version">
+      <h2><AppIcon />Float DAW</h2>
       {status && <span>{t("appUpdate.version", { version: status.current_version })}</span>}
-    </div>
+      {onClose && <CloseButton label={t("settings.close")} disabled={disabled} onClick={onClose} />}
+    </header>
     <p className="settings-page-lead">{t("appUpdate.source")}</p>
     <div className="app-update-card" aria-busy={!!action}>
       {status?.unavailable ? <p role="status">{t(status.unavailable === "not_configured"
@@ -93,7 +96,7 @@ export function AppUpdateSettings({ disabled }: { disabled?: boolean }) {
           </>}
           {action && <progress aria-label={stateLabel} />}
           {errorMessage && <p role="alert" className="export-error">{errorMessage}</p>}
-          {!action && status && <div className="export-actions">
+          {!action && status && <div className="app-update-actions">
             <button type="button" className="btn-confirm" disabled={disabled}
               onClick={() => void run(offer?.verified ? "apply" : offer ? "download" : "check")}>
               {t(offer?.verified ? "appUpdate.apply" : offer ? "appUpdate.download" : "appUpdate.check")}

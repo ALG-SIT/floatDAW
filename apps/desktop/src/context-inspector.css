@@ -56,6 +56,8 @@
 .browser-pane .browser-content-inspector { display: flex; }
 .browser-pane #browser-panel-inspector { display: flex; flex: 1 1 auto; min-height: 0; }
 .browser-pane #browser-panel-inspector > .ci-track-panel { flex: 1 1 auto; min-height: 0; }
+.song-map-shell .browser-tree.browser-content-inspector:has(.ci-tab-panel-channel:not([hidden])) { padding-inline: 0; }
+#browser-panel-inspector > .ci-track-panel:has(.ci-tab-panel-channel:not([hidden])) { padding: 2px 3px 0; gap: 4px; }
 .ci-track-panel > .ci-track-header, .ci-track-panel > .ci-tabs { flex: 0 0 auto; }
 .ci-tab-panel-channel:not([hidden]) { display: flex; flex: 1 1 auto; min-height: 360px; }
 .ci-io-section + .ci-io-section { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line-soft); }

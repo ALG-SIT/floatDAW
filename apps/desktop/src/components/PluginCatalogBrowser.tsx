@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { CatalogCascade, type CatalogChoice } from "./CatalogCascade";
 import { useI18n } from "../i18n";
 import type { PluginBackendKind, PluginCatalogEntry, PluginRole } from "../types";
 
@@ -16,7 +17,7 @@ interface PluginCatalogBrowserProps {
   onInsert: (plugin: PluginCatalogEntry) => void;
   onDismiss?: () => void;
   overlay?: boolean;
-  replacement?: { name: string; remove: () => void };
+  replacement?: { name: string; id: string; remove: () => void };
   disabled?: boolean;
 }
 
@@ -148,13 +149,9 @@ export function PluginCatalogBrowser({
     const positionPicker = () => {
       if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
-      const pickerHeight = Math.min(420, window.innerHeight - 16);
-      const pickerWidth = Math.min(360, window.innerWidth - 16);
-      const top = rect.bottom + pickerHeight + 6 <= window.innerHeight - 8
-        ? rect.bottom + 6
-        : Math.max(8, rect.top - pickerHeight - 6);
+      const pickerWidth = Math.min(179, window.innerWidth - 16);
       setPosition({
-        top,
+        top: rect.bottom + 1,
         left: Math.max(8, Math.min(rect.left, window.innerWidth - pickerWidth - 8)),
       });
     };
@@ -221,6 +218,71 @@ export function PluginCatalogBrowser({
     categories.set(key, items);
   }
   const formats = new Set(groupedExternal.map(([, entries]) => entries[0].backend));
+  if (overlay) {
+    const items: CatalogChoice[] = [];
+    const searching = Boolean(query.trim());
+    const choice = (plugin: PluginCatalogEntry, group: string): CatalogChoice => {
+      const available = plugin.available && plugin.enabled;
+      const checked = replacement?.id === plugin.id;
+      return {
+        key: plugin.id, label: searching ? `${plugin.name} · ${group}` : plugin.name,
+        disabled: disabled || !available, checked,
+        title: available ? plugin.name : `${plugin.name} · ${pluginStatus(plugin, t)}`,
+        children: available ? [{ key: plugin.id, checked, disabled,
+          label: plugin.backend === "builtin" ? t("send.stereo") : t("mixer.defaultOutput"),
+          choose: () => onInsert(plugin) }] : undefined,
+      };
+    };
+    if (replacement && !searching) {
+      const current = [...builtinEntries.map(entry => entry.plugin), ...catalog].find(p => p.id === replacement.id);
+      items.push(current ? choice(current, "") : { key: "current", label: replacement.name, checked: true, disabled: true });
+      items.push({ key: "none", label: t("mixer.none"), separator: true, disabled, choose: replacement.remove });
+    }
+    const groups = new Map<string, CatalogChoice[]>();
+    const labels: Record<string, string> = {
+      "float.delay": "Delay", "float.reverb": "Reverb", "float.chorus": "Modulation",
+      "float.eq": "EQ", "float.saturator": "Distortion", "float.preamp": "Utility",
+      "float.synth": "Synthesizer", "float.sampler": "Sampler", "float.drums": "Drums",
+    };
+    for (const { plugin } of filteredBuiltins) {
+      const label = labels[plugin.id.replace(/^builtin:/, "")] ?? builtinCategory(plugin, t);
+      const row = choice(plugin, label);
+      if (searching) items.push(row);
+      else {
+        const list = groups.get(label) ?? [];
+        list.push(row);
+        groups.set(label, list);
+      }
+    }
+    for (const [label, children] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+      items.push({ key: label, label, children, separator: Boolean(replacement && items.length === 2) });
+    }
+    for (const format of formats) {
+      const backend = backendLabel(format, builtinLabel);
+      const children: CatalogChoice[] = [];
+      for (const [group, plugins] of groupedExternal) {
+        if (plugins[0].backend !== format) continue;
+        const rows = plugins.map(plugin => choice(plugin, backend));
+        if (searching) items.push(...rows);
+        else if (group === backend) children.push(...rows);
+        else children.push({ key: group, label: group.slice(0, -backend.length - 3), children: rows });
+      }
+      if (!searching) items.push({ key: format, label: format === "au" ? "Audio Units" : backend,
+        separator: items.length > 0 && format === [...formats][0], children });
+    }
+    return <>
+      <span ref={anchorRef} className="plugin-ux-picker-anchor" aria-hidden="true" />
+      {createPortal(<div ref={browserRef} className="plugin-catalog-browser plugin-ux-picker" role="dialog" aria-label={ariaLabel}
+        style={{ left: position.left }}>
+        <CatalogCascade query={query} anchor={position} items={items} empty={t("plugins.noMatch")} search={
+          <input ref={searchRef} className="plugin-browser-search" value={query} autoFocus
+            title={replacement ? undefined : t(roles.includes("instrument") ? "trackBulk.instrumentFocus" : "trackBulk.effectsSelection")}
+            onChange={event => setQuery(event.target.value)} placeholder={t("send.search")}
+            aria-label={t("plugins.searchPlaceholder")} autoComplete="off" spellCheck={false} />
+        } />
+      </div>, document.body)}
+    </>;
+  }
   const browser = (
     <div ref={browserRef} className={`effect-browser plugin-catalog-browser${overlay ? " plugin-ux-picker" : ""}`} role="dialog" aria-label={ariaLabel} aria-modal="false" style={overlay ? { top: position.top, left: position.left } : undefined}>
       {replacement ? <div className="plugin-browser-group">

@@ -1,32 +1,59 @@
 /* The product title is the native title bar. Only the setting is repeated here. */
-.plugin-editor-header.settings-bar { position: relative; z-index: 10; justify-content: flex-start; gap: 10px; padding: 7px 12px; background: var(--surface-1); flex-wrap: wrap; }
-.settings-bar .device-frame-power { width: 34px; flex-basis: 34px; height: 34px; }
+.plugin-editor-header.settings-bar { position: relative; z-index: 10; justify-content: flex-start; gap: 10px; min-height: 80px; padding: 8px 14px; background: var(--surface-1); box-sizing: border-box; }
+.settings-bar .device-frame-power { width: 30px; flex-basis: 30px; height: 30px; }
 .settings-bar .device-frame-power[aria-pressed=false] { background: var(--surface-2); color: var(--text-secondary); border-color: var(--line); }
-.settings-stack { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.settings-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; flex: 1; }
 .settings-bar button:not(.device-frame-power), .setting-popup summary { border: 1px solid var(--line); color: var(--text-primary); background: var(--surface-2); font: inherit; font-size: var(--font-xs); padding: 2px 7px; min-height: 24px; border-radius: 5px; cursor: pointer; }
 .settings-bar button:not(:disabled):hover, .setting-popup summary:hover { background: var(--surface-3); }
 .settings-bar button:disabled { opacity: .48; cursor: default; }
 .settings-bar button:focus-visible, .setting-popup summary:focus-visible { outline: 2px solid var(--accent); }
 .settings-bar button[aria-pressed=true]:not(.device-frame-power) { color: var(--accent); border-color: currentColor; }
-.settings-bar .setting-name { display: flex; min-width: 0; width: min(100%, 280px); align-items: center; justify-content: space-between; }
+.settings-bar button.setting-name:not(.device-frame-power) {
+  display: flex; min-width: 0; width: min(100%, 280px); height: 31px; align-items: center;
+  justify-content: space-between; gap: 10px; font-size: 13px; font-weight: 600; border-radius: 7px;
+  padding-inline: 10px; background: var(--surface-1);
+}
 .setting-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.setting-tools { display: flex; gap: 3px; flex-wrap: wrap; }
-.setting-tools button { min-width: 24px; }
-.setting-popup { position: absolute; top: 34px; left: 54px; width: min(276px, calc(100vw - 66px)); max-height: calc(100vh - 48px); overflow: auto; padding: 5px; background: var(--surface-1); border: 1px solid var(--line); border-radius: 9px; box-shadow: 0 6px 18px #0003; }
+.setting-popup, .setting-branch {
+  box-sizing: border-box; width: min(232px, calc(100vw - 66px)); max-height: calc(100vh - 48px);
+  overflow: auto; overscroll-behavior: contain; padding: 5px; background: var(--surface-1);
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 6px 18px #0003;
+}
+.setting-popup { position: absolute; top: 40px; left: 54px; }
+.setting-popup .setting-branch { border-radius: 10px; display: block; position: fixed; z-index: 1; max-height: calc(100vh - 12px); width: min(226px, 48vw); }
+.setting-popup hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
+.setting-tools { display: flex; gap: 4px; flex-wrap: wrap; }
+.setting-tools button { min-width: 26px; }
+.settings-bar .setting-tools button:not(.device-frame-power) { min-height: 26px; background: var(--surface-1); border-radius: 7px; }
+.settings-bar button.vendor-editor:not(.device-frame-power) { color: var(--accent); border-color: currentColor; min-height: 31px; }
+.settings-bar :is(.setting-name, .setting-tools button, .vendor-editor):enabled:hover { background: var(--surface-3); }
+
 .settings-bar .setting-popup button, .setting-popup summary, .setting-popup label { display: block; width: 100%; margin: 0; box-sizing: border-box; text-align: start; background: transparent; border: none; padding: 6px 9px; overflow-wrap: anywhere; font-size: var(--font-sm); }
-.setting-popup small { display: block; padding: 5px 9px; color: var(--text-secondary); }
+.setting-popup small { display: block; font-size: 11px; line-height: 17px; padding: 5px 9px; color: var(--text-secondary); }
 .setting-popup summary::after { content: '›'; float: right; }
-.setting-popup details[open] summary::after { transform: rotate(90deg); }
-.setting-popup details > div { display: block; padding-left: 12px; }
-.setting-popup details:first-of-type { border-top: 1px solid var(--line); }
+.setting-popup summary { list-style: none; cursor: pointer; border-radius: 5px; }
+.setting-popup summary::-webkit-details-marker { display: none; }
+.settings-bar .setting-popup :is(button, summary) { min-height: 28px; font-size: 13px; line-height: 16px; }
+.settings-bar .setting-popup .setting-branch button { position: relative; padding-left: 36px; color: var(--text-primary); }
+.setting-branch button[aria-pressed=true]::before { content: "✓"; position: absolute; left: 13px; }
+.settings-bar .setting-popup > button[aria-pressed=true]::after { content: "✓"; float: right; }
+.settings-bar .setting-popup details[open] summary,
+.settings-bar .setting-popup button:enabled:hover,
+.settings-bar .setting-popup button:enabled:focus-visible { background: var(--accent); color: var(--on-accent); }
+.settings-bar .setting-popup :focus-visible { outline-offset: -2px; }
 .setting-popup input[name=name] { display: block; width: 100%; margin-top: 6px; }
 .settings-bar .setting-error { position: fixed; right: 8px; bottom: 8px; z-index: 2; max-width: min(400px, 75%); }
+@media (max-width: 460px) {
+  .settings-bar .setting-tools { gap: 2px; }
+  .settings-bar .setting-tools button:not(.device-frame-power) { min-width: 18px; padding-inline: 3px; }
+  .settings-bar button.vendor-editor:not(.device-frame-power) { max-width: 74px; }
+}
 @media (max-height: 440px) {
-  .plugin-editor-header.settings-bar { padding: 2px 8px; gap: 6px; }
+  .plugin-editor-header.settings-bar { padding: 2px 8px; gap: 6px; min-height: 0; }
   .settings-stack { gap: 2px; }
   .plugin-editor-body .device-frame-content { padding-block: 4px; gap: 4px; }
-  .settings-bar .settings-stack button { min-height: 20px; padding: 0 5px; }
-  .settings-bar .setting-popup { left: 46px; top: 24px; }
+  .settings-bar .settings-stack .setting-tools button { min-height: 20px; padding: 0 5px; }
+  .settings-bar .setting-popup { left: 44px; top: 33px; }
   .device-frame .device-frame-actions:not(:empty) { padding-top: 0; }
 }
 .device-frame-actions:empty { display: none; }

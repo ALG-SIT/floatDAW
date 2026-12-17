@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
-import { dbToUnit } from "../src/components/dbMapping";
+import { stripDbToUnit } from "../src/components/dbMapping";
 
 const SHOTS = process.env.USABILITY_SHOTS ?? "../../tmp/usability-ui/screens";
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
@@ -23,6 +23,14 @@ async function scrollToFader(page: Page) {
     el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1,
   )).toBe(true);
   expect((await header.boundingBox())!.y).toBeCloseTo(before.y, 0);
+  // The fixed travel and recording rows no longer fit together in a short dock.
+  await expect(strip.locator(".channel-buttons")).toBeInViewport({ ratio: 1 });
+  await strip.locator(".fader-travel").evaluate(el => {
+    const bank = el.closest(".mixer-strips")!;
+    const header = bank.querySelector(".strip-header")!;
+    const overlap = header.getBoundingClientRect().bottom + 10 - el.getBoundingClientRect().top;
+    if (overlap > 0) bank.scrollTop -= overlap;
+  });
   return strip;
 }
 
@@ -39,7 +47,7 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     await page.getByRole("tab", { name: "Mixer", exact: true }).click();
     const strip = await scrollToFader(page);
     const ticks = strip.locator(".fader-scale i");
-    const expected = ["+6", "+3", "0", "-15", "-30", "-45", "-60", "-75", "-85", "−∞"];
+    const expected = ["+6", "+3", "0", "-3", "-6", "-10", "-15", "-20", "-30", "-40", "−∞"];
     await expect(ticks).toHaveText(expected);
     // Geometry: every tick is inside the fader travel's vertical span and visible.
     const geo = await strip.evaluate(node => {
@@ -57,22 +65,23 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     });
     await testInfo.attach("scale-geometry", { body: JSON.stringify(geo, null, 2), contentType: "application/json" });
     const visible = geo.ticks.filter(tick => tick.display !== "none");
-    expect(geo.controlHeight).toBe(223);
+    expect(geo.controlHeight).toBe(243);
     expect(geo.scale.top).toBeCloseTo(geo.travel.top, 0);
     expect(geo.scale.bottom).toBeCloseTo(geo.travel.bottom, 0);
     expect(visible.map(tick => tick.text)).toEqual(expected);
-    const db = [6, 3, 0, -15, -30, -45, -60, -75, -85, -90];
+    const db = [6, 3, 0, -3, -6, -10, -15, -20, -30, -40, -90];
     for (const [index, tick] of visible.entries()) {
       expect(tick.visibility).toBe("visible");
       expect(Number(tick.opacity)).toBeGreaterThan(0.5);
       expect(Number.parseFloat(tick.fontSize)).toBeGreaterThanOrEqual(9);
       expect(tick.top).toBeGreaterThanOrEqual(geo.scale.top - 8);
       expect(tick.bottom).toBeLessThanOrEqual(geo.scale.bottom + 8);
-      expect(tick.right).toBeLessThanOrEqual(geo.travel.left + 1); // never overlaps the draggable travel
-      expect(Math.abs((tick.top + tick.bottom) / 2 - (geo.scale.bottom - dbToUnit(db[index]) * geo.scale.height))).toBeLessThan(1);
+      expect(tick.right).toBeLessThanOrEqual(geo.travel.right - 18); // thumb clears labels
+      expect(tick.pointerEvents).toBe("none");
+      expect(Math.abs((tick.top + tick.bottom) / 2 - (geo.scale.bottom - stripDbToUnit(db[index]) * geo.scale.height))).toBeLessThan(1);
     }
     for (let i = 1; i < visible.length; i++) expect(visible[i].top).toBeGreaterThanOrEqual(visible[i - 1].bottom);
-    // At the bottom, the sticky header must leave the entire scale and travel exposed.
+    // With the scale scrolled into view, the sticky header must not cover it.
     const clip = await strip.evaluate(node => {
       const box = node.closest<HTMLElement>(".mixer-strips")!;
       const c = box.getBoundingClientRect();
@@ -85,7 +94,7 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
       };
     });
     await testInfo.attach("clip-geometry", { body: JSON.stringify(clip, null, 2), contentType: "application/json" });
-    for (const part of [clip.travel, clip.readout, clip.buttons, clip.name]) {
+    for (const part of [clip.travel, clip.readout, clip.name]) {
       expect(part.top).toBeGreaterThanOrEqual(clip.container.top - 1);
       expect(part.bottom).toBeLessThanOrEqual(Math.min(clip.container.bottom, clip.viewport) + 1);
     }

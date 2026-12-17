@@ -1,4 +1,6 @@
 /* Mixer and Inspector expose the same compact insert controls. */
+.effect-insert-group, .device-chain-effects { --slot-fill: #3a759d; }
+.instrument-insert-group, .device-chain-instruments { --slot-fill: #36785e; }
 .strip-bank .strip-channel .plugin-insert-row,
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row {
   display: grid;
@@ -38,6 +40,12 @@
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row.bypassed {
   opacity: .55;
   background: var(--surface-1);
+}
+.strip-bank .strip-channel :is(.effect-insert-group, .instrument-insert-group) .plugin-insert-row:not(.bypassed, .unhealthy, .drop-target),
+.ci-track-panel .ci-device-section :is(.device-chain-effects, .device-chain-instruments) .device-chain-item > .rack-device.device-card.plugin-insert-row:not(.bypassed, .unhealthy, .drop-target) {
+  background-color: var(--slot-fill);
+  border-color: transparent;
+  & button { color: white; }
 }
 .strip-bank .strip-channel .plugin-insert-row:has(.insert-extra:not(:empty), .insert-health-badge) {
   grid-template-rows: 16px 12px;

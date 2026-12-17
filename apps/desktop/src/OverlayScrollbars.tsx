@@ -131,8 +131,8 @@ export function OverlayScrollbars() {
   const drag = useRef<DragState | null>(null);
 
   const update = useCallback((element: HTMLElement, active: boolean) => {
-    const next = captureSurface(element, active);
-    if (next) setSurface(next);
+    // A non-scrolling target must not inherit a dismissed dialog's thumb.
+    setSurface(captureSurface(element, active));
   }, []);
 
   const reveal = useCallback((element: HTMLElement) => {
@@ -146,6 +146,16 @@ export function OverlayScrollbars() {
       hideTimer.current = null;
     }, HIDE_AFTER_MS);
   }, [update]);
+
+  useEffect(() => {
+    const element = surface?.element;
+    if (!element || !surface.active || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      setSurface(current => current?.element === element ? captureSurface(element, current.active) : current);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [surface?.element, surface?.active]);
 
   useEffect(() => {
     const onScroll = (event: Event) => {

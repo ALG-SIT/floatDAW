@@ -22,7 +22,16 @@ test("Sampler keeps its range and keys usable when the controls wrap", async ({ 
   });
   await page.goto("/?plugin-editor=sample");
   const keyboard = page.getByTestId("sampler-keyboard");
-  await expect(keyboard.locator("[data-key]")).toHaveCount(88);
+  await expect(keyboard.locator("[data-key]")).toHaveCount(48);
+  await expect(page.locator(".settings-bar")).toHaveCSS("height", "80px");
+  await expect(page.locator(".device-frame-power")).toHaveCSS("width", "30px");
+  await expect(page.locator(".setting-name")).toHaveCSS("width", "280px");
+  await expect(page.locator(".setting-name")).toHaveCSS("height", "31px");
+  await expect(keyboard).toHaveCSS("height", "108px");
+  await expect(page.locator(".sampler-zones")).toHaveCSS("height", "55px");
+  await page.locator(".sampler-octave").first().click();
+  await expect(keyboard.locator('[data-key="36"]')).toBeVisible();
+  await expect(keyboard.locator('[data-key="84"]')).toHaveCount(0);
   for (const [width, height] of [[780, 600], [640, 440], [360, 280]]) {
     await page.setViewportSize({ width, height });
     await expect(keyboard.locator('[data-key="60"]')).toBeInViewport();

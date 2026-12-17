@@ -66,10 +66,13 @@ describe("InstrumentCatalogPicker across mounted surfaces", () => {
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 25)));
     expect(document.body.querySelector('[role="dialog"][aria-label="Device-chain instrument picker"]')).not.toBeNull();
 
+    await act(async () => document.querySelector<HTMLButtonElement>(".catalog-pane button")!.click());
     const instrumentButton = [...document.body.querySelectorAll("button")]
       .find((button) => button.textContent?.includes("Massive X"));
     expect(instrumentButton).toBeDefined();
     await act(async () => instrumentButton!.click());
+    expect(onInsert).not.toHaveBeenCalled();
+    await act(async () => document.querySelector<HTMLButtonElement>(".catalog-pane:last-child button")!.click());
     expect(onInsert).toHaveBeenCalledWith(instruments[0]);
     expect(deviceTrigger.getAttribute("aria-expanded")).toBe("false");
   });

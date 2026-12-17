@@ -69,7 +69,6 @@ describe("StartupHub", () => {
 
     expect(container.textContent).toContain("Start something new");
     expect(container.textContent).toContain("Empty project");
-    expect(container.textContent).toContain("Open Project…");
     expect(container.querySelectorAll(".startup-hub-brand")).toHaveLength(1);
     expect(container.querySelector(".startup-hub-home-brand")).toBeNull();
 
@@ -85,7 +84,7 @@ describe("StartupHub", () => {
     const openBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="action-open-project"]',
     );
-    expect(openBtn).not.toBeNull();
+    expect(openBtn?.getAttribute("aria-label")).toBe("Open Project…");
     await act(async () => {
       openBtn?.click();
     });
@@ -97,7 +96,7 @@ describe("StartupHub", () => {
 
     expect(container.textContent).toContain("新しく始める");
     expect(container.textContent).toContain("空のプロジェクト");
-    expect(container.textContent).toContain("プロジェクトを開く…");
+    expect(container.querySelector('[data-testid="action-open-project"]')?.getAttribute("aria-label")).toBe("プロジェクトを開く…");
     expect(container.textContent).toContain("最近のプロジェクト");
     expect(container.textContent).toContain("サンプル");
     expect(container.textContent).toContain("設定");
@@ -199,7 +198,8 @@ describe("StartupHub", () => {
 
   it("does not invent templates when the catalog is empty", async () => {
     await renderHub();
-    expect(container.querySelectorAll(".hub-tile")).toHaveLength(3);
+    expect(container.querySelectorAll(".hub-tile")).toHaveLength(2);
+    expect(container.querySelector(".hub-top [data-testid='action-open-project']")).not.toBeNull();
   });
 
   it("renders template items when provided", async () => {
@@ -661,12 +661,12 @@ describe("StartupHub", () => {
       initialTab: "templates",
     });
 
-    const cards = Array.from(container.querySelectorAll(".hub-tile")).slice(1, -2);
+    const cards = Array.from(container.querySelectorAll(".hub-tile")).slice(1, -1);
     expect(cards.length).toBe(2);
 
     // First card: built-in only -> Built-in included, NOT "1 plugin(s) required"
-    expect(cards[0].textContent).toContain("Built-in included");
-    expect(cards[0].textContent).not.toContain("plugin(s) required");
+    expect(cards[0].getAttribute("aria-description")).toContain("Built-in included");
+    expect(cards[0].getAttribute("aria-description")).not.toContain("plugin(s) required");
 
     // Second card: has 1 external plugin -> "1 plugin(s) required"
     expect(cards[1].textContent).toContain("1 plugin(s) required");

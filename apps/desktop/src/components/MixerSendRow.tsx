@@ -17,7 +17,7 @@ export function MixerSendRow({ label, description, onToggle, value, saved, enabl
   onPreview: (gain: number) => void;
   onCommit: (gain: number) => void;
   onCancel: () => void;
-  onActions: (x: number, y: number) => void;
+  onActions: (x: number, y: number, menu?: boolean) => void;
 }) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
@@ -69,12 +69,16 @@ export function MixerSendRow({ label, description, onToggle, value, saved, enabl
       }} /> : <div className="send-route">
       <span className="mixer-send-label">{dragging ? gainLabel : `${unavailable ? "! " : ""}${label}`}</span>
       <button type="button" className="send-power" aria-pressed={enabled} disabled={disabled}
-        aria-label={`${routeLabel} · ${t("send.enableToggle")}`} onClick={onToggle}><Icon name="power" size={12} /></button>
+        aria-label={`${routeLabel} · ${t("send.enableToggle")}`} onClick={onToggle}><Icon name="power" size={15} /></button>
       <button type="button" className="send-path" disabled={disabled} aria-haspopup="dialog"
         aria-label={`${routeLabel} · ${t("cmd.updateSendRoute")}`} onClick={event => {
           const bounds = event.currentTarget.getBoundingClientRect();
-          onActions(bounds.left, bounds.bottom);
-        }}>⌄</button>
+          onActions(bounds.left, bounds.bottom, true);
+        }}>
+        <svg width="12" height="15" viewBox="0 0 12 15" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+          <path d="M3 6l3-3 3 3M3 9l3 3 3-3" />
+        </svg>
+      </button>
     </div>}
     <div className="send-dial" title={`${routeLabel} · ${gainLabel}`}>
       <i aria-hidden="true" style={{ transform: `rotate(${(clamped - MIN) / (MAX - MIN) * 270 - 135}deg)` }} />

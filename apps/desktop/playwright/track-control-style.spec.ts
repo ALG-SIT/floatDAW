@@ -91,7 +91,7 @@ for (const width of [1440, 1000]) {
     await page.keyboard.press("Escape");
     await page.evaluate(async () => { const m = await import("/src/meteringStore.ts"); m.updateMetering({ tracks: { audio: [0.5, 0.4], midi: [0.3, 0.3], bus: [0.2, 0.2], master: [0.1, 0.1] } }); });
     await expect(headers.locator(".peak-meter.decorative")).toHaveCount(4);
-    // The pan dial is 28px, its hit area matches the drawn dial, and it sits centred
+    // The pan dial is 24px, its hit area matches the drawn dial, and it sits centred
     // across the two control rows; the fader ends where the button pairs end.
     for (const header of await headers.all()) {
       const g = await header.evaluate(el => {
@@ -112,8 +112,8 @@ for (const width of [1440, 1000]) {
       // One yellow held-peak marker per channel, each on its own bar.
       expect(g.holdRows).toEqual(g.barRows);
       expect(Math.abs(g.thumbGap[0] - g.thumbGap[1])).toBeLessThanOrEqual(0.5);
-      expect(g.dial).toEqual([28, 28]);
-      expect(g.hit).toEqual([28, 28]);
+      expect(g.dial).toEqual([24, 24]);
+      expect(g.hit).toEqual([24, 24]);
       expect(Math.abs(g.dialMid - g.rowsMid)).toBeLessThanOrEqual(1);
       expect(Math.abs(g.faderRight - g.buttonsRight)).toBeLessThanOrEqual(0.5);
     }

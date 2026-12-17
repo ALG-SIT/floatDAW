@@ -545,10 +545,43 @@ describe("built-in device editors", () => {
     expect(container.querySelector(".sampler-empty")).not.toBeNull();
   });
 
+  it("pages all MIDI notes without committing or leaving a held key sounding", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    const [down, up] = container.querySelectorAll<HTMLButtonElement>(".sampler-octave");
+    const notes = new Set<number>();
+    await act(async () => { pointer(container.querySelector("[data-key='60']")!, "pointerdown", 7, 20); });
+    for (let step = 0; step < 8 && !down.disabled; step++) await act(async () => down.click());
+    expect(down.disabled).toBe(true);
+    for (let step = 0; step < 8; step++) {
+      const keys = container.querySelectorAll("[data-key]");
+      expect(keys).toHaveLength(48);
+      keys.forEach(key => notes.add(Number(key.getAttribute("data-key"))));
+      if (up.disabled) break;
+      await act(async () => up.click());
+    }
+    expect(up.disabled).toBe(true);
+    expect(notes.size).toBe(128);
+    expect(calls("trigger_instrument_note")[1]).toMatchObject({ note: 60, velocity: 0 });
+    expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
+  });
+
+  it("sets the top MIDI root from the sample strip in one edit", async () => {
+    await render("float.sampler");
+    const root = container.querySelector<HTMLSelectElement>(".device-sample-strip select")!;
+    expect(root.options.length).toBe(128);
+    await act(async () => {
+      root.value = "127";
+      root.dispatchEvent(new Event("change", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    expect(calls("set_plugin_editor_parameter")).toEqual([
+      expect.objectContaining({ paramId: "zone1_root_note", value: 127 }),
+    ]);
+  });
+
   it("tints every key a loaded zone answers", async () => {
     await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
-    // One zone with the default full range answers all 88 drawn keys.
-    expect(container.querySelectorAll(".sampler-key-zone")).toHaveLength(88);
+    expect(container.querySelectorAll(".sampler-key-zone")).toHaveLength(48);
     expect(container.querySelector(".sampler-empty")).toBeNull();
   });
 
@@ -574,9 +607,9 @@ describe("built-in device editors", () => {
     expect(container.querySelector("[data-testid='sampler-sample-name']")!.textContent).toBe("piano");
     const buttons = Array.from(container.querySelectorAll(".device-sample-strip button")) as HTMLButtonElement[];
     // A detached editor may not reach an arbitrary file, so it offers no Load.
-    expect(buttons.map((node) => node.textContent)).toEqual(["Root · C4", "Play", "Clear"]);
+    expect(buttons.map((node) => node.textContent)).toEqual(["Play", "Clear"]);
     await act(async () => {
-      buttons[2].click();
+      buttons[1].click();
     });
     expect(calls("clear_instrument_sample")).toEqual([{ instanceId: "inst-float.sampler", slot: 0 }]);
   });

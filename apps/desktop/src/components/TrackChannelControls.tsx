@@ -1,11 +1,25 @@
 import { useI18n } from "../i18n";
 import type { ReactNode } from "react";
-import { dbToUnit, FADER_MIN_DB, formatDb, unitToDb } from "./dbMapping";
+import { dbToUnit, FADER_MIN_DB, formatDb, formatLevelReadout, METER_TICKS, NO_READING, stripMeterUnit, unitToDb } from "./dbMapping";
 import type { TrackDetail } from "../types";
 import Fader from "./Fader";
 import Knob from "./Knob";
-import { PAN_ENTRY, formatPan } from "../panUnits";
+import { PAN_ENTRY, formatPan, STRIP_PAN_ENTRY, formatStripPan } from "../panUnits";
 import PeakMeter from "./PeakMeter";
+import { useTrackMeter } from "../meteringStore";
+
+function StripMeter({ trackId }: { trackId: string }) {
+  const { t } = useI18n();
+  const level = useTrackMeter(trackId);
+  const peak = level ? formatLevelReadout(20 * Math.log10(Math.max(...level)), -60) : NO_READING;
+  return <>
+    <span className="strip-peak" title={`${t("analysis.chip.peak")}: ${peak} dBFS`}>{peak}</span>
+    <div className="strip-meter-scale" aria-hidden="true">
+      {METER_TICKS.map(db => <i key={db}>{db}</i>)}
+    </div>
+    {level ? <PeakMeter level={level} scale={stripMeterUnit} /> : <div className="strip-meter-empty" aria-hidden="true" />}
+  </>;
+}
 
 export interface TrackChannelControlsProps {
   track: TrackDetail;
@@ -68,8 +82,8 @@ export function TrackChannelControls({
     defaultValue={0}
     centerSnap
     label={header ? `${track.name}, ${t("track.panLabel")}` : t("track.panLabel")}
-    format={formatPan}
-    entry={PAN_ENTRY}
+    format={variant === "compact" ? formatStripPan : formatPan}
+    entry={variant === "compact" ? STRIP_PAN_ENTRY : PAN_ENTRY}
     step={0.01}
     onChange={onPreviewPan}
     onCommit={onCommitPan}
@@ -89,7 +103,7 @@ export function TrackChannelControls({
           // Peak meters report signal level, not applied fader gain. No IPC readout exposes the latter.
           readoutAside={automatedGain && mixerPlaying && <span className="mixer-live-gain" title={t("mixer.liveGainUnavailable")}>{t("mixer.liveGain")} —</span>}
         />
-        {meter && <PeakMeter trackId={track.track_id} />}
+        {meter && (variant === "compact" ? <StripMeter trackId={track.track_id} /> : <PeakMeter trackId={track.track_id} />)}
       </div>}
       <div className="channel-buttons">
         <button

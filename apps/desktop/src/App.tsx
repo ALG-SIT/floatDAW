@@ -2,6 +2,7 @@ import { editConfirmationRequired, historyConfirmationCopy, type HistoryDirectio
 import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
+import { TIMELINE_RULER_HEIGHT } from "./arrangementLayout";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import "./export-audio.css";
@@ -1568,7 +1569,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
   }, [contextOpen, closeContext]);
-  const [browserWidth, setBrowserWidth] = useState(() => {
+  const [savedBrowserWidth, setBrowserWidth] = useState<number | null>(() => {
     const saved = localStorage.getItem("float-browser-width");
     if (saved) {
       const parsed = parseInt(saved, 10);
@@ -1576,8 +1577,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return Math.max(150, Math.min(400, parsed));
       }
     }
-    return 300;
+    return null;
   });
+  const browserWidth = savedBrowserWidth ?? (browserTab === "inspector" ? 205 : 300);
   const [contextWidth, setContextWidth] = useState(() => {
     const saved = localStorage.getItem("float-context-width");
     if (saved) {
@@ -4481,7 +4483,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           {(track.kind === "audio" || track.kind === "midi") && <button type="button"
             className={`track-channel-button record-arm${armed ? " active" : ""}`} disabled={inputLocked}
             aria-pressed={armed} aria-label={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
-            onClick={event => { event.stopPropagation(); void run(() => armTrack(track), false); }}><Icon name="record" size={10} /></button>}
+            title={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
+            onClick={event => { event.stopPropagation(); void run(() => armTrack(track), false); }}>R</button>}
+          {track.kind === "audio" && <button type="button" className="track-channel-button input-monitor" disabled
+            aria-label={t("track.monitorUnavailable")} title={t("track.monitorUnavailable")}>I</button>}
         </TrackChannelControls>
       </article>
     );
@@ -4790,7 +4795,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
-          <div className="timeline-viewport" style={{ position: "relative" }}>
+          <div className="timeline-viewport" style={{ position: "relative", "--timeline-ruler-height": `${TIMELINE_RULER_HEIGHT}px` } as React.CSSProperties}>
               {tracks.length === 0 && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}

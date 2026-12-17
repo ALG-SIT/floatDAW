@@ -231,6 +231,6 @@ describe("PluginCatalogBrowser", () => {
     await act(async () => window.dispatchEvent(new Event("resize")));
     const picker = document.body.querySelector<HTMLElement>(".plugin-ux-picker");
     expect(picker).not.toBeNull();
-    expect(Number.parseFloat(picker!.style.left)).toBeLessThanOrEqual(window.innerWidth - 360);
+    expect(Number.parseFloat(picker!.style.left)).toBeLessThanOrEqual(window.innerWidth - 179 - 8);
   });
 });

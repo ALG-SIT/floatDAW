@@ -77,6 +77,19 @@ describe("TrackChannelControls", () => {
     expect(container.querySelector(".channel-buttons")?.previousElementSibling?.className).toBe("channel-fader");
   });
 
+  it("keeps sub-scale gains distinct from silence and reports the louder output channel", () => {
+    const props = render({ gain: -75.3, meter: true });
+    expect(container.querySelector(".fader-value")?.textContent).toBe("-75.3 dB");
+    expect(container.querySelector(".strip-peak")?.textContent).toBe("—");
+    act(() => updateMetering({ tracks: { [track.track_id]: [0.1, 0.5] } }));
+    expect(container.querySelector(".strip-peak")?.textContent).toBe("-6.0");
+    act(() => updateMetering({ tracks: { [track.track_id]: [0, 0] } }));
+    expect(container.querySelector(".strip-peak")?.textContent).toBe("−∞");
+    expect(props.onCommitGain).not.toHaveBeenCalled();
+    render({ gain: -90 });
+    expect(container.querySelector(".fader-value")?.textContent).toBe("−∞ dB");
+  });
+
   it("stacks inspector controls with a visible pan label", () => {
     render({ variant: "inspector" });
     const controls = container.querySelector(".track-channel-controls-inspector")!;

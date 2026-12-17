@@ -560,6 +560,49 @@ describe("TrackSends", () => {
       expect(onAddSend).toHaveBeenCalledTimes(2);
     });
 
+    async function clickSend(selector: string) {
+      await act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+    }
+
+    it("offers only actual destinations and keeps the source port on reassignment", async () => {
+      const other = { ...busTrack1, track_id: "other", name: "Echo" };
+      const used = { ...busTrack1, track_id: "used", name: "Used" };
+      const send = { ...route, source_output: { instance: "inst-synth-1", bus: 1 } };
+      const onUpdateSendRoute = vi.fn(), onCommitGain = vi.fn();
+      await renderTrackSends({ variant: "mixer", track: { ...audioTrack1, gain_db: -7.5 },
+        tracks: [audioTrack1, busTrack1, other, used], sends: [send, { ...route, destination: used.track_id }],
+        onUpdateSendRoute, onCommitGain }, "ja");
+      expect(container.querySelector(".mixer-send-label")?.textContent).toBe("バス 1");
+      await clickSend(".send-path");
+      expect(document.activeElement?.getAttribute("type")).toBe("search");
+      expect(document.querySelector(".send-menu")?.textContent).not.toContain("ポストパン");
+      await clickSend(".send-menu-copy");
+      expect(onCommitGain).toHaveBeenCalledExactlyOnceWith(send.source, send.destination, -7.5, false, true, send.source_output, undefined);
+      await clickSend(".send-path");
+      await clickSend(".send-menu-buses");
+      const choices = document.querySelectorAll<HTMLButtonElement>(".send-menu-branch button.send-choice");
+      expect(choices).toHaveLength(3);
+      expect(choices[0].getAttribute("aria-current")).toBe("true");
+      expect(choices[2].disabled).toBe(true);
+      await act(async () => choices[1].click());
+      expect(onUpdateSendRoute).toHaveBeenCalledExactlyOnceWith(send, undefined, null, other.track_id);
+    });
+
+    it("searches for plugin inputs when adding and keeps the full port identity", async () => {
+      const onAddSend = vi.fn();
+      await renderTrackSends({ variant: "mixer", sends: [route], onAddSend });
+      await clickSend(".send-menu-add");
+      expect(document.querySelector<HTMLButtonElement>(".send-choice")?.disabled).toBe(true);
+      const search = document.querySelector<HTMLInputElement>(".send-menu input")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(search, "SIDEchain");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(document.querySelectorAll(".send-choice")).toHaveLength(1);
+      await clickSend(".send-choice");
+      expect(onAddSend).toHaveBeenCalledExactlyOnceWith(route.source, audioTrack2.track_id, { instance: "inst-comp-2", bus: 1 }, null);
+    });
+
     it("keeps the send identity for power, numeric level and route actions", async () => {
       const onToggleEnabled = vi.fn(), onCommitGain = vi.fn();
       await renderTrackSends({ variant: "mixer", sends: [route], onToggleEnabled, onCommitGain });
@@ -572,6 +615,7 @@ describe("TrackSends", () => {
       await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })));
       expect(onCommitGain).toHaveBeenCalledExactlyOnceWith(route.source, route.destination, -12.3, false, true, undefined, undefined);
       await act(async () => container.querySelector<HTMLButtonElement>(".send-path")!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>(".send-menu-details")!.click());
       expect(document.querySelector(".send-dialog .send-pre-toggle")).not.toBeNull();
     });
 

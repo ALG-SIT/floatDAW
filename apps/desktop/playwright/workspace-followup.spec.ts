@@ -48,7 +48,7 @@ test("mixer fader and meters stay aligned at fixed size as the editor expands", 
   expect((await strip.boundingBox())!.width).toBe(98);
   expect(expanded).toBe(initial);
   expect(expandedMeter).toBe(initialMeter);
-  expect(expanded).toBe(195);
+  expect(expanded).toBe(202);
   await expect(fader).toBeInViewport({ ratio: 1 });
   await expect(meter).toBeInViewport({ ratio: 1 });
   expect(Math.abs(faderBox!.y - meterBox!.y)).toBeLessThan(2);

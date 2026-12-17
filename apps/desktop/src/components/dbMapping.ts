@@ -2,6 +2,26 @@ export const FADER_MIN_DB = -90;
 export const FADER_MAX_DB = 6;
 export const UNITY_POSITION = 0.78;
 
+// Strip only: the last printed interval includes a short tail to the legacy silence stop.
+export const STRIP_TICKS = [6, 3, 0, -3, -6, -10, -15, -20, -30, -40, FADER_MIN_DB];
+const stripDepth = [0, .10, .20, .30, .40, .51, .61, .71, .82, .91, .965, 1];
+const stripDb = [...STRIP_TICKS.slice(0, -1), -60, FADER_MIN_DB];
+export const METER_TICKS = [0, 3, 6, 9, 12, 15, 18, 21, 24, 30, 35, 40, 50, 60];
+const meterDepth = METER_TICKS.map((_, i) => i / (METER_TICKS.length - 1));
+
+function interpolate(value: number, from: number[], to: number[]): number {
+  const ascending = from[0] < from[1];
+  const i = from.findIndex(stop => ascending ? stop >= value : stop <= value);
+  if (i < 0) return to[to.length - 1];
+  if (i === 0) return to[0];
+  const fraction = (value - from[i - 1]) / (from[i] - from[i - 1]);
+  return to[i - 1] + fraction * (to[i] - to[i - 1]);
+}
+
+export const stripDbToUnit = (db: number) => 1 - interpolate(db, stripDb, stripDepth);
+export const stripUnitToDb = (unit: number) => interpolate(1 - unit, stripDepth, stripDb);
+export const stripMeterUnit = (amplitude: number) => 1 - interpolate(-20 * Math.log10(amplitude), METER_TICKS, meterDepth);
+
 export function dbToUnit(db: number): number {
   const clamped = Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, db));
   if (clamped <= 0) {

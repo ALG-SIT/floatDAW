@@ -3,12 +3,22 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { installTauriFixture } from "./tauriFixture";
 
-async function startHub(page: Page, providerFixture: false | "add" | "remove" | "edit" = false) {
+async function startHub(page: Page, providerFixture: false | "add" | "remove" | "edit" = false, parity = false) {
   await installTauriFixture(page);
-  await page.addInitScript(providerFixture => {
+  await page.addInitScript(({ providerFixture, parity }) => {
     const ipc = (window as Window & { __TAURI_INTERNALS__?: { invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__!;
     const original = ipc.invoke.bind(ipc);
     ipc.invoke = async (command, args) => {
+      if (parity && command === "get_app_settings") {
+        const settings = await original(command, args) as import("../src/types").AppSettings;
+        return { ...settings, general: { ...settings.general, language: "ja" } };
+      }
+      if (parity && ["app_update_status", "check_app_update", "download_app_update", "apply_app_update"].includes(command)) {
+        document.documentElement.dataset.updateAction = command;
+        const offer = command === "app_update_status" ? null
+          : { version: "0.5.0", notes: null, verified: command === "download_app_update" };
+        return { current_version: "0.4.0", unavailable: null, offer };
+      }
       if (providerFixture) {
         const data = document.documentElement.dataset;
         if (command === "list_ai_models") return [{ id: "fixture-chat" }];
@@ -33,7 +43,9 @@ async function startHub(page: Page, providerFixture: false | "add" | "remove" | 
         { path: "/Music/Jazz.float", name: "Jazz", available: true, last_opened_unix: Math.floor(Date.now() / 1000) - 300 },
         { path: "/Music/Old.float", name: "Old", available: false, last_opened_unix: 0 },
       ];
-      if (command === "list_project_templates") return [
+      if (command === "list_project_templates") return parity ? ["recording", "beat", "mixing"].map(key => ({
+        id: `factory:${key}`, name: key, factory_key: key, description: "", kind: "template", required_plugins: [],
+      })) : [
         { id: "fixture-band", name: "Studio Template", description: "Recording setup", kind: "template", required_plugins: [] },
       ];
       if (command === "choose_startup_project") {
@@ -46,7 +58,7 @@ async function startHub(page: Page, providerFixture: false | "add" | "remove" | 
       }
       return original(command, args);
     };
-  }, providerFixture);
+  }, { providerFixture, parity });
   await page.goto("/");
 }
 
@@ -171,6 +183,59 @@ test("settings theme segmented buttons stay on a single line in Japanese", async
     expect(button.overflowX, `${button.text} should not clip horizontally`).toBe(false);
   }
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test(`v6 geometry and project / app update actions (${theme})`, async ({ page }) => {
+    await page.setViewportSize({ width: 980, height: 840 });
+    await page.emulateMedia({ colorScheme: theme });
+    await startHub(page, false, true);
+    const tiles = page.locator(".hub-tile");
+    await expect(tiles).toHaveText(["空のプロジェクト", "レコーディング", "ビート制作", "ミキシング", "サンプル"]);
+    const geometry = await tiles.evaluateAll(nodes => nodes.map(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    }));
+    expect(geometry.map(({ width, height }) => [width, height])).toEqual(Array.from({ length: 5 }, () => [180, 86]));
+    expect(new Set(geometry.map(({ y }) => y)).size).toBe(1);
+    expect(geometry[1].x - geometry[0].x - geometry[0].width).toBe(8);
+    const row = page.getByRole("listitem").filter({ hasText: "/Music/Jazz.float" });
+    expect((await row.boundingBox())?.height).toBe(53);
+    const evidence = process.env.FLOAT_HUB_PARITY_EVIDENCE;
+    await row.hover();
+    if (evidence) {
+      mkdirSync(evidence, { recursive: true });
+      await page.screenshot({ path: join(evidence, `project-${theme}.png`) });
+    }
+    await page.getByTestId("action-open-project").click();
+    await expect(page.locator("html")).toHaveAttribute("data-startup-choice", /"kind":"open"/);
+    await page.setViewportSize({ width: 1150, height: 850 });
+    await page.getByRole("button", { name: "設定", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "設定", exact: true });
+    await dialog.getByRole("tab", { name: "アップデート", exact: true }).click();
+    await expect(dialog.getByRole("heading", { name: "Float DAW" })).toBeVisible();
+    await expect(dialog.getByRole("heading", { name: "アップデート", exact: true })).toHaveCount(0);
+    await expect(dialog.locator(".app-update-version img")).toBeVisible();
+    const card = dialog.locator(".app-update-card");
+    const check = card.getByRole("button", { name: "更新を確認", exact: true });
+    await expect(check).toBeEnabled();
+    const update = await card.boundingBox();
+    expect(update?.width).toBe(786);
+    expect(update?.height).toBe(129);
+    console.log(JSON.stringify({ theme, tiles: geometry, recentHeight: 53, update }));
+    if (evidence) await dialog.screenshot({ path: join(evidence, `update-${theme}.png`) });
+    await check.click();
+    await expect(page.locator("html")).toHaveAttribute("data-update-action", "check_app_update");
+    await card.getByRole("button", { name: "ダウンロード", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-update-action", "download_app_update");
+    const apply = card.getByRole("button", { name: "保存して再起動", exact: true });
+    await expect(apply).toBeEnabled();
+    if (evidence) await dialog.screenshot({ path: join(evidence, `update-ready-${theme}.png`) });
+    await apply.click();
+    await expect(page.locator("html")).toHaveAttribute("data-update-action", "apply_app_update");
+    await dialog.getByRole("button", { name: "閉じる", exact: true }).click();
+    await expect(dialog).toBeHidden();
+  });
+}
 
 // Optional fixed-size evidence capture; test fixture paths are never opened.
 const evidence = process.env.FLOAT_HUB_EVIDENCE;

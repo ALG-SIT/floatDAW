@@ -23,20 +23,20 @@ const open = async () => { await act(async () => node.querySelector<HTMLButtonEl
 const setValue = (el: HTMLInputElement, v: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, v); };
 const enter = async (el: HTMLInputElement, key = "Enter") => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); });
 
-describe("pan typed entry is an integer -100..100 while the backend stays -1..1", () => {
-  it("shows the integer percent that the label implies, not a -1..1 decimal", async () => {
+describe("strip pan typed entry is an integer -64..63 while the backend stays -1..1", () => {
+  it("shows the integer position that the label implies, not a -1..1 decimal", async () => {
     await mount(0.5);
-    expect(node.querySelector(".knob-value")!.textContent).toBe("R50");
-    expect((await open()).value).toBe("R50");
+    expect(node.querySelector(".knob-value")!.textContent).toBe("R32");
+    expect((await open()).value).toBe("R32");
   });
   it("starts the entry in the same L/C/R notation as the readout", async () => {
     await mount(-0.37);
-    expect((await open()).value).toBe("L37");
+    expect((await open()).value).toBe("L24");
     await enter(node.querySelector<HTMLInputElement>(".knob-value-input")!, "Escape");
     await mount(0);
     expect((await open()).value).toBe("C");
   });
-  it.each([["50", 0.5], ["-100", -1], ["100", 1], ["150", 1], ["-250", -1], ["33.6", 0.34], ["-33.4", -0.33], ["+20", 0.2], ["0", 0]])("commits %s as backend %s exactly once", async (typed, expected) => {
+  it.each([["50", 50 / 63], ["L64", -1], ["R63", 1], ["-100", -1], ["100", 1], ["150", 1], ["-250", -1], ["33.6", 34 / 63], ["-33.4", -33 / 64], ["+20", 20 / 63], ["0", 0]])("commits %s as backend %s exactly once", async (typed, expected) => {
     await mount(0.1);
     const input = await open(); setValue(input, typed);
     await enter(input);
@@ -47,6 +47,12 @@ describe("pan typed entry is an integer -100..100 while the backend stays -1..1"
     await mount(0.1);
     const input = await open(); setValue(input, typed);
     await enter(input);
+    expect(commit).not.toHaveBeenCalled();
+  });
+  it("does not quantize the existing pan when the display is accepted unchanged", async () => {
+    await mount(0.2713);
+    await enter(await open());
+    expect(preview).not.toHaveBeenCalled();
     expect(commit).not.toHaveBeenCalled();
   });
   it("Escape leaves the value alone and commits nothing", async () => {

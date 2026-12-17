@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ACP_AGENTS, acpAgentLabel, type AcpAgent } from "../../acp";
 import { useI18n } from "../../i18n";
-import { AiSettingsRow } from "./AiSettingsRow";
 import "./acp-settings.css";
 
 type Adapter = {
@@ -61,14 +60,9 @@ function ConnectedUsage({ agent }: { agent: AcpAgent }) {
     return !Number.isFinite(resetTime) || resetTime > Date.now();
   });
   return <div className="aiP-acp-usage" data-testid={`acp-usage-${agent}`}>
-    {usage.context && <small>{t("acpSettings.context", { used: number.format(usage.context.used), size: number.format(usage.context.size) })}</small>}
-    <div className="aiP-acp-quota-head">
-      <small>{t(meters.length ? "acpSettings.quota" : usage.quota_supported ? "acpSettings.noQuotaData" : "acpSettings.quotaUnsupported")}</small>
-      {usage.quota_refresh_supported && <button type="button" className="secondary" disabled={refreshing} onClick={() => setRefresh(n => n + 1)}>{t("acpSettings.refreshUsage")}</button>}
-    </div>
     {meters.map((meter, index) => {
-      const window = meter.label === "PT5H" ? t("acpSettings.fiveHour") : meter.label === "P7D" ? t("acpSettings.weekly") : meter.label;
-      const label = `${meter.pool} · ${window}`;
+      const windowLabel = meter.label === "PT5H" ? t("acpSettings.fiveHour") : meter.label === "P7D" ? t("acpSettings.weekly") : meter.label;
+      const label = `${meter.pool} · ${windowLabel}`;
       const expires = resetTimeOf(meter);
       return <div className="aiP-acp-meter" key={`${label}-${index}`}>
         <small>{label}</small>
@@ -79,6 +73,13 @@ function ConnectedUsage({ agent }: { agent: AcpAgent }) {
         {Number.isFinite(expires) && <time dateTime={new Date(expires).toISOString()}>{t("acpSettings.resets", { time: date.format(expires) })}</time>}
       </div>;
     })}
+    {(usage.context || !meters.length || usage.quota_refresh_supported) && <div className="aiP-acp-quota-head">
+      <div className="aiP-acp-usage-summary">
+        {usage.context && <small>{t("acpSettings.context", { used: number.format(usage.context.used), size: number.format(usage.context.size) })}</small>}
+        {!meters.length && <small>{t(usage.quota_supported ? "acpSettings.noQuotaData" : "acpSettings.quotaUnsupported")}</small>}
+      </div>
+      {usage.quota_refresh_supported && <button type="button" className="secondary" disabled={refreshing} onClick={() => setRefresh(n => n + 1)}>{t("acpSettings.refreshUsage")}</button>}
+    </div>}
   </div>;
 }
 
@@ -113,12 +114,13 @@ export function AcpSettingsSection({ agents, onConnectAgent }: { agents?: Partia
     } catch { setFailed(true); }
     finally { setInstalling(false); }
   };
-  return <section id="aiP-acp">
-    <div className="aiP-acp-heading"><h3>{t("aiP.external")}</h3>
+  return <section id="aiP-acp" aria-labelledby="aiP-acp-title">
+    <div className="aiP-acp-heading"><h3 id="aiP-acp-title">{t("acpSettings.title")}</h3>
       <button type="button" className="secondary" disabled={checking || installing} onClick={() => setCheck(n => n + 1)}>{t(checking ? "acpSettings.checking" : "acpSettings.check")}</button>
     </div>
-    <div className="aiP-group">
+    <ul className="aiP-acp-list" role="list">
       {ACP_AGENTS.map(agent => {
+        const connected = agents?.[agent] === true;
         const name = acpAgentLabel(agent);
         const status = versions[agent];
         const managed = status && status !== "error" && status.source === "managed" ? status : undefined;
@@ -130,21 +132,26 @@ export function AcpSettingsSection({ agents, onConnectAgent }: { agents?: Partia
           status.source === "external" && t("acpSettings.external"),
           status.source === "unsupported" && t("acpSettings.platformUnsupported"),
         ].filter(Boolean).join(" · ");
-        return <div className="aiP-entry" key={agent}>
-          <AiSettingsRow name={name} detail={versionDetail || t("acp.description", { agent: name })} color={agent === "claude" ? "#a95539" : "#444"}>
+        return <li className="aiP-acp-entry" key={agent}>
+          <div className="aiP-acp-row">
+            <div className="aiP-acp-name">
+              <strong>{name}</strong>
+              <small className={`aiP-status${connected ? " ok" : ""}`}>{t(connected ? "acp.connected" : "aiP.notConnected")}</small>
+            </div>
             <div className="aiP-acp-actions">
-              {agents?.[agent] ? <small className="aiP-status ok">{t("acp.connected")}</small> : onConnectAgent && <button type="button" className="secondary" onClick={() => onConnectAgent(agent)}>{t("acp.connect", { agent: name })}</button>}
+              {versionDetail && <small>{versionDetail}</small>}
               {pendingVersion && <small className="aiP-status" role="status">{t("acpSettings.nextConnection")}</small>}
+              {!connected && onConnectAgent && <button type="button" className="secondary" onClick={() => onConnectAgent(agent)}>{t("acp.connect", { agent: name })}</button>}
               {managed?.update_version && <button type="button" className="secondary" disabled={checking || installing}
                 aria-label={t("acpSettings.updateAgent", { agent: name })}
                 onClick={() => { if (managed.update_version) { setFailed(false); setPending({ agent, current: managed.installed_version || managed.default_version || managed.active_version || "", version: managed.update_version }); } }}>
                 {t("acpSettings.update")}</button>}
             </div>
-          </AiSettingsRow>
-          {agents?.[agent] && <ConnectedUsage agent={agent} />}
-        </div>;
+          </div>
+          {connected && <ConnectedUsage agent={agent} />}
+        </li>;
       })}
-    </div>
+    </ul>
     <small className="aiP-acp-note">{t("acpSettings.managedOnly")}</small>
     {pending && <div className="aiP-overlay" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); if (!installing) setPending(undefined); } }}>
       <div className="aiP-compatible" role="dialog" aria-modal="true" aria-labelledby="aiP-acp-confirm">

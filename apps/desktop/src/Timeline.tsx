@@ -1,5 +1,6 @@
 import { shortcutHint } from "./components/ShortcutsDialog";
 import { DEFAULT_AUTOMATION_LANE_HEIGHT } from "./automationLaneHeight";
+import { TRACK_ROW_HEIGHT as LANE_HEIGHT_PX, TIMELINE_RULER_HEIGHT as RULER_HEIGHT_PX, TIMELINE_SCALE_HEIGHT as MARKER_ROW_TOP_PX } from "./arrangementLayout";
 import { readEditorPreferences, writeFollowPlayhead, subscribeEditorPreferences } from "./editorPreferences";
 import { quantizeRegionCommands, readQuantizePreferences } from "./quantizePreferences";
 import { Icon } from "./components/Icon";
@@ -61,9 +62,6 @@ import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 import { CHORD_LANE_HEIGHT } from "./components/ChordLane";
 import { isTextEditingTarget } from "./desktopInteraction";
 
-// Must match TrackHeader's non-automation height so the header and canvas
-// remain aligned when the input-device control takes a dedicated row.
-const LANE_HEIGHT_PX = 80;
 
 /** Returns a copy of `clip` whose extent expresses `lengthSamples` in the clip's own domain. */
 function withExtentSamples(
@@ -80,9 +78,6 @@ function withExtentSamples(
       : { type: "samples", len: duration.value },
   };
 }
-// Keep the time scale and named markers in separate 24px rows.
-const RULER_HEIGHT_PX = 48;
-const MARKER_ROW_TOP_PX = 24;
 const MIN_TIMELINE_CONTENT_HEIGHT_PX = 360;
 const RESIZE_EDGE_PX = 8;
 const MIN_SAMPLES_PER_PIXEL = 1;
@@ -1383,7 +1378,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                   }),
                 )),
                 height: RULER_HEIGHT_PX - MARKER_ROW_TOP_PX - 4,
-                lineHeight: "20px",
+                lineHeight: `${RULER_HEIGHT_PX - MARKER_ROW_TOP_PX - 4}px`,
                 backgroundColor: "var(--accent-soft)",
                 borderRadius: 3,
                 padding: "0 4px",

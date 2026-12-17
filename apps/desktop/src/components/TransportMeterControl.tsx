@@ -44,8 +44,11 @@ export function TransportMeterControl({ segment, revision, disabled, onCommit }:
       if (!box || !anchor) return;
       const { width, height } = box.getBoundingClientRect();
       const center = anchor.left + anchor.width / 2;
-      box.style.left = `${Math.max(8, Math.min(center - width / 2, window.innerWidth - width - 8))}px`;
-      box.style.top = `${Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - height - 8))}px`;
+      // DOMRects are in client pixels while fixed offsets inherit html/body zoom.
+      const zoom = (Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1)
+        * (Number.parseFloat(getComputedStyle(document.body).zoom) || 1);
+      box.style.left = `${Math.max(8, Math.min(center - width / 2, window.innerWidth - width - 8)) / zoom}px`;
+      box.style.top = `${Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - height - 8)) / zoom}px`;
     };
     position();
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
@@ -113,7 +116,10 @@ export function TransportMeterControl({ segment, revision, disabled, onCommit }:
     <button ref={trigger} type="button" className="transport-meter-trigger" disabled={disabled}
       title={label} aria-label={`${label}: ${visibleMeter}`} aria-haspopup={mode === "custom" ? "dialog" : "menu"}
       aria-expanded={!!mode} aria-controls={mode ? id : undefined}
-      onClick={() => mode ? close() : setEdit({ segment, revision, mode: "menu" })}>{visibleMeter}</button>
+      onClick={() => mode ? close() : setEdit({ segment, revision, mode: "menu" })}>
+      <span className="transport-meter-value">{visibleMeter}</span>
+      <span className="transport-meter-label">{label}</span>
+    </button>
     {mode && createPortal(<>
       <div className="transport-meter-dismiss" aria-hidden="true" onClick={mode === "custom" ? commitCustom : close} />
       <div ref={popup} id={id} data-space-owner className={`transport-meter-popup ${mode}`} role={mode === "menu" ? "menu" : "dialog"}

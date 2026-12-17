@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { installTauriFixture } from "./tauriFixture";
 import { openAgentSetup, openContextPanel, runNativeMenuCommand } from "./workspaceHelpers";
 import type { AppSettings } from "../src/types";
@@ -50,6 +52,7 @@ for (const theme of ["light", "dark"] as const) test(`checks ACP usage and stage
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await dialog.getByRole("tab", { name: "AI Partner", exact: true }).click();
   const section = dialog.locator("#aiP-acp");
+  await expect(section.getByRole("heading", { name: "ACP connections" })).toBeVisible();
   const usage = section.getByTestId("acp-usage-codex");
   await expect(usage).toContainText("Session context: 18,240 / 100,000 tokens");
   await expect(usage).toContainText("47% used");
@@ -58,15 +61,28 @@ for (const theme of ["light", "dark"] as const) test(`checks ACP usage and stage
   expect(meterBars[0]).toEqual(meterBars[1]);
   await expect(section.locator(".aiP-acp-usage")).toHaveCount(1);
   await expect(section.getByRole("button", { name: "Check adapter versions" })).toBeEnabled();
-  const geometry = await section.locator(".aiP-sr").evaluateAll(rows => rows.map(row => ({
+  const geometry = await section.locator(".aiP-acp-row").evaluateAll(rows => rows.map(row => ({
     height: row.getBoundingClientRect().height,
-    lead: row.querySelector(".aiP-tx")?.getBoundingClientRect().left,
+    lead: row.querySelector(".aiP-acp-name")?.getBoundingClientRect().left,
     overflow: row.scrollWidth - row.clientWidth,
   })));
+  expect(geometry).toHaveLength(4);
   expect(new Set(geometry.map(row => row.lead)).size).toBe(1);
-  expect(geometry.every(row => row.height >= 48 && row.overflow === 0)).toBe(true);
-  console.log(JSON.stringify({ theme, geometry, meterBars }));
+  expect(geometry.every(row => row.height === 51 && row.overflow === 0)).toBe(true);
+  const width = (await section.boundingBox())?.width;
+  expect(width).toBe(786);
+  const refresh = section.getByRole("button", { name: "Refresh quota" });
+  const initialRefreshes = (await actions()).filter(x => x.action === "usage_refresh").length;
+  await refresh.click();
+  await expect.poll(async () => (await actions()).filter(x => x.action === "usage_refresh").length).toBe(initialRefreshes + 1);
+  await expect(refresh).toBeEnabled();
+  console.log(JSON.stringify({ theme, width, geometry, meterBars }));
   await section.screenshot({ path: info.outputPath(`acp-usage-${theme}.png`) });
+  if (process.env.FLOAT_HUB_PARITY_EVIDENCE) {
+    const evidence = process.env.FLOAT_HUB_PARITY_EVIDENCE;
+    mkdirSync(evidence, { recursive: true });
+    await dialog.screenshot({ path: join(evidence, `acp-${theme}.png`) });
+  }
   await section.getByRole("button", { name: "Update Codex adapter…" }).click();
   const confirm = page.getByRole("dialog", { name: "Update Codex adapter…" });
   await expect(confirm).toContainText("2.2.2 → 2.16.1");

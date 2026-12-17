@@ -1,9 +1,17 @@
 .transport-display .transport-meter-trigger {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-rows: 20px 14px;
+  place-items: center;
+  align-content: center;
+  flex: 0 0 65.5px;
+  width: 65.5px;
   min-height: 0;
-  height: 20px;
-  padding: 0 4px;
+  height: 50px;
+  padding: 0;
   border: 0;
-  border-radius: var(--radius-xs);
+  border-inline-start: 1px solid var(--line);
+  border-radius: 0;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -12,17 +20,22 @@
   line-height: 20px;
   font-variant-numeric: inherit;
 }
+.transport-display .transport-meter-trigger:last-child { border-radius: 0 9px 9px 0; }
+.transport-display .transport-meter-value { font: inherit; }
+.transport-display .transport-meter-label { color: var(--text-secondary); font-size: 10px; font-weight: 400; line-height: 14px; }
+.transport-display .transport-meter-trigger + .transport-key { padding-inline: 8px; border-inline-start: 1px solid var(--line); border-radius: 0 9px 9px 0; }
 .transport-display .transport-meter-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--surface-1); }
+.transport-display .transport-meter-trigger:focus-visible { outline-offset: -2px; }
 .transport-meter-dismiss { position: fixed; inset: 0; z-index: 45; }
 .transport-meter-popup {
   position: fixed;
   z-index: 46;
-  width: min(138px, calc(100vw - 16px));
+  width: min(120px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
   overflow: auto;
-  padding: 4px;
+  padding: 5px;
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
   background: var(--surface-1);
   color: var(--text-primary);
   box-shadow: 0 8px 24px var(--shadow-color);
@@ -34,8 +47,8 @@
   align-items: center;
   gap: 5px;
   width: 100%;
-  min-height: 26px;
-  padding: 3px 6px;
+  min-height: 27px;
+  padding: 3px 2px 3px 8px;
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -43,19 +56,23 @@
   text-align: start;
   font-size: inherit;
 }
-.transport-meter-popup.menu button:is(:hover, :focus-visible) { background: var(--surface-2); }
+.transport-meter-popup.menu button:focus-visible { background: var(--accent-soft); }
+.transport-meter-popup.menu button:hover { background: var(--accent); color: var(--on-accent); }
 .transport-meter-popup.menu svg { display: block; }
-.transport-meter-popup hr { border: 0; border-top: 1px solid var(--line); margin: 3px 4px; }
-.transport-meter-popup.custom { width: min(302px, calc(100vw - 16px)); padding: 10px; }
+.transport-meter-popup hr { border: 0; border-top: 1px solid var(--line); margin: 5px 8px; }
+.transport-meter-popup.custom { width: min(232px, calc(100vw - 16px)); padding: 16px; border-radius: 16px; }
 .transport-meter-popup form {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 90px);
   align-items: center;
-  gap: 8px;
+  gap: 10px 6px;
 }
-.transport-meter-popup :is(input, select, .transport-meter-step button) { width: 100%; min-width: 0; height: 26px; }
-.transport-meter-popup .transport-meter-step { display: grid; grid-template-columns: 26px minmax(0, 1fr) 26px; gap: 4px; }
-.transport-meter-popup .transport-meter-step button { padding: 0; }
+.transport-meter-popup form > label { text-align: end; }
+.transport-meter-popup :is(input, select, .transport-meter-step button) { width: 100%; min-width: 0; min-height: 0; height: 26px; padding: 2px 5px; }
+.transport-meter-popup .transport-meter-step { display: grid; grid-template-columns: 24px minmax(0, 1fr) 24px; align-items: center; height: 26px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-0); }
+.transport-meter-popup .transport-meter-step :is(button, input) { height: 24px; border: 0; padding: 0; background: transparent; }
+.transport-meter-popup .transport-meter-step button:hover { background: var(--surface-2); }
+.transport-meter-popup .transport-meter-step:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
 .transport-meter-popup input[type="number"] { text-align: center; appearance: textfield; }
 .transport-meter-popup input::-webkit-inner-spin-button { appearance: none; }
 .transport-meter-popup [aria-invalid="true"] { border-color: var(--text-danger, var(--accent)); }

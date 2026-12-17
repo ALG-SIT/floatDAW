@@ -216,7 +216,7 @@ export default function SettingsModal({
     <div className="export-dialog-backdrop" onClick={() => !busy && onClose()}>
       <div
         ref={dialogRef}
-        className="export-dialog-content settings-dialog settings-modal-shell"
+        className={`export-dialog-content settings-dialog settings-modal-shell${tab === "ai" || tab === "update" ? " settings-roomy" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
@@ -252,10 +252,10 @@ export default function SettingsModal({
             </div>
           </aside>
           <div ref={contentRef} className="settings-content" role="region" aria-label={t("settings.title")} tabIndex={0}>
-            <header className="settings-page-header">
+            {tab !== "update" && <header className="settings-page-header">
               <h2>{page ? t(page.label) : t("hubS.noSettings")}</h2>
               <CloseButton label={t("settings.close")} disabled={busy} onClick={onClose} />
-            </header>
+            </header>}
             {page?.lead && <p className="settings-page-lead">{t(page.lead)}</p>}
             <SettingsFilter.Provider value={rowQuery}>
         {tab === "general" && (
@@ -294,7 +294,7 @@ export default function SettingsModal({
           </div>
         )}
 
-        {tab === "update" && <AppUpdateSettings disabled={busy} />}
+        {tab === "update" && <AppUpdateSettings disabled={busy} onClose={onClose} />}
 
         {tab === "audio" && (
           <div className="settings-section" id="settings-audio-panel" role="tabpanel" aria-labelledby="settings-tab-audio">

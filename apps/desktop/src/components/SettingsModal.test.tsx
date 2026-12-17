@@ -208,7 +208,7 @@ describe("SettingsModal", () => {
 
     const aiHtml = renderServerString("en", { initialTab: "acp" });
     expect(aiHtml).toContain("settings-ai-panel");
-    expect(aiHtml).toContain("External agents (ACP)");
+    expect(aiHtml).toContain("ACP connections");
     for (const name of ["Codex", "Claude Agent", "Antigravity", "OpenCode"]) expect(aiHtml).toContain(name);
     expect(aiHtml).not.toContain("settings-acp-backend");
   });
@@ -421,7 +421,7 @@ describe("SettingsModal", () => {
     const html = renderServerString("en", { initialTab: "ai", initialAiProvider: "open_ai" });
     expect(html).toContain("OpenAI API key");
     expect(html).toContain("Use Jev for ambiguous requests");
-    for (const name of ["ChatGPT", "Anthropic", "Gemini", "Ollama", "LM Studio", "External agents (ACP)"]) expect(html).toContain(name);
+    for (const name of ["ChatGPT", "Anthropic", "Gemini", "Ollama", "LM Studio", "ACP connections"]) expect(html).toContain(name);
     expect(html).not.toContain("settings-ai-model");
     expect(html).not.toContain("Cloud consent");
   });

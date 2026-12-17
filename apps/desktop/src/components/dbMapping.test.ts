@@ -1,5 +1,19 @@
+import { stripDbToUnit, stripUnitToDb, stripMeterUnit, METER_TICKS } from "./dbMapping";
 import { describe, expect, it } from "vitest";
 import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, formatLevelReadout, NEG_INFINITY, NO_READING, unitToDb, UNITY_POSITION } from "./dbMapping";
+
+describe("strip scales", () => {
+  it("keeps the extended tail reversible and unity at 20% from the top", () => {
+    for (let db = -90; db <= 6; db += 0.25) expect(stripUnitToDb(stripDbToUnit(db))).toBeCloseTo(db, 8);
+    expect(stripDbToUnit(0)).toBe(.8);
+    expect(stripUnitToDb(0)).toBe(-90);
+  });
+  it("aligns each output level with its own mark", () => {
+    METER_TICKS.forEach((db, i) => expect(stripMeterUnit(10 ** (-db / 20))).toBeCloseTo(1 - i / 13));
+    expect(stripMeterUnit(0)).toBe(0);
+    expect(stripMeterUnit(2)).toBe(1);
+  });
+});
 
 describe("level readouts", () => {
   it("uses the single U+2212 minus-infinity glyph everywhere", () => {

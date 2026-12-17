@@ -52,7 +52,7 @@ describe("Shared ruler ordering", () => {
     expect((html.match(/class="timeline-sticky-ruler"/g) ?? [])).toHaveLength(1);
     expect(html.indexOf('class="timeline-sticky-ruler"')).toBeLessThan(html.indexOf('class="timeline-tempo-lane"'));
     expect(html.indexOf('class="timeline-tempo-lane"')).toBeLessThan(html.indexOf('class="timeline-region-layer"'));
-    expect(html).toContain("top:160px");
+    expect(html).toContain("top:150px");
   });
 });
 
