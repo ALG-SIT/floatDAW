@@ -160,11 +160,11 @@
 .arrangement-grid.has-chord-lane { --timeline-chord-height: 44px; }
 /* Only the height grows: the "Tracks" caption stays in the ruler row, the chord label below it. */
 .timeline-viewport .arrangement-grid.has-chord-lane .track-header-ruler {
-  height: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height, 0px) + var(--timeline-chord-height) + var(--timeline-ruler-height));
+  height: calc(var(--timeline-toolbar-height) + var(--timeline-tempo-height, 0px) + var(--timeline-chord-height) + 48px);
 }
 .track-chord-label {
   position: absolute;
-  top: calc(var(--timeline-toolbar-height) + var(--timeline-ruler-height) + var(--timeline-tempo-height, 0px) + 21px);
+  top: calc(var(--timeline-toolbar-height) + 48px + var(--timeline-tempo-height, 0px) + 21px);
   left: 12px;
   font-size: var(--font-sm, 12px);
   font-weight: 600;

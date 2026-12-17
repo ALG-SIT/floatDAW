@@ -2,7 +2,6 @@ import { editConfirmationRequired, historyConfirmationCopy, type HistoryDirectio
 import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "./builtinInstruments";
 import { canCreateTrackGroup, visibleGroupTracks } from "./trackGroups";
 import { clampAutomationLaneHeight, readAutomationLaneHeights, writeAutomationLaneHeights } from "./automationLaneHeight";
-import { TIMELINE_RULER_HEIGHT } from "./arrangementLayout";
 import { useTrackSelection, bulkTrackTargets, makeBulkTrackToggle, makeBulkPluginInsert, isTrackControl, type TrackSelectionModifiers } from "./trackSelection";
 import "./track-selection.css";
 import "./export-audio.css";
@@ -1569,7 +1568,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
   }, [contextOpen, closeContext]);
-  const [savedBrowserWidth, setBrowserWidth] = useState<number | null>(() => {
+  const [browserWidth, setBrowserWidth] = useState(() => {
     const saved = localStorage.getItem("float-browser-width");
     if (saved) {
       const parsed = parseInt(saved, 10);
@@ -1577,9 +1576,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return Math.max(150, Math.min(400, parsed));
       }
     }
-    return null;
+    return 300;
   });
-  const browserWidth = savedBrowserWidth ?? (browserTab === "inspector" ? 205 : 300);
   const [contextWidth, setContextWidth] = useState(() => {
     const saved = localStorage.getItem("float-context-width");
     if (saved) {
@@ -4795,7 +4793,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             </div>
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
-          <div className="timeline-viewport" style={{ position: "relative", "--timeline-ruler-height": `${TIMELINE_RULER_HEIGHT}px` } as React.CSSProperties}>
+          <div className="timeline-viewport" style={{ position: "relative" }}>
               {tracks.length === 0 && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}

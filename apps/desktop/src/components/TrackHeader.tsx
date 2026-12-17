@@ -1,5 +1,4 @@
 import { DEFAULT_AUTOMATION_LANE_HEIGHT, MIN_AUTOMATION_LANE_HEIGHT, MAX_AUTOMATION_LANE_HEIGHT } from "../automationLaneHeight";
-import { TRACK_ROW_HEIGHT } from "../arrangementLayout";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTrackReorderDrag } from "../useTrackReorderDrag";
 import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection";
@@ -309,7 +308,7 @@ export default function TrackHeader({
 
   // The expanded automation-picker trigger occupies a row in the track layout;
   // keep this reserved height in sync with Timeline. Its popover is portaled.
-  const headerHeight = TRACK_ROW_HEIGHT + (expanded ? (track.automation ?? []).reduce((sum, lane) => sum + (automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT), 0) : 0) + (expanded ? 40 : 0);
+  const headerHeight = 80 + (expanded ? (track.automation ?? []).reduce((sum, lane) => sum + (automationLaneHeights[lane.id] ?? DEFAULT_AUTOMATION_LANE_HEIGHT), 0) : 0) + (expanded ? 40 : 0);
   const automationTargets = useMemo(() => {
     if (!expanded || !automationPickerOpen) return [];
     const indexedMetadata = indexParameterMetadata(parameterMetadata);
@@ -698,7 +697,7 @@ export default function TrackHeader({
         )}
       </TrackChannelControls>
       {expanded && (
-        <div className="track-automation-headers" style={{ position: "absolute", top: TRACK_ROW_HEIGHT, left: 0, right: 0, padding: "0 8px 0 12px", background: "var(--surface-2)" }}>
+        <div className="track-automation-headers" style={{ position: "absolute", top: 80, left: 0, right: 0, padding: "0 8px 0 12px", background: "var(--surface-2)" }}>
           {(track.automation ?? []).map((lane, index) => {
             const { prefix, paramId, meta, metadataIndex, labelKey, minimum, maximum } =
               automationTargetDetails(lane.target, parameterMetadata);

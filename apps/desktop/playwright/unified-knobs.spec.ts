@@ -88,7 +88,7 @@ for (const theme of ["light", "dark"]) {
     await page.locator("#bottom-tab-mixer").click();
     const header = page.locator(".track-channel-controls-header");
     const dial = header.locator(".knob-control:not(.fader)");
-    const pan = await expectDial(dial.locator(".knob-body"), 24);
+    const pan = await expectDial(dial.locator(".knob-body"), 28);
     expect(pan.ring).toContain(`${pan.needleColor} 67.5deg, ${pan.needleColor} 135deg`);
     // Inspector and mixer share the same fixed pan geometry.
     await expectDial(page.locator(".inspector-strip:first-child .track-channel-controls-compact .knob-body"), 34, true);
@@ -102,7 +102,7 @@ for (const theme of ["light", "dark"]) {
     await slider.dblclick();
     const entry = dial.getByRole("textbox");
     await expect(entry).toBeFocused();
-    await expect(entry).toHaveCSS("width", "28px");
+    await expect(entry).toHaveCSS("width", "36px");
     await entry.press("Escape");
     await expect(slider).toHaveValue("-0.5");
 

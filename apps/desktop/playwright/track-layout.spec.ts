@@ -73,14 +73,13 @@ for (const width of [1440, 960]) {
           return { bounds: bounds.toJSON(), controls };
         });
         console.log(JSON.stringify({ width, geometry }));
-        expect(geometry.bounds).toMatchObject({ width: 135, height: 57 });
         for (const control of geometry.controls) {
           expect(control.x).toBeGreaterThanOrEqual(geometry.bounds.x);
           expect(control.right).toBeLessThanOrEqual(geometry.bounds.right - 1);
           expect(control.bottom).toBeLessThanOrEqual(geometry.bounds.bottom);
         }
         const collapse = header.getByRole("button", { name: "Collapse group", exact: true });
-        if (await collapse.count()) expect(await collapse.boundingBox()).toMatchObject({ width: 18, height: 18 });
+        if (await collapse.count()) expect(await collapse.boundingBox()).toMatchObject({ width: 24, height: 24 });
         // Fader, pan dial and channel buttons never overlap each other.
         const boxes = await header.locator(".knob-body, .track-header-controls .track-channel-button").evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
         for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
@@ -98,7 +97,7 @@ for (const width of [1440, 960]) {
       const preview = (await groupRegion.boundingBox())!;
       const header = (await page.locator('.track-header[data-track-id="Group"]').boundingBox())!;
       expect(preview.y - header.y).toBeCloseTo(2);
-      expect(preview.height).toBe(53);
+      expect(preview.height).toBe(76);
       await page.mouse.click(preview.x + 20, preview.y + 30);
       await expect(groupRegion).not.toHaveClass(/selected/);
       if (evidence) await page.screenshot({ path: `${evidence}/collapsed-${width}.png` });

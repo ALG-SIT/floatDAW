@@ -1,5 +1,4 @@
 import type { GroupPreviewRegion } from "./groupPreview";
-import { TIMELINE_RULER_HEIGHT as RULER_HEIGHT_PX, TIMELINE_SCALE_HEIGHT as TIME_SCALE_HEIGHT_PX } from "./arrangementLayout";
 import { resolveTrackColor, resolveClipColor, type TrackColors } from "./components/trackColors";
 import type { TrackDetail } from "./types";
 import {
@@ -80,6 +79,9 @@ void main() {
 }`;
 
 export { timelinePalette, type TimelinePalette } from "./timelinePalette";
+
+const RULER_HEIGHT_PX = 48;
+const TIME_SCALE_HEIGHT_PX = 24;
 
 export type RGBA = [number, number, number, number];
 
