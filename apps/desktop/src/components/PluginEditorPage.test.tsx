@@ -962,7 +962,30 @@ describe("PluginEditorPage", () => {
     expect(container.querySelector(".plugin-editor-fallback-banner")).toBeNull();
   });
 
-  it.each(["au", "vst3"])("requests the same %s processor and retains generic controls on fallback", async backend => {
+  it("keeps VST3 fallback controls live without a second editor button or auto-launch loop", async () => {
+    let enabled = true;
+    mockInvoke.mockImplementation(async (cmd) => {
+      const state = { ...defaultState, plugin_id: { backend: "vst3", id: "test" }, enabled };
+      if (cmd === "get_plugin_editor_state") return state;
+      if (cmd === "set_plugin_editor_enabled") {
+        enabled = false;
+        return { ...state, enabled, revision: state.revision + 1 };
+      }
+      if (cmd === "plugin_editor_setting") return { presets: [{ name: "Clean", source: "library", preset_id: "one" }] };
+      return null;
+    });
+    await renderPage();
+    expect(container.querySelector(".vendor-editor")).toBeNull();
+    expect(container.querySelector(".plugin-editor-param-unit")).not.toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>(".device-frame-power")!.click());
+    expect(container.querySelector(".device-frame-power")?.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => container.querySelector<HTMLButtonElement>(".setting-name")!.click());
+    expect(container.querySelector(".setting-popup")?.textContent).toContain("Clean");
+    expect(mockInvoke).not.toHaveBeenCalledWith("open_plugin_editor", expect.anything());
+  });
+
+  it("requests the same AU processor and retains generic controls on fallback", async () => {
+    const backend = "au";
     let kind = "generic";
     mockInvoke.mockImplementation(async cmd => {
       if (cmd === "get_plugin_editor_state") return { ...defaultState, plugin_id: { backend, id: "test" } };

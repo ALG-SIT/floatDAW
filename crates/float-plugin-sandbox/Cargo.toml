@@ -17,6 +17,11 @@ sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+# Same WebView adapter as Tauri, but the VST3 child has no Tauri runtime or capabilities.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+wry = { version = "0.55", default-features = false, optional = true }
+
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 windows = { version = "0.61", features = [
@@ -50,7 +55,7 @@ default = ["vst3-child", "au-child"]
 au-child = ["dep:float-au"]
 # Test support only: exposes a child entry point for the assembled native Space test.
 native-test-support = []
-vst3-child = ["dep:float-vst3"]
+vst3-child = ["dep:float-vst3", "dep:raw-window-handle", "dep:wry"]
 # Test support only: the VST3-protocol latency fixture child and its tests.
 vst3-latency-fixture = []
 

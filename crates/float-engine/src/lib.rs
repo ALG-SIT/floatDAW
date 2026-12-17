@@ -45,7 +45,7 @@ mod plugin_capture;
 mod plugin_editor;
 mod sound_probe;
 pub use plugin_editor::{
-    NativePluginEditor, PluginEditorInput, SandboxEditorEvent, SandboxEditorEventBatch,
-    SandboxEditorEventKind,
+    BarAction, BarPreset, BarRequest, EditorBar, NativePluginEditor, PluginEditorInput,
+    SandboxEditorEvent, SandboxEditorEventBatch, SandboxEditorEventKind,
 };
 pub use sound_probe::*;

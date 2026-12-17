@@ -46,6 +46,8 @@ pub fn editor_computer_use_supported() -> bool {
     native_editor::NativeEditor::computer_use_supported()
 }
 
+mod editor_bar;
+pub use editor_bar::{BarAction, BarPreset, BarRequest, EditorBar};
 mod native_computer;
 mod native_editor;
 pub use native_computer::PluginEditorInput;
@@ -4301,16 +4303,17 @@ impl SandboxGainChain {
     /// The title is copied into the bounded command line and is never treated
     /// as a native handle. Parent-process view pointers cannot cross this API.
     pub fn open_editor(&self, title: &str) -> Result<(i32, i32), SandboxError> {
+        let title = title.replace(['\n', '\r'], " ");
+        self.open_editor_command(&format!("editor_open {title}\n"))
+    }
+
+    fn open_editor_command(&self, line: &str) -> Result<(i32, i32), SandboxError> {
         if !self.cross_process {
             return Err(SandboxError::SharedMemory(
                 "native editor unavailable".to_owned(),
             ));
         }
-        let title = title.replace(['\n', '\r'], " ");
-        let res = self.send_command_and_wait_timeout(
-            &format!("editor_open {title}\n"),
-            SANDBOX_EDITOR_TIMEOUT,
-        )?;
+        let res = self.send_command_and_wait_timeout(line, SANDBOX_EDITOR_TIMEOUT)?;
         if let Some(rest) = res.strip_prefix("ok ") {
             let mut parts = rest.split_whitespace();
             let width = parts
@@ -10184,6 +10187,9 @@ pub fn run_vst3_audio_child_with_options(
             let editor_events_started = Instant::now();
             native_editor::NativeEditor::pump_events();
             publish_native_transport_toggles(&observer);
+            if let Some(editor) = &active_editor {
+                editor.layout_bar();
+            }
             if active_editor
                 .as_ref()
                 .is_some_and(|editor| editor.status().is_none())
@@ -10209,7 +10215,8 @@ pub fn run_vst3_audio_child_with_options(
             let action = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("");
             let is_editor_operation =
-                matches!(action, "editor_open" | "editor_close") && sandbox_diagnostics_enabled();
+                matches!(action, "editor_open" | "editor_open_bar" | "editor_close")
+                    && sandbox_diagnostics_enabled();
             let diagnostic_id = is_editor_operation.then(next_sandbox_diagnostic_id);
             let operation_started = Instant::now();
             let response = match action {
@@ -10303,12 +10310,43 @@ pub fn run_vst3_audio_child_with_options(
                         .map(|(width, height)| format!("ok {width} {height}"))
                         .unwrap_or_else(|| "error not_supported".to_owned())
                 }
-                "editor_open" => {
-                    if let Some(editor) = active_editor.as_ref() {
+                #[cfg(any(target_os = "macos", windows))]
+                "editor_bar_poll" => active_editor
+                    .as_ref()
+                    .filter(|_| editor_visible)
+                    .and_then(native_editor::NativeEditor::poll_bar)
+                    .and_then(|request| serde_json::to_string(&request).ok())
+                    .unwrap_or_else(|| "idle".to_owned()),
+                #[cfg(any(target_os = "macos", windows))]
+                "editor_bar_sync" => {
+                    if editor_visible
+                        && let Some(editor) = &active_editor
+                        && let Ok(projection) = serde_json::from_str(arg)
+                        && editor.sync_bar(&projection, false).is_ok()
+                    {
+                        "ok".to_owned()
+                    } else {
+                        "error no_editor".to_owned()
+                    }
+                }
+                "editor_open" | "editor_open_bar" => {
+                    let settings = (action == "editor_open_bar")
+                        .then(|| serde_json::from_str::<(String, EditorBar)>(arg).ok())
+                        .flatten();
+                    let arg = settings.as_ref().map_or(arg, |(title, _)| title.as_str());
+                    #[cfg(any(target_os = "macos", windows))]
+                    let bar = settings.as_ref().map(|(_, bar)| bar);
+                    if action == "editor_open_bar" && settings.is_none() {
+                        "error invalid_settings".to_owned()
+                    } else if let Some(editor) = active_editor.as_ref() {
                         if editor_visible {
                             "error already_open".to_owned()
                         } else {
                             let started = Instant::now();
+                            #[cfg(any(target_os = "macos", windows))]
+                            let shown = bar.is_none_or(|bar| editor.sync_bar(bar, true).is_ok())
+                                && editor.show().is_ok();
+                            #[cfg(not(any(target_os = "macos", windows)))]
                             let shown = editor.show().is_ok();
                             if is_editor_operation {
                                 stage_timings.show = started.elapsed();
@@ -10388,11 +10426,17 @@ pub fn run_vst3_audio_child_with_options(
                                     if is_editor_operation {
                                         stage_timings.window_setup = window_setup_started.elapsed();
                                     }
-                                    if let Ok(editor) = editor {
+                                    if let Ok(mut editor) = editor {
                                         let attach_started = Instant::now();
-                                        let attached = view
-                                            .attach_to_native_view(content, editor.raw_handle())
-                                            .is_ok();
+                                        let attached = editor
+                                            .mount_bar(content, width, height, bar)
+                                            .is_ok_and(|vendor| {
+                                                view.attach_to_native_view(
+                                                    vendor,
+                                                    editor.raw_handle(),
+                                                )
+                                                .is_ok()
+                                            });
                                         if is_editor_operation {
                                             stage_timings.frame_attach = attach_started.elapsed();
                                         }

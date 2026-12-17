@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+* { box-sizing:border-box }
+:root { --surface:#fbfaf8; --field:#efede9; --hover:#e6e2dc; --text:#292c30; --muted:#62666b; --line:#d5d0c8; --accent:#8f513d; --soft:#e5d4ca; --selected:#603c2e; --edge:#b48b76; color-scheme:light }
+:root.dark { --surface:#161618; --field:#1d1d20; --hover:#26262a; --text:#efeef1; --muted:#9c9ca4; --line:#3e3e45; --accent:#d4906f; --soft:#4a3329; --selected:#f2cdb9; --edge:#8a5a45; color-scheme:dark }
+body { margin:0; overflow:hidden; background:var(--surface); color:var(--text); font:12px system-ui,sans-serif; user-select:none }
+header { display:flex; align-items:center; gap:10px; height:80px; padding:8px 14px; border-bottom:1px solid var(--line) }
+button, input { border:1px solid var(--line); color:inherit; background:var(--surface); font:inherit; padding:2px 7px; border-radius:7px; min-width:26px; min-height:26px }
+button:enabled { cursor:pointer }
+button:enabled:hover { background:var(--hover) }
+button:disabled { opacity:.48 }
+:focus-visible { outline:2px solid var(--accent); outline-offset:-1px }
+#power { flex:none; display:grid; place-items:center; width:30px; height:30px; padding:0; border-radius:50%; background:var(--field); color:var(--muted) }
+#power[aria-pressed=true] { color:var(--selected); border-color:var(--edge); background:var(--soft) }
+.stack { flex:auto; min-width:0 }
+#settings { width:min(100%,280px); display:flex; align-items:center; justify-content:space-between; gap:10px; padding:0 10px; height:31px; font-size:13px; font-weight:600 }
+#name, #tools, #choices button { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+#tools { font-size:11px; display:flex; gap:4px; margin-top:4px; overflow-x:auto; scrollbar-width:none }
+#panel { position:absolute; inset:80px 0 0; padding:6px 14px 12px 54px; overflow:auto; background:var(--surface) }
+#panel button { text-align:left; border-color:transparent }
+#panel button[aria-pressed=true] { color:var(--accent) }
+#choices, #list:not([hidden]), form:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr); max-width:440px; gap:2px }
+#choices small { border-top:1px solid var(--line); padding-top:6px; margin-top:4px }
+small { font-size:11px; color:var(--muted); margin:3px 7px; overflow-wrap:anywhere }
+input { width:100%; padding:5px; background:var(--field); margin:5px 0; user-select:text }
+form button[type=submit] { color:var(--accent) }
+#alert { position:absolute; inset:4px 5px auto auto; max-width:min(285px,70vw); max-height:72px; overflow:auto; font-size:11px; background:var(--field) }
+@media(max-width:360px){ header { padding-inline:6px; gap:6px } #panel { padding-inline:6px } #tools button { min-width:20px; padding-inline:3px } }
+</style></head>
+<body>
+<header>
+  <button id="power" aria-pressed="false" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6" aria-hidden="true"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg></button>
+  <div class="stack">
+    <button id="settings" aria-controls="panel" aria-expanded="false" disabled><span id="name"></span>⌄</button>
+    <div id="tools"><button id="prev" disabled>‹</button><button id="next" disabled>›</button>
+      <!-- Like the generic editor, opaque vendor states cannot use parameter-only tools. -->
+      <button id="compare" disabled></button><button id="copy" disabled></button><button id="paste" disabled></button><button id="undo" disabled>↶</button><button id="redo" disabled>↷</button></div>
+  </div>
+</header>
+<section id="panel" hidden>
+  <div id="list">
+    <small id="notice"></small>
+    <button id="saveAs"></button><button id="setDefault"></button><button id="recall"></button>
+    <div id="choices"></div>
+    <div><button id="back"></button><button id="more"></button></div>
+  </div>
+  <form hidden><label><span id="label"></span><input required maxlength="48" autocomplete="off" id="sound"></label>
+    <small id="partner"></small><small id="warning"></small>
+    <div><button type="button" id="cancel"></button><button type="submit" id="save"></button></div>
+  </form>
+</section>
+<button id="alert" role="alert" hidden></button>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const send = value => window.ipc.postMessage(value);
+const panel = el('panel'), trigger = el('settings'), form = document.querySelector('form');
+let state, pending = false, makeDefault = false;
+const text = (ja, en) => state.japanese ? ja : en;
+function closeMenu() {
+  panel.hidden = true;
+  trigger.setAttribute('aria-expanded','false');
+  send('collapse');
+}
+function request(action) {
+  if (pending || !state) return;
+  pending = true;
+  document.body.setAttribute('aria-busy','true');
+  if (action.kind !== 'list') closeMenu();
+  send(JSON.stringify({ticket:state.ticket, action}));
+}
+function showForm(saveDefault) {
+  if (pending) return;
+  makeDefault = saveDefault;
+  el('list').hidden = true;
+  form.hidden = false;
+  el('label').textContent = el(makeDefault ? 'setDefault' : 'saveAs').textContent;
+  el('sound').value = state.selected ? `${state.selected.slice(0,46)} 2` : '';
+  el('sound').focus();
+  el('sound').select();
+}
+const media = matchMedia('(prefers-color-scheme:dark)');
+function theme() { document.documentElement.classList.toggle('dark', state?.dark ?? media.matches); }
+media.addEventListener('change',theme);
+window.projectSettings = (projection, reset) => {
+  state = projection;
+  pending = false;
+  document.body.setAttribute('aria-busy','false');
+  if (reset) closeMenu();
+  theme();
+  document.documentElement.lang = text('ja','en');
+  el('power').disabled = trigger.disabled = false;
+  el('prev').disabled = el('next').disabled = !state.rows.length && !state.selected;
+  const power = el('power');
+  power.setAttribute('aria-pressed',String(state.enabled));
+  power.setAttribute('aria-label',text('有効','Enabled'));
+  power.title = state.enabled ? text('バイパス','Bypass') : text('有効にする','Enable');
+  el('name').textContent = state.selected || text('設定','Settings');
+  el('prev').setAttribute('aria-label',text('前の設定','Previous setting'));
+  el('next').setAttribute('aria-label',text('次の設定','Next setting'));
+  el('undo').setAttribute('aria-label',text('取り消す','Undo'));
+  el('redo').setAttribute('aria-label',text('やり直す','Redo'));
+  el('compare').textContent = text('比較','Compare');
+  el('copy').textContent = text('コピー','Copy');
+  el('paste').textContent = text('貼り付け','Paste');
+  el('saveAs').textContent = text('別名で保存…','Save As…');
+  el('setDefault').textContent = text('デフォルトとして保存','Save as Default');
+  el('recall').textContent = text('デフォルトを呼び出す','Recall Default');
+  el('recall').disabled = !state.recall;
+  el('save').textContent = text('保存','Save');
+  el('cancel').textContent = text('キャンセル','Cancel');
+  el('partner').textContent = text('パートナーの音色候補に含める','Included in Partner suggestions');
+  el('warning').textContent = el('notice').textContent = text('音色の保存・読み込み時にプロジェクトも保存します。','Saving or loading a sound also saves the project.');
+  el('alert').textContent = text('設定を扱えません。名前を確認し、再生を止めて再試行してください。','Could not apply settings. Check the name and retry with playback stopped.');
+  el('alert').hidden = !state.error;
+  el('back').textContent = text('‹ 前のページ','‹ Previous page');
+  el('more').textContent = text('次のページ ›','Next page ›');
+  el('back').hidden = !state.previous;
+  el('more').hidden = !state.more;
+  const choices = el('choices');
+  choices.replaceChildren();
+  let group;
+  state.rows.forEach((row,index) => {
+    const bank = row.bank ?? text('ユーザー','User');
+    if (bank !== group) {
+      group = bank;
+      const title = document.createElement('small');
+      title.textContent = bank;
+      choices.append(title);
+    }
+    const item = document.createElement('button');
+    item.textContent = item.title = row.name;
+    item.setAttribute('aria-pressed',String(row.name === state.selected));
+    item.onclick = () => request({kind:'load',index});
+    choices.append(item);
+  });
+  if (reset) send('painted');
+};
+el('power').onclick = () => request({kind:'power'});
+el('prev').onclick = () => request({kind:'step',forward:false});
+el('next').onclick = () => request({kind:'step',forward:true});
+trigger.onclick = () => {
+  if (!panel.hidden) { closeMenu(); return; }
+  if (pending) return;
+  panel.hidden = false;
+  form.hidden = true;
+  el('list').hidden = false;
+  trigger.setAttribute('aria-expanded','true');
+  send('expand');
+  request({kind:'list',direction:0});
+  el('saveAs').focus({preventScroll:true});
+  panel.scrollTop = 0;
+};
+trigger.onkeydown = event => {
+  if (panel.hidden && event.key === 'ArrowDown') { event.preventDefault(); trigger.click(); }
+};
+el('back').onclick = () => request({kind:'list',direction:-1});
+el('more').onclick = () => request({kind:'list',direction:1});
+el('recall').onclick = () => request({kind:'recall'});
+el('saveAs').onclick = () => showForm(false);
+el('setDefault').onclick = () => showForm(true);
+form.onsubmit = event => {
+  event.preventDefault();
+  const name = el('sound').value.trim();
+  if (name && !/[\/\\\x00-\x1f\x7f-\x9f]/.test(name)) request({kind:'save',name,make_default:makeDefault});
+  else { el('alert').hidden = false; el('sound').focus(); }
+};
+el('alert').onclick = () => { el('alert').hidden = true; };
+el('cancel').onclick = () => { closeMenu(); trigger.focus(); };
+document.onkeydown = event => {
+  if (event.defaultPrevented || panel.hidden) return;
+  if (event.key === 'Escape') { closeMenu(); trigger.focus(); return; }
+  if (!form.hidden || !['ArrowUp','ArrowDown','Home','End'].includes(event.key)) return;
+  event.preventDefault();
+  const items = [...el('list').querySelectorAll('button:enabled:not([hidden])')];
+  const direction = event.key === 'ArrowUp' ? -1 : 1;
+  const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (items.indexOf(document.activeElement) + direction + items.length) % items.length;
+  items[index]?.focus();
+};
+document.oncontextmenu = event => event.preventDefault();
+send('ready');
+</script></body></html>

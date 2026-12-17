@@ -260,16 +260,23 @@ pub(crate) fn open_for_ui(
 ) -> Result<EditorOpened, String> {
     let editors = app.state::<NativeEditors>();
     editors.with_window_operation(instance, || {
-        open_window(app, &editors, facade, instance, prefer_native)
+        open_window(app, &editors, facade, instance, prefer_native, None)
     })
 }
 
-fn open_window(
+fn prefers_native(backend: float_core::PluginBackendKind, requested: bool) -> bool {
+    requested || backend == float_core::PluginBackendKind::Vst3
+}
+
+// The caller holds the per-instance *window* gate, not the supervisor's
+// lifecycle gate. A committed preset may have replaced the processor.
+pub(crate) fn open_window(
     app: &tauri::AppHandle,
     editors: &NativeEditors,
     facade: &crate::facade::DesktopFacade,
     instance: InstanceId,
     prefer_native: bool,
+    resume: Option<crate::native_plugin_editors::settings::Controller>,
 ) -> Result<EditorOpened, String> {
     let state = facade.plugin_editor_state(instance)?;
     let instance_id = instance.as_uuid().to_string();
@@ -301,7 +308,15 @@ fn open_window(
         .unwrap_or_else(|| crate::facade::friendly_plugin_name(&state.plugin_id));
     // The editor label and native session carry identity, not the visible title.
     let title = display_name;
-    if editors.prepare_window(facade, &state, &title, prefer_native)? {
+    let bar = (state.plugin_id.backend == float_core::PluginBackendKind::Vst3)
+        .then(|| crate::native_plugin_editors::settings::Controller::new(app, &state, resume));
+    if editors.prepare_window(
+        facade,
+        &state,
+        &title,
+        prefers_native(state.plugin_id.backend, prefer_native),
+        bar,
+    )? {
         // A generic window may already exist from an earlier open while the
         // native view was unavailable. Yield it so one instance never ends up
         // with two live editors fighting over revision-fenced gestures.
@@ -442,6 +457,16 @@ fn close_generic_window(app: &tauri::AppHandle, label: &str) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vst3_uses_native_from_the_strip_and_agent_without_changing_au_or_builtin() {
+        use float_core::PluginBackendKind::*;
+        for requested in [false, true] {
+            assert!(prefers_native(Vst3, requested));
+            for backend in [Au, Clap, BuiltIn] {
+                assert_eq!(prefers_native(backend, requested), requested);
+            }
+        }
+    }
     #[test]
     fn failed_processors_cannot_report_generic_editor_success() {
         use float_tools::PluginHealthStatus;
