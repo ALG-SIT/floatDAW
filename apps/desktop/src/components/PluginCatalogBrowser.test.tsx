@@ -103,7 +103,13 @@ describe("PluginCatalogBrowser", () => {
     });
 
     expect(container.textContent?.indexOf("EQ")).toBeLessThan(container.textContent?.indexOf("iZotope Ozone") ?? -1);
-    expect(container.textContent).toContain("iZotope · VST3");
+    for (const label of ["VST3", "iZotope · VST3", "iZotope Ozone 11 Equalizer"]) {
+      const summary = Array.from(container.querySelectorAll("summary")).find(el => el.textContent === label)!;
+      expect(summary.closest("details")?.open).toBe(false);
+      await act(async () => summary.click());
+      expect(summary.closest("details")?.open).toBe(true);
+    }
+    expect(buttonNamed(container, "iZotope Ozone 11 Equalizer").textContent).toContain("Default output");
     await act(async () => buttonNamed(container, "iZotope Ozone 11 Equalizer").click());
     expect(onInsert).toHaveBeenCalledWith(expect.objectContaining({
       id: "vst3:5653544F7A6F6E65657175616C697A",

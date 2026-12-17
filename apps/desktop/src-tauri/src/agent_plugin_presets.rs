@@ -1,5 +1,6 @@
 //! Shared Agent operations for third-party plug-in sounds (ADR-0111).
 
+pub(crate) mod editor;
 use crate::facade::{DesktopError, DesktopFacade};
 use crate::plugin_catalog::PluginCatalogEntry;
 use crate::plugin_presets::{self, PluginPreset, PresetHeader, PresetSource};
@@ -126,7 +127,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
     vec![
         description::<ListArgs>(
             "list_plugin_presets",
-            "List sounds that load into installed third-party plug-ins without opening their window: NKS presets (Massive X, Super 8, UJAM, UAD, Waves, iZotope ...), VST3 presets, and sounds saved with save_plugin_preset. Filter by plug-in and words.",
+            "List sounds that load into installed third-party plug-ins without opening their window: NKS presets (Massive X, Super 8, UJAM, UAD, Waves, iZotope ...), VST3 presets, and sounds saved with save_plugin_preset. For shared built-in settings pass the exact ID, e.g. builtin:float.synth. Filter by plug-in and words.",
         ),
         description::<LoadArgs>(
             "load_plugin_preset",
@@ -356,6 +357,13 @@ fn list(plugins: &[PluginCatalogEntry], config_dir: &Path, args: ListArgs) -> To
             "limit",
             format!("limit must be between 1 and {MAX_LIMIT}."),
         ));
+    }
+    if args
+        .plugin
+        .as_deref()
+        .is_some_and(|id| id.starts_with("builtin:"))
+    {
+        return editor::list_shared(config_dir, &args, limit);
     }
     let selected = args
         .plugin
@@ -881,6 +889,9 @@ fn load(
     args: LoadArgs,
     context: ApplyContext,
 ) -> ToolResult<Value> {
+    if args.preset_id.starts_with("builtin:") {
+        return editor::load_builtin(facade, config_dir, args, context, true);
+    }
     let header = find_header(config_dir, args.preset_id.trim()).ok_or_else(|| {
         ToolError::new(ToolErrorCode::NotFound, "No preset has this preset_id.")
             .with_detail("field", json!("preset_id"))

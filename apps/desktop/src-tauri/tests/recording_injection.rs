@@ -148,6 +148,113 @@ fn file_input_records_an_audible_clip_without_hardware() {
 }
 
 #[test]
+fn audio_overdub_plays_backing_and_commits_the_live_waveform() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("source.wav");
+    sine(&input);
+    let original = std::fs::read(&input).unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("overdub.floatproj"),
+        directory.path(),
+    );
+    let backing = add_track(&facade, TrackKind::Audio);
+    let overdub = add_track(&facade, TrackKind::Audio);
+    let range = || SampleRange {
+        start_sample: 0,
+        end_sample: 4_800,
+    };
+    let start = |track| {
+        facade
+            .transport_control(float_desktop::TransportAction::Seek { sample: 0 })
+            .unwrap();
+        facade
+            .arm_recording(Some(track), Some(format!("file:{}", input.display())), 0)
+            .unwrap();
+        facade.start_recording().unwrap();
+    };
+    start(backing);
+    std::thread::sleep(Duration::from_millis(300));
+    facade.stop_recording().unwrap();
+    let before = facade.render_preview(range()).unwrap();
+    let tap = runtime
+        .service()
+        .output_tap()
+        .start_capture(directory.path().join("backing.wav"), 48_000)
+        .unwrap();
+    facade
+        .transport_control(float_desktop::TransportAction::SetLoop {
+            enabled: true,
+            start_sample: 0,
+            end_sample: 1_024,
+        })
+        .unwrap();
+    start(overdub);
+    let ticket = facade.transport_register("plugin-editor-overdub").unwrap();
+    let space = || facade.transport_toggle("plugin-editor-overdub", &format!("{ticket}:1"));
+    assert!(space().unwrap().playing);
+    assert!(
+        facade
+            .transport_control(float_desktop::TransportAction::Stop)
+            .is_err()
+    );
+    assert!(
+        facade
+            .transport_control(float_desktop::TransportAction::Seek { sample: 0 })
+            .is_err()
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let live = loop {
+        let state = facade.query_state().unwrap();
+        assert!(state.transport.playing);
+        if state.recording.preview_frames >= 4_800 && state.transport.position_sample > 4_800 {
+            break state;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no input or output progress"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(live.recording.preview_start_sample, Some(0));
+    assert!(live.recording.preview_peaks.iter().any(|v| *v > 0.45));
+    assert_eq!(live.recording.dropped_samples, 0);
+    let heard = tap.stop().unwrap();
+    assert_eq!(heard.dropped_samples, 0);
+    assert!(
+        heard.peak > 0.01,
+        "expected audible accompaniment during capture"
+    );
+    facade.stop_recording().unwrap();
+    let after = facade.query_state().unwrap();
+    assert!(!after.transport.playing && !after.recording.recording);
+    assert!(after.transport.loop_enabled);
+    // A retried Space from another window must not start playback after stop.
+    space().unwrap();
+    assert!(!facade.query_state().unwrap().transport.playing);
+    assert!(after.recording.preview_peaks.is_empty());
+    for track in [backing, overdub] {
+        assert_eq!(
+            after
+                .tracks
+                .iter()
+                .find(|t| t.track_id == track)
+                .unwrap()
+                .clips
+                .len(),
+            1
+        );
+    }
+    let mixed = facade.render_preview(range()).unwrap();
+    let peak = |samples: &[f32]| samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(peak(&before.audio) > 0.01);
+    assert!(peak(&mixed.audio) > peak(&before.audio) * 1.5);
+    assert_eq!(std::fs::read(input).unwrap(), original);
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn recorded_audio_split_and_recording_undo_redo() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("sine.wav");

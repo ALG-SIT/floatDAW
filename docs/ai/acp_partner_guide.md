@@ -6,7 +6,7 @@ Partner画面の「エージェント」で、内蔵Partner、Codex、Claude Age
 
 1. 事前のインストールは不要。FloatはまずPATHから`npx`を探す。macOSではHomebrewの標準配置とログインシェルの設定も使う。`npx`が見つからない場合は、初回接続時にnodejs.orgの公式Node.js（v24.22.2、SHA-256固定）を設定ディレクトリの`runtimes/`へ自動で取得し、以後はそれを使う。OpenCodeやAntigravityでは、ローカルの実行可能バイナリ（`opencode`、`agy_acp_server.par` / `agy_acp_server.exe`）が見つかった場合は優先して直接起動し、見つからない場合は固定バージョンのnpmパッケージ（`opencode-ai@1.19.3`、`@bamoo456/antigravity-acp@0.1.1`）をフォールバックとして使用する。
 2. Partner画面でCodex、Claude Agent、Antigravity、またはOpenCodeを選ぶ。
-3. 「接続」を押す。別の同意チェックやクラウド送信警告は表示しない。依頼は「送信」で実行し、エージェント自身のツール実行許可と、Undoで戻せないDAW操作の承認は別々に扱う。初回またはバイナリ未検出時は固定バージョンのACPアダプターをnpmから取得する。
+3. 「接続」を押す。別の同意チェックやクラウド送信警告は表示しない。依頼は「送信」で実行し、エージェント自身のツール実行許可と、Undoで戻せないDAW操作の承認は別々に扱う。初回に管理版を起動する場合は、未取得の既定版を配布元から取得する。
 4. ログインが必要な場合は、画面の認証方法を選ぶ。サブスクを使う場合、Codexは「ChatGPT」、Claudeは「Claude Subscription」を選ぶ。
 5. ブラウザーの案内に従って認証する。端末へコードを入力する場合は、Partnerのログイン入力欄から送る。
 6. 接続後は、同じ画面から曲について相談し、編集を依頼する。ログイン方法のボタンは閉じ、アカウントの状態を表示する。認証方法の変更と切断は右上のメニューから行う。
@@ -15,6 +15,14 @@ Partner画面の「エージェント」で、内蔵Partner、Codex、Claude Age
 作曲やMixには`create_midi_part`、`write_notes`、`set_track_mix`など、内蔵Partnerと共通の音楽操作を使える。同梱音源とドラムキットのロードにも対応する。
 
 APIキーやプロバイダー設定がエージェント側で有効な場合は、その設定が課金先に影響する。Floatの内蔵Partnerに設定したキーは外部エージェントへ転送しない。
+
+## 設定で使い方と更新を確認する
+
+**設定 → AI Partner → 外部エージェント（ACP）** で、接続中のエージェントが報告した使用量を確認できる。セッションのコンテキスト（トークン数）と、アカウントの契約枠（使用率と次のリセット日時）は別の値である。日時は端末のタイムゾーンで表示する。接続していない相手には使用量の行を出さず、問い合わせもしない。
+
+契約枠を公開するアダプターには、設定を開いたときと「契約枠を再取得」を押したときに、現在の接続で照会する。実行中の依頼を止めてまで照会はしない。Codex 2.2.2 は構造化した契約枠を公開しない。Claude Agent 0.93.0 は一部の枠の値を通知することがあるが、照会には対応しない。Codex 2.16.1 と Claude Agent 0.118.1 は契約枠の照会に対応する。ログイン方式によっては対応版でも値が報告されない。OpenCodeなどで契約枠が得られないときに、セッションのトークン数から割合やリセット日時を計算することはない。
+
+「接続ツールの更新を確認」は、実行中・導入済み・Floatの既定版を区別し、Floatが許可した更新を表示する。「更新あり…」で対象とバージョンを確認し、「更新する」を押すと、Floatの管理フォルダーに新版を別途導入する。実行中の接続やログインはそのままで、次に接続するときから新版を使う。外部管理のCLIとその設定は書き換えない。外部CLIから版が報告されない場合、版番号は表示されない。
 
 ## 編集と停止
 
@@ -72,7 +80,7 @@ floatctl --project P acp_request '{"request":{"action":"disconnect","connection"
 
 `open_plugin_editor`はバックエンドからエディターを開き、結果をツールへ返す。Partnerパネルのイベント受信を待たず、同じインスタンスの再呼び出しではウィンドウを再表示する。headlessでは`not_available`を返す。GUIの無人操作には`--non-interactive --automation`を使い、`--headless`を付けない。
 
-応答の`kind: native`は`float-plugin-host`が表示するベンダー画面、`kind: generic`はFloatの汎用パラメーター画面を表す。`window_title`はインスタンスUUIDを含み、同名プラグインを区別できる。`track_name`と`slot`で配置も確認できる。`owner`には実際のホストの`process_id`、`executable`、macOSの`app_path`を含む。computer useのアプリ選択では`owner.app_path`を使う。実行ファイルの略称`float-plugin-host`だけではアプリとして解決できない場合がある。
+応答の`kind: native`は`float-plugin-host`が表示するベンダー画面、`kind: generic`はFloatの汎用パラメーター画面を表す。`window_title`は製品名だけで重複しうる。対象は`instance_id`と`owner.process_id`で確認し、区別できなければ操作しない。`track_name`と`slot`で配置も確認できる。`owner`には実際のホストの`process_id`、`executable`、macOSの`app_path`を含む。computer useのアプリ選択では`owner.app_path`を使う。実行ファイルの略称`float-plugin-host`だけではアプリとして解決できない場合がある。
 
 Floatは`get_plugin_editor_snapshot`と`plugin_editor_input`をACPのMCPツールとして提供する。Claudeを含め、Partner内でプラグイン画面を確認して操作できる。macOS 14.4以降ではScreenCaptureKitで子プロセス自身のウィンドウだけを取得し、画像をMCPのimageコンテンツとして返す。GPU描画にも対応し、別アプリの画面やデスクトップ全体は取得しない。入力は対象ウィンドウの内部に限定する。
 
@@ -92,7 +100,7 @@ Claude Codeには、macOSの対話セッション向けに組み込みMCPサー�
 
 公式ガイドでは、CLIの組み込みcomputer useは非対話の`-p`モードに対応しない。FloatのClaude ACP接続はAgent SDKから別のセッションを作るため、Desktopや別の対話CLIで使えるツールを、そのまま使えるとは扱わない。接続先の実際のツールで画面取得・入力を確認する。「Claudeにはcomputer useがない」と一般化しない。
 
-組み込みcomputer useでFloatを操作する場合は、対話Claude CodeまたはClaude Desktopで作業し、Floatの`floatctl`とGUIを併用する。`floatctl --project P agent_call '{"method":"open_plugin_editor","params":{"instance_id":"INSTANCE_UUID"}}'`の結果から`owner.app_path`と完全な`window_title`を取得し、computer useでそのホストを選ぶ。譜面、パラメーター、保存、レンダーは共通APIを使い、ベンダー画面でしかできない設定をcomputer useで行う。
+組み込みcomputer useでFloatを操作する場合は、対話Claude CodeまたはClaude Desktopで作業し、Floatの`floatctl`とGUIを併用する。`floatctl --project P agent_call '{"method":"open_plugin_editor","params":{"instance_id":"INSTANCE_UUID"}}'`の結果から`owner.app_path`と`owner.process_id`を取得し、computer useでそのホストを選ぶ。タイトルだけでは対象を決めない。譜面、パラメーター、保存、レンダーは共通APIを使い、ベンダー画面でしかできない設定をcomputer useで行う。
 
 FloatのACPセッションには、上記のプラグイン専用ツールを渡す。低レベルのClaude APIでcomputer-use toolを宣言する場合も、スクリーンショット取得と入力を実行するdriverはアプリケーション側で用意する。[公式のtool実装ガイド](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool)に従い、組み込み機能を有効にしただけでSDKへ転送されるとは説明しない。
 

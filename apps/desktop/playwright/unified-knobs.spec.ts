@@ -88,8 +88,8 @@ for (const theme of ["light", "dark"]) {
     const dial = header.locator(".knob-control:not(.fader)");
     const pan = await expectDial(dial.locator(".knob-body"), 28);
     expect(pan.ring).toContain(`${pan.needleColor} 67.5deg, ${pan.needleColor} 135deg`);
-    // The inspector pan is the large 56px dial (2026-12-10 mock).
-    await expectDial(page.locator(".track-channel-controls-inspector .knob-body"), 56);
+    // Inspector and mixer share the same fixed pan geometry.
+    await expectDial(page.locator(".inspector-strip:first-child .track-channel-controls-compact .knob-body"), 36);
     await expectDial(page.locator(".mixer-strips .track-channel-controls-compact .knob-body").first(), 36);
     await expect(header.locator(".fader .knob-body")).toHaveCSS("background-image", "none");
 

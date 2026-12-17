@@ -16,6 +16,7 @@ import {
   beatTickToSample,
   midiNotePixelRange,
   meterBeatTicksAt,
+  meterGroupStartsAt,
   barPositionToTick,
   tickToBarPosition,
   sampleToBeatTick,
@@ -101,8 +102,9 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
   let lastLabelX = -Infinity;
   const marks = timelineGridMarks(vp);
   for (let i = 0; i < marks.length; i++) {
-    const { x, bar, beat, isBar } = marks[i];
-    ctx.fillRect(x, timeScaleHeight - 4 * vp.dpr, vp.dpr, (isBar ? 3 : 2) * vp.dpr);
+    const { x, bar, beat, isBar, isGroup } = marks[i];
+    const height = (isBar ? 4 : isGroup ? 3 : 2) * vp.dpr;
+    ctx.fillRect(x, timeScaleHeight - height, vp.dpr, height);
     const label = isBar ? `${bar}` : `${bar}.${beat}`;
     const nextX = marks[i + 1]?.x ?? vp.widthPx;
     if (x - lastLabelX >= 36 * vp.dpr && (isBar || nextX - x >= 36 * vp.dpr)) {
@@ -112,11 +114,13 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
   }
 }
 
+interface TimelineGridMark { x: number; bar: number; beat: number; isBar: boolean; isGroup?: boolean }
+
 /** Pixel-aligned musical marks shared by the pinned ruler and the grid. */
-export function timelineGridMarks(vp: Viewport): { x: number; bar: number; beat: number; isBar: boolean }[] {
+export function timelineGridMarks(vp: Viewport): TimelineGridMark[] {
   if (vp.widthPx <= 0 || vp.endSample <= vp.startSample) return [];
   const { meterSegments } = vp;
-  const marks: { x: number; bar: number; beat: number; isBar: boolean }[] = [];
+  const marks: TimelineGridMark[] = [];
   const barAtSample = (sample: number) => tickToBarPosition(sampleToBeatTick(sample, vp), meterSegments);
   const projectX = (tick: number) => sampleToX(beatTickToSample(tick, vp), vp);
   const endBar = Math.floor(barAtSample(vp.endSample));
@@ -129,9 +133,12 @@ export function timelineGridMarks(vp: Viewport): { x: number; bar: number; beat:
     const barWidth = projectX(end) - x;
     if (barWidth > 48 * vp.dpr) {
       const step = meterBeatTicksAt(start, meterSegments);
+      const groups = meterGroupStartsAt(start, meterSegments);
       for (let beat = 2, tick = start + step; tick < end; beat++, tick = start + (beat - 1) * step) {
         const beatX = projectX(tick);
-        if (beatX >= 0 && Math.round(beatX) < vp.widthPx) marks.push({ x: Math.round(beatX), bar, beat, isBar: false });
+        if (beatX >= 0 && Math.round(beatX) < vp.widthPx) marks.push({
+          x: Math.round(beatX), bar, beat, isBar: false, ...(groups.includes(beat) ? { isGroup: true } : {}),
+        });
       }
     }
     // Dense zoom-to-fit views need at most one mark per raster column.
@@ -302,9 +309,9 @@ export class WebGL2Renderer implements TimelineRenderer {
     const maxGridQuad = this.quadCount + Math.min(gridBudget, MAX_QUADS / 4);
     // Keep bar lines ahead of optional beat lines when the quad budget is tight.
     for (const bars of [true, false]) {
-      for (const { x, isBar } of gridMarks) {
+      for (const { x, isBar, isGroup } of gridMarks) {
         if (isBar !== bars) continue;
-        const amount = isBar ? (dark ? 0.14 : 0.13) : 0.05;
+        const amount = isBar ? (dark ? 0.14 : 0.13) : isGroup ? 0.10 : 0.05;
         for (const { y, h, bg } of rows) {
           if (y >= vp.heightPx || h <= 0 || this.quadCount >= maxGridQuad) continue;
           const mix = (value: number) => value + (ink - value) * amount;

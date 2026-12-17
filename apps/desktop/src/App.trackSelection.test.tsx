@@ -202,6 +202,25 @@ it("inserts independent effects into selected tracks from the mixer and limits i
   expect(instrument[0].payload.track).toBe("B");
 });
 
+it("replaces one inspector slot in place with a fresh instance, not a bulk insert", async () => {
+  await select("B"); await select("C", { ctrlKey: true });
+  const target = host.querySelector(".inspector-strip")!;
+  await click(target.querySelector(".inserts-add-btn")!);
+  const choose = (name: string) => click(Array.from(document.querySelectorAll(".plugin-browser-group button"))
+    .find(el => el.querySelector("strong")?.textContent === name)!);
+  await choose("Chorus");
+  const previous = project.tracks.find(item => item.track_id === "C")!.effects[0];
+  await click(target.querySelector(".insert-replace")!);
+  expect(document.querySelector(".plugin-catalog-browser")?.textContent).toContain("No plug-in");
+  await choose("Reverb");
+  const commands = (edits[1].args.batch as Batch).commands;
+  expect(edits[1].args.baseRevision).toBe(1);
+  expect(commands).toEqual([
+    { kind: "remove_effect", payload: { track: "C", instance: previous.id } },
+    { kind: "insert_effect", payload: { track: "C", instance: expect.not.stringMatching(previous.id), at: 0, plugin_id: "builtin:float.reverb" } },
+  ]);
+});
+
 it("uses the same bulk insertion policy from the inspector and global catalog", async () => {
   await select("B"); await select("C", { ctrlKey: true });
   await click(Array.from(host.querySelectorAll('.ci-tabs [role="tab"]')).find(tab => tab.textContent === "Inserts")!);

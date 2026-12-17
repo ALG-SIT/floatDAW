@@ -3894,6 +3894,24 @@ impl SandboxGainChain {
         self.editor_opened.load(Ordering::Acquire)
     }
 
+    /// Whether replacing this processor could lose edits outside the project.
+    /// Unlike a capture token, this check needs no stopped DSP boundary. Normal
+    /// host parameter writes and asynchronous preset restores are not user edits.
+    pub fn may_have_vendor_edits(&self) -> bool {
+        let state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.editor_was_opened()
+            || state.uncertain
+            || state.authoritative_capture_required
+            || self
+                .transport
+                .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                .load(Ordering::Acquire)
+                != state.captured_vendor_sequence
+    }
+
     /// Persisted state the child reflects, or `None` when the host never
     /// recorded one (for example a chain built outside the graph compiler).
     pub fn reflected_state(&self) -> Option<Option<String>> {

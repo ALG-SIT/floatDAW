@@ -494,6 +494,7 @@ impl DesktopFacade {
                         id,
                         numerator,
                         denominator,
+                        beat_groups: Vec::new(),
                     }));
                 }
                 None => {

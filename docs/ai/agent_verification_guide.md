@@ -265,6 +265,15 @@ Linux と CI は従来どおり Headless Shell を使う。
 残留を確認する。他人のプロセスを停止しない。報告にはコマンド、条件、数値、画像パス、
 未実行範囲を記載する。録音のファイル入力／MIDI 注入は実機入力の合格と区別する。
 
+### オーディオの重ね録り
+
+`cargo test -p float-desktop --test recording_injection audio_overdub_plays_backing_and_commits_the_live_waveform` は、
+ペース付きWAV入力とNullBackendで、録音中の伴奏をマスター出力タップから、停止後の重なりを同一区間のレンダーから検査する。
+実機では別トラックに伴奏を置き、入力を選んで録音する。カウントインなしでも再生位置が進み、
+`query_state.recording` の `preview_start_sample` から `preview_frames` 分だけ波形が伸びることを確認する。
+`preview_peaks` は `preview_bin_frames` ごとの全入力チャンネルの絶対ピークで、最後の区間は途中までの場合がある。
+停止ボタン、Space、再度の録音ボタンは `stop_recording` で確定する。先頭に戻り、伴奏とテイクを一緒に再生する。
+
 ### バックエンドなしのレイアウト確認
 
 Tauri IPC をモックした 8 トラック fixture で主要画面（mixer／device／piano roll／各 context タブ／

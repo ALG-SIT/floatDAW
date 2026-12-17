@@ -96,6 +96,19 @@ export function meterBeatTicksAt(tick: number, segments?: MeterSegment[]): numbe
   return meterBeatLengthTicks(map[meterSegmentIndexAt(tick, map)]);
 }
 
+/** One-based starts of explicit beat groups, excluding the bar start. */
+export function meterGroupStartsAt(tick: number, segments?: MeterSegment[]): number[] {
+  const map = normalizedMeterSegments(segments);
+  const groups = map[meterSegmentIndexAt(tick, map)].time_signature.beat_groups ?? [];
+  const starts: number[] = [];
+  let beat = 1;
+  for (let i = 0; i + 1 < groups.length; i++) {
+    beat += groups[i];
+    starts.push(beat);
+  }
+  return starts;
+}
+
 function barsBeforeMeterSegment(index: number, map: MeterSegment[]): number {
   let bars = 0;
   for (let candidate = 0; candidate < index; candidate++) {

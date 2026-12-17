@@ -90,6 +90,11 @@ describe("PluginEditorPage", () => {
     ],
   };
 
+  async function openSettings() {
+    mockInvoke.mockResolvedValueOnce({ presets: [] });
+    await act(async () => { container.querySelector<HTMLButtonElement>(".setting-name")!.click(); });
+  }
+
   beforeEach(() => {
     vi.useFakeTimers();
     container = document.createElement("div");
@@ -120,6 +125,96 @@ describe("PluginEditorPage", () => {
     });
   };
 
+  it("saves a private copy, recalls its default and only replaces the selected user setting", async () => {
+    let current = defaultState;
+    const saved: { preset_id: string; name: string; partner: boolean; is_default: boolean; values: Record<string, number> }[] = [];
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_plugin_editor_state") return current;
+      if (cmd === "plugin_editor_setting") {
+        const req = args.request;
+        if (req.action === "list") return { presets: [...saved] };
+        const row = { ...req, preset_id: `builtin:${saved.length}`, values: Object.fromEntries(current.parameters.map(p => [p.id, p.value])) };
+        saved.push(row);
+        return row;
+      }
+      if (cmd === "set_plugin_editor_parameters") {
+        current = { ...current, revision: current.revision + 1, parameters: current.parameters.map(p => ({ ...p, value: args.parameters[p.id] })) };
+        return current;
+      }
+      return null;
+    });
+    await renderPage();
+    const click = async (selector: string, i = 0) => act(async () => { container.querySelectorAll<HTMLButtonElement>(selector)[i].click(); });
+    const menu = ".setting-popup > button";
+    await click(".setting-name");
+    expect(container.querySelector<HTMLButtonElement>(menu)?.disabled).toBe(true);
+    await click(menu, 1);
+    await act(async () => { setNativeInputValue(container.querySelector<HTMLInputElement>("input[name=name]")!, "Desk"); });
+    await click("input[name=partner]");
+    await click("form button", 1);
+    expect(saved[0]).toMatchObject({ name: "Desk", partner: false, values: { threshold: -18 } });
+    await click(".setting-name");
+    await click(menu, 2);
+    expect(saved[1]).toMatchObject({ is_default: true, partner: false });
+    await click(".setting-tools button", 1);
+    expect(current.parameters[0].value).toBe(-20);
+    await click(".setting-tools button", 3);
+    await click(".setting-name");
+    await click(menu, 3);
+    expect(current.parameters[0].value).toBe(-18);
+    await click(".setting-name");
+    await click("details button");
+    await click(".setting-tools button", 4);
+    await click(".setting-name");
+    await click(menu);
+    expect(saved[2]).toMatchObject({ name: "Desk", replace: "builtin:0", partner: false, values: { threshold: -20 } });
+  });
+
+  it("compares, copies and traverses only acknowledged settings for this instance", async () => {
+    let current = defaultState;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_plugin_editor_state") return current;
+      if (cmd === "set_plugin_editor_parameters") {
+        current = { ...current, revision: current.revision + 1,
+          parameters: current.parameters.map(p => ({ ...p, value: args.parameters[p.id] })) };
+        return current;
+      }
+      return null;
+    });
+    await renderPage();
+    const click = async (i: number) => {
+      await act(async () => { container.querySelectorAll<HTMLButtonElement>(".setting-tools button")[i].click(); });
+      return current.parameters[0].value;
+    };
+    expect(await click(3)).toBe(-18);
+    expect(await click(1)).toBe(-20);
+    expect(await click(4)).toBe(-18);
+    expect(await click(2)).toBe(-20);
+    expect(await click(2)).toBe(-18);
+    expect(await click(5)).toBe(-20);
+    expect(await click(6)).toBe(-18);
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "set_plugin_editor_parameters").map(([,args]) => args.baseRevision)).toEqual([1,2,3,4,5,6]);
+  });
+
+  it.each(["au", "vst3"])("uses the scoped %s library, not the vendor's projected defaults", async backend => {
+    const current = { ...defaultState, plugin_id: { backend, id: "test" } };
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_plugin_editor_state") return current;
+      if (cmd === "plugin_editor_setting" && args.request.action === "list") return {
+        presets: [{ preset_id: "opaque-id", name: "Glass", source: "library" }] };
+      if (cmd === "plugin_editor_setting") return { outcome: "committed" };
+      return null;
+    });
+    await renderPage();
+    expect(container.querySelector<HTMLButtonElement>(".device-frame-power")?.disabled).toBe(false);
+    expect(container.querySelectorAll<HTMLButtonElement>(".setting-tools button")[3].disabled).toBe(true);
+    await act(async () => { container.querySelector<HTMLButtonElement>(".setting-name")!.click(); });
+    expect(container.querySelector("details button")?.textContent).toBe("Glass");
+    await act(async () => { container.querySelector<HTMLButtonElement>("details button")!.click(); });
+    expect(mockInvoke).toHaveBeenCalledWith("plugin_editor_setting", { instanceId: "inst-123", baseRevision: 1, request: {action: "load", preset_id: "opaque-id"} });
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "set_plugin_editor_parameters")).toBe(false);
+  });
+
   it("switches built-in power through a revision-fenced instance edit and follows external undo", async () => {
     let state = { ...defaultState, name: "Float Synth", plugin_id: { ...defaultState.plugin_id, id: "float.synth" } };
     mockInvoke.mockImplementation(async (cmd, args) => {
@@ -138,7 +233,7 @@ describe("PluginEditorPage", () => {
       instanceId: "inst-123", enabled: false, baseRevision: 1,
     });
     expect(power?.getAttribute("aria-pressed")).toBe("false");
-    expect(container.querySelector(".device-frame-bypass-badge")?.textContent).toBe("Bypassed");
+    expect(container.querySelector(".device-frame-bypass-badge")).toBeNull();
     state = { ...state, enabled: true, revision: 3 };
     await act(async () => { await vi.advanceTimersByTimeAsync(600); });
     expect(power?.getAttribute("aria-pressed")).toBe("true");
@@ -184,9 +279,9 @@ describe("PluginEditorPage", () => {
       expect.objectContaining({ instanceId: "inst-123" }),
     );
 
-    expect(container.textContent).toContain("Float Compressor");
-    expect(container.textContent).toContain("Built-in");
-    expect(container.textContent).toContain("Enabled");
+    expect(container.querySelector(".settings-bar")?.getAttribute("aria-label")).toBe("Float Compressor");
+    expect(container.textContent).not.toContain("Built-in");
+    expect(container.textContent).not.toContain("Enabled");
     // Implementation-only revision badge must be removed
     expect(container.textContent).not.toContain("rev 1");
     expect(container.textContent).toContain("Threshold");
@@ -454,7 +549,7 @@ describe("PluginEditorPage", () => {
 
     // Must NOT have transitioned to closed UI
     expect(container.textContent).not.toContain("Plugin Not Found");
-    expect(container.textContent).toContain("Float Compressor");
+    expect(container.querySelector(".settings-bar")?.getAttribute("aria-label")).toBe("Float Compressor");
 
     // Advance another 500ms -> 3rd poll recovers
     await act(async () => {
@@ -527,7 +622,7 @@ describe("PluginEditorPage", () => {
     await renderPage("synth-456");
 
     // Plugin name localized (Float Synth / フロートシンセ)
-    expect(container.textContent).toContain("Float Synth");
+    expect(container.querySelector(".settings-bar")?.getAttribute("aria-label")).toBe("Float Synth");
 
     // Waveform radio group should be rendered with Sine, Triangle, Saw, Square
     const waveRadios = container.querySelectorAll(".synth-waveforms button[role='radio']");
@@ -556,7 +651,7 @@ describe("PluginEditorPage", () => {
     expect(container.textContent).not.toContain("choice");
     expect(container.textContent).not.toContain("normalized");
 
-    // Detached editor renders preset buttons
+    await openSettings();
     expect(container.querySelector(".synth-presets")).not.toBeNull();
   });
 
@@ -664,6 +759,7 @@ describe("PluginEditorPage", () => {
 
     await renderPage("synth-456");
 
+    await openSettings();
     const presetButtons = container.querySelectorAll(".synth-presets button");
     expect(presetButtons.length).toBe(SYNTH_PRESETS.length);
 
@@ -737,6 +833,7 @@ describe("PluginEditorPage", () => {
 
     await renderPage("synth-456");
 
+    await openSettings();
     const presetButtons = container.querySelectorAll(".synth-presets button");
     expect(presetButtons.length).toBe(SYNTH_PRESETS.length);
 
@@ -789,8 +886,8 @@ describe("PluginEditorPage", () => {
 
     await renderPage("vst-fake-synth");
 
-    // Backend must be VST3
-    expect(container.textContent).toContain("VST3");
+    // No redundant format chip
+    expect(container.querySelector(".plugin-editor-backend-badge")).toBeNull();
 
     // Must NOT render SynthDevice waveform radio buttons
     expect(container.querySelectorAll(".synth-waveforms button[role='radio']").length).toBe(0);
@@ -833,12 +930,12 @@ describe("PluginEditorPage", () => {
 
     await renderPage("generic-1");
 
-    expect(container.textContent).toContain("Custom VST3");
-    expect(container.textContent).toContain("VST3");
+    expect(container.querySelector(".settings-bar")?.getAttribute("aria-label")).toBe("Custom VST3");
+    expect(container.querySelector(".plugin-editor-backend-badge")).toBeNull();
     expect(container.textContent).not.toContain("normalized");
     expect(container.querySelector(".plugin-editor-param-unit")?.textContent).toBe("0–1");
     // External plugin fallback banner
-    expect(container.querySelector(".plugin-editor-fallback-banner")).not.toBeNull();
+    expect(container.querySelector(".plugin-editor-fallback-banner")).toBeNull();
   });
 
   it("uses honest ordinal labels only when an external provider lacks a readable parameter name", async () => {
@@ -1065,7 +1162,7 @@ describe("PluginEditorPage", () => {
       retryBtn.click();
     });
 
-    expect(container.textContent).toContain("Float Compressor");
+    expect(container.querySelector(".settings-bar")?.getAttribute("aria-label")).toBe("Float Compressor");
     expect(container.textContent).not.toContain("Failed to open plugin editor");
   });
 

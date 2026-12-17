@@ -27,7 +27,8 @@ test("creates an audio track through the visible UI and supports undo/redo", asy
   await expect(page.locator(".track-header-title").getByText("Audio 1", { exact: true })).toBeVisible();
 
   // The input source belongs to the armed track only; an unarmed header shows the arm button instead.
-  await expect(page.getByLabel("Input for Audio 1")).toHaveCount(0);
+  await expect(page.locator(".track-header").getByLabel("Input for Audio 1")).toHaveCount(0);
+  await expect(page.locator(".mixer-strips").getByRole("combobox", { name: "Input for Audio 1" })).toHaveCount(1);
   const [headerBounds, armBounds] = await Promise.all([
     page.locator(".track-header").boundingBox(),
     page.locator(".track-header").getByRole("button", { name: "Arm Audio 1", exact: true }).boundingBox(),

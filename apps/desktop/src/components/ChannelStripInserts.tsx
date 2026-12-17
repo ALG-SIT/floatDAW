@@ -11,6 +11,8 @@ import { Icon } from "./Icon";
 
 export interface ChannelStripInsertsProps {
   track: TrackDetail;
+  input?: React.ReactNode;
+  onReplace?: (effect: EffectInstance, plugin: PluginCatalogEntry) => void;
   busy: boolean;
   getEffectDisplayName: (effect: EffectInstance) => string;
   openingPluginEditorId?: string | null;
@@ -38,6 +40,8 @@ export interface ChannelStripInsertsProps {
 
 export function ChannelStripInserts({
   track,
+  input,
+  onReplace,
   busy,
   getEffectDisplayName,
   openingPluginEditorId,
@@ -58,6 +62,7 @@ export function ChannelStripInserts({
   renderExtras,
 }: ChannelStripInsertsProps): React.JSX.Element {
   const { t } = useI18n();
+  const [replaceId, setReplaceId] = React.useState<string | null>(null);
   const chainInstanceId = useId();
   const instrumentEffects = track.effects.filter(
     (effect) => isRoleKnown(effect) && isInstrument(effect),
@@ -228,6 +233,24 @@ export function ChannelStripInserts({
             {effectName}
           </button>
           <div className="insert-slot-actions plugin-insert-actions">
+            {onReplace && pointerReorder && (!isInstrument(effect) || track.kind === "midi") ? <>
+              <button type="button" className="insert-replace" disabled={busy}
+                aria-haspopup="dialog" aria-expanded={replaceId === effect.id}
+                aria-label={`${t("mixer.replace")}: ${effectName}`} title={t("mixer.replace")}
+                onClick={event => {
+                  event.stopPropagation();
+                  onSetEffectBrowserOpen(false);
+                  setReplaceId(replaceId === effect.id ? null : effect.id);
+                }}>⌄</button>
+              {replaceId === effect.id && <PluginCatalogBrowser
+                ariaLabel={t("mixer.replace")} overlay disabled={busy}
+                replacement={{ name: effectName, remove: () => { setReplaceId(null); onRemoveEffect(track, effect); } }}
+                builtinEntries={isInstrument(effect) ? builtinInstruments : builtinEffects}
+                roles={isInstrument(effect) ? ["instrument"] : track.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                catalog={catalog} onDismiss={() => setReplaceId(null)}
+                onInsert={plugin => { if (!busy) { setReplaceId(null); onReplace(effect, plugin); } }}
+              />}
+            </> : (
             <button
               type="button"
               className="insert-remove plugin-insert-remove"
@@ -241,6 +264,7 @@ export function ChannelStripInserts({
             >
               <Icon name="delete" size={10} />
             </button>
+            )}
           </div>
           {isUnhealthy && (
             <span
@@ -269,6 +293,10 @@ export function ChannelStripInserts({
       role="region"
       aria-label={t("device.chainLabel")}
     >
+      {input}
+      {(track.kind === "bus" || track.kind === "master") && <div className="strip-input-kind">
+        {t(track.kind === "bus" ? "track.kindBus" : "send.stereo")}
+      </div>}
       {(track.kind === "midi" || hasInstrument) && (
         <section
           className="plugin-insert-group instrument-insert-group"
@@ -310,10 +338,17 @@ export function ChannelStripInserts({
       >
         <div className="plugin-insert-group-header">
           <span className="inserts-title">{t("device.kindEffect")}</span>
+        </div>
+        <div
+          className="inserts-list plugin-insert-list"
+          ref={effectPointerReorder.containerRef}
+          {...effectPointerReorder.containerProps}
+        >
+          {renderRows(audioEffects, effectPointerReorder)}
           <div className="effect-add">
             <button
               type="button"
-              className="inserts-add-btn plugin-insert-add"
+              className={`inserts-add-btn plugin-insert-add${audioEffects.length ? "" : " insert-slot empty"}`}
               onClick={(event) => {
                 event.stopPropagation();
                 openEffectBrowser();
@@ -324,7 +359,7 @@ export function ChannelStripInserts({
               aria-label={t("device.addEffect")}
               title={t("device.addEffect")}
             >
-              +
+              <span>{t("mixer.emptyInsert")}</span>
             </button>
             {effectBrowserOpen && (
               <PluginCatalogBrowser
@@ -345,25 +380,6 @@ export function ChannelStripInserts({
               />
             )}
           </div>
-        </div>
-        <div
-          className="inserts-list plugin-insert-list"
-          ref={effectPointerReorder.containerRef}
-          {...effectPointerReorder.containerProps}
-        >
-          {audioEffects.length === 0 ? (
-            <button
-              type="button"
-              className="insert-slot empty"
-              disabled={busy}
-              onClick={openEffectBrowser}
-              title={t("device.addEffect")}
-            >
-              <span>{t("mixer.emptyInsert")}</span>
-            </button>
-          ) : (
-            renderRows(audioEffects, effectPointerReorder)
-          )}
         </div>
       </section>
       {unknownEffects.length > 0 && (

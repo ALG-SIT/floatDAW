@@ -28,12 +28,54 @@ test("transport cluster is centered and readouts share size and alignment", asyn
     const controls = [...document.querySelectorAll(".transport-start, .transport-display, .transport-metronome")];
     const left = Math.min(...controls.map(el => el.getBoundingClientRect().left));
     const right = Math.max(...controls.map(el => el.getBoundingClientRect().right));
-    return { delta: (left + right) / 2 - center(toolbar), values: [...document.querySelectorAll(".transport-readout > :is(strong, input)")].map(el => ({ delta: center(el) - center(el.parentElement!), size: getComputedStyle(el).fontSize })) };
+    return { delta: (left + right) / 2 - center(toolbar), values: [...document.querySelectorAll(".transport-readout > :is(strong, input, .transport-meter-trigger)")].map(el => ({ delta: center(el) - center(el.parentElement!), size: getComputedStyle(el).fontSize })) };
   });
   expect(Math.abs(metrics.delta)).toBeLessThan(1);
   expect(metrics.values).toHaveLength(4);
   expect(new Set(metrics.values.map(v => v.size)).size).toBe(1);
   for (const value of metrics.values) expect(Math.abs(value.delta)).toBeLessThan(1);
+});
+
+test("meter menu is anchored to the number and custom validation gates the batch", async ({ page }) => {
+  await installTauriFixture(page, { ...project, revision: 17 });
+  await page.goto("/");
+  const trigger = page.getByRole("button", { name: "Meter: 4/4" });
+  await expect(trigger).toHaveText("4/4");
+  const commands = await page.evaluateHandle(() => {
+    const batches: unknown[] = [];
+    const ipc = (window as Window & { __TAURI_INTERNALS__?: {
+      invoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown>;
+    } }).__TAURI_INTERNALS__;
+    if (!ipc) throw new Error("Missing Tauri fixture");
+    const invoke = ipc.invoke.bind(ipc);
+    ipc.invoke = (command, args, options) => {
+      if (command === "apply_batch") batches.push(args);
+      return invoke(command, args, options);
+    };
+    return batches;
+  });
+  await trigger.click();
+  const menu = page.getByRole("menu", { name: "Meter" });
+  await expect(menu.getByRole("menuitemradio", { checked: true })).toHaveText("4/4");
+  const anchor = (await trigger.boundingBox())!;
+  const popup = (await menu.boundingBox())!;
+  expect(Math.abs((anchor.x + anchor.width / 2) - (popup.x + popup.width / 2))).toBeLessThanOrEqual(1);
+  expect(popup.y - (anchor.y + anchor.height)).toBe(6);
+  await menu.getByText("Custom…").click();
+  const dialog = page.getByRole("dialog", { name: "Meter" });
+  await dialog.getByLabel("Beats per bar").fill("7");
+  await dialog.getByLabel("Note value").selectOption("8");
+  await dialog.getByLabel("Beat groups").fill("2+3");
+  await page.mouse.click(4, 4);
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  expect(await commands.jsonValue()).toEqual([]);
+  await dialog.getByLabel("Beat groups").fill("2+2+3");
+  await page.mouse.click(4, 4);
+  await expect(dialog).toBeHidden();
+  expect(await commands.jsonValue()).toMatchObject([{
+    source: "ui", baseRevision: 17,
+    batch: { commands: [{ kind: "set_meter_change_value", payload: { id: "origin", numerator: 7, denominator: 8, beat_groups: [2, 2, 3] } }] },
+  }]);
 });
 
 test("timeline region has a 2px inset and 76px body", async ({ page }) => {

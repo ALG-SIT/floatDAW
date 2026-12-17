@@ -5,9 +5,11 @@ pub(crate) mod errors;
 mod executable;
 mod jobs;
 mod login;
+mod maintenance;
 mod node_runtime;
 mod process;
 mod tools;
+mod usage;
 
 use crate::facade::DesktopFacade;
 use serde::Deserialize;
@@ -101,6 +103,12 @@ impl Agent {
             Self::OpenCode => "opencode-ai@1.19.3",
         }
     }
+    fn baseline_version(self) -> &'static str {
+        self.package()
+            .rsplit_once('@')
+            .expect("pinned npm package")
+            .1
+    }
     pub fn package_args(self) -> &'static [&'static str] {
         match self {
             Self::OpenCode => &["acp"],
@@ -121,6 +129,20 @@ pub(crate) enum Request {
     /// Progress of a first-use server download, read while Connect is still running.
     SetupStatus {
         agent: Agent,
+    },
+    /// Existing live connection only; no discovery, startup or authentication.
+    Usage {
+        agent: Agent,
+    },
+    UsageRefresh {
+        agent: Agent,
+    },
+    AdapterStatus {
+        agent: Agent,
+    },
+    UpdateAdapter {
+        agent: Agent,
+        version: String,
     },
     Poll {
         connection: String,
@@ -257,6 +279,9 @@ struct Connection {
     gate: Arc<Mutex<tools::Gate>>,
     session: Mutex<Option<String>>,
     rate_limit: Mutex<Option<errors::RateLimitState>>,
+    usage: Mutex<usage::Usage>,
+    auth_missing: AtomicBool,
+    quota_read: tokio::sync::Mutex<()>,
     initialize: Mutex<Value>,
     config_options: Mutex<Value>,
     mcp: Mutex<Value>,
@@ -312,10 +337,19 @@ impl Connection {
             .lock()
             .map_err(|_| "ACP request state unavailable")?
             .insert(id, tx);
-        self.writer
-            .send(json!({"jsonrpc":"2.0", "id":id,"method":method,"params":params}))
-            .await
-            .map_err(|_| "Agent disconnected")?;
+        let frame = json!({"jsonrpc":"2.0", "id":id,"method":method,"params":params});
+        let sent = if method == "quota/status" {
+            // A settings read must not wait behind a congested writer or block a turn.
+            !self.stop.is_cancelled() && self.writer.try_send(frame).is_ok()
+        } else {
+            self.writer.send(frame).await.is_ok()
+        };
+        if !sent {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
+            }
+            return Err("Agent disconnected".to_owned());
+        }
         let result = tokio::select! {
             _ = self.stop.cancelled() => Err("Agent disconnected".to_owned()),
             result = async {
@@ -324,7 +358,7 @@ impl Connection {
                 if method == "session/prompt" {
                     rx.await.unwrap_or_else(|_| Err("Agent disconnected".to_owned()))
                 } else {
-                    match tokio::time::timeout(Duration::from_secs(if method == "initialize" { INITIALIZE_TIMEOUT_SECS } else { 600 }), rx).await {
+                    match tokio::time::timeout(Duration::from_secs(match method { "initialize" => INITIALIZE_TIMEOUT_SECS, "quota/status" => 5, _ => 600 }), rx).await {
                         Ok(Ok(value)) => value,
                         _ => Err(REQUEST_TIMED_OUT.to_owned()),
                     }
@@ -355,6 +389,9 @@ impl Connection {
             .map_err(|_| "ACP session state unavailable")? = Some(id);
         if let Ok(mut rl) = self.rate_limit.lock() {
             *rl = None;
+        }
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.clear_context();
         }
         self.update_config(&result)?;
         Ok(result)
@@ -441,6 +478,9 @@ impl Connection {
             .session
             .lock()
             .map_err(|_| "ACP session state unavailable")? = Some(session_id.to_owned());
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.clear_context();
+        }
         if let Ok(mut rl) = self.rate_limit.lock() {
             *rl = None;
         }
@@ -578,18 +618,48 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
                     "none" | "account" | "api_key" | "gateway" | "external"
                 )
             });
+            if let Some(kind) = kind {
+                connection
+                    .auth_missing
+                    .store(kind == "none", Ordering::Release);
+                if kind == "none"
+                    && let Ok(mut usage) = connection.usage.lock()
+                {
+                    usage.clear_for_auth();
+                }
+            }
             connection.event(json!({"type":"auth_status","label":label,"kind":kind}));
+        }
+    } else if method == "quota/status_update" && message.get("id").is_none() {
+        if usage::supports_quota(connection)
+            && !connection.auth_missing.load(Ordering::Acquire)
+            && let Ok(mut usage) = connection.usage.lock()
+        {
+            usage.observe_quota(params);
         }
     } else if method == "session/update" {
         let expected = connection
             .session
             .lock()
-            .map_err(|_| "ACP session state unavailable")?
-            .clone();
-        if expected.as_deref() == params["sessionId"].as_str() {
-            if let Some(session_id) = params["sessionId"].as_str()
-                && let Some(state) =
-                    errors::extract_rate_limit_from_update(session_id, &params["update"])
+            .map_err(|_| "ACP session state unavailable")?;
+        if let Some(session) = params["sessionId"]
+            .as_str()
+            .filter(|id| Some(*id) == expected.as_deref())
+        {
+            let update = &params["update"];
+            if update["sessionUpdate"] == "usage_update"
+                && !connection.auth_missing.load(Ordering::Acquire)
+            {
+                let observe_legacy =
+                    connection.agent == Agent::Claude && !usage::supports_quota(connection);
+                if let Ok(mut usage) = connection.usage.lock() {
+                    usage::update_context(&mut usage, session, update);
+                    if observe_legacy {
+                        usage.observe_legacy_claude(update);
+                    }
+                }
+            }
+            if let Some(state) = errors::extract_rate_limit_from_update(session, &params["update"])
                 && let Ok(mut rl) = connection.rate_limit.lock()
             {
                 *rl = Some(state);
@@ -597,7 +667,13 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
             if params["update"]["sessionUpdate"] == "config_option_update" {
                 connection.update_config(&params["update"])?;
             }
-            connection.event(json!({"type":"update","update":display_update(&params["update"])}));
+            if !matches!(
+                params["update"]["sessionUpdate"].as_str(),
+                Some("usage_update" | "usage_limit")
+            ) {
+                connection
+                    .event(json!({"type":"update","update":display_update(&params["update"])}));
+            }
         }
     } else if method == "session/request_permission" {
         let key = message["id"].to_string();
@@ -687,7 +763,11 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>, String> {
+async fn launch(
+    agent: Agent,
+    facade: &DesktopFacade,
+    existing_launcher: Option<executable::Launcher>,
+) -> Result<Arc<Connection>, String> {
     let agent_name = agent.name();
     let project_key = blake3::hash(facade.project_location().to_string_lossy().as_bytes())
         .to_hex()
@@ -707,7 +787,10 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
                 .map_err(|_| "Cannot secure agent workspace")?;
         }
     }
-    let launcher = executable::Launcher::resolve_for(agent).await?;
+    let launcher = match existing_launcher {
+        Some(launcher) => launcher,
+        None => executable::Launcher::resolve_for(agent).await?,
+    };
     let mut command = Command::new(&launcher.executable);
     process::hide_console(command.as_std_mut());
     command.env("PATH", &launcher.path);
@@ -745,6 +828,9 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
         gate: Arc::new(Mutex::new(tools::Gate::default())),
         session: Mutex::new(None),
         rate_limit: Mutex::new(None),
+        usage: Mutex::new(usage::Usage::default()),
+        auth_missing: AtomicBool::new(false),
+        quota_read: tokio::sync::Mutex::new(()),
         initialize: Mutex::new(Value::Null),
         config_options: Mutex::new(Value::Null),
         mcp: Mutex::new(Value::Null),
@@ -766,6 +852,9 @@ async fn launch(agent: Agent, facade: &DesktopFacade) -> Result<Arc<Connection>,
     tokio::spawn(async move {
         while let Some(message) = tokio::select! { _ = write_stop.cancelled() => None, message = outgoing.recv() => message }
         {
+            if write_stop.is_cancelled() {
+                break;
+            }
             let Ok(mut bytes) = serde_json::to_vec(&message) else {
                 break;
             };
@@ -896,6 +985,23 @@ fn replace_after_login(
     Ok(())
 }
 
+// The settings surface is scoped to the live host (and thus this project). Never
+// guess which of two simultaneous connections of the same kind to query.
+fn active_agent(
+    connections: &Mutex<HashMap<String, Arc<Connection>>>,
+    agent: Agent,
+    session_required: bool,
+) -> Result<Option<Arc<Connection>>, String> {
+    let state = connections.lock().map_err(|_| "ACP state unavailable")?;
+    let mut found = state.values().filter(|c| {
+        c.agent == agent
+            && !c.stop.is_cancelled()
+            && (!session_required || usage::eligible(c, agent))
+    });
+    let first = found.next().cloned();
+    Ok(if found.next().is_some() { None } else { first })
+}
+
 async fn dispatch(
     request: Request,
     facade: DesktopFacade,
@@ -907,6 +1013,28 @@ async fn dispatch(
             _ => json!({"phase":"idle","downloaded":0,"total":0}),
         });
     }
+    match &request {
+        Request::Usage { agent } | Request::UsageRefresh { agent } => {
+            return usage::report(
+                active_agent(&connections, *agent, true)?,
+                *agent,
+                matches!(request, Request::UsageRefresh { .. }),
+            )
+            .await;
+        }
+        Request::AdapterStatus { agent } => {
+            return Ok(
+                maintenance::status(*agent, active_agent(&connections, *agent, false)?).await,
+            );
+        }
+        Request::UpdateAdapter { agent, version } => {
+            maintenance::update(*agent, version).await?;
+            return Ok(
+                maintenance::status(*agent, active_agent(&connections, *agent, false)?).await,
+            );
+        }
+        _ => {}
+    }
     if let Request::Connect { agent, .. } = request {
         if connections
             .lock()
@@ -916,7 +1044,7 @@ async fn dispatch(
         {
             return Err("Disconnect an existing agent first".into());
         }
-        let connection = launch(agent, &facade).await?;
+        let connection = launch(agent, &facade, None).await?;
         let id = uuid::Uuid::new_v4().to_string();
         let initialized = connection
             .initialize
@@ -951,7 +1079,12 @@ async fn dispatch(
         | Request::Permission { connection, .. }
         | Request::Cancel { connection }
         | Request::Disconnect { connection } => connection,
-        Request::Connect { .. } | Request::SetupStatus { .. } => unreachable!(),
+        Request::Connect { .. }
+        | Request::SetupStatus { .. }
+        | Request::Usage { .. }
+        | Request::UsageRefresh { .. }
+        | Request::AdapterStatus { .. }
+        | Request::UpdateAdapter { .. } => unreachable!(),
     }
     .to_owned();
     let connection = connections
@@ -1011,7 +1144,14 @@ async fn dispatch(
                     let result = login::authenticate(connection.clone(), method).await;
                     match result {
                         Ok(()) => {
-                            let next = launch(connection.agent, &facade).await;
+                            // Terminal authentication restarts the same adapter rather than
+                            // activating a manual update in an existing logical connection.
+                            let next = launch(
+                                connection.agent,
+                                &facade,
+                                Some(connection.launcher.clone()),
+                            )
+                            .await;
                             match next {
                                 Ok(next) => {
                                     let result = next.new_session().await;
@@ -1033,7 +1173,13 @@ async fn dispatch(
                         .rpc("authenticate", json!({"methodId":method_id}))
                         .await
                     {
-                        Ok(_) => connection.new_session().await,
+                        Ok(_) => {
+                            if let Ok(mut usage) = connection.usage.lock() {
+                                usage.clear_for_auth();
+                            }
+                            connection.auth_missing.store(false, Ordering::Release);
+                            connection.new_session().await
+                        }
                         Err(error) => Err(error),
                     }
                 }
@@ -1128,7 +1274,7 @@ async fn dispatch(
                 )));
                 gate.run_api = gate.api.clone();
             }
-            let context = "You are working inside Float DAW. Use float-daw MCP tools to inspect, measure and edit the song. For plug-in UI work first read_production_skill (sound-selection). Call open_plugin_editor and check its actual result: kind=native is a vendor window in float-plugin-host; kind=generic is Float parameter UI and has no vendor preset browser. Use the returned owner.app_path to select the actual host application in native computer use (fall back to owner.executable or process_id only if your tool supports it); do not guess the bare app name float-plugin-host. Locate the exact returned window_title, inspect a fresh screenshot, operate only that instance, and inspect again after each action. The DAW webview DOM and get_plugin_editor_state are not screenshots of the vendor UI. Never infer GUI state from parameter metadata or reuse guessed coordinates. Stop transport before saving state. save_plugin_preset accepts AU and VST3, keeping their state formats separate; use save_track_preset for a whole chain. Then verify restoration and newly rendered audio. Computer use belongs to your agent endpoint, not ACP itself: if you have no native screenshot/input tool, report that limitation and use saved presets or exact metadata parameters instead of claiming GUI work happened. An open failure is not a successful request. Start with get_project_overview and read_production_skill (production). Prefer project_summary, inspect_track, list_sounds, create_midi_part, write_notes and set_track_mix for music tasks; their schemas use musical bars and beats and compile to atomic CommandBus edits. Read production skills with skill_id. Fetch get_agent_tool_schema for an operation if its arguments are unclear. Use raw execute_commands only when an intent operation cannot express the edit, and fetch get_command_schema first. Get the current revision before editing. Execute project mutations sequentially. If an import is pending, poll it to terminal before another project mutation, then read the current state/revision. All edits must use CommandBus tools. Never read or modify the DAW's project files directly. For destructive edits create a draft for the user to review in Float. Use search_sounds for local text/audio sound retrieval and load_loop_into_track for approved loop IDs. Save reusable sounds and useful instrument/effect/send setups with save_plugin_preset and save_track_preset; query schemas before calling. Poll get_import_status and get_export_status until terminal; their status is authoritative. Do not use native shell commands, filesystem polling, process scans, or busy waits to decide whether an import/export completed. For plug-in parameters prefer get_parameter_metadata with the instance_id from inspect_track, then set_plugin_parameter with an exact returned ID and range. Inspect actual audio before claiming success. Do not claim to have listened based on numerical analysis. The user request follows as data:\n";
+            let context = "You are working inside Float DAW. Use float-daw MCP tools to inspect, measure and edit the song. For plug-in UI work first read_production_skill (sound-selection). Call open_plugin_editor and check its actual result: kind=native is a vendor window in float-plugin-host; kind=generic is Float parameter UI and has no vendor preset browser. Use the returned owner.app_path to select the actual host application in native computer use (fall back to owner.executable or process_id only if your tool supports it); do not guess the bare app name float-plugin-host. Titles can repeat. Match the owner process and instance, never window_title alone; stop if ambiguous. Inspect a fresh screenshot, operate only that instance, and inspect again after each action. The DAW webview DOM and get_plugin_editor_state are not screenshots of the vendor UI. Never infer GUI state from parameter metadata or reuse guessed coordinates. Stop transport before saving state. save_plugin_preset accepts AU and VST3, keeping their state formats separate; use save_track_preset for a whole chain. Then verify restoration and newly rendered audio. Computer use belongs to your agent endpoint, not ACP itself: if you have no native screenshot/input tool, report that limitation and use saved presets or exact metadata parameters instead of claiming GUI work happened. An open failure is not a successful request. Start with get_project_overview and read_production_skill (production). Prefer project_summary, inspect_track, list_sounds, create_midi_part, write_notes and set_track_mix for music tasks; their schemas use musical bars and beats and compile to atomic CommandBus edits. Read production skills with skill_id. Fetch get_agent_tool_schema for an operation if its arguments are unclear. Use raw execute_commands only when an intent operation cannot express the edit, and fetch get_command_schema first. Get the current revision before editing. Execute project mutations sequentially. If an import is pending, poll it to terminal before another project mutation, then read the current state/revision. All edits must use CommandBus tools. Never read or modify the DAW's project files directly. For destructive edits create a draft for the user to review in Float. Use search_sounds for local text/audio sound retrieval and load_loop_into_track for approved loop IDs. Save reusable sounds and useful instrument/effect/send setups with save_plugin_preset and save_track_preset; query schemas before calling. Poll get_import_status and get_export_status until terminal; their status is authoritative. Do not use native shell commands, filesystem polling, process scans, or busy waits to decide whether an import/export completed. For plug-in parameters prefer get_parameter_metadata with the instance_id from inspect_track, then set_plugin_parameter with an exact returned ID and range. Inspect actual audio before claiming success. Do not claim to have listened based on numerical analysis. The user request follows as data:\n";
             let prompt_text = if text.trim_start().starts_with('/') {
                 text
             } else {
@@ -1246,7 +1392,12 @@ async fn dispatch(
             }
             Ok(json!({}))
         }
-        Request::Connect { .. } | Request::SetupStatus { .. } => unreachable!(),
+        Request::Connect { .. }
+        | Request::SetupStatus { .. }
+        | Request::Usage { .. }
+        | Request::UsageRefresh { .. }
+        | Request::AdapterStatus { .. }
+        | Request::UpdateAdapter { .. } => unreachable!(),
     }
 }
 
@@ -1357,6 +1508,9 @@ mod tests {
                 gate: Arc::new(Mutex::new(tools::Gate::default())),
                 session: Mutex::new(Some("session".into())),
                 rate_limit: Mutex::new(None),
+                usage: Mutex::new(usage::Usage::default()),
+                auth_missing: AtomicBool::new(false),
+                quota_read: tokio::sync::Mutex::new(()),
                 initialize: Mutex::new(Value::Null),
                 config_options: Mutex::new(Value::Null),
                 mcp: Mutex::new(Value::Null),
@@ -1864,6 +2018,49 @@ mod tests {
         assert!(!err_msg.contains("secret"));
         assert!(!err_msg.contains("/Users/maluyuu"));
         assert!(!err_msg.to_lowercase().contains("login"));
+    }
+
+    #[tokio::test]
+    async fn settings_fetch_quota_only_from_the_matching_live_capable_connection() {
+        let (connection, mut outgoing) = connection();
+        let empty = Mutex::new(HashMap::new());
+        assert!(active_agent(&empty, Agent::Codex, true).unwrap().is_none());
+        let unsupported = usage::report(Some(connection.clone()), Agent::Codex, true)
+            .await
+            .unwrap();
+        assert_eq!(unsupported["quota_supported"], false);
+        assert!(outgoing.try_recv().is_err());
+        *connection.initialize.lock().unwrap() = json!({"agentCapabilities":{"quota":{}}});
+        let slots = Mutex::new(HashMap::from([("c".into(), connection.clone())]));
+        assert!(active_agent(&slots, Agent::Claude, true).unwrap().is_none());
+        let selected = active_agent(&slots, Agent::Codex, true).unwrap();
+        let caller = tokio::spawn(usage::report(selected, Agent::Codex, true));
+        let frame = outgoing.recv().await.unwrap();
+        assert_eq!(frame["method"], "quota/status");
+        receive(&connection, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"not-this-session","update":{"sessionUpdate":"usage_update","used":1,"size":10}}})).await.unwrap();
+        receive(&connection, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{"sessionUpdate":"usage_update","used":2,"size":10}}})).await.unwrap();
+        receive(&connection, json!({"jsonrpc":"2.0","id":frame["id"],"result":{"pools":[{"poolId":"plan","meters":[{"meterId":"weekly","usedPercent":47,"resetsAt":"2040-01-01T09:00:00Z"}]}]}})).await.unwrap();
+        let report = caller.await.unwrap().unwrap();
+        assert_eq!(report["context"]["used"], 2);
+        assert_eq!(report["meters"][0]["used_percent"], 47.0);
+        assert!(connection.drain_events().unwrap().is_empty());
+        let cached = usage::report(Some(connection.clone()), Agent::Codex, false)
+            .await
+            .unwrap();
+        assert_eq!(cached, report);
+        assert!(outgoing.try_recv().is_err());
+        receive(&connection, json!({"jsonrpc":"2.0","method":"_auth/status_update","params":{"authStatus":{"kind":"none","label":"Not signed in"}}})).await.unwrap();
+        assert!(active_agent(&slots, Agent::Codex, true).unwrap().is_none());
+        assert!(outgoing.try_recv().is_err());
+        connection.stop.cancel();
+        assert!(active_agent(&slots, Agent::Codex, true).unwrap().is_none());
+        assert!(
+            usage::report(Some(connection), Agent::Codex, true)
+                .await
+                .unwrap()
+                .is_null()
+        );
+        assert!(outgoing.try_recv().is_err());
     }
 
     #[tokio::test]

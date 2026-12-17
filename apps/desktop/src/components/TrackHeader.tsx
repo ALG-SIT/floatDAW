@@ -12,6 +12,7 @@ import { TRACK_COLORS, trackColor } from "./trackColors";
 import { getParamDisplayName } from "./PluginEditorPage";
 import { useI18n } from "../i18n";
 import { automationTargetDetails } from "../automationTarget";
+import { isTextEditingTarget } from "../desktopInteraction";
 
 interface Props {
   track: TrackDetail;
@@ -353,7 +354,10 @@ export default function TrackHeader({
     <article
       ref={menuTriggerRef}
       {...reorderDrag}
-      onContextMenu={event => { event.preventDefault(); setMenuPoint({ x: event.clientX, y: event.clientY }); setPickerOpen(false); setMenu(true); }}
+      onContextMenu={event => {
+        if (isTextEditingTarget(event.target)) return;
+        event.preventDefault(); setMenuPoint({ x: event.clientX, y: event.clientY }); setPickerOpen(false); setMenu(true);
+      }}
       className={`track-header${selected ? " selected" : ""}`}
       aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={active ? "true" : undefined}

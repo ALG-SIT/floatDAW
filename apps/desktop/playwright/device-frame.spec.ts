@@ -50,7 +50,8 @@ for (const [id, params] of Object.entries(parameters)) {
       return { ovals, covered };
     });
     expect(shapes).toEqual({ ovals: [], covered: false });
-    await expect(host.locator(".device-frame-header h1")).toBeVisible();
+    await expect(page.locator(".settings-bar .setting-name")).toBeVisible();
+    await expect(page.locator(".device-frame-close, .device-frame-kind, .plugin-editor-title")).toHaveCount(0);
     const stage = host.locator(".device-layout > .device-stage, .device-layout > .device-screen").first();
     if (await stage.count()) {
       const bounds = await stage.boundingBox();
@@ -60,12 +61,18 @@ for (const [id, params] of Object.entries(parameters)) {
     const narrow = await host.evaluate(element => ({
       pageWidth: document.documentElement.scrollWidth,
       below: [...element.querySelectorAll("button,input,select,[tabindex='0']")].flatMap(e => {
-        // Synth controls deliberately scroll vertically in the minimum window.
-        if (e.closest(".device-synth > .device-controls-row")) return [];
+        // The sampler scrolls its deck independently to preserve key height.
+        if (e.closest(".device-synth > .device-controls-row, .device-sampler .sampler-deck")) return [];
         const r = e.getBoundingClientRect();
         return r.height && r.bottom > innerHeight + 1 ? [e.getAttribute("aria-label") ?? e.textContent] : [];
       }),
     }));
     expect(narrow).toEqual({ pageWidth: 360, below: [] });
+    if (id === "float.sampler") {
+      const last = host.locator(".sampler-deck input.knob").last();
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport();
+      await expect(host.locator('.sampler-keys [data-key="60"]')).toBeInViewport();
+    }
   });
 }

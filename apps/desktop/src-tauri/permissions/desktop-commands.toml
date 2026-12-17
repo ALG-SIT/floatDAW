@@ -566,8 +566,33 @@ description = "Allows the trusted main window to persist projectless plugin pref
 commands.allow = ["set_plugin_preferences"]
 
 [[permission]]
+identifier = "allow-app-update-status"
+description = "Read application update availability in the main window."
+commands.allow = ["app_update_status"]
+
+[[permission]]
+identifier = "allow-check-app-update"
+description = "Check the configured release endpoint from the main window."
+commands.allow = ["check_app_update"]
+
+[[permission]]
+identifier = "allow-download-app-update"
+description = "Download and verify the selected update from the main window."
+commands.allow = ["download_app_update"]
+
+[[permission]]
+identifier = "allow-apply-app-update"
+description = "Request installation of the verified update from the main window."
+commands.allow = ["apply_app_update"]
+
+[[permission]]
+identifier = "allow-plugin-editor-setting"
+description = "List and recall matching sounds or capture the authorized processor without caller-supplied paths."
+commands.allow = ["plugin_editor_setting"]
+
+[[permission]]
 identifier = "allow-set-plugin-editor-enabled"
-description = "Allow setting built-in plugin power within the validated instance scope."
+description = "Allow setting plugin power within the validated instance scope."
 commands.allow = ["set_plugin_editor_enabled"]
 
 [[permission]]

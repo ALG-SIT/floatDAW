@@ -1,6 +1,13 @@
 //! Tauri build-script entry point.
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(float_update_signed_bundle)");
+    println!("cargo:rerun-if-env-changed=FLOAT_UPDATE_SIGNED_BUILD");
+    // The opt-in bundler preflights the signing key and supplies it only to
+    // `tauri bundle`. Cargo fingerprints can persist watched environment values.
+    if std::env::var("FLOAT_UPDATE_SIGNED_BUILD").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=float_update_signed_bundle");
+    }
     tauri_build::build();
 
     // Tauri embeds the application manifest in binaries, but not in test

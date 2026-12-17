@@ -16,6 +16,7 @@ interface PluginCatalogBrowserProps {
   onInsert: (plugin: PluginCatalogEntry) => void;
   onDismiss?: () => void;
   overlay?: boolean;
+  replacement?: { name: string; remove: () => void };
   disabled?: boolean;
 }
 
@@ -88,6 +89,17 @@ function pluginStatus(
   return `${roleLabel(plugin.role, t)} · ${backendLabel(plugin.backend, t("plugins.backendBuiltin"))}`;
 }
 
+function builtinCategory(plugin: PluginCatalogEntry, t: ReturnType<typeof useI18n>["t"]) {
+  switch (plugin.id.replace(/^builtin:/, "")) {
+    case "float.eq": case "float.saturator": case "float.preamp": return t("mixer.tone");
+    case "float.comp": case "float.limiter": case "float.gate": return t("mixer.dynamics");
+    case "float.delay": case "float.reverb": case "float.chorus": return t("mixer.space");
+    case "float.piano": case "float.epiano": case "float.synth": return t("mixer.keys");
+    case "float.strings": case "float.pluck": case "float.winds": case "float.brass": case "float.mallets": return t("mixer.acoustic");
+    default: return roleLabel(plugin.role, t);
+  }
+}
+
 /** Searchable device-chain picker: built-ins first, then vendor/backend groups. */
 export function PluginCatalogBrowser({
   ariaLabel,
@@ -97,6 +109,7 @@ export function PluginCatalogBrowser({
   onInsert,
   onDismiss,
   overlay = false,
+  replacement,
   disabled = false,
 }: PluginCatalogBrowserProps) {
   const { t } = useI18n();
@@ -187,9 +200,33 @@ export function PluginCatalogBrowser({
     };
   }, [overlay]);
 
+  // Only the backend-qualified catalog id can be selected. The scanner has no
+  // per-product channel layouts, so never promise a mono or multi-out variant.
+  const product = (plugin: PluginCatalogEntry, description?: string) => {
+    const available = plugin.available && plugin.enabled;
+    const output = plugin.backend === "builtin" ? t("send.stereo") : t("mixer.defaultOutput");
+    const button = <button key={plugin.id} type="button" disabled={disabled || !available} onClick={() => onInsert(plugin)}>
+      <strong>{plugin.name}</strong>
+      <small>{description ?? pluginStatus(plugin, t)}</small>
+      {available && <small>{output}</small>}
+    </button>;
+    if (!available || query.trim()) return button;
+    return <details key={plugin.id}><summary>{plugin.name}</summary>{button}</details>;
+  };
+  const categories = new Map<string, BuiltinPluginBrowserEntry[]>();
+  for (const entry of filteredBuiltins) {
+    const key = builtinCategory(entry.plugin, t);
+    const items = categories.get(key) ?? [];
+    items.push(entry);
+    categories.set(key, items);
+  }
+  const formats = new Set(groupedExternal.map(([, entries]) => entries[0].backend));
   const browser = (
     <div ref={browserRef} className={`effect-browser plugin-catalog-browser${overlay ? " plugin-ux-picker" : ""}`} role="dialog" aria-label={ariaLabel} aria-modal="false" style={overlay ? { top: position.top, left: position.left } : undefined}>
-      <p className="track-bulk-hint">{t(roles.includes("instrument") ? "trackBulk.instrumentFocus" : "trackBulk.effectsSelection")}</p>
+      {replacement ? <div className="plugin-browser-group">
+        <strong>{replacement.name}</strong>
+        <button type="button" disabled={disabled} className="plugin-insert-remove" onClick={replacement.remove}>{t("mixer.none")}</button>
+      </div> : <p className="track-bulk-hint">{t(roles.includes("instrument") ? "trackBulk.instrumentFocus" : "trackBulk.effectsSelection")}</p>}
       <input
         ref={searchRef}
         className="plugin-browser-search"
@@ -203,30 +240,23 @@ export function PluginCatalogBrowser({
       {filteredBuiltins.length > 0 && (
         <section className="plugin-browser-group" aria-label={builtinLabel}>
           <h3>{builtinLabel}</h3>
-          {filteredBuiltins.map(({ plugin, description }) => (
-            <button key={plugin.id} type="button" disabled={disabled} onClick={() => onInsert(plugin)}>
-              <strong>{plugin.name}</strong>
-              <small>{description}</small>
-            </button>
-          ))}
+          {[...categories].map(([category, entries]) => <details key={category} open={query.trim() ? true : undefined}>
+            <summary>{category}</summary>
+            {entries.map(({ plugin, description }) => product(plugin, description))}
+          </details>)}
         </section>
       )}
-      {groupedExternal.map(([group, plugins]) => (
-        <section className="plugin-browser-group" aria-label={group} key={group}>
-          <h3>{group}</h3>
-          {plugins.map((plugin) => (
-            <button
-              key={plugin.id}
-              type="button"
-              disabled={disabled || !plugin.available || !plugin.enabled}
-              onClick={() => onInsert(plugin)}
-            >
-              <strong>{plugin.name}</strong>
-              <small>{pluginStatus(plugin, t)}</small>
-            </button>
-          ))}
-        </section>
-      ))}
+      {[...formats].map(format => <section className="plugin-browser-group" key={format}>
+        <details open={query.trim() ? true : undefined}>
+          <summary>{backendLabel(format, builtinLabel)}</summary>
+          {groupedExternal.filter(([, items]) => items[0].backend === format).map(([group, plugins]) =>
+            group === backendLabel(format, builtinLabel) ? plugins.map(plugin => product(plugin)) :
+              <details key={group} open={query.trim() ? true : undefined}>
+                <summary>{group}</summary>
+                {plugins.map(plugin => product(plugin))}
+              </details>)}
+        </details>
+      </section>)}
       {!hasMatches && <p className="plugin-browser-empty">{t("plugins.noMatch")}</p>}
     </div>
   );

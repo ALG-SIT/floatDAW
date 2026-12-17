@@ -20,6 +20,7 @@ mod ai_planning;
 pub mod ai_provider;
 mod ai_reply_style;
 pub mod ai_tools;
+mod app_update;
 mod appearance;
 /// Automation RPC server (headless mode, or the GUI shell with `--automation`).
 pub mod automation;
@@ -188,6 +189,10 @@ impl Default for StartupState {
 }
 
 impl LaunchDocument {
+    fn dialogs_allowed_for_update(&self) -> bool {
+        self.state.lock().is_ok_and(|state| !state.non_interactive)
+    }
+
     fn ensure_hub_committed(&self) -> Result<(), String> {
         let mut gate = self
             .hub_handoff
@@ -830,6 +835,7 @@ pub fn run() {
         .manage(Arc::clone(&handoff_successor))
         .manage(Arc::clone(&handoff_windows))
         .manage(Arc::new(CloseInProgress::default()))
+        .manage(app_update::AppUpdater::default())
         .manage(HandoffAudioPolicy {
             no_audio: args.no_audio,
         })
@@ -859,7 +865,7 @@ pub fn run() {
                     app.exit(0);
                 }
             } else if NATIVE_MENU_ACTIONS.contains(&action) {
-                if matches!(action, "edit.undo" | "edit.redo") {
+                if matches!(action, "edit.undo" | "edit.redo" | "edit.select_all") {
                     if let Some(window) = app
                         .webview_windows()
                         .into_values()
@@ -1477,42 +1483,12 @@ fn begin_project_transition<R: tauri::Runtime>(app: tauri::AppHandle<R>, target:
     if std::thread::Builder::new()
         .name("float-settle-before-handoff".to_owned())
         .spawn(move || {
-            let Some(editors) = worker_app.try_state::<native_plugin_editors::NativeEditors>()
-            else {
-                show_error_dialog(
-                    &worker_app,
-                    "Could not open project",
-                    "The native editor registry is unavailable. The current project remains open."
-                        .to_owned(),
-                );
-                return;
-            };
-            // Stop editor-window admission, then let each supervisor close and commit its final
-            // gesture. UI/automation commits that race this close are still serialized before the
-            // Service freeze below and therefore appear in the final dirty check.
-            if let Err(error) = editors.begin_handoff() {
-                show_error_dialog(
-                    &worker_app,
-                    "Could not open project",
-                    format!("{error}\n\nThe current project remains open."),
-                );
-                return;
-            }
             let Some(runtime) = worker_app.try_state::<Arc<DesktopRuntime>>() else {
-                editors.end_handoff();
                 return;
             };
-            // Close import admission and drain both asynchronous jobs and synchronous writers
-            // before the serialized freeze and dirty check. No old writer can outlive the lease.
-            runtime.facade.pause_imports_for_handoff();
-            // The Service handles earlier queued writes before acknowledging this fence and
-            // rejects every later mutation, closing the flush→dirty-check race.
-            let gate = match runtime._service.freeze_project_edits() {
-                Ok(gate) => gate,
+            let lease = match acquire_project_transition(&worker_app, &runtime) {
+                Ok(lease) => lease,
                 Err(error) => {
-                    if runtime.facade.resume_imports_after_handoff() {
-                        editors.end_handoff();
-                    }
                     show_error_dialog(
                         &worker_app,
                         "Could not open project",
@@ -1520,26 +1496,6 @@ fn begin_project_transition<R: tauri::Runtime>(app: tauri::AppHandle<R>, target:
                     );
                     return;
                 }
-            };
-            if runtime.agent_adapter.set_handoff_active(true).is_err() {
-                let _ = gate.release();
-                if runtime.facade.resume_imports_after_handoff() {
-                    editors.end_handoff();
-                }
-                show_error_dialog(
-                    &worker_app,
-                    "Could not open project",
-                    "Could not close output-capture admission. The current project remains open."
-                        .to_owned(),
-                );
-                return;
-            }
-            let lease = HandoffEditLease {
-                gate: Some(gate),
-                editors: editors.inner().clone(),
-                facade: runtime.facade.clone(),
-                agent_adapter: Arc::clone(&runtime.agent_adapter),
-                release_on_drop: true,
             };
             continue_warm_open_handoff(worker_app, target, lease);
         })
@@ -1552,6 +1508,42 @@ fn begin_project_transition<R: tauri::Runtime>(app: tauri::AppHandle<R>, target:
                 .to_owned(),
         );
     }
+}
+
+/// Shares the native editor, import and Service mutation fence with updater restarts.
+fn acquire_project_transition<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    runtime: &DesktopRuntime,
+) -> Result<HandoffEditLease, String> {
+    let editors = app
+        .try_state::<native_plugin_editors::NativeEditors>()
+        .ok_or_else(|| "The native editor registry is unavailable.".to_owned())?;
+    // Drain the last editor gestures and import commits before freezing the Service.
+    editors.begin_handoff()?;
+    runtime.facade.pause_imports_for_handoff();
+    let gate = match runtime._service.freeze_project_edits() {
+        Ok(gate) => gate,
+        Err(error) => {
+            if runtime.facade.resume_imports_after_handoff() {
+                editors.end_handoff();
+            }
+            return Err(error.to_string());
+        }
+    };
+    if runtime.agent_adapter.set_handoff_active(true).is_err() {
+        let _ = gate.release();
+        if runtime.facade.resume_imports_after_handoff() {
+            editors.end_handoff();
+        }
+        return Err("Could not close output-capture admission.".to_owned());
+    }
+    Ok(HandoffEditLease {
+        gate: Some(gate),
+        editors: editors.inner().clone(),
+        facade: runtime.facade.clone(),
+        agent_adapter: Arc::clone(&runtime.agent_adapter),
+        release_on_drop: true,
+    })
 }
 
 fn continue_warm_open_handoff<R: tauri::Runtime>(
@@ -1770,6 +1762,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::load_factory_instrument,
         commands::clear_instrument_sample,
         commands::set_plugin_editor_parameter,
+        commands::plugin_editor_setting,
         commands::set_plugin_editor_enabled,
         commands::set_plugin_editor_parameters,
         commands::get_plugin_catalog,
@@ -1803,6 +1796,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::cancel_import,
         commands::create_midi_clip,
         commands::save_project,
+        commands::app_update_status,
+        commands::check_app_update,
+        commands::download_app_update,
+        commands::apply_app_update,
         commands::resolve_missing_media,
         commands::relink_missing_media,
         commands::query_peaks,
@@ -1915,6 +1912,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::load_factory_instrument,
         commands::clear_instrument_sample,
         commands::set_plugin_editor_parameter,
+        commands::plugin_editor_setting,
         commands::set_plugin_editor_enabled,
         commands::set_plugin_editor_parameters,
         commands::get_plugin_catalog,
@@ -1948,6 +1946,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::cancel_import,
         commands::create_midi_clip,
         commands::save_project,
+        commands::app_update_status,
+        commands::check_app_update,
+        commands::download_app_update,
+        commands::apply_app_update,
         commands::resolve_missing_media,
         commands::relink_missing_media,
         commands::query_peaks,
@@ -2079,6 +2081,7 @@ const NATIVE_MENU_ACTIONS: &[&str] = &[
     "project.export_midi",
     "edit.undo",
     "edit.redo",
+    "edit.select_all",
     "transport.play",
     "transport.stop",
     "transport.record",
@@ -2326,7 +2329,14 @@ fn build_native_menu<R: tauri::Runtime>(
             &PredefinedMenuItem::cut(app, None)?,
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
-            &PredefinedMenuItem::select_all(app, None)?,
+            // Leave the physical shortcut to the focused WebView control.
+            &MenuItem::with_id(
+                app,
+                "edit.select_all",
+                native_menu_text(japanese, "すべてを選択", "Select All"),
+                true,
+                None::<&str>,
+            )?,
         ],
     )?;
     let transport = Submenu::with_items(

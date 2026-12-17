@@ -417,9 +417,9 @@ export function StartupHub({
                   <div className="hub-recent-actions">
                     {!project.available && <button className="startup-hub-btn" disabled={busy}
                       onClick={() => onChooseProject({ kind: "open" })}>{t("hubS.locate")}</button>}
-                    {onRemoveRecent && <button className="hub-remove startup-hub-row-action" disabled={busy}
-                      onClick={() => onRemoveRecent(project.path)} title={t("hub.recentRemove")}
-                      aria-label={`${t("hub.recentRemove")}: ${project.name}`}><Icon name="close" size={15} /></button>}
+                    {onRemoveRecent && <button type="button" className="hub-remove startup-hub-row-action" disabled={busy}
+                      onClick={() => onRemoveRecent(project.path)} title={t("hub.recentRemoveHint")}
+                      aria-label={`${t("hub.recentRemove")}: ${project.name}`}><Icon name="delete" size={17} /></button>}
                   </div>
                   <span className="hub-recent-time">{formatRelativeTime(project.last_opened_unix, language)}</span>
                 </li>

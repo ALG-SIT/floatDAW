@@ -9,7 +9,7 @@ import type { KeyboardEvent, MouseEvent, RefObject, SetStateAction } from "react
 import type { CSSProperties } from "react";
 import type { Batch, ClipDetail, Harmony, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
-import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
+import { meterGroupStartsAt, meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
 import { registerEditorZoom } from "./editorZoom";
 import { midiNoteMagicId, useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
@@ -1749,6 +1749,7 @@ const PianoRollBody = memo(function PianoRollBody({
         lines.push({
           x: tickToX(localTick, zoomX),
           isBar: gridPosition.isBar,
+          isGroup: !gridPosition.isBar && meterGroupStartsAt(gridTick, meterSegments).includes(gridPosition.beat),
           label: gridPosition.isBar ? `${gridPosition.bar}` : "",
         });
       }
@@ -2051,6 +2052,7 @@ const PianoRollBody = memo(function PianoRollBody({
                   left: `${line.x}px`,
                   position: "absolute",
                   height: "100%",
+                  borderLeft: line.isGroup ? "1px solid var(--line)" : undefined,
                 }}
               >
                 {line.isBar && <span className="bar-label">{line.label}</span>}
@@ -2346,7 +2348,7 @@ const PianoRollBody = memo(function PianoRollBody({
                     left: `${line.x}px`,
                     position: "absolute",
                     height: "100%",
-                    borderLeft: line.isBar ? "1px solid var(--line)" : "1px solid var(--line-soft)",
+                    borderLeft: line.isBar || line.isGroup ? "1px solid var(--line)" : "1px solid var(--line-soft)",
                   }}
                 />
               ))}

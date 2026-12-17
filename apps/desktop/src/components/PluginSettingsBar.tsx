@@ -1,0 +1,220 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
+import type { PluginEditorState } from "../types";
+import { SYNTH_PRESETS } from "./SynthDevice";
+import { Icon } from "./Icon";
+import "./plugin-settings.css";
+
+type Values = Record<string, number>;
+interface Setting {
+  preset_id: string;
+  name: string;
+  source?: string;
+  bank?: string[];
+  tags?: string[];
+  values?: Values;
+  partner?: boolean;
+  is_default?: boolean;
+}
+interface Page { presets: Setting[]; next_offset?: number | null }
+interface Props {
+  state: PluginEditorState;
+  name: string;
+  builtin: boolean;
+  synth: boolean;
+  pending: boolean;
+  localRevision: number | undefined;
+  onPower: (enabled: boolean) => void;
+  apply: (values: Values) => Promise<boolean>;
+  reload: () => Promise<void>;
+}
+
+function same(a: Values, b: Values) {
+  return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => a[k] === b[k]);
+}
+
+export function PluginSettingsBar({ state, name, builtin, synth, pending, localRevision, onPower, apply, reload }: Props) {
+  const { t } = useI18n();
+  const root = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [menu, setMenu] = useState<"list" | "save" | "default" | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [rows, setRows] = useState<Setting[]>([]);
+  const [offset, setOffset] = useState<number | null>(null);
+  const [selected, setSelected] = useState<Setting>();
+  const [soundRevision, setSoundRevision] = useState<number>();
+  const [clipboard, setClipboard] = useState<Values>();
+  const [comparison, setComparison] = useState<Values>();
+  const [past, setPast] = useState<Values[]>([]);
+  const [future, setFuture] = useState<Values[]>([]);
+  const supported = builtin || ["au", "vst3"].includes(state.plugin_id.backend.toLowerCase());
+  const editable = builtin && state.parameters.length > 0;
+  const product = `${state.plugin_id.backend}:${state.plugin_id.id}`;
+  const defaultKey = `float.default-setting:${product}`;
+  const values = editable ? Object.fromEntries(state.parameters.map(p => [p.id, p.value])) : {};
+  const previous = useRef(values);
+  const navigating = useRef(false);
+  const [baseline, setBaseline] = useState(values);
+  const dirty = editable && !same(values, baseline);
+  const initial: Setting = { preset_id: "initial", name: t("settings.defaultDevice"), values: editable ? Object.fromEntries(state.parameters.map(p => [p.id, p.default_value])) : undefined };
+  const factory: Setting[] = synth ? SYNTH_PRESETS.map(p => ({ preset_id: p.id, name: t(`synth.preset.${p.id}`), values: p.values })) : [];
+  const bundled = rows.filter(row => row.source && row.source !== "library");
+  const banks = new Map<string, Setting[]>();
+  for (const row of bundled) {
+    const bank = row.bank?.filter(Boolean).join(" / ") || row.tags?.[0] || (row.source === "nks" ? "NKS" : "VST3");
+    const choices = banks.get(bank) ?? [];
+    choices.push(row);
+    banks.set(bank, choices);
+  }
+  const savedDefault = rows.find(row => row.is_default);
+  const user = rows.filter(row => !row.is_default && (!row.source || row.source === "library"));
+  const options = [...(editable ? [initial] : []), ...factory, ...bundled, ...user];
+  const active = (builtin || state.revision === soundRevision ? selected : undefined) ?? options.find(p => editable && p.values && same(p.values, baseline));
+  const index = options.findIndex(p => p.preset_id === active?.preset_id);
+  const disabled = busy || pending;
+  const canReplace = editable && dirty && active && user.some(row => row.preset_id === active.preset_id);
+
+  // Only edits acknowledged by this window enter the local parameter history.
+  // A different writer (including project Undo) invalidates stale comparisons.
+  useEffect(() => {
+    const before = previous.current;
+    previous.current = values;
+    if (!editable || same(before, values)) { navigating.current = false; return; }
+    if (state.revision !== localRevision) {
+      setPast([]); setFuture([]); setComparison(undefined); setSelected(undefined); setBaseline(values);
+    } else if (!navigating.current) {
+      setPast(items => [...items.slice(-63), before]); setFuture([]);
+    }
+    navigating.current = false;
+  }, [state, localRevision]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node && !trigger.current?.contains(target) && !root.current?.querySelector(".setting-popup")?.contains(target)) setMenu(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { setMenu(null); trigger.current?.focus(); }
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
+  }, [menu]);
+
+  const request = <T,>(body: object) => invoke<T>("plugin_editor_setting", {
+    instanceId: state.instance_id, baseRevision: state.revision, request: body,
+  });
+  async function perform(action: () => Promise<void>) {
+    if (disabled) return;
+    setBusy(true); setError(undefined);
+    try { await action(); }
+    catch { setError(t("pluginEditor.settingError")); }
+    finally { setBusy(false); }
+  }
+  async function refresh(start = 0) {
+    if (!start) { setRows([]); setOffset(null); }
+    const page = await request<Page>({ action: "list", offset: start });
+    if (!Array.isArray(page?.presets)) throw Error();
+    setRows(old => start ? [...old, ...page.presets] : page.presets);
+    setOffset(page.next_offset ?? null);
+  }
+  async function choose(row: Setting) {
+    setMenu(null);
+    if (row.values && editable) {
+      if (row.preset_id.startsWith("builtin:") && (Object.keys(row.values).length !== state.parameters.length || state.parameters.some(p => !Number.isFinite(row.values?.[p.id])))) throw Error();
+      if (!same(row.values, values) && !await apply(row.values)) return;
+      setBaseline(row.values);
+    } else {
+      const result = await request<{ outcome?: string; revision: number }>({ action: "load", preset_id: row.preset_id });
+      await reload();
+      setSoundRevision(result.revision);
+      if (result.outcome === "committed_save_failed") setError(t("pluginEditor.settingError"));
+    }
+    setComparison(undefined); setSelected(row);
+  }
+  async function save(label: string, partner: boolean, replace?: string, makeDefault = false) {
+    const row = await request<Setting>({ action: "save", name: label, partner, replace, is_default: builtin && makeDefault });
+    if (!row?.preset_id) throw Error();
+    if (makeDefault && !builtin) localStorage.setItem(defaultKey, row.preset_id);
+    setRows(old => [...old.filter(p => p.preset_id !== replace), row]);
+    setSelected(row); setComparison(undefined); setBaseline(values); setMenu(null);
+    if (!builtin) { setSoundRevision(state.revision); await reload(); }
+  }
+  async function step(direction: number) {
+    if (!options.length) return;
+    await choose(options[((index < 0 && direction < 0 ? 0 : index) + direction + options.length) % options.length]);
+  }
+  async function history(redo: boolean) {
+    const stack = redo ? future : past;
+    navigating.current = true;
+    if (!await apply(stack[stack.length - 1])) { navigating.current = false; return; }
+    (redo ? setFuture : setPast)(stack.slice(0, -1));
+    (redo ? setPast : setFuture)(items => [...items, values]);
+    setComparison(undefined);
+  }
+  const group = (title: string, choices: Setting[], className?: string) => choices.length > 0 && (
+    <details key={title}><summary>{title}</summary><div className={className}>
+      {choices.map(row => <button type="button" key={row.preset_id} disabled={disabled} aria-pressed={row.preset_id === active?.preset_id}
+        onClick={() => void perform(() => choose(row))}>{row.name}</button>)}
+    </div></details>
+  );
+  return <header className="plugin-editor-header settings-bar" ref={root} aria-label={name}>
+    <button className="device-frame-power" aria-label={t("device.enabled")} aria-pressed={state.enabled}
+      title={t(state.enabled ? "cmd.bypassEffectNamed" : "cmd.enableEffectNamed", { effect: name })}
+      disabled={disabled || !supported} onClick={() => onPower(!state.enabled)}><Icon name="power" size={18} /></button>
+    <div className="settings-stack">
+      <button ref={trigger} className="setting-name" aria-expanded={!!menu} disabled={!supported}
+        onClick={() => {
+          if (menu) { setMenu(null); return; }
+          setMenu("list"); void perform(() => refresh());
+        }}><span>{active?.name ?? t("settings.title")}{dirty && " •"}</span>⌄</button>
+      <div className="setting-tools">
+        <button aria-label={t("pluginEditor.previousPage")} disabled={disabled || options.length === 0} onClick={() => void perform(() => step(-1))}>‹</button>
+        <button aria-label={t("pluginEditor.nextPage")} disabled={disabled || options.length === 0} onClick={() => void perform(() => step(1))}>›</button>
+        <button aria-pressed={!!comparison} disabled={disabled || !editable || (!dirty && !comparison)} onClick={() => void perform(async () => {
+          if (await apply(comparison ?? baseline)) setComparison(comparison ? undefined : values);
+        })}>{t("pluginEditor.compare")}</button>
+        <button disabled={disabled || !editable} onClick={() => setClipboard(values)}>{t("timeline.menuCopy")}</button>
+        <button disabled={disabled || !clipboard} onClick={() => void perform(async () => { if (clipboard && await apply(clipboard)) setComparison(undefined); })}>{t("timeline.menuPaste")}</button>
+        <button aria-label={t("transport.undo")} disabled={disabled || !past.length} onClick={() => void perform(() => history(false))}>↶</button>
+        <button aria-label={t("transport.redo")} disabled={disabled || !future.length} onClick={() => void perform(() => history(true))}>↷</button>
+      </div>
+    </div>
+    {!builtin && supported && <button className="vendor-editor" disabled={disabled} onClick={() => void perform(async () => {
+      const result = await invoke<{ kind: string }>("open_plugin_editor", { instanceId: state.instance_id });
+      if (result.kind !== "native") setError(t("pluginEditor.fallbackNotice"));
+    })}>{t("pluginEditor.vendor")}</button>}
+    {menu === "list" && <div className="setting-popup">
+      {!builtin && <small>{t("pluginEditor.savesProject")}</small>}
+      <button disabled={disabled || !canReplace} onClick={() => active && void perform(() => save(active.name, !!active.partner, active.preset_id))}>{t("app.save")}</button>
+      <button disabled={disabled || (builtin && !editable)} onClick={() => setMenu("save")}>{t("pluginEditor.saveAs")}…</button>
+      <button disabled={disabled || (builtin && !editable)} onClick={() => builtin ? void perform(() => save(initial.name, false, savedDefault?.preset_id, true)) : setMenu("default")}>{t("pluginEditor.setDefault")}</button>
+      <button disabled={disabled || (!editable && !localStorage.getItem(defaultKey))} onClick={() => void perform(async () => {
+        const id = builtin ? savedDefault?.preset_id : localStorage.getItem(defaultKey);
+        if (!id) return choose(initial);
+        const row = rows.find(p => p.preset_id === id);
+        if (!row && builtin) throw Error();
+        await choose(row ?? { preset_id: id, name: initial.name });
+      })}>{t("pluginEditor.recall")}</button>
+      {editable && <button disabled={disabled} onClick={() => void perform(() => choose(initial))}>{initial.name}</button>}
+      {group(t("pluginEditor.factory"), factory, "synth-presets")}
+      {[...banks].map(([bank, choices]) => group(bank, choices))}
+      {group(t("pluginEditor.user"), user)}
+      {offset != null && <button disabled={disabled} onClick={() => void perform(() => refresh(offset))}>{t("pluginEditor.nextPage")}…</button>}
+    </div>}
+    {(menu === "save" || menu === "default") && <form className="setting-popup" onSubmit={event => {
+      event.preventDefault(); const form = new FormData(event.currentTarget);
+      void perform(() => save(String(form.get("name")).trim(), !builtin || form.has("partner"), undefined, menu === "default"));
+    }}>
+      <label>{t(menu === "default" ? "pluginEditor.setDefault" : "pluginEditor.saveAs")}<input name="name" required maxLength={48} autoFocus defaultValue={active ? `${active.name} 2` : ""} /></label>
+      {(!builtin || state.media_slots?.length > 0) && <small>{t(builtin ? "pluginEditor.paramsOnly" : "pluginEditor.savesProject")}</small>}
+      <label><input type="checkbox" name="partner" defaultChecked disabled={!builtin} /> {t("pluginEditor.partner")}</label>
+      <button type="button" onClick={() => setMenu(null)}>{t("track.cancel")}</button>
+      <button disabled={disabled}>{t("app.save")}</button>
+    </form>}
+    {error && <button className="setting-error" role="alert" onClick={() => setError(undefined)}>{error}</button>}
+  </header>;
+}

@@ -5,12 +5,11 @@
  * workspace-ux.css / plugin-ux.css are overridden here instead of being
  * edited piecemeal. Colours come only from theme tokens (light + dark).
  */
-.dock-content > .mixer-strips {
-  --strip-w: 140px;
-  /* Let the flexible fader absorb font differences in a 272px dock. */
-  --fader-row-min: 86px;
-  --strip-inset: 6px;
-  --strip-header-h: 29px;
+:is(.dock-content, .inspector-strips) > .strip-bank {
+  --strip-w: 98px;
+  --fader-h: 223px;
+  --strip-inset: 4px;
+  --strip-header-h: 31px;
   display: flex;
   flex: 1 1 0;
   align-items: stretch;
@@ -20,19 +19,20 @@
   overscroll-behavior: contain;
 }
 
-.dock-content .mixer-strips .channel-strip {
+:is(.dock-content, .inspector-strips) .strip-bank .strip-channel {
   flex: 0 0 var(--strip-w);
+  scroll-margin-block-start: var(--strip-header-h);
   width: var(--strip-w);
   min-width: var(--strip-w);
   max-width: var(--strip-w);
-  height: max(100%, 375px);
-  min-height: 375px;
+  height: max(100%, 570px);
+  min-height: 570px;
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: var(--strip-header-h) minmax(40px, 168px) 100px 18px 48px minmax(var(--fader-row-min), 1fr) 24px;
+  grid-template-rows: var(--strip-header-h) 119px 90px 20px 45px var(--fader-h) 26px;
   column-gap: 0;
-  row-gap: 3px;
+  row-gap: 2px;
   align-items: stretch;
   padding: 0 var(--strip-inset) 4px;
   border-top-width: 0;
@@ -41,9 +41,10 @@
   background: var(--surface-1);
   color: var(--text-primary);
 }
-.dock-content .mixer-strips .channel-strip.selected { background: var(--surface-2); }
+.strip-bank .strip-channel:is(.selected, [aria-current="true"]) { background: var(--surface-2); box-shadow: none; }
+.strip-bank .strip-channel:not(:focus-visible) { outline: none; }
 /* Name */
-.dock-content .mixer-strips .strip-header {
+.strip-bank .strip-header {
   grid-column: 1; grid-row: 1;
   position: sticky; top: 0; z-index: 10;
   display: grid;
@@ -54,177 +55,176 @@
   border-top-color: inherit;
   background: inherit;
 }
-.dock-content .mixer-strips .strip-name,
-.dock-content .mixer-strips .strip-rename {
+.strip-bank .strip-name,
+.strip-bank .strip-rename {
   box-sizing: border-box;
   width: 100%; min-width: 0; padding-block: 0; color: inherit;
   font-size: var(--font-sm); font-weight: 650; text-align: center;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.dock-content .mixer-strips .strip-name { background: transparent; border: 0; padding-inline: 0; cursor: text; }
-.dock-content .mixer-strips .strip-name:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.strip-bank .strip-name { background: transparent; border: 0; padding-inline: 0; cursor: text; }
+.strip-bank .strip-name:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* Inserts */
-.dock-content .mixer-strips .channel-strip .channel-strip-inserts {
+:is(.dock-content, .inspector-strips) .strip-bank .strip-channel .channel-strip-inserts {
   grid-column: 1; grid-row: 2;
   width: 100%; min-width: 0; height: 100%; max-height: 168px; min-height: 0; margin: 0;
-  display: flex; flex-direction: column; overflow: hidden; font-size: var(--font-xs);
+  display: flex; flex-direction: column; overflow: auto; font-size: var(--font-xs);
+  padding: 0; border: 0; background: transparent; gap: 3px;
 }
-.dock-content .mixer-strips .channel-strip .inserts-list { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; }
-.dock-content .mixer-strips .inserts-header { flex: 0 0 auto; min-width: 0; }
-.dock-content .mixer-strips .inserts-title { font-size: var(--font-2xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.dock-content .mixer-strips .inserts-add-controls { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+:is(.dock-content, .inspector-strips) .strip-bank .strip-channel .inserts-list { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; }
+.strip-bank .inserts-header { flex: 0 0 auto; min-width: 0; }
+.strip-bank .inserts-title { font-size: var(--font-2xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.strip-bank .inserts-add-controls { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
 /* Reserve clearance only for the add controls. Giving the entire scrollport
    padding would also move it when the sticky name editor receives focus. */
-.dock-content .mixer-strips .channel-strip-inserts :is(.instrument-add > button, .inserts-add-btn) {
+.strip-bank .channel-strip-inserts :is(.instrument-add > button, .inserts-add-btn) {
   scroll-margin-block-start: var(--strip-header-h);
 }
-.dock-content .mixer-strips .inserts-add-controls > .instrument-add > button,
-.dock-content .mixer-strips .inserts-add-controls .inserts-add-btn { width: 18px; height: 16px; min-height: 16px; padding: 0; line-height: 14px; font-size: var(--font-2xs); }
-.dock-content .mixer-strips .insert-slot { position: relative; display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; grid-template-rows: 16px; gap: 1px 2px; min-width: 0; font-size: var(--font-xs); line-height: 16px; padding: 1px 2px; cursor: default; }
-.dock-content .mixer-strips .insert-slot[draggable="true"] { cursor: grab; }
-.dock-content .mixer-strips .insert-slot.dragging { opacity: .55; cursor: grabbing; }
-.dock-content .mixer-strips .insert-slot.drop-target { outline: 1px dashed var(--mint); outline-offset: -1px; background: var(--surface-2); }
-.dock-content .mixer-strips .insert-slot:has(.insert-extra:not(:empty), .insert-health-badge) { grid-template-rows: 16px 12px; }
-.dock-content .mixer-strips .insert-slot-actions { display: flex; align-items: center; gap: 1px; }
-.dock-content .mixer-strips .insert-slot-actions > button { display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 14px; min-width: 13px; min-height: 14px; padding: 0; border: 0; background: transparent; color: var(--text-secondary); font-size: var(--font-2xs); line-height: 1; }
-.dock-content .mixer-strips .insert-slot-actions > button:disabled { opacity: .35; }
-.dock-content .mixer-strips .insert-slot-actions > .insert-remove:hover { color: var(--danger, #ef4444); }
-.dock-content .mixer-strips .insert-slot .insert-bypass-toggle { width: 12px; min-width: 12px; height: 14px; min-height: 14px; padding: 0; border-radius: var(--radius-xs); align-self: center; }
-.dock-content .mixer-strips .insert-health-badge { grid-column: 1; grid-row: 2; position: static; justify-self: start; align-self: center; }
-.dock-content .mixer-strips .insert-extra { grid-column: 2 / -1; grid-row: 2; justify-self: end; position: static; display: flex; gap: 2px; max-width: 100%; height: 12px; align-items: center; }
-.dock-content .mixer-strips .insert-extra > button { min-height: 12px; height: 12px; padding: 0 2px; font-size: 8px; line-height: 10px; }
-.dock-content .mixer-strips .insert-extra .dynamics-gr-meter { display: block; width: 30px; margin: 0; padding: 0; border: 0; background: transparent; }
-.dock-content .mixer-strips .insert-extra .gr-label { display: none; }
-.dock-content .mixer-strips .insert-extra .gr-bar-container { height: 4px; }
-.dock-content .mixer-strips .insert-slot.empty { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; font-size: var(--font-2xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dock-content .mixer-strips .insert-slot.empty span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.dock-content .mixer-strips .insert-name {
+.strip-bank .inserts-add-controls > .instrument-add > button,
+.strip-bank .inserts-add-controls .inserts-add-btn { width: 18px; height: 16px; min-height: 16px; padding: 0; line-height: 14px; font-size: var(--font-2xs); }
+.strip-bank .insert-slot { position: relative; display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; grid-template-rows: 16px; gap: 1px 2px; min-width: 0; font-size: var(--font-xs); line-height: 16px; padding: 1px 2px; cursor: default; }
+.strip-bank .insert-slot[draggable="true"] { cursor: grab; }
+.strip-bank .insert-slot.dragging { opacity: .55; cursor: grabbing; }
+.strip-bank .insert-slot.drop-target { outline: 1px dashed var(--mint); outline-offset: -1px; background: var(--surface-2); }
+.strip-bank .insert-slot:has(.insert-extra:not(:empty), .insert-health-badge) { grid-template-rows: 16px 12px; }
+.strip-bank .insert-slot-actions { display: flex; align-items: center; gap: 1px; }
+.strip-bank .insert-slot-actions > button { display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 14px; min-width: 13px; min-height: 14px; padding: 0; border: 0; background: transparent; color: var(--text-secondary); font-size: var(--font-2xs); line-height: 1; }
+.strip-bank .insert-slot-actions > button:disabled { opacity: .35; }
+.strip-bank .insert-slot-actions > .insert-remove:hover { color: var(--danger, #ef4444); }
+.strip-bank .insert-slot .insert-bypass-toggle { width: 12px; min-width: 12px; height: 14px; min-height: 14px; padding: 0; border-radius: var(--radius-xs); align-self: center; }
+.strip-bank .insert-health-badge { grid-column: 1; grid-row: 2; position: static; justify-self: start; align-self: center; }
+.strip-bank .insert-extra { grid-column: 2 / -1; grid-row: 2; justify-self: end; position: static; display: flex; gap: 2px; max-width: 100%; height: 12px; align-items: center; }
+.strip-bank .insert-extra > button { min-height: 12px; height: 12px; padding: 0 2px; font-size: 8px; line-height: 10px; }
+.strip-bank .insert-extra .dynamics-gr-meter { display: block; width: 30px; margin: 0; padding: 0; border: 0; background: transparent; }
+.strip-bank .insert-extra .gr-label { display: none; }
+.strip-bank .insert-extra .gr-bar-container { height: 4px; }
+.strip-bank .insert-slot.empty { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; font-size: var(--font-2xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.strip-bank .insert-slot.empty span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.strip-bank .insert-name {
   flex: 1 1 0; min-width: 0; font-size: var(--font-xs); line-height: 16px; color: var(--text-primary);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
 }
 
-.dock-content .mixer-strips .track-channel-controls-compact {
+.strip-bank .track-channel-controls-compact {
   grid-column: 1; grid-row: 5 / 8;
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 48px minmax(var(--fader-row-min), 1fr) 24px;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 45px var(--fader-h) 26px;
   align-self: stretch; height: 100%; min-height: 0;
-  column-gap: 0; row-gap: 3px; min-width: 0;
+  column-gap: 0; row-gap: 2px; min-width: 0;
 }
-.dock-content .mixer-strips .track-channel-controls-compact > .knob-control {
+.strip-bank .track-channel-controls-compact > .knob-control {
   grid-column: 1; grid-row: 1; align-self: center; justify-self: center;
-  min-width: 0; width: 100%; max-width: 108px; gap: 2px;
+  min-width: 0; width: 100%; max-width: 88px; gap: 4px;
+  display: grid; grid-template-columns: 36px minmax(0, 1fr); align-items: center;
 }
-.dock-content .mixer-strips .track-channel-controls-compact > .knob-control .knob-body { width: 36px; height: 36px; }
-.dock-content .mixer-strips .track-channel-controls-compact > .knob-control .knob-label,
-.dock-content .mixer-strips .track-channel-controls-compact > .knob-control > span {
+.strip-bank .track-channel-controls-compact > .knob-control .knob-body { width: 36px; height: 36px; }
+.strip-bank .track-channel-controls-compact > .knob-control .knob-label,
+.strip-bank .track-channel-controls-compact > .knob-control > span {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-2xs); text-align: center; color: var(--text-secondary);
 }
-.dock-content .mixer-strips .track-channel-controls-compact > .knob-control .knob-value {
+.strip-bank .track-channel-controls-compact > .knob-control .knob-value {
   max-width: 100%; min-width: 0; padding: 0 2px; font-size: var(--font-xs); line-height: 16px; min-height: 16px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
-.dock-content .mixer-strips .track-channel-controls-compact > .knob-control input.knob-value-input { width: 100%; box-sizing: border-box; }
+.strip-bank .track-channel-controls-compact > .knob-control input.knob-value-input { width: 100%; box-sizing: border-box; }
 
 /* Fader + meter */
-.dock-content .mixer-strips .track-channel-controls-compact > .channel-fader {
+.strip-bank .track-channel-controls-compact > .channel-fader {
   grid-column: 1; grid-row: 2; align-self: stretch; justify-self: stretch;
-  display: flex; justify-content: center; align-items: stretch; gap: 8px; height: 100%; min-height: 0; min-width: 0; width: 100%;
+  display: grid; grid-template-columns: 56px 12px; justify-content: center; align-items: stretch; gap: 8px; height: 100%; min-height: 0; min-width: 0; width: 100%;
 }
-.dock-content .mixer-strips .fader-control {
+.strip-bank .fader-control {
   flex: 0 0 auto;
-  display: grid; grid-template-columns: 20px 24px; grid-template-rows: 20px minmax(0, 1fr);
-  height: 100%; min-height: 0; width: 44px;
-  container-name: mixer-fader; container-type: size;
+  display: grid; grid-template-columns: 29px 27px; grid-template-rows: 20px minmax(0, 1fr);
+  height: 100%; min-height: 0; width: 56px;
+
 }
-/* Hide intermediate ticks before adjacent labels collide at short dock heights. */
-@container mixer-fader (max-height: 110px) {
-  .fader-scale i:nth-child(3) { display: none; }
+.strip-bank .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
+.strip-bank .fader-readout-labelled {
+  display: grid; grid-template-columns: 46px 1fr; grid-template-rows: repeat(2, 10px);
+  align-items: center; justify-self: center; width: 86px; transform: translateX(10px);
+  color: var(--text-secondary); font-size: 9px; line-height: 10px; text-align: center;
 }
-@container mixer-fader (max-height: 75px) {
-  .fader-scale i:first-child { display: none; }
+.strip-bank .fader-readout-labelled > span { grid-column: 2; white-space: nowrap; }
+.strip-bank .fader-readout-labelled > :is(.fader-value, .fader-value-input) {
+  grid-column: 1; grid-row: 1 / -1;
 }
-.dock-content .mixer-strips .fader-readout-above { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
-.dock-content .mixer-strips .fader-readout-labelled {
-  display: flex; align-items: center; justify-self: center;
-  width: max-content; gap: 4px; white-space: nowrap;
-  color: var(--text-secondary); font-size: var(--font-2xs);
-}
-.dock-content .mixer-strips .fader-readout-labelled :is(.fader-value, .fader-value-input) { width: 46px; }
-.dock-content .mixer-strips .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
-.dock-content .mixer-strips .fader-scale i.fader-tick-unity { font-weight: 700; color: var(--text-primary); }
-.dock-content .mixer-strips .fader-scale i.fader-tick-end { font-weight: 600; }
-.dock-content .mixer-strips .fader-scale i::after {
+.strip-bank .fader-readout-labelled :is(.fader-value, .fader-value-input) { width: 46px; }
+.strip-bank .fader-scale { grid-column: 1; grid-row: 2; margin: 4px 0; }
+.strip-bank .fader-scale i.fader-tick-unity { font-weight: 700; color: var(--text-primary); }
+.strip-bank .fader-scale i.fader-tick-end { font-weight: 600; }
+.strip-bank .fader-scale i::after {
   content: ""; position: absolute; left: 100%; top: 50%; width: 3px; height: 1px; margin-left: 1px; background: currentColor; opacity: .6;
 }
-.dock-content .mixer-strips .fader-scale i {
+.strip-bank .fader-scale i {
   right: 3px; font-size: var(--font-2xs); line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-secondary);
 }
-.dock-content .mixer-strips .fader-travel {
+.strip-bank .fader-travel {
   grid-column: 2; grid-row: 2; min-width: 10px; margin: 4px 7px;
   border: 1px solid var(--line); border-radius: var(--radius-xs); background: var(--surface-2);
   box-shadow: inset 0 0 0 2px var(--surface-0);
 }
-.dock-content .mixer-strips .fader-travel span { left: -8px; width: 24px; }
-.dock-content .mixer-strips .fader-value,
-.dock-content .mixer-strips .fader-value-input {
+.strip-bank .fader-travel span { left: -8px; width: 24px; }
+.strip-bank .fader-value,
+.strip-bank .fader-value-input {
   grid-column: 1 / -1; grid-row: 1; width: 100%; min-width: 0; box-sizing: border-box;
   height: 20px; min-height: 20px; line-height: 20px; padding: 0; text-align: center;
   font-size: var(--font-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.dock-content .mixer-strips .peak-meter.vertical { flex: 0 0 12px; width: 12px; height: auto; min-height: 0; align-self: stretch; margin: 24px 0 4px; }
+.strip-bank .peak-meter.vertical { flex: 0 0 12px; width: 12px; height: auto; min-height: 0; align-self: stretch; margin: 24px 0 4px; }
 
 /* M / S */
-.dock-content .mixer-strips .track-channel-controls-compact > .channel-buttons {
+.strip-bank .track-channel-controls-compact > .channel-buttons {
   grid-column: 1; grid-row: 3; align-self: center;
   display: flex; justify-content: center; gap: 6px; min-width: 0;
 }
-.dock-content .mixer-strips .track-channel-controls-compact .channel-buttons > button { min-width: 28px; width: 28px; height: 22px; min-height: 22px; padding: 0; font-size: var(--font-xs); }
+.strip-bank .track-channel-controls-compact .channel-buttons > button { min-width: 24px; width: 24px; height: 22px; min-height: 22px; padding: 0; font-size: var(--font-xs); }
 
 /* Send/routing details occupy the same fixed row on every strip. */
-.dock-content .mixer-strips .mixer-routing {
+.strip-bank .mixer-routing {
   grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: auto; max-height: 100px; min-height: 0;
   overflow-x: hidden; overflow-y: auto; font-size: var(--font-xs); box-sizing: border-box;
 }
-.dock-content .mixer-strips .master-detail-dock {
-  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: 30px; max-height: 30px; min-height: 0;
+.strip-bank .master-detail-dock {
+  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: 90px; max-height: 90px; min-height: 0;
   overflow-x: hidden; overflow-y: auto; font-size: var(--font-2xs); box-sizing: border-box;
 }
-.dock-content .mixer-strips .master-detail-dock > summary { display: block; padding: 3px 4px; color: var(--text-secondary); cursor: pointer; }
-.dock-content .mixer-strips .master-extra-meters { display: flex; flex-direction: column; gap: 4px; min-width: 0; width: 100%; }
-.dock-content .mixer-strips .master-meter-container {
+.strip-bank .master-detail-dock > summary { display: block; padding: 3px 4px; color: var(--text-secondary); cursor: pointer; }
+.strip-bank .master-extra-meters { display: flex; flex-direction: column; gap: 4px; min-width: 0; width: 100%; }
+.strip-bank .master-meter-container {
   flex: 0 0 auto; min-width: 0; height: 62px; padding: 3px 4px; gap: 4px; box-sizing: border-box;
   display: flex; align-items: stretch;
 }
-.dock-content .mixer-strips .master-meter-values {
+.strip-bank .master-meter-values {
   flex: 1 1 0; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-auto-rows: 18px; gap: 2px 4px; align-content: center;
 }
-.dock-content .mixer-strips .master-meter-bars { flex: 0 0 auto; width: 36px; height: 54px; gap: 2px; }
-.dock-content .mixer-strips .lufs-bar-wrapper { gap: 1px; min-height: 0; }
-.dock-content .mixer-strips .lufs-bar-wrapper .bar-label { font-size: 8px; line-height: 1; }
-.dock-content .mixer-strips .lufs-bar-bg { width: 8px; min-height: 0; }
-.dock-content .mixer-strips .master-extra-meters .spectrum-analyzer-wrapper.fluid { flex: 0 0 auto; height: 64px; min-height: 64px; width: 100%; }
-.dock-content .mixer-strips .value-row {
+.strip-bank .master-meter-bars { flex: 0 0 auto; width: 36px; height: 54px; gap: 2px; }
+.strip-bank .lufs-bar-wrapper { gap: 1px; min-height: 0; }
+.strip-bank .lufs-bar-wrapper .bar-label { font-size: 8px; line-height: 1; }
+.strip-bank .lufs-bar-bg { width: 8px; min-height: 0; }
+.strip-bank .master-extra-meters .spectrum-analyzer-wrapper.fluid { flex: 0 0 auto; height: 64px; min-height: 64px; width: 100%; }
+.strip-bank .value-row {
   display: flex; align-items: baseline; justify-content: space-between; gap: 4px; min-width: 0; font-size: var(--font-2xs); cursor: help;
 }
-.dock-content .mixer-strips .value-row span { flex: 0 0 auto; font-weight: 700; color: var(--text-secondary); white-space: nowrap; }
-.dock-content .mixer-strips .value-row strong {
+.strip-bank .value-row span { flex: 0 0 auto; font-weight: 700; color: var(--text-secondary); white-space: nowrap; }
+.strip-bank .value-row strong {
   min-width: 0; font-size: var(--font-xs); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right;
   overflow: hidden; text-overflow: ellipsis;
 }
-.dock-content .mixer-strips .value-row strong small { margin-left: 2px; font-size: var(--font-2xs); font-weight: 500; color: var(--text-secondary); }
-.dock-content .mixer-strips .spectrum-analyzer-wrapper.fluid {
+.strip-bank .value-row strong small { margin-left: 2px; font-size: var(--font-2xs); font-weight: 500; color: var(--text-secondary); }
+.strip-bank .spectrum-analyzer-wrapper.fluid {
   position: relative; flex: 1 1 0; min-height: 24px; height: auto; width: 100%; box-sizing: border-box;
 }
-.dock-content .mixer-strips .spectrum-analyzer-wrapper.fluid canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
+.strip-bank .spectrum-analyzer-wrapper.fluid canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
 
-.dock-content .mixer-strips .mixer-output-row {
+.strip-bank .mixer-output-row {
   grid-column: 1; grid-row: 4; display: flex; align-items: center; justify-content: space-between; gap: 4px;
   min-width: 0; padding: 0 4px; border: 1px solid var(--line-soft); border-radius: var(--radius-xs); box-sizing: border-box;
   color: var(--text-secondary); font-size: var(--font-2xs); line-height: 16px; font-variant-numeric: tabular-nums;
 }
-.dock-content .mixer-strips .mixer-output-row span { flex: 0 0 auto; }
-.dock-content .mixer-strips .mixer-output-row strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--text-primary); }
+.strip-bank .mixer-output-row span { flex: 0 0 auto; }
+.strip-bank .mixer-output-row strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--text-primary); }
 
 .track-channel-controls-inspector {
   display: grid; grid-template-columns: minmax(64px, .8fr) minmax(120px, 1.2fr); grid-template-rows: minmax(100px, auto) auto;
@@ -239,59 +239,48 @@
 /* Context panel: tab strip and close button share one header row. */
 .ai-pane .context-header { display: flex; align-items: stretch; gap: 0; min-height: 0; padding: 0 4px 0 16px; margin: 0 -16px 12px; border-bottom: 1px solid var(--line); }
 .ai-pane .context-header .context-tabs { position: static; flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; background: transparent; }
-.dock-content .mixer-strips .insert-extra:empty { display: none; }
+.strip-bank .insert-extra:empty { display: none; }
 
-
-/*
- * Height contract: inserts and routing rows take the tallest content of any
- * strip, so rows stay aligned and an empty mixer fits the default dock while a
- * long insert chain scrolls the dock instead of clipping its own controls.
- * Without subgrid the fixed rows above still apply.
- */
-@supports (grid-template-rows: subgrid) {
-  .dock-content > .mixer-strips {
-    display: grid;
-    grid-auto-flow: column;
-    grid-auto-columns: var(--strip-w);
-    grid-template-rows: var(--strip-header-h) min-content min-content 18px 36px minmax(var(--fader-row-min), 1fr) 27px;
-    row-gap: 2px;
-    justify-content: start;
-  }
-  .dock-content .mixer-strips .channel-strip {
-    grid-row: 1 / -1;
-    width: var(--strip-w);
-    min-width: var(--strip-w);
-    max-width: var(--strip-w);
-    height: auto;
-    min-height: 0;
-    grid-template-rows: subgrid;
-    row-gap: 2px;
-  }
-
-  .dock-content .mixer-strips .channel-strip .channel-strip-inserts { min-height: 40px; padding-block: 2px; }
-  .dock-content .mixer-strips .plugin-insert-group + .plugin-insert-group { margin-top: 2px; padding-top: 2px; }
-  .dock-content .mixer-strips .plugin-insert-list:empty { display: none; }
-  /* In an empty MIDI strip both add controls fit on one row. A populated
-     chain stacks its groups and keeps the dock scrollable. */
-  .dock-content .mixer-strips .channel-strip-inserts:has(.instrument-insert-group):not(:has(.plugin-insert-row)) {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: var(--space-2);
-  }
-  .dock-content .mixer-strips .channel-strip-inserts:has(.instrument-insert-group):not(:has(.plugin-insert-row)) .effect-insert-group {
-    margin-block-start: 0;
-    padding-block-start: 0;
-    border-block-start: 0;
-  }
-  .dock-content .mixer-strips .insert-slot.empty { min-height: 16px; padding-block: 0; }
-  .dock-content .mixer-strips .track-channel-controls-compact {
-    grid-template-rows: subgrid;
-    row-gap: 2px;
-  }
-  .dock-content .mixer-strips .master-detail-dock { height: auto; min-height: 20px; max-height: 150px; }
-  .dock-content .mixer-strips .track-channel-controls-compact > .knob-control {
-    grid-template-columns: 36px minmax(0, 1fr);
-    align-items: center;
-    gap: 4px;
-  }
+/* Both surfaces use one scrollport; the master sits next to the inspected track. */
+.ci-track-panel > .ci-tab-panel-channel:has(.inspector-strips) { min-height: 0; overflow: hidden; }
+.inspector-strips { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; }
+.inspector-strips > .strip-bank { justify-content: safe center; display: flex; }
+.inspector-strip .strip-header .ci-track-identity { width: 100%; min-width: 0; display: grid; }
+.inspector-strip .strip-header .ci-track-identity > input.ci-track-name-input { padding: 0; font-size: var(--font-sm); text-align: center; }
+.strip-bank .strip-channel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.strip-bank .strip-channel .strip-header { align-self: stretch; }
+.strip-bank :is(button, input, select, [tabindex]) { scroll-margin-block-start: var(--strip-header-h); }
+.strip-bank .plugin-insert-group + .plugin-insert-group { margin: 0; padding: 0; border: 0; }
+.strip-bank .strip-channel .effect-insert-group { flex: none; }
+:is(.dock-content, .inspector-strips) .strip-bank .strip-channel .effect-insert-group .inserts-list {
+  flex: none; height: 67px; gap: 2px; padding: 0; margin: 0; scrollbar-width: thin;
 }
+.strip-bank .inserts-list .effect-add { flex: 1 0 21px; display: flex; }
+.strip-bank .effect-add > .inserts-add-btn {
+  display: block; flex: 1; width: 100%; height: auto; min-height: 21px; padding: 0; border: 1px dashed var(--line);
+  border-radius: var(--radius-xs); background: var(--surface-0); color: var(--text-secondary);
+}
+.strip-bank .effect-add > .inserts-add-btn > span { opacity: 0; pointer-events: none; font-size: var(--font-2xs); }
+.strip-bank .effect-add > .inserts-add-btn:is(:hover, :focus-visible) > span { opacity: 1; }
+.strip-bank .strip-channel .plugin-insert-row:not(:hover, :focus-within) :is(.plugin-insert-power, .plugin-insert-actions) { opacity: 0; }
+.strip-bank .strip-channel .plugin-insert-row:not(:hover, :focus-within) .plugin-insert-name { grid-column: 1 / -1; text-align: center; }
+.strip-bank .strip-channel .plugin-insert-row:is(:hover, :focus-within) .plugin-insert-name { text-align: center; }
+.strip-bank .strip-channel .plugin-insert-row:is(:hover, :focus-within) .plugin-insert-actions { opacity: 1; }
+.strip-bank :is(.instrument-insert-group, .strip-input, .strip-input-kind) {
+  flex: 0 0 30px; display: flex; align-items: center; justify-content: center; min-width: 0; font-size: var(--font-2xs);
+}
+.strip-bank .instrument-insert-group:has(.plugin-insert-row) .plugin-insert-group-header { display: none; }
+.strip-bank .instrument-insert-group .plugin-insert-list:empty { display: none; }
+.strip-bank .instrument-insert-group .plugin-insert-list { width: 100%; }
+.strip-bank .strip-input > :is(button, select) {
+  height: 22px; min-height: 0; min-width: 0; padding: 0 2px; font: inherit;
+}
+.strip-bank .strip-input button { flex: none; display: grid; place-items: center; }
+.strip-bank .strip-input select { flex: 1; text-overflow: ellipsis; }
+.strip-bank .mixer-output-row > span { display: none; }
+.strip-bank .mixer-output-row { justify-content: center; }
+.strip-bank .mixer-sends { max-height: 90px; }
+.plugin-catalog-browser .plugin-browser-group details { display: block; min-width: 0; }
+.plugin-catalog-browser .plugin-browser-group summary { cursor: pointer; padding: 5px 4px; color: var(--text-primary); font-size: var(--font-xs); }
+.plugin-catalog-browser .plugin-browser-group summary:hover { background: var(--surface-2); }
+.plugin-catalog-browser .plugin-browser-group details > details { margin-inline-start: 12px; border-inline-start: 1px solid var(--line); }

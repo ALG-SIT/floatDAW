@@ -27,7 +27,7 @@ test("detached built-in power commits once and reflects an external undo", async
   await expect(power).toHaveAttribute("aria-pressed", "true");
   await power.click();
   await expect(power).toHaveAttribute("aria-pressed", "false");
-  await expect(page.locator(".device-frame-bypass-badge")).toBeVisible();
+  await expect(page.locator(".device-frame-bypass-badge")).toHaveCount(0);
   await page.evaluate(() => window.dispatchEvent(new Event("test-external-undo")));
   await expect(power).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator(".device-frame-bypass-badge")).toHaveCount(0);

@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ACP_AGENTS, acpAgentLabel, type AcpAgent } from "../../acp";
+import type { AcpAgent } from "../../acp";
 import { useI18n } from "../../i18n";
 import { aiServices, compatibleDetails, listModels, providerKey, sameProvider, serviceConnected, type AiService, type CredentialSource, type PartnerAiSettings, type SetupTarget } from "../../partnerProviders";
 import type { CompatibleAiProvider, NamedAiConnection } from "../../types";
@@ -8,9 +8,8 @@ import { ChatgptPlanSettings } from "../ChatgptPlanSettings";
 import PartnerMemorySettings from "../PartnerMemorySettings";
 import "./ai-partner-settings.css";
 
-export function AiSettingsRow({ name, detail, children, color = "#556580" }: { name: string; detail?: ReactNode; children?: ReactNode; color?: string }) {
-  return <div className="aiP-sr"><span className="aiP-logo" aria-hidden="true" style={{ background: color }}>{name.slice(0, 1)}</span><div className="aiP-tx"><strong>{name}</strong>{detail && <small>{detail}</small>}</div>{children}</div>;
-}
+import { AiSettingsRow } from "./AiSettingsRow";
+import { AcpSettingsSection } from "./AcpSettingsSection";
 
 function KeyRow({ service, initial, label, onConnectionChange }: { service?: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
   const { t } = useI18n();
@@ -169,11 +168,7 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, onConnectionChange,
       })}
       <button type="button" className="aiP-add" onClick={() => setEditor(null)}>＋ {t("aiP.addCompatible")}</button>
     </div></section>
-    <section id="aiP-acp"><h3>{t("aiP.external")}</h3><div className="aiP-group">
-      {ACP_AGENTS.map(agent => <div key={agent} className="aiP-entry"><AiSettingsRow name={acpAgentLabel(agent)} detail={t("acp.description", { agent: acpAgentLabel(agent) })} color={agent === "claude" ? "#a95539" : "#444"}>
-        {agents?.[agent] ? <small className="aiP-status ok">{t("acp.connected")}</small> : onConnectAgent && <button type="button" className="secondary" onClick={() => onConnectAgent(agent)}>{t("acp.connect", { agent: acpAgentLabel(agent) })}</button>}
-      </AiSettingsRow></div>)}
-    </div></section>
+    <AcpSettingsSection agents={agents} onConnectAgent={onConnectAgent} />
     <section><h3>{t("aiP.behavior")}</h3><div className="aiP-group">
       <AiSettingsRow name={t("aiSettings.jevRoutingTitle")} detail={t("aiSettings.jevRoutingBody")}>
         <input type="checkbox" aria-label={t("aiSettings.jevRoutingTitle")} checked={ai.jev_enabled} onChange={event => void onSave({ ...ai, jev_enabled: event.target.checked })} />

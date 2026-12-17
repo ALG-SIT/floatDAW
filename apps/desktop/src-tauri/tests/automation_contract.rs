@@ -203,6 +203,20 @@ fn headless_single_file_rpc_with_master(
 }
 
 #[test]
+fn arm_recording_accepts_stereo_and_defaults_to_mono() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|_, ctx| {
+        let arm = |args| dispatch(ctx, "arm_recording", &args);
+        let stereo = arm(json!({"count_in_bars": 0, "capture_channels": 2})).unwrap();
+        assert_eq!(stereo["capture_channels"], 2);
+        assert!(arm(json!({"count_in_bars": 0, "capture_channels": 3})).is_err());
+        let mono = arm(json!({"count_in_bars": 0})).unwrap();
+        assert_eq!(mono["capture_channels"], 1);
+    });
+}
+
+#[test]
 fn headless_command_schema_is_discoverable_without_a_source_checkout() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
@@ -506,6 +520,74 @@ fn audio_runtime_metrics_rpc_has_the_same_engine_payload_as_diagnostics() {
 }
 
 #[test]
+fn detached_settings_roundtrip_through_partner_with_scope_and_revision_checks() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|facade, ctx| {
+        let track = uuid::Uuid::new_v4();
+        let instance = uuid::Uuid::new_v4();
+        dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Keys","commands":[
+            {"kind":"add_track","payload":{"id":track,"kind":"midi","name":"Keys"}},
+            {"kind":"insert_effect","payload":{"track":track,"instance":instance,"plugin_id":"builtin:float.synth","at":0}}
+        ]}})).unwrap();
+        let state = || {
+            dispatch(
+                ctx,
+                "get_plugin_editor_state",
+                &json!({"instance_id":instance}),
+            )
+            .unwrap()
+        };
+        let original = state();
+        let setting = |request: serde_json::Value| {
+            dispatch(
+                ctx,
+                "plugin_editor_setting",
+                &json!({"instance_id":instance,"base_revision":original["revision"],"request":request}),
+            )
+        };
+        let save = json!({"action":"save","name":"Keys","partner":true});
+        let first = setting(save.clone()).unwrap();
+        assert!(setting(save).is_err());
+        assert!(
+            setting(json!({"action":"save","name":"Keys","partner":true,"replace":"lead"}))
+                .is_err()
+        );
+        let shared = setting(
+            json!({"action":"save","name":"Keys","partner":true,"replace":first["preset_id"]}),
+        )
+        .unwrap();
+        let private = setting(json!({"action":"save","name":"Private","partner":false})).unwrap();
+        assert_eq!(
+            setting(json!({"action":"list","offset":0})).unwrap()["presets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let listed = facade
+            .agent_call(
+                "list_plugin_presets".into(),
+                json!({"plugin":"builtin:float.synth"}),
+            )
+            .unwrap();
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["presets"][0]["preset_id"], shared["preset_id"]);
+        let changed=dispatch(ctx,"set_plugin_editor_parameter",&json!({"instance_id":instance,"base_revision":original["revision"],"param_id":"attack_ms","value":321.0})).unwrap();
+        assert_ne!(changed["parameters"], original["parameters"]);
+        assert!(setting(json!({"action":"save","name":"Stale","partner":true})).is_err());
+        let recall = |row: &serde_json::Value| {
+            facade.agent_call("load_plugin_preset".into(),json!({"instance_id":instance,"preset_id":row["preset_id"],"expected_revision":changed["revision"]}))
+        };
+        assert!(recall(&private).is_err());
+        recall(&shared).unwrap();
+        assert_eq!(state()["parameters"], original["parameters"]);
+        dispatch(ctx, "undo", &json!({"approve":false})).unwrap();
+        assert_eq!(state()["parameters"], changed["parameters"]);
+    });
+}
+
+#[test]
 fn detached_builtin_power_uses_history_and_rejects_stale_revisions() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
@@ -544,6 +626,32 @@ fn detached_builtin_power_uses_history_and_rejects_stale_revisions() {
         assert_eq!(current()["enabled"], true);
         dispatch(ctx, "redo", &json!({"approve":false})).unwrap();
         assert_eq!(current()["enabled"], false);
+    });
+}
+
+#[test]
+fn app_update_never_checks_downloads_or_restarts_through_rpc() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|_, ctx| {
+        let status = dispatch(ctx, "app_update_status", &json!({})).unwrap();
+        assert_eq!(status["unavailable"], "desktop_only");
+        assert_eq!(status["offer"], serde_json::Value::Null);
+        for method in [
+            "check_app_update",
+            "download_app_update",
+            "apply_app_update",
+        ] {
+            let params = if method == "apply_app_update" {
+                json!({"version": "9.9.9"})
+            } else {
+                json!({})
+            };
+            assert_eq!(
+                dispatch(ctx, method, &params).unwrap_err().message,
+                "application updates require the interactive desktop"
+            );
+        }
     });
 }
 
@@ -787,6 +895,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
         "preview_plugin_editor_parameter",
         "trigger_instrument_note",
         "set_plugin_editor_parameter",
+        "plugin_editor_setting",
         "set_plugin_editor_enabled",
         "set_plugin_editor_parameters",
         "load_instrument_sample",

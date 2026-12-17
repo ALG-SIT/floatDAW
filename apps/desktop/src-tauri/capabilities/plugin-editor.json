@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "plugin-editor",
-  "description": "Detached editor: own-instance parameter reads and writes only.",
+  "description": "Detached editor: instance-scoped parameters, power, settings and vendor view; no arbitrary paths or generic agent calls.",
   "windows": [
     "plugin-editor-*"
   ],
@@ -15,8 +15,10 @@
     "allow-load-factory-instrument",
     "allow-clear-instrument-sample",
     "allow-set-plugin-editor-parameter",
+    "allow-plugin-editor-setting",
     "allow-set-plugin-editor-enabled",
     "allow-set-plugin-editor-parameters",
+    "allow-open-plugin-editor",
     "allow-close-plugin-editor",
     "allow-get-app-settings",
     "allow-transport-register",

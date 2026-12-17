@@ -70,6 +70,9 @@ pub enum ProjectError {
         /// Beat-note denominator.
         denominator: u8,
     },
+    /// Explicit groups did not partition the beats of the bar.
+    #[error("beat groups must be positive and sum to the numerator (at most 32 beats)")]
+    InvalidBeatGroups,
     /// A pan value was non-finite or outside the normalized range.
     #[error("pan must be finite and in [-1, 1], got {0}")]
     InvalidPan(f64),
@@ -320,11 +323,53 @@ impl CreativeIntentId {
     }
 }
 
-/// v3 §3.1: project meter used by the Phase 0 timeline.
+/// v3 §3.1: project meter and optional within-bar beat groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "TimeSignatureRepr", into = "TimeSignatureRepr")]
+#[schemars(with = "TimeSignatureRepr")]
 pub struct TimeSignature {
     numerator: u8,
     denominator: u8,
+    // Bit 0 distinguishes explicit grouping from the ungrouped default; the
+    // other set bits mark starts of groups, in denominator-note units.
+    group_starts: u32,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct TimeSignatureRepr {
+    numerator: u8,
+    denominator: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    beat_groups: Vec<u8>,
+}
+
+impl TryFrom<TimeSignatureRepr> for TimeSignature {
+    type Error = ProjectError;
+
+    fn try_from(value: TimeSignatureRepr) -> Result<Self, Self::Error> {
+        Self::with_beat_groups(value.numerator, value.denominator, &value.beat_groups)
+    }
+}
+
+impl From<TimeSignature> for TimeSignatureRepr {
+    fn from(value: TimeSignature) -> Self {
+        let mut beat_groups = Vec::new();
+        if value.group_starts != 0 {
+            let mut start = 0;
+            for beat in 1..value.numerator {
+                if value.is_group_start(beat) {
+                    beat_groups.push(beat - start);
+                    start = beat;
+                }
+            }
+            beat_groups.push(value.numerator - start);
+        }
+        Self {
+            numerator: value.numerator,
+            denominator: value.denominator,
+            beat_groups,
+        }
+    }
 }
 
 /// Stable opaque identifier for one editable meter change.
@@ -380,8 +425,6 @@ impl MeterSegment {
         time_signature: TimeSignature,
     ) -> Result<Self, ProjectError> {
         start_beat.validate()?;
-        let time_signature =
-            TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
         Ok(Self {
             id,
             start_beat,
@@ -428,6 +471,7 @@ impl<'de> Deserialize<'de> for MeterSegment {
 pub struct MeterGridLine {
     position: crate::BeatTick,
     bar: bool,
+    group: bool,
 }
 
 impl MeterGridLine {
@@ -436,9 +480,14 @@ impl MeterGridLine {
         self.position
     }
 
-    /// Returns whether this line starts a bar and should receive a metronome accent.
+    /// Returns whether this line starts a bar.
     pub const fn is_bar(self) -> bool {
         self.bar
+    }
+
+    /// Returns whether this line starts an explicit group inside the bar.
+    pub const fn is_group(self) -> bool {
+        self.group
     }
 }
 
@@ -491,6 +540,28 @@ impl MeterMap {
     /// Returns the meter active at a musical position.
     pub fn time_signature_at(&self, position: crate::BeatTick) -> TimeSignature {
         self.segment_containing(position).time_signature
+    }
+
+    /// Returns the one-based bar and beat, and zero-based tick within the beat.
+    /// A meter change starts a new bar even when it cuts the prior bar short.
+    pub fn bar_beat_tick_at(&self, position: crate::BeatTick) -> (u64, u64, u64) {
+        let index = self.segment_index_at(position);
+        let preceding_bars: u64 = self.segments[..=index]
+            .windows(2)
+            .map(|pair| {
+                let elapsed = (pair[1].start_beat.get() - pair[0].start_beat.get()) as u64;
+                elapsed.div_ceil(pair[0].time_signature.ticks_per_bar() as u64)
+            })
+            .sum();
+        let segment = &self.segments[index];
+        let elapsed = position.get() - segment.start_beat.get();
+        let beat_ticks = segment.time_signature.ticks_per_beat();
+        let bar_ticks = segment.time_signature.ticks_per_bar();
+        (
+            preceding_bars + (elapsed / bar_ticks) as u64 + 1,
+            (elapsed % bar_ticks / beat_ticks) as u64 + 1,
+            (elapsed % beat_ticks) as u64,
+        )
     }
 
     /// Adds one identified step meter change.
@@ -580,7 +651,7 @@ impl MeterMap {
     pub fn grid_line_at_or_after(&self, position: crate::BeatTick) -> MeterGridLine {
         let segment = self.segment_containing(position);
         let signature = segment.time_signature;
-        let ticks_per_beat = crate::TICKS_PER_QUARTER * 4 / i64::from(signature.denominator());
+        let ticks_per_beat = signature.ticks_per_beat();
         let offset = position.get() - segment.start_beat.get();
         let local_beat = offset.saturating_add(ticks_per_beat - 1) / ticks_per_beat;
         let line_tick = segment
@@ -594,20 +665,25 @@ impl MeterMap {
             return MeterGridLine {
                 position: next.start_beat,
                 bar: true,
+                group: false,
             };
         }
+        let beat_in_bar = (local_beat % i64::from(signature.numerator())) as u8;
         MeterGridLine {
             position: crate::BeatTick::new(line_tick).unwrap_or(segment.start_beat),
-            bar: local_beat % i64::from(signature.numerator()) == 0,
+            bar: beat_in_bar == 0,
+            group: signature.is_group_start(beat_in_bar),
         }
     }
 
     fn segment_containing(&self, position: crate::BeatTick) -> &MeterSegment {
-        let index = self
-            .segments
+        &self.segments[self.segment_index_at(position)]
+    }
+
+    fn segment_index_at(&self, position: crate::BeatTick) -> usize {
+        self.segments
             .partition_point(|segment| segment.start_beat <= position)
-            .saturating_sub(1);
-        &self.segments[index]
+            .saturating_sub(1)
     }
 
     fn editable_changes(&self) -> Vec<(MeterChangeId, crate::BeatTick, TimeSignature)> {
@@ -656,7 +732,41 @@ impl TimeSignature {
         Ok(Self {
             numerator,
             denominator,
+            group_starts: 0,
         })
+    }
+
+    /// Creates a meter with an optional partition of up to 32 beats into positive groups.
+    pub fn with_beat_groups(
+        numerator: u8,
+        denominator: u8,
+        groups: &[u8],
+    ) -> Result<Self, ProjectError> {
+        let mut signature = Self::new(numerator, denominator)?;
+        if groups.is_empty() {
+            return Ok(signature);
+        }
+        if numerator > 32 || groups.len() > usize::from(numerator) {
+            return Err(ProjectError::InvalidBeatGroups);
+        }
+        let mut start = 0u16;
+        for &length in groups {
+            let end = start + u16::from(length);
+            if length == 0 || end > u16::from(numerator) {
+                return Err(ProjectError::InvalidBeatGroups);
+            }
+            signature.group_starts |= 1 << start;
+            start = end;
+        }
+        if start != u16::from(numerator) {
+            return Err(ProjectError::InvalidBeatGroups);
+        }
+        Ok(signature)
+    }
+
+    /// Tests whether a zero-based beat is a group boundary other than the bar start.
+    pub const fn is_group_start(self, beat: u8) -> bool {
+        beat != 0 && beat < 32 && self.group_starts & (1 << beat) != 0
     }
 
     /// Returns the beats per measure.
@@ -667,6 +777,14 @@ impl TimeSignature {
     /// Returns the beat-note denominator.
     pub const fn denominator(self) -> u8 {
         self.denominator
+    }
+
+    fn ticks_per_beat(self) -> i64 {
+        crate::TICKS_PER_QUARTER * 4 / i64::from(self.denominator)
+    }
+
+    fn ticks_per_bar(self) -> i64 {
+        self.ticks_per_beat() * i64::from(self.numerator)
     }
 }
 

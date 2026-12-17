@@ -375,7 +375,9 @@ test("a track armed in backend state exposes the disarm action and pressed state
     received_note: null, preview_frames: 0, dropped_samples: 0, count_in_bars: 0,
   } });
   await page.goto("/");
-  await expect(page.getByRole("button", { name: "Disarm Voice", exact: true })).toHaveAttribute("aria-pressed", "true");
+  const disarm = page.getByRole("button", { name: "Disarm Voice", exact: true });
+  await expect(disarm).toHaveCount(2);
+  for (const control of await disarm.all()) await expect(control).toHaveAttribute("aria-pressed", "true");
 });
 
 test("unavailable audio identifies the problem and opens settings", async ({ page }) => {

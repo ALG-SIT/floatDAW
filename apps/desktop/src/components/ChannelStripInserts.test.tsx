@@ -171,6 +171,12 @@ describe("ChannelStripInserts", () => {
     }
   }
 
+  it("has exactly one trailing add target after a populated chain", async () => {
+    await renderComponent({ track: { ...mockTrack, effects: [effect1, effect2] } });
+    expect(container.querySelectorAll(".effect-insert-group .plugin-insert-add")).toHaveLength(1);
+    expect(container.querySelector(".effect-insert-group .inserts-list > :last-child .plugin-insert-add")).not.toBeNull();
+  });
+
   it("renders empty slot when track has no effects, and calls onAddEffect when clicked", async () => {
     const onAddEffect = vi.fn();
     await renderComponent({
@@ -190,7 +196,7 @@ describe("ChannelStripInserts", () => {
     expect(onAddEffect).toHaveBeenCalledWith("track-1");
   });
 
-  it("calls onAddEffect when '+' button in header is clicked", async () => {
+  it("calls onAddEffect when the trailing target is clicked", async () => {
     const onAddEffect = vi.fn();
     await renderComponent({ onAddEffect });
 

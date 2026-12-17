@@ -61,7 +61,7 @@ test("Inspector and Mixer share track controls and keep the selected channel in 
   await expect(page.locator(".project-start")).toBeHidden();
   await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
 
-  const inspector = page.locator(".browser-pane .track-channel-controls-inspector");
+  const inspector = page.locator(".browser-pane .inspector-strip:first-child .track-channel-controls-compact");
   await expect(inspector).toBeVisible();
   await expect(inspector.locator(".fader-travel")).toHaveCount(1);
   const inspectorFader = inspector.locator(".fader-travel");
@@ -85,7 +85,7 @@ test("Inspector and Mixer share track controls and keep the selected channel in 
   const bassStrip = page.locator(".channel-strip").filter({ has: page.getByRole("button", { name: "Bass", exact: true }) });
   await bassStrip.getByRole("button", { name: "Bass", exact: true }).click();
   await expect(bassStrip).toHaveClass(/selected/);
-  const selectedInspector = page.locator(".browser-pane .track-channel-controls-inspector");
+  const selectedInspector = page.locator(".browser-pane .inspector-strip:first-child .track-channel-controls-compact");
   await expect(selectedInspector.getByRole("button", { name: "Bass, Mute", exact: true })).toBeVisible();
 
   const addEffect = bassStrip.locator(".inserts-add-btn");

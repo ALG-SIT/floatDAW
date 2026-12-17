@@ -30,13 +30,15 @@ pub struct CallbackTimingSummary {
     pub max_ns: u64,
     /// Number of measurements larger than the configured callback deadline.
     pub xrun_count: u64,
-    /// Number of retained measurements represented by this summary.
+    /// Retained measurements; processing durations cover only the current deadline window.
     pub sample_count: usize,
 }
 
 struct CallbackTimingInner {
     intervals: Box<[AtomicU64]>,
     write_index: AtomicUsize,
+    processing_deadline_ns: AtomicU64,
+    window_generation: AtomicU64,
     measurement_sequence: AtomicU64,
     previous_timestamp_ns: AtomicU64,
     xrun_count: AtomicU64,
@@ -71,6 +73,8 @@ impl CallbackTimingProbe {
             inner: Arc::new(CallbackTimingInner {
                 intervals: (0..TIMING_CAPACITY).map(|_| AtomicU64::new(0)).collect(),
                 write_index: AtomicUsize::new(0),
+                processing_deadline_ns: AtomicU64::new(0),
+                window_generation: AtomicU64::new(0),
                 measurement_sequence: AtomicU64::new(0),
                 previous_timestamp_ns: AtomicU64::new(0),
                 xrun_count: AtomicU64::new(0),
@@ -94,16 +98,30 @@ impl CallbackTimingProbe {
         }
         let interval_ns = timestamp_ns - previous;
         let skipped_period = deadline_ns > 0 && interval_ns >= deadline_ns.saturating_mul(2);
-        self.record_sample(interval_ns, skipped_period);
+        let index = self.inner.write_index.fetch_add(1, Ordering::Relaxed);
+        self.record_sample(index, interval_ns, skipped_period);
     }
 
     /// Records one already-measured callback duration or interval without allocation or locking.
     pub(crate) fn record_measurement(&self, measured_ns: u64, deadline_ns: u64) {
-        self.record_sample(measured_ns, deadline_ns > 0 && measured_ns > deadline_ns);
+        // The single render writer derives the deadline from frames / sample rate.
+        // Restart the valid prefix in O(1), keeping lifetime counters intact.
+        if self.inner.processing_deadline_ns.load(Ordering::Relaxed) != deadline_ns {
+            self.inner
+                .processing_deadline_ns
+                .store(deadline_ns, Ordering::Relaxed);
+            self.inner.write_index.store(0, Ordering::Relaxed);
+            self.inner.window_generation.fetch_add(1, Ordering::Release);
+        }
+        let index = self.inner.write_index.load(Ordering::Relaxed);
+        let xrun = deadline_ns > 0 && measured_ns > deadline_ns;
+        self.record_sample(index, measured_ns, xrun);
+        self.inner
+            .write_index
+            .store(index.wrapping_add(1), Ordering::Release);
     }
 
-    fn record_sample(&self, measured_ns: u64, xrun: bool) {
-        let index = self.inner.write_index.fetch_add(1, Ordering::Relaxed);
+    fn record_sample(&self, index: usize, measured_ns: u64, xrun: bool) {
         self.inner.intervals[index % TIMING_CAPACITY].store(measured_ns, Ordering::Release);
         self.inner
             .measurement_sequence
@@ -115,25 +133,26 @@ impl CallbackTimingProbe {
 
     /// Aggregates a stable control-side percentile snapshot.
     pub fn summary(&self) -> CallbackTimingSummary {
-        let written = self.inner.write_index.load(Ordering::Acquire);
-        let measurement_sequence = self.inner.measurement_sequence.load(Ordering::Acquire);
-        let count = written.min(TIMING_CAPACITY);
-        if count == 0 {
-            return CallbackTimingSummary {
-                kind: self.inner.kind,
-                total_measurement_count: measurement_sequence,
-                xrun_count: self.inner.xrun_count.load(Ordering::Acquire),
-                ..CallbackTimingSummary::default()
-            };
-        }
-        let mut values = self
-            .inner
-            .intervals
-            .iter()
-            .take(count)
-            .map(|value| value.load(Ordering::Acquire))
-            .filter(|value| *value > 0)
-            .collect::<Vec<_>>();
+        // Retry only on the control thread if a new window overwrote part of the
+        // prefix while it was being copied. A -> B -> A also changes generation.
+        let mut values = Vec::new();
+        let measurement_sequence = loop {
+            let generation = self.inner.window_generation.load(Ordering::Acquire);
+            let written = self.inner.write_index.load(Ordering::Acquire);
+            let sequence = self.inner.measurement_sequence.load(Ordering::Acquire);
+            values.extend(
+                self.inner
+                    .intervals
+                    .iter()
+                    .take(written)
+                    .map(|value| value.load(Ordering::Acquire))
+                    .filter(|value| *value > 0),
+            );
+            if self.inner.window_generation.load(Ordering::Acquire) == generation {
+                break sequence;
+            }
+            values.clear();
+        };
         values.sort_unstable();
         let sample_count = values.len();
         if sample_count == 0 {
@@ -190,6 +209,30 @@ mod tests {
         assert_eq!(summary.kind, CallbackTimingKind::ArrivalInterval);
         assert_eq!(summary.sample_count, TIMING_CAPACITY);
         assert_eq!(summary.total_measurement_count, TIMING_CAPACITY as u64 + 9);
+    }
+
+    #[test]
+    fn processing_deadline_changes_restart_percentiles_but_not_counters() {
+        let probe = CallbackTimingProbe::new();
+        for _ in 0..TIMING_CAPACITY {
+            probe.record_measurement(4_000_000, 5_333_333);
+        }
+        probe.record_measurement(6_000_000, 5_333_333);
+        for duration in [100_000, 200_000, 300_000] {
+            probe.record_measurement(duration, 1_333_333);
+        }
+        let small = probe.summary();
+        assert_eq!(small.sample_count, 3);
+        assert_eq!(small.median_ns, 200_000);
+        assert_eq!(small.p99_ns, 200_000);
+        assert_eq!(small.max_ns, 300_000);
+
+        probe.record_measurement(2_000_000, 5_333_333);
+        let large = probe.summary();
+        assert_eq!(large.sample_count, 1);
+        assert_eq!(large.max_ns, 2_000_000);
+        assert_eq!(large.total_measurement_count, TIMING_CAPACITY as u64 + 5);
+        assert_eq!(large.xrun_count, 1);
     }
 
     #[test]

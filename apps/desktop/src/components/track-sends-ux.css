@@ -66,21 +66,30 @@
 .mixer-sends .sends-list { min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; gap: 2px; margin: 0 0 2px; }
 .mixer-sends .sends-list:empty { display: none; }
 .mixer-send-row {
-  position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-rows: minmax(0, 1fr) 3px; align-items: center; height: 24px;
-  flex: 0 0 24px; gap: 0 4px; box-sizing: border-box; padding: 1px 4px 3px;
-  background: var(--surface-2); border-radius: var(--radius-xs);
-  font-size: var(--font-2xs); line-height: 1; white-space: nowrap;
+  display: grid; grid-template-columns: minmax(0, 1fr) 20px; align-items: center; gap: 4px;
+  height: 22px; flex: 0 0 22px; font-size: var(--font-2xs); color: var(--tag-blue-fg);
 }
-.mixer-send-row:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
-.mixer-send-arrow { color: var(--mint); }
-.mixer-send-label { overflow: hidden; text-overflow: ellipsis; }
-.mixer-send-value { font-variant-numeric: tabular-nums; }
 .mixer-send-row.send-off { color: var(--text-secondary); }
-.mixer-send-row.send-off :is(.mixer-send-arrow,.mixer-send-meter) { opacity: .45; }
-.mixer-send-meter { grid-column: 2; height: 3px; border-radius: 2px; overflow: hidden; background: var(--line); }
-.mixer-send-meter > span { display: block; height: 100%; background: var(--mint); }
-.mixer-send-row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; touch-action: none; }
+.mixer-send-row .send-route {
+  position: relative; display: grid; grid-template-columns: 1fr 1fr;
+  background: var(--tag-blue-bg); border-radius: var(--radius-xs); height: 21px;
+}
+.mixer-send-row.send-off .send-route { background: var(--surface-3); }
+.mixer-send-label { position: absolute; inset: 0 3px; line-height: 21px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mixer-send-row .send-route button {
+  display: grid; place-items: center; min-height: 0; min-width: 0; padding: 0; opacity: 0; border: 0;
+  background: transparent; color: inherit; font-size: 13px;
+}
+.send-route:is(:hover, :focus-within) .mixer-send-label { visibility: hidden; }
+.mixer-send-row .send-route:is(:hover, :focus-within) button { opacity: 1; }
+.mixer-send-row .send-route button:hover { background: var(--surface-2); }
+.mixer-send-row .send-db-input { width: 100%; min-width: 0; height: 21px; min-height: 0; padding: 0 2px; font: inherit; appearance: textfield; }
+.send-db-input::-webkit-inner-spin-button { appearance: none; }
+.send-dial { position: relative; width: 20px; height: 20px; border-radius: 50%; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); }
+.send-dial:focus-within { outline: 1px solid var(--accent); }
+.send-dial i { position: absolute; inset: 2px 9px 10px; background: currentColor; transform-origin: 50% 100%; }
+.send-dial input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ns-resize; touch-action: none; }
+.send-bus-route { width: 100%; min-width: 0; }
 .mixer-sends .add-send-wrapper { flex: none; }
 .mixer-sends .add-send-select {
   display: block; appearance: none; height: 20px; min-height: 0; padding: 0 4px; text-align: center;

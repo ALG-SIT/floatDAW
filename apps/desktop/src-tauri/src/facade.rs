@@ -85,6 +85,8 @@ fn midi_channel_event(
 }
 
 mod file_import;
+mod recording_waveform;
+use recording_waveform::Waveform;
 
 pub use file_import::{ImportFileInfo, ImportFileKind, ImportTempoApplied, ImportTempoSource};
 
@@ -948,6 +950,7 @@ enum ActiveRecording {
         writer: JoinHandle<Result<OwnedRecordedAudio, RecordingError>>,
         temporary_path: PathBuf,
         monitor: AudioCaptureMonitor,
+        waveform: Arc<Mutex<Waveform>>,
         start_sample: u64,
         track: TrackId,
     },
@@ -1062,7 +1065,8 @@ fn capture_start_timing(
     }
 }
 
-struct RecordingCountInRollback {
+struct RecordingCountInRollback<'a> {
+    guard: &'a float_engine::RecordingGuard,
     transport: float_engine::TransportControl,
     position: u64,
     metronome: bool,
@@ -1090,13 +1094,13 @@ impl Drop for TemporaryRecordingFile {
     }
 }
 
-impl Drop for RecordingCountInRollback {
+impl Drop for RecordingCountInRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
             if !self.playing {
-                self.transport.stop();
+                self.guard.stop();
             }
-            self.transport.seek(self.position);
+            self.guard.seek(self.position);
             self.transport.set_metronome_enabled(self.metronome);
         }
     }
@@ -1382,10 +1386,23 @@ impl DesktopFacade {
                 }
                 (None, None) => {}
             }
-            if let Some(frames) = capture_clock_frames(&controller) {
-                controller.status.preview_frames = frames;
+            let mut status = controller.status.clone();
+            if let Some(ActiveRecording::Audio {
+                waveform,
+                start_sample,
+                ..
+            }) = &controller.active
+            {
+                status.preview_start_sample = Some(*start_sample);
+                if let Ok(wave) = waveform.lock() {
+                    status.preview_frames = wave.frames;
+                    status.preview_bin_frames = wave.bin_frames;
+                    status.preview_peaks.clone_from(&wave.peaks);
+                }
+            } else if let Some(frames) = capture_clock_frames(&controller) {
+                status.preview_frames = frames;
             }
-            controller.status.clone()
+            status
         };
         let tempo_bpm = overview
             .tempo_segments
@@ -1509,7 +1526,7 @@ impl DesktopFacade {
     }
 
     /// Arms audio capture with an explicit mono or stereo input channel count.
-    /// The current desktop UI calls [`Self::arm_recording`] and therefore remains mono.
+    /// Legacy clients that omit the channel count retain mono capture.
     pub fn arm_recording_with_channels(
         &self,
         track: Option<TrackId>,
@@ -1764,6 +1781,12 @@ impl DesktopFacade {
             .ok_or(RecordingError::InvalidConfiguration(
                 "armed track does not exist",
             ))?;
+        if kind == TrackKind::Audio && !transport_guard.reserve_linear_audio() {
+            return Err(RecordingError::InvalidConfiguration(
+                "transport is seeking; retry audio recording after the seek",
+            )
+            .into());
+        }
         let session_id = Uuid::new_v4().to_string();
         controller.status.recording_error = None;
         controller.status.partial_file = None;
@@ -1782,6 +1805,7 @@ impl DesktopFacade {
             let previous_position = transport.position();
             let previous_metronome = transport.is_metronome_enabled();
             count_in_rollback = Some(RecordingCountInRollback {
+                guard: &transport_guard,
                 transport: transport.clone(),
                 position: previous_position,
                 metronome: previous_metronome,
@@ -1789,9 +1813,9 @@ impl DesktopFacade {
                 armed: true,
             });
             transport.set_metronome_enabled(true);
-            transport.seek(start_sample.saturating_sub(count_in));
-            if !transport.play() {
-                transport.seek(previous_position);
+            transport_guard.seek(start_sample.saturating_sub(count_in));
+            if !transport_guard.play() {
+                transport_guard.seek(previous_position);
                 transport.set_metronome_enabled(previous_metronome);
                 return Err(RecordingError::InvalidConfiguration(
                     "plug-in state is being saved; retry recording after saving finishes",
@@ -1858,12 +1882,37 @@ impl DesktopFacade {
                             .map_err(RecordingError::from)?,
                     ),
                 };
+                let waveform = Arc::new(Mutex::new(Waveform::new()));
+                let published = Arc::clone(&waveform);
+                let mut envelope = Waveform::new();
+                let transport = self.service.transport();
                 (record_start_sample, remaining_count_in) =
-                    capture_start_timing(&self.service.transport(), start_sample, count_in);
+                    capture_start_timing(&transport, start_sample, count_in);
+                // Start accompaniment only after device open. The reservation
+                // excludes state capture and project handoff during this step.
+                if count_in == 0 && !transport.is_playing() {
+                    count_in_rollback = Some(RecordingCountInRollback {
+                        guard: &transport_guard,
+                        transport: transport.clone(),
+                        position: transport.position(),
+                        metronome: transport.is_metronome_enabled(),
+                        playing: false,
+                        armed: true,
+                    });
+                    if !transport_guard.play() {
+                        return Err(RecordingError::InvalidConfiguration(
+                            "transport unavailable for recording",
+                        )
+                        .into());
+                    }
+                }
                 // Open can take time, but start may invoke the first callback
                 // synchronously, so establish the gate between open and start.
                 capture_gate.arm(remaining_count_in);
                 stream.start().map_err(RecordingError::from)?;
+                // From here on input may already have arrived. Even a worker
+                // spawn failure must not unlink a potentially recoverable file.
+                temporary_file.transfer();
                 let stop = Arc::new(AtomicBool::new(false));
                 let worker_stop = Arc::clone(&stop);
                 let worker = std::thread::Builder::new()
@@ -1871,9 +1920,17 @@ impl DesktopFacade {
                     .spawn(move || {
                         let mut drain_error = None;
                         while !worker_stop.load(Ordering::Acquire) {
-                            if let Err(error) = writer.drain() {
+                            if let Err(error) = writer.drain_with_observer(|frame| envelope.push(frame)) {
                                 drain_error = Some(error);
                                 break;
+                            }
+                            // A UI read must never hold up disk draining.
+                            if let Ok(mut view) = published.try_lock()
+                                && view.frames != envelope.frames
+                            {
+                                view.frames = envelope.frames;
+                                view.bin_frames = envelope.bin_frames;
+                                view.peaks.clone_from(&envelope.peaks);
                             }
                             std::thread::sleep(std::time::Duration::from_millis(4));
                         }
@@ -1920,10 +1977,10 @@ impl DesktopFacade {
                     writer: worker,
                     temporary_path: path,
                     monitor,
+                    waveform,
                     start_sample: record_start_sample,
                     track,
                 });
-                temporary_file.transfer();
             }
             TrackKind::Midi => {
                 let sample_rate = snapshot.project().meta().sample_rate();
@@ -2031,10 +2088,11 @@ impl DesktopFacade {
         controller.status.recording_session_id = Some(session_id);
         controller.recording_start_revision =
             Some(expected_revision.unwrap_or(snapshot.revision()));
-        controller.transport_guard = Some(transport_guard);
         if let Some(rollback) = &mut count_in_rollback {
             rollback.armed = false;
         }
+        drop(count_in_rollback);
+        controller.transport_guard = Some(transport_guard);
         controller.status.preview_frames = 0;
         Ok(controller.status.clone())
     }
@@ -2174,6 +2232,11 @@ impl DesktopFacade {
         }
         let take = {
             let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            if matches!(&active, ActiveRecording::Audio { .. })
+                && let Some(guard) = &controller.transport_guard
+            {
+                guard.stop();
+            }
             controller.take_number = controller.take_number.saturating_add(1);
             controller.take_number
         };
@@ -2186,6 +2249,7 @@ impl DesktopFacade {
                 monitor,
                 start_sample,
                 track,
+                ..
             } => {
                 if stream
                     .poll_events()
@@ -2206,6 +2270,7 @@ impl DesktopFacade {
                 controller.transport_guard = None;
                 match writer_result {
                     Ok(Ok(owned)) => {
+                        controller.status.preview_frames = owned.recording.frames;
                         controller.status.capture_gaps = owned.gaps;
                         controller.pending = Some(PendingRecordingTake::RawAudio {
                             temporary_path,
@@ -4376,31 +4441,13 @@ impl DesktopFacade {
         let position_sample = transport.position();
         let sample = SampleTime::new(i64::try_from(position_sample).unwrap_or(i64::MAX))
             .unwrap_or(SampleTime::ZERO);
-        let tick = project.meta().tempo_map().sample_to_beat(sample).get();
-        let signature = project.meta().time_signature();
-        let beat_ticks = TICKS_PER_QUARTER.saturating_mul(4) / i64::from(signature.denominator());
-        let bar_ticks = beat_ticks.saturating_mul(i64::from(signature.numerator()));
-        let bar_index = if bar_ticks > 0 { tick / bar_ticks } else { 0 };
-        let in_bar = if bar_ticks > 0 { tick % bar_ticks } else { 0 };
-        let beat_index = if beat_ticks > 0 {
-            in_bar / beat_ticks
-        } else {
-            0
-        };
-        let tick_in_beat = if beat_ticks > 0 {
-            in_bar % beat_ticks
-        } else {
-            0
-        };
+        let position = project.meta().tempo_map().sample_to_beat(sample);
+        let (bar, beat, tick) = project.meta().meter_map().bar_beat_tick_at(position);
         TransportView {
             playing: transport.is_playing(),
             plugin_state_capture_active: transport.plugin_state_capture_active(),
             position_sample,
-            musical: MusicalPositionView {
-                bar: u64::try_from(bar_index.saturating_add(1)).unwrap_or(u64::MAX),
-                beat: u64::try_from(beat_index.saturating_add(1)).unwrap_or(u64::MAX),
-                tick: u64::try_from(tick_in_beat).unwrap_or(u64::MAX),
-            },
+            musical: MusicalPositionView { bar, beat, tick },
             loop_enabled: transport.loop_enabled(),
             loop_start: transport.loop_start(),
             loop_end: transport.loop_end(),
@@ -4479,7 +4526,7 @@ pub struct DesktopSemanticSummary {
 /// A user edit such as a multi-note paste or quantize arrives as one Batch, so this entry uses the
 /// same per-transaction and Undo budgets as the shared Production/Agent API (`float_tools`).
 /// Permission, revision fencing, and all-or-nothing application stay with `CommandBus`.
-fn ui_batch_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {
+pub(crate) fn ui_batch_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {
     ApplyContext::execute(
         Actor::User,
         now_timestamp(),
@@ -6223,7 +6270,7 @@ impl DesktopFacade {
         )
     }
 
-    /// Sends the same revision-fenced bypass edit as the mixer for a built-in instance.
+    /// Sends the same revision-fenced bypass edit as the mixer for this instance.
     pub fn set_plugin_editor_enabled(
         &self,
         instance: float_core::InstanceId,
@@ -6231,8 +6278,8 @@ impl DesktopFacade {
         base_revision: u64,
     ) -> Result<PluginEditorState, String> {
         let before = self.plugin_editor_state(instance)?;
-        if before.plugin_id.backend != float_core::PluginBackendKind::BuiltIn {
-            return Err("not a built-in plugin".to_owned());
+        if before.plugin_id.backend == float_core::PluginBackendKind::Clap {
+            return Err("unsupported plugin backend".to_owned());
         }
         self.apply_batch_with_metadata(
             Batch::new(

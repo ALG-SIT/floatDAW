@@ -51,6 +51,39 @@ const audioTrack = (trackId: string, clips: ClipDetail[] = [], automation: Track
   mute: false, solo: false, effects: [], plugin_health: [], automation, clips,
 });
 
+it.each(["metaKey", "ctrlKey"] as const)("selects all project regions with %s+A only on the region surface", async modifier => {
+  const select = vi.fn();
+  const ref = React.createRef<TimelineRef>();
+  const visible = [audioTrack("first", [audioClip("near"), audioClip("offscreen", 100_000_000)]),
+    audioTrack("second", [audioClip("second")])];
+  const projectTracks = [...visible, audioTrack("collapsed", [audioClip("hidden")])];
+  const ids = new Set(["near", "offscreen", "second", "hidden"]);
+  const render = (selectedClipIds = new Set<string>()) => act(async () => root.render(<I18nProvider><Timeline
+    ref={ref} tracks={visible} projectTracks={projectTracks} markers={[]} sampleRate={48000} tempoBpm={120}
+    revision={0} playheadSample={0} playing={false} selectedClipIds={selectedClipIds} lastSelectedClipId="near"
+    snapMode="off" onSnapModeChange={() => {}} onSelectionChange={select} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set()} parameterMetadata={[]} renderTempoLane={() => <input aria-label="Tempo" />}
+  /></I18nProvider>));
+  await render();
+  container.focus();
+  const press = (target: EventTarget, extra: KeyboardEventInit = {}) => act(async () => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "a", [modifier]: true, bubbles: true, cancelable: true, ...extra }));
+  });
+  await press(document.querySelector('input[aria-label="Tempo"]')!);
+  await press(document.querySelector(".timeline-snap select")!);
+  await press(container, { isComposing: true });
+  await press(container, { shiftKey: true });
+  expect(select).not.toHaveBeenCalled();
+  await press(container);
+  expect(select).toHaveBeenCalledExactlyOnceWith(ids, "near");
+  expect(apply).not.toHaveBeenCalled();
+  await render(ids);
+  await act(async () => ref.current!.remove());
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands).toEqual([...ids].map(clip => ({ kind: "delete_clip", payload: { clip } })));
+});
+
 it("repaints inherited track colors while preserving explicit clip colors", async () => {
   const inherited = audioClip("inherited");
   const explicit = { ...audioClip("explicit", 48000), color: "#c48872" };

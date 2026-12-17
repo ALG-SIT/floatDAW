@@ -8,6 +8,7 @@ interface Props {
   /** Commits an explicit value, so the parent never resolves it from a stale draft. */
   onCommit: (value: number) => void;
   onCancel?: () => void;
+  detailedScale?: boolean;
   readoutPosition?: "below" | "above";
   readoutLabel?: string;
   readoutAside?: ReactNode;
@@ -15,6 +16,7 @@ interface Props {
 
 const WHEEL_COMMIT_DELAY_MS = 120;
 /** Labelled scale stops, top to bottom. Spacing follows dbToUnit so no two labels collide at the compact height. */
+const STRIP_TICKS = [FADER_MAX_DB, 3, 0, -15, -30, -45, -60, -75, -85, FADER_MIN_DB] as const;
 const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 
 /**
@@ -39,7 +41,7 @@ const FADER_TICKS = [FADER_MAX_DB, 0, -30, -60, FADER_MIN_DB] as const;
 /** Longest gap treated as a double-click (macOS allows up to ~0.5 s; most users are faster). */
 const DOUBLE_CLICK_MS = 400;
 
-export default function Fader({ value, onChange, onCommit, onCancel, readoutPosition = "below", readoutLabel, readoutAside }: Props) {
+export default function Fader({ value, onChange, onCommit, onCancel, detailedScale, readoutPosition = "below", readoutLabel, readoutAside }: Props) {
   const { t } = useI18n();
   const gainLabel = readoutLabel ?? t("track.gain");
   const [editing, setEditing] = useState(false);
@@ -264,8 +266,8 @@ export default function Fader({ value, onChange, onCommit, onCancel, readoutPosi
     {readoutPosition === "above" && <div className={`fader-readout-above${readoutLabel ? " fader-readout-labelled" : ""}`}>
       {readoutLabel && <span aria-hidden="true">{readoutLabel}</span>}{readout}{readoutAside}
     </div>}
-    <div className="fader-scale" aria-hidden="true">{/* Max (+6), unity (0), two reference depths and the bottom stop (-inf) so the whole travel is readable. */}
-      {FADER_TICKS.map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
+    <div className="fader-scale" aria-hidden="true">
+      {(detailedScale ? STRIP_TICKS : FADER_TICKS).map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
     </div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={gainLabel} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}

@@ -1,0 +1,10 @@
+/* DAW chrome is not a text editor. Keep the WebView's native field selection. */
+:root {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:where(input, textarea, [contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i]) {
+  -webkit-user-select: text;
+  user-select: text;
+}

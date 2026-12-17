@@ -42,11 +42,20 @@ beforeEach(async () => {
     if (command === "get_plugin_catalog") return { plugins: [], status: { phase: "ready", worker_running: false, scan_id: 1, discovered: 0, stage: null, error: null, pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1 } };
     if (command === "get_app_settings") return { general: { language: "en", terminology_mode: "friendly" }, audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 }, library: { loop_folders: [] } };
     if (command === "get_loop_library_index_status") return { indexing: false, total: 0, embedded: 0, last_error: null, retry_pending: false };
-    if (command === "list_drafts" || command === "get_parameter_metadata" || command === "recording_inputs" || command === "get_plugin_bus_layouts" || command === "list_loop_library" || command === "output_devices") return [];
+    if (command === "recording_inputs") return [{ id: "mic", name: "Studio microphone", is_default: false }, { id: "midir:0", name: "Keys", is_default: true }];
+    if (command === "list_drafts" || command === "get_parameter_metadata" || command === "get_plugin_bus_layouts" || command === "list_loop_library" || command === "output_devices") return [];
+    if (command === "start_recording" || command === "stop_recording") {
+      const recording = command === "start_recording";
+      project.recording.recording = recording;
+      project.transport.playing = recording;
+      return structuredClone(project.recording);
+    }
     if (command === "arm_recording") {
       if (typeof args !== "object" || args === null || Array.isArray(args) || args instanceof ArrayBuffer || ArrayBuffer.isView(args)) throw new Error("Expected IPC object");
       edits.push({ command, args });
-      project = { ...project, recording: { ...project.recording, armed_track: args.track as string | null } };
+      project = { ...project, recording: { ...project.recording, armed_track: args.track as string | null,
+        input_source: typeof args.inputSource === "string" ? args.inputSource : null,
+        ...(typeof args.captureChannels === "number" ? { capture_channels: args.captureChannels } : {}) } };
       return structuredClone(project.recording);
     }
     return null;
@@ -62,6 +71,43 @@ const expectArm = (name: string, armed: boolean) => {
   expect(armButton(name).getAttribute("aria-label")).toBe(`${armed ? "Disarm" : "Arm"} ${name}`);
   expect(armButton(name).getAttribute("aria-pressed")).toBe(String(armed));
 };
+
+it("shares the capture format and audio device between the inspector and mixer", async () => {
+  await click(header("Audio").querySelector("strong")!);
+  await click(Array.from(host.querySelectorAll('.bottom-dock [role="tab"]')).find(tab => tab.textContent === "Mixer")!);
+  const mixer = host.querySelector(".mixer-strips .strip-input")!;
+  const inspector = host.querySelector(".inspector-strips .strip-input")!;
+  expect(mixer.querySelectorAll("circle")).toHaveLength(1);
+  await click(inspector.querySelector(".input-format")!);
+  expect(edits[0].args).toEqual({ track: "Audio", inputSource: null, countInBars: 0, captureChannels: 2 });
+  expect(mixer.querySelectorAll("circle")).toHaveLength(2);
+  const select = mixer.querySelector("select")!;
+  expect([...select.options].map(option => option.value)).toEqual(["", "mic"]);
+  await act(async () => { select.value = "mic"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(inspector.querySelector("select")!.value).toBe("mic");
+  await click(mixer.querySelector(".input-format")!);
+  expect(edits[2].args).toEqual({ track: "Audio", inputSource: "mic", countInBars: 0, captureChannels: 1 });
+  expect(inspector.querySelectorAll("circle")).toHaveLength(1);
+  await click(armButton("MIDI"));
+  expect(edits[3].args).toMatchObject({ track: "MIDI", inputSource: null });
+});
+
+it.each(["stop", "space"])("finalizes the live audio take with %s instead of stopping only playback", async action => {
+  await click(armButton("Audio"));
+  await click(host.querySelector(".transport-record")!);
+  expect(project.recording.recording).toBe(true);
+  vi.mocked(invoke).mockClear();
+  if (action === "stop") await click(host.querySelector(".transport-stop")!);
+  else await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }));
+    document.body.dispatchEvent(new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true }));
+  });
+  const calls = vi.mocked(invoke).mock.calls.map(([name]) => name);
+  expect(calls.filter(name => name === "stop_recording")).toHaveLength(1);
+  expect(calls).not.toContain("transport_toggle");
+  expect(calls).not.toContain("transport_control");
+  expect(project.recording.recording).toBe(false);
+});
 
 it("refreshes same-revision arm/disarm labels and emits null on the next UI click", async () => {
   const documentState = structuredClone(project);

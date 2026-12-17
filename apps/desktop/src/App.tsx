@@ -73,6 +73,7 @@ import { ShortcutsDialog, chordLabel, shortcutHint } from "./components/Shortcut
 import { useUndoNotice } from "./useUndoNotice";
 import { AuditionScheduler } from "./auditionScheduler";
 import { TrackSends, sendRouteKey, sendCreationError } from "./components/TrackSends";
+import { StripAudioInput } from "./components/StripAudioInput";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary, type LoopLibraryIndexStatus, type SemanticLoopResult } from "./components/LoopLibrary";
 import {
@@ -472,6 +473,12 @@ function PartnerDecisionSummary({ summary, t }: {
   t: (key: MessageKey) => string;
 }) {
   return <p className="partner-decision-summary"><strong>{t("partner.decisionSummary")}</strong><span>{summary}</span></p>;
+}
+
+function compatibleInput(track: TrackDetail, source: string | null | undefined): string | null {
+  if (!source) return null;
+  const midi = source.startsWith("midir:") || source === "midi-inject";
+  return midi === (track.kind === "midi") ? source : null;
 }
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
@@ -2461,7 +2468,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     />;
   };
 
+  const audioRecording = ui.project?.recording.recording && tracks.some(track =>
+    track.track_id === ui.project?.recording.armed_track && track.kind === "audio");
+  const stopInFlight = useRef(false);
+  const finalizeAudio = useCallback(async () => {
+    if (stopInFlight.current) return;
+    stopInFlight.current = true;
+    try {
+      // A commit conflict can leave a stopped, retryable take. Reconcile even on failure.
+      if (!await run(() => invoke("stop_recording"))) await refresh();
+    } finally {
+      stopInFlight.current = false;
+    }
+  }, [run, refresh]);
   const controlTransport = useCallback(async (action: "play" | "stop" | "seek") => {
+    if (action === "stop" && audioRecording) return finalizeAudio();
     if ((action !== "stop" && isCaptureActive) || (action === "seek" && ui.project?.recording.recording)) {
       return;
     }
@@ -2492,7 +2513,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
-  }, [isCaptureActive, ui.project?.recording.recording]);
+  }, [audioRecording, finalizeAudio, isCaptureActive, ui.project?.recording.recording]);
 
   const toggleLoop = useCallback(async (source: "ui" | "keyboard" = "ui") => {
     if (!transport) return;
@@ -2573,12 +2594,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [exportConfig, exportFileFormat, transport, isExporting]);
 
-  const armTrack = useCallback(async (track: TrackDetail, source?: string | null) => {
+  const armTrack = useCallback(async (track: TrackDetail, source?: string | null, channels?: 1 | 2) => {
     const current = ui.project?.recording;
     await invoke<RecordingStatus>("arm_recording", {
       track: current?.armed_track === track.track_id && source === undefined ? null : track.track_id,
-      inputSource: source === undefined ? current?.input_source ?? null : source,
+      inputSource: compatibleInput(track, source === undefined ? current?.input_source : source),
       countInBars: current?.count_in_bars ?? 0,
+      ...(track.kind === "audio" && (channels || current?.capture_channels === 2) ? { captureChannels: channels ?? 2 } : {}),
     });
     await refresh();
   }, [refresh, ui.project?.recording]);
@@ -2596,6 +2618,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const recordingTakePending = !ui.project?.recording.recording && Boolean(ui.project?.recording.recording_session_id);
   const toggleRecording = useCallback(async () => {
     if (isCaptureActive && !ui.project?.recording.recording) return;
+    if (audioRecording) return finalizeAudio();
     if (recordingTakePending) {
       await run(() => invoke("stop_recording"));
       return;
@@ -2610,7 +2633,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       await run(async () => {
         await invoke<RecordingStatus>("arm_recording", {
           track: recordTargetTrack.track_id,
-          inputSource: ui.project?.recording.input_source ?? null,
+          ...(recordTargetTrack.kind === "audio" && ui.project?.recording.capture_channels === 2 ? { captureChannels: 2 } : {}),
+          inputSource: compatibleInput(recordTargetTrack, ui.project?.recording.input_source),
           countInBars: ui.project?.recording.count_in_bars ?? 0,
         });
         await invoke("start_recording");
@@ -2618,7 +2642,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       return;
     }
     await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
-  }, [run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
+  }, [audioRecording, finalizeAudio, run, recordingTakePending, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.capture_channels, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
   const openSettings = useCallback(async (tab: SettingsTab = "general", provider?: SetupTarget) => {
@@ -3015,7 +3039,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   // Read through a ref so the callback (and the keydown/keyup owner built on it) stays stable across renders.
   const toggleBlockedRef = useRef(false);
   toggleBlockedRef.current = isCaptureActive && !(ui.transport ?? ui.project?.transport)?.playing;
+  const audioStopRef = useRef<typeof finalizeAudio | null>(null);
+  audioStopRef.current = audioRecording ? finalizeAudio : null;
   const toggleTransportOnce = useCallback(() => {
+    if (audioStopRef.current) {
+      void audioStopRef.current();
+      return;
+    }
     if (toggleBlockedRef.current) return;
     const client = transportClient.current;
     if (!client) return;
@@ -3758,19 +3788,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     send: SendRoute,
     newSourceOutput?: PluginBusPort | null,
     newDestinationInput?: PluginBusPort | null,
+    destination = send.destination,
   ) => {
     const sourceOutput = newSourceOutput !== undefined ? newSourceOutput : send.source_output;
     const destinationInput = newDestinationInput !== undefined ? newDestinationInput : send.destination_input;
-    const reason = sendCreationError(send.source, send.destination, tracks, ui.project?.sends ?? [],
-      destinationInput, sourceOutput, pluginBusLayouts, true);
+    const reroute = destination !== send.destination;
+    const reason = sendCreationError(send.source, destination, tracks, ui.project?.sends ?? [],
+      destinationInput, sourceOutput, pluginBusLayouts, !reroute);
     if (reason) return { error: t(reason) };
     return applyBatch({
       label: t("cmd.updateSendRoute"),
-      commands: [{
+      commands: [...(reroute ? [{ kind: "remove_send" as const, payload: { source: send.source, destination: send.destination } }] : []), {
         kind: "upsert_send",
         payload: {
           source: send.source,
-          destination: send.destination,
+          destination,
           gain: send.gain,
           enabled: send.enabled,
           pre_fader: send.pre_fader,
@@ -4176,6 +4208,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     void run(() => invoke("arm_recording", {
       track: ui.project?.recording.armed_track ?? null,
       inputSource: ui.project?.recording.input_source ?? null,
+      ...(ui.project?.recording.capture_channels === 2 ? { captureChannels: 2 } : {}),
       countInBars,
     }));
   };
@@ -4288,6 +4321,171 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
 
   const detailVisible = bottomOpen && activeBottomTab !== null;
+  const recording = ui.project.recording;
+  const inputLocked = ui.busy || recording.recording || recordingTakePending || isCaptureActive;
+  const renderStrip = (track: TrackDetail, surface: "mixer" | "inspector", nameField?: React.ReactNode) => {
+    const stripId = `${surface}:${track.track_id}`;
+    const armed = recording.armed_track === track.track_id;
+    return (
+      <article key={track.track_id} className={`strip-channel ${surface === "mixer" ? "channel-strip" : "inspector-strip"}${track.kind === "master" ? " master-strip" : ""}${surface === "mixer" && selectedTrackIds.has(track.track_id) ? " selected" : ""}`} style={{ borderTopColor: resolveTrackColor(track.track_id, trackColors) }}
+        tabIndex={0} aria-current={selectedTrackId === track.track_id ? "true" : undefined}
+        onClick={event => { if (!isTrackControl(event.target)) selectTrackOnSurface(track.track_id, event, mixerTracks); }}
+        onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); selectTrackOnSurface(track.track_id, event, mixerTracks); } }}>
+        <div className="strip-header">
+          {nameField ? <div className="ci-track-identity">{nameField}</div> : renamingStripId === stripId
+            ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
+                onClick={event => event.stopPropagation()}
+                onKeyDown={event => {
+                  if (event.key === "Enter") event.currentTarget.blur();
+                  if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
+                }}
+                onBlur={event => {
+                  const name = event.currentTarget.value.trim();
+                  setRenamingStripId(null);
+                  if (name && name !== track.name) renameTrack(track, name);
+                }} />
+            : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(stripId)} onKeyDown={event => {
+                if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(stripId); }
+              }}>{track.name}</button>}
+        </div>
+        <ChannelStripInserts
+          track={track}
+          input={track.kind === "audio" ? <StripAudioInput track={track} recording={recording} devices={inputDevices}
+            disabled={inputLocked} onChange={(source, channels) => void run(() => armTrack(track, source, channels), false)} /> : undefined}
+          onReplace={(effect, plugin) => {
+            if (ui.busy || !ui.project || !plugin.enabled || !plugin.available) return;
+            const index = track.effects.findIndex(item => item.id === effect.id);
+            if (index < 0) return;
+            const insert = makeInsertPluginCommand(track.track_id, plugin.id, crypto.randomUUID(), index, plugin.name, t);
+            const remove = makeRemoveEffectsCommand(track.track_id, [effect.id], insert.label);
+            void applyBatch({ label: insert.label, commands: [...remove.commands, ...insert.commands] }, "ui", undefined, ui.project.revision);
+          }}
+          busy={ui.busy}
+          getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
+          openingPluginEditorId={openingPluginEditorId}
+          catalog={pluginNames}
+          builtinEffects={builtinEffects}
+          builtinInstruments={builtinInstruments}
+          effectBrowserOpen={effectBrowser?.surface === surface && effectBrowser.trackId === track.track_id}
+          onSetEffectBrowserOpen={open => setEffectBrowser(open ? { surface, trackId: track.track_id } : null)}
+          onInsertPlugin={(trackId, plugin) => {
+            if (ui.busy) return;
+            setSelectedTrackId(trackId);
+            handleInsertPluginFromCatalog(plugin, false, trackId);
+          }}
+          onOpenEditor={(trackId, effectId) => {
+            setSelectedTrackId(trackId);
+            void handleOpenPluginEditor(effectId);
+          }}
+          onToggleBypass={(tTrack, eEffect) => {
+            if (!ui.busy) toggleEffectEnabled(tTrack, eEffect);
+          }}
+          onAddEffect={(trackId) => {
+            setSelectedTrackId(trackId);
+            setSelectedClipIds(new Set());
+            setLastSelectedClipId(null);
+          }}
+          onRemoveEffect={(tTrack, effect) => {
+            if (ui.busy || !ui.project) return;
+            void applyBatch(makeRemoveEffectsCommand(
+              tTrack.track_id,
+              [effect.id],
+              t("cmd.removeEffectNamed", { effect: effect.plugin_id.id }),
+            ), "ui", undefined, ui.project.revision);
+          }}
+          onReorderEffects={(tTrack, effects, moved) => {
+            if (ui.busy || !ui.project) return;
+            void applyBatch(makeReorderEffectChainCommand(
+              tTrack,
+              effects,
+              t("cmd.moveEffectNamed", { effect: moved.plugin_id.id }),
+            ), "ui", undefined, ui.project.revision);
+          }}
+          isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
+          isRoleKnown={(effect) => isEffectRoleKnown(effect, pluginNames)}
+          cardRef={surface === "inspector" ? undefined : (id, node) => {
+            if (node) pluginHealthCardsRef.current.set(id, node);
+            else pluginHealthCardsRef.current.delete(id);
+          }}
+          renderExtras={(effect) => {
+            const health = track.plugin_health.find((item) => item.instance_id === effect.id);
+            return (
+              <>
+                {canRetryPlugin(health?.status ?? "available") && <button type="button" disabled={ui.busy} ref={surface === "inspector" ? undefined : (node) => {
+                  if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
+                  else pluginHealthRetryButtonsRef.current.delete(effect.id);
+                }} onClick={(event) => {
+                  event.stopPropagation();
+                  void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }));
+                }}>{t("device.retry")}</button>}
+              </>
+            );
+          }}
+        />
+        {track.kind === "master" ? (
+          <details className="master-detail-dock" onClick={event => event.stopPropagation()}>
+            <summary>{t("track.kindMaster")}</summary>
+            <div className="master-extra-meters">
+              <MasterMeter />
+              <SpectrumAnalyzer fluid width={140} height={80} />
+            </div>
+          </details>
+        ) : (
+          <div className="mixer-routing">
+            <TrackSends
+              track={track}
+              tracks={tracks}
+              sends={ui.project?.sends || []}
+              sendsDraft={sendsDraft}
+              layouts={pluginBusLayouts}
+              layoutsLoading={layoutsLoading}
+              layoutsError={layoutsError}
+              onRefreshLayouts={refreshPluginBusLayouts}
+              variant="mixer"
+              onPreviewGain={previewSendGain}
+              onCommitGain={commitSendGain}
+              onCancelGain={cancelSendGain}
+              onTogglePreFader={toggleSendPreFader}
+              onToggleEnabled={toggleSendEnabled}
+              onRemoveSend={removeSendRoute}
+              onAddSend={addSendRoute}
+              onCreateBusSend={createBusSend}
+              disabled={ui.busy}
+              onUpdateSendRoute={updateSendRoute}
+            />
+          </div>
+        )}
+        <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${outputLabel(track)}`}>
+          <span>{t("device.output")}</span>
+          <strong>{outputLabel(track)}</strong>
+        </div>
+        <TrackChannelControls
+          track={track}
+          variant="compact"
+          mixerPlaying={transport?.playing ?? false}
+          gain={pendingMix[track.track_id]?.gain ?? track.gain_db}
+          pan={pendingMix[track.track_id]?.pan ?? track.pan}
+          mute={track.mute}
+          solo={track.solo}
+          meter
+          busy={ui.busy}
+          onPreviewGain={gain => previewMix(track, "volume", gain)}
+          onCommitGain={value => commitMix(track, "volume", value)}
+          onCancelGain={() => cancelMix(track, "volume")}
+          onPreviewPan={pan => previewMix(track, "pan", pan)}
+          onCommitPan={value => commitMix(track, "pan", value)}
+          onCancelPan={() => cancelMix(track, "pan")}
+          onToggleMute={() => toggleTracks(track, "mute")}
+          onToggleSolo={() => toggleTracks(track, "solo")}
+        >
+          {(track.kind === "audio" || track.kind === "midi") && <button type="button"
+            className={`track-channel-button record-arm${armed ? " active" : ""}`} disabled={inputLocked}
+            aria-pressed={armed} aria-label={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
+            onClick={event => { event.stopPropagation(); void run(() => armTrack(track), false); }}><Icon name="record" size={10} /></button>}
+        </TrackChannelControls>
+      </article>
+    );
+  };
 
   return (
     <main
@@ -4355,7 +4553,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               </span>
             )}
           </div>
-          <TransportDisplay project={ui.project} transport={transport} onRevealKeyLane={() => setChordLaneOpen(true)} tempoInput={
+          <TransportDisplay project={ui.project} transport={transport} onRevealKeyLane={() => setChordLaneOpen(true)}
+            meterDisabled={ui.busy || isCaptureActive}
+            onMeterCommit={(command, baseRevision) => {
+              void applyBatch({ label: t("propG.meter"), commands: [command] }, "ui", undefined, baseRevision);
+            }} tempoInput={
             <TransportTempoInput label={t("transport.tempo")} tempoBpm={ui.project.tempo_bpm}
               tempoChanges={ui.project.tempo_changes} playheadSample={transport?.position_sample ?? 0} busy={ui.busy}
               onInvalid={() => dispatch({ type: "error", error: t("transport.invalidTempo") })}
@@ -4461,6 +4663,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />}
         {browserTab === "inspector" && (
           <div id="browser-panel-inspector" role="tabpanel" aria-labelledby="browser-tab-inspector"><ContextInspector
+            channelStrip={name => selectedTrack && <div className="inspector-strips" data-testid="ci-track-channel-controls">
+              <div className="strip-bank">
+                {renderStrip(selectedTrack, "inspector", name)}
+                {selectedTrack.kind !== "master" && tracks.filter(item => item.kind === "master").map(item => renderStrip(item, "inspector"))}
+              </div>
+            </div>}
             selection={(
               selectedTrack
                 ? selectedClip?.track.track_id === selectedTrack.track_id
@@ -4475,7 +4683,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             recording={selectedTrack && (selectedTrack.kind === "audio" || selectedTrack.kind === "midi") ? {
               armed: ui.project.recording.armed_track === selectedTrack.track_id,
               disabled: ui.project.recording.recording || recordingTakePending || isCaptureActive,
-              inputSource: ui.project.recording.input_source,
+              inputSource: compatibleInput(selectedTrack, ui.project.recording.input_source),
               inputDevices: inputDevices.filter(device => device.id.startsWith("midir:") === (selectedTrack.kind === "midi")),
               onArm: () => void run(() => armTrack(selectedTrack), false),
               onInput: source => void run(() => armTrack(selectedTrack, source), false),
@@ -4698,6 +4906,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               renderChordLane={chordLaneOpen ? viewport => renderChordLane(viewport) : undefined}
               ref={timelineRef}
               tracks={arrangementTracks}
+              recording={audioRecording ? ui.project.recording : undefined}
               projectTracks={tracks}
               trackGroups={ui.project.track_groups}
               loopSections={sections}
@@ -4776,149 +4985,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               tabs={availableBottomTabs.map(id => ({ id, label: { mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[id] }))} />
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
-          {activeBottomTab === "mixer" && <div className="mixer-strips">
-            {mixerTracks.map((track) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackIds.has(track.track_id) ? " selected" : ""}`} style={{ borderTopColor: resolveTrackColor(track.track_id, trackColors) }}
-              tabIndex={0} aria-current={selectedTrackId === track.track_id ? "true" : undefined}
-              onClick={event => { if (!isTrackControl(event.target)) selectTrackOnSurface(track.track_id, event, mixerTracks); }}
-              onKeyDown={event => { if (event.key === "Enter" && event.target === event.currentTarget) { event.preventDefault(); selectTrackOnSurface(track.track_id, event, mixerTracks); } }}>
-              <div className="strip-header">
-                {renamingStripId === track.track_id
-                  ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
-                      onClick={event => event.stopPropagation()}
-                      onKeyDown={event => {
-                        if (event.key === "Enter") event.currentTarget.blur();
-                        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
-                      }}
-                      onBlur={event => {
-                        const name = event.currentTarget.value.trim();
-                        setRenamingStripId(null);
-                        if (name && name !== track.name) renameTrack(track, name);
-                      }} />
-                  : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(track.track_id)} onKeyDown={event => {
-                      if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(track.track_id); }
-                    }}>{track.name}</button>}
-              </div>
-              <ChannelStripInserts
-                track={track}
-                busy={ui.busy}
-                getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
-                openingPluginEditorId={openingPluginEditorId}
-                catalog={pluginNames}
-                builtinEffects={builtinEffects}
-                builtinInstruments={builtinInstruments}
-                effectBrowserOpen={effectBrowser?.surface === "mixer" && effectBrowser.trackId === track.track_id}
-                onSetEffectBrowserOpen={open => setEffectBrowser(open ? { surface: "mixer", trackId: track.track_id } : null)}
-                onInsertPlugin={(trackId, plugin) => {
-                  if (ui.busy) return;
-                  setSelectedTrackId(trackId);
-                  handleInsertPluginFromCatalog(plugin, false, trackId);
-                }}
-                onOpenEditor={(trackId, effectId) => {
-                  setSelectedTrackId(trackId);
-                  void handleOpenPluginEditor(effectId);
-                }}
-                onToggleBypass={(tTrack, eEffect) => {
-                  if (!ui.busy) toggleEffectEnabled(tTrack, eEffect);
-                }}
-                onAddEffect={(trackId) => {
-                  setSelectedTrackId(trackId);
-                  setSelectedClipIds(new Set());
-                  setLastSelectedClipId(null);
-                }}
-                onRemoveEffect={(tTrack, effect) => {
-                  if (ui.busy || !ui.project) return;
-                  void applyBatch(makeRemoveEffectsCommand(
-                    tTrack.track_id,
-                    [effect.id],
-                    t("cmd.removeEffectNamed", { effect: effect.plugin_id.id }),
-                  ), "ui", undefined, ui.project.revision);
-                }}
-                onReorderEffects={(tTrack, effects, moved) => {
-                  if (ui.busy || !ui.project) return;
-                  void applyBatch(makeReorderEffectChainCommand(
-                    tTrack,
-                    effects,
-                    t("cmd.moveEffectNamed", { effect: moved.plugin_id.id }),
-                  ), "ui", undefined, ui.project.revision);
-                }}
-                isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
-                isRoleKnown={(effect) => isEffectRoleKnown(effect, pluginNames)}
-                cardRef={(id, node) => {
-                  if (node) pluginHealthCardsRef.current.set(id, node);
-                  else pluginHealthCardsRef.current.delete(id);
-                }}
-                renderExtras={(effect) => {
-                  const health = track.plugin_health.find((item) => item.instance_id === effect.id);
-                  return (
-                    <>
-                      {canRetryPlugin(health?.status ?? "available") && <button type="button" disabled={ui.busy} ref={(node) => {
-                        if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
-                        else pluginHealthRetryButtonsRef.current.delete(effect.id);
-                      }} onClick={(event) => {
-                        event.stopPropagation();
-                        void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }));
-                      }}>{t("device.retry")}</button>}
-                    </>
-                  );
-                }}
-              />
-              {track.kind === "master" ? (
-                <details className="master-detail-dock" onClick={event => event.stopPropagation()}>
-                  <summary>{t("track.kindMaster")}</summary>
-                  <div className="master-extra-meters">
-                    <MasterMeter />
-                    <SpectrumAnalyzer fluid width={140} height={80} />
-                  </div>
-                </details>
-              ) : (
-                <div className="mixer-routing">
-                  <TrackSends
-                    track={track}
-                    tracks={tracks}
-                    sends={ui.project?.sends || []}
-                    sendsDraft={sendsDraft}
-                    layouts={pluginBusLayouts}
-                    layoutsLoading={layoutsLoading}
-                    layoutsError={layoutsError}
-                    onRefreshLayouts={refreshPluginBusLayouts}
-                    variant="mixer"
-                    onPreviewGain={previewSendGain}
-                    onCommitGain={commitSendGain}
-                    onCancelGain={cancelSendGain}
-                    onTogglePreFader={toggleSendPreFader}
-                    onToggleEnabled={toggleSendEnabled}
-                    onRemoveSend={removeSendRoute}
-                    onAddSend={addSendRoute}
-                    onCreateBusSend={createBusSend}
-                    disabled={ui.busy}
-                    onUpdateSendRoute={updateSendRoute}
-                  />
-                </div>
-              )}
-              <div className="mixer-output-row" role="group" aria-label={`${t("device.output")}: ${outputLabel(track)}`}>
-                <span>{t("device.output")}</span>
-                <strong>{outputLabel(track)}</strong>
-              </div>
-              <TrackChannelControls
-                track={track}
-                variant="compact"
-                mixerPlaying={transport?.playing ?? false}
-                gain={pendingMix[track.track_id]?.gain ?? track.gain_db}
-                pan={pendingMix[track.track_id]?.pan ?? track.pan}
-                mute={track.mute}
-                solo={track.solo}
-                meter
-                busy={ui.busy}
-                onPreviewGain={gain => previewMix(track, "volume", gain)}
-                onCommitGain={value => commitMix(track, "volume", value)}
-                onCancelGain={() => cancelMix(track, "volume")}
-                onPreviewPan={pan => previewMix(track, "pan", pan)}
-                onCommitPan={value => commitMix(track, "pan", value)}
-                onCancelPan={() => cancelMix(track, "pan")}
-                onToggleMute={() => toggleTracks(track, "mute")}
-                onToggleSolo={() => toggleTracks(track, "solo")}
-              />
-            </article>)}
+          {activeBottomTab === "mixer" && <div className="mixer-strips strip-bank">
+            {mixerTracks.map(track => renderStrip(track, "mixer"))}
           </div>}
           {activeBottomTab === "piano" && (pianoClip?.clip.content.type === "midi" ? (
             <PianoRoll

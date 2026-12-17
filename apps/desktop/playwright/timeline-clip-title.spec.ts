@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
+import type {} from "../src/remoteBackend";
 
 test.use({ viewport: { width: 1440, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
@@ -26,6 +27,52 @@ function luminance(rgb: number[]): number {
   });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
+
+test("region Select All follows focus without hijacking track rename or track selection", async ({ page }) => {
+  await installTauriFixture(page, { tracks });
+  await page.goto("/");
+  const surface = page.locator(".timeline-container");
+  const clip = page.locator('[data-clip-id="warm"]');
+  await expect(clip).toBeVisible();
+  const box = (await clip.boundingBox())!;
+  await page.mouse.click(box.x + 30, box.y + 30);
+  await expect(surface).toBeFocused();
+  await expect(page.locator(".timeline-region.selected")).toHaveCount(1);
+  await page.keyboard.press("ControlOrMeta+a");
+  await expect(page.locator(".timeline-region.selected")).toHaveCount(tracks.length);
+
+  const header = page.locator('.track-header[aria-label^="warm, "]');
+  await header.locator("strong").click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await expect(page.locator(".track-header.selected")).toHaveCount(tracks.length);
+  await expect(page.locator(".timeline-region.selected")).toHaveCount(0);
+
+  const nativeSelectAll = () => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_emit_native_menu", { action: "edit.select_all" }));
+  await surface.focus();
+  await nativeSelectAll();
+  await expect(page.locator(".timeline-region.selected")).toHaveCount(tracks.length);
+
+  await header.locator("strong").dblclick();
+  const rename = header.getByRole("textbox", { name: "Track name" });
+  const value = "Native text selection";
+  await rename.fill(value);
+  await page.keyboard.press("ControlOrMeta+a");
+  expect(await rename.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([0, value.length]);
+  await rename.evaluate((input: HTMLInputElement) => input.setSelectionRange(2, 2));
+  await nativeSelectAll();
+  expect(await rename.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([0, value.length]);
+  const cancelled = (locator: typeof header) => locator.evaluate(element =>
+    !element.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 })));
+  expect(await cancelled(rename)).toBe(false);
+  await expect(page.locator(".track-context-menu")).toHaveCount(0);
+  await expect(page.locator(".timeline-region.selected")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  const toolbar = page.locator(".timeline-toolbar");
+  await toolbar.evaluate(element => element.addEventListener("contextmenu", event => event.stopPropagation(), { once: true }));
+  expect(await cancelled(toolbar)).toBe(true);
+  expect(await cancelled(header.locator("strong"))).toBe(true);
+  await expect(page.locator(".track-context-menu")).toBeVisible();
+});
 
 for (const theme of ["light", "dark"] as const) {
   test(`clip titles follow the track hue and stay legible in ${theme}`, async ({ page }) => {

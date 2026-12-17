@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// The agy_acp_server release pinned by Float DAW.
-const AGY_VERSION: &str = "1.1.1";
+pub(super) const AGY_VERSION: &str = "1.1.1";
 /// Written last, so its presence means the extracted directory is complete.
 const STAMP: &str = ".float-installed.json";
 
@@ -124,6 +124,10 @@ pub(super) async fn ensure() -> Result<PathBuf, String> {
         "Google does not publish the Antigravity ACP server for this platform (supported: macOS Apple silicon, Windows, Linux).",
     )?;
     ensure_in(&install_dir(release), release, release.url).await
+}
+
+pub(super) fn managed_installed() -> bool {
+    release().is_some_and(|r| installed(&install_dir(r), r).is_some())
 }
 
 fn installed(dir: &Path, release: Release) -> Option<PathBuf> {

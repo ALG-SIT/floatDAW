@@ -487,6 +487,37 @@ fn schema_six_single_time_signature_migrates_to_origin_only_meter_map() {
 }
 
 #[test]
+fn schema_fourteen_meter_migrates_ungrouped_and_new_schema_validates_groups() {
+    let project = generated_project(72, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
+    let bytes = serialize_project_json(&project, ProjectRevision::new(72), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(14);
+    assert!(
+        json["meter_map"]["segments"][0]["time_signature"]
+            .get("beat_groups")
+            .is_none()
+    );
+    let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    assert_eq!(
+        loaded.project().meta().time_signature(),
+        project.meta().time_signature()
+    );
+
+    json["schema_version"] = Value::from(SCHEMA_VERSION);
+    json["meter_map"]["segments"][0]["time_signature"] = serde_json::json!({
+        "numerator": 5, "denominator": 8, "beat_groups": [3, 2]
+    });
+    let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(
+        loaded.project().meta().time_signature(),
+        TimeSignature::with_beat_groups(5, 8, &[3, 2]).unwrap()
+    );
+    json["meter_map"]["segments"][0]["time_signature"]["beat_groups"] = serde_json::json!([3, 1]);
+    assert!(deserialize_project_json(&serde_json::to_vec(&json).unwrap()).is_err());
+}
+
+#[test]
 fn schema_seven_positioned_meter_map_round_trips() {
     let project = generated_project(71, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
     let meter_map = project

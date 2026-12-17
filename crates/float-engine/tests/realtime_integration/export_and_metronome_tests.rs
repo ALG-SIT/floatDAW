@@ -591,14 +591,14 @@ fn test_metronome_rendering() {
     assert!(output[3] > 0.0);
 }
 
-fn render_meter_click_at(sample: u64) -> f32 {
+fn render_meter_click_at(sample: u64, signature: TimeSignature) -> f32 {
     let boundary = BeatTick::new(4 * float_core::TICKS_PER_QUARTER).unwrap();
     let meter_map = MeterMap::constant(TimeSignature::new(4, 4).unwrap())
         .unwrap()
         .add_change(
             MeterChangeId::from_uuid(Uuid::from_u128(70)),
             boundary,
-            TimeSignature::new(3, 8).unwrap(),
+            signature,
         )
         .unwrap();
     let meta = ProjectMeta::with_meter_map(
@@ -638,15 +638,29 @@ fn render_meter_click_at(sample: u64) -> f32 {
 fn metronome_beat_and_bar_grid_switches_at_meter_change_without_rt_allocations() {
     // At 120 BPM / 48 kHz, the 4/4 change anchor is sample 96_000. The new 3/8
     // beat is 12_000 samples and its bar is 36_000 samples.
-    let change_accent = render_meter_click_at(96_000);
-    let new_eighth_note_beat = render_meter_click_at(108_000);
-    let between_new_beats = render_meter_click_at(114_000);
-    let next_three_eight_bar = render_meter_click_at(132_000);
+    let signature = TimeSignature::new(3, 8).unwrap();
+    let change_accent = render_meter_click_at(96_000, signature);
+    let new_eighth_note_beat = render_meter_click_at(108_000, signature);
+    let between_new_beats = render_meter_click_at(114_000, signature);
+    let next_three_eight_bar = render_meter_click_at(132_000, signature);
 
     assert!(change_accent > 0.0);
     assert!(new_eighth_note_beat > 0.0);
     assert_eq!(between_new_beats, 0.0);
     assert!(next_three_eight_bar > new_eighth_note_beat);
+}
+
+#[test]
+fn metronome_accents_group_starts_without_moving_numbered_beats() {
+    let grouped = TimeSignature::with_beat_groups(7, 8, &[2, 2, 3]).unwrap();
+    let ungrouped = TimeSignature::new(7, 8).unwrap();
+    let bar = render_meter_click_at(96_000, grouped);
+    let ordinary = render_meter_click_at(108_000, grouped);
+    let group = render_meter_click_at(120_000, grouped);
+    assert_eq!(ordinary, render_meter_click_at(120_000, ungrouped));
+    assert!(ordinary > 0.0 && ordinary < group && group < bar);
+    assert_eq!(group, render_meter_click_at(144_000, grouped));
+    assert_eq!(bar, render_meter_click_at(180_000, grouped));
 }
 
 #[test]

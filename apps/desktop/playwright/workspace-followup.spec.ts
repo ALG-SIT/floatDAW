@@ -10,7 +10,7 @@ const track: TrackDetail = {
   mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
 };
 
-test("mixer fader and meters grow with the resized editor", async ({ page }, testInfo) => {
+test("mixer fader and meters stay aligned at fixed size as the editor expands", async ({ page }, testInfo) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.addInitScript(() => {
     const ipc = window.__TAURI_INTERNALS__!;
@@ -22,22 +22,36 @@ test("mixer fader and meters grow with the resized editor", async ({ page }, tes
   await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));
   await page.goto("/");
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
-  const fader = page.locator(".fader-travel");
-  const meter = page.locator(".channel-fader .peak-meter.vertical");
+  const bank = page.locator(".mixer-strips");
+  const strip = bank.locator(".channel-strip");
+  const fader = strip.locator(".fader-travel");
+  const meter = strip.locator(".channel-fader .peak-meter.vertical");
+  const compactHeight = await bank.evaluate(el => el.clientHeight);
+  expect((await strip.boundingBox())!.width).toBe(98);
+  await strip.locator(".strip-header").hover();
+  await page.mouse.wheel(0, 600);
+  await expect.poll(() => bank.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await expect(strip.locator(".channel-buttons")).toBeInViewport({ ratio: 1 });
   await expect(meter).toBeVisible();
   const initial = (await fader.boundingBox())!.height;
   const initialMeter = (await meter.boundingBox())!.height;
-  await page.screenshot({ path: "../../tmp/ux-followup/mixer-compact.png" });
+  await page.screenshot({ path: testInfo.outputPath("mixer-compact.png") });
   const separator = page.locator(".resizer-bottom");
   await separator.focus();
   for (let i = 0; i < 50; i++) await separator.press("ArrowUp");
-  await page.screenshot({ path: "../../tmp/ux-followup/mixer-expanded.png" });
+  await page.screenshot({ path: testInfo.outputPath("mixer-expanded.png") });
   const expanded = (await fader.boundingBox())!.height;
   const expandedMeter = (await meter.boundingBox())!.height;
   const [faderBox, meterBox] = await Promise.all([fader.boundingBox(), meter.boundingBox()]);
   await testInfo.attach("mixer-resize-measurements", { body: JSON.stringify({ viewport: "1280x1200", dockStartsAt: "280px", faderBeforePx: initial, faderAfterPx: expanded, meterBeforePx: initialMeter, meterAfterPx: expandedMeter }), contentType: "application/json" });
-  expect(expanded - initial).toBeGreaterThan(40);
-  expect(expandedMeter - initialMeter).toBeGreaterThan(40);
+  expect(await bank.evaluate(el => el.clientHeight) - compactHeight).toBeGreaterThan(40);
+  expect((await strip.boundingBox())!.width).toBe(98);
+  expect(expanded).toBe(initial);
+  expect(expandedMeter).toBe(initialMeter);
+  expect(expanded).toBe(195);
+  await expect(fader).toBeInViewport({ ratio: 1 });
+  await expect(meter).toBeInViewport({ ratio: 1 });
+  expect(Math.abs(faderBox!.y - meterBox!.y)).toBeLessThan(2);
   expect(Math.abs((faderBox!.y + faderBox!.height) - (meterBox!.y + meterBox!.height))).toBeLessThan(2);
 });
 

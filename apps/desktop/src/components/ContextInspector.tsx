@@ -44,6 +44,7 @@ interface TrackPanelProps {
   clip?: ClipDetail;
   trackColor?: string;
   recording?: InspectorRecording;
+  channelStrip?: (name: ReactNode) => ReactNode;
   outputLabel?: string;
   sampleRate: number;
   meterSegments?: MeterSegment[];
@@ -124,7 +125,7 @@ function ClipSummary({ clip, sampleRate, meterSegments }: { clip: ClipDetail; sa
 }
 
 function TrackPanel({
-  track, clip, trackColor, recording,
+  track, clip, trackColor, recording, channelStrip,
   outputLabel,
   sampleRate,
   meterSegments,
@@ -249,41 +250,44 @@ function TrackPanel({
     ? track.effects.find(effect => pluginActions.isInstrument(effect))
     : undefined;
   const output = outputLabel ?? (track.kind === "master" ? t("send.stereo") : t("track.kindMaster"));
+  const nameField = (
+    <input
+      className="ci-track-name-input"
+      aria-label={t("cmd.renameTrackNamed", { track: track.name })}
+      value={nameDraft}
+      disabled={busy}
+      onChange={(event) => { nameDraftRef.current = event.target.value; setNameDraft(event.target.value); }}
+      onBlur={() => void commitTrackName()}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          void commitTrackName();
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          cancelRenameOnBlurRef.current = true;
+          nameDraftRef.current = currentTrack.current.name;
+          setNameDraft(currentTrack.current.name);
+          event.currentTarget.blur();
+        }
+      }}
+      title={track.name}
+      data-testid="ci-track-name"
+    />
+  );
   const metadata = [t(kindLabel[track.kind]), instrument && pluginActions?.getDisplayName(instrument)].filter(Boolean).join(" · ") + ` → ${output}`;
   return (
     <section className="ci-panel ci-track-panel" data-testid="ci-track-panel">
       {clip && <ClipSummary clip={clip} sampleRate={sampleRate} meterSegments={meterSegments} />}
-      <header className="ci-track-header">
+      {(!channelStrip || activeTab !== "channel") && <header className="ci-track-header">
         <span className="ci-track-color" style={{ backgroundColor: trackColor }} aria-hidden="true" />
         <div className="ci-track-identity">
-          <input
-            className="ci-track-name-input"
-            aria-label={t("cmd.renameTrackNamed", { track: track.name })}
-            value={nameDraft}
-            disabled={busy}
-            onChange={(event) => { nameDraftRef.current = event.target.value; setNameDraft(event.target.value); }}
-            onBlur={() => void commitTrackName()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.stopPropagation();
-                void commitTrackName();
-              }
-              if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                cancelRenameOnBlurRef.current = true;
-                nameDraftRef.current = currentTrack.current.name;
-                setNameDraft(currentTrack.current.name);
-                event.currentTarget.blur();
-              }
-            }}
-            title={track.name}
-            data-testid="ci-track-name"
-          />
+          {nameField}
           <small data-testid="ci-track-output" title={metadata}>{metadata}</small>
         </div>
-      </header>
+      </header>}
 
       <div className="ci-tabs" role="tablist" aria-label={t("context.tabInspector")}>
         {availableTabs.map(([tab, label], index) => <button type="button" key={tab} role="tab"
@@ -305,7 +309,7 @@ function TrackPanel({
       {availableTabs.map(([tab]) => <div key={tab} className={`ci-tab-panel ci-tab-panel-${tab}`} role="tabpanel"
         id={`${id}-panel-${tab}`} aria-labelledby={`${id}-${tab}`} hidden={activeTab !== tab}
         tabIndex={tab === "io" && !recording?.armed ? 0 : undefined}>
-        {activeTab === tab && (tab === "channel" ? <>
+        {activeTab === tab && (tab === "channel" ? channelStrip?.(nameField) ?? <>
       <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
         <TrackChannelControls
           key={track.track_id}
@@ -444,6 +448,7 @@ export interface ContextInspectorProps {
   selection: InspectorSelection;
   trackColor?: string;
   recording?: InspectorRecording;
+  channelStrip?: (name: ReactNode) => ReactNode;
   outputLabel?: string;
   sampleRate: number;
   /** Project meter map, so clip positions read in bars and beats. */
@@ -474,7 +479,7 @@ export interface ContextInspectorProps {
  * Uses ONLY existing applyBatch / facade command paths.
  */
 export function ContextInspector({
-  selection, trackColor, recording,
+  selection, trackColor, recording, channelStrip,
   outputLabel,
   sampleRate,
   meterSegments,
@@ -493,6 +498,7 @@ export function ContextInspector({
         clip={selection.kind === "clip" ? selection.clip : undefined}
         trackColor={trackColor}
         recording={recording}
+        channelStrip={channelStrip}
         outputLabel={outputLabel}
         sampleRate={sampleRate}
         meterSegments={meterSegments}
