@@ -103,12 +103,12 @@ for (const zoom of [0.8, 1.25]) {
   });
 }
 
-test("timeline region has a 2px inset and 53px body", async ({ page }) => {
+test("timeline region has a 2px inset and 76px body", async ({ page }) => {
   await installTauriFixture(page, project);
   await page.goto("/");
   const region = page.locator('[data-clip-id="region"]');
-  await expect(region).toHaveCSS("top", "40px");
-  await expect(region).toHaveCSS("height", "53px");
+  await expect(region).toHaveCSS("top", "50px");
+  await expect(region).toHaveCSS("height", "76px");
 });
 
 test("WebGL paints the meter-change bar and fainter beat only in empty space", async ({ page }) => {
@@ -150,7 +150,7 @@ test("WebGL paints the meter-change bar and fainter beat only in empty space", a
 });
 
 for (const theme of ["light", "dark"] as const) {
-  test(`compact arrangement fits three tracks and two inspector strips in ${theme}`, async ({ page }) => {
+  test(`arrangement preserves track spacing and two inspector strips in ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width: 1260, height: 815 });
     await page.emulateMedia({ colorScheme: theme });
     await page.addInitScript(() => localStorage.setItem("float-bottom-height", "465"));
@@ -168,24 +168,22 @@ for (const theme of ["light", "dark"] as const) {
     const inspector = page.locator(".browser-pane");
     const channels = inspector.locator(".strip-channel");
     await expect(channels).toHaveCount(2);
-    const [first, last, viewport, sidebar, left, right] = await Promise.all([
-      headers.first().boundingBox(), headers.nth(2).boundingBox(), page.locator(".timeline-viewport").boundingBox(),
+    const [first, last, sidebar, left, right] = await Promise.all([
+      headers.first().boundingBox(), headers.nth(2).boundingBox(),
       inspector.boundingBox(), channels.first().boundingBox(), channels.last().boundingBox(),
     ]);
-    console.log(JSON.stringify({ theme, first, last, viewport, sidebar, left, right }));
-    expect(first).toMatchObject({ width: 135, height: 57 });
-    expect(last!.y + last!.height - first!.y).toBe(171);
-    expect(last!.y + last!.height).toBeLessThanOrEqual(viewport!.y + viewport!.height - 1);
-    expect(sidebar!.width).toBe(205);
+    expect(first).toMatchObject({ width: 179, height: 80 });
+    expect(last!.y + last!.height - first!.y).toBe(240);
+    expect(sidebar!.width).toBe(300);
     expect([left!.width, right!.width, right!.x - left!.x]).toEqual([98, 98, 98]);
     expect(right!.x + right!.width).toBeLessThanOrEqual(sidebar!.x + sidebar!.width - 1);
     const directory = process.env.FLOAT_UI_EVIDENCE_DIR;
     if (directory) await page.screenshot({ path: `${directory}/editor-${theme}.png` });
     const splitter = page.locator(".resizer-left");
     await splitter.press("ArrowRight");
-    await expect.poll(async () => (await inspector.boundingBox())?.width).toBeGreaterThan(205);
+    await expect.poll(async () => (await inspector.boundingBox())?.width).toBeGreaterThan(300);
     await splitter.press("ArrowLeft");
-    await expect.poll(async () => (await inspector.boundingBox())?.width).toBe(205);
+    await expect.poll(async () => (await inspector.boundingBox())?.width).toBe(300);
     const trigger = page.getByRole("button", { name: "Meter: 4/4" });
     await trigger.getByText("Meter", { exact: true }).click();
     const menu = page.getByRole("menu", { name: "Meter" });

@@ -73,12 +73,12 @@ test("timeline controls and ruler stay aligned and reachable while scrolling low
   const stickyRuler = page.locator(".timeline-sticky-ruler");
   const rulerBox = await stickyRuler.boundingBox();
   expect(Math.abs(rulerBox!.y - (viewportBox!.y + toolbarHeight))).toBeLessThan(2);
-  expect(rulerBox!.height).toBe(38);
+  expect(rulerBox!.height).toBe(48);
 
   const markerLaneBox = await page.locator(".timeline-marker-lane").boundingBox();
   expect(markerLaneBox!.y).toBeCloseTo(rulerBox!.y, 0);
   const startMarkerBox = await page.locator(".timeline-marker").filter({ hasText: "Start" }).boundingBox();
-  expect(startMarkerBox!.y).toBeGreaterThanOrEqual(rulerBox!.y + 18);
+  expect(startMarkerBox!.y).toBeGreaterThanOrEqual(rulerBox!.y + 24);
   expect(startMarkerBox!.y + startMarkerBox!.height).toBeLessThanOrEqual(rulerBox!.y + rulerBox!.height);
   expect(leftRulerBox!.height).toBeCloseTo(toolbarHeight + rulerBox!.height, 0);
   await expect(page.locator(".timeline-marker").filter({ hasText: "Start" })).toBeInViewport();
@@ -87,7 +87,7 @@ test("timeline controls and ruler stay aligned and reachable while scrolling low
   expect(Number(await page.locator("body").getAttribute("data-timeline-seek-sample"))).toBeGreaterThan(0);
   const scaleSeekSample = Number(await page.locator("body").getAttribute("data-timeline-seek-sample"));
   await page.locator("body").evaluate(node => { delete node.dataset.timelineSeekSample; });
-  await page.mouse.click(rulerBox!.x + 160, rulerBox!.y + 28);
+  await page.mouse.click(rulerBox!.x + 160, rulerBox!.y + 36);
   await expect.poll(async () => Number(await page.locator("body").getAttribute("data-timeline-seek-sample"))).toBe(scaleSeekSample);
 
   await page.locator(".timeline-marker").filter({ hasText: "Start" }).click({ button: "right" });

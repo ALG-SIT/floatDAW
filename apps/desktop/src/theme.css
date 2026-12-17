@@ -278,6 +278,7 @@
 .ci-abstract-controls { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px 4px; }
 .ci-mode-row, .ci-technical-map { grid-column: 1 / -1; }
 .effect-params { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px,1fr)); gap: 12px 8px; }
+.arrangement-grid { grid-template-columns: 180px minmax(0,1fr); }
 .track-header-title { flex-basis: 18px; min-height: 18px; }
 .track-header-controls { grid-template-columns: 80px repeat(4,18px); grid-template-rows: 26px 18px; gap: 2px; flex: 0 0 46px; min-height: 46px; }
 .track-mix-knobs { grid-column: 1; grid-row: 1 / 3; display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; }
