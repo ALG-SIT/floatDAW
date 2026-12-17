@@ -145,6 +145,7 @@ export function TrackSends(props: TrackSendsProps) {
     onUpdateSendRoute,
   } = props;
   const { t } = useI18n();
+  const [expandedPorts, setExpandedPorts] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
@@ -317,7 +318,7 @@ export function TrackSends(props: TrackSendsProps) {
           </div>
         </div>, document.body,
       )}
-      {!props.onlyRoute && (!isMixer || trackSends.length > 0 || layoutsLoading || layoutsError) && <div className="sends-header">
+      {!props.onlyRoute && <div className="sends-header">
         {isMixer ? (
           <span className="sends-title">{t("track.sends")}</span>
         ) : (
@@ -339,6 +340,48 @@ export function TrackSends(props: TrackSendsProps) {
             !
           </button>
         )}
+        <div className="add-send-wrapper">
+          {!isMixer && onCreateBusSend && <button type="button" className="send-create-bus" disabled={busy}
+            onClick={() => void perform(() => onCreateBusSend(track.track_id))}>{t("send.createBus")}</button>}
+          {isMixer ? <button type="button" className="send-menu-add" disabled={busy} aria-haspopup="dialog"
+            aria-label={t("track.addSend")} title={t("track.addSend")} onClick={event => {
+              const bounds = event.currentTarget.getBoundingClientRect();
+              setMenu({ label: t("track.addSend"), x: bounds.left, y: bounds.bottom });
+            }}>＋</button> : <label className="send-add-picker"><Icon name="plus" /><select
+            disabled={busy}
+            className="add-send-select"
+            onClick={(e) => e.stopPropagation()}
+            onChange={handleAddSendChange}
+            defaultValue=""
+            aria-label={t("track.addSend")}
+          >
+            <option value="">{t("track.addSend")}</option>
+            {availableBuses.length > 0 && (
+              <optgroup label={t("send.buses")}>
+                {availableBuses.map((bus) => (
+                  <option key={bus.track_id} value={bus.track_id} disabled={trackSends.some(send => send.destination === bus.track_id)}>
+                    {bus.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {availablePluginInputs.length > 0 && (
+              <optgroup label={t("send.pluginInputs")}>
+                {availablePluginInputs.map((item) => (
+                  <option
+                    key={`plugin:${item.track_id}:${item.instance}:${item.bus.index}`}
+                    value={`plugin:${item.track_id}:${item.instance}:${item.bus.index}`}
+                    disabled={trackSends.some(send => send.destination === item.track_id) || !item.bus.active || ![1, 2].includes(item.bus.channels)}
+                  >
+                    {item.track_name} &gt; {item.plugin_name}: {item.bus.name}
+                    {item.bus.sidechain ? ` [${t("send.sidechain")}]` : ""} (
+                    {formatBusChannels(item.bus.channels, t)})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select></label>}
+        </div>
       </div>}
 
       <div className={listClass}>
@@ -426,15 +469,20 @@ export function TrackSends(props: TrackSendsProps) {
           const hasSourceDropdown = sourceOutputs.length > 0 || Boolean(send.source_output);
           const hasDestDropdown = destTrackInputs.length > 0 || Boolean(send.destination_input);
 
+          const canEditPorts = onUpdateSendRoute && (hasSourceDropdown || hasDestDropdown);
+          const portsOpen = props.onlyRoute != null || expandedPorts === key;
           return (
             <div
               key={key}
               className={`device-send-item${isRouteUnavailable ? " is-unavailable" : ""}`}
             >
               <div className="send-item-header">
-                <span className="send-dest-name" title={destLabel}>
-                  {destLabel}
-                </span>
+                {canEditPorts && !props.onlyRoute ? (
+                  <button type="button" className="send-dest-name" title={destLabel}
+                    aria-expanded={portsOpen} onClick={() => setExpandedPorts(portsOpen ? null : key)}>
+                    {destTrackName}
+                  </button>
+                ) : <span className="send-dest-name" title={destLabel}>{destLabel}</span>}
                 {isRouteUnavailable && (
                   <span
                     className="send-unavailable-badge"
@@ -445,23 +493,26 @@ export function TrackSends(props: TrackSendsProps) {
                 )}
               </div>
 
-              {onUpdateSendRoute && availableBuses.length > 0 && <select className="send-bus-route"
-                disabled={busy} aria-label={t("cmd.updateSendRoute")} value={send.destination}
-                onChange={event => {
-                  const destination = event.currentTarget.value;
-                  if (destination !== send.destination) void perform(() => onUpdateSendRoute(send, undefined, null, destination));
-                }}>
-                {destTrack?.kind !== "bus" && <option value={send.destination}>{destLabel}</option>}
-                {availableBuses.map(bus => <option key={bus.track_id} value={bus.track_id}
-                  disabled={bus.track_id !== send.destination && !!sendCreationError(send.source, bus.track_id, tracks, sends, null, send.source_output, layouts)}>
-                  {bus.name}
-                </option>)}
-              </select>}
+              {onUpdateSendRoute && availableBuses.length > 0 && <label className="send-change-picker">
+                {!props.onlyRoute && <Icon name="chevronDown" />}
+                <select className="send-bus-route" title={t("cmd.updateSendRoute")}
+                  disabled={busy} aria-label={t("cmd.updateSendRoute")} value={send.destination}
+                  onChange={event => {
+                    const destination = event.currentTarget.value;
+                    if (destination !== send.destination) void perform(() => onUpdateSendRoute(send, undefined, null, destination));
+                  }}>
+                  {destTrack?.kind !== "bus" && <option value={send.destination}>{destLabel}</option>}
+                  {availableBuses.map(bus => <option key={bus.track_id} value={bus.track_id}
+                    disabled={bus.track_id !== send.destination && !!sendCreationError(send.source, bus.track_id, tracks, sends, null, send.source_output, layouts)}>
+                    {bus.name}
+                  </option>)}
+                </select>
+              </label>}
               {/* Multibus port selectors when endpoints are configurable */}
-              {(hasSourceDropdown || hasDestDropdown) && (
-                <div className="send-multibus-selectors">
+              {canEditPorts && (
+                <div className="send-multibus-selectors" hidden={!portsOpen}>
                   {/* Source Output Selector */}
-                  {hasSourceDropdown && onUpdateSendRoute && (
+                  {hasSourceDropdown && (
                     <div className="send-port-field">
                       <label className="send-port-label">{t("send.sourceOutput")}:</label>
                       <select
@@ -511,7 +562,7 @@ export function TrackSends(props: TrackSendsProps) {
                   )}
 
                   {/* Destination Input Selector */}
-                  {hasDestDropdown && onUpdateSendRoute && (
+                  {hasDestDropdown && (
                     <div className="send-port-field">
                       <label className="send-port-label">{t("send.destinationInput")}:</label>
                       <select
@@ -568,6 +619,7 @@ export function TrackSends(props: TrackSendsProps) {
               <div className="send-controls">
                 {!props.onlyRoute && <Knob
                   disabled={busy}
+                  format={value => `${Number(value.toFixed(2))} dB`}
                   value={gainValue}
                   min={-60}
                   max={6}
@@ -607,13 +659,14 @@ export function TrackSends(props: TrackSendsProps) {
                   disabled={busy}
                   className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
                   aria-label={t("send.enableToggle")}
+                  title={send.enabled ? t("send.stateOn") : t("send.stateOff")}
                   aria-pressed={send.enabled}
                   onClick={(e) => {
                     e.stopPropagation();
                     void perform(() => onToggleEnabled(send));
                   }}
                 >
-                  {send.enabled ? t("send.stateOn") : t("send.stateOff")}
+                  {props.onlyRoute ? (send.enabled ? t("send.stateOn") : t("send.stateOff")) : <Icon name="power" />}
                 </button>
                 <button
                   type="button"
@@ -634,48 +687,6 @@ export function TrackSends(props: TrackSendsProps) {
         })}
       </div>
 
-      {!props.onlyRoute && <div className="add-send-wrapper">
-        {!isMixer && onCreateBusSend && <button type="button" className="send-create-bus" disabled={busy}
-          onClick={() => void perform(() => onCreateBusSend(track.track_id))}>{t("send.createBus")}</button>}
-        {isMixer ? <button type="button" className="send-menu-add" disabled={busy} aria-haspopup="dialog"
-          aria-label={t("track.addSend")} title={t("track.addSend")} onClick={event => {
-            const bounds = event.currentTarget.getBoundingClientRect();
-            setMenu({ label: t("track.addSend"), x: bounds.left, y: bounds.bottom });
-          }}>＋</button> : <select
-          disabled={busy}
-          className="add-send-select"
-          onClick={(e) => e.stopPropagation()}
-          onChange={handleAddSendChange}
-          defaultValue=""
-          aria-label={t("track.addSend")}
-        >
-          <option value="">{t("track.addSend")}</option>
-          {availableBuses.length > 0 && (
-            <optgroup label={t("send.buses")}>
-              {availableBuses.map((bus) => (
-                <option key={bus.track_id} value={bus.track_id}>
-                  {bus.name}
-                </option>
-              ))}
-            </optgroup>
-          )}
-          {availablePluginInputs.length > 0 && (
-            <optgroup label={t("send.pluginInputs")}>
-              {availablePluginInputs.map((item) => (
-                <option
-                  key={`plugin:${item.track_id}:${item.instance}:${item.bus.index}`}
-                  value={`plugin:${item.track_id}:${item.instance}:${item.bus.index}`}
-                            disabled={!item.bus.active || ![1, 2].includes(item.bus.channels)}
-                >
-                  {item.track_name} &gt; {item.plugin_name}: {item.bus.name}
-                  {item.bus.sidechain ? ` [${t("send.sidechain")}]` : ""} (
-                  {formatBusChannels(item.bus.channels, t)})
-                </option>
-              ))}
-            </optgroup>
-          )}
-        </select>}
-      </div>}
       {error && <p className="send-action-error" role="alert">{error}</p>}
     </div>
   );

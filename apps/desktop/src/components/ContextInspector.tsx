@@ -52,7 +52,6 @@ interface TrackPanelProps {
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   pluginActions?: InspectorPluginActions;
   routingControls?: ReactNode;
-  pluginBrowser?: ReactNode;
   instrumentControls?: ReactNode;
   mixActions?: InspectorMixActions;
 }
@@ -85,7 +84,7 @@ export interface InspectorPluginActions {
   onToggleEnabled: (effect: EffectInstance) => void;
   onRemove: (effect: EffectInstance) => void;
   onReorder: (reordered: EffectInstance[], moved: EffectInstance) => void;
-  onAddEffect: (trackId: string) => void;
+  renderInsertPicker: (effect: EffectInstance | null, dismiss: () => void) => ReactNode;
 }
 
 const tabs = [
@@ -133,7 +132,6 @@ function TrackPanel({
   onApplyBatch,
   pluginActions,
   routingControls,
-  pluginBrowser,
   instrumentControls,
   mixActions,
 }: TrackPanelProps) {
@@ -250,7 +248,7 @@ function TrackPanel({
     ? track.effects.find(effect => pluginActions.isInstrument(effect))
     : undefined;
   const output = outputLabel ?? (track.kind === "master" ? t("send.stereo") : t("track.kindMaster"));
-  const nameField = (
+  const nameField = (surface: "header" | "strip") => (
     <input
       className="ci-track-name-input"
       aria-label={t("cmd.renameTrackNamed", { track: track.name })}
@@ -259,6 +257,7 @@ function TrackPanel({
       onChange={(event) => { nameDraftRef.current = event.target.value; setNameDraft(event.target.value); }}
       onBlur={() => void commitTrackName()}
       onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
         if (event.key === "Enter") {
           event.preventDefault();
           event.stopPropagation();
@@ -274,26 +273,27 @@ function TrackPanel({
         }
       }}
       title={track.name}
-      data-testid="ci-track-name"
+      data-testid={surface === "header" ? "ci-track-name" : "ci-strip-track-name"}
     />
   );
   const metadata = [t(kindLabel[track.kind]), instrument && pluginActions?.getDisplayName(instrument)].filter(Boolean).join(" · ") + ` → ${output}`;
   return (
     <section className="ci-panel ci-track-panel" data-testid="ci-track-panel">
-      {clip && <ClipSummary clip={clip} sampleRate={sampleRate} meterSegments={meterSegments} />}
-      {(!channelStrip || activeTab !== "channel") && <header className="ci-track-header">
+      <header className="ci-track-header">
         <span className="ci-track-color" style={{ backgroundColor: trackColor }} aria-hidden="true" />
         <div className="ci-track-identity">
-          {nameField}
+          {nameField("header")}
           <small data-testid="ci-track-output" title={metadata}>{metadata}</small>
         </div>
-      </header>}
+      </header>
 
       <div className="ci-tabs" role="tablist" aria-label={t("context.tabInspector")}>
-        {availableTabs.map(([tab, label], index) => <button type="button" key={tab} role="tab"
+        {tabs.map(([tab, label]) => <button type="button" key={tab} role="tab"
           id={`${id}-${tab}`} aria-controls={`${id}-panel-${tab}`} aria-selected={activeTab === tab}
+          disabled={tab === "sends" && routingControls == null}
           tabIndex={activeTab === tab ? 0 : -1} onClick={() => selectTab(tab)}
           onKeyDown={event => {
+            const index = availableTabs.findIndex(([available]) => available === tab);
             const last = availableTabs.length - 1;
             const next = event.key === "ArrowRight" ? (index + 1) % availableTabs.length
               : event.key === "ArrowLeft" ? (index + last) % availableTabs.length
@@ -306,10 +306,11 @@ function TrackPanel({
             document.getElementById(`${id}-${nextTab}`)?.focus();
           }}>{t(label)}</button>)}
       </div>
-      {availableTabs.map(([tab]) => <div key={tab} className={`ci-tab-panel ci-tab-panel-${tab}`} role="tabpanel"
+      {clip && <ClipSummary clip={clip} sampleRate={sampleRate} meterSegments={meterSegments} />}
+      {tabs.map(([tab]) => <div key={tab} className={`ci-tab-panel ci-tab-panel-${tab}`} role="tabpanel"
         id={`${id}-panel-${tab}`} aria-labelledby={`${id}-${tab}`} hidden={activeTab !== tab}
         tabIndex={tab === "io" && !recording?.armed ? 0 : undefined}>
-        {activeTab === tab && (tab === "channel" ? channelStrip?.(nameField) ?? <>
+        {activeTab === tab && (tab === "channel" ? channelStrip?.(nameField("strip")) ?? <>
       <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
         <TrackChannelControls
           key={track.track_id}
@@ -372,11 +373,7 @@ function TrackPanel({
             onToggleEnabled={pluginActions.onToggleEnabled}
             onRemove={pluginActions.onRemove}
             onReorder={pluginActions.onReorder}
-            addControls={
-              <button type="button" className="ci-add-effect plugin-insert-add" aria-label={t("device.addEffect")} title={t("device.addEffect")} disabled={busy} onClick={() => pluginActions.onAddEffect(track.track_id)}>
-                +
-              </button>
-            }
+            renderInsertPicker={pluginActions.renderInsertPicker}
             busy={busy}
           />
         ) : (
@@ -389,7 +386,6 @@ function TrackPanel({
             ))}
           </ul>
         )}
-        {pluginBrowser}
       </section>
 
         ) : tab === "sends" ? <div className="ci-routing-controls" data-testid="ci-track-routing">{routingControls}</div> : <>
@@ -463,8 +459,6 @@ export interface ContextInspectorProps {
   pluginActions?: InspectorPluginActions;
   /** Existing route controls projected by the app shell. */
   routingControls?: ReactNode;
-  /** Inline effect catalog picker targeted to the selected track. */
-  pluginBrowser?: ReactNode;
   instrumentControls?: ReactNode;
   /** Existing track mix previews/commits for consistent realtime feedback. */
   mixActions?: InspectorMixActions;
@@ -487,7 +481,6 @@ export function ContextInspector({
   onApplyBatch,
   pluginActions,
   routingControls,
-  pluginBrowser,
   instrumentControls,
   mixActions,
 }: ContextInspectorProps) {
@@ -506,7 +499,6 @@ export function ContextInspector({
         onApplyBatch={onApplyBatch}
         pluginActions={pluginActions}
         routingControls={routingControls}
-        pluginBrowser={pluginBrowser}
         instrumentControls={instrumentControls}
         mixActions={mixActions}
       />

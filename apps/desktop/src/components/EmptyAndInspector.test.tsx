@@ -195,7 +195,7 @@ describe("ContextInspector – track selection state", () => {
         onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
         routingControls={<div data-testid="test-sends">Sends</div>}
         pluginActions={{ openingEditorId: null, getDisplayName: effect => effect.plugin_id.id, isInstrument: () => false,
-          onOpenEditor: () => {}, onToggleEnabled: () => {}, onRemove: () => {}, onReorder: () => {}, onAddEffect: () => {} }} />,
+          onOpenEditor: () => {}, onToggleEnabled: () => {}, onRemove: () => {}, onReorder: () => {}, renderInsertPicker: () => {} }} />,
     );
     expect(html.indexOf('data-testid="ci-track-name"')).toBeLessThan(html.indexOf('role="tablist"'));
     expect(html).toContain("Master");
@@ -425,11 +425,11 @@ describe("ContextInspector – track selection state", () => {
     const onToggleEnabled = vi.fn();
     const onRemove = vi.fn();
     const onReorder = vi.fn();
-    const onAddEffect = vi.fn();
+    const renderInsertPicker = vi.fn(() => null);
     await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects }) }}
       sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
       pluginActions={{ openingEditorId: null, getDisplayName: (effect) => effect.plugin_id.id, isInstrument: () => false,
-        onOpenEditor, onToggleEnabled, onRemove, onReorder, onAddEffect }} />));
+        onOpenEditor, onToggleEnabled, onRemove, onReorder, renderInsertPicker }} />));
     await openInserts(container);
     await act(async () => {
       container.querySelector<HTMLButtonElement>(".device-power")!.click();
@@ -444,7 +444,7 @@ describe("ContextInspector – track selection state", () => {
     expect(onOpenEditor).toHaveBeenCalledOnce();
     expect(onReorder).toHaveBeenCalledOnce();
     expect(onRemove).toHaveBeenCalledOnce();
-    expect(onAddEffect).toHaveBeenCalledWith("track-1");
+    expect(renderInsertPicker).toHaveBeenCalledWith(null, expect.any(Function));
     await act(async () => root.unmount());
     container.remove();
   });
@@ -454,20 +454,20 @@ describe("ContextInspector – track selection state", () => {
     const root = createRoot(container);
     const effect = { id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq",
       params: {}, state_ref: null, latency_samples: 0, enabled: true };
-    const onAddEffect = vi.fn();
+    const renderInsertPicker = vi.fn(() => null);
     const onOpenEditor = vi.fn();
     const onToggleEnabled = vi.fn();
     const onRemove = vi.fn();
     const onReorder = vi.fn();
     const pluginActions = { openingEditorId: null, getDisplayName: (item: EffectInstance) => item.plugin_id.id,
-      isInstrument: () => false, onOpenEditor, onToggleEnabled, onRemove, onReorder, onAddEffect };
+      isInstrument: () => false, onOpenEditor, onToggleEnabled, onRemove, onReorder, renderInsertPicker };
     await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ kind: "master", effects: [effect] }) }}
       sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
       pluginActions={pluginActions} />));
     await openInserts(container);
     expect(container.querySelector(".ci-add-effect")).not.toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(".ci-add-effect")!.click());
-    expect(onAddEffect).toHaveBeenCalledWith("track-1");
+    expect(renderInsertPicker).toHaveBeenCalledWith(null, expect.any(Function));
     await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ kind: "master", effects: [effect] }) }}
       sampleRate={48000} busy onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
       pluginActions={pluginActions} />));
@@ -537,7 +537,7 @@ describe("ContextInspector – clip selection state", () => {
     expect(html).toContain("ci-track-panel");
     expect(html).toContain("track-channel-controls-inspector");
     expect(html).toContain("Drums");
-    expect(html.indexOf('data-testid="ci-clip-summary"')).toBeLessThan(html.indexOf('data-testid="ci-track-name"'));
+    expect(html.indexOf('role="tablist"')).toBeLessThan(html.indexOf('data-testid="ci-clip-summary"'));
     expect(html).toContain("0:01.0");
     expect(html).toContain("0:02.0");
     expect(html).not.toContain("-3.0 dB");

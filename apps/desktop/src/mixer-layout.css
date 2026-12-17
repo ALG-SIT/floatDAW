@@ -7,6 +7,7 @@
  */
 :is(.dock-content, .inspector-strips) > .strip-bank {
   --strip-w: 98px;
+  --strip-send-h: 54px;
   --fader-h: 259px; /* readout 21 + gap 20 + travel 202 + thumb clearance 16 */
   --strip-inset: 4px;
   --strip-header-h: 31px;
@@ -31,7 +32,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   --strip-buttons-h: 44px;
-  grid-template-rows: var(--strip-header-h) 101px 90px 20px 45px var(--fader-h) var(--strip-buttons-h);
+  grid-template-rows: var(--strip-header-h) 101px var(--strip-send-h) 20px 45px var(--fader-h) var(--strip-buttons-h);
   column-gap: 0;
   row-gap: 2px;
   align-items: stretch;
@@ -216,11 +217,11 @@
 
 /* Send/routing details occupy the same fixed row on every strip. */
 .strip-bank .mixer-routing {
-  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: auto; max-height: 100px; min-height: 0;
+  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: var(--strip-send-h); min-height: 0;
   overflow-x: hidden; overflow-y: auto; font-size: var(--font-xs); box-sizing: border-box;
 }
 .strip-bank .master-detail-dock {
-  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: 90px; max-height: 90px; min-height: 0;
+  grid-column: 1; grid-row: 3; width: 100%; min-width: 0; height: var(--strip-send-h); min-height: 0;
   overflow-x: hidden; overflow-y: auto; font-size: var(--font-2xs); box-sizing: border-box;
 }
 .strip-bank .master-detail-dock > summary { display: block; padding: 3px 4px; color: var(--text-secondary); cursor: pointer; }
@@ -287,12 +288,14 @@
 .strip-bank .plugin-insert-group + .plugin-insert-group { margin: 0; padding: 0; border: 0; }
 .strip-bank .strip-channel .effect-insert-group { flex: none; }
 :is(.dock-content, .inspector-strips) .strip-bank .strip-channel .effect-insert-group .inserts-list {
-  flex: none; height: 67px; gap: 2px; padding: 0; margin: 0; scrollbar-width: thin;
+  /* Keep the frame on the scrollport, not on the remaining empty slot. */
+  flex: none; box-sizing: border-box; height: 67px; gap: 1px; padding: 1px 2px; margin: 0; scrollbar-width: thin;
+  background: var(--surface-0); border-radius: var(--radius-xs); box-shadow: inset 0 0 0 1px var(--line);
 }
 .strip-bank .inserts-list .effect-add { flex: 1 0 21px; display: flex; }
 .strip-bank .effect-add > .inserts-add-btn {
-  display: block; flex: 1; width: 100%; height: auto; min-height: 21px; padding: 0; border: 1px solid var(--line);
-  border-radius: var(--radius-xs); background: var(--surface-0); color: var(--text-secondary);
+  display: block; flex: 1; width: 100%; height: auto; min-height: 21px; padding: 0; border: 0;
+  background: transparent; color: var(--text-secondary);
 }
 .strip-bank .effect-add > .inserts-add-btn > span { opacity: 0; pointer-events: none; font-size: var(--font-2xs); }
 .strip-bank .effect-add > .inserts-add-btn:is(:hover, :focus-visible) > span { opacity: 1; }
@@ -314,7 +317,7 @@
 .strip-bank .strip-input select { flex: 1; text-overflow: ellipsis; }
 .strip-bank .mixer-output-row > span { display: none; }
 .strip-bank .mixer-output-row { justify-content: center; }
-.strip-bank .mixer-sends { max-height: 90px; }
+.strip-bank .mixer-sends { height: var(--strip-send-h); }
 .plugin-catalog-browser .plugin-browser-group details { display: block; min-width: 0; }
 .plugin-catalog-browser .plugin-browser-group summary { cursor: pointer; padding: 5px 4px; color: var(--text-primary); font-size: var(--font-xs); }
 .plugin-catalog-browser .plugin-browser-group summary:hover { background: var(--surface-2); }

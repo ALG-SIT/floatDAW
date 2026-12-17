@@ -4323,6 +4323,15 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const detailVisible = bottomOpen && activeBottomTab !== null;
   const recording = ui.project.recording;
   const inputLocked = ui.busy || recording.recording || recordingTakePending || isCaptureActive;
+  const replaceInsertPlugin = (track: TrackDetail, effect: TrackDetail["effects"][number], plugin: PluginCatalogEntry) => {
+    if (ui.busy || !ui.project || !plugin.enabled || !plugin.available) return;
+    const index = track.effects.findIndex(item => item.id === effect.id);
+    if (index < 0) return;
+    const insert = makeInsertPluginCommand(track.track_id, plugin.id, crypto.randomUUID(), index, plugin.name, t);
+    const remove = makeRemoveEffectsCommand(track.track_id, [effect.id], insert.label);
+    void applyBatch({ label: insert.label, commands: [...remove.commands, ...insert.commands] }, "ui", undefined, ui.project.revision);
+  };
+
   const renderStrip = (track: TrackDetail, surface: "mixer" | "inspector", nameField?: React.ReactNode) => {
     const stripId = `${surface}:${track.track_id}`;
     const armed = recording.armed_track === track.track_id;
@@ -4352,14 +4361,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           track={track}
           input={track.kind === "audio" ? <StripAudioInput track={track} recording={recording} devices={inputDevices}
             disabled={inputLocked} onChange={(source, channels) => void run(() => armTrack(track, source, channels), false)} /> : undefined}
-          onReplace={(effect, plugin) => {
-            if (ui.busy || !ui.project || !plugin.enabled || !plugin.available) return;
-            const index = track.effects.findIndex(item => item.id === effect.id);
-            if (index < 0) return;
-            const insert = makeInsertPluginCommand(track.track_id, plugin.id, crypto.randomUUID(), index, plugin.name, t);
-            const remove = makeRemoveEffectsCommand(track.track_id, [effect.id], insert.label);
-            void applyBatch({ label: insert.label, commands: [...remove.commands, ...insert.commands] }, "ui", undefined, ui.project.revision);
-          }}
+          onReplace={(effect, plugin) => replaceInsertPlugin(track, effect, plugin)}
           busy={ui.busy}
           getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
           openingPluginEditorId={openingPluginEditorId}
@@ -4717,7 +4719,30 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               onRemove: effect => void applyBatch(makeRemoveEffectsCommand(selectedTrack.track_id,
                 [effect.id], t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })), "ui", undefined, ui.project?.revision),
               onReorder: (reordered, moved) => void applyBatch(makeReorderEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })), "ui", undefined, ui.project?.revision),
-              onAddEffect: () => setEffectBrowser({ surface: "inspector", trackId: selectedTrack.track_id }),
+              renderInsertPicker: (effect, dismiss) => {
+                const instrument = effect !== null && isInstrumentEffect(effect, pluginNames);
+                return <PluginCatalogBrowser
+                  ariaLabel={t(effect ? "mixer.replace" : "device.effectBrowser")}
+                  overlay disabled={ui.busy} catalog={pluginNames}
+                  builtinEntries={instrument ? builtinInstruments : builtinEffects}
+                  roles={instrument ? ["instrument"] : selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                  replacement={effect ? {
+                    name: getEffectDisplayName(effect, pluginNames, t),
+                    id: `${effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend}:${effect.plugin_id.id}`,
+                    remove: () => {
+                      dismiss();
+                      void applyBatch(makeRemoveEffectsCommand(selectedTrack.track_id, [effect.id],
+                        t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })), "ui", undefined, ui.project?.revision);
+                    },
+                  } : undefined}
+                  onDismiss={dismiss}
+                  onInsert={plugin => {
+                    dismiss();
+                    if (effect) replaceInsertPlugin(selectedTrack, effect, plugin);
+                    else handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id);
+                  }}
+                />;
+              },
             } : undefined}
             instrumentControls={selectedTrack?.kind === "midi" && selectedTrack.effects.every(effect => isEffectRoleKnown(effect, pluginNames)) && !selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? <InstrumentCatalogPicker
               trigger={<span aria-hidden="true">+I</span>}
@@ -4727,12 +4752,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               disabled={ui.busy}
               onOpen={() => setEffectBrowser(null)}
               onInsert={plugin => { if (!ui.busy) handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); }}
-            /> : undefined}
-            pluginBrowser={selectedTrack && effectBrowser?.surface === "inspector" && effectBrowser.trackId === selectedTrack.track_id ? <PluginCatalogBrowser
-              ariaLabel={t("device.effectBrowser")} builtinEntries={builtinEffects}
-              catalog={pluginNames} roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
-              onDismiss={() => setEffectBrowser(null)}
-              onInsert={plugin => { handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); setEffectBrowser(null); }}
             /> : undefined}
             routingControls={selectedTrack && selectedTrack.kind !== "master" ? <TrackSends
               track={selectedTrack} tracks={tracks} sends={ui.project?.sends || []} sendsDraft={sendsDraft}
