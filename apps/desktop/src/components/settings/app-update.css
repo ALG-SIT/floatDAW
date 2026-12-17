@@ -1,0 +1,21 @@
+.app-update-version {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.app-update-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.app-update-card :is(h3, p) { margin: 0; }
+.app-update-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+.app-update-card progress { inline-size: 100%; }
+.app-update-card .export-actions { margin-block: 0; }

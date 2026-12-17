@@ -1,6 +1,5 @@
-import { DeviceHeaderControls } from "./DeviceFrame";
 import { useI18n } from "../../i18n";
-import { SYNTH_DEFAULTS, SYNTH_PRESETS, SYNTH_WAVEFORMS } from "../SynthDevice";
+import { SYNTH_DEFAULTS, SYNTH_WAVEFORMS } from "../SynthDevice";
 import { DeviceKnob, DeviceScreen, useKeyGesture, useSvgDrag } from "./DeviceControls";
 import type { DeviceController, ParamValues } from "./useDeviceController";
 import {
@@ -224,14 +223,6 @@ export function SynthEditorDevice({ ctl }: { ctl: DeviceController }) {
             ))}
           </div>
         </div>
-        <DeviceHeaderControls><div className="synth-presets">
-          <span className="device-knob-label">{t("synth.presets")}</span>
-          {SYNTH_PRESETS.map((preset) => (
-            <button key={preset.id} type="button" onClick={() => void ctl.commit({ ...preset.values })}>
-              {t(`synth.preset.${preset.id}`)}
-            </button>
-          ))}
-        </div></DeviceHeaderControls>
       </div>
       <div className="device-stage synth-stage">
         <EnvelopeEditor ctl={ctl} />

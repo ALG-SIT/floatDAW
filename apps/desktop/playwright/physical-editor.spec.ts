@@ -36,7 +36,7 @@ for (const family of Object.keys(parameters) as (keyof typeof parameters)[]) {
       await page.goto("/?plugin-editor=physical-fixture");
       const device = page.getByTestId("builtin-device");
       await expect(device).toBeVisible();
-      await expect(device.locator("h1")).toContainText("Float ");
+      await expect(page.locator(".settings-bar")).toHaveAccessibleName(/^Float /);
       await expect(device.locator(".physical-caption")).toHaveText("モデル");
       await expect(device.locator(".physical-insight")).toBeVisible();
       await expect(device.getByRole("meter")).toHaveCount(1);

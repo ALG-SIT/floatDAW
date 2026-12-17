@@ -1,7 +1,8 @@
-import { AudioLines, Braces, Pencil, Puzzle, Repeat2, Search, Settings, Sparkles } from "lucide-react";
+import { AudioLines, Braces, Download, Pencil, Puzzle, Repeat2, Search, Settings, Sparkles } from "lucide-react";
 import { SettingsFilter, SettingsGroup, SettingsRow, matchesSettings } from "./settings/SettingsRow";
 import { DEFAULT_AI, type SetupTarget } from "../partnerProviders";
 import { AiPartnerSettingsPage } from "./settings/AiPartnerSettingsPage";
+import { AppUpdateSettings } from "./settings/AppUpdateSettings";
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
 import { invoke } from "@tauri-apps/api/core";
@@ -27,12 +28,13 @@ import type { LoopLibraryIndexStatus } from "./LoopLibrary";
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
 const NAV = [
-  { title: "hubS.app", tabs: ["general", "audio", "editing"] },
+  { title: "hubS.app", tabs: ["general", "audio", "editing", "update"] },
   { title: "hubS.assets", tabs: ["plugins", "library"] },
   { title: "hubS.ai", tabs: ["ai", "integrations"] },
 ] as const;
 const PAGES = {
   general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme", "hubS.themeHelp"], ["settings.terminology", "hubS.historyHelp"]], lead: "hubS.generalLead" },
+  update: { label: "appUpdate.tab", icon: Download, color: "#56738d", rows: [["appUpdate.check", "appUpdate.source"]], lead: undefined },
   audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput", "hubS.inputHelp"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"], ["settings.metronomeVolume"]], lead: "hubS.audioLead" },
   editing: { label: "settings.tabEditing", icon: Pencil, color: "#4779b8", rows: [["timeline.snap", "settings.editorSnapModeDescription"], ["timeline.follow", "settings.editorFollowPlayheadDescription"]], lead: "settings.editorPreferencesDescription" },
   plugins: { label: "settings.tabPlugins", icon: Puzzle, color: "#805db1", rows: [["plugins.scan"], ["plugins.vst3Paths", "plugins.clapPaths"]], lead: undefined },
@@ -43,7 +45,7 @@ const PAGES = {
 
 
 
-export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp";
+export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp" | "update";
 
 
 
@@ -291,6 +293,8 @@ export default function SettingsModal({
             </SettingsGroup>
           </div>
         )}
+
+        {tab === "update" && <AppUpdateSettings disabled={busy} />}
 
         {tab === "audio" && (
           <div className="settings-section" id="settings-audio-panel" role="tabpanel" aria-labelledby="settings-tab-audio">

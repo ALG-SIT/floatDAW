@@ -250,7 +250,7 @@ impl FrozenTransportIdentity {
             playing: transport.playing(),
             loop_start: transport.loop_start(),
             loop_end: transport.loop_end(),
-            loop_enabled: transport.loop_enabled(),
+            loop_enabled: transport.loop_enabled() && !transport.linear_audio(),
             recording: transport.recording(),
         }
     }
@@ -1628,6 +1628,7 @@ struct ActiveClick {
     buffer: Option<Arc<Vec<f32>>>,
     offset: usize,
     trigger_frame: usize,
+    gain: f32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1810,7 +1811,10 @@ impl RtProcessor {
             self.active_seek_epoch = seek_epoch;
         }
         self.last_loop_region = self.transport.loop_region_or(self.last_loop_region);
-        let (loop_enabled, loop_start, loop_end) = self.last_loop_region;
+        // Keep the configured cycle intact, including edits during capture. Only
+        // the effective render timeline is linear for a continuous audio take.
+        let (configured_loop, loop_start, loop_end) = self.last_loop_region;
+        let loop_enabled = configured_loop && !self.transport.linear_audio();
 
         // Take adoption ownership before reading the published graph, so a Service
         // publication cannot replace it between this read and the adoption below.
@@ -2232,7 +2236,7 @@ impl RtProcessor {
                         if check_sample >= s_start {
                             let trigger_frame = (check_sample - s_start) as usize;
 
-                            let buffer = if grid_line.is_bar() {
+                            let buffer = if grid_line.is_bar() || grid_line.is_group() {
                                 Arc::clone(&active.accent_click)
                             } else {
                                 Arc::clone(&active.normal_click)
@@ -2244,6 +2248,9 @@ impl RtProcessor {
                                 slot.buffer = Some(buffer);
                                 slot.offset = 0;
                                 slot.trigger_frame = trigger_frame;
+                                // Give within-bar group starts the accent timbre without
+                                // making them as strong as the downbeat.
+                                slot.gain = if grid_line.is_group() { 0.7 } else { 1.0 };
                             }
                         }
                         let Some(next_tick) = grid_line.position().get().checked_add(1) else {
@@ -2265,8 +2272,9 @@ impl RtProcessor {
                                 if click_offset * 2 < buf.len() {
                                     let l_val = buf[click_offset * 2];
                                     let r_val = buf[click_offset * 2 + 1];
-                                    chunk_output[f * 2] += l_val * volume;
-                                    chunk_output[f * 2 + 1] += r_val * volume;
+                                    let gain = slot.gain * volume;
+                                    chunk_output[f * 2] += l_val * gain;
+                                    chunk_output[f * 2 + 1] += r_val * gain;
                                     slot.offset += 1;
                                 } else {
                                     slot.buffer = None;

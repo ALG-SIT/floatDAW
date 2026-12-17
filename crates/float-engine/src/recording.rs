@@ -92,6 +92,15 @@ pub struct RecordingStatus {
     pub received_note: Option<u8>,
     /// Captured timeline frames used by the growing preview.
     pub preview_frames: u64,
+    /// Timeline origin of live audio after the count-in, absent for MIDI and stopped takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_start_sample: Option<u64>,
+    /// Frames per absolute peak; only the last bin may be incomplete.
+    #[serde(default)]
+    pub preview_bin_frames: u64,
+    /// Bounded, display-only envelope of frames drained to the audio writer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_peaks: Vec<f32>,
     /// Lost audio samples, or MIDI events for a MIDI take (legacy field name).
     pub dropped_samples: u64,
     /// MIDI messages dropped by the independent live monitor, separate from retained take data.
@@ -757,6 +766,15 @@ impl AudioRecordingWriter {
 
     /// Drains all currently available samples to disk on the Service thread.
     pub fn drain(&mut self) -> Result<usize, RecordingError> {
+        self.drain_with_observer(|_| {})
+    }
+
+    /// Observes each complete frame accepted by the WAV writer (including gap
+    /// silence) on the non-RT writer thread. The observer cannot edit the take.
+    pub fn drain_with_observer(
+        &mut self,
+        mut observe: impl FnMut(&[f32]),
+    ) -> Result<usize, RecordingError> {
         let mut count = 0;
         while let Ok(frame) = self.consumer.pop() {
             let writer_gap = frame.index.saturating_sub(self.next_frame);
@@ -833,6 +851,7 @@ impl AudioRecordingWriter {
                     })?;
                     count += 1;
                 }
+                observe(&[0.0; 2][..usize::from(self.channels)]);
                 self.next_frame += 1;
             }
             for sample in &frame.samples[..usize::from(self.channels)] {
@@ -845,6 +864,7 @@ impl AudioRecordingWriter {
                 })?;
                 count += 1;
             }
+            observe(&frame.samples[..usize::from(self.channels)]);
             self.next_frame = frame.index.saturating_add(1);
         }
         self.samples_written = self.samples_written.saturating_add(count as u64);

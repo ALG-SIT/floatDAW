@@ -490,6 +490,21 @@ describe("TrackSends", () => {
       gain: -9, enabled: false, pre_fader: true,
     };
 
+    it("changes just the destination of a send and disables duplicate destinations", async () => {
+      const other = { ...busTrack1, track_id: "other", name: "Other" };
+      const used = { ...busTrack1, track_id: "used", name: "Used" };
+      const onUpdateSendRoute = vi.fn();
+      await renderTrackSends({ tracks: [audioTrack1, busTrack1, other, used],
+        sends: [route, { ...route, destination: used.track_id }], onUpdateSendRoute });
+      const select = container.querySelector<HTMLSelectElement>(".send-bus-route")!;
+      expect(select.querySelector<HTMLOptionElement>('option[value="used"]')?.disabled).toBe(true);
+      await act(async () => {
+        select.value = other.track_id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onUpdateSendRoute).toHaveBeenCalledExactlyOnceWith(route, undefined, null, other.track_id);
+    });
+
     async function choose(value: string) {
       const select = container.querySelector<HTMLSelectElement>(".add-send-select")!;
       await act(async () => {
@@ -543,6 +558,21 @@ describe("TrackSends", () => {
       await choose(busTrack1.track_id);
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(onAddSend).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the send identity for power, numeric level and route actions", async () => {
+      const onToggleEnabled = vi.fn(), onCommitGain = vi.fn();
+      await renderTrackSends({ variant: "mixer", sends: [route], onToggleEnabled, onCommitGain });
+      await act(async () => container.querySelector<HTMLButtonElement>(".send-power")!.click());
+      expect(onToggleEnabled).toHaveBeenCalledWith(route);
+      const dial = container.querySelector<HTMLInputElement>(".mixer-send-row input[type=range]")!;
+      await act(async () => dial.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      const input = container.querySelector<HTMLInputElement>(".send-db-input")!;
+      input.value = "-12.3";
+      await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })));
+      expect(onCommitGain).toHaveBeenCalledExactlyOnceWith(route.source, route.destination, -12.3, false, true, undefined, undefined);
+      await act(async () => container.querySelector<HTMLButtonElement>(".send-path")!.click());
+      expect(document.querySelector(".send-dialog .send-pre-toggle")).not.toBeNull();
     });
 
     it("shows each send directly and opens its actions outside clipping ancestors", async () => {

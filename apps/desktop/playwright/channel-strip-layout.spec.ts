@@ -115,12 +115,12 @@ for (const theme of ["dark", "light"] as const) {
     const scrolled = await measure();
     for (const [index, after] of scrolled.cards.entries()) {
       const before = start.cards[index];
-      expect(after.w).toBe(140);
+      expect(after.w).toBe(98);
       expect(after.gapLeft).toBe(0);
       expect(after.gapRight).toBe(1);
       expect(after.headerY).toBeCloseTo(0, 0);
       expect(after.nameOffset).toBeCloseTo(3, 0);
-      expect(after.insertOffset).toBe(6);
+      expect(after.insertOffset).toBe(4);
       expect(before.gapAfterHeader).toBeGreaterThanOrEqual(0);
       expect(after.x - before.x).toBeCloseTo(-scrolled.x, 0);
     }
@@ -137,6 +137,7 @@ for (const theme of ["dark", "light"] as const) {
     await expect(header).toHaveCSS("border-top-color", color);
     await expect(card.locator(".fader-value")).toHaveText("0.0 dB");
     await expect(card.locator(".mixer-live-gain")).toHaveText("Live —");
+    await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await expect(card.locator(".peak-meter.vertical")).toBeInViewport();
     await strips.screenshot({ path: testInfo.outputPath(`mixer-${theme}-scrolled.png`) });
     const geometryPath = testInfo.outputPath("mixer-scroll-geometry.json");
@@ -229,13 +230,17 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
     const [faderBox, meterBox] = await Promise.all([fader.boundingBox(), meter.boundingBox()]);
     expect(faderBox).not.toBeNull();
     expect(meterBox).not.toBeNull();
-    // The compact layout reserves 90px for the entire fader row, including readout.
+    expect(faderBox!.height).toBeGreaterThanOrEqual(190);
     // Usability is checked below by scrolling and operating both travel endpoints.
     expect(Math.abs((faderBox!.y + faderBox!.height) - (meterBox!.y + meterBox!.height))).toBeLessThan(2);
   }
 
   const travel = firstStrip.locator(".fader-travel");
-  await travel.scrollIntoViewIfNeeded();
+  await travel.evaluate(el => {
+    const bank = el.closest(".mixer-strips")!;
+    const header = bank.querySelector(".strip-header")!;
+    bank.scrollTop += el.getBoundingClientRect().top - header.getBoundingClientRect().bottom - 1;
+  });
   const travelBox = (await travel.boundingBox())!;
   const containerBox = (await strips.boundingBox())!;
   expect((await firstStrip.locator(".strip-header").boundingBox())!.y).toBeCloseTo(containerBox.y, 0);
@@ -258,7 +263,7 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
   await expect(lastStrip.locator(".strip-name")).toHaveText("Master");
 });
 
-test("Inspector keeps identity above the tabs and separates the fader from its meter", async ({ page }) => {
+test("Inspector keeps identity above the inserts and separates the fader from its meter", async ({ page }) => {
   await installTauriFixture(page, { tracks: layoutTracks });
   await page.goto("/");
   await page.locator(".track-header-title").getByText("Six effects", { exact: true }).click();
@@ -267,13 +272,18 @@ test("Inspector keeps identity above the tabs and separates the fader from its m
   await expect(channel).toHaveAttribute("aria-selected", "true");
   const name = inspector.getByTestId("ci-track-name");
   await expect(name).toHaveValue("Six effects");
-  expect((await name.boundingBox())!.y).toBeLessThan((await channel.boundingBox())!.y);
-  const panBody = (await inspector.locator(".channel-pan .knob-body").boundingBox())!;
-  const pan = inspector.locator(".channel-pan input.knob");
+  const strip = inspector.locator(".inspector-strip").first();
+  expect((await name.boundingBox())!.y).toBeLessThan((await strip.locator(".channel-strip-inserts").boundingBox())!.y);
+  const fx = strip.locator(".effect-insert-group .inserts-list");
+  expect(await fx.evaluate(el => [el.clientHeight, el.scrollHeight > el.clientHeight])).toEqual([67, true]);
+  await fx.locator(".plugin-insert-add").scrollIntoViewIfNeeded();
+  expect(await fx.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  const panBody = (await strip.locator(".track-channel-controls-compact > .knob-control .knob-body").boundingBox())!;
+  const pan = strip.locator(".track-channel-controls-compact > .knob-control input.knob");
   const panHit = (await pan.boundingBox())!;
-  expect(panBody.width).toBe(56);
-  expect(panBody.height).toBe(56);
-  expect(panHit).toMatchObject({ x: panBody.x, y: panBody.y, width: 56, height: 56 });
+  expect(panBody.width).toBe(36);
+  expect(panBody.height).toBe(36);
+  expect(panHit).toMatchObject({ x: panBody.x, y: panBody.y, width: 36, height: 36 });
   const edge = { x: panBody.x + panBody.width - 2, y: panBody.y + panBody.height / 2 };
   expect(await pan.evaluate((input, { x, y }) => [
     document.elementFromPoint(x, y) === input,
@@ -284,24 +294,25 @@ test("Inspector keeps identity above the tabs and separates the fader from its m
   await page.mouse.move(edge.x, edge.y - 24);
   await expect(pan).toHaveAttribute("aria-valuetext", "R30");
   await page.mouse.up();
-  await expect(inspector.locator(".channel-pan-label")).toHaveText("Pan");
-  const channelButtons = await inspector.locator(".channel-buttons > button").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  await expect(strip.locator(".knob-value")).toBeVisible();
+  const channelButtons = await strip.locator(".channel-buttons > button").evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
   expect(channelButtons).toHaveLength(3);
   expect(new Set(channelButtons.map(box => box.y)).size).toBe(1);
   expect(channelButtons[0].x).toBeLessThan(channelButtons[1].x);
   expect(channelButtons[1].x).toBeLessThan(channelButtons[2].x);
-  const slider = inspector.locator(".fader-travel");
+  const slider = strip.locator(".fader-travel");
+  await slider.scrollIntoViewIfNeeded();
   const idleTravel = (await slider.boundingBox())!;
   await page.evaluate(async (id) => {
     // @ts-expect-error Vite root import in the actual browser.
     const meter = await import("/src/meteringStore.ts");
     meter.updateMetering({ tracks: { [id]: [0.5, 0.4] } });
   }, layoutTracks[2].track_id);
-  const peakMeter = inspector.locator(".peak-meter.vertical");
+  const peakMeter = strip.locator(".peak-meter.vertical");
   await expect(peakMeter).toBeVisible();
   expect(await slider.boundingBox()).toEqual(idleTravel);
-  expect(idleTravel.height).toBeGreaterThan(300);
-  const unityTick = (await inspector.locator(".fader-tick-unity").boundingBox())!;
+  expect(idleTravel.height).toBeGreaterThan(190);
+  const unityTick = (await strip.locator(".fader-tick-unity").boundingBox())!;
   for (const [y, value] of [
     [idleTravel.y - 10, "6"],
     [idleTravel.y + idleTravel.height + 10, "-90"],
@@ -393,7 +404,7 @@ test("Inspector fields and rows have open sides instead of individual boxes", as
   await expect.soft(inspector.locator('[data-testid="ci-io-output-section"]')).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
 });
 
-test("Mixer fader extends when the dock is resized taller than its short-dock baseline", async ({ page }) => {
+test("Mixer fader retains its full travel across dock resizes", async ({ page }) => {
   await installTauriFixture(page, { tracks: [layoutTracks[0]] });
   await page.addInitScript(() => localStorage.setItem("float-bottom-height", "280"));
   await page.goto("/");
@@ -403,7 +414,8 @@ test("Mixer fader extends when the dock is resized taller than its short-dock ba
   const separator = page.locator(".resizer-bottom");
   await separator.focus();
   for (let index = 0; index < 50; index += 1) await separator.press("ArrowUp");
-  await expect.poll(async () => (await fader.boundingBox())!.height).toBeGreaterThan(initialHeight + 40);
+  expect(initialHeight).toBeGreaterThan(190);
+  expect((await fader.boundingBox())!.height).toBe(initialHeight);
 });
 
 
@@ -445,6 +457,24 @@ test("Mixer power buttons stay within their insert row in both enabled and bypas
 });
 
 
+test("bus strip offers the same pan, fader and hover replacement hierarchy", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [makeTrack("verb", "Verb", 1, "bus")] });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+  const strip = page.locator(".mixer-strips .channel-strip").first();
+  await expect(strip.locator(".fader-travel")).toBeVisible();
+  await expect(strip.locator(".track-channel-controls-compact input.knob")).toBeEnabled();
+  const slot = strip.locator(".plugin-insert-row").first();
+  await slot.hover();
+  await expect(slot.locator(".plugin-insert-power")).toHaveCSS("opacity", "1");
+  await slot.locator(".insert-replace").click();
+  const picker = page.locator(".plugin-catalog-browser");
+  await picker.locator("summary").filter({ hasText: /^Space & modulation$/ }).click();
+  await picker.locator("summary").filter({ hasText: /^Stereo Delay$/ }).click();
+  await picker.getByRole("button", { name: /^Stereo Delay.*Stereo/ }).click();
+  await expect(picker).toHaveCount(0);
+});
+
 test("dynamics inserts keep the same row height as other plugins", async ({ page }) => {
   const track = makeTrack("dynamics", "Dynamics", 4);
   ["float.eq", "float.comp", "float.limiter", "float.gate"].forEach((id, index) => { track.effects[index].plugin_id.id = id; });
@@ -454,14 +484,14 @@ test("dynamics inserts keep the same row height as other plugins", async ({ page
   const rows = page.locator(".mixer-strips .plugin-insert-row");
   await expect(rows).toHaveCount(4);
   for (const row of await rows.all()) {
-    expect((await row.boundingBox())!.height).toBe(20);
+    expect((await row.boundingBox())!.height).toBe(21);
     await expect(row.locator(".dynamics-gr-meter")).toHaveCount(0);
   }
   await page.locator(".track-header-title").getByText("Dynamics", { exact: true }).click();
   await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
   const inspectorRows = page.locator(".ci-device-section .plugin-insert-row");
   await expect(inspectorRows).toHaveCount(4);
-  for (const row of await inspectorRows.all()) expect((await row.boundingBox())!.height).toBe(20);
+  for (const row of await inspectorRows.all()) expect((await row.boundingBox())!.height).toBe(21);
   await expect(page.locator(".ci-device-section .dynamics-gr-meter")).toHaveCount(0);
 });
 
@@ -534,15 +564,16 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
         return { labels, controlHeight: control.height, dockHeight: dock.height, clientHeight: strip.clientHeight, scrollHeight: strip.scrollHeight };
       });
       await testInfo.attach("mixer-geometry", { body: JSON.stringify({ viewport, theme, geometry }, null, 2), contentType: "application/json" });
-      expect(geometry.labels.map(label => label.text)).toEqual(geometry.controlHeight <= 75 ? ["0", "-60", "−∞"] : geometry.controlHeight <= 110 ? ["+6", "0", "-60", "−∞"] : ["+6", "0", "-30", "-60", "−∞"]);
+      expect(geometry.labels.map(label => label.text)).toEqual(["+6", "+3", "0", "-15", "-30", "-45", "-60", "-75", "-85", "−∞"]);
       expect(geometry.dockHeight).toBeLessThanOrEqual(viewport.height * 0.4);
-      expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.clientHeight);
-      expect(geometry.controlHeight).toBeGreaterThanOrEqual(64);
+      expect(geometry.scrollHeight).toBeGreaterThan(geometry.clientHeight);
+      expect(geometry.controlHeight).toBe(223);
       for (let i = 1; i < geometry.labels.length; i++) {
         expect(geometry.labels[i].top, JSON.stringify(geometry.labels)).toBeGreaterThanOrEqual(geometry.labels[i - 1].bottom);
       }
       const travel = card.locator(".fader-travel");
       const before = await travel.getAttribute("aria-valuenow");
+      await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
       const box = (await travel.boundingBox())!;
       await page.mouse.move(box.x + box.width / 2, box.y + box.height - 2);
       await page.mouse.down();
@@ -569,7 +600,7 @@ test("Mixer channel strips keep a constant width regardless of track count", asy
     expect(new Set(widths).size, `trackCount=${trackCount}: ${JSON.stringify(widths)}`).toBe(1);
     measuredWidths.push(widths);
   }
-  expect(measuredWidths[0][0]).toBe(140);
+  expect(measuredWidths[0][0]).toBe(98);
   expect(measuredWidths[1][0]).toBe(measuredWidths[0][0]);
   expect(measuredWidths[2][0]).toBe(measuredWidths[0][0]);
 });

@@ -84,7 +84,7 @@ export function TrackChannelControls({
         format={value => `${formatDb(value)} dB`} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} />}
       {inspector ? <div className="channel-pan">{panKnob}<span className="channel-pan-label">{t("track.panLabel")}</span></div> : panKnob}
       {!header && <div className="channel-fader">
-        <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above"
+        <Fader value={gain} onChange={onPreviewGain} onCommit={onCommitGain} onCancel={onCancelGain} readoutPosition="above" detailedScale={variant === "compact"}
           readoutLabel={automatedGain ? t("mixer.baseGain") : undefined}
           // Peak meters report signal level, not applied fader gain. No IPC readout exposes the latter.
           readoutAside={automatedGain && mixerPlaying && <span className="mixer-live-gain" title={t("mixer.liveGainUnavailable")}>{t("mixer.liveGain")} —</span>}

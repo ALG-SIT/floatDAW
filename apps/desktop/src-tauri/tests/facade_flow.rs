@@ -326,6 +326,82 @@ fn phase_zero_import_mix_transport_undo_and_save_flow() {
 }
 
 #[test]
+fn transport_meter_batch_updates_beat_display_and_survives_save_and_undo() {
+    use float_core::{
+        ActionSource, AddMeterChange, BeatTick, MeterChangeId, SetMeterChangeValue, TimeSignature,
+    };
+    use float_desktop::TransportAction;
+
+    let (_fixture, temp, service, facade, _drafts) = setup();
+    let id = MeterChangeId::from_uuid(Uuid::from_u128(0x1217));
+    let anchor = 3 * float_core::TICKS_PER_QUARTER;
+    facade
+        .apply_batch(Batch::new(
+            "Add meter point",
+            vec![Command::AddMeterChange(AddMeterChange {
+                id,
+                position: BeatTick::new(anchor).unwrap(),
+                numerator: 3,
+                denominator: 4,
+            })],
+        ))
+        .unwrap();
+
+    // One quarter note after a meter change that cuts the origin's 4/4 bar short.
+    let snapshot = service.snapshot().unwrap();
+    let sample = snapshot
+        .project()
+        .meta()
+        .tempo_map()
+        .beat_to_sample(BeatTick::new(anchor + float_core::TICKS_PER_QUARTER).unwrap())
+        .get() as u64;
+    facade
+        .transport_control(TransportAction::Seek { sample })
+        .unwrap();
+    let before = facade.query_state().unwrap().transport.musical;
+    assert_eq!((before.bar, before.beat, before.tick), (2, 2, 0));
+
+    let edit = Batch::new(
+        "Meter",
+        vec![Command::SetMeterChangeValue(SetMeterChangeValue {
+            id,
+            numerator: 7,
+            denominator: 8,
+            beat_groups: vec![2, 2, 3],
+        })],
+    );
+    let revision = snapshot.revision().get();
+    assert!(
+        facade
+            .apply_batch_with_metadata(edit.clone(), ActionSource::Ui, None, Some(revision - 1))
+            .is_err()
+    );
+    facade
+        .apply_batch_with_metadata(edit, ActionSource::Ui, None, Some(revision))
+        .unwrap();
+    let state = facade.query_state().unwrap();
+    let position = state.transport.musical;
+    assert_eq!((position.bar, position.beat, position.tick), (2, 3, 0));
+    let grouped = TimeSignature::with_beat_groups(7, 8, &[2, 2, 3]).unwrap();
+    assert_eq!(state.meter_segments[1].time_signature(), grouped);
+    facade.save_project().unwrap();
+    let reloaded = float_persist::load_project(temp.path().join("facade.floatproj"));
+    let loaded = reloaded.loaded().expect("saved project must reload");
+    assert_eq!(
+        loaded.project().meta().meter_map().segments()[1].time_signature(),
+        grouped
+    );
+
+    facade.undo(false).unwrap();
+    let state = facade.query_state().unwrap();
+    assert_eq!(state.transport.musical.beat, 2);
+    assert_eq!(
+        state.meter_segments[1].time_signature(),
+        TimeSignature::new(3, 4).unwrap()
+    );
+}
+
+#[test]
 fn split_clip_round_trips_through_undo_and_redo() {
     let (_fixture, temp, _service, facade, _drafts) = setup();
     let wav = temp.path().join("split-flow.wav");

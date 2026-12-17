@@ -163,6 +163,7 @@ type Handle = "low" | "root" | "high";
 export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
   const { t } = useI18n();
   const [selected, setSelected] = useState(0);
+  const [assignRoot, setAssignRoot] = useState(false);
   const [hovered, setHovered] = useState<{ note: number; velocity: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const held = useRef<Set<number>>(new Set());
@@ -403,6 +404,12 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
                     data-key={key.note}
                     onPointerDown={(event) => {
                       const rect = event.currentTarget.getBoundingClientRect();
+                      if (event.button !== 0) return;
+                      if (assignRoot) {
+                        void ctl.commit(rangeValues("root", key.note));
+                        setAssignRoot(false);
+                        return;
+                      }
                       event.currentTarget.setPointerCapture?.(event.pointerId);
                       playKey(key.note, velocityFromKey(event.clientY - rect.top, rect.height));
                     }}
@@ -469,6 +476,14 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
         <span className="device-sample-name" data-testid="sampler-sample-name">
           {selectedSample ? selectedSample.name : t("sampler.zoneEmpty")}
         </span>
+        <button
+          type="button"
+          className="sampler-root-mode"
+          aria-pressed={assignRoot}
+          onClick={() => setAssignRoot(!assignRoot)}
+        >
+          {t("sampler.root")} · {noteName(root)}
+        </button>
         <button type="button" disabled={!selectedSample} onPointerDown={() => playKey(root, KEY_VELOCITY)} onPointerUp={() => release(root)} onPointerLeave={() => release(root)}>
           {t("sampler.audition")}
         </button>

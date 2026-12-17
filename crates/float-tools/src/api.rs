@@ -3718,13 +3718,13 @@ impl ToolApi {
         if !transport.play() {
             return Err(ToolError::new(
                 ToolErrorCode::NotAvailable,
-                "Playback is temporarily unavailable while a project handoff or plug-in state save is in progress",
+                "Playback is temporarily unavailable during audio recording, project handoff or plug-in state save",
             ));
         }
         Ok(TransportStateView::from_transport(&transport))
     }
 
-    /// Atomically toggles play/stop (one compare-exchange in the engine transport).
+    /// Atomically toggles play/stop, acknowledging Space unchanged during audio capture.
     pub fn transport_toggle(&self) -> ToolResult<TransportStateView> {
         let transport = self.service.transport();
         if transport.toggle_play().is_none() {
@@ -3739,7 +3739,12 @@ impl ToolApi {
     /// Stops the runtime transport without creating a project Command.
     pub fn transport_stop(&self) -> ToolResult<TransportStateView> {
         let transport = self.service.transport();
-        transport.stop();
+        if !transport.try_stop() {
+            return Err(ToolError::new(
+                ToolErrorCode::NotAvailable,
+                "Stop audio recording before stopping playback",
+            ));
+        }
         Ok(TransportStateView::from_transport(&transport))
     }
 
@@ -3749,7 +3754,7 @@ impl ToolApi {
         if !transport.seek(sample) {
             return Err(ToolError::new(
                 ToolErrorCode::NotAvailable,
-                "Seeking is temporarily unavailable while a project handoff is in progress",
+                "Seeking is temporarily unavailable during audio recording or project handoff",
             ));
         }
         Ok(TransportStateView::from_transport(&transport))

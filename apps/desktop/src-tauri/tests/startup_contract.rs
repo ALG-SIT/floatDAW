@@ -183,7 +183,8 @@ fn tauri_commands_never_block_the_main_thread() {
             .find(|line| !line.trim().is_empty())
             .expect("a command attribute must be followed by a function");
         assert!(
-            declaration.trim_start().starts_with("pub async fn "),
+            declaration.trim_start().starts_with("pub async fn ")
+                || declaration.trim_start().starts_with("pub(crate) async fn "),
             "Tauri commands must run on the async runtime, not the main thread: {declaration}"
         );
         command_count += 1;

@@ -323,6 +323,8 @@ export interface InputDeviceInfo {
 }
 
 export interface RecordingStatus {
+  /** Legacy snapshots omit this or use zero for mono. */
+  capture_channels?: number;
   recording: boolean;
   /** Owner of the current or retryable take; present while a stopped take is still pending. */
   recording_session_id?: string | null;
@@ -331,6 +333,9 @@ export interface RecordingStatus {
   input_level: number;
   received_note: number | null;
   preview_frames: number;
+  preview_start_sample?: number;
+  preview_bin_frames?: number;
+  preview_peaks?: number[];
   /** MIDI monitor events dropped while forwarding a live recording take. */
   monitor_dropped_events: number;
   /** Event forwarding failures while monitoring a live recording take. */
@@ -503,10 +508,16 @@ export interface TempoChange {
   curve: "constant";
 }
 
+export interface MeterSignature {
+  numerator: number;
+  denominator: number;
+  beat_groups?: number[];
+}
+
 export interface MeterSegment {
   id: string;
   start_beat: number;
-  time_signature: { numerator: number; denominator: number };
+  time_signature: MeterSignature;
 }
 
 export interface TrackGroup { bus: string; members: string[]; collapsed: boolean }
@@ -775,6 +786,10 @@ export type Command =
   | {
       kind: "delete_tempo_change";
       payload: { id: string };
+    }
+  | {
+      kind: "set_meter_change_value";
+      payload: MeterSignature & { id: string };
     }
   | {
       kind: "set_clip_stretch";

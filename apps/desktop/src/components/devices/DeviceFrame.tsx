@@ -1,7 +1,6 @@
 import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
-import { Icon } from "../Icon";
 import { LevelMeter } from "./DeviceControls";
 import type { DeviceMeters } from "./useEditorMeters";
 import { useUndistortedSvgs } from "./undistortSvg";
@@ -14,14 +13,10 @@ export function DeviceHeaderControls({ children }: { children: ReactNode }) {
   return slot ? createPortal(children, slot) : children;
 }
 
-export function DeviceFrame({ name, instrument, enabled, powerPending, onSetEnabled, meters, onClose, children, hasOwnOutputMeter = false }: {
-  name: string;
+export function DeviceFrame({ instrument, enabled, meters, children, hasOwnOutputMeter = false }: {
   instrument: boolean;
   enabled: boolean;
-  powerPending: boolean;
-  onSetEnabled: (enabled: boolean) => void;
   meters: DeviceMeters;
-  onClose: () => void;
   children: ReactNode;
   hasOwnOutputMeter?: boolean;
 }) {
@@ -30,17 +25,8 @@ export function DeviceFrame({ name, instrument, enabled, powerPending, onSetEnab
 
   const content = useRef<HTMLDivElement>(null);
   useUndistortedSvgs(content);
-  const action = t(enabled ? "cmd.bypassEffectNamed" : "cmd.enableEffectNamed", { effect: name });
   return <div className={`device-host device-frame ${enabled ? "" : "bypassed"}`} data-testid="builtin-device">
-    <header className="device-frame-header">
-      <button type="button" className="device-frame-power" aria-label={t("device.enabled")} title={action}
-        aria-pressed={enabled} aria-disabled={powerPending} onClick={() => onSetEnabled(!enabled)}><Icon name="power" size={15} /></button>
-      <h1 className="plugin-editor-title" title={name}>{name}</h1>
-      <span className="device-frame-kind">{t(instrument ? "plugins.roleInstrument" : "plugins.roleEffect")}</span>
-      {!enabled && <span className="device-frame-bypass-badge" role="status">{t("device.bypassed")}</span>}
-      <div className="device-frame-actions" ref={setSlot} />
-      <button type="button" className="device-frame-close" aria-label={t("common.close")} title={t("common.close")} onClick={onClose}><Icon name="close" size={16} /></button>
-    </header>
+    <div className="device-frame-actions" ref={setSlot} />
     <div className="device-frame-content" ref={content}>
       <HeaderSlot.Provider value={slot}>{children}</HeaderSlot.Provider>
       {!hasOwnOutputMeter && <aside className="device-frame-meters">

@@ -55,6 +55,7 @@ export interface TrackSendsProps {
     send: SendRoute,
     newSourceOutput?: PluginBusPort | null,
     newDestinationInput?: PluginBusPort | null,
+    destination?: string,
   ) => SendAction;
 }
 
@@ -299,7 +300,7 @@ export function TrackSends(props: TrackSendsProps) {
       </div>}
 
       <div className={listClass}>
-        {trackSends.map((send) => {
+        {trackSends.map((send, index) => {
           const destTrack = tracks.find((tr) => tr.track_id === send.destination);
           const destTrackName = destTrack?.name ?? send.destination;
           const key = sendRouteKey(send.source, send.destination, send.source_output, send.destination_input);
@@ -331,7 +332,11 @@ export function TrackSends(props: TrackSendsProps) {
             }
           }
 
+          const busIndex = tracks.filter(item => item.kind === "bus").findIndex(item => item.track_id === send.destination);
+          const busName = busIndex < 0 ? "" : `${t("track.kindBus")} ${busIndex + 1} · `;
           if (isMixer) return <MixerSendRow key={key} label={destLabel} value={gainValue} saved={send.gain}
+            description={`${t("mixer.sendNumber", { index: index + 1 })} · ${busName}${destLabel}`}
+            onToggle={() => void perform(() => onToggleEnabled(send))}
             enabled={send.enabled} unavailable={isRouteUnavailable} disabled={busy}
             onPreview={gain => onPreviewGain(send.source, send.destination, gain, send.source_output, send.destination_input)}
             onCommit={gain => void perform(() => onCommitGain(send.source, send.destination, gain, send.enabled, send.pre_fader, send.source_output, send.destination_input))}
@@ -397,6 +402,18 @@ export function TrackSends(props: TrackSendsProps) {
                 )}
               </div>
 
+              {onUpdateSendRoute && availableBuses.length > 0 && <select className="send-bus-route"
+                disabled={busy} aria-label={t("cmd.updateSendRoute")} value={send.destination}
+                onChange={event => {
+                  const destination = event.currentTarget.value;
+                  if (destination !== send.destination) void perform(() => onUpdateSendRoute(send, undefined, null, destination));
+                }}>
+                {destTrack?.kind !== "bus" && <option value={send.destination}>{destLabel}</option>}
+                {availableBuses.map(bus => <option key={bus.track_id} value={bus.track_id}
+                  disabled={bus.track_id !== send.destination && !!sendCreationError(send.source, bus.track_id, tracks, sends, null, send.source_output, layouts)}>
+                  {bus.name}
+                </option>)}
+              </select>}
               {/* Multibus port selectors when endpoints are configurable */}
               {(hasSourceDropdown || hasDestDropdown) && (
                 <div className="send-multibus-selectors">

@@ -35,7 +35,7 @@ for (const theme of ["dark", "light"]) {
     await expect(page.locator("#export-is-stem")).toBeVisible();
     if (process.env.EXPO_SCREENSHOTS) await page.screenshot({ path: `${process.env.EXPO_SCREENSHOTS}/export-${theme}.png` });
   });
-  test(`synth groups and direct close at 360×280 ${theme}`, async ({ page }) => {
+  test(`synth groups and shared settings at 360×280 ${theme}`, async ({ page }) => {
     await page.setViewportSize({ width: 360, height: 280 });
     await installTauriFixture(page);
     await page.addInitScript(({ params, theme }) => {
@@ -45,14 +45,14 @@ for (const theme of ["dark", "light"]) {
       tauri.invoke = (command: string, args: unknown) => {
         if (command === "get_plugin_editor_state") return Promise.resolve({ instance_id: "expo", plugin_id: { backend: "built_in", id: "float.synth" }, name: "Float Synth", enabled: true, revision: 1, sample_rate: 48000, parameters: params });
         if (command === "get_plugin_editor_meters") return Promise.resolve(null);
-        if (command === "close_plugin_editor") { document.body.dataset.closed = "yes"; return Promise.resolve(); }
+        if (command === "plugin_editor_setting") return Promise.resolve({ presets: [] });
         return original(command, args);
       };
     }, { params: parameters["float.synth"], theme });
     await page.goto("/?plugin-editor=expo");
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
     const host = page.getByTestId("builtin-device");
-    await expect(host.locator(".device-frame-close")).toBeVisible();
+    await expect(page.locator(".device-frame-close")).toHaveCount(0);
     const row = host.locator(".device-synth > .device-controls-row");
     await expect(row).toBeVisible();
     const geometry = await row.evaluate(el => ({ direction: getComputedStyle(el).flexDirection, horizontal: el.scrollWidth - el.clientWidth, vertical: el.scrollHeight - el.clientHeight }));
@@ -63,7 +63,10 @@ for (const theme of ["dark", "light"]) {
     if (process.env.EXPO_SCREENSHOTS) await page.screenshot({ path: `${process.env.EXPO_SCREENSHOTS}/synth-${theme}.png` });
     await expect.poll(async () => row.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop; })).toBeGreaterThan(0);
     await expect(row.locator(".device-knob-group").last()).toBeInViewport();
-    await host.locator(".device-frame-close").click();
-    await expect(page.locator("body")).toHaveAttribute("data-closed", "yes");
+    await page.locator(".setting-name").click();
+    await expect(page.locator(".setting-popup summary")).toBeInViewport();
+    if (process.env.EXPO_SCREENSHOTS) await page.screenshot({ path: `${process.env.EXPO_SCREENSHOTS}/settings-${theme}.png` });
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".setting-name")).toBeFocused();
   });
 }

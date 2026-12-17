@@ -282,6 +282,7 @@ pub const METHODS: &[&str] = &[
     "load_factory_instrument",
     "clear_instrument_sample",
     "set_plugin_editor_parameter",
+    "plugin_editor_setting",
     "set_plugin_editor_enabled",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
@@ -302,6 +303,10 @@ pub const METHODS: &[&str] = &[
     "get_plugin_bus_layouts",
     "transport_control",
     "save_project",
+    "app_update_status",
+    "check_app_update",
+    "download_app_update",
+    "apply_app_update",
     "undo",
     "redo",
     "confirm_destructive",
@@ -541,9 +546,11 @@ fn method_params() -> Value {
         "create_startup_from_template":["template_id","path?"],
         "create_project_from_template":["template_id","path"],
         "save_project_template":["name","description"],
+
         "get_plugin_catalog":[], "start_plugin_scan":[],
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     });
+    params["apply_app_update"] = json!(["version"]);
     params["export_midi"] = json!([
         "output_path",
         "track_ids?",
@@ -552,6 +559,7 @@ fn method_params() -> Value {
         "overwrite?"
     ]);
     params["focus_drum_midi_clip"] = json!(["instance_id", "clip_id"]);
+    params["plugin_editor_setting"] = json!(["instance_id", "base_revision", "request"]);
     params["set_plugin_editor_enabled"] = json!(["instance_id", "enabled", "base_revision"]);
     params["duplicate_tracks"] = json!(["track_ids", "base_revision", "include_clips?"]);
     params["confirm_destructive"] =
@@ -781,6 +789,14 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             drop(staged);
             ok(result?)
         }
+        "plugin_editor_setting" => ok(crate::agent_plugin_presets::editor::execute(
+            facade,
+            &ctx.catalog.snapshot().plugins,
+            &ctx.config_dir,
+            param(params, "instance_id")?,
+            param(params, "base_revision")?,
+            param(params, "request")?,
+        )?),
         "set_plugin_editor_enabled" => ok(facade.set_plugin_editor_enabled(
             param(params, "instance_id")?,
             param(params, "enabled")?,
@@ -1004,6 +1020,10 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(facade.transport_toggle(&source, &request_id)?)
         }
         "save_project" => ok(facade.save_project()?),
+        "app_update_status" => ok(crate::app_update::headless_status()),
+        "check_app_update" | "download_app_update" | "apply_app_update" => {
+            Err(RpcError::new("application updates require the interactive desktop"))
+        }
         // `approve` defaults to false: a destructive history move returns the facade's
         // "requires explicit confirmation" error until the caller passes `approve: true`.
         // Unlike the native dialog command, automation only needs the approval scope;
@@ -1207,10 +1227,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "cancel_export" => ok(facade.cancel_export()?),
         "consolidate_clips" => ok(facade.consolidate_clips(param(params, "clip_ids")?)?),
         "recording_inputs" => ok(facade.recording_inputs()?),
-        "arm_recording" => ok(facade.arm_recording(
+        "arm_recording" => ok(facade.arm_recording_with_channels(
             param_opt(params, "track")?,
             param_opt(params, "input_source")?,
             param(params, "count_in_bars")?,
+            param_opt(params, "capture_channels")?.unwrap_or(1),
         )?),
         "start_recording" => ok(facade.start_recording()?),
         "stop_recording" => ok(facade.stop_recording()?),

@@ -76,6 +76,8 @@ macOS配布では、`Contents/Helpers`内に独立署名した`FloatPluginHost.a
 
 Callback timing reportは`ArrivalInterval`と`ProcessingDuration`を区別する。前者はbackendからcallbackが届く間隔であり、callback CPU costではない。Backend summaryは保持ringの長さではなくlifetime measurement sequenceを使うため、4096 sampleを超えても監視する。総xrun metricはbackend、processing、worker、mediaの関連failure counterを組み合わせ、hardwareだけの診断とはしない。
 
+`runtime_metrics` と終了時の集計では、RTプロセッサがレンダー開始から出力タップまで測った `ProcessingDuration` を優先する。処理時間の標本がまだない場合に限り、バックエンドの値をその種別のまま返す。DSPバーは再生中の処理時間P99を実バッファの時間で割り、到着間隔しかない場合は負荷を表示しない。
+
 ## GUI Service waitとeditor polling（2026-10-01）
 
 Tauri async commandは、serialized Serviceを同期的に待つ間にyieldする必要がある。Save、retry、edit、Undo/Redo、instance editor callはFacade操作をblocking workerへdispatchする。Authorizationはdispatch前に行い、CommandBus/revision fenceはtransaction内に保つ。これでasync executorは空くがService自体は空かない。Vendor state captureが長い間、後続Service requestは直列待ちになる。

@@ -1030,11 +1030,18 @@ fn null_backend_callbacks_update_live_service_runtime_metrics() {
     let live = service_thread.runtime_metrics().unwrap();
     assert_eq!(live.processed_blocks, 5);
     assert_eq!(live.xrun_count, 1);
-    assert_eq!(live.callback_worst_ns, 11_000_000);
+    assert_eq!(timing.max_ns, 11_000_000);
+    assert_eq!(
+        live.callback_timing_kind,
+        float_engine::CallbackTimingKind::ProcessingDuration
+    );
+    assert!(live.callback_p99_ns > 0);
 
     drop(stream);
     let shutdown = service_thread.shutdown().unwrap();
     assert_eq!(shutdown.processed_blocks, 5);
+    assert_eq!(shutdown.callback_timing_kind, live.callback_timing_kind);
+    assert_eq!(shutdown.callback_p99_ns, live.callback_p99_ns);
     assert_eq!(shutdown.xrun_count, 1);
 }
 

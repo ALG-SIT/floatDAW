@@ -25,6 +25,7 @@ test("clip selection changes the effect target and the piano roll fits a small w
   await expect(page.getByTestId("ci-clip-summary")).toContainText("Notes");
   await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
   await inspectorChain.getByRole("button", { name: "+ Add Effect", exact: true }).click();
+  await page.getByRole("dialog", { name: "Effect browser" }).getByRole("textbox").fill("Chorus");
   await page.getByRole("button", { name: /^Chorus Widen/ }).click();
   await expect(inspectorChain).toContainText("Chorus");
   await page.locator(".track-header-title").getByText("Arpeggio", { exact: true }).click();

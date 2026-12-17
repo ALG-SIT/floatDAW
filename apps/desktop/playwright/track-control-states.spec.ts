@@ -73,7 +73,7 @@ for (const width of [1440, 1000]) {
     const count = () => page.evaluate(() => window.__controlCalls.length);
     for (const [index, track] of tracks.entries()) {
       await page.locator(".track-header-title").getByText(track.name, { exact: true }).click();
-      const surfaces = [page.locator(".track-channel-controls-header").nth(index), page.locator(".mixer-strips .track-channel-controls-compact").nth(index), page.locator(".browser-pane .track-channel-controls-inspector")];
+      const surfaces = [page.locator(".track-channel-controls-header").nth(index), page.locator(".mixer-strips .track-channel-controls-compact").nth(index), page.locator(".browser-pane .inspector-strip:first-child .track-channel-controls-compact")];
       for (const [surfaceIndex, surface] of surfaces.entries()) {
         await expect(surface).toBeVisible();
         const pair = surface.locator(".channel-buttons > button:not(.record-arm)");

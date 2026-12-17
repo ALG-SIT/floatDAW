@@ -883,6 +883,46 @@ pub async fn convert_project_to_single_file(
     Ok(serde_json::json!({"cancelled": false, "path": saved}))
 }
 
+// Application lifecycle operations belong to the main desktop webview, not auxiliary
+// windows. The Automation dispatcher separately denies invoking the update flow.
+fn app_update_handle(
+    window: &tauri::WebviewWindow,
+) -> Result<tauri::AppHandle, crate::app_update::UpdateError> {
+    if window.label() != "main" {
+        return Err(crate::app_update::UpdateError::DesktopOnly);
+    }
+    Ok(window.app_handle().clone())
+}
+
+#[tauri::command]
+pub(crate) async fn app_update_status(
+    window: tauri::WebviewWindow,
+) -> Result<crate::app_update::UpdateStatus, crate::app_update::UpdateError> {
+    crate::app_update::status(app_update_handle(&window)?).await
+}
+
+#[tauri::command]
+pub(crate) async fn check_app_update(
+    window: tauri::WebviewWindow,
+) -> Result<crate::app_update::UpdateStatus, crate::app_update::UpdateError> {
+    crate::app_update::check(app_update_handle(&window)?).await
+}
+
+#[tauri::command]
+pub(crate) async fn download_app_update(
+    window: tauri::WebviewWindow,
+) -> Result<crate::app_update::UpdateStatus, crate::app_update::UpdateError> {
+    crate::app_update::download(app_update_handle(&window)?).await
+}
+
+#[tauri::command]
+pub(crate) async fn apply_app_update(
+    window: tauri::WebviewWindow,
+    version: String,
+) -> Result<(), crate::app_update::UpdateError> {
+    crate::app_update::apply(app_update_handle(&window)?, version).await
+}
+
 #[tauri::command]
 pub async fn save_project(
     state: State<'_, Arc<DesktopRuntime>>,
@@ -2052,11 +2092,17 @@ pub async fn arm_recording(
     track: Option<float_core::TrackId>,
     input_source: Option<String>,
     count_in_bars: u8,
+    capture_channels: Option<u16>,
 ) -> Result<float_engine::RecordingStatus, String> {
     let facade = state.facade.clone();
     run_service_call("arm_recording", move || {
         facade
-            .arm_recording(track, input_source, count_in_bars)
+            .arm_recording_with_channels(
+                track,
+                input_source,
+                count_in_bars,
+                capture_channels.unwrap_or(1),
+            )
             .map_err(error_string)
     })
     .await
@@ -4507,9 +4553,10 @@ pub async fn open_plugin_editor(
     instance_id: float_core::InstanceId,
 ) -> Result<crate::plugin_editors::EditorOpened, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let prefer_native = window.label() != "main";
     let facade = state.facade.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::plugin_editors::open(&app, &facade, instance_id)
+        crate::plugin_editors::open_for_ui(&app, &facade, instance_id, prefer_native)
     })
     .await
     .map_err(|_| "plugin editor task failed".to_owned())?
@@ -4877,7 +4924,36 @@ pub async fn set_plugin_editor_parameter(
     .await
 }
 
-/// Toggles the built-in processor owned by this editor using the normal edit history.
+/// List, save or recall a setting for this editor only, without accepting paths.
+#[tauri::command]
+pub async fn plugin_editor_setting(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    base_revision: u64,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let facade = state.facade.clone();
+    let dir = crate::config_dir_for_app(&app)?;
+    run_service_call("plugin_editor_setting", move || {
+        let catalog = app
+            .state::<crate::plugin_catalog::PluginCatalogManager>()
+            .snapshot();
+        crate::agent_plugin_presets::editor::execute(
+            &facade,
+            &catalog.plugins,
+            &dir,
+            instance_id,
+            base_revision,
+            request,
+        )
+    })
+    .await
+}
+
+/// Toggles the processor owned by this editor using the normal edit history.
 #[tauri::command]
 pub async fn set_plugin_editor_enabled(
     window: tauri::WebviewWindow,

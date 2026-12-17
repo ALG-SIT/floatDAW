@@ -508,6 +508,15 @@ describe("SettingsModal", () => {
     expect(editingTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(editingTab);
 
+    mockInvoke.mockResolvedValueOnce({ current_version: "0.4.0", unavailable: "not_configured", offer: null });
+    const updateTab = container.querySelector("button[data-tab='update']");
+    await act(async () => {
+      tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(updateTab?.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(updateTab);
+    expect(container.querySelector("#settings-update-panel")?.textContent).toContain("Version 0.4.0");
+
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     });

@@ -3801,7 +3801,15 @@ impl EngineService {
         } else {
             self.runtime.live_external_instances()
         };
-        let retiring = self.retiring_external_instances(draft.project(), &live);
+        let mut retiring = self.retiring_external_instances(draft.project(), &live);
+        // An explicit preset load replaces the live processor even though its slot
+        // survives. Capture outgoing opaque state that no command recorded, so
+        // Undo of the load returns to it instead of the older committed state_ref.
+        for instance in self.preset_replaced_external_instances(&preset_reloads, &live) {
+            if !retiring.contains(&instance) {
+                retiring.push(instance);
+            }
+        }
         if context.confirmation_target_only() {
             if retiring.is_empty()
                 && !batch.commands.iter().any(|command| {
@@ -4121,6 +4129,34 @@ impl EngineService {
                 })
             })
             .collect()
+    }
+
+    /// Live sandbox processors that an explicit preset load replaces while they may
+    /// hold unsaved opaque vendor state.
+    ///
+    /// The vendor editor can change state that no project command recorded. Such a
+    /// processor is captured like a retiring one, so saved A -> unsaved B -> load C
+    /// -> Undo returns to B rather than A, or asks for confirmation when B cannot be
+    /// captured. A missing restore receipt is not itself evidence of user edits.
+    /// Hosted CLAP chains are captured through `required` instead.
+    fn preset_replaced_external_instances(
+        &self,
+        preset_reloads: &[InstanceId],
+        live: &[InstanceId],
+    ) -> Vec<InstanceId> {
+        let mut replaced = Vec::new();
+        for &instance in preset_reloads {
+            if replaced.contains(&instance) || !live.contains(&instance) {
+                continue;
+            }
+            let Some(editor) = self.runtime.native_plugin_editor(instance) else {
+                continue;
+            };
+            if editor.chain.may_have_vendor_edits() {
+                replaced.push(instance);
+            }
+        }
+        replaced
     }
 
     fn stage_history_move_capture(
@@ -6012,30 +6048,38 @@ impl EngineService {
     /// Returns current graph publication/reclamation counters.
     pub fn runtime_metrics(&self) -> RuntimeMetrics {
         let mut metrics = self.runtime.metrics();
-        let processing_timing = self.runtime.callback_timing();
-        let backend_timing_present = self.callback_timing.sample_count > 0;
-        let timing = if backend_timing_present {
-            self.callback_timing
-        } else {
-            processing_timing
-        };
-        metrics.xrun_count = self
-            .media
-            .values()
-            .map(float_media::MediaBuffer::underruns)
-            .sum::<u64>()
-            .saturating_add(self.runtime.worker_xrun_count())
-            .saturating_add(timing.xrun_count)
-            .saturating_add(if backend_timing_present {
-                processing_timing.xrun_count
-            } else {
-                0
-            });
+        let (timing, xrun_count) = self.timing_and_xruns();
+        metrics.xrun_count = xrun_count;
         metrics.callback_median_ns = timing.median_ns;
         metrics.callback_p99_ns = timing.p99_ns;
         metrics.callback_worst_ns = timing.max_ns;
         metrics.callback_timing_kind = timing.kind;
         metrics
+    }
+
+    fn timing_and_xruns(&self) -> (crate::CallbackTimingSummary, u64) {
+        let processing_timing = self.runtime.callback_timing();
+        let backend_timing_present = self.callback_timing.sample_count > 0;
+        // The RT processor times the full render callback. Backend arrivals are
+        // useful for missed periods, but are not a measurement of DSP work.
+        let timing = if processing_timing.sample_count > 0 || !backend_timing_present {
+            processing_timing
+        } else {
+            self.callback_timing
+        };
+        let xrun_count = self
+            .media
+            .values()
+            .map(float_media::MediaBuffer::underruns)
+            .sum::<u64>()
+            .saturating_add(self.runtime.worker_xrun_count())
+            .saturating_add(processing_timing.xrun_count)
+            .saturating_add(if backend_timing_present {
+                self.callback_timing.xrun_count
+            } else {
+                0
+            });
+        (timing, xrun_count)
     }
 
     /// Merges one backend-native callback timing snapshot into Service metrics.
@@ -6693,25 +6737,7 @@ impl EngineService {
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
         self.flush_history_log();
-        let processing_timing = self.runtime.callback_timing();
-        let backend_timing_present = self.callback_timing.sample_count > 0;
-        let timing = if backend_timing_present {
-            self.callback_timing
-        } else {
-            processing_timing
-        };
-        let xrun_count = self
-            .media
-            .values()
-            .map(float_media::MediaBuffer::underruns)
-            .sum::<u64>()
-            .saturating_add(self.runtime.worker_xrun_count())
-            .saturating_add(timing.xrun_count)
-            .saturating_add(if backend_timing_present {
-                processing_timing.xrun_count
-            } else {
-                0
-            });
+        let (timing, xrun_count) = self.timing_and_xruns();
         let mut metrics = self.runtime.shutdown()?;
         metrics.xrun_count = xrun_count;
         metrics.callback_median_ns = timing.median_ns;
@@ -10544,6 +10570,99 @@ mod offline_graph_cache_tests {
             hash
         );
         assert_eq!(service.bus.history().len(), 1);
+        service.shutdown().unwrap();
+    }
+
+    /// Saved A -> unsaved opaque B -> load C must not silently drop B. Without a
+    /// project directory B cannot be captured, so the load needs the same explicit
+    /// confirmation as removing the processor, and refusal leaves no trace.
+    #[test]
+    fn preset_load_over_unsaved_opaque_state_requires_confirmation_when_uncapturable() {
+        let target = InstanceId::from_uuid(uuid::Uuid::from_u128(0x92d));
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x92e)),
+            float_core::TrackKind::Audio,
+            "Unsaved",
+            Vec::new(),
+            vec![float_core::EffectInstance::new(
+                target,
+                float_core::PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "dev.floatdaw.sandbox-gain-test".into(),
+                },
+                "Gain",
+                0,
+            )],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let base = empty_project();
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let load = Batch::new(
+            "Load C",
+            vec![Command::LoadPluginPreset(LoadPluginPreset {
+                instance: target,
+                preset_ref: "fixture-preset-c".into(),
+                clear_parameter_overrides: true,
+            })],
+        );
+        let before = service.runtime.native_plugin_editor(target).unwrap();
+        // A settled opaque vendor change that no project command recorded.
+        assert!(before.chain.acknowledge_editor_external_state_change(0));
+        let snapshot = service.snapshot();
+
+        let error = service
+            .apply_batch(
+                load.clone(),
+                service_user_context(
+                    20,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineServiceError::Command(CommandError::ConfirmationRequired { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(service.project(), snapshot.project());
+        assert_eq!(service.revision(), snapshot.revision());
+        assert!(service.bus.history().is_empty());
+        assert!(before.same_processor(&service.runtime.native_plugin_editor(target).unwrap()));
+
+        // The refusal names a real target, so the approved retry can proceed.
+        service
+            .apply_batch(
+                load,
+                service_user_context(
+                    21,
+                    CommandPolicy::for_level(
+                        PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                        16,
+                    ),
+                )
+                .with_confirmation(true),
+            )
+            .unwrap();
+        assert_eq!(
+            service.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "fixture-preset-c"
+        );
+        assert_eq!(service.bus.history().len(), 1);
+        drop(before);
         service.shutdown().unwrap();
     }
 
@@ -17012,6 +17131,78 @@ mod plugin_state_transaction_tests {
             3600.0
         );
         drop((old, restored));
+        service.shutdown().unwrap();
+    }
+
+    /// Saved A -> unsaved opaque B -> load preset C -> Undo must restore B, not A.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the Apple Lowpass Audio Unit and a built float-plugin-host"]
+    fn review_preset_load_then_undo_restores_unsaved_live_state() {
+        let (mut service, dir) = reversible_au_fixture();
+        let saved_a = service.project().tracks()[0].chain()[0]
+            .state_ref()
+            .unwrap()
+            .clone();
+        let old = service
+            .runtime
+            .native_plugin_editor(iid(10))
+            .expect("live AU");
+        assert_eq!(old.read_parameter(0).unwrap(), 500.0);
+        change_opaque_au_state(&old, 2400.0);
+        let unsaved_b = states(&service).remove(&iid(10)).unwrap();
+        let descriptor = float_au::AuDescriptor::from_stable_id("aufx:lpas:appl").unwrap();
+        let mut vendor = float_au::AuProcessor::instantiate(&descriptor, 48_000.0, 64).unwrap();
+        vendor.set_parameter(0, 3600.0, 0).unwrap();
+        let preset_c =
+            float_persist::store_plugin_state(dir.path(), &vendor.state().unwrap()).unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service
+            .apply_batch(
+                Batch::new(
+                    "Load C",
+                    vec![Command::LoadPluginPreset(LoadPluginPreset {
+                        instance: iid(10),
+                        preset_ref: preset_c.hash.clone(),
+                        clear_parameter_overrides: true,
+                    })],
+                ),
+                service_user_context(1, policy.clone()),
+            )
+            .unwrap();
+        let loaded = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert!(!old.same_processor(&loaded));
+        assert_eq!(loaded.read_parameter(0).unwrap(), 3600.0);
+        assert_eq!(
+            service.project().tracks()[0].chain()[0].state_ref(),
+            Some(&preset_c)
+        );
+
+        service.undo(&policy, false).unwrap();
+        let restored_ref = service.project().tracks()[0].chain()[0]
+            .state_ref()
+            .unwrap()
+            .clone();
+        assert_ne!(restored_ref, saved_a, "Undo fell back to the saved state");
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), &restored_ref).unwrap(),
+            unsaved_b
+        );
+        let restored = service.runtime.native_plugin_editor(iid(10)).unwrap();
+        assert_eq!(restored.read_parameter(0).unwrap(), 2400.0);
+        assert_eq!(states(&service)[&iid(10)], unsaved_b);
+
+        service.redo(&policy, false).unwrap();
+        assert_eq!(
+            service
+                .runtime
+                .native_plugin_editor(iid(10))
+                .unwrap()
+                .read_parameter(0)
+                .unwrap(),
+            3600.0
+        );
+        drop((old, loaded, restored));
         service.shutdown().unwrap();
     }
 

@@ -17,6 +17,8 @@ Desktop側はCoreの次の規則に従う。
 - tempo 区間はCore提供の`start_beat`と`start_sample`を使う。変換は区分定数であり、境界の往復誤差はJSON numberが表すsample/tick精度まで許容する。
 - メーター denominatorからbeat tickを`TPQ * 4 / denominator`で求め、numeratorをbarの長さに使う。
 - メーター変更anchorは、直前のbar途中であっても新しいbarを開始する。
+- トランスポートの小節・拍・tickは `MeterMap::bar_beat_tick_at` で求める。途中で切れた小節も一つと数え、拍番号は音価単位で数える。
+- 任意の `beat_groups` は拍数を正の整数に分けた配列。グループ頭をグリッドとメトロノームで強調するが、小節の長さ、拍番号、スナップ位置は変えない。メトロノームのグループ頭は小節頭より弱くする。
 - musical クリップ durationの終端は`start_beat + len`から求める。`len`を0位置から変換して終端を推定しない。
 - absolute clip-local表示では、同じtempo anchorを使ってabsolute クリップ startを先に変換する。
 
@@ -29,3 +31,5 @@ Core Command 検証とoffline exportは、通常のCommand 検証を通さずに
 ## 影響
 
 TimelineとPiano Roll gridは`DesktopStateView`から`meter_segments`を受け取る。明示的な4/4 代替処理表示以外で「barは四分音符4つ」とするad hoc定数を使わない。UIにこの投影契約を超える精度が必要になった場合は、独立した計算式を足さず、範囲を限定したCore 問い合わせを追加する。
+
+プロジェクト schema 15 は `time_signature.beat_groups` を保存する。旧ファイルで省略されている場合はグループなしとして読み込む。Command schema 17 の `set_meter_change_value` は同名の任意フィールドを受け取り、省略または空配列でグループを解除する。

@@ -7,6 +7,7 @@ pub(super) struct Launcher {
     pub executable: PathBuf,
     pub arguments: Vec<OsString>,
     pub path: OsString,
+    pub managed_version: Option<&'static str>,
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -138,6 +139,7 @@ impl Launcher {
             executable,
             arguments: Vec::new(),
             path: std::env::join_paths(paths).unwrap_or_default(),
+            managed_version: None,
         }
     }
 
@@ -251,7 +253,11 @@ impl Launcher {
     }
 
     async fn resolve_npx_for(agent: super::Agent) -> Result<Self, String> {
+        if let Some(launcher) = super::maintenance::launcher(agent).await? {
+            return Ok(launcher);
+        }
         let mut launcher = Self::resolve().await?;
+        launcher.managed_version = Some(agent.baseline_version());
         launcher.arguments.push("--yes".into());
         launcher.arguments.push(agent.package().into());
         launcher
@@ -276,11 +282,20 @@ impl Launcher {
                 // A copy the user already has (Zed, ~/.gemini, PATH) wins; otherwise Float
                 // downloads the pinned server before starting it, instead of letting an
                 // npm launcher fetch ~470 MB inside the `initialize` handshake (ADR-0135).
-                let binary = match Self::find_antigravity() {
-                    Some(binary) => binary,
-                    None => super::antigravity::ensure().await?,
+                let (binary, version) = match Self::find_antigravity() {
+                    Some(binary) => (binary, None),
+                    None => {
+                        if let Some(launcher) = super::maintenance::launcher(agent).await? {
+                            return Ok(launcher);
+                        }
+                        (
+                            super::antigravity::ensure().await?,
+                            Some(super::antigravity::AGY_VERSION),
+                        )
+                    }
                 };
                 let mut launcher = Self::at(binary.clone());
+                launcher.managed_version = version;
                 if cfg!(target_os = "linux")
                     && binary
                         .file_name()

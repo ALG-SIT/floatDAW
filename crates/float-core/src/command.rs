@@ -1190,7 +1190,7 @@ pub struct MoveMeterChange {
     pub position: BeatTick,
 }
 
-/// Changes one existing positioned meter value.
+/// Changes one existing meter value, including the origin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetMeterChangeValue {
     /// Meter change to edit.
@@ -1199,6 +1199,15 @@ pub struct SetMeterChangeValue {
     pub numerator: u8,
     /// Beat-note denominator.
     pub denominator: u8,
+    /// Optional positive beat groups; an empty list clears explicit grouping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beat_groups: Vec<u8>,
+}
+
+impl SetMeterChangeValue {
+    fn signature(&self) -> Result<TimeSignature, ProjectError> {
+        TimeSignature::with_beat_groups(self.numerator, self.denominator, &self.beat_groups)
+    }
 }
 
 /// Deletes one existing non-origin meter change.
@@ -2566,7 +2575,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             project.meta_mut().set_meter_map(meter_map)?;
         }
         Command::SetMeterChangeValue(command) => {
-            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            let signature = command.signature()?;
             let meter_map = project
                 .meta()
                 .meter_map()
@@ -3423,7 +3432,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::MoveMeterChange(command) => command.position.validate()?,
         Command::SetMeterChangeValue(command) => {
-            TimeSignature::new(command.numerator, command.denominator)?;
+            command.signature()?;
         }
         Command::DeleteMeterChange(_) => {}
         Command::SetClipStretch(command) => {
@@ -3732,7 +3741,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 .move_change(command.id, command.position)?;
         }
         Command::SetMeterChangeValue(command) => {
-            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            let signature = command.signature()?;
             project
                 .meta()
                 .meter_map()

@@ -14,6 +14,40 @@ fn meter_id(value: u128) -> MeterChangeId {
     MeterChangeId::from_uuid(Uuid::from_u128(value))
 }
 
+#[test]
+fn grouped_meter_command_is_validated_and_restored_by_undo() {
+    let mut bus = CommandBus::new(project());
+    let command = |groups: &[u8]| -> Command {
+        serde_json::from_value(serde_json::json!({
+            "kind": "set_meter_change_value",
+            "payload": { "id": meter_id(0), "numerator": 7, "denominator": 8, "beat_groups": groups }
+        }))
+        .unwrap()
+    };
+    let before = bus.project().clone();
+    for invalid in [&[2, 2][..], &[0, 7], &[255, 255, 9]] {
+        let context = ApplyContext::execute(Actor::User, Timestamp::new(1), policy());
+        assert!(
+            bus.apply_batch(Batch::new("invalid", vec![command(invalid)]), context)
+                .is_err()
+        );
+        assert_eq!(bus.project(), &before);
+    }
+    apply(&mut bus, command(&[2, 2, 3]), 2, false);
+    let value = serde_json::to_value(bus.project().meta().time_signature()).unwrap();
+    assert_eq!(value["beat_groups"], serde_json::json!([2, 2, 3]));
+    let after = bus.project().clone();
+    let map = after.meta().meter_map();
+    let at_group = BeatTick::new(QUARTER).unwrap();
+    assert_eq!(map.bar_beat_tick_at(at_group), (1, 3, 0));
+    assert!(map.grid_line_at_or_after(at_group).is_group());
+    assert!(!map.grid_line_at_or_after(at_group).is_bar());
+    bus.undo(&policy(), false).unwrap();
+    assert_eq!(bus.project(), &before);
+    bus.redo(&policy(), false).unwrap();
+    assert_eq!(bus.project(), &after);
+}
+
 fn project() -> Project {
     Project::new(
         ProjectMeta::new(
@@ -136,6 +170,7 @@ fn every_meter_command_undoes_and_redoes_exactly() {
             id,
             numerator: 7,
             denominator: 8,
+            beat_groups: vec![2, 2, 3],
         }),
         Command::DeleteMeterChange(DeleteMeterChange { id }),
     ];

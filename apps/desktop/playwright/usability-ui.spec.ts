@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 import type { TrackDetail } from "../src/types";
 import { dbToUnit } from "../src/components/dbMapping";
@@ -9,6 +9,23 @@ test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-s
 const track = (id: string, name: string, kind: TrackDetail["kind"] = "audio"): TrackDetail => ({
   track_id: id, name, kind, gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
 });
+async function scrollToFader(page: Page) {
+  const bank = page.locator(".mixer-strips");
+  const strip = bank.locator(".channel-strip").first();
+  const header = strip.locator(".strip-header");
+  await expect(header).toBeInViewport();
+  const before = (await header.boundingBox())!;
+  expect((await strip.boundingBox())!.width).toBe(98);
+  // Wheel over the sticky header, not a dial or the fader (which edit values).
+  await header.hover();
+  await page.mouse.wheel(0, await bank.evaluate(el => el.scrollHeight));
+  await expect.poll(() => bank.evaluate(el =>
+    el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1,
+  )).toBe(true);
+  expect((await header.boundingBox())!.y).toBeCloseTo(before.y, 0);
+  return strip;
+}
+
 const tracks = [
   track("a", "Drums"), track("b", "A Track Name That Is Much Longer Than The Mixer Strip Can Possibly Show", "midi"),
   track("c", "Bass", "midi"), track("m", "Master", "master"),
@@ -20,11 +37,10 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     await installTauriFixture(page, { tracks });
     await page.goto("/");
     await page.getByRole("tab", { name: "Mixer", exact: true }).click();
-    const strip = page.locator(".mixer-strips .channel-strip").first();
-    await expect(strip).toBeVisible();
+    const strip = await scrollToFader(page);
     const ticks = strip.locator(".fader-scale i");
-    await expect(ticks).toHaveCount(5);
-    expect(await ticks.allTextContents()).toEqual(["+6", "0", "-30", "-60", "−∞"]);
+    const expected = ["+6", "+3", "0", "-15", "-30", "-45", "-60", "-75", "-85", "−∞"];
+    await expect(ticks).toHaveText(expected);
     // Geometry: every tick is inside the fader travel's vertical span and visible.
     const geo = await strip.evaluate(node => {
       const scale = node.querySelector<HTMLElement>(".fader-scale")!.getBoundingClientRect();
@@ -41,21 +57,22 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     });
     await testInfo.attach("scale-geometry", { body: JSON.stringify(geo, null, 2), contentType: "application/json" });
     const visible = geo.ticks.filter(tick => tick.display !== "none");
-    const expected = geo.controlHeight <= 75 ? ["0", "-60", "−∞"] : geo.controlHeight <= 110 ? ["+6", "0", "-60", "−∞"] : ["+6", "0", "-30", "-60", "−∞"];
+    expect(geo.controlHeight).toBe(223);
+    expect(geo.scale.top).toBeCloseTo(geo.travel.top, 0);
+    expect(geo.scale.bottom).toBeCloseTo(geo.travel.bottom, 0);
     expect(visible.map(tick => tick.text)).toEqual(expected);
-    const db: Record<string, number> = { "+6": 6, "0": 0, "-30": -30, "-60": -60, "−∞": -90 };
-    for (const tick of visible) {
+    const db = [6, 3, 0, -15, -30, -45, -60, -75, -85, -90];
+    for (const [index, tick] of visible.entries()) {
       expect(tick.visibility).toBe("visible");
       expect(Number(tick.opacity)).toBeGreaterThan(0.5);
       expect(Number.parseFloat(tick.fontSize)).toBeGreaterThanOrEqual(9);
       expect(tick.top).toBeGreaterThanOrEqual(geo.scale.top - 8);
       expect(tick.bottom).toBeLessThanOrEqual(geo.scale.bottom + 8);
       expect(tick.right).toBeLessThanOrEqual(geo.travel.left + 1); // never overlaps the draggable travel
-      expect(Math.abs((tick.top + tick.bottom) / 2 - (geo.scale.bottom - dbToUnit(db[tick.text!]) * geo.scale.height))).toBeLessThan(1);
+      expect(Math.abs((tick.top + tick.bottom) / 2 - (geo.scale.bottom - dbToUnit(db[index]) * geo.scale.height))).toBeLessThan(1);
     }
     for (let i = 1; i < visible.length; i++) expect(visible[i].top).toBeGreaterThanOrEqual(visible[i - 1].bottom);
-    // Every strip control must be visible without scrolling inside the real scroll container, or
-    // at worst reachable by scrolling it. Full travel (top = max, bottom = min) must be on screen.
+    // At the bottom, the sticky header must leave the entire scale and travel exposed.
     const clip = await strip.evaluate(node => {
       const box = node.closest<HTMLElement>(".mixer-strips")!;
       const c = box.getBoundingClientRect();
@@ -63,7 +80,7 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
       return {
         container: { top: c.top, bottom: c.bottom }, scrollTop: box.scrollTop, scrollable: box.scrollHeight > box.clientHeight + 1,
         viewport: window.innerHeight,
-        travel: rect(".fader-travel"), readout: rect(".fader-value"),
+        header: rect(".strip-header"), travel: rect(".fader-travel"), readout: rect(".fader-value"),
         name: rect(":scope > .strip-header > .strip-name"), buttons: rect(".channel-buttons"),
       };
     });
@@ -76,8 +93,23 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
       expect(tick.top).toBeGreaterThanOrEqual(clip.container.top);
       expect(tick.bottom).toBeLessThanOrEqual(Math.min(clip.container.bottom, clip.viewport));
     }
-    expect(clip.scrollable).toBe(false);
+    expect(clip.scrollable).toBe(true);
+    expect(clip.travel.top).toBeGreaterThanOrEqual(clip.header.bottom);
+    expect(visible[0].top).toBeGreaterThanOrEqual(clip.header.bottom);
     await page.screenshot({ path: `${SHOTS}/mixer-${size.width}x${size.height}.png` });
+    // The readout above the scale can sit behind the sticky name in the short dock.
+    // Scroll back one notch, then click its actual center without locator auto-scroll.
+    const readout = strip.locator(".fader-value");
+    await strip.locator(".strip-header").hover();
+    await page.mouse.wheel(0, -40);
+    await expect.poll(async () => (await readout.boundingBox())!.y).toBeGreaterThan(clip.readout.top);
+    const value = (await readout.boundingBox())!;
+    expect(value.y).toBeGreaterThanOrEqual(clip.header.bottom);
+    expect(value.y + value.height).toBeLessThanOrEqual(clip.container.bottom);
+    await page.mouse.click(value.x + value.width / 2, value.y + value.height / 2);
+    await expect(strip.locator(".fader-value-input")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(readout).toHaveText("0.0 dB");
     await strip.screenshot({ path: `${SHOTS}/mixer-strip-${size.width}x${size.height}.png` });
   });
 }
@@ -97,14 +129,14 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     });
     await page.goto("/");
     await page.getByRole("tab", { name: "Mixer", exact: true }).click();
-    const strip = page.locator(".mixer-strips .channel-strip").first();
+    const strip = await scrollToFader(page);
     const travel = strip.locator(".fader-travel");
     const read = async () => page.evaluate(() => (window as unknown as { __vol: number[] }).__vol.slice());
     const b = (await travel.boundingBox())!;
     const x = b.x + b.width / 2;
     // Hit test: the travel's top and bottom pixels belong to the travel, not to a covering element.
     for (const y of [b.y + 1, b.y + b.height - 2]) {
-      expect(await page.evaluate(([px, py]) => !!document.elementFromPoint(px, py)?.closest(".fader-travel"), [x, y])).toBe(true);
+      expect(await travel.evaluate((el, point) => el.contains(document.elementFromPoint(point.x, point.y)), { x, y })).toBe(true);
     }
     await page.mouse.click(x, b.y + 1);
     await page.mouse.click(x, b.y + b.height - 2);

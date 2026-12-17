@@ -1,5 +1,5 @@
 /* Mixer and Inspector expose the same compact insert controls. */
-.dock-content .mixer-strips .channel-strip .plugin-insert-row,
+.strip-bank .strip-channel .plugin-insert-row,
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row {
   display: grid;
   grid-template-columns: 12px minmax(0, 1fr) 13px;
@@ -10,8 +10,8 @@
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  height: 20px;
-  min-height: 20px;
+  height: 21px;
+  min-height: 21px;
   max-height: none;
   box-sizing: border-box;
   padding: 1px 2px;
@@ -27,23 +27,23 @@
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row {
   border: 0;
 }
-.dock-content .mixer-strips .channel-strip .plugin-insert-row:hover,
+.strip-bank .strip-channel .plugin-insert-row:hover,
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row:hover {
   background: var(--surface-3, #3a3e47);
 }
-.dock-content .mixer-strips .channel-strip .plugin-insert-row:hover {
+.strip-bank .strip-channel .plugin-insert-row:hover {
   border-color: var(--accent);
 }
-.dock-content .mixer-strips .channel-strip .plugin-insert-row.bypassed,
+.strip-bank .strip-channel .plugin-insert-row.bypassed,
 .ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row.bypassed {
   opacity: .55;
   background: var(--surface-1);
 }
-.dock-content .mixer-strips .channel-strip .plugin-insert-row:has(.insert-extra:not(:empty), .insert-health-badge) {
+.strip-bank .strip-channel .plugin-insert-row:has(.insert-extra:not(:empty), .insert-health-badge) {
   grid-template-rows: 16px 12px;
   height: 33px;
 }
-.dock-content .mixer-strips .plugin-insert-row .plugin-insert-power,
+.strip-bank .plugin-insert-row .plugin-insert-power,
 .ci-track-panel .device-card-compact > .plugin-insert-power {
   grid-column: 1;
   grid-row: 1;
@@ -63,17 +63,17 @@
   opacity: .6;
   line-height: 1;
 }
-.dock-content .mixer-strips .plugin-insert-row .plugin-insert-power.active,
+.strip-bank .plugin-insert-row .plugin-insert-power.active,
 .ci-track-panel .device-card-compact > .plugin-insert-power.on {
   color: var(--accent);
   background: transparent;
   opacity: 1;
 }
-.dock-content .mixer-strips .plugin-insert-row .plugin-insert-power:hover:not(:disabled),
+.strip-bank .plugin-insert-row .plugin-insert-power:hover:not(:disabled),
 .ci-track-panel .device-card-compact > .plugin-insert-power:hover:not(:disabled) {
   background: transparent;
 }
-.dock-content .mixer-strips .plugin-insert-row .plugin-insert-name,
+.strip-bank .plugin-insert-row .plugin-insert-name,
 .ci-track-panel .device-card-compact .plugin-insert-name {
   grid-column: 2;
   grid-row: 1;
@@ -94,7 +94,7 @@
   font-size: var(--font-xs);
   line-height: 16px;
 }
-.dock-content .mixer-strips .plugin-insert-row .plugin-insert-actions,
+.strip-bank .plugin-insert-row .plugin-insert-actions,
 .ci-track-panel .device-card-compact .plugin-insert-actions {
   grid-column: 3;
   grid-row: 1;
@@ -103,7 +103,7 @@
   justify-content: flex-end;
   gap: 1px;
 }
-.dock-content .mixer-strips .plugin-insert-row .plugin-insert-actions > .plugin-insert-remove,
+.strip-bank .plugin-insert-row .plugin-insert-actions > .plugin-insert-remove,
 .ci-track-panel .device-card-compact .plugin-insert-actions > .plugin-insert-remove {
   flex: 0 0 13px;
   width: 13px;
@@ -125,10 +125,10 @@
 .plugin-insert-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .ci-track-panel .device-chain-instruments > .instrument-add > button { width: 100%; min-width: 0; min-height: 20px; padding: 1px 2px; border: 1px dashed var(--line); border-radius: var(--radius-xs); font-size: var(--font-2xs); }
 
-.dock-content .mixer-strips .channel-strip .effect-insert-group,
-.dock-content .mixer-strips .channel-strip .unknown-insert-group { flex: 1 1 auto; min-height: 0; }
-.dock-content .mixer-strips .plugin-insert-group-header .inserts-add-btn,
-.dock-content .mixer-strips .plugin-insert-group-header .instrument-add > button,
+.strip-bank .strip-channel .effect-insert-group,
+.strip-bank .strip-channel .unknown-insert-group { flex: 1 1 auto; min-height: 0; }
+.strip-bank .plugin-insert-group-header .inserts-add-btn,
+.strip-bank .plugin-insert-group-header .instrument-add > button,
 .ci-track-panel .plugin-insert-group-header .plugin-insert-add,
 .ci-track-panel .plugin-insert-group-header .instrument-add > button {
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 18px;

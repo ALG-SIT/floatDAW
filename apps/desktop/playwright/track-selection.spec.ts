@@ -114,6 +114,7 @@ test("mixer effect insert is atomic, uses independent IDs, preserves selection a
   await b.locator(".inserts-add-btn").click();
   await expect(page.locator(".channel-strip.selected")).toHaveCount(2);
   await expect(page.getByText("Effects apply to selected compatible tracks.", { exact: false })).toBeVisible();
+  await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("textbox").fill("Chorus");
   await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("button", { name: /^Chorus\b/ }).click();
   const batch = (await calls(page))[0].args.batch!;
   expect(batch.commands).toHaveLength(2);
@@ -123,6 +124,7 @@ test("mixer effect insert is atomic, uses independent IDs, preserves selection a
   await expect(page.locator(".channel-strip.selected")).toHaveCount(2);
   await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_reject_next"));
   await b.locator(".inserts-add-btn").click();
+  await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("textbox").fill("Chorus");
   await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("button", { name: /^Chorus\b/ }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Test atomic refusal" })).toBeVisible();
   expect(await calls(page)).toHaveLength(2);

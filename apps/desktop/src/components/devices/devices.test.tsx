@@ -524,6 +524,20 @@ describe("built-in device editors", () => {
     expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
   });
 
+  it("sets the selected zone's root from a black key without auditioning", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    await act(async () => { container.querySelector<HTMLButtonElement>("[data-zone='zone2']")!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>(".sampler-root-mode")!.click(); });
+    await act(async () => {
+      pointer(container.querySelector("[data-key='61']")!, "pointerdown", 7, 20);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    expect(calls("trigger_instrument_note")).toHaveLength(0);
+    expect(calls("set_plugin_editor_parameter")).toEqual([
+      expect.objectContaining({ paramId: "zone2_root_note", value: 61 }),
+    ]);
+  });
+
   it("says so plainly when no zone holds a sample", async () => {
     await render("float.sampler");
     // A sampler has no voice of its own, so an empty one must explain itself.
@@ -560,9 +574,9 @@ describe("built-in device editors", () => {
     expect(container.querySelector("[data-testid='sampler-sample-name']")!.textContent).toBe("piano");
     const buttons = Array.from(container.querySelectorAll(".device-sample-strip button")) as HTMLButtonElement[];
     // A detached editor may not reach an arbitrary file, so it offers no Load.
-    expect(buttons.map((node) => node.textContent)).toEqual(["Play", "Clear"]);
+    expect(buttons.map((node) => node.textContent)).toEqual(["Root · C4", "Play", "Clear"]);
     await act(async () => {
-      buttons[1].click();
+      buttons[2].click();
     });
     expect(calls("clear_instrument_sample")).toEqual([{ instanceId: "inst-float.sampler", slot: 0 }]);
   });

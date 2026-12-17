@@ -3,15 +3,18 @@ import { keyAt, keyPrefersFlats, pitchClassName } from "../harmony";
 import { useI18n } from "../i18n";
 import { formatMusicalTick, sampleToBeatTick } from "../renderer";
 import type { DesktopState, TransportView } from "../types";
+import { TransportMeterControl, type MeterEditCommand } from "./TransportMeterControl";
 
 interface Props {
-  project: Pick<DesktopState, "sample_rate" | "tempo_bpm" | "tempo_changes" | "meter_segments" | "harmony">;
+  project: Pick<DesktopState, "sample_rate" | "tempo_bpm" | "tempo_changes" | "meter_segments" | "harmony" | "revision" | "project_path">;
   transport?: TransportView;
   tempoInput: ReactNode;
   onRevealKeyLane: () => void;
+  meterDisabled: boolean;
+  onMeterCommit: (command: MeterEditCommand, baseRevision: number) => void;
 }
 
-export function TransportDisplay({ project, transport, tempoInput, onRevealKeyLane }: Props) {
+export function TransportDisplay({ project, transport, tempoInput, onRevealKeyLane, meterDisabled, onMeterCommit }: Props) {
   const { t } = useI18n();
   const sample = transport?.position_sample ?? 0;
   const tick = sampleToBeatTick(sample, { sampleRate: project.sample_rate, tempoBpm: project.tempo_bpm, tempoChanges: project.tempo_changes });
@@ -30,7 +33,8 @@ export function TransportDisplay({ project, transport, tempoInput, onRevealKeyLa
     <div className="transport-readout"><strong>{Math.floor(tenths / 600)}:{seconds}.{tenths % 10}</strong><span>{t("propG.time")}</span></div>
     <label className="transport-readout transport-bpm">{tempoInput}<span>{t("transport.tempo")}</span></label>
     {(meter || key) && <div className="transport-readout transport-meter">
-      {meter && <strong>{meter.time_signature.numerator}/{meter.time_signature.denominator}</strong>}
+      {meter && <TransportMeterControl key={project.project_path} segment={meter} revision={project.revision}
+        disabled={meterDisabled} onCommit={onMeterCommit} />}
       {key ? <button type="button" className="transport-key" title={t("chords.editKey")}
         aria-label={`${pitchClassName(key.tonic, keyPrefersFlats(key))} ${t(`chords.mode.${key.mode}`)} · ${t("chords.editKey")}`}
         onClick={onRevealKeyLane}>{pitchClassName(key.tonic, keyPrefersFlats(key))}{keyMode}</button>

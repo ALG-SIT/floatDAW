@@ -10,10 +10,13 @@ use std::sync::{
 use std::time::{Duration, Instant};
 mod computer;
 
+type InstanceLocks = Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>;
+
 #[derive(Default, Clone)]
 pub(crate) struct NativeEditors {
     sessions: Arc<Mutex<HashMap<InstanceId, Session>>>,
-    instance_locks: Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>,
+    instance_locks: InstanceLocks,
+    window_locks: InstanceLocks,
     shutting_down: Arc<AtomicBool>,
     handoff_active: Arc<AtomicBool>,
     computer_frames: Arc<Mutex<HashMap<InstanceId, computer::Frame>>>,
@@ -98,9 +101,12 @@ impl NativeEditors {
             .owner_process()
     }
 
-    fn instance_lock(&self, instance: InstanceId) -> Result<Arc<Mutex<()>>, &'static str> {
-        let mut locks = self
-            .instance_locks
+    fn lock_for(
+        &self,
+        locks: &InstanceLocks,
+        instance: InstanceId,
+    ) -> Result<Arc<Mutex<()>>, &'static str> {
+        let mut locks = locks
             .lock()
             .map_err(|_| "plugin editor registry unavailable")?;
         if self.shutting_down.load(Ordering::Acquire) {
@@ -111,6 +117,30 @@ impl NativeEditors {
                 .entry(instance)
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         ))
+    }
+
+    fn instance_lock(&self, instance: InstanceId) -> Result<Arc<Mutex<()>>, &'static str> {
+        self.lock_for(&self.instance_locks, instance)
+    }
+
+    /// Serializes a complete native/generic window choice, including the webview lookup and build.
+    /// Tauri can wait for its event loop; shutdown on that loop therefore waits for native
+    /// lifecycle operations only, never for this UI gate.
+    pub(crate) fn with_window_operation<T>(
+        &self,
+        instance: InstanceId,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let lock = self
+            .lock_for(&self.window_locks, instance)
+            .map_err(str::to_owned)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| "plugin editor registry unavailable".to_owned())?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("plugin editor registry is shutting down".into());
+        }
+        operation()
     }
 
     fn with_instance_operation<T>(
@@ -128,15 +158,28 @@ impl NativeEditors {
         operation()
     }
 
-    /// Returns false when no usable native view opens, allowing a generic editor.
-    pub(crate) fn open(
+    /// Chooses the native view or leaves the processor available to the generic editor.
+    pub(crate) fn prepare_window(
         &self,
         facade: &DesktopFacade,
         state: &PluginEditorState,
         title: &str,
+        prefer_native: bool,
     ) -> Result<bool, String> {
         let instance = state.instance_id;
-        self.with_instance_operation(instance, || self.open_locked(facade, state, title))
+        self.with_instance_operation(instance, || {
+            if self.handoff_active.load(Ordering::Acquire) {
+                return Err(
+                    "native plug-in editors are paused while opening another project".into(),
+                );
+            }
+            if prefer_native && self.open_locked(facade, state, title)? {
+                return Ok(true);
+            }
+            // Settle any vendor gestures before letting a generic editor access the processor.
+            self.close_locked(instance)?;
+            Ok(false)
+        })
     }
 
     fn open_locked(
@@ -145,9 +188,6 @@ impl NativeEditors {
         state: &PluginEditorState,
         title: &str,
     ) -> Result<bool, String> {
-        if self.handoff_active.load(Ordering::Acquire) {
-            return Err("native plug-in editors are paused while opening another project".into());
-        }
         let instance = state.instance_id;
         let Some(editor) = facade.native_plugin_editor(instance)? else {
             return Ok(false);
@@ -372,7 +412,7 @@ impl NativeEditors {
             }
         };
         // Wait for any open operation admitted before the flag changed. New opens check the flag
-        // in open_locked and cannot call the vendor after this barrier.
+        // in prepare_window and cannot call the vendor after this barrier.
         for lock in locks {
             let guard = match lock.lock() {
                 Ok(guard) => guard,
@@ -2056,6 +2096,63 @@ mod tests {
         same_started_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("same-instance operation should continue after release");
+    }
+
+    #[test]
+    fn simultaneous_window_opens_build_once_per_instance_without_relocking_native() {
+        let editors = NativeEditors::default();
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let other = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let created = AtomicBool::new(false);
+        let (first_checked, entered) = std::sync::mpsc::channel();
+        let (release, first_can_build) = std::sync::mpsc::channel();
+        let (second_attempting, attempted) = std::sync::mpsc::channel();
+        let (second_done, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn({
+                let editors = &editors;
+                let created = &created;
+                move || {
+                    editors.with_window_operation(instance, || {
+                        // Native preparation must be able to take its lock inside the UI gate.
+                        let native_lock = editors.instance_lock(instance).unwrap();
+                        drop(
+                            native_lock
+                                .try_lock()
+                                .expect("native lifecycle lock is free"),
+                        );
+                        assert!(!created.load(Ordering::Acquire));
+                        first_checked.send(()).unwrap();
+                        first_can_build
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        created.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                }
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            let second = scope.spawn(|| {
+                second_attempting.send(()).unwrap();
+                second_done
+                    .send(editors.with_window_operation(instance, || {
+                        // The existing window should be visible instead of creating another.
+                        Ok(created.load(Ordering::Acquire))
+                    }))
+                    .unwrap();
+            });
+            attempted.recv_timeout(Duration::from_secs(2)).unwrap();
+            editors.with_window_operation(other, || Ok(())).unwrap();
+            let while_building = done.recv_timeout(Duration::from_millis(30));
+            release.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            second.join().unwrap();
+            assert!(matches!(
+                while_building,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(done.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(true));
+        });
     }
 
     #[test]

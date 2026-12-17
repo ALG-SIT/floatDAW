@@ -6,6 +6,7 @@ import { Icon } from "./components/Icon";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
+import { RecordingWaveform } from "./components/RecordingWaveform";
 import { FileDropPreview } from "./components/FileDropPreview";
 import { ClipStretchBadge } from "./components/LoopTempoMatch";
 import { useLoopDrop, LoopDropPreview } from "./components/LoopDropPreview";
@@ -58,6 +59,7 @@ import { automationTargetDetails } from "./automationTarget";
 import { panToPercent } from "./panUnits";
 import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 import { CHORD_LANE_HEIGHT } from "./components/ChordLane";
+import { isTextEditingTarget } from "./desktopInteraction";
 
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
@@ -91,6 +93,7 @@ export function timelineContentHeight(availableContentHeight: number, tracksHeig
 }
 
 interface Props {
+  recording?: import("./types").RecordingStatus;
   trackColors?: TrackColors;
   tracks: TrackDetail[];
   projectTracks?: TrackDetail[];
@@ -341,6 +344,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     return () => window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
   }, []);
   const located = useMemo(() => locateClips(tracks), [tracks]);
+  const projectClips = useMemo(() => projectTracks === tracks ? located : locateClips(projectTracks), [located, projectTracks, tracks]);
   tracksRef.current = projectTracks;
 
   // Tempo-map-only viewport for clip timebase conversion. The tick<->sample
@@ -369,7 +373,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
     return previews;
   }, [projectTracks, trackGroups, timebase]);
-  const projectEnd = Math.max(sampleRate, projectEndSample(projectTracks, timebase));
+  const recording = props.recording;
+  const recordingTop = recording && trackLayouts.find(layout => layout.trackId === recording.armed_track)?.top;
+  const captureEnd = recording ? (recording.preview_start_sample ?? 0) + recording.preview_frames : 0;
+  const projectEnd = Math.max(sampleRate, projectEndSample(projectTracks, timebase), captureEnd);
 
   const buildViewport = useCallback((): Viewport | null => {
     const canvas = glRef.current;
@@ -845,7 +852,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, [buildViewport, located, tracks, trackLayouts]);
 
   const onPointerDown = useCallback((event: React.PointerEvent) => {
-    if (event.button !== 0 || dragRef.current) return;
+    if (event.button !== 0 || dragRef.current || isTextEditingTarget(event.target)
+      || (event.target instanceof Element && event.target.closest("button"))) return;
     clearHover();
     setMenu(null);
     const { x, y } = pointerPosition(event);
@@ -864,6 +872,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (!event.shiftKey && !handle) seekAt(x, event.altKey);
       return;
     }
+    containerRef.current?.focus({ preventScroll: true });
     const hit = hitTest(x, y);
     if (!hit) {
       if (!event.shiftKey) onSelectionChange(new Set(), null);
@@ -1056,7 +1065,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, [buildViewport, seekAt, clearHover, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
-    .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
+    .map((id) => projectClips.get(id)).filter((item): item is LocatedClip => Boolean(item)), [projectClips, selectedClipIds]);
   const copy = useCallback(() => {
     const clips = selectedLocated();
     clipboardRef.current = clips.length ? { revision, clips: structuredClone(clips) } : null;
@@ -1077,7 +1086,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       placement: placementAt(quantize(starts[index]), item.clip, timebase),
     }));
 
-    const virtualTracks = tracks.map((track) => {
+    const virtualTracks = projectTracks.map((track) => {
       const incoming = activeClips.filter((clip, idx) => clips[idx].track.track_id === track.track_id);
       return {
         ...track,
@@ -1095,7 +1104,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }}));
 
     onApplyInternalBatch({ label: t("cmd.pasteClips"), commands: [...primaryCmds, ...overlapCmds] });
-  }, [onApplyInternalBatch, playheadSample, quantize, timebase, tracks]);
+  }, [onApplyInternalBatch, playheadSample, projectTracks, quantize, timebase]);
   const duplicate = useCallback(() => {
     const clips = selectedLocated();
     if (!clips.length) return;
@@ -1278,7 +1287,20 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
       onPointerCancel={cancelPointer} onLostPointerCapture={cancelPointer}
       onPointerLeave={() => { if (!dragRef.current) clearHover(); }}
+      onKeyDown={event => {
+        // Only the region surface owns this shortcut, not its controls or portaled editors.
+        if (event.target !== event.currentTarget || event.defaultPrevented || event.nativeEvent.isComposing
+          || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "a") return;
+        event.preventDefault();
+        if (event.repeat || dragRef.current || rubberBand) return;
+        const ids = new Set(projectClips.keys());
+        const anchor = lastSelectedClipId && located.has(lastSelectedClipId) ? lastSelectedClipId
+          : located.keys().next().value ?? ids.values().next().value ?? null;
+        onSelectionChange(ids, anchor);
+      }}
       onContextMenu={(event) => {
+        if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)
+          || isTextEditingTarget(event.target)) return;
         event.preventDefault();
         const p = pointerPosition(event as unknown as React.PointerEvent);
         if (p.y < RULER_HEIGHT_PX) return;
@@ -1290,6 +1312,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         setMenu({ x: event.clientX, y: event.clientY, clipId: hit?.clip.clip_id ?? null, trackId: layout?.trackId ?? null, sample });
       }}>
       <canvas id="timeline-region-canvas" ref={glRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+      {recording && recordingTop !== undefined && <RecordingWaveform recording={recording} view={view}
+        width={visibleWidth} top={recordingTop + CLIP_BODY_INSET_PX} height={LANE_HEIGHT_PX - 2 * CLIP_BODY_INSET_PX} />}
       {peakError && <button className="timeline-peak-error" type="button" onClick={() => { setPeakError(null); setPeakVersion((version) => version + 1); }}>
         {t("timeline.waveformUnavailableRetry")}
       </button>}

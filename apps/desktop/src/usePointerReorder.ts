@@ -80,7 +80,8 @@ export function usePointerReorder<T>({ items, scopeKey, disabled, getId, onReord
       }
       if (scrollable) {
         const rect = scrollable.getBoundingClientRect();
-        const edge = Math.min(32, Math.max(16, rect.height * 0.12));
+        // Keep the centers of the first and last compact FX rows stable drop targets.
+        const edge = Math.min(32, rect.height * 0.12);
         let delta = 0;
         const insideHorizontalBounds = session.currentX >= rect.left && session.currentX <= rect.right;
         if (insideHorizontalBounds && session.currentY < rect.top + edge && scrollable.scrollTop > 0) delta = -12;

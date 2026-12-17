@@ -45,6 +45,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     entries: [
       { id: "undo", label: "shortcuts.undo", chords: [{ primary: true, keys: ["Z"] }] },
       { id: "redo", label: "shortcuts.redo", chords: [{ primary: true, shift: true, keys: ["Z"] }, { primary: true, keys: ["Y"] }] },
+      { id: "selectAllRegions", label: "shortcuts.selectAllRegions", chords: [{ primary: true, keys: ["A"] }] },
       { id: "delete", label: "shortcuts.delete", chords: [{ keys: ["Delete"] }, { keys: ["Backspace"] }] },
       { id: "duplicate", label: "shortcuts.duplicate", chords: [{ primary: true, keys: ["D"] }] },
       { id: "split", label: "shortcuts.split", chords: [{ primary: true, keys: ["E"] }] },

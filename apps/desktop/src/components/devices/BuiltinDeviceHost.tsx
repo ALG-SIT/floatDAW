@@ -85,10 +85,6 @@ export interface BuiltinDeviceHostProps {
   noteRange?: readonly [number, number] | null;
   device: DeviceComponent;
   enabled: boolean;
-  powerPending: boolean;
-  onSetEnabled: (enabled: boolean) => void;
-  name: string;
-  onClose: () => void;
   parameters: readonly PluginEditorParameter[];
   onCommit: (values: ParamValues) => Promise<boolean>;
   onPreview: (id: string, value: number) => Promise<unknown>;
@@ -106,12 +102,12 @@ export interface BuiltinDeviceHostProps {
   drumTrack?: DrumEditorTrack;
 }
 
-export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, noteRange, device: Device, enabled, powerPending, onSetEnabled, name, onClose, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false, drumTrack }: BuiltinDeviceHostProps) {
+export function BuiltinDeviceHost({ instanceId, pluginId, sampleRate, noteRange, device: Device, enabled, parameters, onCommit, onPreview, meterIntervalMs = 50, mediaSlots = [], canLoadFiles = false, drumTrack }: BuiltinDeviceHostProps) {
   const ctl = useDeviceController({ parameters, onCommit, onPreview });
   const meters = useEditorMeters(instanceId, meterIntervalMs > 0, Device === PhysicalDevice ? Math.max(120, meterIntervalMs) : meterIntervalMs);
   const instrument = Device === PhysicalDevice || Device === DrumDevice || Device === SamplerDevice || Device === SynthEditorDevice;
   return (
-    <DeviceFrame name={name} enabled={enabled} powerPending={powerPending} onSetEnabled={onSetEnabled} onClose={onClose} instrument={instrument} meters={meters} hasOwnOutputMeter={Device === DrumDevice}>
+    <DeviceFrame enabled={enabled} instrument={instrument} meters={meters} hasOwnOutputMeter={Device === DrumDevice}>
       <Device ctl={ctl} pluginId={pluginId} parameters={parameters} meters={meters} sampleRate={sampleRate} noteRange={noteRange} instanceId={instanceId} mediaSlots={mediaSlots} canLoadFiles={canLoadFiles} drumTrack={drumTrack} />
     </DeviceFrame>
   );

@@ -7,6 +7,10 @@
   ],
   "permissions": [
     "allow-wait-until-ready",
+    "allow-app-update-status",
+    "allow-check-app-update",
+    "allow-download-app-update",
+    "allow-apply-app-update",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-open-musical-typing",
@@ -140,6 +144,7 @@
     "allow-load-factory-instrument",
     "allow-clear-instrument-sample",
     "allow-set-plugin-editor-parameter",
+    "allow-plugin-editor-setting",
     "allow-set-plugin-editor-enabled",
     "allow-set-plugin-editor-parameters",
     "allow-get-plugin-catalog",

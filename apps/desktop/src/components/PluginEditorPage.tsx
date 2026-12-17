@@ -16,6 +16,7 @@ import { SYNTH_WAVEFORMS } from "./SynthDevice";
 import { BuiltinDeviceHost, resolveBuiltinDevice } from "./devices/BuiltinDeviceHost";
 import { formatDb, formatHz, formatMs, formatRatio } from "./devices/deviceMath";
 import "../plugin-editor.css";
+import { PluginSettingsBar } from "./PluginSettingsBar";
 
 export interface PluginEditorPageProps {
   instanceId: string;
@@ -319,6 +320,7 @@ export function PluginEditorPage({
   const inFlightPollRef = useRef(false);
   const inFlightCommitRef = useRef(false);
   const powerPendingRef = useRef(false);
+  const [localRevision, setLocalRevision] = useState<number>();
   const [powerPending, setPowerPending] = useState(false);
   const currentRevisionRef = useRef<number>(0);
   const currentGenerationRef = useRef<number | undefined>(undefined);
@@ -468,6 +470,7 @@ export function PluginEditorPage({
 
         if (updatedState && typeof updatedState.revision === "number") {
           currentRevisionRef.current = updatedState.revision;
+          setLocalRevision(updatedState.revision);
           setState(updatedState);
         }
         setErrorMessage(null);
@@ -507,6 +510,7 @@ export function PluginEditorPage({
 
         if (updatedState && typeof updatedState.revision === "number") {
           currentRevisionRef.current = updatedState.revision;
+          setLocalRevision(updatedState.revision);
           setState(updatedState);
         }
         setErrorMessage(null);
@@ -680,7 +684,6 @@ export function PluginEditorPage({
     );
   }
 
-  const backendLabel = getBackendLabel(state.plugin_id.backend, t);
   const displayName = getPluginDisplayName(
     state.plugin_id.backend,
     state.plugin_id.id,
@@ -696,30 +699,11 @@ export function PluginEditorPage({
   return (
     <main className="plugin-editor-container">
       {transportError && <div role="alert" className="plugin-editor-transport-error" onClick={() => setTransportError(null)}>{transportError}</div>}
-      {!device && <header className="plugin-editor-header">
-        <div className="plugin-editor-identity">
-          <span className="plugin-editor-backend-badge">
-            {backendLabel}
-          </span>
-          <h1 className="plugin-editor-title">{displayName}</h1>
-          <span
-            className={`plugin-editor-status-badge ${
-              state.enabled ? "enabled" : "bypassed"
-            }`}
-          >
-            {state.enabled
-              ? t("pluginEditor.enabled")
-              : t("pluginEditor.bypassed")}
-          </span>
-        </div>
-      </header>}
-
-      {!isExactBuiltin(state.plugin_id.backend) && (
-        <div className="plugin-editor-fallback-banner" role="status">
-          <Icon name="info" size={16} />
-          <span>{t("pluginEditor.fallbackNotice")}</span>
-        </div>
-      )}
+      <PluginSettingsBar key={`${state.instance_id}:${state.plugin_id.backend}:${state.plugin_id.id}`}
+        state={state} name={displayName} builtin={isExactBuiltin(state.plugin_id.backend)}
+        synth={isExactBuiltinSynth(state.plugin_id.backend, state.plugin_id.id)}
+        localRevision={localRevision} pending={powerPending} onPower={setDeviceEnabled}
+        apply={handleApplyValues} reload={pollState} />
 
       {errorMessage && (
         <div className="plugin-editor-error-banner" role="alert">
@@ -737,11 +721,7 @@ export function PluginEditorPage({
             sampleRate={state.sample_rate}
             noteRange={state.note_range}
             device={device}
-            name={displayName}
-            onClose={handleCloseWindow}
             enabled={state.enabled}
-            powerPending={powerPending}
-            onSetEnabled={setDeviceEnabled}
             parameters={state.parameters}
             onCommit={handleDeviceCommit}
             onPreview={handleDevicePreview}

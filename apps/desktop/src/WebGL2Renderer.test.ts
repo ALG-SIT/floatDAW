@@ -75,6 +75,20 @@ it("projects the partial bar and 3/8 beats onto the same ruler coordinates", () 
   expect(timelineGridMarks({ ...view, widthPx: 128 }).filter(mark => !mark.isBar).map(mark => mark.x)).toEqual([0]);
 });
 
+it("accents 7/8 group boundaries without changing bar lines or numbered beats", () => {
+  const view = {
+    startSample: 0, endSample: 96_000, widthPx: 384, heightPx: 400,
+    trackCount: 1, laneHeightPx: 80, sampleRate: 48_000, tempoBpm: 120, dpr: 1,
+    meterSegments: [{ id: "start", start_beat: 0, time_signature: { numerator: 7, denominator: 8, beat_groups: [2, 2, 3] } }],
+  };
+  const marks = timelineGridMarks(view);
+  expect(marks.filter(mark => mark.isBar).map(mark => [mark.x, mark.bar])).toEqual([[0, 1], [336, 2]]);
+  expect(marks.filter(mark => mark.isGroup).map(mark => [mark.x, mark.beat])).toEqual([[96, 3], [192, 5]]);
+  const fills = vi.fn();
+  drawTimelineRuler({ fillText: vi.fn(), fillRect: fills } as unknown as CanvasRenderingContext2D, view);
+  expect(fills.mock.calls.filter(([x, , , height]) => x === 96 && height === 3)).toHaveLength(1);
+});
+
 it("draws musical positions without tempo labels, even at a tempo change", () => {
   const labels = vi.fn<(label: string, x: number, y: number) => void>();
   const ctx = { fillText: labels, fillRect: vi.fn(), measureText: () => ({ width: 55 }) } as unknown as CanvasRenderingContext2D;

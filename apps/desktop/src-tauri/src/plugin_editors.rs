@@ -11,6 +11,8 @@ use float_core::InstanceId;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+use crate::native_plugin_editors::NativeEditors;
+
 /// Window transport selected for the editor.
 #[derive(Clone, Debug, Serialize)]
 pub struct EditorOpened {
@@ -18,7 +20,7 @@ pub struct EditorOpened {
     pub kind: &'static str,
     /// Application window label, absent for a native plugin child window.
     pub window_label: Option<String>,
-    /// Unique, stable title for locating this instance with native computer use.
+    /// Product title. Use the instance identifier, not this label, for targeting.
     pub window_title: String,
     /// Track containing this instance.
     pub track_name: String,
@@ -244,8 +246,30 @@ fn require_running_processor(
 
 pub(crate) fn open(
     app: &tauri::AppHandle,
-    facade: &crate::DesktopFacade,
+    facade: &crate::facade::DesktopFacade,
     instance: InstanceId,
+) -> Result<EditorOpened, String> {
+    open_for_ui(app, facade, instance, true)
+}
+
+pub(crate) fn open_for_ui(
+    app: &tauri::AppHandle,
+    facade: &crate::facade::DesktopFacade,
+    instance: InstanceId,
+    prefer_native: bool,
+) -> Result<EditorOpened, String> {
+    let editors = app.state::<NativeEditors>();
+    editors.with_window_operation(instance, || {
+        open_window(app, &editors, facade, instance, prefer_native)
+    })
+}
+
+fn open_window(
+    app: &tauri::AppHandle,
+    editors: &NativeEditors,
+    facade: &crate::facade::DesktopFacade,
+    instance: InstanceId,
+    prefer_native: bool,
 ) -> Result<EditorOpened, String> {
     let state = facade.plugin_editor_state(instance)?;
     let instance_id = instance.as_uuid().to_string();
@@ -275,17 +299,15 @@ pub(crate) fn open(
         .find(|entry| entry.id == key)
         .map(|entry| entry.name.clone())
         .unwrap_or_else(|| crate::facade::friendly_plugin_name(&state.plugin_id));
-    // Instance identity keeps duplicate plug-ins distinct and survives track renames.
-    let title = format!("{display_name} — {} — Float DAW", instance.as_uuid());
-    if app
-        .state::<crate::native_plugin_editors::NativeEditors>()
-        .open(facade, &state, &title)?
-    {
+    // The editor label and native session carry identity, not the visible title.
+    let title = display_name;
+    if editors.prepare_window(facade, &state, &title, prefer_native)? {
         // A generic window may already exist from an earlier open while the
         // native view was unavailable. Yield it so one instance never ends up
         // with two live editors fighting over revision-fenced gestures.
-        if let Some(stale) = app.get_webview_window(&label) {
-            let _ = stale.close();
+        if let Err(error) = close_generic_window(app, &label) {
+            let _ = editors.close(instance);
+            return Err(error);
         }
         return Ok(EditorOpened {
             kind: "native",
@@ -294,10 +316,7 @@ pub(crate) fn open(
             window_title: title,
             track_name,
             slot,
-            owner: app
-                .state::<crate::native_plugin_editors::NativeEditors>()
-                .owner_process(instance)
-                .map(editor_owner),
+            owner: editors.owner_process(instance).map(editor_owner),
         });
     }
     let builtin = state.plugin_id.backend == float_core::PluginBackendKind::BuiltIn;
@@ -374,7 +393,7 @@ pub(crate) fn open(
                 }
             });
         if started.is_err() {
-            let _ = window.close();
+            let _ = close_generic_window(app, &label);
             return Err("plugin editor lifecycle could not start".into());
         }
     }
@@ -392,12 +411,30 @@ pub(crate) fn open(
 }
 
 pub(crate) fn close(app: &tauri::AppHandle, instance: InstanceId) -> Result<(), String> {
-    app.state::<crate::native_plugin_editors::NativeEditors>()
-        .close(instance)?;
-    if let Some(window) = app.get_webview_window(&label(instance)) {
-        window
-            .close()
-            .map_err(|_| "plugin editor could not be closed")?;
+    let editors = app.state::<NativeEditors>();
+    editors.with_window_operation(instance, || {
+        editors.close(instance)?;
+        close_generic_window(app, &label(instance))
+    })
+}
+
+fn close_generic_window(app: &tauri::AppHandle, label: &str) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(label) else {
+        return Ok(());
+    };
+    let (destroyed, done) = std::sync::mpsc::sync_channel(1);
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let _ = destroyed.try_send(());
+        }
+    });
+    // Tauri only queues close. Keep the instance gate until the old label is
+    // gone so a concurrent open cannot refocus a webview already being closed.
+    if window.close().is_ok() && app.get_webview_window(label).is_some() {
+        let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+    }
+    if app.get_webview_window(label).is_some() {
+        return Err("plugin editor could not be closed".into());
     }
     Ok(())
 }

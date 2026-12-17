@@ -1,0 +1,15 @@
+.aiP-acp-heading, .aiP-acp-quota-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap }
+.aiP-acp-heading { margin-bottom:6px }
+.settings-content .aiP-acp-heading > h3 { border:0; padding:0; margin:0 }
+.aiP-acp-heading button, .aiP-acp-quota-head button { min-height:26px; padding:3px 8px; font-size:11px }
+.aiP-acp-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:6px; max-width:48% }
+.aiP-acp-usage { display:grid; gap:6px; padding:0 12px 10px 46px; color:var(--text-secondary); font-size:11px; container-type:inline-size }
+.aiP-acp-usage small { font-size:inherit; overflow-wrap:anywhere }
+.aiP-acp-meter { display:grid; grid-template-columns:minmax(0,1fr) minmax(50px,132px) 8ch minmax(0,1.5fr); align-items:center; gap:3px 8px; font-variant-numeric:tabular-nums }
+.aiP-acp-meter progress { grid-column:2; width:100%; height:6px; accent-color:var(--accent) }
+.aiP-acp-meter time { grid-column:4; text-align:end }
+@container (max-width:360px) {
+  .aiP-acp-meter { grid-template-columns:minmax(0,1fr) minmax(44px,1fr) 8ch }
+  .aiP-acp-meter time { grid-column:1/-1; text-align:start }
+}
+.aiP-acp-note { display:block; padding-top:6px; color:var(--text-secondary); font-size:11px }

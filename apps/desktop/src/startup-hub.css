@@ -803,8 +803,11 @@
 .hub-tile kbd { margin-top: 2px; padding: 0; border: 0; background: transparent; }
 .hub-recents { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--line-soft); }
 .hub-recent { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(72px, auto); align-items: center; gap: 12px; padding: 6px; border-bottom: 1px solid var(--line-soft); }
-.hub-recent:hover, .hub-recent:focus-within { background: var(--surface-1); }
+.hub-recent:hover, .hub-recent:has(:focus-visible) { background: var(--surface-1); }
 .hub-recent .startup-hub-recent-open-btn { padding: 3px 0; gap: 12px; min-width: 0; }
+.hub-recent .startup-hub-recent-open-btn:hover:not(:disabled),
+.hub-recent .hub-remove:hover:not(:disabled) { background: transparent; }
+.hub-recent .hub-remove:hover:not(:disabled) { color: var(--text-primary); }
 .hub-recent .startup-hub-recent-info { text-align: start; }
 .hub-recent .startup-hub-recent-open-btn:disabled { opacity: 1; }
 .hub-recent.unavailable .startup-hub-recent-name { color: var(--text-secondary); }
@@ -814,7 +817,7 @@
 .hub-recent-icon[data-color="2"] { background: #c7a0cf; }
 .hub-recent-actions { display: flex; gap: 4px; }
 .hub-recent-actions .hub-remove { opacity: 0; pointer-events: none; }
-.hub-recent:hover .hub-remove, .hub-recent:focus-within .hub-remove { opacity: 1; pointer-events: auto; }
+.hub-recent:hover .hub-remove, .hub-recent:has(:focus-visible) .hub-remove { opacity: 1; pointer-events: auto; }
 .hub-recent-time, .hub-footer, .hub-empty { color: var(--text-secondary); font-size: 12px; }
 .hub-recent-time { text-align: end; }
 .hub-footer { border-top: 1px solid var(--line-soft); justify-content: space-between; padding-block: 10px; }

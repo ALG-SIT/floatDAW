@@ -30,7 +30,7 @@ async function startHub(page: Page, providerFixture: false | "add" | "remove" | 
       if (command === "get_plugin_catalog") return { plugins: [], status: scanStatus };
       if (command === "get_startup_state") return { phase: "hub" };
       if (command === "get_recent_projects") return [
-        { path: "/Music/Jazz.float", name: "Jazz", available: true, last_opened_unix: 0 },
+        { path: "/Music/Jazz.float", name: "Jazz", available: true, last_opened_unix: Math.floor(Date.now() / 1000) - 300 },
         { path: "/Music/Old.float", name: "Old", available: false, last_opened_unix: 0 },
       ];
       if (command === "list_project_templates") return [
@@ -38,6 +38,10 @@ async function startHub(page: Page, providerFixture: false | "add" | "remove" | 
       ];
       if (command === "choose_startup_project") {
         document.documentElement.dataset.startupChoice = JSON.stringify(args);
+        return null;
+      }
+      if (command === "remove_recent_project") {
+        document.documentElement.dataset.removedRecent = JSON.stringify(args);
         return null;
       }
       return original(command, args);
@@ -69,6 +73,44 @@ test("startup search keeps the focus indicator on its single outer frame", async
   await expect(search).toHaveCSS("outline-style", "none");
   await expect(frame).toHaveCSS("border-top-width", "1px");
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test(`recent-project row highlights once and only forgets its entry (${theme})`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await startHub(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const row = page.getByRole("listitem").filter({ hasText: "/Music/Jazz.float" });
+    const open = row.locator(".startup-hub-recent-open-btn");
+    const remove = row.getByRole("button", { name: "Remove from recents: Jazz" });
+    await expect(remove).toHaveAttribute("title", "Remove from recents (keeps the project files)");
+    await expect(remove.locator('[data-icon="delete"]')).toBeAttached();
+    const label = row.locator(".startup-hub-recent-name");
+    const date = row.locator(".hub-recent-time");
+    await date.hover();
+    const background = await row.evaluate(node => getComputedStyle(node).backgroundColor);
+    expect(background).not.toEqual("rgba(0, 0, 0, 0)");
+    for (const area of [label, row.locator(".startup-hub-recent-path"), remove, date]) {
+      await area.hover();
+      await expect(row).toHaveCSS("background-color", background);
+      await expect(open).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await expect(remove).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    }
+    const { x, y, width, height } = (await page.locator("#hub-recent-title").boundingBox())!;
+    await page.mouse.move(x + 1, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + Math.min(width - 1, 50), y + height / 2, { steps: 8 });
+    await page.mouse.up();
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("");
+    await date.hover();
+    await remove.hover();
+    await page.screenshot({ path: test.info().outputPath(`recent-hover-${theme}.png`) });
+    await remove.click();
+    await expect(page.locator("html")).toHaveAttribute("data-removed-recent", '{"path":"/Music/Jazz.float"}');
+    await expect(row).toHaveCount(0);
+    await expect(page.getByRole("listitem").filter({ hasText: "/Music/Old.float" })).toBeVisible();
+    await expect(page.locator("html")).not.toHaveAttribute("data-startup-choice", /.+/);
+  });
+}
 
 test("settings search finds rows by description and opens their page", async ({ page }) => {
   await startHub(page);

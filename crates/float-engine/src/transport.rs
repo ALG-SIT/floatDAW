@@ -9,6 +9,7 @@ const RECORDING: u8 = 4;
 const HANDOFF_FROZEN: u8 = 8;
 const SEEKING: u8 = 16;
 const SETTING_LOOP: u8 = 32;
+const LINEAR_AUDIO: u8 = 64;
 
 /// Reserves live recording against stopped-only plug-in state capture.
 /// Dropping the guard ends only the recording reservation, preserving Play/Stop.
@@ -16,12 +17,47 @@ pub struct RecordingGuard {
     transport: TransportControl,
 }
 
+impl RecordingGuard {
+    /// Reserve a linear timeline before computing audio preroll or opening input.
+    /// MIDI recording keeps the normal loop and transport behavior.
+    pub fn reserve_linear_audio(&self) -> bool {
+        if self
+            .transport
+            .update_activity(|state| {
+                (state & (SEEKING | LINEAR_AUDIO) == 0).then_some(state | LINEAR_AUDIO)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        // Invalidate a callback that already chose to wrap, without seeking or
+        // losing a position that was published before we acquired the claim.
+        self.transport.publish_position(None);
+        true
+    }
+
+    /// Start accompaniment under this reservation.
+    pub fn play(&self) -> bool {
+        self.transport.play_inner(true)
+    }
+
+    /// Stop accompaniment after input stops or on startup rollback.
+    pub fn stop(&self) {
+        self.transport.stop_inner(true);
+    }
+
+    /// Position the transport for preroll or startup rollback.
+    pub fn seek(&self, sample: u64) -> bool {
+        self.transport.seek_inner(sample, true)
+    }
+}
+
 impl Drop for RecordingGuard {
     fn drop(&mut self) {
         self.transport
             .shared
             .activity
-            .fetch_and(!RECORDING, Ordering::AcqRel);
+            .fetch_and(!(RECORDING | LINEAR_AUDIO), Ordering::AcqRel);
     }
 }
 
@@ -197,6 +233,33 @@ mod capture_tests {
     }
 
     #[test]
+    fn linear_audio_owns_transport_until_guard_drop() {
+        let (transport, state) = transport_pair();
+        assert!(transport.play());
+        assert!(transport.seek(900));
+        let old_callback = state.position_snapshot();
+        let guard = transport.begin_recording().unwrap();
+        assert!(guard.reserve_linear_audio());
+        state.advance_if_unchanged(old_callback, 0);
+        assert_eq!(transport.position(), 900);
+        assert!(state.linear_audio());
+        assert_eq!(transport.toggle_play(), Some(true));
+        transport.stop();
+        assert!(transport.is_playing());
+        assert!(!transport.seek(0));
+        assert_eq!(state.stop_epoch(), 0);
+        guard.stop();
+        assert!(!transport.is_playing());
+        assert_eq!(transport.toggle_play(), Some(false));
+        drop(guard);
+        assert!(!state.linear_audio());
+        let _midi = transport.begin_recording().unwrap();
+        assert!(!state.linear_audio());
+        assert_eq!(transport.toggle_play(), Some(true));
+        assert!(transport.try_stop());
+    }
+
+    #[test]
     fn recording_excludes_capture_even_before_play_and_after_stop() {
         let (transport, state) = transport_pair();
         let recording = transport.begin_recording().unwrap();
@@ -366,10 +429,16 @@ impl TransportControl {
     }
 
     /// Starts timeline advancement from the current position.
-    /// Returns false while state capture or project handoff owns the transport.
+    /// Refused while capture, handoff or linear audio owns the transport.
     pub fn play(&self) -> bool {
+        self.play_inner(false)
+    }
+
+    fn play_inner(&self, owner: bool) -> bool {
         self.update_activity(|state| {
-            (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0).then_some(state | PLAYING)
+            (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0
+                && (owner || state & LINEAR_AUDIO == 0))
+                .then_some(state | PLAYING)
         })
         .is_ok()
     }
@@ -378,12 +447,14 @@ impl TransportControl {
     ///
     /// The "is it playing?" decision and the new state are the same atomic step, so no other writer
     /// (`play`, `stop`, agents, capture/handoff) can interleave between them. Starting keeps the
-    /// capture/handoff refusal of `play`; stopping always succeeds. Returns the new playing state,
-    /// or `None` when a start was refused.
+    /// capture/handoff refusal of `play` (`None`). During linear recording acknowledge
+    /// Space unchanged so a native editor cannot retry it after the take ends.
     pub fn toggle_play(&self) -> Option<bool> {
         let previous = self
             .update_activity(|state| {
-                if state & PLAYING != 0 {
+                if state & LINEAR_AUDIO != 0 {
+                    Some(state)
+                } else if state & PLAYING != 0 {
                     Some(state & !PLAYING)
                 } else {
                     (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0)
@@ -391,6 +462,9 @@ impl TransportControl {
                 }
             })
             .ok()?;
+        if previous & LINEAR_AUDIO != 0 {
+            return Some(previous & PLAYING != 0);
+        }
         if previous & PLAYING != 0 {
             self.shared.stop_epoch.fetch_add(1, Ordering::AcqRel);
             Some(false)
@@ -399,25 +473,50 @@ impl TransportControl {
         }
     }
 
-    /// Stops advancement while preserving the current position.
+    /// Stop unless the recording owner must stop the input first.
     pub fn stop(&self) {
-        let previous = self.shared.activity.fetch_and(!PLAYING, Ordering::AcqRel);
+        self.try_stop();
+    }
+
+    /// Returns false when stopping would detach accompaniment from live audio.
+    pub fn try_stop(&self) -> bool {
+        self.stop_inner(false)
+    }
+
+    fn stop_inner(&self, owner: bool) -> bool {
+        let Ok(previous) = self.update_activity(|state| {
+            (owner || state & LINEAR_AUDIO == 0).then_some(state & !PLAYING)
+        }) else {
+            return false;
+        };
         if previous & PLAYING != 0 {
             self.shared.stop_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        true
     }
 
     /// Moves the RT timeline position to an absolute project sample.
     pub fn seek(&self, sample: u64) -> bool {
+        self.seek_inner(sample, false)
+    }
+
+    fn seek_inner(&self, sample: u64, owner: bool) -> bool {
         if self
             .update_activity(|state| {
-                (state & (HANDOFF_FROZEN | SEEKING) == 0).then_some(state | SEEKING)
+                (state & (HANDOFF_FROZEN | SEEKING) == 0 && (owner || state & LINEAR_AUDIO == 0))
+                    .then_some(state | SEEKING)
             })
             .is_err()
         {
             return false;
         }
-        // Only non-RT seeks wait for the short publication claim. A callback
+        self.publish_position(Some(sample));
+        self.shared.activity.fetch_and(!SEEKING, Ordering::Release);
+        true
+    }
+
+    fn publish_position(&self, sample: Option<u64>) {
+        // Only non-RT writers wait for the short publication claim. A callback
         // either publishes before this seek or its old version can never publish.
         let version = loop {
             let version = self.shared.position_version.load(Ordering::SeqCst);
@@ -437,13 +536,13 @@ impl TransportControl {
             }
             std::hint::spin_loop();
         };
-        self.shared.position.store(sample, Ordering::SeqCst);
-        self.shared.seek_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(sample) = sample {
+            self.shared.position.store(sample, Ordering::SeqCst);
+            self.shared.seek_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.shared
             .position_version
             .store(version.wrapping_add(2), Ordering::SeqCst);
-        self.shared.activity.fetch_and(!SEEKING, Ordering::Release);
-        true
     }
 
     /// Sets the runtime transport loop region.
@@ -622,6 +721,10 @@ impl TransportState {
 
     pub(crate) fn playing(&self) -> bool {
         self.activity.load(Ordering::Acquire) & PLAYING != 0
+    }
+
+    pub(crate) fn linear_audio(&self) -> bool {
+        self.activity.load(Ordering::Acquire) & LINEAR_AUDIO != 0
     }
 
     pub(crate) fn recording(&self) -> bool {

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{ToolError, ToolErrorCode};
 
 /// v3 §6 command envelope schema version.
-pub const COMMAND_SCHEMA_VERSION: u32 = 16;
+pub const COMMAND_SCHEMA_VERSION: u32 = 17;
 
 /// Returns the Batch-visible command schema containing no Planned commands.
 pub fn published_command_schema() -> Value {
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn duplicate_tracks_schema_allows_legacy_payloads_and_optional_regions() {
-        assert_eq!(COMMAND_SCHEMA_VERSION, 16);
+        assert_eq!(COMMAND_SCHEMA_VERSION, 17);
         let schema = command_schema(CommandKind::DuplicateTracks).unwrap();
         let payload = &schema["$defs"]["DuplicateTracks"];
         assert_eq!(payload["properties"]["include_clips"]["type"], "boolean");
