@@ -332,12 +332,12 @@ test("Mixer and Inspector keep instrument and effect inserts in separate groups"
   const strip = page.locator(".mixer-strips .channel-strip").filter({ has: page.getByRole("button", { name: "MIDI Target", exact: true }) });
   const mixerInstruments = strip.locator(".instrument-insert-group");
   const mixerEffects = strip.locator(".effect-insert-group");
-  await expect(mixerInstruments.locator(".insert-name")).toHaveText(["Float Synth"]);
+  await expect(mixerInstruments.locator(".insert-name")).toHaveText(["Synth"]);
   await expect(mixerEffects.locator(".insert-name")).toHaveText(["Alpha", "Beta"]);
   const beforeReorder = await readFixture(page);
   await pointerDrag(page, mixerEffects.locator(".insert-name").first(), mixerEffects.locator(".insert-name").last());
   await expect(mixerEffects.locator(".insert-name")).toHaveText(["Beta", "Alpha"]);
-  await expect(mixerInstruments.locator(".insert-name")).toHaveText(["Float Synth"]);
+  await expect(mixerInstruments.locator(".insert-name")).toHaveText(["Synth"]);
 
   await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
   const inspectorChain = page.locator(".browser-pane .real-device-chain");

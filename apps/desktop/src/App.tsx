@@ -1569,7 +1569,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
   }, [contextOpen, closeContext]);
-  const [browserWidth, setBrowserWidth] = useState(() => {
+  const [savedBrowserWidth, setBrowserWidth] = useState<number | null>(() => {
     const saved = localStorage.getItem("float-browser-width");
     if (saved) {
       const parsed = parseInt(saved, 10);
@@ -1577,8 +1577,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         return Math.max(150, Math.min(400, parsed));
       }
     }
-    return 205;
+    return null;
   });
+  const browserWidth = savedBrowserWidth ?? (browserTab === "inspector" ? 205 : 300);
   const [contextWidth, setContextWidth] = useState(() => {
     const saved = localStorage.getItem("float-context-width");
     if (saved) {
