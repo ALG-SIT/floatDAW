@@ -469,9 +469,9 @@ test("bus strip offers the same pan, fader and hover replacement hierarchy", asy
   await expect(slot.locator(".plugin-insert-power")).toHaveCSS("opacity", "1");
   await slot.locator(".insert-replace").click();
   const picker = page.locator(".plugin-catalog-browser");
-  await picker.locator("summary").filter({ hasText: /^Space & modulation$/ }).click();
-  await picker.locator("summary").filter({ hasText: /^Stereo Delay$/ }).click();
-  await picker.getByRole("button", { name: /^Stereo Delay.*Stereo/ }).click();
+  await picker.getByText("Delay", { exact: true }).click();
+  await picker.getByText("Stereo Delay", { exact: true }).click();
+  await picker.getByRole("button", { name: "Stereo", exact: true }).click();
   await expect(picker).toHaveCount(0);
 });
 

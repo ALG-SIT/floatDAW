@@ -113,9 +113,10 @@ test("mixer effect insert is atomic, uses independent IDs, preserves selection a
   const b = page.locator(".channel-strip").filter({ has: page.getByRole("button", { name: "B", exact: true }) });
   await b.locator(".inserts-add-btn").click();
   await expect(page.locator(".channel-strip.selected")).toHaveCount(2);
-  await expect(page.getByText("Effects apply to selected compatible tracks.", { exact: false })).toBeVisible();
+  await expect(page.locator(".plugin-ux-picker input")).toHaveAttribute("title", /^Effects apply to selected compatible tracks/);
   await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("textbox").fill("Chorus");
   await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("button", { name: /^Chorus\b/ }).click();
+  await page.locator(".plugin-ux-picker").getByText("Stereo", { exact: true }).click();
   const batch = (await calls(page))[0].args.batch!;
   expect(batch.commands).toHaveLength(2);
   const inserts = batch.commands.filter(c => c.kind === "insert_effect");
@@ -126,6 +127,7 @@ test("mixer effect insert is atomic, uses independent IDs, preserves selection a
   await b.locator(".inserts-add-btn").click();
   await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("textbox").fill("Chorus");
   await page.getByRole("dialog", { name: "Effect browser", exact: true }).getByRole("button", { name: /^Chorus\b/ }).click();
+  await page.locator(".plugin-ux-picker").getByText("Stereo", { exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "Test atomic refusal" })).toBeVisible();
   expect(await calls(page)).toHaveLength(2);
   await expect(page.locator(".channel-strip .plugin-insert-row")).toHaveCount(2);

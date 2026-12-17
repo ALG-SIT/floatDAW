@@ -188,31 +188,35 @@ it("inserts independent effects into selected tracks from the mixer and limits i
   await click(b.querySelector(".inserts-add-btn")!);
   expect(host.querySelectorAll(".channel-strip.selected").length).toBe(2);
   const picker = document.querySelector('[role="dialog"][aria-label="Effect browser"]')!;
-  const chorus = Array.from(picker.querySelectorAll("button")).find(el => el.textContent?.includes("Chorus"))!;
-  await click(chorus);
+  await chooseInsert(picker, "Modulation", "Chorus");
   const inserts = (edits[0].args.batch as Batch).commands.filter(c => c.kind === "insert_effect");
   expect(inserts.map(c => c.payload.track)).toEqual(["B", "C"]);
   expect(new Set(inserts.map(c => c.payload.instance)).size).toBe(2);
   await click(button(b, "Instrument browser"));
   const instruments = document.querySelector('[role="dialog"][aria-label="Instrument browser"]')!;
-  expect(instruments.textContent).toContain("Instruments apply only to the focused track");
-  await click(Array.from(instruments.querySelectorAll("button")).find(el => el.textContent?.includes("Float Synth"))!);
+  expect(instruments.querySelector("input")?.title).toContain("Instruments apply only to the focused track");
+  await chooseInsert(instruments, "Synthesizer", "Float Synth");
   const instrument = (edits[1].args.batch as Batch).commands.filter(c => c.kind === "insert_effect");
   expect(instrument).toHaveLength(1);
   expect(instrument[0].payload.track).toBe("B");
 });
 
+async function chooseInsert(picker: Element, category: string, name: string) {
+  for (const label of [category, name, "Stereo"]) {
+    await click(Array.from(picker.querySelectorAll(".catalog-pane:last-child button"))
+      .find(el => el.querySelector("span")?.textContent === label)!);
+  }
+}
+
 it("replaces one inspector slot in place with a fresh instance, not a bulk insert", async () => {
   await select("B"); await select("C", { ctrlKey: true });
   const target = host.querySelector(".inspector-strip")!;
   await click(target.querySelector(".inserts-add-btn")!);
-  const choose = (name: string) => click(Array.from(document.querySelectorAll(".plugin-browser-group button"))
-    .find(el => el.querySelector("strong")?.textContent === name)!);
-  await choose("Chorus");
+  await chooseInsert(document.querySelector(".plugin-catalog-browser")!, "Modulation", "Chorus");
   const previous = project.tracks.find(item => item.track_id === "C")!.effects[0];
   await click(target.querySelector(".insert-replace")!);
   expect(document.querySelector(".plugin-catalog-browser")?.textContent).toContain("No plug-in");
-  await choose("Reverb");
+  await chooseInsert(document.querySelector(".plugin-catalog-browser")!, "Reverb", "Reverb");
   const commands = (edits[1].args.batch as Batch).commands;
   expect(edits[1].args.baseRevision).toBe(1);
   expect(commands).toEqual([

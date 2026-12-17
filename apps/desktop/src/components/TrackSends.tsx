@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useModalFocus } from "../useModalFocus";
 import { Icon } from "./Icon";
 import Knob from "./Knob";
+import { MixerSendMenu, type SendChoice } from "./MixerSendMenu";
 import { MixerSendRow } from "./MixerSendRow";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
@@ -148,6 +149,7 @@ export function TrackSends(props: TrackSendsProps) {
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
   const [activeRoute, setActiveRoute] = useState<{ key: string; label: string; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; key?: string; label: string } | null>(null);
   const dialogTitleId = useId();
   const { dialogRef, onKeyDown } = useModalFocus({ open: activeRoute !== null, onEscape: () => setActiveRoute(null) });
   const perform = async (action: () => SendAction) => {
@@ -174,13 +176,20 @@ export function TrackSends(props: TrackSendsProps) {
     [sends, track.track_id],
   );
 
-  // Available plugin outputs for this source track
+  const selected = menu?.key ? trackSends.find(send =>
+    sendRouteKey(send.source, send.destination, send.source_output, send.destination_input) === menu.key) : undefined;
+  useEffect(() => {
+    if (busy || (menu?.key && !selected)) setMenu(null);
+  }, [busy, menu, selected]);
+  useEffect(() => { setMenu(null); }, [track.track_id]);
+
   useEffect(() => {
     if (activeRoute && !trackSends.some(send => sendRouteKey(send.source, send.destination, send.source_output, send.destination_input) === activeRoute.key)) {
       setActiveRoute(null);
     }
   }, [activeRoute, trackSends]);
 
+  // Available plugin outputs for this source track
   const sourceOutputs = useMemo(() => {
     return layouts
       .filter((l) => l.track_id === track.track_id)
@@ -223,10 +232,6 @@ export function TrackSends(props: TrackSendsProps) {
       const val = e.target.value;
       if (!val || busy) return;
       e.target.value = "";
-      if (variant === "mixer" && val === "+" && onCreateBusSend) {
-        void perform(() => onCreateBusSend(track.track_id));
-        return;
-      }
 
       // Resolve the selected option: track and instance IDs themselves contain colons.
       const input = availablePluginInputs.find(item =>
@@ -237,8 +242,44 @@ export function TrackSends(props: TrackSendsProps) {
       if (reason) setError(t(reason));
       else void perform(() => onAddSend(track.track_id, destination, port, null));
     },
-    [track.track_id, tracks, sends, layouts, availablePluginInputs, onAddSend, onCreateBusSend, variant, busy, t],
+    [track.track_id, tracks, sends, layouts, availablePluginInputs, onAddSend, busy, t],
   );
+
+  const buses = tracks.filter(item => item.kind === "bus");
+  const busLabel = (bus: TrackDetail) => `${t("track.kindBus")} ${buses.indexOf(bus) + 1}`;
+  const renderMenu = () => {
+    if (!menu || busy || (menu.key && !selected)) return null;
+    const close = () => setMenu(null);
+    const run = (action: () => SendAction) => { close(); void perform(action); };
+    const choice = (destination: string, label: string, port: PluginBusPort | null): SendChoice => {
+      const reason = sendCreationError(track.track_id, destination, tracks, sends, port,
+        selected?.source_output, layouts, selected?.destination === destination);
+      return { destination, label, port, reason: reason ? t(reason) : null };
+    };
+    const choices = availableBuses.map(bus => choice(bus.track_id, `${busLabel(bus)} → ${bus.name}`, null));
+    if (!selected) {
+      for (const item of availablePluginInputs) {
+        const tag = item.bus.sidechain ? ` [${t("send.sidechain")}]` : "";
+        choices.push(choice(item.track_id,
+          `${item.track_name} > ${item.plugin_name}: ${item.bus.name}${tag} (${formatBusChannels(item.bus.channels, t)})`,
+          { instance: item.instance, bus: item.bus.index }));
+      }
+    }
+    return <MixerSendMenu x={menu.x} y={menu.y} label={menu.label} send={selected} choices={selected && !onUpdateSendRoute ? [] : choices}
+      onClose={close} onDetails={() => {
+        close();
+        if (menu.key) setActiveRoute({ ...menu, key: menu.key });
+      }}
+      onChoose={({ destination, port }) => run(() => selected
+        ? onUpdateSendRoute?.(selected, undefined, port, destination)
+        : onAddSend(track.track_id, destination, port, null))}
+      onCreate={onCreateBusSend ? () => run(() => onCreateBusSend(track.track_id)) : undefined}
+      onTogglePre={() => selected && run(() => onTogglePreFader(selected))}
+      onRemove={() => selected && run(() => onRemoveSend(selected))}
+      onCopy={selected && track.gain_db >= -60 && track.gain_db <= 6
+        ? () => run(() => onCommitGain(selected.source, selected.destination, track.gain_db, selected.enabled,
+          selected.pre_fader, selected.source_output, selected.destination_input)) : undefined} />;
+  };
 
   const isMixer = variant === "mixer";
   const containerClass = isMixer ? "mixer-sends" : "device-sends-panel";
@@ -248,6 +289,7 @@ export function TrackSends(props: TrackSendsProps) {
   return (
     <div className={containerClass} onClick={event => event.stopPropagation()}
       onKeyDown={event => { if (!event.currentTarget.closest(".send-dialog")) event.stopPropagation(); }} aria-busy={pending}>
+      {renderMenu()}
       {activeRoute && createPortal(
         <div className="send-dialog-backdrop" onClick={event => {
           event.stopPropagation();
@@ -332,16 +374,17 @@ export function TrackSends(props: TrackSendsProps) {
             }
           }
 
-          const busIndex = tracks.filter(item => item.kind === "bus").findIndex(item => item.track_id === send.destination);
-          const busName = busIndex < 0 ? "" : `${t("track.kindBus")} ${busIndex + 1} · `;
-          if (isMixer) return <MixerSendRow key={key} label={destLabel} value={gainValue} saved={send.gain}
-            description={`${t("mixer.sendNumber", { index: index + 1 })} · ${busName}${destLabel}`}
+          const busName = destTrack?.kind === "bus" ? busLabel(destTrack) : "";
+          const path = busName ? `${busName} → ${destLabel}` : destLabel;
+          if (isMixer) return <MixerSendRow key={key} label={busName || destLabel} value={gainValue} saved={send.gain}
+            description={`${t("mixer.sendNumber", { index: index + 1 })} → ${path}`}
             onToggle={() => void perform(() => onToggleEnabled(send))}
             enabled={send.enabled} unavailable={isRouteUnavailable} disabled={busy}
             onPreview={gain => onPreviewGain(send.source, send.destination, gain, send.source_output, send.destination_input)}
             onCommit={gain => void perform(() => onCommitGain(send.source, send.destination, gain, send.enabled, send.pre_fader, send.source_output, send.destination_input))}
             onCancel={() => onCancelGain(send.source, send.destination, send.source_output, send.destination_input)}
-            onActions={(x, y) => setActiveRoute({ key, label: destLabel, x, y })} />;
+            onActions={(x, y, openMenu) => openMenu
+              ? setMenu({ key, label: path, x, y }) : setActiveRoute({ key, label: destLabel, x, y })} />;
 
           // Build source label if non-default
           let sourceLabel = t("send.trackOutput");
@@ -594,7 +637,11 @@ export function TrackSends(props: TrackSendsProps) {
       {!props.onlyRoute && <div className="add-send-wrapper">
         {!isMixer && onCreateBusSend && <button type="button" className="send-create-bus" disabled={busy}
           onClick={() => void perform(() => onCreateBusSend(track.track_id))}>{t("send.createBus")}</button>}
-        <select
+        {isMixer ? <button type="button" className="send-menu-add" disabled={busy} aria-haspopup="dialog"
+          aria-label={t("track.addSend")} title={t("track.addSend")} onClick={event => {
+            const bounds = event.currentTarget.getBoundingClientRect();
+            setMenu({ label: t("track.addSend"), x: bounds.left, y: bounds.bottom });
+          }}>＋</button> : <select
           disabled={busy}
           className="add-send-select"
           onClick={(e) => e.stopPropagation()}
@@ -602,8 +649,7 @@ export function TrackSends(props: TrackSendsProps) {
           defaultValue=""
           aria-label={t("track.addSend")}
         >
-          <option value="">{isMixer ? (trackSends.length ? "+" : `+ ${t("cmd.addSend")}`) : t("track.addSend")}</option>
-          {isMixer && onCreateBusSend && <option value="+">{t("send.createBus")}</option>}
+          <option value="">{t("track.addSend")}</option>
           {availableBuses.length > 0 && (
             <optgroup label={t("send.buses")}>
               {availableBuses.map((bus) => (
@@ -628,7 +674,7 @@ export function TrackSends(props: TrackSendsProps) {
               ))}
             </optgroup>
           )}
-        </select>
+        </select>}
       </div>}
       {error && <p className="send-action-error" role="alert">{error}</p>}
     </div>

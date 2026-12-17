@@ -691,11 +691,14 @@ describe("ChannelStripInserts", () => {
         .querySelector(".inserts-add-btn")
         ?.getAttribute("aria-expanded"),
     ).toBe("true");
+    await act(async () => document.querySelector<HTMLButtonElement>(".catalog-pane button")!.click());
     const pluginButton = document.body.querySelector(
-      ".plugin-catalog-browser button",
+      ".catalog-pane:last-child button",
     ) as HTMLButtonElement | null;
     expect(pluginButton?.textContent).toContain("Float Reverb");
     await act(async () => pluginButton?.click());
+    expect(onInsertPlugin).not.toHaveBeenCalled();
+    await act(async () => document.querySelector<HTMLButtonElement>(".catalog-pane:last-child button")!.click());
     expect(onInsertPlugin).toHaveBeenCalledWith("track-1", catalogEffect);
     expect(onSetEffectBrowserOpen).toHaveBeenCalledWith(false);
   });

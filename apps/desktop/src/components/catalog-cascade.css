@@ -1,0 +1,28 @@
+.plugin-ux-picker:has(.catalog-cascade) { position: fixed; z-index: var(--z-popover); width: max-content; padding: 0; border: 0; background: transparent; }
+.catalog-cascade .catalog-pane:first-child { position: static; }
+@media (max-width: 669px) { .catalog-cascade .catalog-pane:last-child { position: static; } }
+.catalog-cascade .catalog-pane {
+  pointer-events: auto;
+  position: fixed; z-index: var(--z-popover); box-sizing: border-box;
+  max-width: calc(100vw - 12px); max-height: min(480px, 100vh - 12px);
+  overflow: auto; overscroll-behavior: contain; padding: 5px;
+  border-radius: 12px; border: 1px solid var(--line); background: var(--surface-1);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+}
+.catalog-cascade .catalog-pane .plugin-browser-group { display: block; padding: 0; margin: 0; border: 0; }
+.catalog-cascade .catalog-pane input.plugin-browser-search {
+  position: sticky; top: 0; height: 26px; width: 100%; padding: 0 10px; margin: 2px 0 5px;
+  border-radius: 14px; background: var(--surface-2); font-size: 12px;
+}
+.catalog-cascade .catalog-pane button {
+  display: flex; align-items: center; gap: 5px; width: 100%; text-align: left;
+  height: 36px; min-height: 36px; padding: 0 7px; margin: 0; border: 0;
+  background: transparent; color: inherit; border-radius: 6px; font-size: 13px; font-weight: 400;
+}
+.catalog-cascade .catalog-pane button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.catalog-cascade .catalog-pane button i { margin-left: auto; font: 600 16px/1 system-ui; }
+.catalog-cascade .catalog-pane button.separated { margin-top: 11px; position: relative; }
+.catalog-cascade .catalog-pane button.separated::before { content: ""; position: absolute; top: -6px; inset-inline: 8px; border-top: 1px solid var(--line); }
+.catalog-cascade .catalog-pane:not(:first-child) button { height: 27px; min-height: 27px; }
+.catalog-cascade .catalog-pane input.plugin-browser-search:focus { border-color: transparent; box-shadow: none; }
+.catalog-cascade .catalog-pane button:is(:hover, :focus-visible, [aria-expanded="true"]):not(:disabled) { background: var(--accent); color: var(--on-accent); }
