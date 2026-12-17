@@ -132,7 +132,10 @@ test("browser categories work, search has one frame and instrument menu never mo
   await expect(instrument).toBeFocused();
   await page.getByRole("tab", { name: "Inspector", exact: true }).click();
   await browser.getByRole("tab", { name: "Inspector", exact: true }).click();
-  await expect(browser.locator("#browser-panel-inspector").getByRole("textbox", { name: "Rename Piano" })).toHaveValue("Piano");
+  const names = browser.locator("#browser-panel-inspector").getByRole("textbox", { name: "Rename Piano" });
+  await expect(names).toHaveCount(2);
+  await expect(names.nth(0)).toHaveValue("Piano");
+  await expect(names.nth(1)).toHaveValue("Piano");
   await browser.getByRole("tab", { name: "Loops", exact: true }).click();
   await search.fill("no-such-track");
   await expect(search).toHaveValue("no-such-track");
@@ -142,7 +145,9 @@ test("browser categories work, search has one frame and instrument menu never mo
   await expect(browser.getByRole("tab", { name: "Sections", exact: true })).toBeFocused();
   await browser.getByRole("tab", { name: "Sections", exact: true }).press("Home");
   await expect(browser.getByRole("tab", { name: "Inspector", exact: true })).toBeFocused();
-  await expect(browser.locator("#browser-panel-inspector").getByRole("textbox", { name: "Rename Piano" })).toHaveValue("Piano");
+  await expect(names).toHaveCount(2);
+  await expect(names.nth(0)).toHaveValue("Piano");
+  await expect(names.nth(1)).toHaveValue("Piano");
   await page.screenshot({ path: "../../tmp/ux-followup/browser.png" });
   await browser.getByRole("tab", { name: "Loops", exact: true }).click();
   await search.focus();

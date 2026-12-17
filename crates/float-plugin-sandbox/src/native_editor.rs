@@ -1,5 +1,9 @@
 //! Child-owned native editor window host.
 
+#[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+mod settings;
+#[cfg(any(windows, all(target_os = "macos", feature = "vst3-child")))]
+const SETTINGS_HEIGHT: i32 = 80;
 #[cfg(windows)]
 mod windows_computer;
 
@@ -74,6 +78,8 @@ mod platform {
             resize_callback: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>,
             show: c_int,
         ) -> *mut c_void;
+        #[cfg(feature = "vst3-child")]
+        pub fn float_native_editor_mount_bar(window: *mut c_void, height: c_int) -> *mut c_void;
         pub fn float_native_editor_show(window: *mut c_void) -> c_int;
         pub fn float_native_editor_hide(window: *mut c_void) -> c_int;
         pub fn float_native_editor_is_open(
@@ -234,6 +240,7 @@ mod platform {
     }
 
     struct WindowState {
+        vendor: HWND,
         mode: EditorDpiMode,
         resize_context: *mut c_void,
         resize_callback: Option<ResizeCallback>,
@@ -453,6 +460,76 @@ mod platform {
         unsafe { raw.as_mut() }
     }
 
+    // This function is called only with the retained *outer* editor HWND on
+    // its owner thread. Copy the handle before making any re-entrant OS call.
+    pub(super) fn vendor_handle(hwnd: HWND) -> HWND {
+        // SAFETY: only our own WNDCLASS uses this WindowState in GWLP_USERDATA.
+        unsafe { state(hwnd) }
+            .map(|s| s.vendor)
+            .filter(|v| !v.is_null())
+            .unwrap_or(hwnd)
+    }
+
+    fn strip_height(hwnd: HWND) -> i32 {
+        if vendor_handle(hwnd) == hwnd {
+            return 0;
+        }
+        // SAFETY: same retained HWND; unaware editors get 96 DPI, not monitor pixels.
+        super::scale_dimension(
+            super::SETTINGS_HEIGHT,
+            unsafe { GetDpiForWindow(hwnd) }.max(96),
+            96,
+        )
+    }
+
+    #[cfg(feature = "vst3-child")]
+    pub(super) fn mount_bar(hwnd: HWND, width: i32, height: i32) -> Option<HWND> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+        };
+        // SAFETY: this is the hidden window on its creating thread. The system
+        // static control is owned/destroyed by that HWND. Callbacks must not run
+        // until VST3 attached; never retain a borrow across SetWindowPos.
+        unsafe {
+            let vendor = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                0,
+                width,
+                height,
+                hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if vendor.is_null() {
+                return None;
+            }
+            let state_before = state(hwnd)?;
+            state_before.vendor = vendor;
+            let callback = state_before.resize_callback.take();
+            let sized = resize_client(hwnd, width, height);
+            state(hwnd)?.resize_callback = callback;
+            sized.then_some(vendor)
+        }
+    }
+
+    #[cfg(feature = "vst3-child")]
+    pub(super) fn bar_dimensions(hwnd: HWND) -> Option<(i32, i32)> {
+        let mut rect = RECT::default();
+        // SAFETY: the editor retains its outer HWND and the RECT is writable.
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        (unsafe { GetClientRect(hwnd, &mut rect) } != 0).then(|| {
+            (
+                super::scale_dimension(rect.right, 96, dpi),
+                super::scale_dimension(rect.bottom, 96, dpi),
+            )
+        })
+    }
+
     fn client_outer_size(hwnd: HWND, width: i32, height: i32) -> Option<(i32, i32)> {
         let _dpi = DpiScope::for_window(hwnd);
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
@@ -460,7 +537,7 @@ mod platform {
             left: 0,
             top: 0,
             right: width.max(0),
-            bottom: height.max(0),
+            bottom: height.max(0).checked_add(strip_height(hwnd))?,
         };
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let adjusted =
@@ -492,6 +569,7 @@ mod platform {
         let Some(state) = (unsafe { state(hwnd) }) else {
             return;
         };
+        let context = state.resize_context;
         let Some(callback) = state.constrain_callback else {
             return;
         };
@@ -503,7 +581,7 @@ mod platform {
         };
         let mut width = (rect.right - rect.left - border_width).max(1);
         let mut height = (rect.bottom - rect.top - border_height).max(1);
-        if unsafe { callback(state.resize_context, &mut width, &mut height) } == 0 {
+        if unsafe { callback(context, &mut width, &mut height) } == 0 {
             return;
         }
         let Some((outer_width, outer_height)) = client_outer_size(hwnd, width, height) else {
@@ -547,12 +625,27 @@ mod platform {
                 return 1;
             }
             WM_SIZE if wparam as u32 != SIZE_MINIMIZED => {
-                if let Some(state) = unsafe { state(hwnd) }
-                    && let Some(callback) = state.resize_callback
-                {
-                    let width = (lparam as u32 & 0xffff) as i32;
-                    let height = ((lparam as u32 >> 16) & 0xffff) as i32;
-                    if width > 0 && height > 0 {
+                let width = (lparam as u32 & 0xffff) as i32;
+                let y = strip_height(hwnd);
+                let height = ((lparam as u32 >> 16) & 0xffff) as i32 - y;
+                if width > 0 && height > 0 {
+                    if y != 0 {
+                        // SAFETY: retained child in the very same window. Preserve WebView z-order.
+                        unsafe {
+                            SetWindowPos(
+                                vendor_handle(hwnd),
+                                null_mut(),
+                                0,
+                                y,
+                                width,
+                                height,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
+                        };
+                    }
+                    if let Some(state) = unsafe { state(hwnd) }
+                        && let Some(callback) = state.resize_callback
+                    {
                         let _ = unsafe { callback(state.resize_context, width, height) };
                     }
                 }
@@ -661,6 +754,7 @@ mod platform {
             return null_mut();
         }
         let state = Box::new(WindowState {
+            vendor: null_mut(),
             mode,
             resize_context: null_mut(),
             resize_callback: None,
@@ -791,7 +885,7 @@ mod platform {
         }
         let _dpi = DpiScope::for_window(hwnd);
         let mut rect = RECT::default();
-        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        if unsafe { GetClientRect(vendor_handle(hwnd), &mut rect) } == 0 {
             return 0;
         }
         if let Some(width) = unsafe { width.as_mut() } {
@@ -888,6 +982,8 @@ pub enum NativeEditorError {
 
 /// Child-owned native editor window.
 pub struct NativeEditor {
+    #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+    bar: Option<settings::Strip>,
     #[cfg(any(target_os = "macos", windows))]
     raw: *mut c_void,
 }
@@ -913,6 +1009,10 @@ impl NativeEditor {
 
     /// Captures this window's content to a generated PNG path on the child main thread.
     pub fn snapshot(&self, path: &std::path::Path) -> Result<(u32, u32), NativeEditorError> {
+        #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+        if self.bar.as_ref().is_some_and(settings::Strip::expanded) {
+            return Err(NativeEditorError::OperationFailed);
+        }
         #[cfg(target_os = "macos")]
         {
             let path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
@@ -944,6 +1044,10 @@ impl NativeEditor {
 
     /// Dispatches only validated content-local inputs; unsupported platforms fail closed.
     pub fn input(&self, input: &crate::PluginEditorInput) -> Result<(), NativeEditorError> {
+        #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+        if self.bar.as_ref().is_some_and(settings::Strip::expanded) {
+            return Err(NativeEditorError::OperationFailed);
+        }
         if !input.is_valid() {
             return Err(NativeEditorError::OperationFailed);
         }
@@ -977,7 +1081,7 @@ impl NativeEditor {
         }
         #[cfg(windows)]
         {
-            windows_computer::input(self.raw, input)
+            windows_computer::input(platform::vendor_handle(self.raw), input)
         }
         #[cfg(not(windows))]
         Err(NativeEditorError::OperationFailed)
@@ -1149,7 +1253,11 @@ impl NativeEditor {
             )
         };
         (!raw.is_null())
-            .then_some(Self { raw })
+            .then_some(Self {
+                raw,
+                #[cfg(feature = "vst3-child")]
+                bar: None,
+            })
             .ok_or(NativeEditorError::OperationFailed)
     }
 
@@ -1183,7 +1291,11 @@ impl NativeEditor {
             )
         };
         (!raw.is_null())
-            .then_some(Self { raw })
+            .then_some(Self {
+                raw,
+                #[cfg(feature = "vst3-child")]
+                bar: None,
+            })
             .ok_or(NativeEditorError::OperationFailed)
     }
 
@@ -1194,6 +1306,10 @@ impl NativeEditor {
         let shown = unsafe { platform::float_native_editor_show(self.raw) } != 0;
         #[cfg(windows)]
         let shown = unsafe { platform::show_window(self.raw.cast()) } != 0;
+        #[cfg(feature = "vst3-child")]
+        if shown {
+            self.layout_bar();
+        }
         shown
             .then_some(())
             .ok_or(NativeEditorError::OperationFailed)
@@ -1505,6 +1621,40 @@ mod windows_tests {
         i32::from(NativeEditor::resize_raw(window, 700, 500))
     }
 
+    #[cfg(feature = "vst3-child")]
+    #[test]
+    fn integrated_strip_keeps_view_size_and_same_parent_on_windows() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetParent;
+        let raw = NativeEditor::create_content_with_dpi_mode(320, 200, EditorDpiMode::BitmapScaled)
+            .unwrap();
+        let mut probe = Box::<ResizeProbe>::default();
+        let editor = NativeEditor::open_hidden_with_callbacks(
+            raw,
+            320,
+            200,
+            "Float strip layout",
+            true,
+            (&mut *probe as *mut ResizeProbe).cast(),
+            Some(record_resize),
+            None,
+            None,
+        )
+        .unwrap();
+        let _dpi = super::platform::DpiScope::for_window(raw);
+        let vendor = super::platform::mount_bar(raw, 320, 200).unwrap();
+        // SAFETY: the hidden editor retains both handles through these checks.
+        assert_eq!(unsafe { GetParent(vendor) }, raw);
+        assert_eq!(super::platform::vendor_handle(raw), vendor);
+        assert_eq!(super::platform::bar_dimensions(raw), Some((320, 280)));
+        assert_eq!(probe.calls, 0, "must not call onSize before attached");
+        assert!(NativeEditor::resize_raw(raw, 440, 260));
+        assert_eq!((probe.width, probe.height), (440, 260));
+        assert_eq!(super::platform::bar_dimensions(raw), Some((440, 340)));
+        drop(editor);
+        // SAFETY: IsWindow accepts a destroyed handle.
+        assert_eq!(unsafe { IsWindow(vendor) }, 0);
+    }
+
     #[test]
     fn dpi_change_preserves_synchronous_view_resize_over_suggested_bounds() {
         use windows_sys::Win32::Foundation::RECT;
@@ -1812,6 +1962,8 @@ mod tests {
 #[cfg(any(target_os = "macos", windows))]
 impl Drop for NativeEditor {
     fn drop(&mut self) {
+        #[cfg(feature = "vst3-child")]
+        drop(self.bar.take());
         #[cfg(target_os = "macos")]
         unsafe {
             platform::float_native_editor_close(self.raw)

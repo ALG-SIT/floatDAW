@@ -200,7 +200,8 @@ pub(super) fn snapshot(raw: *mut c_void, path: &Path) -> Result<(u32, u32), Nati
 fn capture(raw: RawWindow, path: &Path) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let _apartment = Apartment::enter()?;
     let hwnd = HWND(raw);
-    let client = client_rect(raw).ok_or("invalid client rectangle")?;
+    let client =
+        client_rect(super::platform::vendor_handle(raw)).ok_or("invalid client rectangle")?;
     let mut outer = RECT::default();
     // SAFETY: only this child's retained HWND and exact-sized output structure.
     unsafe {

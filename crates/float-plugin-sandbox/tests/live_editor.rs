@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "macos")]
 
-use float_plugin_sandbox::{PluginHealth, SandboxGainChain};
+use float_plugin_sandbox::{EditorBar, PluginHealth, SandboxGainChain};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -116,6 +116,47 @@ fn live_kontakt_editors_stay_out_of_dock_and_close_cleanly() {
     let vst3 = SandboxGainChain::spawn_vst3(&host, bundle, None)
         .expect("Kontakt 8 VST3 must instantiate for this live test");
     assert_dock_free_editor_lifecycle(vst3, "Kontakt 8 VST3");
+}
+
+#[test]
+#[ignore = "requires macOS, Vital VST3 installed, and an interactive desktop session"]
+fn live_vital_integrated_bar_reopens_on_the_same_processor() {
+    let host = Path::new(env!("CARGO_BIN_EXE_float-plugin-host"));
+    let chain = SandboxGainChain::spawn_vst3(host, Path::new(VITAL_VST3), None).unwrap();
+    let owner = chain.editor_process().unwrap();
+    for dark in [true, false] {
+        let mut bar = EditorBar {
+            ticket: uuid::Uuid::new_v4(),
+            enabled: true,
+            japanese: true,
+            dark: Some(dark),
+            ..Default::default()
+        };
+        // Opening requires both the child WebView handshake and IPlugView::attached.
+        let (width, height) = chain.open_editor_with_bar("Vital", &bar).unwrap();
+        assert!(width > 0 && height > 0);
+        chain.focus_editor().unwrap();
+        assert_eq!(chain.editor_process().as_ref(), Some(&owner));
+        assert_eq!(chain.editor_status().unwrap(), Some((width, height)));
+        assert!(chain.editor_bar_request().unwrap().is_none());
+        bar.ticket = uuid::Uuid::new_v4();
+        bar.enabled = false;
+        chain.update_editor_bar(&bar).unwrap();
+        // Status and resize use the view, not (view + 80). A round trip must
+        // not make the window taller on every call or after re-opening.
+        chain.resize_editor(width, height).unwrap();
+        assert_eq!(chain.editor_status().unwrap(), Some((width, height)));
+        if float_plugin_sandbox::editor_computer_use_supported() {
+            let (_, w, h) = chain.editor_snapshot().unwrap();
+            let ratio = f64::from(width) / f64::from(height);
+            assert!((f64::from(w) / f64::from(h) - ratio).abs() < 0.01);
+        }
+        chain.close_editor().unwrap();
+        assert_eq!(chain.editor_status().unwrap(), None);
+        assert!(chain.update_editor_bar(&bar).is_err());
+        assert_eq!(chain.poll_health(), PluginHealth::Available);
+    }
+    chain.shutdown_child();
 }
 
 #[test]

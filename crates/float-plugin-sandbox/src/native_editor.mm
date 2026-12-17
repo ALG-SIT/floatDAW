@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -240,6 +241,9 @@ static void float_native_configure_window_stacking(NSWindow *window) {
 
 @interface FloatNativeEditorWindow : NSWindow
 @property(nonatomic, assign) BOOL closeRequested;
+// The original NSView stays the IPlugView parent and the computer-use surface.
+@property(nonatomic, strong) NSView *vendorView;
+@property(nonatomic, assign) CGFloat barHeight;
 @property(nonatomic, assign) BOOL ownedSpaceDown;
 @property(nonatomic, strong) id moveObserver;
 @end
@@ -251,7 +255,7 @@ static bool float_native_is_editor_window(NSWindow *window) {
 @implementation FloatNativeEditorWindowDelegate
 - (void)windowDidResize:(NSNotification *)notification {
     NSWindow *window = notification.object;
-    NSRect bounds = [[window contentView] bounds];
+    NSRect bounds = ((FloatNativeEditorWindow *)window).vendorView.bounds;
     if (self.callback) {
         self.callback(self.context, (int)NSWidth(bounds), (int)NSHeight(bounds));
     }
@@ -302,7 +306,9 @@ static bool float_native_responder_is_text_input(id responder) {
             // the modifier test below only decides whether a NEW press may be captured.
             if (self.ownedSpaceDown) return;
         } else if ((event.modifierFlags & blocked) == 0 &&
-                   !float_native_responder_is_text_input(self.firstResponder)) {
+                   !float_native_responder_is_text_input(self.firstResponder) &&
+                   !(self.barHeight && [self.firstResponder isKindOfClass:[NSView class]] &&
+                     ![(NSView *)self.firstResponder isDescendantOf:self.vendorView])) {
             self.ownedSpaceDown = YES;
             g_captured_space_presses.fetch_add(1);
             return;
@@ -409,6 +415,7 @@ void *float_native_editor_open(void *content, int width, int height, const char 
     NSView *contentView = (__bridge NSView *)content;
     [contentView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
     [window setContentView:contentView];
+    ((FloatNativeEditorWindow *)window).vendorView = contentView;
     CFBridgingRelease(content);
     // Place before anything is shown: a remembered position, else centered on the DAW's screen.
     NSString *placementKey = float_native_placement_key(windowTitle);
@@ -436,6 +443,30 @@ void *float_native_editor_open(void *content, int width, int height, const char 
             activateWithOptions:NSApplicationActivateAllWindows];
     }
     return (__bridge_retained void *)window;
+}
+
+// Called before IPlugView::attached, while the window is hidden. The top sibling is
+// installed by wry in this process only. AppKit owns both subviews until teardown.
+void *float_native_editor_mount_bar(void *raw, int height) {
+    if (!raw || ![NSThread isMainThread] || height <= 0) return nullptr;
+    FloatNativeEditorWindow *window = (__bridge FloatNativeEditorWindow *)raw;
+    if (window.barHeight || window.visible) return nullptr;
+    float_native_finish_launching_for_presentation();
+    NSView *vendor = window.vendorView;
+    NSRect original = vendor.bounds;
+    NSView *root = [[NSView alloc] initWithFrame:original];
+    id<NSWindowDelegate> delegate = window.delegate;
+    window.delegate = nil; // Do not call IPlugView::onSize before attached.
+    window.contentView = root;
+    window.barHeight = height;
+    window.contentMinSize = NSMakeSize(1, height + 1);
+    [window setContentSize:NSMakeSize(NSWidth(original), NSHeight(original) + height)];
+    vendor.frame = original;
+    vendor.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:vendor];
+    window.delegate = delegate;
+    float_native_place_window(window, objc_getAssociatedObject(window, &g_placement_key_tag));
+    return (__bridge void *)root;
 }
 
 int float_native_editor_show(void *raw) {
@@ -483,7 +514,7 @@ int float_native_editor_hide(void *raw) {
 int float_native_editor_is_open(void *raw, int *width, int *height) {
     if (!raw) return 0;
     NSWindow *window = (__bridge NSWindow *)raw;
-    NSRect contentBounds = [[window contentView] bounds];
+    NSRect contentBounds = ((FloatNativeEditorWindow *)window).vendorView.bounds;
     if (width) *width = (int)NSWidth(contentBounds);
     if (height) *height = (int)NSHeight(contentBounds);
     if (![window isVisible]) return 0;
@@ -524,7 +555,7 @@ int float_native_editor_snapshot(void *raw, const char *path, int *width, int *h
     @autoreleasepool {
         @try {
             NSWindow *window = (__bridge NSWindow *)raw;
-            NSView *view = window.contentView;
+            NSView *view = ((FloatNativeEditorWindow *)window).vendorView;
             NSRect bounds = view.bounds;
             double w = NSWidth(bounds), h = NSHeight(bounds), scale = window.backingScaleFactor;
             if (w <= 0 || h <= 0 || w * h * scale * scale > 16000000) return 0;
@@ -551,7 +582,7 @@ int float_native_editor_snapshot(void *raw, const char *path, int *width, int *h
                 SCContentFilter *filter = [[NSClassFromString(@"SCContentFilter") alloc] initWithDesktopIndependentWindow:own];
                 SCStreamConfiguration *config = [[NSClassFromString(@"SCStreamConfiguration") alloc] init];
                 NSRect frame = window.frame;
-                NSRect client = [window contentRectForFrameRect:frame];
+                NSRect client = [window convertRectToScreen:[view convertRect:bounds toView:nil]];
                 config.sourceRect = CGRectMake(NSMinX(client)-NSMinX(frame), NSMaxY(frame)-NSMaxY(client), w, h);
                 double ratio = MIN(1.0, 1280.0 / MAX(w, h));
                 config.width = MAX(1, (NSInteger)std::floor(w * ratio));
@@ -603,10 +634,17 @@ int float_native_editor_input(void *raw, int action, double x, double y, double 
     if (!raw || ![NSThread isMainThread] || !float_native_editor_is_open(raw, nullptr, nullptr)) return 0;
     @try {
         NSWindow *window = (__bridge NSWindow *)raw;
-        NSView *view = window.contentView;
+        NSView *view = ((FloatNativeEditorWindow *)window).vendorView;
+        // Never type into, or use keyboard navigation in, the Float settings surface.
+        if (action >= 2 && ((FloatNativeEditorWindow *)window).barHeight &&
+            (![window.firstResponder isKindOfClass:[NSView class]] ||
+             ![(NSView *)window.firstResponder isDescendantOf:view])) return 0;
         auto point = [view](double px, double py) {
             NSRect bounds = view.bounds;
             NSPoint local = NSMakePoint(NSMinX(bounds) + px * NSWidth(bounds), NSMinY(bounds) + (view.isFlipped ? py : 1.0 - py) * NSHeight(bounds));
+            // The point at normalized y=0 must be inside the vendor view, not
+            // on its exclusive upper edge, which belongs to the settings strip.
+            local.y = std::min(local.y, std::nextafter(NSMaxY(bounds), NSMinY(bounds)));
             return [view convertPoint:local toView:nil];
         };
         auto valid = [](double px, double py) { return std::isfinite(px) && std::isfinite(py) && px >= 0 && px < 1 && py >= 0 && py < 1; };
@@ -616,6 +654,11 @@ int float_native_editor_input(void *raw, int action, double x, double y, double 
         };
         if (action == 0 || action == 1) {
             if (!valid(x, y) || (action == 1 && !valid(to_x, to_y))) return 0;
+            if (((FloatNativeEditorWindow *)window).barHeight) {
+                NSView *root = window.contentView;
+                NSView *hit = [root hitTest:[root.superview convertPoint:point(x, y) fromView:nil]];
+                if (hit != view && ![hit isDescendantOf:view]) return 0;
+            }
             @try {
             mouse(NSEventTypeLeftMouseDown, point(x, y));
             if (action == 1) for (int step = 1; step <= 8; ++step) {
@@ -652,7 +695,7 @@ int float_native_editor_input(void *raw, int action, double x, double y, double 
 int float_native_editor_resize(void *raw, int width, int height) {
     if (!raw || ![NSThread isMainThread]) return 0;
     NSWindow *window = (__bridge NSWindow *)raw;
-    [window setContentSize:NSMakeSize(MAX(width, 1), MAX(height, 1))];
+    [window setContentSize:NSMakeSize(MAX(width, 1), MAX(height, 1) + ((FloatNativeEditorWindow *)window).barHeight)];
     return 1;
 }
 

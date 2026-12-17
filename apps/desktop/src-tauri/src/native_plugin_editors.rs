@@ -9,6 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 mod computer;
+pub(crate) mod settings;
 
 type InstanceLocks = Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>;
 
@@ -165,6 +166,7 @@ impl NativeEditors {
         state: &PluginEditorState,
         title: &str,
         prefer_native: bool,
+        bar: Option<settings::Controller>,
     ) -> Result<bool, String> {
         let instance = state.instance_id;
         self.with_instance_operation(instance, || {
@@ -173,7 +175,7 @@ impl NativeEditors {
                     "native plug-in editors are paused while opening another project".into(),
                 );
             }
-            if prefer_native && self.open_locked(facade, state, title)? {
+            if prefer_native && self.open_locked(facade, state, title, bar)? {
                 return Ok(true);
             }
             // Settle any vendor gestures before letting a generic editor access the processor.
@@ -187,6 +189,7 @@ impl NativeEditors {
         facade: &DesktopFacade,
         state: &PluginEditorState,
         title: &str,
+        bar: Option<settings::Controller>,
     ) -> Result<bool, String> {
         let instance = state.instance_id;
         let Some(editor) = facade.native_plugin_editor(instance)? else {
@@ -246,7 +249,10 @@ impl NativeEditors {
             }
             None => {}
         }
-        if editor.open(title).is_err() {
+        if editor
+            .open_with_bar(title, bar.as_ref().map(|b| &b.projection))
+            .is_err()
+        {
             // A processor can advertise a view yet fail to attach it on this host.
             // Preserve the existing generic-editor indication instead of turning
             // that vendor-specific native failure into an application error.
@@ -254,9 +260,11 @@ impl NativeEditors {
         }
         let id = uuid::Uuid::new_v4();
         let stop = Arc::new(AtomicBool::new(false));
-        let facade = facade.clone();
+        let supervisor_facade = facade.clone();
         let supervisor_editor = editor.clone();
         let supervisor_stop = stop.clone();
+        let inspection = Arc::new(Mutex::new(()));
+        let supervisor_inspection = inspection.clone();
         let (flush_requests, flush_receiver) = std::sync::mpsc::sync_channel(1);
         let (start_tx, start_rx) = std::sync::mpsc::sync_channel(0);
         let started = std::thread::Builder::new()
@@ -266,10 +274,11 @@ impl NativeEditors {
                     return Err("plugin editor lifecycle unavailable");
                 }
                 supervise(
-                    &facade,
+                    &supervisor_facade,
                     instance,
                     &supervisor_editor,
                     &supervisor_stop,
+                    &supervisor_inspection,
                     &flush_receiver,
                 )
             });
@@ -296,6 +305,14 @@ impl NativeEditors {
                 );
                 drop(sessions);
                 let _ = start_tx.send(());
+                if let Some(bar) = bar
+                    && bar
+                        .start(self.clone(), id, facade.clone(), editor, inspection)
+                        .is_err()
+                {
+                    self.close_locked(instance)?;
+                    return Ok(false);
+                }
             }
             Err(_) => {
                 let _ = editor.close();
@@ -1055,9 +1072,10 @@ fn supervise(
     instance: InstanceId,
     editor: &NativePluginEditor,
     stop: &AtomicBool,
+    inspection: &Mutex<()>,
     flush_requests: &std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<Result<bool, String>>>,
 ) -> Result<(), &'static str> {
-    let result = supervise_session(facade, instance, editor, stop, flush_requests);
+    let result = supervise_session(facade, instance, editor, stop, inspection, flush_requests);
     facade.native_toggle_close(instance, &native_source(instance));
     result
 }
@@ -1067,6 +1085,7 @@ fn supervise_session(
     instance: InstanceId,
     editor: &NativePluginEditor,
     stop: &AtomicBool,
+    inspection: &Mutex<()>,
     flush_requests: &std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<Result<bool, String>>>,
 ) -> Result<(), &'static str> {
     let mut gestures: HashMap<u32, Gesture> = HashMap::new();
@@ -1085,7 +1104,12 @@ fn supervise_session(
 
     loop {
         let mut close_requested = stop.load(Ordering::Acquire);
-        if checked.elapsed() >= Duration::from_millis(500) {
+        // Loading replaces the processor before saving the project. Do not close
+        // the old view in that interval: the settings worker still needs to
+        // distinguish a user close from a replacement. Never block gesture drains.
+        if checked.elapsed() >= Duration::from_millis(500)
+            && let Ok(_guard) = inspection.try_lock()
+        {
             if !facade
                 .native_plugin_editor(instance)
                 .ok()

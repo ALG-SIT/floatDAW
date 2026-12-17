@@ -38,6 +38,31 @@ const layoutTracks = [
 ];
 
 for (const theme of ["dark", "light"] as const) {
+  test(`FX rows and the add area share one well (${theme})`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await installTauriFixture(page, { tracks: layoutTracks });
+    await page.goto("/");
+    await page.locator('.track-header[data-track-id="one"] .track-header-title').click();
+    await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+    const mixer = page.locator(".mixer-strips .channel-strip");
+    for (const strip of [mixer.first(), mixer.nth(1), page.locator(".inspector-strip").first()]) {
+      const well = strip.locator(".effect-insert-group .inserts-list");
+      await expect(well).toBeVisible();
+      const add = well.locator(".inserts-add-btn");
+      await expect(add).toHaveCSS("border-top-width", "0px");
+      await expect(add).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      expect(await well.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return getComputedStyle(el).backgroundColor !== "rgba(0, 0, 0, 0)" &&
+          Array.from(el.children).every(child => {
+            const row = child.getBoundingClientRect();
+            return row.left > rect.left && row.right < rect.right && row.top > rect.top && row.bottom < rect.bottom;
+          });
+      })).toBe(true);
+    }
+    await expect(mixer.nth(1).locator(".effect-insert-group .plugin-insert-row")).toHaveCount(1);
+  });
+
   test(`shared strip shows independent gain and peak scales (${theme})`, async ({ page }, testInfo) => {
     await page.emulateMedia({ colorScheme: theme });
     await installTauriFixture(page, { tracks: layoutTracks });
@@ -388,7 +413,7 @@ test("Inspector keeps identity above the inserts and separates the fader from it
   await page.locator(".master-strip").getByRole("button", { name: "Master", exact: true }).click();
   await expect(name).toHaveValue("Master");
   await expect(inspector.getByTestId("ci-track-output")).toContainText("Stereo");
-  await expect(inspector.getByRole("tab", { name: "Sends" })).toHaveCount(0);
+  await expect(inspector.getByRole("tab", { name: "Sends", exact: true })).toBeDisabled();
 });
 
 test("Inspector shows one segmented tab control", async ({ page }) => {
@@ -441,7 +466,7 @@ test("Inspector fields and rows have open sides instead of individual boxes", as
   for (const row of await inserts.all()) await expect.soft(row).toHaveCSS("border-width", "0px", { timeout: 750 });
 
   await inspector.getByRole("tab", { name: "Sends" }).click();
-  await expect.soft(inspector.locator(".device-sends-panel")).toHaveCSS("border-width", "0px", { timeout: 750 });
+  await expect.soft(inspector.locator(".device-sends-panel")).toHaveCSS("border-width", "1px", { timeout: 750 });
   const send = inspector.locator(".device-send-item");
   await expect(send).toContainText("Room");
   await expect.soft(send).toHaveCSS("border-width", "0px", { timeout: 750 });

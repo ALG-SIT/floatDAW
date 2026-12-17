@@ -1,7 +1,8 @@
 //! Non-RT handles for a native editor belonging to an existing sandbox processor.
 
 pub use float_plugin_sandbox::{
-    PluginEditorInput, SandboxEditorEvent, SandboxEditorEventBatch, SandboxEditorEventKind,
+    BarAction, BarPreset, BarRequest, EditorBar, PluginEditorInput, SandboxEditorEvent,
+    SandboxEditorEventBatch, SandboxEditorEventKind,
 };
 use float_plugin_sandbox::{SandboxError, SandboxGainChain};
 use std::sync::Arc;
@@ -137,11 +138,21 @@ impl NativePluginEditor {
     }
     /// Opens or focuses the child-owned native view.
     pub fn open(&self, title: &str) -> Result<(i32, i32), SandboxError> {
+        self.open_with_bar(title, None)
+    }
+    /// Opens the native editor and its optional instance-local VST3 header atomically.
+    pub fn open_with_bar(
+        &self,
+        title: &str,
+        bar: Option<&EditorBar>,
+    ) -> Result<(i32, i32), SandboxError> {
         self.chain.attach_editor_consumer();
         let result = (|| {
             if let Some(size) = self.chain.editor_status()? {
                 self.chain.focus_editor()?;
                 Ok(size)
+            } else if let Some(bar) = bar {
+                self.chain.open_editor_with_bar(title, bar)
             } else {
                 self.chain.open_editor(title)
             }
@@ -150,6 +161,14 @@ impl NativePluginEditor {
             self.chain.detach_editor_consumer_after_failed_open();
         }
         result
+    }
+    /// Receives a typed intent from this view, never an arbitrary host command.
+    pub fn bar_request(&self) -> Result<Option<BarRequest>, SandboxError> {
+        self.chain.editor_bar_request()
+    }
+    /// Projects current host state and allowed settings into this view.
+    pub fn update_bar(&self, bar: &EditorBar) -> Result<(), SandboxError> {
+        self.chain.update_editor_bar(bar)
     }
     /// Closes only the native view.
     pub fn close(&self) -> Result<(), SandboxError> {

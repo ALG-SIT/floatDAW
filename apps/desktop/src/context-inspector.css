@@ -42,14 +42,15 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: var(--font-xs);
+  font-weight: 600;
   white-space: nowrap;
 }
-.ci-track-panel .ci-tabs > button:hover { color: var(--text-primary); }
+.ci-track-panel .ci-tabs > button:hover:not(:disabled) { color: var(--text-primary); }
+.ci-track-panel .ci-tabs > button:disabled { opacity: .5; }
 .ci-track-panel .ci-tabs > button[aria-selected="true"] {
   color: var(--selected-fg);
   background: var(--tab-active-bg);
   box-shadow: 0 1px 2px var(--shadow-soft);
-  font-weight: 600;
 }
 .ci-track-panel .ci-tabs > button:focus-visible { outline-offset: -2px; }
 .ci-device-section, .ci-routing-controls, .ci-tab-panel { min-width: 0; }
@@ -106,7 +107,6 @@
 .ci-track-panel .ci-device-section .device-chain-wrap { container-type: inline-size; display: flex; flex: 0 0 auto; width: 100%; height: auto; min-height: 0; min-width: 0; overflow: visible; }
 .ci-track-panel .ci-device-section .device-chain-wrap > .real-device-chain { display: flex; flex: 1 1 auto; flex-direction: column; align-items: stretch; gap: 4px; width: 100%; height: auto; min-height: 0; min-width: 0; box-sizing: border-box; overflow: visible; padding: 0; }
 .ci-track-panel .ci-device-section .device-chain-item { display: flex; flex: 0 0 auto; align-items: stretch; min-height: 0; min-width: 0; width: 100%; }
-.ci-track-panel .ci-device-section .device-chain-item + .device-chain-item { border-top: 1px solid var(--line-soft); padding-top: 4px; }
 .ci-track-panel .ci-device-section .device-chain-arrow { display: none; }
 .ci-track-panel .device-card.drop-target { outline: none; box-shadow: inset 0 -2px var(--mint), inset 0 0 0 1px var(--mint); }
 .ci-track-panel .device-card-compact .device-card-top,
@@ -114,8 +114,42 @@
 .ci-track-panel .device-card-compact .device-card-status,
 .ci-track-panel .device-card-compact .device-card-body:not(.device-card-compact-editor) { display: none; }
 .ci-track-panel .ci-device-section .device-chain-empty { align-self: stretch; padding: 5px 0; color: var(--text-secondary); font-size: var(--font-xs); }
-.ci-device-section .ci-add-effect { align-self: stretch; min-height: 28px; border: 1px dashed var(--line); border-radius: var(--radius-sm); color: var(--text-primary); background: var(--surface-1); cursor: pointer; font-size: var(--font-xs); }
-.ci-device-section .ci-add-effect:hover:not(:disabled) { border-color: var(--mint); background: var(--surface-2); }
+.ci-insert-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+}
+.ci-insert-frame > .plugin-insert-group-header { color: var(--text-primary); font-weight: 600; }
+.ci-track-panel .ci-insert-frame .ci-insert-add-anchor > .ci-add-effect {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  background: var(--surface-2);
+}
+.ci-track-panel .ci-insert-frame .ci-insert-add-anchor > .ci-add-effect:hover:not(:disabled) { background: var(--surface-3); }
+.ci-track-panel .ci-device-section .device-chain-item > .rack-device.device-card.plugin-insert-row:has(.ci-insert-replace) {
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+}
+.ci-track-panel .ci-insert-replace-anchor { display: flex; }
+.ci-track-panel .ci-device-section .ci-insert-replace {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  min-width: 16px;
+  height: 16px;
+  min-height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: inherit;
+}
+.ci-track-panel .ci-device-section .ci-insert-replace:hover:not(:disabled) { background: rgb(0 0 0 / 20%); }
 .ci-plugin-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .ci-plugin-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 7px 0; color: var(--text-primary); font-size: var(--font-xs); }
 .ci-plugin-list li + li { border-top: 1px solid var(--line-soft); }

@@ -21,12 +21,13 @@ test("clip selection changes the effect target and the piano roll fits a small w
   const bounds = await clip.boundingBox();
   await page.mouse.click(bounds!.x + 40, bounds!.y + 15);
   const inspectorChain = page.locator(".ci-device-section");
-  await expect(page.locator(".ci-track-name-input")).toHaveValue("Bass");
+  await expect(page.getByTestId("ci-track-name")).toHaveValue("Bass");
   await expect(page.getByTestId("ci-clip-summary")).toContainText("Notes");
   await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
   await inspectorChain.getByRole("button", { name: "+ Add Effect", exact: true }).click();
   await page.getByRole("dialog", { name: "Effect browser" }).getByRole("textbox").fill("Chorus");
-  await page.getByRole("button", { name: /^Chorus Widen/ }).click();
+  await page.getByRole("dialog", { name: "Effect browser" }).getByRole("button", { name: /^Chorus\b/ }).click();
+  await page.getByRole("dialog", { name: "Effect browser" }).getByRole("button", { name: "Stereo", exact: true }).click();
   await expect(inspectorChain).toContainText("Chorus");
   await page.locator(".track-header-title").getByText("Arpeggio", { exact: true }).click();
   await expect(page.locator(".ci-device-section")).not.toContainText("Chorus");

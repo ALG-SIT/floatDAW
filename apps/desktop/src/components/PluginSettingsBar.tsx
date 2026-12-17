@@ -25,6 +25,7 @@ interface Props {
   state: PluginEditorState;
   name: string;
   builtin: boolean;
+  canSwitchToVendor: boolean;
   synth: boolean;
   pending: boolean;
   localRevision: number | undefined;
@@ -62,7 +63,7 @@ function same(a: Values, b: Values) {
   return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => a[k] === b[k]);
 }
 
-export function PluginSettingsBar({ state, name, builtin, synth, pending, localRevision, onPower, apply, reload }: Props) {
+export function PluginSettingsBar({ state, name, builtin, canSwitchToVendor, synth, pending, localRevision, onPower, apply, reload }: Props) {
   const { t } = useI18n();
   const root = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -293,7 +294,7 @@ export function PluginSettingsBar({ state, name, builtin, synth, pending, localR
         <button aria-label={t("transport.redo")} disabled={disabled || !future.length} onClick={() => void perform(() => history(true))}>↷</button>
       </div>
     </div>
-    {!builtin && supported && <button className="vendor-editor" disabled={disabled} onClick={() => void perform(async () => {
+    {canSwitchToVendor && <button className="vendor-editor" disabled={disabled} onClick={() => void perform(async () => {
       const result = await invoke<{ kind: string }>("open_plugin_editor", { instanceId: state.instance_id });
       if (result.kind !== "native") setError(t("pluginEditor.fallbackNotice"));
     })}>{t("pluginEditor.vendor")}</button>}

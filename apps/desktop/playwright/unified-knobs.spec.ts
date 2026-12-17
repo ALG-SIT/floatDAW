@@ -114,7 +114,7 @@ for (const theme of ["light", "dark"]) {
 }
 
 for (const theme of ["light", "dark"]) {
-  test(`send dials use the same design in ${theme}`, async ({ page }) => {
+  test(`send drag target covers the compact dB readout in ${theme}`, async ({ page }) => {
     const piano = {
       track_id: "piano", name: "Piano", kind: "midi" as const, gain_db: 0, pan: 0,
       mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
@@ -128,7 +128,14 @@ for (const theme of ["light", "dark"]) {
     await page.goto("/");
     await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
     await page.getByRole("tab", { name: "Sends", exact: true }).click();
-    await expectDial(page.locator(".device-sends-panel .send-controls .knob-body").first(), 40);
+    const control = page.locator(".ci-routing-controls .send-controls .knob-control");
+    const value = control.locator(".knob-value");
+    await expect(value).toBeVisible();
+    await expect(value).toHaveText("0 dB");
+    await expect(control.locator(".knob-body")).toHaveCSS("opacity", "0");
+    const box = await value.boundingBox();
+    expect(box).toMatchObject({ width: 54, height: 24 });
+    expect(await control.locator("input.knob").boundingBox()).toEqual(box);
   });
 
   test(`synth dials use the same design in ${theme}`, async ({ page }) => {

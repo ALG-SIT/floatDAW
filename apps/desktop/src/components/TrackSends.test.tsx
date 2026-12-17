@@ -214,7 +214,8 @@ describe("TrackSends", () => {
       // 2. Enable toggle preserves source_output and destination_input
       const enableButton = container.querySelector(".send-enable-toggle") as HTMLButtonElement;
       expect(enableButton).toBeTruthy();
-      expect(enableButton.textContent).toBe("On");
+      expect(enableButton.title).toBe("On");
+      expect(enableButton.querySelector("svg")).not.toBeNull();
       expect(enableButton.getAttribute("aria-label")).toBe("Enable send");
       expect(enableButton.getAttribute("aria-pressed")).toBe("true");
 
@@ -280,6 +281,10 @@ describe("TrackSends", () => {
       expect(container.textContent).toContain("Reverb Bus");
 
       // Source selector displays plugin output
+      const toggle = container.querySelector<HTMLButtonElement>("button.send-dest-name")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => toggle.click());
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
       const sourceSelect = container.querySelectorAll(".send-port-select")[0] as HTMLSelectElement;
       expect(sourceSelect).toBeTruthy();
       expect(sourceSelect.value).toBe("inst-synth-1:1");

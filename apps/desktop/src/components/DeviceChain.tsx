@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import type { EffectInstance } from "../types";
 import { useI18n } from "../i18n";
 import { usePointerReorder } from "../usePointerReorder";
@@ -24,6 +24,8 @@ export interface DeviceChainProps {
   cardRef?: (effectId: string, node: HTMLElement | null) => void;
   /** Add-instrument / add-effect affordances rendered after the last card. */
   addControls?: ReactNode;
+  /** A compact catalog anchored beside its trigger. Null opens the add picker. */
+  renderInsertPicker?: (effect: EffectInstance | null, dismiss: () => void) => ReactNode;
   instrumentControls?: ReactNode;
   showInstrumentSection?: boolean;
 }
@@ -37,6 +39,9 @@ export default function DeviceChain(props: DeviceChainProps) {
   const busy = props.busy ?? false;
   const compact = props.compact ?? false;
   const chainId = useId();
+  const [picker, setPicker] = useState<{ instance: string | null } | null>(null);
+  const dismissPicker = () => setPicker(null);
+  const togglePicker = (instance: string | null) => setPicker(current => current?.instance === instance ? null : { instance });
   const isRoleKnown = props.isRoleKnown ?? (() => true);
   const compactInstruments = compact ? effects.filter((effect) => isRoleKnown(effect) && props.isInstrument(effect)) : [];
   const compactUnknowns = compact ? effects.filter((effect) => !isRoleKnown(effect)) : [];
@@ -92,7 +97,7 @@ export default function DeviceChain(props: DeviceChainProps) {
     const dropTarget = reorderIndex !== null && reorderState.overIndex === reorderIndex && reorderState.draggingIndex !== reorderIndex;
     const handleProps = reorderIndex === null ? {} : reorderState.handleProps(reorderIndex);
     return (
-      <div className="device-chain-item" role="listitem" key={`${effect.id}-${index}`} data-pointer-reorder-index={reorderIndex ?? undefined}>
+      <div className="device-chain-item" role="listitem" key={effect.id} data-pointer-reorder-index={reorderIndex ?? undefined}>
         {!compact && index > 0 && <span className="device-chain-arrow" aria-hidden="true"><Icon name="arrowRight" size={14} /></span>}
         <article
           className={`rack-device device-card${compact ? " device-card-compact plugin-insert-row" : ""}${effect.enabled ? "" : " bypassed"}${instrument ? " instrument" : ""}${dragging ? " dragging" : ""}${dropTarget ? " drop-target" : ""}`}
@@ -105,7 +110,7 @@ export default function DeviceChain(props: DeviceChainProps) {
           aria-description={reorderIndex === null ? undefined : reorderDescription}
           aria-disabled={busy}
           onKeyDown={(event) => {
-            if (busy || reorderIndex === null || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            if (busy || reorderIndex === null || !event.currentTarget.contains(event.target as Node) || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             if (event.key === "ArrowUp" || event.key === "ArrowDown") {
               event.preventDefault();
               event.stopPropagation();
@@ -134,6 +139,12 @@ export default function DeviceChain(props: DeviceChainProps) {
                 {opening ? "..." : name}
               </button>
               <div className="device-card-actions secondary plugin-insert-actions">
+                {props.renderInsertPicker && reorderIndex !== null && <span className="ci-insert-replace-anchor">
+                  <button type="button" className="ci-insert-replace" disabled={busy} aria-haspopup="dialog"
+                    aria-expanded={picker?.instance === effect.id} aria-label={`${t("mixer.replace")}: ${name}`}
+                    title={t("mixer.replace")} onClick={() => togglePicker(effect.id)}><Icon name="chevronDown" size={10} /></button>
+                  {picker?.instance === effect.id && props.renderInsertPicker(effect, dismissPicker)}
+                </span>}
                 <button type="button" className="device-remove plugin-insert-remove" disabled={busy} aria-label={t("device.removeNamed", { name })}
                   title={t("device.remove")} onClick={() => props.onRemove(effect)}><Icon name="delete" size={10} /></button>
               </div>
@@ -185,10 +196,17 @@ export default function DeviceChain(props: DeviceChainProps) {
             </div>
           </div>}
           <div className="device-chain-section device-chain-effects plugin-insert-group" role="group" aria-label={t("device.kindEffect")}>
-            <div className="plugin-insert-group-header"><span>{t("device.kindEffect")}</span>{props.addControls}</div>
-            <div className="plugin-insert-list" ref={pointerReorder.containerRef} {...pointerReorder.containerProps}>
-              {reorderableEffects.length === 0 && compactUnknowns.length === 0 && <div className="device-chain-empty">{t("device.emptyHint")}</div>}
-              {reorderableEffects.map((effect, index) => renderCard(effect, index + compactInstruments.length, false, index))}
+            <div className="ci-insert-frame">
+              <div className="plugin-insert-group-header"><span>{t("device.kindEffect")}</span>{props.renderInsertPicker ? <span className="ci-insert-add-anchor">
+                <button type="button" className="ci-add-effect plugin-insert-add" disabled={busy} aria-haspopup="dialog"
+                  aria-expanded={picker?.instance === null} aria-label={t("device.addEffect")} title={t("device.addEffect")}
+                  onClick={() => togglePicker(null)}><Icon name="plus" size={12} /></button>
+                {picker?.instance === null && props.renderInsertPicker(null, dismissPicker)}
+              </span> : props.addControls}</div>
+              <div className="plugin-insert-list" ref={pointerReorder.containerRef} {...pointerReorder.containerProps}>
+                {reorderableEffects.length === 0 && compactUnknowns.length === 0 && <div className="device-chain-empty">{t("device.emptyHint")}</div>}
+                {reorderableEffects.map((effect, index) => renderCard(effect, index + compactInstruments.length, false, index))}
+              </div>
             </div>
           </div>
         </> : <div className="device-chain-effects" ref={pointerReorder.containerRef} {...pointerReorder.containerProps}>

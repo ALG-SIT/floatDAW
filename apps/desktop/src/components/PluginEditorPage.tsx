@@ -701,6 +701,7 @@ export function PluginEditorPage({
       {transportError && <div role="alert" className="plugin-editor-transport-error" onClick={() => setTransportError(null)}>{transportError}</div>}
       <PluginSettingsBar key={`${state.instance_id}:${state.plugin_id.backend}:${state.plugin_id.id}`}
         state={state} name={displayName} builtin={isExactBuiltin(state.plugin_id.backend)}
+        canSwitchToVendor={state.plugin_id.backend.toLowerCase() === "au"}
         synth={isExactBuiltinSynth(state.plugin_id.backend, state.plugin_id.id)}
         localRevision={localRevision} pending={powerPending} onPower={setDeviceEnabled}
         apply={handleApplyValues} reload={pollState} />
