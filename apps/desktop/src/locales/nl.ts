@@ -1127,6 +1127,7 @@ export const nl: Record<MessageKey, string> = {
   "plugins.unavailable": "Niet beschikbaar",
   "plugins.roleUnconfirmed": "Niet bevestigd",
   "plugins.backendBuiltin": "Ingebouwd",
+  "fbIcons.vendorOther": "Overig",
   "plugins.disabledNotice": "Wijzigingen worden toegepast bij de volgende keer dat het project wordt gestart. Actieve plug-ins worden niet onderbroken.",
   "plugins.enabled": "Ingeschakeld",
   "plugins.disabled": "Uitgeschakeld",

@@ -1853,6 +1853,7 @@ export const en = {
   "plugins.unavailable": "Unavailable",
   "plugins.roleUnconfirmed": "Unconfirmed",
   "plugins.backendBuiltin": "Built-in",
+  "fbIcons.vendorOther": "Other",
   "plugins.disabledNotice": "Changes apply on next project launch. Running plugins are not interrupted.",
   "plugins.enabled": "Enabled",
   "plugins.disabled": "Disabled",

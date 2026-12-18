@@ -1,12 +1,13 @@
 import {
   UserRound, AlertCircle, ArrowLeftRight, ArrowUpDown, ChevronDown, ChevronUp, Gauge, ArrowDown, ArrowRight, ArrowUp, AudioLines,
-  ChartNoAxesCombined, Check, Circle, Clock, Copy, Disc, Download, FileInput, Keyboard, Scissors, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
+  ChartNoAxesCombined, Check, ChevronLeft, ChevronRight, RotateCw, Circle, Clock, Copy, Disc, Download, FileInput, Keyboard, Scissors, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
   Loader2, Magnet, Maximize2, MessageSquare, Metronome, Minimize2, Minus, MousePointer2, Music2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, PanelBottom,
   Pencil, Play, Plus, Power, Redo2, RefreshCw, Repeat2, Save, Search, Settings,
   SendHorizontal, SkipBack, SlidersHorizontal, Square, Target, Trash2, Undo2, X,
 } from "lucide-react";
 
 const icons = {
+  chevronLeft: ChevronLeft, chevronRight: ChevronRight, rotate: RotateCw, circle: Circle,
   resizeHorizontal: ArrowLeftRight, resizeVertical: ArrowUpDown,
   user: UserRound, alert: AlertCircle, chevronDown: ChevronDown, chevronUp: ChevronUp, tempo: Gauge, arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
   automation: ChartNoAxesCombined, check: Check, record: Circle, recent: Clock, sample: Disc, more: Ellipsis, tempoLane: Music2,

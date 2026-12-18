@@ -1502,7 +1502,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             {hint && <div className="timeline-clip-edge" data-clip-edge={hint}
               style={{ left: hint === "trim-start" ? 0 : undefined, right: hint !== "trim-start" ? 0 : undefined,
                 top: hint === "trim-end" ? "50%" : 0, height: hint === "trim-start" ? "100%" : "50%" }}>
-              {hint === "loop-end" ? "↻" : "↔"}
+              <Icon name={hint === "loop-end" ? "rotate" : "resizeHorizontal"} size={12} />
             </div>}
           </div>;
       }))}</div>

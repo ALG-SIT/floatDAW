@@ -35,6 +35,6 @@ export function PartnerServiceChooser({ ai, connectionRevision, agents, disabled
       {!!apis.length && <div className="aiP-service-group"><h6>{t("aiP.api")}</h6>{cards(apis)}</div>}
     </section>}
     {!!external.length && <section><h5>{t("aiP.external")}</h5><p>{t("aiP.externalBody")}</p><div className="aiP-services">{external.map(agent => <button type="button" disabled={disabled} className="secondary" key={agent} onClick={() => chooseAgent(agent)}><strong>{acpAgentLabel(agent)}</strong><small>ACP</small></button>)}</div></section>}
-    <button type="button" className="aiP-add" onClick={() => setup()}>＋ {t("aiP.more")}</button>
+    <button type="button" className="aiP-add" onClick={() => setup()}><Icon name="plus" size={14} /> {t("aiP.more")}</button>
   </div>;
 }

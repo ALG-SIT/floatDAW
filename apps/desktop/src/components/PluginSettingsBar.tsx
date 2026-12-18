@@ -281,17 +281,17 @@ export function PluginSettingsBar({ state, name, builtin, canSwitchToVendor, syn
         onClick={() => {
           if (menu) { setMenu(null); return; }
           setMenu("list"); void perform(() => refresh());
-        }}><span>{active?.name ?? t("settings.title")}{dirty && " •"}</span>⌄</button>
+        }}><span>{active?.name ?? t("settings.title")}{dirty && <i className="settings-dirty-dot" aria-hidden="true" />}</span><Icon name="chevronDown" size={12} /></button>
       <div className="setting-tools">
-        <button aria-label={t("pluginEditor.previousPage")} disabled={disabled || options.length === 0} onClick={() => void perform(() => step(-1))}>‹</button>
-        <button aria-label={t("pluginEditor.nextPage")} disabled={disabled || options.length === 0} onClick={() => void perform(() => step(1))}>›</button>
+        <button aria-label={t("pluginEditor.previousPage")} disabled={disabled || options.length === 0} onClick={() => void perform(() => step(-1))}><Icon name="chevronLeft" size={14} /></button>
+        <button aria-label={t("pluginEditor.nextPage")} disabled={disabled || options.length === 0} onClick={() => void perform(() => step(1))}><Icon name="chevronRight" size={14} /></button>
         <button aria-pressed={!!comparison} disabled={disabled || !editable || (!dirty && !comparison)} onClick={() => void perform(async () => {
           if (await apply(comparison ?? baseline)) setComparison(comparison ? undefined : values);
         })}>{t("pluginEditor.compare")}</button>
         <button disabled={disabled || !editable} onClick={() => setClipboard(values)}>{t("timeline.menuCopy")}</button>
         <button disabled={disabled || !clipboard} onClick={() => void perform(async () => { if (clipboard && await apply(clipboard)) setComparison(undefined); })}>{t("timeline.menuPaste")}</button>
-        <button aria-label={t("transport.undo")} disabled={disabled || !past.length} onClick={() => void perform(() => history(false))}>↶</button>
-        <button aria-label={t("transport.redo")} disabled={disabled || !future.length} onClick={() => void perform(() => history(true))}>↷</button>
+        <button aria-label={t("transport.undo")} disabled={disabled || !past.length} onClick={() => void perform(() => history(false))}><Icon name="undo" size={14} /></button>
+        <button aria-label={t("transport.redo")} disabled={disabled || !future.length} onClick={() => void perform(() => history(true))}><Icon name="redo" size={14} /></button>
       </div>
     </div>
     {canSwitchToVendor && <button className="vendor-editor" disabled={disabled} onClick={() => void perform(async () => {

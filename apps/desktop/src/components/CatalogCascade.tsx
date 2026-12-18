@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import "./catalog-cascade.css";
+import { Icon } from "./Icon";
 
 export interface CatalogChoice {
   key: string;
@@ -82,7 +83,7 @@ export function CatalogCascade({ items, search, empty, anchor, query }: {
         const i = list.findIndex(button => button === event.target);
         list[event.key === "ArrowDown" ? (i + 1) % list.length : i <= 0 ? list.length - 1 : i - 1]?.focus();
       }}>
-      {depth === 0 ? search : compact && <button type="button" onClick={() => back(depth)}>‹ {pane.label}</button>}
+      {depth === 0 ? search : compact && <button type="button" onClick={() => back(depth)}><Icon name="chevronLeft" size={12} /> {pane.label}</button>}
       <div className="plugin-browser-group">
         {!pane.items.length && <p className="plugin-browser-empty">{empty}</p>}
         {pane.items.map(row => {
@@ -107,7 +108,7 @@ export function CatalogCascade({ items, search, empty, anchor, query }: {
             onKeyDown={event => {
               if (event.key === "ArrowRight" && row.children) { event.preventDefault(); event.stopPropagation(); open(event.currentTarget, true); }
             }} onClick={event => row.choose ? row.choose() : open(event.currentTarget, compact || event.detail === 0)}>
-            {row.checked && <span aria-hidden="true">✓</span>}<span>{row.label}</span>{row.children && <i aria-hidden="true">›</i>}
+            {row.checked && <span aria-hidden="true"><Icon name="check" size={12} /></span>}<span>{row.label}</span>{row.children && <i aria-hidden="true"><Icon name="chevronRight" size={12} /></i>}
           </button>;
         })}
       </div>

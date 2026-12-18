@@ -76,7 +76,7 @@ export function PartnerModelPicker({ ai, disabled, onSave, onNew, onUsage }: {
       {listing.state === "ready" && listing.models.map(model => {
         const current = ai?.model === model.id;
         return <button type="button" key={model.id} className="partner-model-option" aria-pressed={current} disabled={disabled} title={model.id} onClick={() => void chooseModel(model.id)}>
-          <span>{model.name || model.id}</span>{current && <span aria-hidden="true">✓</span>}
+          <span>{model.name || model.id}</span>{current && <Icon name="check" size={14} />}
         </button>;
       })}
       {(listing.state === "error" || listing.state === "disconnected") && <small role="alert">{t("aiP.connectionFailed")}</small>}

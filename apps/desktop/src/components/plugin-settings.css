@@ -30,13 +30,14 @@
 
 .settings-bar .setting-popup button, .setting-popup summary, .setting-popup label { display: block; width: 100%; margin: 0; box-sizing: border-box; text-align: start; background: transparent; border: none; padding: 6px 9px; overflow-wrap: anywhere; font-size: var(--font-sm); }
 .setting-popup small { display: block; font-size: 11px; line-height: 17px; padding: 5px 9px; color: var(--text-secondary); }
-.setting-popup summary::after { content: '›'; float: right; }
+.setting-popup summary::after { content: ""; float: right; margin-top: 2px; display: inline-block; width: 12px; height: 12px; background: currentColor; -webkit-mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='m9 18 6-6-6-6'/></svg>") center / contain no-repeat; mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='m9 18 6-6-6-6'/></svg>") center / contain no-repeat; }
 .setting-popup summary { list-style: none; cursor: pointer; border-radius: 5px; }
 .setting-popup summary::-webkit-details-marker { display: none; }
 .settings-bar .setting-popup :is(button, summary) { min-height: 28px; font-size: 13px; line-height: 16px; }
 .settings-bar .setting-popup .setting-branch button { position: relative; padding-left: 36px; color: var(--text-primary); }
-.setting-branch button[aria-pressed=true]::before { content: "✓"; position: absolute; left: 13px; }
-.settings-bar .setting-popup > button[aria-pressed=true]::after { content: "✓"; float: right; }
+.setting-branch button[aria-pressed=true]::before { content: ""; position: absolute; left: 13px; top: 8px; display: inline-block; width: 12px; height: 12px; background: currentColor; -webkit-mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>") center / contain no-repeat; mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>") center / contain no-repeat; }
+.settings-bar .setting-popup > button[aria-pressed=true]::after { content: ""; float: right; margin-top: 2px; display: inline-block; width: 12px; height: 12px; background: currentColor; -webkit-mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>") center / contain no-repeat; mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>") center / contain no-repeat; }
+.settings-dirty-dot { display: inline-block; width: 6px; height: 6px; margin-inline-start: 5px; border-radius: 50%; background: currentColor; vertical-align: middle; }
 .settings-bar .setting-popup details[open] summary,
 .settings-bar .setting-popup button:enabled:hover,
 .settings-bar .setting-popup button:enabled:focus-visible { background: var(--accent); color: var(--on-accent); }

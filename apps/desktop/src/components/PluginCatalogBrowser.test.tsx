@@ -9,6 +9,7 @@ import {
   type BuiltinPluginBrowserEntry,
 } from "./PluginCatalogBrowser";
 import type { PluginCatalogEntry } from "../types";
+import { filterCatalogPlugins, pluginCatalogGroup } from "./PluginCatalogBrowser";
 
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -232,5 +233,20 @@ describe("PluginCatalogBrowser", () => {
     const picker = document.body.querySelector<HTMLElement>(".plugin-ux-picker");
     expect(picker).not.toBeNull();
     expect(Number.parseFloat(picker!.style.left)).toBeLessThanOrEqual(window.innerWidth - 179 - 8);
+  });
+
+  it("AUは表示名の「メーカー: 製品」でメーカー別に分け、区切りなしはその他、検索はメーカー名にも掛かる", async () => {
+    const au = (id: string, name: string): PluginCatalogEntry => ({
+      id, backend: "au", name, role: "effect", available: true, enabled: true, bundle_path: null,
+    });
+    const catalog = [au("au:1", "Apple: AUDelay"), au("au:2", "Apple: AUReverb"), au("au:3", "Soundtoys: Decapitator"), au("au:4", "Loner")];
+    expect(pluginCatalogGroup(catalog[0], "Built-in", "Other")).toBe("Apple · AU");
+    expect(pluginCatalogGroup(catalog[3], "Built-in", "Other")).toBe("Other · AU");
+    expect(filterCatalogPlugins(catalog, "soundtoys").map(p => p.id)).toEqual(["au:3"]);
+    await act(async () => {
+      root.render(<PluginCatalogBrowser ariaLabel="Effect browser" builtinEntries={[]} catalog={catalog} roles={["effect"]} onInsert={vi.fn()} />);
+    });
+    const labels = [...container.querySelectorAll("summary")].map(el => el.textContent);
+    expect(labels).toEqual(expect.arrayContaining(["Apple · AU", "Soundtoys · AU", "Other · AU"]));
   });
 });

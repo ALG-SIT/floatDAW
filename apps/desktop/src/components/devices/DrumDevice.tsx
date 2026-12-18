@@ -10,6 +10,7 @@ import type { DeviceController } from "./useDeviceController";
 import { clamp, formatDb, formatMs } from "./deviceMath";
 import { drumPattern } from "./drumPattern";
 import "./drum-v5.css";
+import { Icon } from "../Icon";
 
 /** Pads in kit order, matching `float_dsp::drum_synth::DRUM_PADS`. */
 export const DRUM_PADS = [
@@ -199,7 +200,7 @@ export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles, drumTrac
       {pattern && <section className="drum-pattern">
         <div className="drum-pattern-head">
           <span>{t("drumV5.pattern")} · {pattern.section && `${pattern.section} · `}{t("drumV5.bars", { first: pattern.bar, last: pattern.bar + 1 })}</span>
-          <button type="button" onClick={() => openClip(pattern.clipId)}>{t("drumV5.openClip")} ›</button>
+          <button type="button" onClick={() => openClip(pattern.clipId)}>{t("drumV5.openClip")} <Icon name="chevronRight" size={12} /></button>
         </div>
         {openFailed && <span role="alert">{t("drumV5.openFailed")}</span>}
         {pattern.rows.map(row => <div className="drum-pattern-row" key={row.pad} style={{ "--pad-tone": PAD_TONES[row.pad] } as CSSProperties}>

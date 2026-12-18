@@ -165,11 +165,11 @@ export function TransportMeterControl({ segment, revision, disabled, onCommit }:
         </> : <form noValidate onSubmit={event => { event.preventDefault(); commitCustom(); }}>
           <label htmlFor={`${id}-num`}>{t("transport.meterNumerator")}</label>
           <div className="transport-meter-step">
-            <button type="button" aria-label={t("transport.meterDecrease")} onClick={() => adjustNumerator(-1)}>−</button>
+            <button type="button" aria-label={t("transport.meterDecrease")} onClick={() => adjustNumerator(-1)}><Icon name="minus" size={12} /></button>
             <input ref={numInput} id={`${id}-num`} type="number" min={1} max={32} step={1} required value={numerator}
               aria-invalid={error === "numerator"} aria-describedby={error === "numerator" ? `${id}-error` : undefined}
               onChange={event => { setNumerator(event.target.value); setError(undefined); }} />
-            <button type="button" aria-label={t("transport.meterIncrease")} onClick={() => adjustNumerator(1)}>+</button>
+            <button type="button" aria-label={t("transport.meterIncrease")} onClick={() => adjustNumerator(1)}><Icon name="plus" size={12} /></button>
           </div>
           <label htmlFor={`${id}-den`}>{t("transport.meterNoteValue")}</label>
           <select ref={denInput} id={`${id}-den`} value={denominator}

@@ -18,6 +18,7 @@ import {
   type BalanceFinding,
   type Severity,
 } from "../analysisModel";
+import { Icon, type IconName } from "./Icon";
 
 export interface AnalysisPanelProps extends AnalysisResultOptions {
   sections?: readonly TrendSection[];
@@ -151,7 +152,7 @@ interface SummaryChip {
   message: string;
 }
 
-const CHIP_GLYPH: Record<Severity, string> = { ok: "✓", info: "i", warn: "!", danger: "✕" };
+const CHIP_ICON: Record<Severity, IconName> = { ok: "check", info: "info", warn: "alert", danger: "close" };
 
 function AnalysisResults({ result, measuredTime, change, sections, onReanalyze, onPlaySection, onLocate }: {
   result: ProjectAnalysisResult;
@@ -197,7 +198,7 @@ function AnalysisResults({ result, measuredTime, change, sections, onReanalyze, 
   const stereoKind = stereo && !silent ? stereoVerdict(stereo.correlation) : null;
   const streamingTarget = LOUDNESS_TARGETS[0].lufs;
   const streaming = typeof integrated === "number" && Number.isFinite(integrated) ? targetVerdict(integrated, streamingTarget) : null;
-  const targetDelta = !streaming ? null : streaming.kind === "on" ? "✓"
+  const targetDelta = !streaming ? null : streaming.kind === "on" ? <Icon name="check" size={12} />
     : `${streaming.kind === "louder" ? "+" : "−"}${formatDb(streaming.db)} dB`;
   const correlation = stereo ? `${t("analysis.correlation")} ${stereo.correlation.toFixed(2)}` : "";
   const checks: (SummaryChip & { value: string })[] = [];
@@ -245,7 +246,7 @@ function AnalysisResults({ result, measuredTime, change, sections, onReanalyze, 
         {checks.map(check => (
           <li key={check.id} data-chip={check.id} data-severity={check.severity}>
             <button type="button" className="analysis-check" aria-expanded={openCheck === check.id} aria-controls={`analysis-check-${check.id}`} onClick={() => setOpenCheck(openCheck === check.id ? null : check.id)}>
-              <span className={`sev-${check.severity}`} aria-hidden="true">{CHIP_GLYPH[check.severity]}</span>
+              <span className={`sev-${check.severity}`} aria-hidden="true"><Icon name={CHIP_ICON[check.severity]} size={12} /></span>
               <strong>{t(check.label)}</strong><span className="analysis-check-value">{check.value}</span>
             </button>
             <div className="analysis-check-details" id={`analysis-check-${check.id}`} hidden={openCheck !== check.id}>
