@@ -558,7 +558,8 @@ const PianoRollBody = memo(function PianoRollBody({
     if (previousEvents?.length === nextEvents?.length
       && previousEvents?.every((event, index) => JSON.stringify(event) === JSON.stringify(nextEvents?.[index]))) return;
     const pending = pendingEventSelectionCommitRef.current;
-    pendingEventSelectionCommitRef.current = null;
+    // 確定直後の表示（保持）と、後から届くバックエンドの結果の2回とも一致するので、
+    // 一致している間は照合を残す。一致しない変化が来たら捨てて選択を解除する。
     if (pending && pending.clipId === clip.clip_id && nextEvents
       && nextEvents.length === pending.baseline.length
       && JSON.stringify(nextEvents[pending.index]) === JSON.stringify(pending.expected)
@@ -566,6 +567,7 @@ const PianoRollBody = memo(function PianoRollBody({
         || JSON.stringify(event) === JSON.stringify(nextEvents[index]))) {
       return;
     }
+    pendingEventSelectionCommitRef.current = null;
     setSelectedEventIndices([]);
   }, [clip.clip_id, midiContent?.events]);
 
