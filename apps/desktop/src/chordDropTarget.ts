@@ -26,7 +26,11 @@ export function chordDropTrackAt(
 ): ChordDropTrack | null {
   const rect = container?.getBoundingClientRect();
   if (!container || !rect || !rect.width || !rect.height) return null;
-  if (clientX < rect.left || clientX > rect.right || clientY < rect.top) return null;
+  // トラック一覧は見えている範囲より長いことがある。スクロールで隠れたトラックや、
+  // アレンジ画面の外（ピアノロールなど）へ置いたときは何もしない。
+  const visible = container.closest(".timeline-viewport")?.getBoundingClientRect() ?? rect;
+  if (clientX < Math.max(rect.left, visible.left) || clientX > Math.min(rect.right, visible.right)
+    || clientY < Math.max(rect.top, visible.top) || clientY > Math.min(rect.bottom, visible.bottom)) return null;
   const scale = rect.width / (container.offsetWidth || rect.width);
   const localY = (clientY - rect.top) / scale;
   const layout = layouts.find(item => localY >= item.top && localY < item.top + item.height);
