@@ -1961,7 +1961,8 @@ const PianoRollBody = memo(function PianoRollBody({
               height: "100%",
               position: "sticky",
               left: 0,
-              zIndex: 2,
+              // 再生ヘッド（zIndex 3）より前面: スクロールした再生ヘッドが鍵盤の上に重ならない。
+              zIndex: 4,
             }}
           >
             {visibleKeys.map((key) => {
