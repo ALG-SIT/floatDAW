@@ -9,7 +9,7 @@ export interface AiModelInfo { id: string; name?: string }
 
 export const DEFAULT_AI: PartnerAiSettings = {
   provider: null, endpoint: null, model: null, timeout_seconds: null,
-  jev_enabled: false, jev_endpoint: "https://api.typesafe.ai/v1/systemone", jev_model: "jev-latest", partner_reasoning: false,
+  partner_reasoning: false,
 };
 
 export const AI_PROVIDERS = [

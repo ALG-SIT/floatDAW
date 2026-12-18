@@ -5,27 +5,26 @@ import { useI18n } from "../../i18n";
 import { aiServices, compatibleDetails, listModels, providerKey, sameProvider, serviceConnected, type AiService, type CredentialSource, type PartnerAiSettings, type SetupTarget } from "../../partnerProviders";
 import type { CompatibleAiProvider, NamedAiConnection } from "../../types";
 import { ChatgptPlanSettings } from "../ChatgptPlanSettings";
-import PartnerMemorySettings from "../PartnerMemorySettings";
 import "./ai-partner-settings.css";
 
 import { AiSettingsRow } from "./AiSettingsRow";
 import { AcpSettingsSection } from "./AcpSettingsSection";
 
-function KeyRow({ service, initial, label, onConnectionChange }: { service?: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
+function KeyRow({ service, initial, label, onConnectionChange }: { service: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(Boolean(initial));
   const [source, setSource] = useState<CredentialSource>();
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>();
-  const provider = service?.id;
-  const check = () => invoke<CredentialSource>(provider ? "ai_secret_source" : "jev_secret_source", provider ? { provider } : {});
+  const provider = service.id;
+  const check = () => invoke<CredentialSource>("ai_secret_source", { provider });
   useEffect(() => { let active = true; void check().then(result => { if (active) setSource(result); }).catch(() => {}); return () => { active = false; }; }, [provider]);
   const change = async (remove: boolean) => {
     setBusy(true); setFeedback(undefined);
     try {
-      const command = `${remove ? "delete" : "save"}_${provider ? "ai" : "jev"}_secret`;
-      await invoke(command, { ...(provider ? { provider } : {}), ...(remove ? {} : { secret: secret.trim(), sessionOnly: false }) });
+      const command = `${remove ? "delete" : "save"}_ai_secret`;
+      await invoke(command, { provider, ...(remove ? {} : { secret: secret.trim(), sessionOnly: false }) });
       onConnectionChange?.();
       setSource(await check()); setSecret("");
       setFeedback({ error: false, text: t(remove ? "aiSettings.secretDeleted" : "aiSettings.secretSaved") });
@@ -169,13 +168,6 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, onConnectionChange,
       <button type="button" className="aiP-add" onClick={() => setEditor(null)}>＋ {t("aiP.addCompatible")}</button>
     </div></section>
     <AcpSettingsSection agents={agents} onConnectAgent={onConnectAgent} />
-    <section><h3>{t("aiP.behavior")}</h3><div className="aiP-group">
-      <AiSettingsRow name={t("aiSettings.jevRoutingTitle")} detail={t("aiSettings.jevRoutingBody")}>
-        <input type="checkbox" aria-label={t("aiSettings.jevRoutingTitle")} checked={ai.jev_enabled} onChange={event => void onSave({ ...ai, jev_enabled: event.target.checked })} />
-      </AiSettingsRow>
-      {ai.jev_enabled && <KeyRow label="Jev" />}
-      <PartnerMemorySettings />
-    </div></section>
     {editor !== undefined && <CompatibleForm editing={editor} onClose={() => setEditor(undefined)} onSave={async connection => {
       const connections = [...(ai.connections ?? [])];
       const i = editor ? connections.findIndex(c => sameProvider(c.provider, editor.provider)) : -1;

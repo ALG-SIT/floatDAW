@@ -17,7 +17,6 @@ pub(crate) const HARNESS_TOOLS: &[&str] = &[
     "read_observation",
     "measure_mix",
     "edit_commands",
-    "remember_preference",
 ];
 
 /// Shared music operations visible from the start of every run.
@@ -147,8 +146,8 @@ pub(crate) fn is_read_only(method: &str) -> bool {
 }
 
 /// Specifications of the harness tools available in this run.
-pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
-    let mut specs = vec![
+pub(crate) fn harness_tool_specs() -> Vec<ToolSpec> {
+    vec![
         spec(
             "finish",
             "End the request. Call it when the work is done or cannot continue. The harness verifies edits before reporting, so describe what you did and anything you could not do.",
@@ -210,19 +209,7 @@ pub(crate) fn harness_tool_specs(include_memory: bool) -> Vec<ToolSpec> {
                 "track":{"type":"string","description":"Optional track name or short id to render alone."}
             }}),
         ),
-    ];
-    if include_memory {
-        specs.push(spec(
-            "remember_preference",
-            "Propose remembering a lasting preference the user stated in this conversation (for example 'I always want drier drums'). The user approves it later; nothing is remembered without approval.",
-            json!({"type":"object","properties":{
-                "text":{"type":"string","description":"The preference as one short sentence."},
-                "scope":{"type":"string","enum":["global","project"]},
-                "evidence":{"type":"string","description":"An exact excerpt of the user's own message that states it."}
-            },"required":["text","scope","evidence"]}),
-        ));
-    }
-    specs
+    ]
 }
 
 /// Specification of the raw-command tool, included in every run's initial schema.
@@ -403,6 +390,17 @@ mod tests {
     }
 
     #[test]
+    fn retired_preference_tool_is_not_offered() {
+        let names = harness_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(!names.iter().any(|name| name == "remember_preference"));
+        assert!(!INITIAL_SHARED_TOOLS.contains(&"remember_preference"));
+        assert!(names.iter().any(|name| name == "finish"));
+    }
+
+    #[test]
     fn search_prefers_name_matches_and_hides_internal_operations() {
         let catalog = vec![
             tool("set_tempo_map", "Change tempo"),
@@ -506,7 +504,7 @@ mod tests {
 
     #[test]
     fn harness_tool_specs_use_the_weak_schema_subset() {
-        for spec in harness_tool_specs(true)
+        for spec in harness_tool_specs()
             .iter()
             .chain([edit_commands_spec()].iter())
         {

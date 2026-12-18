@@ -260,8 +260,6 @@ pub const METHODS: &[&str] = &[
     "wait_until_ready",
     "get_startup_state",
     "list_project_templates",
-    "list_partner_memory",
-    "review_partner_memory",
     "create_startup_from_template",
     "create_project_from_template",
     "save_project_template",
@@ -382,9 +380,6 @@ pub const METHODS: &[&str] = &[
     "delete_ai_secret",
     "has_ai_secret",
     "ai_secret_source",
-    "save_jev_secret",
-    "delete_jev_secret",
-    "jev_secret_source",
     "chatgpt_plan_sign_in",
     "chatgpt_plan_cancel_sign_in",
     "chatgpt_plan_status",
@@ -569,11 +564,6 @@ fn method_params() -> Value {
     let object = params
         .as_object_mut()
         .expect("method params must be an object");
-    object.insert("list_partner_memory".to_owned(), json!([]));
-    object.insert(
-        "review_partner_memory".to_owned(),
-        json!(["id", "approve", "text?"]),
-    );
     object.insert("get_project_storage".to_owned(), json!([]));
     object.insert(
         "inspect_import_files".to_owned(),
@@ -625,12 +615,6 @@ fn method_params() -> Value {
         ]),
     );
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
-    object.insert(
-        "save_jev_secret".to_owned(),
-        json!(["secret", "session_only?"]),
-    );
-    object.insert("delete_jev_secret".to_owned(), json!([]));
-    object.insert("jev_secret_source".to_owned(), json!([]));
     object.insert(
         "refine_ai_draft".to_owned(),
         json!([
@@ -814,18 +798,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             param(params, "base_revision")?,
         )?),
         "list_project_templates" => ok(float_tools::list_project_templates(&ctx.config_dir)?),
-        "list_partner_memory" => ok(crate::commands::list_partner_memory_in(&ctx.config_dir)),
-        "review_partner_memory" => {
-            let id: String = param(params, "id")?;
-            let approve: bool = param(params, "approve")?;
-            let text: Option<String> = param_opt(params, "text")?;
-            ok(crate::commands::review_partner_memory_in(
-                &ctx.config_dir,
-                &id,
-                approve,
-                text.as_deref(),
-            )?)
-        }
         "create_startup_from_template" => Err(RpcError::new(
             "startup hub is not active; use create_project_from_template to create a separate project copy",
         )),
@@ -1404,20 +1376,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             ok(ctx.secrets.secret_source(&provider))
         }
-        "save_jev_secret" => {
-            let secret: String = param(params, "secret")?;
-            let session_only: bool = param_opt(params, "session_only")?.unwrap_or(true);
-            if secret.trim().is_empty() {
-                return Err(RpcError::new("Secret key cannot be empty"));
-            }
-            ctx.secrets.save_jev_secret(&secret, session_only)?;
-            ok(Value::Null)
-        }
-        "delete_jev_secret" => {
-            ctx.secrets.delete_jev_secret()?;
-            ok(Value::Null)
-        }
-        "jev_secret_source" => ok(ctx.secrets.jev_secret_source()),
         "save_ai_secret" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             let secret: String = param(params, "secret")?;
@@ -1529,7 +1487,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let registry = ctx.ai_registry.clone();
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
-            let jev_secret = crate::jev_router::resolve_jev_secret(&settings.ai, || ctx.secrets.read_jev_secret())?;
             let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
@@ -1568,13 +1525,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                         facade.query_state().is_ok(),
                         scope_track_id.is_some(),
                         scope_clip_id.is_some(),
-                        jev_secret
-                            .as_ref()
-                            .map(|secret| crate::jev_router::JevConfig {
-                                endpoint: &settings.ai.jev_endpoint,
-                                model: &settings.ai.jev_model,
-                                secret,
-                            }),
                         &*boundary,
                         &provider,
                         &provider_endpoint,
@@ -1616,11 +1566,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     scope_track_id,
                     scope_clip_id,
                     Some(on_progress),
-                    jev_secret.map(|secret| crate::partner::JevSkillConfig {
-                        endpoint: settings.ai.jev_endpoint.clone(),
-                        model: settings.ai.jev_model.clone(),
-                        secret,
-                    }),
                     crate::partner::PartnerEnvironment {
                         config_dir: Some(config_dir),
                         reasoning: settings.ai.partner_reasoning,

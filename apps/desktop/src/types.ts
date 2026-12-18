@@ -386,9 +386,6 @@ export interface AppSettings {
     endpoint: string | null;
     model: string | null;
     timeout_seconds: number | null;
-    jev_enabled: boolean;
-    jev_endpoint: string;
-    jev_model: string;
     /** Let reasoning-capable models think before answering and stream that thinking into the Partner panel. */
     partner_reasoning: boolean;
   };

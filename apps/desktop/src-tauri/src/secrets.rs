@@ -348,58 +348,15 @@ impl AiSecretManager {
         CredentialSource::Missing
     }
 
-    /// Saves the TypeSafe/Jev credential to session storage or Keychain.
-    pub fn save_jev_secret(&self, secret: &str, session_only: bool) -> Result<(), String> {
-        if session_only {
-            self.keychain_store.delete_secret("jev")?;
-            self.session_store.save_secret("jev", secret)
-        } else {
-            self.keychain_store.save_secret("jev", secret)?;
-            self.session_store.delete_secret("jev")
-        }
-    }
-
-    /// Reads the TypeSafe/Jev credential for an explicit Partner send (not status).
-    pub fn read_jev_secret(&self) -> Result<Option<String>, String> {
-        if let Some(secret) = self.session_store.read_secret("jev")? {
-            return Ok(Some(secret));
-        }
-        if let Some(secret) = self.keychain_store.retry_read_secret("jev")? {
-            return Ok(Some(secret));
-        }
-        Ok(Self::development_env("FLOAT_JEV_API_KEY"))
-    }
-
-    /// Removes Jev credentials from app-managed stores. Development `.env` is never modified.
-    pub fn delete_jev_secret(&self) -> Result<(), String> {
-        self.keychain_store.delete_secret("jev")?;
-        self.session_store.delete_secret("jev")
-    }
-
-    /// Reports the Jev credential source without exposing its value.
-    pub fn jev_secret_source(&self) -> CredentialSource {
-        if self
-            .session_store
-            .read_secret("jev")
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return CredentialSource::Session;
-        }
-        if self
-            .keychain_store
-            .read_secret("jev")
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return CredentialSource::Keychain;
-        }
-        if Self::development_env("FLOAT_JEV_API_KEY").is_some() {
-            return CredentialSource::DevelopmentEnv;
-        }
-        CredentialSource::Missing
+    /// Removes the retired TypeSafe/Jev credential from the Keychain and the
+    /// session store. Development `.env` files are never modified.
+    ///
+    /// Both stores are attempted even if the first one fails; the first error
+    /// is returned so that startup cleanup can log it without aborting.
+    pub fn purge_retired_jev_secret(&self) -> Result<(), String> {
+        let keychain = self.keychain_store.delete_secret("jev");
+        let session = self.session_store.delete_secret("jev");
+        keychain.and(session)
     }
 }
 

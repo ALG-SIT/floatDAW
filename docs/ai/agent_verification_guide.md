@@ -4,7 +4,7 @@
 認証用 discovery の token を報告書・コミットへ転記しない。製品ビルドに `e2e` を有効化しない。
 
 内部Partner・GUI・MCP・headlessで共通の制作SkillsとAgent API、権限、production session、
-変更を一部ずつ採用できるwork branch、Jevによる任意の振り分けについては
+変更を一部ずつ採用できるwork branchについては
 [共通制作Agentガイド](shared_production_guide.md)を参照する。共有API経由の新しい操作面を説明する文書であり、
 既存の全Tauri/MCPコマンドがすでに統合済みという意味ではない。
 

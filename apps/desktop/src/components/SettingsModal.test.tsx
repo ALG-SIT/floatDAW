@@ -32,9 +32,6 @@ const settings: AppSettings = {
     endpoint: null,
     model: null,
     timeout_seconds: null,
-    jev_enabled: false,
-    jev_endpoint: "https://api.typesafe.ai/v1/systemone",
-    jev_model: "jev-latest",
     partner_reasoning: false,
   },
 };
@@ -116,7 +113,7 @@ describe("SettingsModal", () => {
     root = createRoot(container);
     mockInvoke.mockReset();
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "ai_secret_source" || cmd === "jev_secret_source") return "missing";
+      if (cmd === "ai_secret_source") return "missing";
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [
@@ -420,7 +417,8 @@ describe("SettingsModal", () => {
   it("shows all providers in one settings page without model or consent fields", () => {
     const html = renderServerString("en", { initialTab: "ai", initialAiProvider: "open_ai" });
     expect(html).toContain("OpenAI API key");
-    expect(html).toContain("Use Jev for ambiguous requests");
+    expect(html).not.toContain("Jev");
+    expect(html).not.toContain("remembers");
     for (const name of ["ChatGPT", "Anthropic", "Gemini", "Ollama", "LM Studio", "ACP connections"]) expect(html).toContain(name);
     expect(html).not.toContain("settings-ai-model");
     expect(html).not.toContain("Cloud consent");

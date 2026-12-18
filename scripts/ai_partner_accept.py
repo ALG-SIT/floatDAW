@@ -336,7 +336,6 @@ def provider_settings(
     provider: str,
     model: str,
     endpoint: str | None,
-    use_jev: bool,
     timeout_seconds: int,
 ) -> None:
     settings = call_floatctl(floatctl, target, "get_app_settings", {}, env, secrets)
@@ -347,7 +346,6 @@ def provider_settings(
             "endpoint": endpoint or (DEFAULT_LM_STUDIO_ENDPOINT if provider == "lm_studio" else DEFAULT_GEMINI_ENDPOINT),
             "model": model,
             "timeout_seconds": timeout_seconds,
-            "jev_enabled": use_jev,
         }
     )
     call_floatctl(
@@ -536,10 +534,6 @@ def capture_child_env(args: argparse.Namespace) -> tuple[dict[str, str], list[st
         if key:
             env["FLOAT_GEMINI_API_KEY"] = key
             secrets.append(key)
-    jev_key = first_env(args.jev_key_env, ("FLOAT_JEV_API_KEY", "JEV_API_KEY"))
-    if jev_key:
-        env["FLOAT_JEV_API_KEY"] = jev_key
-        secrets.append(jev_key)
     return env, secrets
 
 
@@ -560,8 +554,6 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--floatctl", type=Path, default=ROOT / "target/debug/floatctl")
     result.add_argument("--output", type=Path, help="JSONL destination; defaults to artifacts/ with a timestamped name")
     result.add_argument("--gemini-key-env", help="environment variable name containing the Gemini key; value is never logged or passed in argv")
-    result.add_argument("--jev-key-env", help="environment variable name containing the Jev key; value is never logged or passed in argv")
-    result.add_argument("--no-jev", action="store_true", help="disable Jev routing even when its key is available")
     result.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="per-inference timeout in seconds")
     result.add_argument("--cancel-after", type=float, default=1.0, help="seconds before sending Cancel for P10")
     result.add_argument("--skip-cancel-retry", action="store_true", help="run P10 once without exercising cancellation and retry")
@@ -687,7 +679,7 @@ def validate_conditional_no_change_evidence(
         and revision == proof.get("current_revision")
     )
     if (
-        route_source not in ("llm", "jev")
+        route_source != "llm"
         or route_mode != fixture.get("expected_route")
         or partner_run_status != "completed"
         or completion_outcome != "no_change"
@@ -899,7 +891,6 @@ def run(args: argparse.Namespace) -> int:
     except FileExistsError as error:
         raise RuntimeError(f"output already exists: {output}") from error
     env, secrets = capture_child_env(args)
-    use_jev = not args.no_jev
     run_id = str(uuid.uuid4())
     summary: dict[str, Any] = {
         "record_type": "run_summary",
@@ -909,7 +900,6 @@ def run(args: argparse.Namespace) -> int:
         "source_project": source.name,
         "provider": args.provider,
         "model": model,
-        "jev_enabled": bool(use_jev),
         "reasoning_effort_requested": args.reasoning_effort,
         "max_output_tokens_requested": args.max_output_tokens,
         "max_iterations_requested": args.max_iterations,
@@ -988,16 +978,12 @@ def run(args: argparse.Namespace) -> int:
             args.provider,
             model,
             args.endpoint,
-            bool(use_jev),
             args.timeout,
         )
         if args.provider == "gemini":
             has_key = call_floatctl(floatctl, rpc_target, "has_ai_secret", {"provider": "gemini"}, env, secrets)
             if not has_key:
                 raise RuntimeError("Gemini key was not found in environment or OS credential store")
-        jev_source = call_floatctl(floatctl, rpc_target, "jev_secret_source", {}, env, secrets)
-        if use_jev and (jev_source in (None, "missing")):
-            raise RuntimeError("Jev routing was requested but the runtime could not resolve its credential")
         initial_state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
         summary["project_revision_before"] = initial_state.get("revision") if isinstance(initial_state, dict) else None
         selected_track_id = state_track_id(initial_state)

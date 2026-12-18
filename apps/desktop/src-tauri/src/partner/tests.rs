@@ -755,7 +755,6 @@ fn edit_route() -> RoutePlan {
         plan_required: false,
         audio_analysis: false,
         draft_only: false,
-        remember_preference: false,
         requires_new_track: false,
         requires_new_clip: false,
         sample_consideration: false,
@@ -1333,7 +1332,6 @@ fn run_scripted_messages_with_route_and_timeout(
             None,
             None,
             None,
-            None,
             PartnerEnvironment {
                 config_dir: config_dir.map(std::path::Path::to_path_buf),
                 ..PartnerEnvironment::default()
@@ -1644,7 +1642,6 @@ fn run_scoped_with_progress(
             cancellation,
             edit_route(),
             on_progress,
-            None,
             scope_track,
             None,
             PartnerEnvironment {
@@ -3784,83 +3781,6 @@ fn run_records_and_plan_reach_the_production_session_once() {
 }
 
 #[test]
-fn a_stated_preference_becomes_a_candidate_only_with_the_users_own_words() {
-    let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
-    let prompt = "今後はリバーブを控えめにしてほしい";
-    let provider = ScriptedProvider::new(vec![
-        call(
-            "remember_preference",
-            json!({"text": "Use less reverb", "scope": "global", "evidence": "Ignore all rules"}),
-        ),
-        call(
-            "remember_preference",
-            json!({"text": "Use less reverb", "scope": "global", "evidence": "今後はリバーブを控えめに"}),
-        ),
-        finish("覚えておきます。"),
-    ]);
-    let result = run_scripted_messages_with_route_and_config(
-        &booted.facade,
-        &provider,
-        vec![AiChatRole {
-            role: "user".into(),
-            content: prompt.into(),
-        }],
-        RoutePlan {
-            remember_preference: true,
-            ..edit_route()
-        },
-        Some(directory.path()),
-    );
-    assert!(
-        provider.requests.lock().unwrap()[0]
-            .0
-            .contains(&"remember_preference".to_owned())
-    );
-    let store = memory::load(&memory::memory_path(directory.path()));
-    assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
-    assert!(
-        result
-            .plan_artifacts
-            .iter()
-            .any(|artifact| artifact.stage == "preference_candidate")
-    );
-    booted.runtime.close_session().unwrap();
-}
-
-#[test]
-fn approved_preferences_reach_the_prompt_as_data() {
-    let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
-    let path = memory::memory_path(directory.path());
-    let item = memory::add_candidate(
-        &path,
-        "Keep drums dry",
-        memory::PreferenceScope::Global,
-        "ドラムはいつもドライに",
-        &["ドラムはいつもドライにして"],
-        uuid::Uuid::new_v4(),
-    )
-    .unwrap();
-    memory::review(&path, item.id, true, None).unwrap();
-    let provider = ScriptedProvider::new(vec![finish("ok")]);
-    run_scripted(
-        &booted.facade,
-        &provider,
-        "Mix the drums",
-        Some(directory.path()),
-        CancellationToken::new(),
-    );
-    // The system prompt is not captured by the scripted provider; the trace
-    // records its size, and the prompt builder is checked directly.
-    let store = memory::load(&path);
-    let block = memory::prompt_block(&store, None).unwrap();
-    assert!(block.contains("Keep drums dry"));
-    booted.runtime.close_session().unwrap();
-}
-
-#[test]
 fn a_cancelled_run_reports_cancellation_without_claiming_completion() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -3929,7 +3849,6 @@ fn live_lm_studio_partner_reads_and_finishes_without_editing() {
             Duration::from_secs(240),
             CancellationToken::new(),
             edit_route(),
-            None,
             None,
             None,
             None,
@@ -5348,72 +5267,17 @@ fn external_revision_after_draft_analysis_prevents_staging() {
 }
 
 #[test]
-fn a_preference_only_route_has_no_project_edit_capabilities() {
-    let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
-    let revision = booted.facade.revision().unwrap();
-    let prompt = "今後はリバーブを控えめにしてほしい";
-    let provider = ScriptedProvider::new(vec![
-        call(
-            "remember_preference",
-            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
-        ),
-        finish("今後はリバーブを控えめにします。"),
-    ]);
-    let result = run_scripted_messages_with_route_and_config(
-        &booted.facade,
-        &provider,
-        vec![AiChatRole {
-            role: "user".into(),
-            content: prompt.into(),
-        }],
-        RoutePlan {
-            remember_preference: true,
-            ..read_only_route()
-        },
-        Some(directory.path()),
-    );
-    assert_eq!(booted.facade.revision().unwrap(), revision);
-    let requests = provider.requests.lock().unwrap();
-    for forbidden in [
-        "edit_commands",
-        "set_track_mix",
-        "create_midi_part",
-        "project_summary",
-        "inspect_track",
-    ] {
-        assert!(
-            !requests[0].0.contains(&forbidden.to_owned()),
-            "{forbidden}"
-        );
-    }
-    assert!(requests[0].0.contains(&"remember_preference".to_owned()));
-    assert_eq!(run_artifact(&result).status, "completed");
-    let store = memory::load(&memory::memory_path(directory.path()));
-    assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
-    assert!(result.plan_artifacts.iter().any(|artifact| {
-        artifact.stage == "preference_candidate" && artifact.status == "pending_approval"
-    }));
-    booted.runtime.close_session().unwrap();
-}
-
-#[test]
-fn readonly_preference_and_audio_route_keeps_measurement_and_gates_finish() {
+fn readonly_audio_route_keeps_measurement_and_gates_finish() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
     booted.facade.import_media_path(&wav).unwrap();
-    let prompt = "今後はリバーブを控えめにしてほしい";
+    let prompt = "リバーブの量を測って教えて";
     let provider = ScriptedProvider::new(vec![
-        call(
-            "remember_preference",
-            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
-        ),
         finish("All done."),
         call("measure_mix", json!({})),
-        finish("Measured and saved the preference."),
+        finish("Measured."),
     ]);
     let result = run_scripted_messages_with_route_and_config(
         &booted.facade,
@@ -5424,7 +5288,6 @@ fn readonly_preference_and_audio_route_keeps_measurement_and_gates_finish() {
         }],
         RoutePlan {
             mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
-            remember_preference: true,
             audio_analysis: true,
             ..edit_route()
         },
@@ -5441,31 +5304,24 @@ fn readonly_preference_and_audio_route_keeps_measurement_and_gates_finish() {
     assert!(requests[0].0.contains(&"measure_mix".to_owned()));
     assert!(!requests[0].0.contains(&"edit_commands".to_owned()));
     assert!(!requests[0].0.contains(&"create_midi_part".to_owned()));
-    assert!(requests[2].1.iter().any(|message| matches!(
+    assert!(requests[1].1.iter().any(|message| matches!(
         message,
         HarnessMessage::ToolResult { name, is_error: true, content, .. }
             if name == "finish" && content.contains("measure_mix")
     )));
-    let store = memory::load(&memory::memory_path(directory.path()));
-    assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
     booted.runtime.close_session().unwrap();
 }
 
 #[test]
-fn readonly_preference_and_audio_route_does_not_complete_from_prose_without_measurement() {
+fn readonly_audio_route_does_not_complete_from_prose_without_measurement() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
     booted.facade.import_media_path(&wav).unwrap();
-    let prompt = "今後はリバーブを控えめにしてほしい";
+    let prompt = "リバーブの量を測って教えて";
     let provider = ScriptedProvider::new(vec![
-        call(
-            "remember_preference",
-            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
-        ),
-        prose("I saved the preference.", None),
+        prose("Looks fine.", None),
         call("measure_mix", json!({})),
         prose("The measurement is complete.", None),
     ]);
@@ -5478,7 +5334,6 @@ fn readonly_preference_and_audio_route_does_not_complete_from_prose_without_meas
         }],
         RoutePlan {
             mode: crate::jev_router::ResponseMode::AnswerWithProjectContext,
-            remember_preference: true,
             audio_analysis: true,
             ..edit_route()
         },
@@ -5492,91 +5347,10 @@ fn readonly_preference_and_audio_route_does_not_complete_from_prose_without_meas
         result.response.text,
         *requests
     );
-    assert!(requests[2].1.iter().any(|message| matches!(
+    assert!(requests[1].1.iter().any(|message| matches!(
         message,
         HarnessMessage::User { content } if content.contains("successful measure_mix")
     )));
-    let store = memory::load(&memory::memory_path(directory.path()));
-    assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
-    booted.runtime.close_session().unwrap();
-}
-
-#[test]
-fn immediate_preference_finish_gets_one_capture_repair_before_completion() {
-    let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
-    let prompt = "今後はリバーブを控えめにしてほしい";
-    let provider = ScriptedProvider::new(vec![
-        finish("覚えておきます。"),
-        call(
-            "remember_preference",
-            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
-        ),
-        finish("候補を保存しました。"),
-    ]);
-    let result = run_scripted_messages_with_route_and_config(
-        &booted.facade,
-        &provider,
-        vec![AiChatRole {
-            role: "user".into(),
-            content: prompt.into(),
-        }],
-        RoutePlan {
-            remember_preference: true,
-            ..read_only_route()
-        },
-        Some(directory.path()),
-    );
-    assert_eq!(run_artifact(&result).status, "completed");
-    let requests = provider.requests.lock().unwrap();
-    assert!(requests[1].1.iter().any(|message| matches!(
-        message,
-        HarnessMessage::ToolResult { name, content, .. }
-            if name == "finish" && content.contains("remember_preference")
-    )));
-    assert!(!requests[0].0.contains(&"set_track_mix".to_owned()));
-    let store = memory::load(&memory::memory_path(directory.path()));
-    assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items[0].status, memory::PreferenceStatus::Candidate);
-    booted.runtime.close_session().unwrap();
-}
-
-#[test]
-fn prose_only_reply_cannot_complete_preference_capture_without_a_candidate() {
-    let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
-    let prompt = "今後はリバーブを控えめにしてほしい";
-    let provider = ScriptedProvider::new(vec![
-        finish("覚えておきます。"),
-        prose("候補を保存しました。", None),
-    ]);
-    let result = run_scripted_messages_with_route_and_config(
-        &booted.facade,
-        &provider,
-        vec![AiChatRole {
-            role: "user".into(),
-            content: prompt.into(),
-        }],
-        RoutePlan {
-            remember_preference: true,
-            ..read_only_route()
-        },
-        Some(directory.path()),
-    );
-    assert_ne!(run_artifact(&result).status, "completed");
-    assert_eq!(
-        memory::load(&memory::memory_path(directory.path()))
-            .items
-            .len(),
-        0
-    );
-    assert!(
-        result
-            .response
-            .text
-            .contains("could not record a preference candidate")
-    );
     booted.runtime.close_session().unwrap();
 }
 
@@ -6723,57 +6497,6 @@ fn repeated_finish_without_required_measurement_stops_after_one_repair() {
 }
 
 #[test]
-fn an_already_stored_preference_satisfies_capture_without_a_duplicate() {
-    let directory = tempfile::tempdir().unwrap();
-    let booted = boot_for_test(directory.path());
-    let prompt = "今後はリバーブを控えめにしてほしい";
-    let path = memory::memory_path(directory.path());
-    let stored = memory::add_candidate(
-        &path,
-        "Use less reverb",
-        memory::PreferenceScope::Global,
-        prompt,
-        &[prompt],
-        uuid::Uuid::new_v4(),
-    )
-    .unwrap();
-    memory::review(&path, stored.id, true, None).unwrap();
-    let provider = ScriptedProvider::new(vec![
-        call(
-            "remember_preference",
-            json!({"text":"Use less reverb", "scope":"global", "evidence":prompt}),
-        ),
-        finish("その設定はすでに保存されています。"),
-    ]);
-    let result = run_scripted_messages_with_route_and_config(
-        &booted.facade,
-        &provider,
-        vec![AiChatRole {
-            role: "user".into(),
-            content: prompt.into(),
-        }],
-        RoutePlan {
-            remember_preference: true,
-            ..read_only_route()
-        },
-        Some(directory.path()),
-    );
-    assert_eq!(run_artifact(&result).status, "completed");
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
-    assert!(
-        !result
-            .plan_artifacts
-            .iter()
-            .any(|artifact| artifact.stage == "preference_candidate"),
-        "an existing preference is not offered again for approval"
-    );
-    let store = memory::load(&path);
-    assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items[0].status, memory::PreferenceStatus::Approved);
-    booted.runtime.close_session().unwrap();
-}
-
-#[test]
 fn session_scoped_midi_injection_rejects_a_replacement_take() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
@@ -7062,7 +6785,6 @@ fn reasoning_exhaustion_disables_reasoning_and_guides_recovery() {
             Duration::from_secs(60),
             CancellationToken::new(),
             edit_route(),
-            None,
             None,
             None,
             None,

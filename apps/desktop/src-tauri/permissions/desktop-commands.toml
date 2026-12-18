@@ -376,21 +376,6 @@ description = "Allows checking where an AI provider credential is configured."
 commands.allow = ["ai_secret_source"]
 
 [[permission]]
-identifier = "allow-save-jev-secret"
-description = "Allows saving a Jev credential to the secure store."
-commands.allow = ["save_jev_secret"]
-
-[[permission]]
-identifier = "allow-delete-jev-secret"
-description = "Allows deleting the app-managed Jev credential."
-commands.allow = ["delete_jev_secret"]
-
-[[permission]]
-identifier = "allow-jev-secret-source"
-description = "Allows checking where the Jev credential is configured."
-commands.allow = ["jev_secret_source"]
-
-[[permission]]
 identifier = "allow-list-ai-models"
 description = "Allows listing the models available from the configured AI provider."
 commands.allow = ["list_ai_models"]
@@ -609,16 +594,6 @@ commands.allow = ["agent_call"]
 identifier = "allow-get-agent-tools"
 description = "Discover the shared production operations."
 commands.allow = ["get_agent_tools"]
-
-[[permission]]
-identifier = "allow-list-partner-memory"
-description = "Lists the AI Partner's remembered preferences and candidates."
-commands.allow = ["list_partner_memory"]
-
-[[permission]]
-identifier = "allow-review-partner-memory"
-description = "Approves, edits, or removes one AI Partner preference."
-commands.allow = ["review_partner_memory"]
 
 [[permission]]
 identifier = "allow-preview-automation-value"

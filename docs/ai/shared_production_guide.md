@@ -196,22 +196,9 @@ runごとの記録は、アプリの設定ディレクトリの`partner-traces/`
 
 引数が不正な呼び出しには、拒否したフィールドのパス（`field`）と理由（`reason`）を返す。呼び出し側が渡した文字列の値とファイルパスに見える語は、返す前に伏せる。
 
-### 好みの記憶
+### 好みの記憶とJev
 
-ユーザーの好みは、アプリの設定ディレクトリの`partner_memory.json`に保存する。
-
-- **候補**: ユーザーが現在の依頼で持続的な好み（「いつも」「この曲では」など）を述べた場合に限り、そのrunで1件だけ作る。
-- **反映**: 候補は、Partner画面でユーザーが承認するまでプロンプトに入れない。承認済みの項目も、データとして渡す。権限や現在の依頼は上書きしない。
-
-## Jevを使う場合
-
-内部Partnerでは、必要に応じてJevによるSkill選択で処理を高速化できる。設定でJevを有効にし、認証情報を設定すると、現在のprompt、production root Skill、候補Skill本文をTypeSafe/Jevへ送り、次に使うSkillを選ばせる。Skill routing APIにはproject stateや
-production sessionを含めない。contextは120 KB以下、呼び出しtimeoutは最大8秒とする。エラー、confidence不足、候補にないIDが返った場合は、通常のLLMが同じindexを読み、Skillを選ぶ経路へ切り替える。
-
-Skills本文は製品に同梱された公開制作指針である。Jevを使う経路では、ユーザーのpromptとともにクラウドへ送信される。
-Jevが無効なら呼び出さない。依頼をローカルモデルだけで処理するには、ローカルプロバイダを選び、Jevも無効にする。
-この説明は、すべてのAgent／operationにJev送信を適用するものではない。別のJev routing／answer経路では、それぞれの設定と実装上の
-context選択に従い、不要なproject contextを送らない。
+内部Partnerの好みの記憶と、外部分類サービスJevは廃止した（[ADR-0137](../adr/0137-retire-jev-and-partner-memory.md)）。Skillの選択と依頼の分類は、選択中のプロバイダが共通のSkill一覧を読んで行う。
 
 ## 共通面の現状と制限
 
