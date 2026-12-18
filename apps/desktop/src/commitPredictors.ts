@@ -25,6 +25,19 @@ export function sameEvent(a: MidiEvent, b: MidiEvent): boolean {
   return a.at === b.at && (a.channel ?? 0) === (b.channel ?? 0) && sameEventKind(a.kind, b.kind);
 }
 
+/** すべての `to` が別々のノートとして存在し、削除だけの `from` が残っていなければ反映済み。 */
+function editsApplied(notes: MidiNote[], edits: NoteEdit[]): boolean {
+  const used = new Set<number>();
+  for (const edit of edits) {
+    if (!edit.to) continue;
+    const index = notes.findIndex((note, i) => !used.has(i) && sameNote(note, edit.to!));
+    if (index < 0) return false;
+    used.add(index);
+  }
+  return edits.every(edit => edit.to || !edit.from
+    || !notes.some((note, i) => !used.has(i) && sameNote(note, edit.from!)));
+}
+
 /** ノートの置換・追加・削除。`from` だけなら削除、`to` だけなら追加。 */
 export interface NoteEdit { from?: MidiNote; to?: MidiNote }
 
@@ -36,6 +49,9 @@ export function noteEdits(clipId: string, edits: NoteEdit[]): HoldApply<ClipDeta
   return (clip) => {
     if (clip.clip_id !== clipId || clip.content.type !== "midi") return clip;
     const notes = clip.content.value.notes;
+    // 先に「確定後の姿がすでにそろっているか」を見る。元の値で照合すると、
+    // 互いの位置へ動いた同一ノートを反映済みの結果に二重に適用してしまうため。
+    if (editsApplied(notes, edits)) return clip;
     const used = new Set<number>();
     const replacements = new Map<number, MidiNote | null>();
     const additions: MidiNote[] = [];
