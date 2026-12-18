@@ -2250,9 +2250,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     setIsSaving(true);
     try {
       await run(async () => {
-        await invoke("save_project");
+        // 保存したrevisionはsave_projectの戻り値が正。直後のquery_stateまでに別の編集が
+        // 確定していると、そのrevisionは未保存なので記録に使わない。
+        const savedRevision = await invoke<number | null>("save_project");
         const project = await invoke<DesktopStateType>("query_state");
-        setLastSave({ path: project.project_path, time: Date.now(), revision: project.revision });
+        setLastSave({ path: project.project_path, time: Date.now(), revision: typeof savedRevision === "number" ? savedRevision : project.revision });
         if (resyncRef.current) {
           resyncRef.current.applySnapshot(
             { revision: project.revision, project },

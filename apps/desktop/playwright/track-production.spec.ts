@@ -358,6 +358,28 @@ test("a deferred vendor state capture remains visible after saving", async ({ pa
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
 });
 
+test("an edit committed between save and refresh keeps the song unsaved", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track("Voice")], has_unsaved_changes: true, plugin_state_capture_deferred: true });
+  // 保存の直後、状態を取り直す前に外部エージェントの編集が確定したことにする。
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let saved = false;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      const value = await original(command, args);
+      if (command === "save_project") saved = true;
+      if (command === "query_state" && saved) {
+        const state = value as { revision: number; has_unsaved_changes: boolean };
+        return { ...state, revision: state.revision + 1, has_unsaved_changes: true };
+      }
+      return value;
+    };
+  });
+  await page.goto("/");
+  await runNativeMenuCommand(page, "project.save");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
+  await expect(page.locator(".status-save-deferred")).toHaveCount(0);
+});
+
 test("mixer gain controls align despite different insert counts", async ({ page }) => {
   const voice = track("Voice");
   voice.effects = [0, 1, 2].map(index => ({ id: `effect-${index}`, stable_slot_id: `effect-${index}`,

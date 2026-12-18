@@ -177,7 +177,7 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
           project.can_redo = false;
           return null;
         }
-        if (command === "save_project") { project.has_unsaved_changes = false; return null; }
+        if (command === "save_project") { project.has_unsaved_changes = false; return project.revision; }
         if (command === "pick_import_files") return [];
         if (command === "inspect_import_files") {
           // Classifies by extension only; no fixture file declares a tempo.
