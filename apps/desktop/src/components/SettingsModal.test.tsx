@@ -3,6 +3,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SettingsModal from "./SettingsModal";
 import { I18nProvider } from "../i18n";
@@ -204,7 +205,11 @@ describe("SettingsModal", () => {
       onReanalyzeLoops: async () => undefined,
     });
     expect(idleHtml).toContain("10件中9件を解析済み");
-    expect(idleHtml).toMatch(/<button type="button">ループを再解析<\/button>/);
+    expect(idleHtml).toMatch(/<button type="button">再解析<\/button>/);
+    // 解析欄は枠の入れ子なしの平らな設定行（ループの解析グループ1つだけ）
+    expect(idleHtml).not.toContain("settings-loop-analysis");
+    expect(idleHtml).not.toContain("settings-model-download");
+    expect(idleHtml.match(/settings-group-surface/g)?.length).toBe(2);
 
     const aiHtml = renderServerString("en", { initialTab: "acp" });
     expect(aiHtml).toContain("settings-ai-panel");
@@ -213,40 +218,26 @@ describe("SettingsModal", () => {
     expect(aiHtml).not.toContain("settings-acp-backend");
   });
 
-  it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {
-    await act(async () => {
-      root.render(
-        <I18nProvider initialLanguage="en">
-          <SettingsModal
-            settings={settings}
-            outputDevices={outputDevices}
-            inputDevices={inputDevices}
-            initialTab="editing"
-            onChangeLanguage={() => undefined}
-            onChangeTerminology={() => undefined}
-            onChangeTheme={() => undefined}
-            onChangeAudio={() => undefined}
-            onApplyAudio={() => undefined}
-            onChangeAi={async () => true}
-            onClose={() => undefined}
-          />
-        </I18nProvider>,
-      );
-    });
+  it("has no editing tab and keeps one fixed 900px shell on every tab", () => {
+    const html = renderServerString("en", { initialTab: "general" });
+    expect(html).not.toContain('data-tab="editing"');
+    expect(html).not.toContain("settings-editor-snap");
+    for (const tab of ["general", "audio", "plugins", "library", "ai", "integrations", "update"] as const) {
+      const tabHtml = renderServerString("en", { initialTab: tab });
+      expect(tabHtml, tab).not.toContain("settings-roomy");
+    }
+    const css = readFileSync(`${process.cwd()}/src/components/settings-modal.css`, "utf8");
+    expect(css).toContain("width: min(900px, calc(100vw - 32px))");
+    expect(css).not.toContain("1042px");
+  });
 
-    const snapMode = container.querySelector<HTMLSelectElement>("#settings-editor-snap");
-    const followPlayhead = container.querySelector<HTMLInputElement>("#settings-follow-playhead");
-    expect(snapMode?.value).toBe("auto");
-    expect(snapMode?.options.length).toBe(13);
-    expect(followPlayhead?.checked).toBe(true);
-
-    act(() => {
-      snapMode!.value = "1/16";
-      snapMode!.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    act(() => followPlayhead!.click());
-    expect(localStorage.getItem("float-snap-mode")).toBe("1/16");
-    expect(localStorage.getItem("float-follow-playhead")).toBe("false");
+  it("moved the metronome volume out of the audio tab and labels the terminology group correctly", () => {
+    const audio = renderServerString("en", { initialTab: "audio" });
+    expect(audio).not.toContain("Metronome volume");
+    expect(audio).not.toContain("knob-body");
+    const general = renderServerString("en", { initialTab: "general" });
+    expect(general).not.toContain(">History<");
+    expect(general).toContain("Display");
   });
 
   it("lists output devices and marks the default", () => {
@@ -485,7 +476,6 @@ describe("SettingsModal", () => {
 
     const generalTab = container.querySelector("button[data-tab='general']") as HTMLButtonElement;
     const audioTab = container.querySelector("button[data-tab='audio']") as HTMLButtonElement;
-    const editingTab = container.querySelector("button[data-tab='editing']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
     const integrationsTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
@@ -500,13 +490,6 @@ describe("SettingsModal", () => {
     });
     expect(audioTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(audioTab);
-
-    // ArrowDown -> editing
-    act(() => {
-      tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    });
-    expect(editingTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(editingTab);
 
     mockInvoke.mockResolvedValueOnce({ current_version: "0.4.0", unavailable: "not_configured", offer: null });
     const updateTab = container.querySelector("button[data-tab='update']");

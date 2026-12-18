@@ -2534,7 +2534,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }, source, "command.set_loop_region", ui.project?.revision);
   }, [transport, applyBatch, ui.project?.revision, t]);
 
-  // The metronome volume lives in Settings; let the running click follow the knob at once.
+  // The metronome volume lives in the metronome popover; let the running click follow the slider at once.
   const previewMetronomeVolume = useCallback((volume: number) => {
     void invoke("set_metronome", { enabled: transport?.metronome_enabled ?? false, volume })
       .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
@@ -2694,6 +2694,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     },
     [refresh, t],
   );
+
+  // ポップオーバーの音量: ドラッグ中は表示と鳴っているクリックへ即時反映し、確定時に設定へ保存する（適用ボタンは不要）。
+  const changeMetronomeVolume = useCallback((volume: number) => {
+    const latest = appSettingsRef.current;
+    if (latest) {
+      const next = { ...latest, audio: { ...latest.audio, metronome_volume: volume } };
+      appSettingsRef.current = next;
+      setAppSettings(next);
+    }
+    previewMetronomeVolume(volume);
+  }, [previewMetronomeVolume]);
+
+  const commitMetronomeVolume = useCallback((volume: number) => {
+    const latest = appSettingsRef.current;
+    if (!latest) return;
+    void persistSettings({ ...latest, audio: { ...latest.audio, metronome_volume: volume } }, false);
+  }, [persistSettings]);
 
   const [openingPluginEditorId, setOpeningPluginEditorId] = useState<string | null>(null);
 
@@ -4577,7 +4594,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <MetronomeControl enabled={transport?.metronome_enabled ?? false} disabled={ui.busy || isCaptureActive}
             recording={ui.project.recording.recording} countInBars={ui.project.recording.count_in_bars}
             onToggle={() => void toggleMetronome()}
-            onCountIn={setCountIn} onSettings={() => void openSettings("audio")} />
+            onCountIn={setCountIn} onSettings={() => void openSettings("audio")}
+            volume={appSettings?.audio.metronome_volume ?? transport?.metronome_volume}
+            onVolume={changeMetronomeVolume} onVolumeCommit={commitMetronomeVolume} />
         </nav>
         <div className="toolbar-actions">
           <div className="transport-group transport-actions">
@@ -5409,8 +5428,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     type="text"
                     id="export-output-path"
                     value={exportConfig.output_path}
-                    onChange={(e) => { const path = e.target.value; const format = exportFormatFromPath(path); setExportConfig(normalizeExportOptions({ ...exportConfig, output_path: path }, format ?? exportFileFormat)); if (format) setExportFileFormat(format); }}
-                    placeholder={t("export.outputPathPlaceholder")}
+                    readOnly
+                    placeholder={t("fbSettings.notChosen")}
                     disabled={isExporting}
                   />
                   <button
@@ -5618,7 +5637,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             }
           }}
           onChangeAudio={(audio) => setAppSettings((prev) => (prev ? { ...prev, audio } : prev))}
-          onPreviewMetronomeVolume={previewMetronomeVolume}
           onApplyAudio={() => {
             if (appSettings) void persistSettings(appSettings, true);
           }}
@@ -5635,10 +5653,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           }}
           onProviderConnectionChange={refreshProviderConnections}
           onClose={() => { setShowSettings(false); refreshProviderConnections(); }}
-          onInsertPlugin={(plugin) => {
-            handleInsertPluginFromCatalog(plugin);
-            setShowSettings(false);
-          }}
           onPluginCatalogChange={handlePluginCatalogChange}
           onPluginScanStarted={() => setPluginCatalogScanActive(true)}
         />

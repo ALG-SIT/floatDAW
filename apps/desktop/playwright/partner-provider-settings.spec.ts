@@ -56,7 +56,7 @@ for (const theme of ["light", "dark"] as const) test(`registers named compatible
     await form.getByRole("textbox", { name: /Base URL/ }).fill(anth ? "http://192.168.1.21:8001/v1" : "http://192.168.1.20:8000/v1");
     await form.getByLabel("API key (optional)").fill("fixture-key");
     const add = form.getByRole("button", { name: "Add", exact: true });
-    await expect(add).toBeDisabled();
+    await expect(add).toBeEnabled(); // 接続テストは任意（成功は必須ではない）
     await form.getByRole("button", { name: "Test connection" }).click();
     await expect(add).toBeEnabled();
     if (anth) await shot("compatible");

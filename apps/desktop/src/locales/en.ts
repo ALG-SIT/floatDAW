@@ -2214,6 +2214,17 @@ export const en = {
   "midiExport.encodingFailed": "This arrangement exceeds the MIDI file limits.",
   "midiExport.failed": "Could not write the MIDI file. Check the destination and try again.",
   "midiExport.unsupportedLocation": "You can’t export directly to this location. Choose where to save using Browse...",
+  "fbSettings.metronomeVolume": "Volume",
+  "fbSettings.addFolder": "Add folder…",
+  "fbSettings.chooseFolder": "Choose a plugin folder",
+  "fbSettings.notChosen": "Not chosen",
+  "fbSettings.untested": "Not tested",
+  "fbSettings.loopStatus": "Analysis status",
+  "fbSettings.loopCheck": "Check",
+  "fbSettings.loopReanalyzeAll": "Re-analyze all",
+  "fbSettings.loopReanalyze": "Re-analyze",
+  "fbSettings.loopModel": "Sound search model",
+  "fbSettings.loopModelMissing": "Not installed ({size} GB)",
 } as const;
 
 export type MessageKey = keyof typeof en;

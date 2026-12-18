@@ -108,8 +108,11 @@ for (const theme of ["light", "dark"]) {
 
     await runNativeMenuCommand(page, "view.settings");
     await page.getByRole("dialog").locator('[aria-controls="settings-audio-panel"]').click();
-    const metronome = await expectDial(page.locator("#settings-audio-panel .knob-body"), 40);
-    expect(metronome.ring).toContain(`${metronome.needleColor} 0deg, ${metronome.needleColor} 189deg`);
+    // メトロノーム音量は設定ではなくメトロノームのポップオーバーにある。
+    await expect(page.locator("#settings-audio-panel .knob-body")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await page.locator(".transport-metronome").click({ button: "right" });
+    await expect(page.locator(".metronome-menu").getByRole("slider", { name: /Volume|音量/ })).toBeVisible();
   });
 }
 

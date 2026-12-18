@@ -405,14 +405,6 @@
 .plugin-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .plugin-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; opacity: 0.75; }
 
-.plugin-col-action { flex-shrink: 0; }
-.btn-insert-plugin { background: var(--accent); color: var(--on-accent); border: none; border-radius: var(--radius-xs); padding: 4px 10px; font-size: var(--font-sm); font-weight: 500; cursor: pointer; transition: opacity 0.15s; }
-.btn-insert-plugin:hover:not(:disabled) {
-  background: var(--accent);
-  color: var(--on-accent);
-  opacity: 0.9;
-}
-.btn-insert-plugin:disabled { opacity: 0.4; cursor: not-allowed; }
 
 .plugins-paths-collapsible { margin-top: 4px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
 .plugins-paths-summary { cursor: pointer; font-size: var(--font-md); color: var(--text-primary); user-select: none; }
