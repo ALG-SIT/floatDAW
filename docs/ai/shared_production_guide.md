@@ -198,7 +198,7 @@ runごとの記録は、アプリの設定ディレクトリの`partner-traces/`
 
 ### 好みの記憶とJev
 
-内部Partnerの好みの記憶と、外部分類サービスJevは廃止した（[ADR-0137](../adr/0137-retire-jev-and-partner-memory.md)）。Skillの選択と依頼の分類は、選択中のプロバイダが共通のSkill一覧を読んで行う。
+内部Partnerの好みの記憶と、外部分類サービスJevは廃止した（[ADR-0138](../adr/0138-retire-jev-and-partner-memory.md)）。Skillの選択と依頼の分類は、選択中のプロバイダが共通のSkill一覧を読んで行う。
 
 ## 共通面の現状と制限
 

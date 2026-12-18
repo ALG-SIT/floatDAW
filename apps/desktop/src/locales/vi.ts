@@ -2096,4 +2096,12 @@ export const vi: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Phân tích lại",
   "fbSettings.loopModel": "Mô hình tìm theo âm thanh",
   "fbSettings.loopModelMissing": "Chưa cài đặt ({size} GB)",
+  "fbMode.level": "Mức điều khiển",
+  "fbMode.levelEasy": "Đơn giản",
+  "fbMode.levelAdvanced": "Nâng cao",
+  "fbMode.levelHelp": "Đơn giản hiển thị gợi ý và giải thích. Nâng cao ẩn chúng và chỉ giữ các điều khiển.",
+  "fbMode.defaultInstrument": "Nhạc cụ mặc định",
+  "fbMode.defaultInstrumentNone": "Không có (track trống)",
+  "fbMode.cmdAddEmptyMidiTrack": "Thêm track MIDI \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Tốc độ lấy mẫu, nhịp độ, thiết bị và mức điều khiển vẫn có trong Cài đặt.",
 };

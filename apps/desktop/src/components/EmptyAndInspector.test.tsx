@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
@@ -126,12 +126,6 @@ describe("EmptyTimelinePrompt", () => {
 // ContextInspector
 // ---------------------------------------------------------------------------
 
-beforeEach(() => localStorage.removeItem("float-inspector-tab"));
-
-const openInserts = (container: HTMLElement) => act(() => {
-  [...container.querySelectorAll<HTMLButtonElement>(".ci-tabs button")].find(button => button.textContent === "Inserts")!.click();
-});
-
 describe("ContextInspector – no selection state", () => {
   it("renders no-selection panel when kind=none", () => {
     const sel: InspectorSelection = { kind: "none" };
@@ -189,22 +183,19 @@ describe("ContextInspector – track selection state", () => {
     expect(html).toContain('aria-pressed="false"');
   });
 
-  it("places the editable track identity above the tabs and mounts only the selected panel", () => {
+  it("places the editable track identity above the channel view", () => {
     const html = renderToString(
       <ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [{ id: "eq-1", plugin_id: { backend: "built_in", id: "float.eq" }, stable_slot_id: "eq", params: {}, state_ref: null, latency_samples: 0, enabled: true }] }) }} sampleRate={48000} busy={false}
         onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
-        routingControls={<div data-testid="test-sends">Sends</div>}
         pluginActions={{ openingEditorId: null, getDisplayName: effect => effect.plugin_id.id, isInstrument: () => false,
           onOpenEditor: () => {}, onToggleEnabled: () => {}, onRemove: () => {}, onReorder: () => {}, renderInsertPicker: () => {} }} />,
     );
-    expect(html.indexOf('data-testid="ci-track-name"')).toBeLessThan(html.indexOf('role="tablist"'));
+    expect(html.indexOf('data-testid="ci-track-name"')).toBeLessThan(html.indexOf('data-testid="ci-channel-panel"'));
     expect(html).toContain("Master");
     expect(html).toContain('data-testid="ci-track-channel-controls"');
     expect(html).not.toContain('data-testid="ci-device-chain-section"');
-    expect(html).not.toContain('data-testid="test-sends"');
     expect(html).not.toContain('data-testid="ci-plugin-parameters"');
     expect(html).not.toContain("Parameters");
-    expect(html).toContain("Sends");
   });
 
   it("labels the master output as stereo", () => {
@@ -242,24 +233,30 @@ describe("ContextInspector – track selection state", () => {
     container.remove();
   });
 
-  it("places MIDI pitch bend width in the I/O MIDI section and keeps the command unchanged", async () => {
+  it("keeps MIDI input device and pitch bend width in the single channel view (no I/O tab)", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     const onApplyBatch = vi.fn();
-    const renderTrack = (track: TrackDetail) => act(async () => root.render(<ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
-      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />));
+    const onInput = vi.fn();
+    const recording = (armed: boolean) => ({
+      armed, disabled: false, inputSource: null, onArm: () => {}, onInput,
+      inputDevices: [{ id: "midir:keys", name: "Keys" }, { id: "midir:pads", name: "Pads" }] as never,
+    });
+    const renderTrack = (track: TrackDetail, armed = true) => act(async () => root.render(<ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
+      recording={recording(armed)} onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />));
     await renderTrack(makeTrack({ kind: "midi", pitch_bend_range: 2 }));
-    expect(container.querySelector(".ci-tab-panel:not([hidden]) select")).toBeNull();
-    const ioTab = [...container.querySelectorAll<HTMLButtonElement>(".ci-tabs button")].find(button => button.textContent === "I/O")!;
-    await act(async () => ioTab.click());
+    expect(container.querySelector(".ci-tabs")).toBeNull();
     const midiSection = container.querySelector<HTMLElement>('[data-testid="ci-io-midi-section"]')!;
     expect(midiSection.querySelector("h4")?.textContent).toBe("MIDI");
+    const input = midiSection.querySelector<HTMLSelectElement>('select[aria-label^="Input for"]')!;
+    expect([...input.options].map(option => option.textContent)).toEqual(["Input: Default", "Keys", "Pads"]);
+    await act(async () => { input.value = "midir:pads"; input.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(onInput).toHaveBeenCalledWith("midir:pads");
     const select = midiSection.querySelector<HTMLSelectElement>('select[aria-label="Pitch bend width"]')!;
     expect(select.options).toHaveLength(24);
     await act(async () => { select.value = "12"; select.dispatchEvent(new Event("change", { bubbles: true })); });
     expect(onApplyBatch.mock.calls[0][0].commands).toEqual([{ kind: "set_track_param", payload: { track: "track-1", value: { type: "pitch_bend_range", value: 12 } } }]);
     await renderTrack(makeTrack({ kind: "audio" }));
-    expect(ioTab.getAttribute("aria-selected")).toBe("true");
     expect(container.querySelector('[data-testid="ci-io-midi-section"]')).toBeNull();
     await act(async () => root.unmount());
     container.remove();
@@ -401,124 +398,19 @@ describe("ContextInspector – track selection state", () => {
     container.remove();
   });
 
-  it("keeps parameter editing and duplicate navigation out of the inspector", () => {
-    localStorage.setItem("float-inspector-tab", "inserts");
-    const html = renderToString(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects: [{
-      id: "eq-1", plugin_id: { backend: "built_in", id: "float.eq" }, stable_slot_id: "eq",
-      params: { cutoff: 1000 }, state_ref: null, latency_samples: 0, enabled: true,
-    }] }) }} sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />);
+  it("has no tabs: inserts, sends and I/O live in the single channel view, not in inspector tabs", () => {
+    const effects = [{ id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq", params: { cutoff: 1000 }, state_ref: null, latency_samples: 0, enabled: true }];
+    const html = renderToString(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects }) }} sampleRate={48000} busy={false}
+      onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />);
+    expect(html).not.toContain('role="tablist"');
+    expect(html).not.toContain('role="tab"');
+    expect(html).not.toContain("ci-tabs");
+    expect(html).not.toContain('data-testid="ci-device-chain-section"');
+    expect(html).not.toContain('data-testid="ci-track-routing"');
     expect(html).not.toContain("ci-plugin-parameter");
-    expect(html).not.toContain("Show device chain");
-    expect(html).not.toContain("Ask Partner");
-    expect(html).not.toContain("ci-effects-count");
-    expect(html).toContain("float.eq");
+    expect(html).toContain('data-testid="ci-channel-panel"');
   });
 
-  it("connects the visible device chain to editor, bypass, reorder, remove, and insert callbacks", async () => {
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    const effects = ["eq-1", "comp-1"].map((id) => ({
-      id, plugin_id: { backend: "built_in" as const, id }, stable_slot_id: id,
-      params: {}, state_ref: null, latency_samples: 0, enabled: true,
-    }));
-    const onOpenEditor = vi.fn();
-    const onToggleEnabled = vi.fn();
-    const onRemove = vi.fn();
-    const onReorder = vi.fn();
-    const renderInsertPicker = vi.fn(() => null);
-    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ effects }) }}
-      sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
-      pluginActions={{ openingEditorId: null, getDisplayName: (effect) => effect.plugin_id.id, isInstrument: () => false,
-        onOpenEditor, onToggleEnabled, onRemove, onReorder, renderInsertPicker }} />));
-    await openInserts(container);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>(".device-power")!.click();
-      container.querySelector<HTMLButtonElement>(".device-card-body")!.click();
-      container.querySelector<HTMLElement>("article.device-card")!.dispatchEvent(new KeyboardEvent("keydown", {
-        key: "ArrowDown", altKey: true, bubbles: true, cancelable: true,
-      }));
-      container.querySelector<HTMLButtonElement>(".device-remove")!.click();
-      container.querySelector<HTMLButtonElement>(".ci-add-effect")!.click();
-    });
-    expect(onToggleEnabled).toHaveBeenCalledOnce();
-    expect(onOpenEditor).toHaveBeenCalledOnce();
-    expect(onReorder).toHaveBeenCalledOnce();
-    expect(onRemove).toHaveBeenCalledOnce();
-    expect(renderInsertPicker).toHaveBeenCalledWith(null, expect.any(Function));
-    await act(async () => root.unmount());
-    container.remove();
-  });
-
-  it("allows effects to be inserted on the master and disables the chain while busy", async () => {
-    const container = document.createElement("div");
-    const root = createRoot(container);
-    const effect = { id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq",
-      params: {}, state_ref: null, latency_samples: 0, enabled: true };
-    const renderInsertPicker = vi.fn(() => null);
-    const onOpenEditor = vi.fn();
-    const onToggleEnabled = vi.fn();
-    const onRemove = vi.fn();
-    const onReorder = vi.fn();
-    const pluginActions = { openingEditorId: null, getDisplayName: (item: EffectInstance) => item.plugin_id.id,
-      isInstrument: () => false, onOpenEditor, onToggleEnabled, onRemove, onReorder, renderInsertPicker };
-    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ kind: "master", effects: [effect] }) }}
-      sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
-      pluginActions={pluginActions} />));
-    await openInserts(container);
-    expect(container.querySelector(".ci-add-effect")).not.toBeNull();
-    await act(async () => container.querySelector<HTMLButtonElement>(".ci-add-effect")!.click());
-    expect(renderInsertPicker).toHaveBeenCalledWith(null, expect.any(Function));
-    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ kind: "master", effects: [effect] }) }}
-      sampleRate={48000} busy onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}
-      pluginActions={pluginActions} />));
-    expect(container.querySelector<HTMLButtonElement>(".ci-add-effect")?.disabled).toBe(true);
-    expect(container.querySelector<HTMLButtonElement>(".device-power")?.disabled).toBe(true);
-    expect(container.querySelector<HTMLButtonElement>(".device-card-body")?.disabled).toBe(true);
-    expect(container.querySelector<HTMLButtonElement>(".device-remove")?.disabled).toBe(true);
-    await act(async () => root.unmount());
-    container.remove();
-  });
-
-  it("shows the inserts without a redundant effect count", () => {
-    localStorage.setItem("float-inspector-tab", "inserts");
-    const track = makeTrack({
-      effects: [
-        {
-          id: "e1",
-          plugin_id: { backend: "built_in", id: "float.eq" },
-          stable_slot_id: "s1",
-          params: {},
-          state_ref: null,
-          latency_samples: 0,
-          enabled: true,
-        },
-        {
-          id: "e2",
-          plugin_id: { backend: "built_in", id: "float.comp" },
-          stable_slot_id: "s2",
-          params: {},
-          state_ref: null,
-          latency_samples: 0,
-          enabled: true,
-        },
-      ],
-    });
-    const sel: InspectorSelection = { kind: "track", track };
-    const html = renderToString(
-      <ContextInspector
-        selection={sel}
-        sampleRate={48000}
-        busy={false}
-        onApplyBatch={() => {}}
-        onOpenPartner={() => {}}
-        onShowDeviceChain={() => {}}
-        
-      />,
-    );
-    expect(html).toContain("float.eq");
-    expect(html).toContain("float.comp");
-    expect(html).not.toContain("ci-effects-count");
-  });
 });
 
 describe("ContextInspector – clip selection state", () => {

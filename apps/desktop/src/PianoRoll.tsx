@@ -367,7 +367,7 @@ const PianoRollBody = memo(function PianoRollBody({
   onSnapModeChange: PianoRollProps["onSnapModeChange"];
   playheadStore: PlayheadStore;
 }) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
 
   const multiRegion = (regions?.length ?? 0) > 1;
   const [activeRegionId, setActiveRegionId] = useState(selectedClip.clip_id);
@@ -1863,7 +1863,7 @@ const PianoRollBody = memo(function PianoRollBody({
             <button
               className={`tool-btn ${toolMode === "select" ? "active" : ""}`}
               onClick={() => setToolMode("select")}
-              title={`${t("piano.selectToolHint")} (V)`}
+              title={`${th("piano.selectToolHint") || t("piano.selectTool")} (V)`}
               aria-label={t("piano.selectTool")} aria-keyshortcuts="V" aria-pressed={toolMode === "select"}
             >
               <Icon name="select" />
@@ -1871,7 +1871,7 @@ const PianoRollBody = memo(function PianoRollBody({
             <button
               className={`tool-btn ${toolMode === "draw" ? "active" : ""}`}
               onClick={() => setToolMode("draw")}
-              title={`${t("piano.drawToolHint")} (D)`}
+              title={`${th("piano.drawToolHint") || t("piano.drawTool")} (D)`}
               aria-label={t("piano.drawTool")} aria-keyshortcuts="D" aria-pressed={toolMode === "draw"}
             >
               <Icon name="draw" />
@@ -1883,7 +1883,7 @@ const PianoRollBody = memo(function PianoRollBody({
             <select
               value={snapMode}
               onChange={(e) => onSnapModeChange(e.target.value as SnapMode)}
-              className="snap-select" aria-label={t("piano.snapGrid")} title={`${t("piano.snapGrid")} · ${t("piano.snapAltHint")}`}
+              className="snap-select" aria-label={t("piano.snapGrid")} title={isAdvanced ? t("piano.snapGrid") : `${t("piano.snapGrid")} · ${t("piano.snapAltHint")}`}
             >
               <option value="off">{t("timeline.snapOff")}</option>
               <option value="auto">{`${t("timeline.snapAuto")} · 1/16`}</option>
@@ -1946,7 +1946,7 @@ const PianoRollBody = memo(function PianoRollBody({
         onScroll={handleScroll}
         onWheel={(event) => event.stopPropagation()}
         tabIndex={0}
-        title={t("pianoTidy.wheelHint")}
+        title={th("pianoTidy.wheelHint")}
         aria-label={`${t("piano.ariaLabel")} (${toolMode === "draw" ? t("piano.drawTool") : t("piano.selectTool")})`}
       >
         <div
@@ -2156,7 +2156,7 @@ const PianoRollBody = memo(function PianoRollBody({
                     backgroundColor: velocityColor(displayVelocity),
                     ...(magicDelay !== undefined ? { "--partner-magic-delay": `${magicDelay}ms` } : {}),
                   } as CSSProperties}
-                  title={`${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
+                  title={isAdvanced ? t("piano.noteTitle", { key: note.key, velocity: note.velocity }) : `${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
                 >
                   <span className="note-text-label">{getKeyName(note.key)}</span>
                   <span className="note-velocity" aria-hidden="true" style={{ width: `${Math.max(4, Math.min(100, (note.velocity / 127) * 100))}%` }} />
@@ -2165,7 +2165,7 @@ const PianoRollBody = memo(function PianoRollBody({
               );
             })}
 
-            {notes.length === 0 && midiContent && (
+            {notes.length === 0 && midiContent && !isAdvanced && (
               <div
                 className="piano-empty-hint"
                 style={{ top: `${keyToY(63, zoomY)}px` }}

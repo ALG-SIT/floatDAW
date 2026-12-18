@@ -105,7 +105,7 @@ export function LoopFilterPanel({ draft, onChange, bpmError, children }: {
   bpmError: boolean;
   children: ReactNode;
 }) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   const [open, setOpen] = useState<"bpm" | "key" | "genre" | "mood" | null>(null);
   const panelId = useId();
   const errorId = useId();
@@ -179,9 +179,9 @@ export function LoopFilterPanel({ draft, onChange, bpmError, children }: {
             {value === "unknown" ? t("loopFilter.unknown") : t("loopE.candidate", { genre: candidateLabel(t, open, value) })}
           </button>)}
         </div>
-        <p className="loop-filter-hint" title={t("loopFilter.hintDetail")}>
-          <Icon name="info" size={12} /><span>{t("loopFilter.hint")}</span>
-        </p>
+        {!isAdvanced && <p className="loop-filter-hint" title={th("loopFilter.hintDetail")}>
+          <Icon name="info" size={12} /><span>{th("loopFilter.hint")}</span>
+        </p>}
       </>}
     </div>}
   </section>;

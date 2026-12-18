@@ -195,7 +195,7 @@ export interface TimelineRef {
 }
 
 const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
-  const { t, language } = useI18n();
+  const { t, th, language } = useI18n();
   const {
     tracks: sourceTracks,
     projectTracks: sourceProjectTracks = sourceTracks,
@@ -1309,7 +1309,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const cancelPointer = (event: React.PointerEvent) => {
     if (dragRef.current?.pointerId === event.pointerId) cancelClipDrag();
   };
-  const rulerHint = t("transport.loopRangeHint");
+  const rulerHint = th("transport.loopRangeHint");
   const repeatViewport = { ...timebase, endSample: view.startSample + visibleWidth * view.samplesPerPixel };
   return <div className="timeline-editor">
     <div ref={toolbarRef} className="timeline-toolbar">
@@ -1370,7 +1370,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       />
 
       {/* Marker Lane */}
-      <div className="timeline-marker-lane" title={rulerHint.includes("Shift") ? rulerHint : `Shift + ${rulerHint}`}
+      <div className="timeline-marker-lane" title={rulerHint ? (rulerHint.includes("Shift") ? rulerHint : `Shift + ${rulerHint}`) : undefined}
         onPointerDown={event => { event.stopPropagation(); onPointerDown(event); }}
         onPointerMove={event => { event.stopPropagation(); onPointerMove(event); }}
         onPointerUp={event => { event.stopPropagation(); onPointerUp(event); }}

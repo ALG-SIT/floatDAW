@@ -13,7 +13,7 @@ export interface AddTrackModalProps {
 
 /** Choose the track kind before issuing the existing creation command. */
 export function AddTrackModal({ masterExists = false, onChoose, onClose }: AddTrackModalProps) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const pending = useRef(false);
@@ -43,14 +43,14 @@ export function AddTrackModal({ masterExists = false, onChoose, onClose }: AddTr
         <CloseButton label={t("common.close")} onClick={onClose} disabled={busy} /></header>
       <div className="add-track-choices">
         <button type="button" data-testid="add-track-audio-choice" disabled={busy} onClick={() => void choose("audio")}>
-          <Icon name="audio" /><strong>{t("track.audio")}</strong><span>{t("track.addAudioDescription")}</span>
+          <Icon name="audio" /><strong>{t("track.audio")}</strong>{!isAdvanced && <span>{th("track.addAudioDescription")}</span>}
         </button>
         <button type="button" data-testid="add-track-midi-choice" disabled={busy} onClick={() => void choose("midi")}>
-          <Icon name="instrument" /><strong>{t("track.midi")}</strong><span>{t("track.addMidiDescription")}</span>
+          <Icon name="instrument" /><strong>{t("track.midi")}</strong>{!isAdvanced && <span>{th("track.addMidiDescription")}</span>}
         </button>
         <button type="button" data-testid="add-track-master-choice" disabled={busy} onClick={() => void choose("master")}>
           <Icon name="mix" /><strong>{t("track.kindMaster")}</strong>
-          <span>{masterExists ? t("track.addMasterExistingDescription") : t("track.addMasterDescription")}</span>
+          {!isAdvanced && <span>{masterExists ? th("track.addMasterExistingDescription") : th("track.addMasterDescription")}</span>}
         </button>
       </div>
       <p className="add-track-error" role="status">{error ? t("track.addFailed") : ""}</p>

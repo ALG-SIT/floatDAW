@@ -82,7 +82,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
 }
 
 export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange, onConnectionChange, newSessionRequest = 0, onNewConversation }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void; onConnectionChange?: (agent: AcpAgent, ready: boolean) => void; newSessionRequest?: number; onNewConversation?: () => void }) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   const [session, setSession] = useState<AcpSession | null>(null);
   const [sessionId, setSessionId] = useState("");
   const [sessions, setSessions] = useState<AcpSessionInfo[]>([]);
@@ -340,7 +340,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         <label>{t("acp.loginInput")}<input name="acp-login-input" type="password" autoComplete="off" value={loginInput} onChange={event => setLoginInput(event.target.value)} /></label>
         <button type="submit">{t("acp.loginSubmit")}</button>
       </form>}
-      {ready && !groups.length && <p className="acp-empty">{t("partner.noHistory")}</p>}
+      {ready && !groups.length && !isAdvanced && <p className="acp-empty">{th("partner.noHistory")}</p>}
       {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, null, t)} /> : (() => {
         const message = group[0] as AcpMessageEntry;
         return <PartnerMessageFrame as="article" key={message.id} messageId={message.id} role={message.kind === "user" ? "user" : "model"} className={`acp-message acp-message-${message.kind}`}>
@@ -371,7 +371,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         {commandMatches.map((command, index) => <button type="button" role="option" aria-selected={index === commandIndex} key={command.name} onMouseDown={event => event.preventDefault()} onClick={() => chooseCommand(command.name)}>
           <span>/{command.name}</span>{command.description && <small>{command.description}</small>}
         </button>)}
-        <small>{t("acp.commandHint")}</small>
+        {!isAdvanced && <small>{th("acp.commandHint")}</small>}
       </div>}
       {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">

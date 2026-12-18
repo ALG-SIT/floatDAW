@@ -2096,4 +2096,12 @@ export const nl: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Opnieuw analyseren",
   "fbSettings.loopModel": "Model voor zoeken op geluid",
   "fbSettings.loopModelMissing": "Niet geïnstalleerd ({size} GB)",
+  "fbMode.level": "Bedieningsniveau",
+  "fbMode.levelEasy": "Eenvoudig",
+  "fbMode.levelAdvanced": "Geavanceerd",
+  "fbMode.levelHelp": "Eenvoudig toont tips en uitleg. Geavanceerd verbergt die en houdt alleen de bediening over.",
+  "fbMode.defaultInstrument": "Standaardinstrument",
+  "fbMode.defaultInstrumentNone": "Geen (lege track)",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDI-track \"{name}\" toevoegen",
+  "fbMode.projectStartSettingsHint": "Samplefrequentie, tempo, apparaten en bedieningsniveau blijven beschikbaar in Instellingen.",
 };

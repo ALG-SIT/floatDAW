@@ -164,7 +164,7 @@ export function MusicalTypingPage() {
 }
 
 export function MusicalTypingPanel({ state, send }: { state: MusicalTypingViewState; send: (input: MusicalTypingInput) => void }) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   const active = new Set(state.activeNotes);
   return <section className="musical-typing" aria-label={t("musicalTyping.title")}>
     <div className="musical-typing-target"><span>{state.target}</span><kbd>⌘/Ctrl ⇧ K</kbd></div>
@@ -184,7 +184,7 @@ export function MusicalTypingPanel({ state, send }: { state: MusicalTypingViewSt
         onPointerUp={() => send({ kind: "release", key })} onPointerCancel={() => send({ kind: "release", key })} onLostPointerCapture={() => send({ kind: "release", key })}
       ><span>{offset % 12 === 0 ? `C${state.octave + Math.floor(offset / 12)}` : ""}</span><kbd>{key.toUpperCase()}</kbd></button>;
     })}</div>
-    <p>{t("musicalTyping.help")}</p>
-    <footer>{state.recording ? t("musicalTyping.recording") : <><span>{t("musicalTyping.recordHint")}</span><button tabIndex={-1} disabled={!state.canArm} onClick={() => send({ kind: "arm" })}>{t("musicalTyping.arm")}</button></>}</footer>
+    {!isAdvanced && <p>{th("musicalTyping.help")}</p>}
+    <footer>{state.recording ? t("musicalTyping.recording") : <>{!isAdvanced && <span>{th("musicalTyping.recordHint")}</span>}<button tabIndex={-1} disabled={!state.canArm} onClick={() => send({ kind: "arm" })}>{t("musicalTyping.arm")}</button></>}</footer>
   </section>;
 }

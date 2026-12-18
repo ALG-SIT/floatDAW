@@ -29,7 +29,7 @@ export function ProjectStart({
   onGuidedTemplate,
   onClose,
 }: ProjectStartProps) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   const dialogRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -37,12 +37,12 @@ export function ProjectStart({
     return () => previous?.focus();
   }, []);
   const options = [
-    ["record", t("projectStart.record"), t("projectStart.recordDetail"), onRecord],
-    ["instrument", t("projectStart.beat"), t("projectStart.beatDetail"), onBeat],
-    ["fileAudio", t("projectStart.editAudio"), t("projectStart.editAudioDetail"), onImport],
-    ["mix", t("projectStart.mix"), t("projectStart.mixDetail"), onMix],
-    ["partner", t("projectStart.ai"), t("projectStart.aiDetail"), onAskAI],
-    ["plus", t("projectStart.blank"), t("projectStart.blankDetail"), onBlank],
+    ["record", t("projectStart.record"), th("projectStart.recordDetail"), onRecord],
+    ["instrument", t("projectStart.beat"), th("projectStart.beatDetail"), onBeat],
+    ["fileAudio", t("projectStart.editAudio"), th("projectStart.editAudioDetail"), onImport],
+    ["mix", t("projectStart.mix"), th("projectStart.mixDetail"), onMix],
+    ["partner", t("projectStart.ai"), th("projectStart.aiDetail"), onAskAI],
+    ["plus", t("projectStart.blank"), th("projectStart.blankDetail"), onBlank],
   ] as const;
 
   return (
@@ -59,21 +59,21 @@ export function ProjectStart({
         <AppIcon className="project-start-mark" />
         <p className="eyebrow">FLOAT</p>
         <h2 id="project-start-title">{t("projectStart.title")}</h2>
-        <p className="project-start-lead">{t("projectStart.lead")}</p>
+        {!isAdvanced && <p className="project-start-lead">{th("projectStart.lead")}</p>}
         <div className="project-start-grid">
           {options.map(([icon, label, detail, action]) => (
             <button key={label} data-testid={icon === "plus" ? "project-start-blank" : undefined} disabled={busy} onClick={action}>
               <Icon name={icon} size={22} />
               <strong>{label}</strong>
-              <small>{detail}</small>
+              {detail && <small>{detail}</small>}
             </button>
           ))}
         </div>
         <button className="project-start-template" disabled={busy} onClick={onGuidedTemplate}>
           <strong>{t("projectStart.guided")}</strong>
-          <span>{t("projectStart.guidedDetail")}</span>
+          {!isAdvanced && <span>{th("projectStart.guidedDetail")}</span>}
         </button>
-        <p className="project-start-footnote">{t("projectStart.settingsHint")}</p>
+        {!isAdvanced && <p className="project-start-footnote">{th("fbMode.projectStartSettingsHint")}</p>}
       </section>
     </div>
   );

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogSnapshot } from "../types";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
+import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "../builtinInstruments";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
@@ -25,7 +26,7 @@ const NAV = [
   { title: "hubS.ai", tabs: ["ai", "integrations"] },
 ] as const;
 const PAGES = {
-  general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme", "hubS.themeHelp"], ["settings.terminology", "hubS.historyHelp"]], lead: "hubS.generalLead" },
+  general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme", "hubS.themeHelp"], ["fbMode.level", "fbMode.levelHelp"], ["fbMode.defaultInstrument"]], lead: "hubS.generalLead" },
   update: { label: "appUpdate.tab", icon: Download, color: "#56738d", rows: [["appUpdate.check", "appUpdate.source"]], lead: undefined },
   audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput", "hubS.inputHelp"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"]], lead: "hubS.audioLead" },
   plugins: { label: "settings.tabPlugins", icon: Puzzle, color: "#805db1", rows: [["plugins.scan"], ["plugins.vst3Paths", "plugins.clapPaths"]], lead: undefined },
@@ -51,6 +52,8 @@ export interface SettingsModalProps {
   error?: string | null;
   onChangeLanguage: (language: Language) => void;
   onChangeTerminology: (mode: "friendly" | "technical") => void;
+  /** 詳細モードで新規MIDIトラックに入れる楽器（null=なし）。 */
+  onChangeDefaultInstrument?: (instrument: string | null) => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
@@ -85,6 +88,7 @@ export default function SettingsModal({
   error,
   onChangeLanguage,
   onChangeTerminology,
+  onChangeDefaultInstrument,
   onChangeTheme,
   onChangeAudio,
   onApplyAudio,
@@ -104,7 +108,7 @@ export default function SettingsModal({
   onChangePartnerBackend,
   connectedAgents,
 }: SettingsModalProps) {
-  const { t } = useI18n();
+  const { t, th, setTerminologyMode } = useI18n();
   const [selectedTab, setTab] = useState<SettingsTab>(initialTab === "acp" ? "ai" : initialTab ?? "general");
   const [query, setQuery] = useState("");
   const shownTabs = NAV.flatMap(group => group.tabs).filter(id => {
@@ -265,12 +269,26 @@ export default function SettingsModal({
                 ))}
               </div>
             </SettingsRow>
-            <SettingsRow label={t("settings.terminology")} htmlFor="settings-terminology" description={t("hubS.historyHelp")} >
-              <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => onChangeTerminology(event.target.value as "friendly" | "technical")}>
-                <option value="friendly">{t("settings.terminologyFriendly")}</option>
-                <option value="technical">{t("settings.terminologyTechnical")}</option>
+            <SettingsRow label={t("fbMode.level")} htmlFor="settings-terminology" description={th("fbMode.levelHelp") || undefined} >
+              <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => {
+                const mode = event.target.value as "friendly" | "technical";
+                setTerminologyMode(mode);
+                onChangeTerminology(mode);
+              }}>
+                <option value="friendly">{t("fbMode.levelEasy")}</option>
+                <option value="technical">{t("fbMode.levelAdvanced")}</option>
               </select>
             </SettingsRow>
+            {settings.general.terminology_mode === "technical" && onChangeDefaultInstrument && (
+              <SettingsRow label={t("fbMode.defaultInstrument")} htmlFor="settings-default-instrument">
+                <select id="settings-default-instrument" value={settings.general.default_instrument ?? ""} onChange={(event) => onChangeDefaultInstrument(event.target.value || null)}>
+                  <option value="">{t("fbMode.defaultInstrumentNone")}</option>
+                  {BUILTIN_INSTRUMENT_CATALOG.map((item) => (
+                    <option key={item.id} value={item.id}>{t(BUILTIN_INSTRUMENT_TITLES[item.id])}</option>
+                  ))}
+                </select>
+              </SettingsRow>
+            )}
             </SettingsGroup>
           </div>
         )}

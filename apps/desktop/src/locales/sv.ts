@@ -2096,4 +2096,12 @@ export const sv: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Analysera igen",
   "fbSettings.loopModel": "Modell för ljudsökning",
   "fbSettings.loopModelMissing": "Inte installerad ({size} GB)",
+  "fbMode.level": "Reglagenivå",
+  "fbMode.levelEasy": "Enkel",
+  "fbMode.levelAdvanced": "Avancerad",
+  "fbMode.levelHelp": "Enkel visar tips och förklaringar. Avancerad döljer dem och visar bara reglagen.",
+  "fbMode.defaultInstrument": "Standardinstrument",
+  "fbMode.defaultInstrumentNone": "Inget (tomt spår)",
+  "fbMode.cmdAddEmptyMidiTrack": "Lägg till MIDI-spår ”{name}”",
+  "fbMode.projectStartSettingsHint": "Samplingsfrekvens, tempo, enheter och reglagenivå finns kvar i Inställningar.",
 };

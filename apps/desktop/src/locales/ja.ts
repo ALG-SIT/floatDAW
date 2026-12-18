@@ -2201,4 +2201,12 @@ export const ja: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "再解析",
   "fbSettings.loopModel": "音で探すモデル",
   "fbSettings.loopModelMissing": "未導入（{size} GB）",
+  "fbMode.level": "操作レベル",
+  "fbMode.levelEasy": "かんたん",
+  "fbMode.levelAdvanced": "詳細",
+  "fbMode.levelHelp": "かんたんは操作のヒントや説明を表示します。詳細は説明を出さず、操作項目だけを表示します。",
+  "fbMode.defaultInstrument": "既定の楽器",
+  "fbMode.defaultInstrumentNone": "なし（空のトラック）",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDIトラック「{name}」を追加",
+  "fbMode.projectStartSettingsHint": "サンプルレート・テンポ・デバイス・操作レベルは設定から変更できます。",
 };

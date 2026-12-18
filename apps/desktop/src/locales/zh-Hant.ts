@@ -2096,4 +2096,12 @@ export const zhHant: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "重新分析",
   "fbSettings.loopModel": "以聲音搜尋的模型",
   "fbSettings.loopModelMissing": "未安裝（{size} GB）",
+  "fbMode.level": "操作層級",
+  "fbMode.levelEasy": "簡易",
+  "fbMode.levelAdvanced": "詳細",
+  "fbMode.levelHelp": "簡易模式會顯示提示與說明；詳細模式隱藏說明，只保留操作項目。",
+  "fbMode.defaultInstrument": "預設樂器",
+  "fbMode.defaultInstrumentNone": "無（空軌）",
+  "fbMode.cmdAddEmptyMidiTrack": "新增 MIDI 軌道「{name}」",
+  "fbMode.projectStartSettingsHint": "取樣率、速度、裝置與操作層級仍可在設定中調整。",
 };

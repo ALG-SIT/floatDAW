@@ -2204,6 +2204,14 @@ export const en = {
   "fbSettings.loopReanalyze": "Re-analyze",
   "fbSettings.loopModel": "Sound search model",
   "fbSettings.loopModelMissing": "Not installed ({size} GB)",
+  "fbMode.level": "Control level",
+  "fbMode.levelEasy": "Easy",
+  "fbMode.levelAdvanced": "Advanced",
+  "fbMode.levelHelp": "Easy shows hints and explanations. Advanced hides them and keeps only the controls.",
+  "fbMode.defaultInstrument": "Default instrument",
+  "fbMode.defaultInstrumentNone": "None (empty track)",
+  "fbMode.cmdAddEmptyMidiTrack": "Add MIDI track \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Sample rate, tempo, devices, and control level remain available in Settings.",
 } as const;
 
 export type MessageKey = keyof typeof en;

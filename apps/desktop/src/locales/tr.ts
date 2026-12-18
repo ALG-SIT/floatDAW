@@ -2097,4 +2097,12 @@ export const tr: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Yeniden analiz et",
   "fbSettings.loopModel": "Sesle arama modeli",
   "fbSettings.loopModelMissing": "Yüklü değil ({size} GB)",
+  "fbMode.level": "Kontrol düzeyi",
+  "fbMode.levelEasy": "Kolay",
+  "fbMode.levelAdvanced": "Gelişmiş",
+  "fbMode.levelHelp": "Kolay ipuçlarını ve açıklamaları gösterir. Gelişmiş bunları gizler, yalnızca denetimleri bırakır.",
+  "fbMode.defaultInstrument": "Varsayılan enstrüman",
+  "fbMode.defaultInstrumentNone": "Yok (boş iz)",
+  "fbMode.cmdAddEmptyMidiTrack": "\"{name}\" MIDI izini ekle",
+  "fbMode.projectStartSettingsHint": "Örnekleme hızı, tempo, aygıtlar ve kontrol düzeyi Ayarlar'da kullanılabilir durumda kalır.",
 };

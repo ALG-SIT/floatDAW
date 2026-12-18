@@ -2087,4 +2087,12 @@ export const de: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Neu analysieren",
   "fbSettings.loopModel": "Modell für Klangsuche",
   "fbSettings.loopModelMissing": "Nicht installiert ({size} GB)",
+  "fbMode.level": "Bedienungsstufe",
+  "fbMode.levelEasy": "Einfach",
+  "fbMode.levelAdvanced": "Erweitert",
+  "fbMode.levelHelp": "Einfach zeigt Hinweise und Erklärungen. Erweitert blendet sie aus und zeigt nur die Bedienelemente.",
+  "fbMode.defaultInstrument": "Standardinstrument",
+  "fbMode.defaultInstrumentNone": "Keins (leere Spur)",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDI-Spur „{name}“ hinzufügen",
+  "fbMode.projectStartSettingsHint": "Abtastrate, Tempo, Geräte und Bedienungsstufe bleiben in den Einstellungen verfügbar.",
 };

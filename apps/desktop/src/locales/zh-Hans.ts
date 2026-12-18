@@ -2097,4 +2097,12 @@ export const zhHans: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "重新分析",
   "fbSettings.loopModel": "按声音搜索的模型",
   "fbSettings.loopModelMissing": "未安装（{size} GB）",
+  "fbMode.level": "操作级别",
+  "fbMode.levelEasy": "简易",
+  "fbMode.levelAdvanced": "详细",
+  "fbMode.levelHelp": "简易模式显示提示和说明；详细模式隐藏说明，只保留操作项。",
+  "fbMode.defaultInstrument": "默认乐器",
+  "fbMode.defaultInstrumentNone": "无（空轨道）",
+  "fbMode.cmdAddEmptyMidiTrack": "添加 MIDI 轨道“{name}”",
+  "fbMode.projectStartSettingsHint": "采样率、速度、设备和操作级别仍可在设置中调整。",
 };

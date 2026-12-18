@@ -2096,4 +2096,12 @@ export const da: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Analysér igen",
   "fbSettings.loopModel": "Model til lydsøgning",
   "fbSettings.loopModelMissing": "Ikke installeret ({size} GB)",
+  "fbMode.level": "Betjeningsniveau",
+  "fbMode.levelEasy": "Enkel",
+  "fbMode.levelAdvanced": "Avanceret",
+  "fbMode.levelHelp": "Enkel viser tips og forklaringer. Avanceret skjuler dem og viser kun betjeningen.",
+  "fbMode.defaultInstrument": "Standardinstrument",
+  "fbMode.defaultInstrumentNone": "Ingen (tomt spor)",
+  "fbMode.cmdAddEmptyMidiTrack": "Tilføj MIDI-spor \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Samplerate, tempo, enheder og betjeningsniveau kan stadig ændres i Indstillinger.",
 };

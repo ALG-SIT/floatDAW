@@ -2086,4 +2086,12 @@ export const ko: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "다시 분석",
   "fbSettings.loopModel": "소리로 찾는 모델",
   "fbSettings.loopModelMissing": "설치 안 됨({size} GB)",
+  "fbMode.level": "조작 수준",
+  "fbMode.levelEasy": "간단",
+  "fbMode.levelAdvanced": "상세",
+  "fbMode.levelHelp": "간단은 힌트와 설명을 표시합니다. 상세는 설명을 숨기고 조작 항목만 남깁니다.",
+  "fbMode.defaultInstrument": "기본 악기",
+  "fbMode.defaultInstrumentNone": "없음(빈 트랙)",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDI 트랙 \"{name}\" 추가",
+  "fbMode.projectStartSettingsHint": "샘플 레이트, 템포, 장치, 조작 수준은 설정에서 계속 변경할 수 있습니다.",
 };

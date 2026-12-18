@@ -2097,4 +2097,12 @@ export const pt: Record<MessageKey, string> = {
   "fbSettings.loopReanalyze": "Reanalisar",
   "fbSettings.loopModel": "Modelo de busca por som",
   "fbSettings.loopModelMissing": "Não instalado ({size} GB)",
+  "fbMode.level": "Nível de controle",
+  "fbMode.levelEasy": "Fácil",
+  "fbMode.levelAdvanced": "Avançado",
+  "fbMode.levelHelp": "Fácil mostra dicas e explicações. Avançado as oculta e mantém só os controles.",
+  "fbMode.defaultInstrument": "Instrumento padrão",
+  "fbMode.defaultInstrumentNone": "Nenhum (faixa vazia)",
+  "fbMode.cmdAddEmptyMidiTrack": "Adicionar faixa MIDI \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Taxa de amostragem, andamento, dispositivos e nível de controle continuam disponíveis nas Configurações.",
 };
