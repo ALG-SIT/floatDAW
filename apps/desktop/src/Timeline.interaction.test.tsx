@@ -284,7 +284,7 @@ it.each([true, false])("locks upper-right repeat across the midline, MIDI=%s", a
   } }]);
   // 確定直後は反映が届くまで反復の境界を保持して見せる。props が届かないこの試験では猶予後に外れる。
   expect(region.querySelectorAll(".timeline-repeat-boundary")).toHaveLength(2);
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
   expect(region.querySelector(".timeline-repeat-boundary")).toBeNull();
 });
 
@@ -563,8 +563,8 @@ it("moves and deletes a point in a 775-point native fader lane with one bounded 
   } });
   expect(moved[0].payload.at.start).toBeGreaterThan(0);
   // 確定直後は確定後の点を重ねて見せる。この疑似バックエンドは props を更新しないため、
-  // 猶予が過ぎて保持が外れ、元の点に戻るまで待ってから次の操作へ進む。
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  // 猶予が過ぎて保持（約8フレーム）が外れ、元の点に戻るまで待ってから次の操作へ進む。
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
   apply.mockClear();
   await act(async () => circle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
   const pointMenu = document.querySelector<HTMLElement>('[role="menu"]');

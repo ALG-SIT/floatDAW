@@ -14,7 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
  * - 失敗・取消（`false` または例外）では即座に解除して実際の状態へ戻す。
  * - プロジェクト切替（`scope`の変化）とアンマウントでは全て破棄する。
  * - 確定が成功しても props が一致しない（バックエンドが値を丸めた等）場合は、成功通知から
- *   2フレーム後に解除し、権威ある props を表示する。
+ *   約8フレーム（反映のイベントが成功応答より遅れても間に合う長さ）後に解除し、権威ある props を表示する。
  *
  * 保持は表示だけに作用し、プロジェクト状態の変更は従来どおり Command / CommandBus を通る。
  */
@@ -105,7 +105,7 @@ export class CommitHoldStore<S> {
 }
 
 /** 成功通知から props の再描画までを待つ猶予（フレーム数）。 */
-const SETTLE_GRACE_FRAMES = 2;
+const SETTLE_GRACE_FRAMES = 8;
 
 function afterFrames(frames: number, callback: () => void): () => void {
   if (typeof requestAnimationFrame !== "function") {

@@ -159,7 +159,7 @@ describe("確定後のちらつき（遅延付きIPC）", () => {
     await act(async () => { await sleep(520); });
   });
 
-  it("確定が成功してもpropsが一致しないときは2フレーム後に権威あるpropsへ戻る", async () => {
+  it("確定が成功してもpropsが一致しないときは猶予（8フレーム）後に権威あるpropsへ戻る", async () => {
     let api!: { commit: () => Promise<boolean> };
     function Rounded() {
       const [committed] = useState(10);
@@ -170,7 +170,7 @@ describe("確定後のちらつき（遅延付きIPC）", () => {
     await act(async () => root.render(<Rounded />));
     await act(async () => { await api.commit(); });
     expect(host.querySelector("#shown")!.textContent).toBe("41");
-    await act(async () => { await frame(); await frame(); await frame(); });
+    await act(async () => { for (let i = 0; i < 12; i++) await frame(); });
     expect(host.querySelector("#shown")!.textContent).toBe("10");
   });
 });
