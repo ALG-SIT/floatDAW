@@ -3676,7 +3676,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     source_output?: PluginBusPort | null,
     destination_input?: PluginBusPort | null,
   ) => {
-    setSendsDraft(current => {
+    // 確定の応答が返るまでドラッグ中の値を残す（先に消すと反映前の量が一瞬見える）。成功でも失敗でも解除する。
+    const clearDraft = () => setSendsDraft(current => {
       const next = { ...current };
       delete next[sendRouteKey(source, destination, source_output, destination_input)];
       return next;
@@ -3695,7 +3696,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: destination_input ?? null,
         },
       }],
-    }, "ui", undefined, ui.project?.revision);
+    }, "ui", undefined, ui.project?.revision).finally(clearDraft);
   };
 
   const cancelSendGain = (source: string, destination: string, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null) => {
@@ -4300,7 +4301,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "view.zoom_out_vertical": () => zoomEditor("outY"),
     "help.shortcuts": () => setShowShortcutsHelp(true),
   };
-  const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
+  const renameTrack = (track: TrackDetail, name: string) => applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
     effect: TrackDetail["effects"][number],
@@ -4986,19 +4987,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
-                  void applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
-                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); });
-                } else {
-                  const source = pendingTimelineSource.current;
-                  pendingTimelineSource.current = "ui";
-                  void applyBatch(batch, source, undefined, ui.project?.revision);
+                  return applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
+                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); return applied; });
                 }
+                const source = pendingTimelineSource.current;
+                pendingTimelineSource.current = "ui";
+                return applyBatch(batch, source, undefined, ui.project?.revision);
               }}
               onApplyInternalBatch={(batch) => {
                 // Overlap cleanup is part of the user's move/paste transaction, not an
                 // independently requested deletion. The facade still validates and audits it.
-                void run(() => invoke("apply_internal_arrangement_batch", { batch }));
+                return run(() => invoke("apply_internal_arrangement_batch", { batch }));
               }}
+              projectScope={ui.project?.project_path}
               onConsolidate={(clipIds) => void run(() => invoke("consolidate_clips", { clipIds }))}
               loopEnabled={transport?.loop_enabled ?? false}
               loopStart={transport?.loop_start ?? 0}

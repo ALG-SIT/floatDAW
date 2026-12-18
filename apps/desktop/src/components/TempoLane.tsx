@@ -4,6 +4,8 @@ import type { MessageKey } from "../locales/en";
 import type { MeterSegment, TempoChange } from "../types";
 import { meterPosition, tickToBarPosition } from "../renderer";
 import { THEME_CHANGE_EVENT } from "../theme";
+import { useCommitHolds } from "../commitHold";
+import { tempoChangeEdit } from "../commitPredictors";
 import "./tempo-lane.css";
 
 const TICKS_PER_BEAT = 960_000;
@@ -50,7 +52,12 @@ function niceRange(values: number[]): [number, number] {
 }
 
 /** Piecewise-constant tempo overview aligned to the visible Piano Roll tick window. */
-export function TempoLane({ changes, busy = false, currentBpm, meterSegments, startTick, endTick, width, height = DEFAULT_HEIGHT, axisWidth = LEFT_AXIS, showHeader = true, tickToX, xToTick, t, onAdd, onSetBpm, onMove, onDelete, onUpdate }: TempoLaneProps) {
+export function TempoLane({ changes: sourceChanges, busy = false, currentBpm, meterSegments, startTick, endTick, width, height = DEFAULT_HEIGHT, axisWidth = LEFT_AXIS, showHeader = true, tickToX, xToTick, t, onAdd, onSetBpm: sourceSetBpm, onMove: sourceMove, onDelete, onUpdate: sourceUpdate }: TempoLaneProps) {
+  // 確定直後、反映が届くまでは確定後のテンポ点を重ねて表示する（編集前の位置・BPMに戻って見えない）。
+  const { view: changes, hold: holdChange } = useCommitHolds(sourceChanges);
+  const onSetBpm = (id: string, bpm: number) => holdChange(tempoChangeEdit({ id, bpm }), () => sourceSetBpm(id, bpm), `tempo:${id}`);
+  const onMove = (id: string, beat: number) => holdChange(tempoChangeEdit({ id, start_beat: beat * TICKS_PER_BEAT }), () => sourceMove(id, beat), `tempo:${id}`);
+  const onUpdate = (id: string, beat: number, bpm: number) => holdChange(tempoChangeEdit({ id, start_beat: beat * TICKS_PER_BEAT, bpm }), () => sourceUpdate(id, beat, bpm), `tempo:${id}`);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [themeVersion, setThemeVersion] = useState(0);
   useEffect(() => {

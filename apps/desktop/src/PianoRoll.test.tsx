@@ -187,6 +187,14 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => grid.dispatchEvent(new MouseEvent("mousedown", {
         bubbles: true, button: 0, clientX: 500, clientY: 500,
       })));
+      // 押下だけでは前回の長さのプレビューを出さない。確定済みノートはそのまま見える。
+      expect(host.querySelectorAll(".grid-note")).toHaveLength(1);
+      expect(Array.from(host.querySelectorAll<HTMLElement>(".grid-note")).some(note => note.style.left === "0px"))
+        .toBe(true);
+      // 閾値を超えて動かすとドラッグ中のノートが現れ、既存ノートも見えたまま。
+      await act(async () => grid.dispatchEvent(new MouseEvent("mousemove", {
+        bubbles: true, buttons: 1, clientX: 560, clientY: 500,
+      })));
       expect(host.querySelectorAll(".grid-note")).toHaveLength(2);
       expect(Array.from(host.querySelectorAll<HTMLElement>(".grid-note")).some(note => note.style.left === "0px"))
         .toBe(true);
