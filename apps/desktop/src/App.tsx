@@ -8,7 +8,8 @@ import "./export-audio.css";
 import { TempoLane } from "./components/TempoLane";
 import { ChordLane } from "./components/ChordLane";
 import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from "./harmony";
-import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
+import type { ChordDropTrackAt } from "./chordDropTarget";
+import { makeChordToMidiClipBatch, makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
 import { TransportDisplay } from "./components/TransportDisplay";
 import { DspLoadStatus } from "./components/DspLoadStatus";
@@ -2431,7 +2432,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
     await applyBatch(batch, "ui", undefined, ui.project?.revision);
   }, [applyBatch, t, ui.project?.revision]);
-  const renderChordLane = (viewport: { width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => {
+  const renderChordLane = (viewport: { width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number; trackAt: ChordDropTrackAt }) => {
     const meter = ui.project?.meter_segments ?? [];
     const barStartAt = (tick: number) => barPositionToTick(Math.floor(tickToBarPosition(tick, meter)), meter);
     const barLengthAt = (tick: number) => {
@@ -2450,6 +2451,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return <ChordLane {...viewport} harmony={harmony} busy={ui.busy} t={t}
       snapTick={snapTick} barStartAt={barStartAt} barLengthAt={barLengthAt}
       onAudition={auditionChord}
+      onChordToMidi={(chord, trackId) => void applyChordToolBatch(makeChordToMidiClipBatch(chord, tracks.find(track => track.track_id === trackId) ?? null, t), "chords.noChords")}
       onUpsertChord={(chord, label) => applyBatch({ label, commands: [{ kind: "upsert_chord", payload: { chord } }] }, "ui", undefined, ui.project?.revision)}
       onDeleteChord={id => applyBatch({ label: t("chords.cmdDelete"), commands: [{ kind: "delete_chord", payload: { chord_id: id } }] }, "ui", undefined, ui.project?.revision)}
       onUpsertKey={(key, label) => applyBatch({ label, commands: [{ kind: "upsert_key_signature", payload: { key } }] }, "ui", undefined, ui.project?.revision)}

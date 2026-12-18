@@ -59,6 +59,7 @@ import { automationTargetDetails } from "./automationTarget";
 import { panToPercent } from "./panUnits";
 import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
 import { CHORD_LANE_HEIGHT } from "./components/ChordLane";
+import { chordDropTrackAt, type ChordDropTrackAt } from "./chordDropTarget";
 import { isTextEditingTarget } from "./desktopInteraction";
 
 // Must match TrackHeader's non-automation height so the header and canvas
@@ -125,7 +126,7 @@ interface Props {
   onDroppedLoop?: (paths: string[], trackId: string | null, sample: number, options: { stretchFactor?: number }) => void;
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
   renderTempoLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
-  renderChordLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => ReactNode;
+  renderChordLane?: (viewport: { currentBpm: number; width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number; trackAt: ChordDropTrackAt }) => ReactNode;
   onCreateMidiClip?: (trackId: string, sample: number) => void;
 }
 
@@ -1426,7 +1427,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         onContextMenu={event => event.stopPropagation()}
         onDragOver={event => { event.preventDefault(); event.stopPropagation(); }}
         onDrop={event => { event.preventDefault(); event.stopPropagation(); }}>
-        {props.renderChordLane(timelineTempoViewport(view, visibleWidth, timebase))}
+        {props.renderChordLane({ ...timelineTempoViewport(view, visibleWidth, timebase), trackAt: (x, y) => chordDropTrackAt(containerRef.current, trackLayouts, tracks, LANE_HEIGHT_PX, x, y) })}
       </div>}
 
       <div className="timeline-region-layer" aria-hidden="true">
