@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { STRIP_TICKS, stripDbToUnit, stripUnitToDb, dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
 import { useI18n } from "../i18n";
+import { isFaderHitX } from "./faderHit";
 
 interface Props {
   value: number;
@@ -120,7 +121,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
     const el = travelRef.current;
     if (!el) return;
     const onWheelNative = (event: WheelEvent) => {
-      if (event.deltaY === 0) return;
+      if (event.deltaY === 0 || !isFaderHitX(el, event.clientX)) return;
       event.preventDefault();
       flushJump();
       const delta = (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 0.1 : 0.5);
@@ -277,8 +278,10 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={gainLabel} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
-      onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); discardJump(); editEscapedRef.current = false; setEditing(true); }}
+      onDoubleClick={(event) => { if (!isFaderHitX(event.currentTarget, event.clientX)) return; gesture.current = null; gestureDirtyRef.current = false; dropWheel(); discardJump(); editEscapedRef.current = false; setEditing(true); }}
       onPointerDown={(event) => {
+        // 目盛りの文字の上は操作領域ではない（レールとつまみの幅だけが当たり）。
+        if (!isFaderHitX(event.currentTarget, event.clientX)) return;
         // Option/Alt-click resets to unity; double-click types a value, like every knob.
         if (event.altKey) { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); dropJump(); send(0); onCommit(0); return; }
         event.currentTarget.setPointerCapture(event.pointerId);
