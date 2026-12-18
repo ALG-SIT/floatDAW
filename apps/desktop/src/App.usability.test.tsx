@@ -230,24 +230,29 @@ it("keeps count-in locked while recording and opens the audio settings", async (
   expect(Array.from(items).every(item => item.getAttribute("aria-disabled") === "true")).toBe(true);
   await click(items[1]);
   expect(calls.some(call => call.command === "arm_recording")).toBe(false);
-  const settings = menu.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
-  await click(settings);
-  // The volume lives only in Settings › Audio.
-  const shell = document.querySelector(".settings-modal-shell")!;
-  expect(shell.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Audio");
-  expect(shell.querySelector('[aria-label="Default Metronome Volume"]')).not.toBeNull();
-  expect(host.querySelector('[aria-label="Metronome Volume"]')).toBeNull();
-  // Turning the Settings knob is heard immediately, without Apply (which reconfigures the device).
-  const knob = shell.querySelector<HTMLInputElement>('input[aria-label="Default Metronome Volume"]')!;
+  // 音量はメトロノームのポップオーバーにある（設定の音声タブには置かない）。
+  const slider = menu.querySelector<HTMLInputElement>('input[aria-label="Volume"]');
+  expect(slider).not.toBeNull();
   calls.length = 0;
   await act(async () => {
-    knob.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
-    knob.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    slider!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    slider!.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true, cancelable: true }));
   });
+  // 鳴っているクリックへ即時反映し、確定時に（適用なしで）設定へ保存する。
   const metronomeCalls = calls.filter(call => call.command === "set_metronome");
-  expect(metronomeCalls).toHaveLength(1);
+  expect(metronomeCalls.length).toBeGreaterThanOrEqual(1);
   expect((metronomeCalls[0].args as { volume: number }).volume).toBeGreaterThan(0.7);
-  expect(calls.some(call => call.command === "set_app_settings")).toBe(false);
+  const saved = calls.filter(call => call.command === "set_app_settings");
+  expect(saved).toHaveLength(1);
+  expect(saved[0].args).toMatchObject({ applyAudio: false });
+  expect((saved[0].args as { settings: { audio: { metronome_volume: number } } }).settings.audio.metronome_volume).toBeGreaterThan(0.7);
+
+  const settings = menu.querySelector<HTMLButtonElement>('[role="menuitem"]')!;
+  await click(settings);
+  const shell = document.querySelector(".settings-modal-shell")!;
+  expect(shell.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Audio");
+  expect(shell.querySelector('[aria-label="Default Metronome Volume"]')).toBeNull();
+  expect(shell.querySelector("#settings-audio-panel .knob-body")).toBeNull();
 });
 
 it("pressing the metronome button while its menu is open only closes the menu", async () => {

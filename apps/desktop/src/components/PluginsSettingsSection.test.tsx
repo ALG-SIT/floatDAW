@@ -469,15 +469,18 @@ describe("PluginsSettingsSection", () => {
     // Verify existing path
     expect(container.textContent).toContain("/Library/Audio/Plug-Ins/VST3");
 
-    // Add new VST3 path
-    const pathInputs = container.querySelectorAll(".plugins-path-input");
-    const vst3Input = pathInputs[0] as HTMLInputElement;
-
-    await act(async () => {
-      setNativeInputValue(vst3Input, "/custom/vst3/path");
+    // パスは手入力欄ではなくOSのフォルダ選択で追加する
+    expect(container.querySelector(".plugins-path-input")).toBeNull();
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "plugin:dialog|open") {
+        expect(args).toMatchObject({ options: { directory: true } });
+        return "/custom/vst3/path";
+      }
+      if (cmd === "get_plugin_catalog") return defaultCatalog;
+      return null;
     });
-
     const addBtn = container.querySelectorAll(".plugins-btn-add-path")[0] as HTMLButtonElement;
+    expect(addBtn.textContent).toBe("Add folder…");
     await act(async () => {
       addBtn.click();
     });
@@ -505,32 +508,28 @@ describe("PluginsSettingsSection", () => {
     });
   });
 
-  it("calls onInsertPlugin when clicking insert button on enabled and available plugin", async () => {
-    const onInsert = vi.fn();
+  it("has no insert-into-track button; scan and enable toggles stay", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") return defaultCatalog;
       if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
       return null;
     });
 
-    await renderSection({ onInsertPlugin: onInsert });
+    await renderSection();
 
-    const insertBtns = container.querySelectorAll(".btn-insert-plugin") as NodeListOf<HTMLButtonElement>;
-    expect(insertBtns.length).toBe(4);
+    expect(container.querySelector(".btn-insert-plugin")).toBeNull();
+    expect(container.textContent).not.toContain("Insert to Track");
+    expect(container.querySelectorAll("input[type=checkbox]").length).toBe(4);
+  });
 
-    // First button is for Pro-Q 3 (enabled & available)
-    await act(async () => {
-      insertBtns[0].click();
+  it("does nothing when the folder dialog is cancelled", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") return defaultCatalog;
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
     });
-
-    expect(onInsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: "vst3:FabFilter Pro-Q 3",
-        name: "Pro-Q 3",
-      }),
-    );
-
-    // 4th button is for Broken Synth (unavailable & disabled)
-    expect(insertBtns[3].disabled).toBe(true);
+    await renderSection();
+    await act(async () => { (container.querySelectorAll(".plugins-btn-add-path")[1] as HTMLButtonElement).click(); });
+    expect(mockInvoke).not.toHaveBeenCalledWith("set_plugin_preferences", expect.anything());
   });
 });
