@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
-import { drawTimelineRuler, timelineGridMarks, timelinePalette, WebGL2Renderer } from "./WebGL2Renderer";
+import { CLIP_CORNER_RADIUS_PX, drawTimelineRuler, timelineGridMarks, timelinePalette, WebGL2Renderer } from "./WebGL2Renderer";
 import type { ClipDetail, TrackDetail } from "./types";
 
 it("keeps a later clip body and waveform when a collapsed group has dense notes", () => {
@@ -58,6 +58,73 @@ it("keeps a later clip body and waveform when a collapsed group has dense notes"
   expect.soft(hasQuad([bias, scale + bias, bias, 1], onAudioTracks)).toBe(true);
   expect.soft(hasQuad(palette.waveform, onAudioTracks)).toBe(true);
   expect(hasQuad(palette.midiNote, x => x < 0)).toBe(true);
+});
+
+it("keeps every later region body and its notes when an earlier MIDI region is dense", () => {
+  // Zoomed out, the whole song is on screen: earlier dense MIDI regions used to spend the
+  // entire quad buffer, so later regions lost their fill and showed only the HTML outline.
+  const view = {
+    startSample: 0, endSample: 480_000, widthPx: 960, heightPx: 410,
+    trackCount: 4, laneHeightPx: 100, sampleRate: 48_000, tempoBpm: 120, dpr: 2,
+  };
+  const uploads: Float32Array[] = [];
+  const gl = {
+    createShader: () => ({}), shaderSource: vi.fn(), compileShader: vi.fn(), getShaderParameter: () => true,
+    createProgram: () => ({}), attachShader: vi.fn(), linkProgram: vi.fn(), getProgramParameter: () => true, deleteShader: vi.fn(),
+    createVertexArray: () => ({}), createBuffer: () => ({}), bindVertexArray: vi.fn(), bindBuffer: vi.fn(), bufferData: vi.fn(),
+    getAttribLocation: () => 0, enableVertexAttribArray: vi.fn(), vertexAttribPointer: vi.fn(), useProgram: vi.fn(),
+    bufferSubData: (_target: number, _offset: number, vertices: Float32Array, start: number, length: number) => {
+      uploads.push(vertices.slice(start, start + length));
+    },
+    clearColor: vi.fn(), clear: vi.fn(), drawArrays: vi.fn(),
+  };
+  const renderer = new WebGL2Renderer(
+    { getContext: () => gl } as unknown as HTMLCanvasElement,
+    { getContext: () => ({ clearRect: vi.fn(), fillText: vi.fn(), fillRect: vi.fn() }) } as unknown as HTMLCanvasElement,
+  );
+  const track = (id: string, kind: TrackDetail["kind"], clips: ClipDetail[]): TrackDetail => ({
+    track_id: id, name: id, kind, clips, gain_db: 0, pan: 0, mute: false, solo: false,
+    effects: [], plugin_health: [], automation: [],
+  });
+  const midiClip = (id: string, start: number, noteCount: number, color: string): ClipDetail => ({
+    clip_id: id, color, placement: { type: "absolute", start },
+    extent: { type: "samples", len: 96_000 }, fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    content: { type: "midi", value: { local_start: 0, local_len: 3_840_000,
+      notes: Array.from({ length: noteCount }, (_, i) => ({ start: (i * 191) % 3_800_000, len: 20_000, key: 48 + (i % 24), velocity: 90 })) } },
+  });
+  const dense = Array.from({ length: 4 }, (_, i) => midiClip(`dense-${i}`, i * 96_000, 20_000, "#ff0000"));
+  const laterMidi = Array.from({ length: 4 }, (_, i) => midiClip(`later-${i}`, i * 96_000, 16, "#00ff00"));
+  const audio: ClipDetail = {
+    clip_id: "audio", color: "#0000ff", placement: { type: "absolute", start: 0 },
+    extent: { type: "samples", len: 96_000 }, fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    content: { type: "audio", value: { media_id: "media", source_start: 0, source_len: 96_000, stretch: { type: "none" } } },
+  };
+  renderer.updatePeaks("audio", { mediaId: "media", startFrame: 0, endFrame: 96_000, bins: 1, data: new Float32Array([-0.5, 0.5]) });
+  renderer.draw(view, [track("dense", "midi", dense), track("later", "midi", laterMidi), track("audio", "audio", [audio])],
+    new Set(), new Map(), false, 0, 0);
+
+  const palette = timelinePalette();
+  const [scale, bias] = palette.clipTint;
+  const vertices = uploads[0];
+  const quadsOf = (color: number[], inRegion: (y: number) => boolean) => {
+    let count = 0;
+    for (let i = 0; i < vertices.length; i += 36) {
+      if (inRegion(vertices[i + 1]) && color.every((c, j) => vertices[i + 2 + j] === Math.fround(c))) count++;
+    }
+    return count;
+  };
+  // Lanes start under the 48px ruler (96 device px at dpr 2) and are 100 device px tall.
+  const rowOf = (index: number) => (y: number) => {
+    const top = 1 - ((96 + index * 100) / view.heightPx) * 2;
+    const bottom = 1 - ((96 + (index + 1) * 100) / view.heightPx) * 2;
+    return y <= top && y > bottom;
+  };
+  const bodyQuads = 2 * Math.floor(CLIP_CORNER_RADIUS_PX * view.dpr) + 1;
+  expect(vertices.length / 36).toBeLessThanOrEqual(16_384);
+  expect(quadsOf([bias, scale + bias, bias, 1], () => true)).toBe(4 * bodyQuads);
+  expect(quadsOf([bias, bias, scale + bias, 1], () => true)).toBe(bodyQuads);
+  expect(quadsOf(palette.waveform, () => true)).toBeGreaterThan(0);
+  expect(quadsOf(palette.midiNote, rowOf(1))).toBe(4 * 16);
 });
 
 it("projects the partial bar and 3/8 beats onto the same ruler coordinates", () => {

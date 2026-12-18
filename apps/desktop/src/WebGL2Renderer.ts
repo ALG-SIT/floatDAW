@@ -255,6 +255,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     let visibleGroupBodies = 0;
     let visibleClipBodies = 0;
     let visibleAudioClips = 0;
+    let visibleMidiClips = 0;
     let hasPreviewDetails = false;
     for (const lane of lanes) {
       visibleGroupBodies += lane.previews.length;
@@ -264,6 +265,7 @@ export class WebGL2Renderer implements TimelineRenderer {
         } else {
           visibleClipBodies++;
           if (clip.content.type === "audio") visibleAudioClips++;
+          if (clip.content.type === "midi" && clip.content.value.notes.length > 0) visibleMidiClips++;
         }
       }
     }
@@ -329,6 +331,18 @@ export class WebGL2Renderer implements TimelineRenderer {
     const waveformColumnLimit = visibleAudioClips === 0 ? 0 : Math.max(1,
       Math.floor((detailSpace - previewDetailsLeft) / visibleAudioClips));
 
+    // Every normal clip body is drawn after the details of the clips before it, so the
+    // details may only spend what is left once the later bodies are reserved. Detailed
+    // clips (audio peaks, MIDI notes) then split that remainder fairly; unused share
+    // flows on to the following clips.
+    let clipBodiesLeft = visibleClipBodies;
+    let detailClipsLeft = visibleAudioClips + visibleMidiClips;
+    const detailShare = () => {
+      const reserved = (clipBodiesLeft + groupBodiesLeft) * bodyQuads + Math.max(0, previewDetailsLeft);
+      const available = MAX_QUADS - this.quadCount - reserved;
+      return Math.max(1, Math.floor(available / Math.max(1, detailClipsLeft)));
+    };
+
     const drawBody = (x: number, y: number, w: number, h: number, hex: string, selected: boolean, muted: boolean) => {
       const rgb = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
       const baseColor: RGBA = muted ? palette.clipMuted : [
@@ -355,7 +369,12 @@ export class WebGL2Renderer implements TimelineRenderer {
       for (const { clip, preview, px } of clips) {
         if (!preview) {
           drawBody(px.x, bodyY, px.w, bodyH, resolveClipColor(clip.color, track.track_id, trackColors), selectedClipIds.has(clip.clip_id), track.mute);
+          clipBodiesLeft--;
         }
+        const ownsDetailShare = !preview && (clip.content.type === "audio"
+          || (clip.content.type === "midi" && clip.content.value.notes.length > 0));
+        const share = ownsDetailShare ? detailShare() : 0;
+        if (ownsDetailShare) detailClipsLeft--;
 
         if (preview && previewDetailsLeft === 0) continue;
         const beforeDetails = this.quadCount;
@@ -380,7 +399,7 @@ export class WebGL2Renderer implements TimelineRenderer {
             const firstRepeat = !passes && preview ? Math.max(0, Math.floor((px.x - px.fullX) / periodW)) : 0;
             const lastRepeat = passes?.length ?? (preview ? Math.min(repeats, Math.ceil((px.x + px.w - px.fullX) / periodW)) : repeats);
             const columnsPerRepeat = Math.max(1, Math.floor(
-              (preview ? previewDetailsLeft : waveformColumnLimit) / (lastRepeat - firstRepeat)));
+              (preview ? previewDetailsLeft : Math.min(waveformColumnLimit, share)) / (lastRepeat - firstRepeat)));
             const repeatStep = preview ? Math.max(1, Math.ceil((lastRepeat - firstRepeat) / previewDetailsLeft)) : 1;
             for (let repeat = firstRepeat; repeat < lastRepeat; repeat += repeatStep) {
               const columns = preview ? Math.min(columnsPerRepeat, previewDetailsLeft - (this.quadCount - beforeDetails)) : columnsPerRepeat;
@@ -427,7 +446,7 @@ export class WebGL2Renderer implements TimelineRenderer {
             const rowH = innerH / span;
             const clipStartX = sampleToX(clipStartSample(clip, vp), vp);
             const clipEndX = sampleToX(clipEndSample(clip, vp), vp);
-            const budget = preview ? previewDetailsLeft : Math.max(0, MAX_QUADS - this.quadCount - 8);
+            const budget = preview ? previewDetailsLeft : share;
             const step = Math.max(1, Math.ceil(notes.length / Math.max(1, budget)));
             for (let i = 0; i < notes.length; i += step) {
               const note = notes[i];
