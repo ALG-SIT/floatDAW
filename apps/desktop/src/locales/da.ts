@@ -1119,6 +1119,7 @@ export const da: Record<MessageKey, string> = {
   "plugins.unavailable": "Ikke tilgængelig",
   "plugins.roleUnconfirmed": "Ikke bekræftet",
   "plugins.backendBuiltin": "Indbygget",
+  "fbIcons.vendorOther": "Andre",
   "plugins.disabledNotice": "Ændringer træder i kraft, næste gang projektet startes. Kørende plugins afbrydes ikke.",
   "plugins.enabled": "Aktiveret",
   "plugins.disabled": "Deaktiveret",

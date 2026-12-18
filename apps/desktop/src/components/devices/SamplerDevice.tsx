@@ -23,6 +23,7 @@ import {
   samplerZoneForNote,
   type SamplerZoneMapping,
 } from "./deviceMath";
+import { Icon } from "../Icon";
 
 /** Zones of `float_dsp::Sampler`, in media-slot order. */
 export const SAMPLER_ZONE_COUNT = 8;
@@ -297,10 +298,10 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               {t(assignRoot ? "sampler.chooseKey" : "sampler.setRoot")}
             </button>
             <button type="button" className="sampler-octave" aria-label={t("sampler.down")} disabled={!start}
-              onClick={() => showRange(Math.floor((start - 1) / 12) * 12)}>‹</button>
+              onClick={() => showRange(Math.floor((start - 1) / 12) * 12)}><Icon name="chevronLeft" size={14} /></button>
             {noteName(start)} – {noteName(start + KEY_COUNT - 1)}
             <button type="button" className="sampler-octave" aria-label={t("sampler.up")} disabled={start === LAST_START}
-              onClick={() => showRange(Math.min(start + 12, LAST_START))}>›</button>
+              onClick={() => showRange(Math.min(start + 12, LAST_START))}><Icon name="chevronRight" size={14} /></button>
           </div>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${W} ${BAR_H}`} className="device-svg sampler-range" data-testid="sampler-range" {...drag}>
             <title>{t("device.sampler.mapHint")} {readout}</title>

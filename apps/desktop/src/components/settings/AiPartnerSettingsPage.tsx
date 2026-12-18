@@ -10,6 +10,7 @@ import "./ai-partner-settings.css";
 
 import { AiSettingsRow } from "./AiSettingsRow";
 import { AcpSettingsSection } from "./AcpSettingsSection";
+import { Icon } from "../Icon";
 
 function KeyRow({ service, initial, label, onConnectionChange }: { service?: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
   const { t } = useI18n();
@@ -166,7 +167,7 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, onConnectionChange,
         if (!connection) return null;
         return <CompatibleRow key={providerKey(id)} service={service} onEdit={() => setEditor(connection)} />;
       })}
-      <button type="button" className="aiP-add" onClick={() => setEditor(null)}>＋ {t("aiP.addCompatible")}</button>
+      <button type="button" className="aiP-add" onClick={() => setEditor(null)}><Icon name="plus" size={14} /> {t("aiP.addCompatible")}</button>
     </div></section>
     <AcpSettingsSection agents={agents} onConnectAgent={onConnectAgent} />
     <section><h3>{t("aiP.behavior")}</h3><div className="aiP-group">

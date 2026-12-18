@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { pluginVendorGroup, splitPluginVendor } from "../pluginVendor";
 import { CatalogCascade, type CatalogChoice } from "./CatalogCascade";
 import { useI18n } from "../i18n";
 import type { PluginBackendKind, PluginCatalogEntry, PluginRole } from "../types";
@@ -60,13 +61,16 @@ function backendLabel(backend: PluginBackendKind, builtinLabel: string): string 
   return backend.toUpperCase();
 }
 
-/** Uses a vendor folder when the scanner path supplies one, otherwise groups by backend. */
+/** AU は表示名の「メーカー: 製品」で、他は scanner が渡すベンダーフォルダで分け、無ければ形式ごとにまとめる。 */
 export function pluginCatalogGroup(
   plugin: PluginCatalogEntry,
   builtinLabel: string,
+  otherLabel = "Other",
 ): string {
   const backend = backendLabel(plugin.backend, builtinLabel);
-  if (plugin.backend === "builtin" || !plugin.bundle_path) return backend;
+  if (plugin.backend === "builtin") return backend;
+  if (plugin.backend === "au") return `${pluginVendorGroup(plugin.name, otherLabel)} · ${backend}`;
+  if (!plugin.bundle_path) return backend;
   const parts = plugin.bundle_path.split(/[\\/]+/).filter(Boolean);
   const parent = parts.length > 1 ? parts[parts.length - 2] : "";
   if (!parent || GENERIC_PLUGIN_FOLDERS.has(parent.toLocaleLowerCase()) || /^[a-z]:$/i.test(parent)) {
@@ -116,6 +120,7 @@ export function PluginCatalogBrowser({
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const builtinLabel = t("plugins.backendBuiltin");
+  const otherLabel = t("fbIcons.vendorOther");
   const filteredBuiltins = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     return builtinEntries.filter(({ plugin, description }) =>
@@ -127,7 +132,7 @@ export function PluginCatalogBrowser({
     const groups = new Map<string, PluginCatalogEntry[]>();
     for (const plugin of filterCatalogPlugins(catalog, query, roles)) {
       if (plugin.backend === "builtin") continue;
-      const group = pluginCatalogGroup(plugin, builtinLabel);
+      const group = pluginCatalogGroup(plugin, builtinLabel, otherLabel);
       const entries = groups.get(group) ?? [];
       entries.push(plugin);
       groups.set(group, entries);
@@ -135,7 +140,7 @@ export function PluginCatalogBrowser({
     return [...groups.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([group, entries]) => [group, entries.sort((left, right) => left.name.localeCompare(right.name))] as const);
-  }, [builtinLabel, catalog, query, roles]);
+  }, [builtinLabel, catalog, otherLabel, query, roles]);
   const hasMatches = filteredBuiltins.length > 0 || groupedExternal.length > 0;
   const browserRef = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<HTMLSpanElement>(null);
@@ -225,7 +230,7 @@ export function PluginCatalogBrowser({
       const available = plugin.available && plugin.enabled;
       const checked = replacement?.id === plugin.id;
       return {
-        key: plugin.id, label: searching ? `${plugin.name} · ${group}` : plugin.name,
+        key: plugin.id, label: searching ? `${plugin.name} · ${group}` : plugin.backend === "au" ? splitPluginVendor(plugin.name).product : plugin.name,
         disabled: disabled || !available, checked,
         title: available ? plugin.name : `${plugin.name} · ${pluginStatus(plugin, t)}`,
         children: available ? [{ key: plugin.id, checked, disabled,

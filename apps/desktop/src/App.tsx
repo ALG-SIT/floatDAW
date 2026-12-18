@@ -461,7 +461,7 @@ function LivePartnerPlan({ plan, t }: {
   return <div className="partner-live-plan" role="group" aria-label={t("partner.planProgress", { complete, total: plan.length })}>
     <div className="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
     <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
-      <span className="partner-plan-mark" aria-hidden="true">{step.status === "done" ? "✓" : step.status === "in_progress" ? "•" : "○"}</span>
+      <span className="partner-plan-mark" aria-hidden="true"><Icon name={step.status === "done" ? "check" : "circle"} size={12} /></span>
       <span>{step.text}</span>
       <small>{t(statusKeys[step.status])}</small>
     </li>)}</ol>

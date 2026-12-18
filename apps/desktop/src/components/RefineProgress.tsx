@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import { refineStageKey, type RefineProgress as RefineProgressState } from "../refineProgress";
+import { Icon } from "./Icon";
 
 /** Finished stage names read as completed work, so the trailing ellipsis is dropped. */
 function trimEllipsis(text: string): string {
@@ -28,7 +29,7 @@ export default function RefineProgress({ progress, onCancel }: { progress: Refin
       <ol className="partner-activity-list" aria-label={t("partner.activityTimeline")}>
         {finished.map((key, index) => (
           <li key={`${key}-${index}`} className="partner-activity-step is-ok">
-            <span className="partner-activity-mark" aria-hidden="true">✓</span>
+            <span className="partner-activity-mark" aria-hidden="true"><Icon name="check" size={12} /></span>
             <span>{trimEllipsis(t(key as MessageKey))}</span>
           </li>
         ))}

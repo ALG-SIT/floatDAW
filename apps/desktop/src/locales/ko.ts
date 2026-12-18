@@ -1125,6 +1125,7 @@ export const ko: Record<MessageKey, string> = {
   "plugins.unavailable": "사용 불가",
   "plugins.roleUnconfirmed": "미확인",
   "plugins.backendBuiltin": "내장",
+  "fbIcons.vendorOther": "기타",
   "plugins.disabledNotice": "비활성화 설정은 다음 프로젝트 시작 시 적용됩니다. 현재 실행 중인 플러그인은 중단되지 않습니다.",
   "plugins.enabled": "활성화됨",
   "plugins.disabled": "비활성화됨",

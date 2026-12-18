@@ -289,7 +289,7 @@ it.each([[true, 60], [true, 110], [false, 110]] as const)("trims left=%s at y=%s
   const { pointer, right, left } = await edgeFixture(false, { period: null, offset: 0, extend_left: 0, max_length: 96000 });
   const x = start ? left + 2 : right;
   await pointer("pointermove", x, y);
-  expect(container.querySelector("[data-clip-edge]")?.textContent).toBe("↔");
+  expect(container.querySelector("[data-clip-edge] svg[data-icon=\"resizeHorizontal\"]")).not.toBeNull();
   await pointer("pointerdown", x, y);
   await pointer("pointermove", x + 20, 60);
   await pointer("pointerup", x + 20, 60);

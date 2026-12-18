@@ -1149,6 +1149,7 @@ export const zhHans: Record<MessageKey, string> = {
   "plugins.unavailable": "不可用",
   "plugins.roleUnconfirmed": "未确认",
   "plugins.backendBuiltin": "内置",
+  "fbIcons.vendorOther": "其他",
   "plugins.disabledNotice": "更改将在下次启动项目时生效。正在运行的插件不会中断。",
   "plugins.enabled": "已启用",
   "plugins.disabled": "已停用",

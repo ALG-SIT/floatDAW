@@ -1114,6 +1114,7 @@ export const tr: Record<MessageKey, string> = {
   "plugins.unavailable": "Kullanılamıyor",
   "plugins.roleUnconfirmed": "Doğrulanmadı",
   "plugins.backendBuiltin": "Yerleşik",
+  "fbIcons.vendorOther": "Diğer",
   "plugins.disabledNotice": "Değişiklikler proje bir sonraki kez başlatıldığında uygulanır. Çalışan eklentiler kesintiye uğramaz.",
   "plugins.enabled": "Etkin",
   "plugins.disabled": "Devre dışı",

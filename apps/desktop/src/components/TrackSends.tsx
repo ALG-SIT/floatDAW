@@ -347,7 +347,7 @@ export function TrackSends(props: TrackSendsProps) {
             aria-label={t("track.addSend")} title={t("track.addSend")} onClick={event => {
               const bounds = event.currentTarget.getBoundingClientRect();
               setMenu({ label: t("track.addSend"), x: bounds.left, y: bounds.bottom });
-            }}>＋</button> : <label className="send-add-picker"><Icon name="plus" /><select
+            }}><Icon name="plus" size={14} /></button> : <label className="send-add-picker"><Icon name="plus" /><select
             disabled={busy}
             className="add-send-select"
             onClick={(e) => e.stopPropagation()}

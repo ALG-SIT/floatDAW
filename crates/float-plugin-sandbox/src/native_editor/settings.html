@@ -18,6 +18,7 @@ button:disabled { opacity:.48 }
 #power[aria-pressed=true] { color:var(--selected); border-color:var(--edge); background:var(--soft) }
 .stack { flex:auto; min-width:0 }
 #settings { width:min(100%,280px); display:flex; align-items:center; justify-content:space-between; gap:10px; padding:0 10px; height:31px; font-size:13px; font-weight:600 }
+#tools button { display:inline-grid; place-items:center }
 #name, #tools, #choices button { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 #tools { font-size:11px; display:flex; gap:4px; margin-top:4px; overflow-x:auto; scrollbar-width:none }
 #panel { position:absolute; inset:80px 0 0; padding:6px 14px 12px 54px; overflow:auto; background:var(--surface) }
@@ -35,10 +36,10 @@ form button[type=submit] { color:var(--accent) }
 <header>
   <button id="power" aria-pressed="false" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6" aria-hidden="true"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg></button>
   <div class="stack">
-    <button id="settings" aria-controls="panel" aria-expanded="false" disabled><span id="name"></span>⌄</button>
-    <div id="tools"><button id="prev" disabled>‹</button><button id="next" disabled>›</button>
+    <button id="settings" aria-controls="panel" aria-expanded="false" disabled><span id="name"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div id="tools"><button id="prev" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button id="next" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
       <!-- Like the generic editor, opaque vendor states cannot use parameter-only tools. -->
-      <button id="compare" disabled></button><button id="copy" disabled></button><button id="paste" disabled></button><button id="undo" disabled>↶</button><button id="redo" disabled>↷</button></div>
+      <button id="compare" disabled></button><button id="copy" disabled></button><button id="paste" disabled></button><button id="undo" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button><button id="redo" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button></div>
   </div>
 </header>
 <section id="panel" hidden>
