@@ -136,12 +136,11 @@ export interface AiRouteSummary {
   plugin_catalog: boolean;
   action_catalog: boolean;
   command_schema: boolean;
-  source: "llm" | "jev" | "fallback";
+  source: "llm" | "fallback";
   plan_required: boolean;
   audio_analysis: boolean;
   draft_only: boolean;
   response_language: string;
-  remember_preference: boolean;
   requires_new_track: boolean;
   requires_new_clip: boolean;
   plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
@@ -281,8 +280,7 @@ import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
-import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
-import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
+import { partnerRun } from "./partnerArtifacts";
 import { HistoryList, historyClock, type HistoryMovePlan } from "./components/HistoryList";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
@@ -5162,10 +5160,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                             {(() => {
                               const run = partnerRun(msg.planArtifacts);
                               return run ? <PartnerRunSummary run={run} history={ui.project?.history ?? []} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
-                            })()}
-                            {(() => {
-                              const candidate = preferenceCandidate(msg.planArtifacts);
-                              return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
                             })()}
                           </div>
                         </>

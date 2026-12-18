@@ -74,7 +74,6 @@ describe("localized Partner router fallback", () => {
     audio_analysis: false,
     draft_only: false,
     response_language: "en",
-    remember_preference: false,
     requires_new_track: false,
     requires_new_clip: false,
     plan_kind: "mix",

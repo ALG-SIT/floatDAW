@@ -68,7 +68,7 @@ test("keeps the one-screen conversation and composer reachable through waiting, 
     };
     let attempt = 0;
     internals.invoke = async (command, args = {}) => {
-      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", jev_enabled: false } };
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture" } };
       if (command === "plugin:event|listen") {
         const event = String(args.event);
         const handler = Number(args.handler);
@@ -550,7 +550,7 @@ test("lists external proposals compactly with no production forms and keeps setu
     (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__ = {};
     window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
       if (command === "list_drafts") return [draft];
-      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: null, model: null, jev_enabled: false } };
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: null, model: null } };
       if (command === "agent_call") throw new Error(`Unexpected agent_call: ${(args as { method: string }).method}`);
       if (command === "edit_draft_plan") {
         (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__.editDraftPlan = args;
@@ -619,7 +619,7 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
     });
     const capture = (window as unknown as { __PARTNER_TEST_CAPTURE__: Record<string, unknown> }).__PARTNER_TEST_CAPTURE__ = {};
     window.__TAURI_INTERNALS__!.invoke = async (command, args = {}) => {
-      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", jev_enabled: false } };
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture" } };
       if (command === "chat_ai") {
         const messages = (args as { messages: Array<{ role: string; content: string }> }).messages;
         const prompt = messages.at(-1)?.content ?? "";

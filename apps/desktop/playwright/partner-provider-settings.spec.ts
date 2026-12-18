@@ -23,7 +23,7 @@ for (const theme of ["light", "dark"] as const) test(`registers named compatible
       }
       if (method === "set_app_settings") { saved = args.settings as AppSettings; return; }
       if (method === "chatgpt_plan_status") return { signedIn: false, planAllowed: false, email: null };
-      if (method === "ai_secret_source" || method === "jev_secret_source") return "missing";
+      if (method === "ai_secret_source") return "missing";
       if (method === "list_ai_models") {
         if (typeof args.provider === "object" && args.provider !== null) {
           const anth = "anthropic_compatible" in args.provider;

@@ -8,7 +8,7 @@ import { Icon } from "./Icon";
 type ActivityName =
   | "InspectProject" | "ReadNotes" | "FindSound" | "MeasureMix" | "WriteMusic" | "AdjustMix"
   | "ChooseInstrument" | "AddEffect" | "AdjustEffect" | "FindTools" | "ReadGuide" | "ReviewFindings"
-  | "PrepareEdit" | "SavePreference" | "Planning" | "Working";
+  | "PrepareEdit" | "Planning" | "Working";
 
 const TOOL_NAMES: Record<string, ActivityName> = {
   project_summary: "InspectProject",
@@ -26,7 +26,6 @@ const TOOL_NAMES: Record<string, ActivityName> = {
   read_skill: "ReadGuide",
   read_observation: "ReviewFindings",
   edit_commands: "PrepareEdit",
-  remember_preference: "SavePreference",
   update_plan: "Planning",
 };
 
