@@ -13,6 +13,9 @@ import { meterGroupStartsAt, meterPosition, nearestBarTick, sampleToBeatTick } f
 import { useI18n } from "./i18n";
 import { registerEditorZoom } from "./editorZoom";
 import { midiNoteMagicId, useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
+import { useCommitHolds } from "./commitHold";
+import { eventEdits, noteEdits } from "./commitPredictors";
+import { drawnNoteLength, updateDrawPress, type DrawPress } from "./noteDrawGesture";
 
 // Constants
 export const TICKS_PER_QUARTER = 960_000;
@@ -369,7 +372,8 @@ const PianoRollBody = memo(function PianoRollBody({
   const multiRegion = (regions?.length ?? 0) > 1;
   const [activeRegionId, setActiveRegionId] = useState(selectedClip.clip_id);
   const activeRegion = multiRegion ? regions?.find(region => region.clip.clip_id === activeRegionId) : undefined;
-  const clip = activeRegion?.clip ?? selectedClip;
+  // 確定直後にpropsが届くまでは、確定後のノート・イベントを重ねて編集前の形を見せない。
+  const { view: clip, hold: holdClip } = useCommitHolds(activeRegion?.clip ?? selectedClip);
   const activePitchBendRange = activeRegion?.pitchBendRange ?? pitchBendRange;
   const auditionNote = (note: number, velocity?: number) => multiRegion
     ? onAudition(note, velocity, clip.clip_id) : onAudition(note, velocity);
@@ -451,6 +455,7 @@ const PianoRollBody = memo(function PianoRollBody({
   const [dragCurrentTick, setDragCurrentTick] = useState(0);
   const [dragCurrentKey, setDragCurrentKey] = useState(0);
   const [draggedNotes, setDraggedNotes] = useState<MidiNote[] | null>(null);
+  const drawPressRef = useRef<DrawPress | null>(null);
 
   // Velocity lane drag state
   const [velocityDragVal, setVelocityDragVal] = useState<number | null>(null);
@@ -1115,6 +1120,7 @@ const PianoRollBody = memo(function PianoRollBody({
         setSelectedEventIndices([]);
         setEditMode("idle");
         setDraggedNotes(null);
+        drawPressRef.current = null;
       }
     },
     [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, localStartTick, noteAtEditorPosition, busy, editMode, midiContent, notes, snapMode, onApplyBatch, applyNoteAction, setSelectedNotes, selectionMenuAnchor]
@@ -1247,7 +1253,10 @@ const PianoRollBody = memo(function PianoRollBody({
           setEditMode("draw");
           setDragStartTick(note.start);
           setDragStartKey(note.key);
-          setDraggedNotes([{ ...note, start: note.start + localStartTick }]);
+          // 押下では何も出さない。閾値を超えるまではクリック（前回の長さで置く）。
+          drawPressRef.current = {
+            clientX: e.clientX, note: { ...note, start: note.start + localStartTick }, startTick: note.start, dragging: false,
+          };
           setSelectedEventIndices([]);
         }
       } else if (e.detail === 1) {
@@ -1309,11 +1318,11 @@ const PianoRollBody = memo(function PianoRollBody({
     const useSnap = !e.altKey;
     const snTick = snapLocalTick(tick, useSnap);
 
-    if (editMode === "draw" && draggedNotes?.length) {
-      const start = dragStartTick;
-      const end = Math.max(start + MIN_NOTE_LEN, snTick);
-      const len = Math.min(clipLen - start, end - start);
-      setDraggedNotes([{ ...draggedNotes[0], len: Math.max(Math.min(MIN_NOTE_LEN, clipLen - start), len) }]);
+    if (editMode === "draw" && drawPressRef.current) {
+      const press = drawPressRef.current;
+      if (updateDrawPress(press, e.clientX)) {
+        setDraggedNotes([{ ...press.note, len: drawnNoteLength(press.startTick, snTick, clipLen, MIN_NOTE_LEN) }]);
+      }
     } else if (editMode === "move" && selectedNotes.length > 0) {
       const requestedDelta = snTick - dragStartTick;
       const earliestStart = Math.min(...selectedNotes.map((note) => note.start - localStartTick));
@@ -1382,6 +1391,7 @@ const PianoRollBody = memo(function PianoRollBody({
 
   const handleGridMouseUp = (e: MouseEvent<HTMLDivElement>) => {
     if (busy || !midiContent) {
+      drawPressRef.current = null;
       setEditMode("idle");
       setDraggedNotes(null);
       setRubberbandStart(null);
@@ -1389,12 +1399,14 @@ const PianoRollBody = memo(function PianoRollBody({
       return;
     }
 
-    if (editMode === "draw" && draggedNotes?.length) {
-      const note = draggedNotes[0];
-      onApplyBatch({
+    const drawPress = drawPressRef.current;
+    drawPressRef.current = null;
+    if (editMode === "draw" && drawPress) {
+      const note = drawPress.dragging && draggedNotes?.length ? draggedNotes[0] : drawPress.note;
+      void holdClip(noteEdits(clip.clip_id, [{ to: note }]), () => onApplyBatch({
         label: t("cmd.addMidiNote"),
         commands: [{ kind: "add_notes", payload: { clip: clip.clip_id, notes: [note] } }],
-      });
+      }));
       setLastNoteLen(note.len);
       setSelectedNotes([note]);
       auditionNote(note.key, note.velocity);
@@ -1445,7 +1457,8 @@ const PianoRollBody = memo(function PianoRollBody({
       }
 
       if (commands.length > 0) {
-        onApplyBatch({ label: t("cmd.moveMidiNotes"), commands });
+        void holdClip(noteEdits(clip.clip_id, movePairs.map(({ orig, moved }) => ({ from: orig, to: moved }))),
+          () => onApplyBatch({ label: t("cmd.moveMidiNotes"), commands }));
         setSelectedNotes(draggedNotes);
         draggedNotes.forEach((note, index) => { if (note.key !== selectedNotes[index]?.key) auditionNote(note.key, note.velocity); });
       }
@@ -1460,10 +1473,8 @@ const PianoRollBody = memo(function PianoRollBody({
         },
       }));
 
-      onApplyBatch({
-        label: t("cmd.resizeMidiNotes"),
-        commands,
-      });
+      void holdClip(noteEdits(clip.clip_id, selectedNotes.map((orig, idx) => ({ from: orig, to: draggedNotes[idx] }))),
+        () => onApplyBatch({ label: t("cmd.resizeMidiNotes"), commands }));
 
       // Update last note len for future draws
       if (draggedNotes.length > 0) {
@@ -1507,7 +1518,7 @@ const PianoRollBody = memo(function PianoRollBody({
       const velocityAfterDrag = (note: MidiNote) => Math.max(1, Math.min(127,
         (velocityDragBaseRef.current?.values.get(JSON.stringify(note)) ?? note.velocity) + velocityDragVal - velocityDragPeak));
       const selectedAtCommit = [...selectedNotes];
-      const selectionEpoch = selectionCommitEpochRef.current;
+      const selectedAfter = selectedAtCommit.map((note) => ({ ...note, velocity: velocityAfterDrag(note) }));
       const batch = {
         label: t("cmd.setMidiVelocity"),
         commands: selectedAtCommit.map((note) => ({
@@ -1519,14 +1530,15 @@ const PianoRollBody = memo(function PianoRollBody({
             },
           })),
       } satisfies Batch;
-      try {
-        void Promise.resolve(onApplyBatch(batch)).then((applied) => {
-          if (applied === false || selectionCommitEpochRef.current !== selectionEpoch) return;
-          setSelectedNotes(selectedAtCommit.map((note) => ({ ...note, velocity: velocityAfterDrag(note) })));
-        }).catch(() => undefined);
-      } catch {
-        // Keep the committed note values visible when the batch cannot be submitted.
-      }
+      // 離した直後からpropsが届くまで、確定後のベロシティを重ねて表示する。
+      const edits = selectedAtCommit.map((note) => ({ from: note, to: { ...note, velocity: velocityAfterDrag(note) } }));
+      // 重ねた表示では確定後の値でノートが並ぶため、選択も先に確定後の値へ追従させ、失敗したら戻す。
+      setSelectedNotes(selectedAfter);
+      const selectionEpoch = selectionCommitEpochRef.current;
+      void holdClip(noteEdits(clip.clip_id, edits), () => onApplyBatch(batch)).then((applied) => {
+        if (applied || selectionCommitEpochRef.current !== selectionEpoch) return;
+        setSelectedNotes(selectedAtCommit);
+      });
     }
     velocityDragBaseRef.current = null;
     setEditMode("idle");
@@ -1640,20 +1652,15 @@ const PianoRollBody = memo(function PianoRollBody({
             expected: { ...origEvent, at: origEvent.at + deltaTicks, kind: expectedKind },
           };
           pendingEventSelectionCommitRef.current = pending;
-          try {
-            void Promise.resolve(onApplyBatch({
-              label: t("cmd.editMidiEvent"),
-              commands,
-            })).then((applied) => {
-              if (applied === false && pendingEventSelectionCommitRef.current === pending) {
-                pendingEventSelectionCommitRef.current = null;
-              }
-            }).catch(() => {
-              if (pendingEventSelectionCommitRef.current === pending) pendingEventSelectionCommitRef.current = null;
-            });
-          } catch {
-            pendingEventSelectionCommitRef.current = null;
-          }
+          // 離した直後からpropsが届くまで、確定後のイベントを重ねて表示する。
+          void holdClip(eventEdits(clip.clip_id, [{ from: origEvent, to: pending.expected }]), () => onApplyBatch({
+            label: t("cmd.editMidiEvent"),
+            commands,
+          })).then((applied) => {
+            if (!applied && pendingEventSelectionCommitRef.current === pending) {
+              pendingEventSelectionCommitRef.current = null;
+            }
+          });
         }
       }
     }
