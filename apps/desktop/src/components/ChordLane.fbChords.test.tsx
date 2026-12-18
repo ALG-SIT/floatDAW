@@ -187,6 +187,18 @@ describe("ChordLane: 確定後の保持・コピペ・MIDIへドラッグ", () =
     expect(document.querySelector(".chord-drop-preview")).toBeNull();
   });
 
+  it("真下へだけドラッグしても、同じ開始位置でMIDIリージョンを作る", async () => {
+    const { handlers } = await renderLane({ trackAt: () => midiTrack });
+    const block = blocks()[0];
+    await act(async () => pointer("pointerdown", block, 50));
+    await act(async () => pointer("pointermove", block, 50, 220));
+    expect(document.querySelector(".chord-drop-preview")).not.toBeNull();
+    await act(async () => pointer("pointerup", block, 50, 220));
+    expect(handlers.onChordToMidi).toHaveBeenCalledTimes(1);
+    expect(handlers.onChordToMidi.mock.calls[0][0]).toMatchObject({ id: "c", start: 0, length: BAR });
+    expect(handlers.onUpsertChord).not.toHaveBeenCalled();
+  });
+
   it("MIDI以外のトラックや何もない場所では何もしない", async () => {
     const audio = { ...midiTrack, kind: "audio" };
     for (const target of [audio, null]) {

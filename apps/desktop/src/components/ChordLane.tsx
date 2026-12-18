@@ -74,6 +74,7 @@ type Drag = {
   mode: "move" | "resize";
   pointerId: number;
   originX: number;
+  originY: number;
   original: ChordEvent;
   preview: ChordEvent;
   moved: boolean;
@@ -187,7 +188,7 @@ export function ChordLane(props: ChordLaneProps) {
     const mode = rect.right - event.clientX <= EDGE_PX ? "resize" : "move";
     event.currentTarget.setPointerCapture(event.pointerId);
     setDrag({
-      id: chord.id, mode, pointerId: event.pointerId, originX: event.clientX, original: chord, preview: chord, moved: false,
+      id: chord.id, mode, pointerId: event.pointerId, originX: event.clientX, originY: event.clientY, original: chord, preview: chord, moved: false,
       away: false, dropTrack: null, blockLeft: rect.left, blockWidth: rect.width, grabX: event.clientX - rect.left,
     });
   };
@@ -195,7 +196,8 @@ export function ChordLane(props: ChordLaneProps) {
   const onChordPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!drag || drag.pointerId !== event.pointerId) return;
     const deltaTicks = xToTick(localX(event.clientX)) - xToTick(localX(drag.originX));
-    const moved = drag.moved || Math.abs(event.clientX - drag.originX) > 3;
+    // 縦だけの移動でも、レーンの外（MIDIトラック）へ置く操作を始められるようにする。
+    const moved = drag.moved || Math.abs(event.clientX - drag.originX) > 3 || (drag.mode === "move" && Math.abs(event.clientY - drag.originY) > 3);
     if (!moved) return;
     if (drag.mode === "move") {
       const start = Math.max(0, snapTick(drag.original.start + deltaTicks));
