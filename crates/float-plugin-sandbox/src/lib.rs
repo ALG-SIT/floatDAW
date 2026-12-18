@@ -10311,24 +10311,11 @@ pub fn run_vst3_audio_child_with_options(
                         .unwrap_or_else(|| "error not_supported".to_owned())
                 }
                 #[cfg(any(target_os = "macos", windows))]
-                "editor_bar_poll" => active_editor
-                    .as_ref()
-                    .filter(|_| editor_visible)
-                    .and_then(native_editor::NativeEditor::poll_bar)
-                    .and_then(|request| serde_json::to_string(&request).ok())
-                    .unwrap_or_else(|| "idle".to_owned()),
-                #[cfg(any(target_os = "macos", windows))]
-                "editor_bar_sync" => {
-                    if editor_visible
-                        && let Some(editor) = &active_editor
-                        && let Ok(projection) = serde_json::from_str(arg)
-                        && editor.sync_bar(&projection, false).is_ok()
-                    {
-                        "ok".to_owned()
-                    } else {
-                        "error no_editor".to_owned()
-                    }
-                }
+                "editor_bar_poll" | "editor_bar_sync" => native_editor::NativeEditor::bar_command(
+                    active_editor.as_ref().filter(|_| editor_visible),
+                    action,
+                    arg,
+                ),
                 "editor_open" | "editor_open_bar" => {
                     let settings = (action == "editor_open_bar")
                         .then(|| serde_json::from_str::<(String, EditorBar)>(arg).ok())
@@ -11275,13 +11262,11 @@ pub fn run_au_audio_child_with_options(
             break;
         }
         #[cfg(target_os = "macos")]
-        if active_editor.is_some() {
+        if let Some(editor) = &active_editor {
             native_editor::NativeEditor::pump_events();
+            editor.layout_bar();
             publish_native_transport_toggles(&observer);
-            if active_editor
-                .as_ref()
-                .is_some_and(|editor| editor.status().is_none())
-            {
+            if editor.status().is_none() {
                 active_editor = None;
                 let _ = worker_tx.try_send(PluginWorkerCommand::WindowClosed);
             }
@@ -11364,21 +11349,31 @@ pub fn run_au_audio_child_with_options(
                         .map(|(width, height)| format!("ok {width} {height}"))
                         .unwrap_or_else(|| "error not_supported".to_owned())
                 }
-                "editor_open" => {
+                #[cfg(target_os = "macos")]
+                "editor_bar_poll" | "editor_bar_sync" => {
+                    native_editor::NativeEditor::bar_command(active_editor.as_ref(), action, arg)
+                }
+                "editor_open" | "editor_open_bar" => {
                     #[cfg(target_os = "macos")]
                     {
-                        if active_view.is_none() {
-                            active_view = editor_host.create_view();
-                        }
-                        if active_editor.is_some() {
+                        let settings = (action == "editor_open_bar")
+                            .then(|| serde_json::from_str::<(String, EditorBar)>(arg).ok())
+                            .flatten();
+                        if action == "editor_open_bar" && settings.is_none() {
+                            "error invalid_settings".to_owned()
+                        } else if active_editor.is_some() {
                             "error already_open".to_owned()
-                        } else if let Some(view) = active_view.as_ref() {
+                        } else if let Some(view) = {
+                            if active_view.is_none() {
+                                active_view = editor_host.create_view();
+                            }
+                            active_view.as_ref()
+                        } {
                             let (width, height) = view.size().unwrap_or((view_width, view_height));
-                            match native_editor::NativeEditor::open(
-                                view.as_native_view(),
-                                width,
-                                height,
-                                arg,
+                            let title = settings.as_ref().map_or(arg, |(title, _)| title.as_str());
+                            let bar = settings.as_ref().map(|(_, bar)| bar);
+                            match native_editor::NativeEditor::open_au(
+                                view, width, height, title, bar,
                             ) {
                                 Ok(editor) => {
                                     active_editor = Some(editor);
