@@ -333,6 +333,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [peakVersion, setPeakVersion] = useState(0);
   const [peakError, setPeakError] = useState<string | null>(null);
   const [surfaceVersion, setSurfaceVersion] = useState(0);
+  // 最新の描画関数。ResizeObserver から同一フレームで同期描画するために保持する。
+  const paintTimelineRef = useRef<(() => void) | null>(null);
   const [viewportContentHeight, setViewportContentHeight] = useState(0);
   // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
   const [themeVersion, setThemeVersion] = useState(0);
@@ -458,9 +460,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     const canvas = glRef.current;
     if (!canvas || typeof ResizeObserver === "undefined") return;
-    // Let the frame renderer resize and draw together. Resizing a canvas here
-    // clears its bitmap before the scheduled draw effect can run.
-    const observer = new ResizeObserver(() => setSurfaceVersion((version) => version + 1));
+    // Resize and draw together, synchronously: ResizeObserver runs after layout
+    // and before paint in the same frame, so the bitmap is never shown stretched.
+    // Deferring to the next rAF left one frame of the old picture scaled to the
+    // new CSS size (MIDI dock / side panel toggles flickered).
+    const observer = new ResizeObserver(() => {
+      paintTimelineRef.current?.();
+      setSurfaceVersion((version) => version + 1);
+    });
     observer.observe(canvas);
     return () => observer.disconnect();
   }, []);
@@ -690,10 +697,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   ) ?? [], [magicCommit, previewTracks]);
   const magicTrackArrival = useMagicArrival(magicCommit, revision, null, magicTrackIds, "track");
 
-  useEffect(() => {
-    return scheduleRaf(() => {
+  const paintTimeline = useCallback(() => {
       const vp = buildViewport();
-      if (!vp) return;
+      if (!vp || !glRef.current || !overlayRef.current) return;
       if (glRef.current!.width !== vp.widthPx || glRef.current!.height !== vp.heightPx
         || overlayRef.current!.width !== vp.widthPx || overlayRef.current!.height !== vp.heightPx) {
         rendererRef.current?.resize(vp.widthPx, vp.heightPx);
@@ -718,8 +724,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         groupPreviews,
       );
       loadVisiblePeaks(vp);
-    });
-  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, peakVersion, surfaceVersion, themeVersion, props.trackColors, groupPreviews]);
+  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, trackLayouts, props.trackColors, groupPreviews]);
+  useLayoutEffect(() => {
+    paintTimelineRef.current = paintTimeline;
+    return () => { paintTimelineRef.current = null; };
+  }, [paintTimeline]);
+
+  useEffect(() => {
+    return scheduleRaf(paintTimeline);
+  }, [paintTimeline, peakVersion, surfaceVersion, themeVersion]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
