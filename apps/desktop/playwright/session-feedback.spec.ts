@@ -10,6 +10,8 @@ async function deferOperation(page: Page, deferredCommand: "save_project" | "exp
   await page.addInitScript((deferredCommand: "save_project" | "export_audio") => {
     const original = window.__TAURI_INTERNALS__!.invoke;
     window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      // 書き出し先は手入力ではなくOSの保存ダイアログで選ぶ。
+      if (command === "plugin:dialog|save") return "/tmp/fixture-output.wav";
       if (command === deferredCommand) {
         await new Promise<void>(resolve => window.addEventListener("finish-operation", () => resolve(), { once: true }));
         if (command === "export_audio") throw new Error("Cannot write test output");
@@ -39,7 +41,8 @@ for (const height of [720, 640]) {
     await page.goto("/");
     await page.getByRole("button", { name: /^Empty project/ }).click();
     await runNativeMenuCommand(page, "transport.export");
-    await page.getByPlaceholder("/path/to/output.wav").fill("/tmp/fixture-output.wav");
+    await page.getByRole("button", { name: "Browse...", exact: true }).click();
+    await expect(page.locator("#export-output-path")).toHaveValue("/tmp/fixture-output.wav");
     const start = page.getByRole("button", { name: "Start Export", exact: true });
     const position = await start.boundingBox();
     await page.screenshot({ path: `../../artifacts/ux-session/export-ready-${height}.png` });

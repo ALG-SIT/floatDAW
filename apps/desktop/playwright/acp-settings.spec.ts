@@ -70,7 +70,8 @@ for (const theme of ["light", "dark"] as const) test(`checks ACP usage and stage
   expect(new Set(geometry.map(row => row.lead)).size).toBe(1);
   expect(geometry.every(row => row.height === 51 && row.overflow === 0)).toBe(true);
   const width = (await section.boundingBox())?.width;
-  expect(width).toBe(786);
+  // 設定画面は全タブ900px固定（本文の幅は636px）。
+  expect(width).toBe(636);
   const refresh = section.getByRole("button", { name: "Refresh quota" });
   const initialRefreshes = (await actions()).filter(x => x.action === "usage_refresh").length;
   await refresh.click();

@@ -351,7 +351,10 @@ test("a deferred vendor state capture remains visible after saving", async ({ pa
   await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
   await expect(page.locator('.status-save [role="status"]')).toHaveAttribute("title", "Stop and save to capture plug-in state");
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
+  // 保存後は「曲は保存済み」と「プラグイン設定は停止後」の二段に分かれる。
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Song saved");
+  await expect(page.locator(".status-save-deferred")).toHaveText("Plug-in settings save after stop");
+  await expect(page.locator(".status-save-deferred")).toHaveAttribute("title", "Stop and save to capture plug-in state");
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
 });
 
