@@ -130,7 +130,7 @@ test("settings search finds rows by description and opens their page", async ({ 
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(dialog.getByRole("tab", { name: "ACP", exact: true })).toHaveCount(0);
   const search = dialog.getByRole("searchbox", { name: "Search settings" });
-  await search.fill("Undo");
+  await search.fill("explanations");
   await expect(search).toHaveCSS("border-top-width", "0px");
   await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(search).toHaveCSS("outline-style", "none");

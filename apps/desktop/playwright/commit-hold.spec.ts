@@ -101,7 +101,8 @@ test("トラック名の変更を確定してから反映まで、旧名が1フ�
   await title.dblclick();
   const input = page.locator(".track-header").first().getByRole("textbox");
   await input.fill("Piano");
-  await startSampling(page, ".track-header strong", "node.textContent");
+  // 入力中は見出しが入力欄に替わるので、ほかのトラックの見出しを拾わないよう対象トラックに絞る。
+  await startSampling(page, '.track-header[data-track-id="keys"] strong', "node.textContent");
   await input.press("Enter");
   await page.waitForTimeout(LATENCY_MS * 6);
   const samples = await stopSampling(page);

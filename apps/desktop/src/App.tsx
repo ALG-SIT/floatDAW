@@ -5090,7 +5090,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="draw" size={14} /></button>
             <details className="acp-account-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
               <summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
-              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled ? " ✓" : ""}</button></div>
+              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button></div>
             </details>
           </div>
           {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} connectionRevision={providerConnectionRevision} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}

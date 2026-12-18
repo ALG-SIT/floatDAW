@@ -310,7 +310,9 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
   const containerBox = (await strips.boundingBox())!;
   expect((await firstStrip.locator(".strip-header").boundingBox())!.y).toBeCloseTo(containerBox.y, 0);
   expect(travelBox.y).toBeGreaterThanOrEqual(containerBox.y);
-  const x = travelBox.x + travelBox.width / 2;
+  // 目盛りの上は操作領域ではないので、レールとつまみの列（つまみの中心x）を押す。
+  const thumbBox = (await travel.locator("span").boundingBox())!;
+  const x = thumbBox.x + thumbBox.width / 2;
   for (const bound of ["max", "min"]) {
     // A 280px dock has only 200px below its sticky header. Scroll to each end.
     if (bound === "min") await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -393,7 +395,8 @@ test("Inspector keeps identity above the inserts and separates the fader from it
     [idleTravel.y + idleTravel.height + 10, "-90"],
     [unityTick.y + unityTick.height / 2, "0"],
   ] as const) {
-    const x = idleTravel.x + idleTravel.width / 2;
+    const thumbBox = (await slider.locator("span").boundingBox())!;
+    const x = thumbBox.x + thumbBox.width / 2;
     await page.mouse.move(x, idleTravel.y + idleTravel.height / 2);
     await page.mouse.down();
     await page.mouse.move(x, y, { steps: 3 });
@@ -623,7 +626,8 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
       const before = await travel.getAttribute("aria-valuenow");
       await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
       const box = (await travel.boundingBox())!;
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height - 2);
+      const thumbBox = (await travel.locator("span").boundingBox())!;
+      await page.mouse.move(thumbBox.x + thumbBox.width / 2, box.y + box.height - 2);
       await page.mouse.down();
       await expect.poll(() => travel.getAttribute("aria-valuenow")).not.toBe(before);
       await page.mouse.up();

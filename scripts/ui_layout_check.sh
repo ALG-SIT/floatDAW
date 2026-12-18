@@ -5,8 +5,8 @@
 # Phase 0084 fixed the track header's vertical overflow and phase 0085 still shipped a
 # horizontal one: `repeat(6, max-content)` sized the control row's tracks to 196.3px
 # inside a 183px box, so the record-arm button and the input select painted over the
-# region layer. Phase 0087 checks rack-device effect cards in the device chain as well
-# (now the inspector's Inserts tab).
+# region layer. The phase 0087 rack-device check was retired with the inspector's
+# Inserts tab (ADR-0137); built-in device cards are no longer drawn in the inspector.
 # This script measures the real thing in Chromium via `floatui eval`.
 set -euo pipefail
 
@@ -214,164 +214,13 @@ floatui eval '(async () => {
   }
 })()' >/dev/null
 
-# 3. Insert eq and reverb into selected track
-FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
-  "{\"batch\":{\"label\":\"insert eq\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"11111111-1111-1111-1111-111111111111\",\"plugin_id\":\"builtin:float.eq\",\"at\":0}}]}}" >/dev/null
-FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
-  "{\"batch\":{\"label\":\"insert reverb\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"22222222-2222-2222-2222-222222222222\",\"plugin_id\":\"builtin:float.reverb\",\"at\":1}}]}}" >/dev/null
-# The drum kit renders a pad grid rather than a slider column, so it is the one
-# card whose contents are laid out by the device itself: check it here too.
-FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
-  "{\"batch\":{\"label\":\"insert drums\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"33333333-3333-3333-3333-333333333333\",\"plugin_id\":\"builtin:float.drums\",\"at\":2}}]}}" >/dev/null
-
-# 4. Open the device chain, which lives in the inspector's Inserts tab
-floatui eval '(async () => {
-  const tab = document.querySelector(".ci-tabs [role=\"tab\"][id$=\"-inserts\"]");
-  if (!tab) throw new Error("Inspector Inserts tab not found");
-  tab.click();
-  const deadline = Date.now() + 5000;
-  while (document.querySelectorAll(".rack-device").length < 3) {
-    if (Date.now() >= deadline) {
-      const cards = Array.from(document.querySelectorAll(".rack-device"), el => el.getAttribute("aria-label"));
-      throw new Error("Inserts tab did not show the inserted devices: " + JSON.stringify(cards));
-    }
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-})()' >/dev/null
-
-# 5. Measure rack-device layout in Device Chain
-# - Strictly asserts no horizontal overflow (width 190 containment)
-# - Validates intentional vertical scrolling without arbitrary hidden truncation
-# - Proves all effect parameter sliders are accessible and fit inside visible clip when scrolled
-REPORT_DEVICE=$(floatui eval '(() => {
-  const rackDevices = document.querySelectorAll(".rack-device");
-  const bad = [];
-  if (rackDevices.length === 0) {
-    bad.push({ panel: "rack-device", why: "expected rack-device elements for inserted effects, found 0" });
-  }
-
-  const sliderAudit = [];
-
-  for (const box of rackDevices) {
-    const b = box.getBoundingClientRect();
-    const style = getComputedStyle(box);
-    const isScrollableY = style.overflowY === "auto" || style.overflowY === "scroll";
-
-    // 1. Strict horizontal containment
-    if (box.scrollWidth > box.clientWidth) {
-      bad.push({
-        panel: "rack-device",
-        why: "scrollWidth " + box.scrollWidth + " > clientWidth " + box.clientWidth + " (horizontal overflow)",
-      });
-    }
-
-    // 2. Vertical overflow without scroll container is forbidden
-    if (box.scrollHeight > box.clientHeight && !isScrollableY) {
-      bad.push({
-        panel: "rack-device",
-        why: "scrollHeight " + box.scrollHeight + " > clientHeight " + box.clientHeight + " without scrollable overflow-y",
-      });
-    }
-
-    // 3. For every child element, check horizontal bounds at initial scroll
-    for (const el of box.querySelectorAll("*")) {
-      if (getComputedStyle(el).position === "absolute") continue;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) continue;
-      const horizontalOver = r.right - b.right;
-      if (horizontalOver > 0.5) {
-        bad.push({
-          panel: "rack-device",
-          el: (el.className || el.tagName).toString().slice(0, 32),
-          horizontalOver: +horizontalOver.toFixed(1),
-        });
-      }
-      if (!isScrollableY) {
-        const verticalOver = r.bottom - b.bottom;
-        if (verticalOver > 0.5) {
-          bad.push({
-            panel: "rack-device",
-            el: (el.className || el.tagName).toString().slice(0, 32),
-            verticalOver: +verticalOver.toFixed(1),
-          });
-        }
-      }
-    }
-
-    // 4. Verify accessibility of ALL sliders: prove that every parameter can be scrolled into view and operated
-    const sliders = box.querySelectorAll("input[type=\"range\"]");
-    const deviceTitle = box.querySelector("strong")?.textContent || "device";
-    let accessibleSliders = 0;
-
-    for (const slider of sliders) {
-      slider.scrollIntoView({ block: "nearest" });
-      const sr = slider.getBoundingClientRect();
-      const fitsHorizontally = sr.left >= b.left - 1.0 && sr.right <= b.right + 1.0;
-      const fitsVertically = sr.top >= b.top - 1.0 && sr.bottom <= b.bottom + 1.0;
-      if (fitsHorizontally && fitsVertically) {
-        accessibleSliders++;
-      } else {
-        bad.push({
-          panel: "rack-device",
-          device: deviceTitle,
-          why: "slider cannot be fully scrolled into visible clip",
-          fitsHorizontally,
-          fitsVertically,
-        });
-      }
-    }
-
-    sliderAudit.push({
-      device: deviceTitle,
-      totalSliders: sliders.length,
-      accessibleSliders,
-      isScrollableY,
-      scrollInfo: { clientHeight: box.clientHeight, scrollHeight: box.scrollHeight },
-    });
-
-    // Reset scroll position to top
-    box.scrollTop = 0;
-  }
-
-  return {
-    view: "device-chain",
-    rackCount: rackDevices.length,
-    sliderAudit,
-    violations: bad.slice(0, 12),
-    count: bad.length,
-  };
-})()')
-
-echo "Device chain check: $REPORT_DEVICE"
-floatui screenshot "$WORK_DIR/layout-device.png" >/dev/null
 floatui screenshot "$WORK_DIR/layout.png" >/dev/null
-
-# Scroll to bottom and take another screenshot to prove end sliders are accessible
-floatui eval '(() => {
-  for (const box of document.querySelectorAll(".rack-device")) {
-    box.scrollTop = box.scrollHeight - box.clientHeight;
-  }
-})()' >/dev/null
-sleep 0.1
-floatui screenshot "$WORK_DIR/layout-device-scrolled.png" >/dev/null
-
-# Reset scroll back to top
-floatui eval '(() => {
-  for (const box of document.querySelectorAll(".rack-device")) {
-    box.scrollTop = 0;
-  }
-})()' >/dev/null
-
 COUNT_MIXER=$(sed -n 's/.*"count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' <<<"$REPORT_MIXER" | head -n 1)
 [[ -n "$COUNT_MIXER" ]] || fail "mixer layout probe returned no count: $REPORT_MIXER"
 [[ "$COUNT_MIXER" == 0 ]] || fail "$COUNT_MIXER element(s) paint outside their panel in mixer view"
-
-COUNT_DEVICE=$(sed -n 's/.*"count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' <<<"$REPORT_DEVICE" | head -n 1)
-[[ -n "$COUNT_DEVICE" ]] || fail "device layout probe returned no count: $REPORT_DEVICE"
-[[ "$COUNT_DEVICE" == 0 ]] || fail "$COUNT_DEVICE element(s) paint outside their panel in device chain view"
 
 SNAPSHOT=$(floatui snapshot)
 ERRORS=$(sed -n 's/.*"errors"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' <<<"$SNAPSHOT" | head -n 1)
 [[ -z "${ERRORS// /}" ]] || fail "snapshot reported UI errors: $ERRORS"
 
-echo "ui layout check passed: no element paints outside track-header / channel-strip / ci-panel / rack-device"
+echo "ui layout check passed: no element paints outside track-header / channel-strip / ci-panel"
