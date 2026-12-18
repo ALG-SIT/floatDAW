@@ -356,6 +356,44 @@ fn return_solo_silences_group_buses_unless_a_member_is_soloed() {
 }
 
 #[test]
+fn return_solo_keeps_group_sends_alive() {
+    // グループ G（M1, M2）自身が R1 へセンドする。メンバーのセンドはない。
+    let (base, media) = rig(
+        vec![source(M1), source(M2), bus(G), bus(R1)],
+        vec![send(G, R1, false)],
+        vec![TrackOutputGroup {
+            bus: tid(G),
+            members: vec![tid(M1), tid(M2)],
+            collapsed: false,
+        }],
+    );
+    assert_level(&base, &media, &base, 20.0, "Soloなし: G(10) + R1(10)");
+    // R1 だけ: G のマスター出力は止まるが、G のセンドは R1 へ M1+M2 を届ける。
+    assert_level(
+        &soloed(&base, &[R1]),
+        &media,
+        &base,
+        10.0,
+        "R1だけSolo: Gのセンド成分(M1+M2)だけ",
+    );
+    // M1 + R1: G は M1 だけを受けて鳴り、そのセンドも M1 だけ。
+    assert_level(
+        &soloed(&base, &[M1, R1]),
+        &media,
+        &base,
+        2.0 + 2.0,
+        "M1 + R1: M2 は G へ届かない",
+    );
+    let solo_r1 = soloed(&base, &[R1]);
+    for id in [M1, M2, G] {
+        assert!(
+            track_reaches_output(&solo_r1, solo_r1.track(tid(id)).unwrap()),
+            "{id} は G のセンド経由で R1 に届く"
+        );
+    }
+}
+
+#[test]
 fn master_mute_still_silences_everything() {
     let (base, media) = returns_rig();
     let master = Track::new(tid(MASTER), TrackKind::Master, "master");

@@ -461,15 +461,22 @@ pub fn track_reaches_output_target(
         };
         let direct = output_enabled(source);
         let post_send = post_send_enabled(source);
-        if direct {
-            if master_sum_target == Some(id) {
-                return true;
-            }
-            if let Some(bus) = plan.group_bus_of(id) {
+        let group_bus = plan.group_bus_of(id);
+        // 描画側と同じ規則: マスター出力を止められたグループバスには、
+        // リターンSoloの間もメンバーが届く（グループのセンドだけが鳴る）。
+        let feeds_silenced_group = post_send
+            && group_bus
+                .and_then(|bus| project.track(bus))
+                .is_some_and(|bus| !plan.output_audible(bus));
+        if direct && master_sum_target == Some(id) {
+            return true;
+        }
+        if let Some(bus) = group_bus {
+            if direct || feeds_silenced_group {
                 pending.push(bus);
-            } else if master_sum_target.is_none_or(|target| target == id) {
-                return true;
             }
+        } else if direct && master_sum_target.is_none_or(|target| target == id) {
+            return true;
         }
         for send in project.mixer().sends() {
             if send.source != id
@@ -8909,10 +8916,14 @@ impl CompiledGraph {
                 if send.enabled && send.destination == track_index {
                     // グループの暗黙経路は直接出力そのもの。Soloで止められた
                     // メンバーはグループバスにも届けない（ユーザーのセンドは別）。
-                    let group_silenced = send.group_output
-                        && !self.tracks[send.source]
-                            .audible_by_solo
-                            .load(Ordering::Acquire);
+                    // ただしリターンSoloでグループバス自身のマスター出力が止まっている
+                    // 間は、グループのセンドがリターンへ届くようにメンバーを流し続ける。
+                    let group_silenced = send.group_output && {
+                        let source = &self.tracks[send.source];
+                        !source.audible_by_solo.load(Ordering::Acquire)
+                            && !(source.send_by_solo.load(Ordering::Acquire)
+                                && !track.audible_by_solo.load(Ordering::Acquire))
+                    };
                     let source = if send.pre_fader {
                         &self.track_pre_fader_scratch[send.source]
                     } else {
