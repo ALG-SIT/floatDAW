@@ -8303,7 +8303,13 @@ impl CompiledGraph {
             send.source == source
                 && send.enabled
                 && (if send.group_output {
+                    // 描画と同じ規則: マスター出力を止められたグループバスへは、
+                    // リターンSoloの間もメンバーが届く。
                     direct
+                        || (post_send
+                            && !self.tracks[send.destination]
+                                .audible_by_solo
+                                .load(Ordering::Acquire))
                 } else {
                     post_send || send.pre_fader
                 })

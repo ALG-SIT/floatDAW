@@ -385,10 +385,21 @@ fn return_solo_keeps_group_sends_alive() {
         "M1 + R1: M2 は G へ届かない",
     );
     let solo_r1 = soloed(&base, &[R1]);
+    // オフラインの準備（warmup・state reset）が使うコンパイル済みの到達判定も同じ。
+    let graph = GraphCompiler::new().compile(&solo_r1, &media, 1).unwrap();
     for id in [M1, M2, G] {
         assert!(
             track_reaches_output(&solo_r1, solo_r1.track(tid(id)).unwrap()),
             "{id} は G のセンド経由で R1 に届く"
+        );
+        let index = graph
+            .tracks
+            .iter()
+            .position(|track| track.id == tid(id))
+            .unwrap();
+        assert!(
+            graph.track_reaches_master_target(index, None, graph.tracks.len()),
+            "コンパイル済みでも {id} は G のセンド経由で R1 に届く"
         );
     }
 }
