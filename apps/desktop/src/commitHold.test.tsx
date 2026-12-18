@@ -125,6 +125,8 @@ describe("確定後のちらつき（遅延付きIPC）", () => {
     await sleep(160);
     result = await pending;
     env.IS_REACT_ACT_ENVIRONMENT = previous;
+    // 負荷で rAF が間引かれても検証フレーム数を確保する。
+    while (sampled.length < 6) await frame();
     running = false; await loop;
     expect(result).toBe(true);
     expect(sampled.length).toBeGreaterThan(5);

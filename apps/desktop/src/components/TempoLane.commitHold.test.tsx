@@ -52,7 +52,8 @@ async function releaseAndSample<T>(release: () => void, read: () => T, durationM
   try {
     release();
     const end = performance.now() + durationMs;
-    while (performance.now() < end) { await frame(); samples.push(read()); }
+    // 負荷で rAF が間引かれても検証フレーム数を確保するため、時間と最低フレーム数の両方を満たすまで採る。
+    while (performance.now() < end || samples.length < 9) { await frame(); samples.push(read()); }
   } finally { env.IS_REACT_ACT_ENVIRONMENT = previous; }
   return samples;
 }

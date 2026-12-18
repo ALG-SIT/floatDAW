@@ -72,7 +72,8 @@ const mouse = (type: string, clientX: number, clientY: number, buttons = 0) =>
 async function sampleFrames(host: HTMLElement, durationMs: number) {
   const samples: { left: string; width: string; top: string }[][] = [];
   const end = performance.now() + durationMs;
-  while (performance.now() < end) {
+  // 負荷で rAF が間引かれても検証フレーム数を確保するため、時間と最低フレーム数の両方を満たすまで採る。
+  while (performance.now() < end || samples.length < 9) {
     await frame();
     samples.push(Array.from(host.querySelectorAll<HTMLElement>(".grid-note"))
       .map(note => ({ left: note.style.left, width: note.style.width, top: note.style.top })));
@@ -130,7 +131,7 @@ describe("ピアノロールの確定直後表示（IPC遅延100ms）", () => {
     await outsideAct(async () => {
       wrapper.dispatchEvent(mouse("mouseup", 0, 10));
       const end = performance.now() + 60;
-      while (performance.now() < end) {
+      while (performance.now() < end || heights.length < 3) {
         await frame();
         heights.push(view.host.querySelector<HTMLElement>(".velocity-bar")!.style.height);
       }
