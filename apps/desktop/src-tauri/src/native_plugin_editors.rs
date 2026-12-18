@@ -82,6 +82,30 @@ fn flush_session_requests(
     Ok(())
 }
 
+/// 保存前のエディタ確定待ちの結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveEditorFlush {
+    /// 完了済みの操作をすべてプロジェクトへ反映した。
+    Settled,
+    /// 再生・録音中のため未確定の入力を待たなかった。外部プラグイン状態の取得は延期される。
+    Deferred,
+}
+
+/// 確定待ちの失敗を、保存を止める失敗と、外部プラグイン状態だけ延期する失敗に分ける。
+///
+/// 失敗の後で改めて再生・録音中かを確認する。失敗した瞬間に停止していたなら、
+/// エンジンは状態を取得しに行くので、未確定入力を含めないよう従来どおりエラーを返す。
+fn save_flush_outcome(
+    flush: Result<(), String>,
+    transport_active: impl Fn() -> bool,
+) -> Result<SaveEditorFlush, String> {
+    match flush {
+        Ok(()) => Ok(SaveEditorFlush::Settled),
+        Err(_) if transport_active() => Ok(SaveEditorFlush::Deferred),
+        Err(error) => Err(error),
+    }
+}
+
 // Receipt waits run on the caller after the supervisor has consumed every flush
 // request. A timeout cannot leave a re-arm occupying the supervisor or its queue.
 fn flush_then_settle_capture(
@@ -413,6 +437,19 @@ impl NativeEditors {
                 Ok(())
             },
         )
+    }
+
+    /// 保存前にエディタの確定済み操作を反映する。再生・録音中だけ、反映できなくても保存を止めない。
+    ///
+    /// 再生中はエンジンが外部プラグインの完全状態取得を延期する（ADR-0094）ので、
+    /// 未確定のエディタ入力を待つ必要がない。譜面やミキサーなど確定済みの内容は先に保存し、
+    /// 外部プラグインの状態だけを停止後に回す。停止中の失敗は従来どおりエラーにして、
+    /// 未確定入力を含んだまま状態を取得しない（ADR-0095）。
+    pub(crate) fn flush_pending_gestures_for_save(
+        &self,
+        transport_active: impl Fn() -> bool,
+    ) -> Result<SaveEditorFlush, String> {
+        save_flush_outcome(self.flush_pending_gestures(), transport_active)
     }
 
     /// Prevents new native editor windows and closes existing ones before a project handoff.
@@ -2502,5 +2539,39 @@ mod native_toggle_tests {
             true
         });
         assert_eq!(delivered.borrow().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod save_flush_tests {
+    use super::{SaveEditorFlush, save_flush_outcome};
+
+    #[test]
+    fn settled_flush_is_reported_without_checking_the_transport() {
+        let outcome = save_flush_outcome(Ok(()), || panic!("成功時は再生状態を見ない"));
+        assert_eq!(outcome, Ok(SaveEditorFlush::Settled));
+    }
+
+    #[test]
+    fn unsettled_editor_input_during_playback_defers_only_plugin_state() {
+        for error in [
+            "finish the active native plug-in gesture first",
+            "native plug-in gesture flush timed out",
+        ] {
+            let outcome = save_flush_outcome(Err(error.to_owned()), || true);
+            assert_eq!(outcome, Ok(SaveEditorFlush::Deferred), "{error}");
+        }
+    }
+
+    #[test]
+    fn unsettled_editor_input_while_stopped_still_blocks_the_save() {
+        let outcome = save_flush_outcome(
+            Err("finish the active native plug-in gesture first".to_owned()),
+            || false,
+        );
+        assert_eq!(
+            outcome,
+            Err("finish the active native plug-in gesture first".to_owned())
+        );
     }
 }

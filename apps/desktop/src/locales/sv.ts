@@ -177,6 +177,8 @@ export const sv: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Ställ in automationskurva",
   "topbar.pluginStatePending": "Plug-in-sparning väntar",
   "topbar.pluginStatePendingHelp": "Stoppa och spara för att fånga plug-in-tillståndet",
+  "fbEngine.songSaved": "Låten är sparad",
+  "fbEngine.pluginAfterStop": "Plug-in-inställningar sparas efter stopp",
   "topbar.pluginStateIncomplete": "Plug-in-sparning ofullständig",
   "topbar.pluginStateIncompleteHelp": "Arrangemang sparat; försök spara plug-in-tillståndet igen",
   "topbar.pluginStateCapturingHelp": "Sparar plug-in-tillstånd…",

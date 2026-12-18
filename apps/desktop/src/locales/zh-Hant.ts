@@ -175,6 +175,8 @@ export const zhHant: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "設定自動化曲線",
   "topbar.pluginStatePending": "外掛儲存待完成",
   "topbar.pluginStatePendingHelp": "停止播放並儲存以擷取外掛狀態",
+  "fbEngine.songSaved": "曲目已儲存",
+  "fbEngine.pluginAfterStop": "外掛設定將在停止後儲存",
   "topbar.pluginStateIncomplete": "外掛儲存未完成",
   "topbar.pluginStateIncompleteHelp": "編曲已儲存；請重試外掛狀態儲存",
   "topbar.pluginStateCapturingHelp": "正在儲存外掛狀態…",

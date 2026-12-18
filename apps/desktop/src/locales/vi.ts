@@ -175,6 +175,8 @@ export const vi: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Đặt đường cong tự động hóa",
   "topbar.pluginStatePending": "Đang chờ lưu plug-in",
   "topbar.pluginStatePendingHelp": "Dừng phát và lưu để ghi lại trạng thái plug-in",
+  "fbEngine.songSaved": "Đã lưu bài",
+  "fbEngine.pluginAfterStop": "Cài đặt plug-in được lưu sau khi dừng",
   "topbar.pluginStateIncomplete": "Lưu plug-in chưa hoàn tất",
   "topbar.pluginStateIncompleteHelp": "Đã lưu bản phối; hãy thử lưu lại trạng thái plug-in",
   "topbar.pluginStateCapturingHelp": "Đang lưu trạng thái plug-in…",

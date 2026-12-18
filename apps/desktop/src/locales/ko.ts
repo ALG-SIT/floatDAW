@@ -181,6 +181,8 @@ export const ko: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "오토메이션 곡선 설정",
   "topbar.pluginStatePending": "플러그인 저장 대기",
   "topbar.pluginStatePendingHelp": "플러그인 상태를 저장하려면 정지 후 다시 저장하세요",
+  "fbEngine.songSaved": "곡 저장됨",
+  "fbEngine.pluginAfterStop": "플러그인 설정은 정지 후 저장",
   "topbar.pluginStateIncomplete": "플러그인 저장 미완료",
   "topbar.pluginStateIncompleteHelp": "편집 내용은 저장됨; 플러그인 상태 저장을 다시 시도하세요",
   "topbar.pluginStateCapturingHelp": "플러그인 상태 저장 중…",

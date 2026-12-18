@@ -181,6 +181,8 @@ export const nb: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Angi automasjonskurve",
   "topbar.pluginStatePending": "Plug-in-lagring venter",
   "topbar.pluginStatePendingHelp": "Stopp og lagre for å hente plug-in-tilstanden",
+  "fbEngine.songSaved": "Sangen er lagret",
+  "fbEngine.pluginAfterStop": "Plug-in-innstillinger lagres etter stopp",
   "topbar.pluginStateIncomplete": "Plug-in-lagring ufullstendig",
   "topbar.pluginStateIncompleteHelp": "Arrangement lagret; prøv å lagre plug-in-tilstanden igjen",
   "topbar.pluginStateCapturingHelp": "Lagrer plug-in-tilstand…",

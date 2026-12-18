@@ -2484,6 +2484,15 @@ fn stem_render_project(project: &Project, track: &float_core::Track) -> (Project
     (isolated, is_bus.then_some(track.id()))
 }
 
+/// Solo判定のテストが書き出しと同じステム用プロジェクトを得るための窓口。
+#[cfg(test)]
+pub(crate) fn stem_render_project_for_tests(
+    project: &Project,
+    track: &float_core::Track,
+) -> (Project, Option<TrackId>) {
+    stem_render_project(project, track)
+}
+
 #[cfg(test)]
 #[path = "offline_batch_service_tests.rs"]
 mod offline_batch_service_tests;

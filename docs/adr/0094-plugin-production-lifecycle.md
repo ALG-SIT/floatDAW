@@ -158,3 +158,20 @@ Internal shared-memory layoutは64 byteから88 byteへ拡張される。Parent�
 Bounded seqlock read中にwriterと競合した場合、shared transport snapshotはoptionalである。AU/VST3 child workerはそのblockのpublicationをskipし、捏造したtempo、beat、loop bound、timeline epochをvendorへ送らない。既存のparent underrun経路へ渡す。通常時のsnapshot処理はallocation-freeかつ上限付きである。
 
 停止graphからinline captureする場合も、asynchronous capture workerと同じeditor boundaryを守る。Vendor state取得前にsettled-editor tokenを得て、取得後にtokenが有効か確認する。Editorがsettleしていないか途中で変わった場合、古いblobを維持しcapture未完了を報告する。Save dispatchとcaptureの間にPlay→Stopが起きても、この確認を迂回しない。
+
+## 再生中の保存とエディタ確定待ち（2026-12-18）
+
+再生・録音中の保存では、外部プラグインの完全状態を取得しない。エンジンは取得を延期し、既存のstate blobを保持して譜面・ミキサーなど確定済みのプロジェクトだけを`project.json`へ書く。結果は`plugin_state_capture_deferred`で返る。
+
+保存前のネイティブエディタ確定待ち（未確定入力のInputGap復旧、gesture flushのタイムアウト）が再生・録音中に失敗しても、確定済みのプロジェクトの保存は止めない。延期されるのは外部プラグイン状態の取得だけである。確定待ちが失敗した時点で停止中なら、未確定入力を含めた状態を取得しないよう、従来どおり保存をエラーにする（ADR-0095）。
+
+UIは保存結果を「曲は保存済み（時刻）」と「プラグイン設定は停止後に保存」に分けて示す。停止後に保存し直すと外部プラグイン状態も保存される。終了時の未保存警告は`plugin_state_capture_deferred`を未保存として扱い続ける。
+
+## リターンバスのSoloと送り成分（2026-12-18）
+
+リターン（グループに属さない`Bus`）をSoloにしたとき、送り元の処理とPre/Postセンドは維持し、マスターへの直接出力だけを選択バスに限る。判定は`graph.rs`の`SoloPlan`に集約し、初回コンパイル、再生中のパラメータ更新、オフライン書き出しの到達判定が同じ規則を使う。優先順位は次のとおり。
+
+1. マスターのMuteはすべてを止める。
+2. 明示Muteは、Soloより優先してそのトラックのフェーダー後の信号（直接出力・Postセンド）を止める。Preセンドは従来どおりMuteを越える。
+3. Soloは和集合で、直接Solo（Audio/MIDI/グループバス）とリターンSoloを併用できる。リターンSoloの間、Soloでない送り元の直接出力とグループバスは止まり、Soloしたメンバーのグループだけが鳴る。
+4. リターンSoloがないときの挙動は従来のまま。

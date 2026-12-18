@@ -171,6 +171,8 @@ export const pt: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Definir curva de automação",
   "topbar.pluginStatePending": "Gravação do plug-in pendente",
   "topbar.pluginStatePendingHelp": "Pare e salve para capturar o estado do plug-in",
+  "fbEngine.songSaved": "Música salva",
+  "fbEngine.pluginAfterStop": "Configurações dos plug-ins salvas após parar",
   "topbar.pluginStateIncomplete": "Gravação do plug-in incompleta",
   "topbar.pluginStateIncompleteHelp": "Arranjo salvo; tente salvar novamente o estado do plug-in",
   "topbar.pluginStateCapturingHelp": "Salvando o estado do plug-in…",

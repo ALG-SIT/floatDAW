@@ -81,3 +81,4 @@
 .piano-roll-container .piano-ux-toolbar .piano-lane-toggles { align-items: center; }
 
 .status-save-pending { color: var(--text-unsaved); }
+.status-save-deferred { color: var(--text-secondary); }

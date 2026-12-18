@@ -175,6 +175,8 @@ export const zhHans: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "设置自动化曲线",
   "topbar.pluginStatePending": "插件保存待完成",
   "topbar.pluginStatePendingHelp": "停止播放并保存以捕获插件状态",
+  "fbEngine.songSaved": "曲目已保存",
+  "fbEngine.pluginAfterStop": "插件设置将在停止后保存",
   "topbar.pluginStateIncomplete": "插件保存未完成",
   "topbar.pluginStateIncompleteHelp": "编曲已保存；请重试插件状态保存",
   "topbar.pluginStateCapturingHelp": "正在保存插件状态…",
