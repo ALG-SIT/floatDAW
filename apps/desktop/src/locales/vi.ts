@@ -2106,4 +2106,12 @@ export const vi: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "Bản phối vượt quá giới hạn của định dạng MIDI.",
   "midiExport.failed": "Không thể ghi tệp MIDI. Hãy kiểm tra nơi lưu rồi thử lại.",
   "midiExport.unsupportedLocation": "Không thể xuất trực tiếp đến vị trí này. Hãy dùng “Duyệt…” để chọn nơi lưu tệp.",
+  "fbMode.level": "Mức điều khiển",
+  "fbMode.levelEasy": "Đơn giản",
+  "fbMode.levelAdvanced": "Nâng cao",
+  "fbMode.levelHelp": "Đơn giản hiển thị gợi ý và giải thích. Nâng cao ẩn chúng và chỉ giữ các điều khiển.",
+  "fbMode.defaultInstrument": "Nhạc cụ mặc định",
+  "fbMode.defaultInstrumentNone": "Không có (track trống)",
+  "fbMode.cmdAddEmptyMidiTrack": "Thêm track MIDI \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Tốc độ lấy mẫu, nhịp độ, thiết bị và mức điều khiển vẫn có trong Cài đặt.",
 };

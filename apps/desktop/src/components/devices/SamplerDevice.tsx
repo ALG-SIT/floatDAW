@@ -126,7 +126,7 @@ export function velocityFromKey(offsetY: number, height: number): number {
 type Handle = "low" | "root" | "high";
 
 export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   const [selected, setSelected] = useState(0);
   const [assignRoot, setAssignRoot] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -303,7 +303,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               onClick={() => showRange(Math.min(start + 12, LAST_START))}>›</button>
           </div>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${W} ${BAR_H}`} className="device-svg sampler-range" data-testid="sampler-range" {...drag}>
-            <title>{t("device.sampler.mapHint")} {readout}</title>
+            <title>{th("device.sampler.mapHint")} {readout}</title>
             <rect y={5} width={W} height={22} fill="#53555a" />
             {zones.map((zone, index) => zone.hasSample && index !== selected && (
               <g key={index} opacity={0.55}>
@@ -359,7 +359,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
               releaseAll();
             }}
           >
-            <title>{t("sampler.hint")}</title>
+            <title>{th("sampler.hint")}</title>
             {keys.map((key) => {
               const owner = samplerZoneForNote(zones, key.note);
               const height = key.black ? BLACK_H : KB_H;
@@ -421,7 +421,7 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
 
       <div className="sampler-deck"><div className="sampler-deck-content">
       <div className={`sampler-factory ${loaded ? "" : "inviting"}`}>
-        {!loaded && <span className="sampler-empty">{t("sampler.emptyInstrument")}</span>}
+        {!loaded && !isAdvanced && <span className="sampler-empty">{th("sampler.emptyInstrument")}</span>}
         <span className="device-sample-label">{t("sampler.factory")}</span>
         {FACTORY_INSTRUMENTS.map((instrument) => (
           <button
@@ -429,13 +429,13 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
             type="button"
             data-factory={instrument.id}
             disabled={busy}
-            title={t("sampler.factoryHint")}
+            title={th("sampler.factoryHint")}
             onClick={() => loadFactoryInstrument(instrument.id)}
           >
             {t(instrument.label)}
           </button>
         ))}
-        <small className="sampler-factory-hint">{t("sampler.factoryHint")}</small>
+        {!isAdvanced && <small className="sampler-factory-hint">{th("sampler.factoryHint")}</small>}
       </div>
 
       <div className="device-pad-row sampler-zones" aria-label={t("device.sampler.zoneSelector")}>

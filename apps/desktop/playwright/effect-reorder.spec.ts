@@ -298,16 +298,15 @@ test("Inspector drag reorders only its selected channel and one Undo restores th
   await expect(page.locator(".project-start")).toBeHidden();
   await page.locator(".track-header-title").getByText("Inspector Target", { exact: true }).click();
 
-  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
-  const inspector = page.locator(".browser-pane .real-device-chain");
-  const cards = inspector.locator(".rack-device");
-  await expect(cards).toHaveCount(3);
-  await expect(cards.locator(".device-card-compact-editor")).toHaveText(["Alpha", "Beta", "Gamma"]);
+  // インスペクターのタブは廃止した。チャンネル一本のストリップ上で並べ替える。
+  const inspector = page.locator(".browser-pane .inspector-strip").first();
+  const names = inspector.locator(".insert-name");
+  await expect(names).toHaveText(["Alpha", "Beta", "Gamma"]);
   const beforeReorder = await readFixture(page);
-  await pointerDrag(page, cards.first().locator(".device-card-compact-editor"), cards.last().locator(".device-card-compact-editor"));
+  await pointerDrag(page, names.first(), names.last());
 
-  await expect(cards.locator(".device-card-compact-editor")).toHaveText(["Beta", "Gamma", "Alpha"]);
-  await expect(page.getByRole("textbox", { name: "Rename Inspector Target" })).toHaveValue("Inspector Target");
+  await expect(names).toHaveText(["Beta", "Gamma", "Alpha"]);
+  await expect(page.getByRole("textbox", { name: "Rename Inspector Target" }).first()).toHaveValue("Inspector Target");
   const afterReorder = await readFixture(page);
   expect(afterReorder.reorderCommands).toEqual([{ track: "inspector-target", instances: ["inspector-beta", "inspector-gamma", "inspector-alpha"] }]);
   expect(afterReorder.details["inspector-target"]).toEqual([
@@ -318,7 +317,7 @@ test("Inspector drag reorders only its selected channel and one Undo restores th
   expect(afterReorder.orders.unaffected).toEqual(["other-alpha", "other-beta", "other-gamma"]);
 
   await assertUndoRestoresInstances(page, ["inspector-beta", "inspector-gamma", "inspector-alpha"], "inspector-target", ["inspector-alpha", "inspector-beta", "inspector-gamma"], beforeReorder.details["inspector-target"]);
-  await expect(cards.locator(".device-card-compact-editor")).toHaveText(["Alpha", "Beta", "Gamma"]);
+  await expect(names).toHaveText(["Alpha", "Beta", "Gamma"]);
 });
 
 test("Mixer and Inspector keep instrument and effect inserts in separate groups", async ({ page }) => {
@@ -339,14 +338,11 @@ test("Mixer and Inspector keep instrument and effect inserts in separate groups"
   await expect(mixerEffects.locator(".insert-name")).toHaveText(["Beta", "Alpha"]);
   await expect(mixerInstruments.locator(".insert-name")).toHaveText(["Synth"]);
 
-  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
-  const inspectorChain = page.locator(".browser-pane .real-device-chain");
-  const inspectorInstruments = inspectorChain.locator(".device-chain-instruments");
-  const inspectorEffects = inspectorChain.locator(".device-chain-effects");
-  await expect(inspectorChain.getByRole("group", { name: "Instrument", exact: true })).toBeVisible();
-  await expect(inspectorChain.getByRole("group", { name: "Effect", exact: true })).toBeVisible();
-  await expect(inspectorInstruments.locator(".device-card-compact-editor")).toHaveText(["Float Synth"]);
-  await expect(inspectorEffects.locator(".device-card-compact-editor")).toHaveText(["Beta", "Alpha"]);
+  const inspectorStrip = page.locator(".browser-pane .inspector-strip").first();
+  const inspectorInstruments = inspectorStrip.locator(".instrument-insert-group");
+  const inspectorEffects = inspectorStrip.locator(".effect-insert-group");
+  await expect(inspectorInstruments.locator(".insert-name")).toHaveText(["Synth"]);
+  await expect(inspectorEffects.locator(".insert-name")).toHaveText(["Beta", "Alpha"]);
   const state = await readFixture(page);
   expect(state.orders["midi-target"]).toEqual(["midi-synth", "midi-beta", "midi-alpha"]);
   expect(state.reorderCommands).toEqual([{ track: "midi-target", instances: ["midi-synth", "midi-beta", "midi-alpha"] }]);
@@ -379,18 +375,15 @@ test("unknown MIDI insert stays unconfirmed and cannot be treated as a second in
   await expect(unknownRow.locator(".plugin-insert-name")).not.toHaveAttribute("aria-keyshortcuts", /.+/);
   await expect(strip.getByRole("button", { name: "Instrument browser", exact: true })).toHaveCount(0);
 
-  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts", exact: true }).click();
-  const inspectorChain = page.locator(".browser-pane .real-device-chain");
-  const inspectorUnknown = inspectorChain.locator(".device-chain-unknown");
+  const inspectorUnknown = page.locator(".browser-pane .inspector-strip").first().locator(".unknown-insert-group");
   await expect(inspectorUnknown).toBeVisible();
   await expect(inspectorUnknown).toHaveAttribute("aria-label", "Unconfirmed");
-  const inspectorUnknownRow = inspectorUnknown.locator("[role=listitem]");
+  const inspectorUnknownRow = inspectorUnknown.locator(".plugin-insert-row");
   await expect(inspectorUnknownRow).toHaveCount(1);
   await expect(inspectorUnknownRow).not.toHaveAttribute("data-pointer-reorder-index", /.+/);
-  await expect(inspectorUnknownRow).not.toHaveAttribute("aria-keyshortcuts", /.+/);
-  await expect(inspectorChain.getByRole("button", { name: "Instrument browser", exact: true })).toHaveCount(0);
+  await expect(inspectorUnknown.locator(".plugin-insert-name")).not.toHaveAttribute("aria-keyshortcuts", /.+/);
 
-  await inspectorUnknownRow.locator(".device-card-compact-editor").focus();
+  await inspectorUnknown.locator(".plugin-insert-name").focus();
   await page.keyboard.press("Alt+ArrowDown");
   const state = await readFixture(page);
   expect(state.orders["unknown-midi-target"]).toEqual(["unclassified-insert"]);

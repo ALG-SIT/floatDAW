@@ -368,6 +368,8 @@ export interface AppSettings {
     terminology_mode: "friendly" | "technical";
     /** Light/dark appearance; absent in settings saved before themes existed. */
     theme?: "system" | "light" | "dark";
+    /** 詳細モードで新規MIDIトラックに入れる内蔵楽器ID（例 `float.piano`）。未設定・null は「なし」。 */
+    default_instrument?: string | null;
   };
   audio: {
     output_device: string | null;

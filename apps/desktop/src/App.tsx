@@ -72,6 +72,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, chordLabel, shortcutHint } from "./components/ShortcutsDialog";
 import { useUndoNotice } from "./useUndoNotice";
 import { AuditionScheduler } from "./auditionScheduler";
+import { resolveDefaultInstrument, makeAddEmptyMidiTrackCommand } from "./defaultInstrument";
 import { TrackSends, sendRouteKey, sendCreationError } from "./components/TrackSends";
 import { StripAudioInput } from "./components/StripAudioInput";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
@@ -81,7 +82,6 @@ import {
   PluginCatalogBrowser,
   type BuiltinPluginBrowserEntry,
 } from "./components/PluginCatalogBrowser";
-import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
 import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
@@ -1262,8 +1262,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     });
   }, []);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
-  const { t, setLanguage } = useI18n();
+  const { t, th, setLanguage, terminologyMode, setTerminologyMode } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const savedTerminologyMode = appSettings?.general.terminology_mode;
+  useEffect(() => { if (savedTerminologyMode) setTerminologyMode(savedTerminologyMode); }, [savedTerminologyMode, setTerminologyMode]);
   const appSettingsRef = useRef(appSettings);
   useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
   const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
@@ -2371,14 +2373,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [revealContextPanel, setLibraryOpen]);
 
-  const addMidiTrack = useCallback(async (instrumentPluginId: string = "float.synth") => {
+  // 既定の楽器は操作レベルで決まる: かんたん=ピアノ、詳細=設定「既定の楽器」（未設定=楽器なしの空トラック）。
+  const addMidiTrack = useCallback(async (instrumentPluginId?: string) => {
     const id = crypto.randomUUID();
-    if (await applyBatch(makeAddMidiTrackWithInstrumentCommand(id, `MIDI ${tracks.length + 1}`, `builtin:${instrumentPluginId}`, crypto.randomUUID(), t))) {
+    const name = `MIDI ${tracks.length + 1}`;
+    const instrument = instrumentPluginId
+      ?? resolveDefaultInstrument(terminologyMode, appSettings?.general.default_instrument);
+    const batch = instrument
+      ? makeAddMidiTrackWithInstrumentCommand(id, name, `builtin:${instrument}`, crypto.randomUUID(), t)
+      : makeAddEmptyMidiTrackCommand(id, name, t("fbMode.cmdAddEmptyMidiTrack", { name }));
+    if (await applyBatch(batch)) {
       setSelectedTrackId(id);
       return true;
     }
     return false;
-  }, [applyBatch, tracks.length]);
+  }, [applyBatch, tracks.length, terminologyMode, appSettings?.general.default_instrument, t]);
 
   const createMidiClip = useCallback(async (trackId: string, startSample: number) => {
     const clipId = crypto.randomUUID();
@@ -3227,7 +3236,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     [pendingDrafts],
   );
   const inactiveDrafts = ui.drafts.filter((draft) => draft.status !== "pending");
-  const showTechnicalDetails = appSettings?.general.terminology_mode === "technical";
   const orphanPendingDrafts = visiblePendingDrafts.filter((draft) => !chatMessages.some((message) => message.draftId === draft.draft_id));
 
   const renderProposalCard = (draft: Draft) => (
@@ -4353,7 +4361,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   setRenamingStripId(null);
                   if (name && name !== track.name) renameTrack(track, name);
                 }} />
-            : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(stripId)} onKeyDown={event => {
+            : <button type="button" className="strip-name" title={th("mixer.renameHintKeys") ? `${track.name} (${th("mixer.renameHintKeys")})` : track.name} onDoubleClick={() => setRenamingStripId(stripId)} onKeyDown={event => {
                 if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(stripId); }
               }}>{track.name}</button>}
         </div>
@@ -4571,7 +4579,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
             disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
             aria-pressed={transport?.loop_enabled ?? false}
-            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
+            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) && th("transport.loopRangeHint") ? ` · ${th("transport.loopRangeHint")}` : ""}`}>
             <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
           </button>
           <MetronomeControl enabled={transport?.metronome_enabled ?? false} disabled={ui.busy || isCaptureActive}
@@ -4744,24 +4752,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 />;
               },
             } : undefined}
-            instrumentControls={selectedTrack?.kind === "midi" && selectedTrack.effects.every(effect => isEffectRoleKnown(effect, pluginNames)) && !selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? <InstrumentCatalogPicker
-              trigger={<span aria-hidden="true">+I</span>}
-              ariaLabel={t("device.instrumentBrowser")}
-              builtinEntries={builtinInstruments}
-              catalog={pluginNames}
-              disabled={ui.busy}
-              onOpen={() => setEffectBrowser(null)}
-              onInsert={plugin => { if (!ui.busy) handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); }}
-            /> : undefined}
-            routingControls={selectedTrack && selectedTrack.kind !== "master" ? <TrackSends
-              track={selectedTrack} tracks={tracks} sends={ui.project?.sends || []} sendsDraft={sendsDraft}
-              layouts={pluginBusLayouts} layoutsLoading={layoutsLoading} layoutsError={layoutsError}
-              onRefreshLayouts={refreshPluginBusLayouts} variant="device"
-              onPreviewGain={previewSendGain} onCommitGain={commitSendGain} onCancelGain={cancelSendGain}
-              onTogglePreFader={toggleSendPreFader} onToggleEnabled={toggleSendEnabled}
-              onRemoveSend={removeSendRoute} onAddSend={addSendRoute} onUpdateSendRoute={updateSendRoute}
-              onCreateBusSend={createBusSend} disabled={ui.busy}
-            /> : undefined}
           /></div>
         )}
 
@@ -4998,7 +4988,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             setBottomHeight(next);
             localStorage.setItem("float-bottom-height", String(next));
           }}
-          title={t("layout.resizerHint")} />
+          title={th("layout.resizerHint")} />
 
         {availableBottomTabs.length > 0 && <section className="bottom-dock" hidden={!detailVisible} style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
           <div className="dock-header">
@@ -5604,6 +5594,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             if (appSettings) {
               void persistSettings(
                 { ...appSettings, general: { ...appSettings.general, terminology_mode } },
+                false,
+              );
+            }
+          }}
+          onChangeDefaultInstrument={(default_instrument) => {
+            if (appSettings) {
+              void persistSettings(
+                { ...appSettings, general: { ...appSettings.general, default_instrument } },
                 false,
               );
             }

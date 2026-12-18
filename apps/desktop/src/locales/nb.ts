@@ -2107,4 +2107,12 @@ export const nb: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "Arrangementet overskrider grensene for MIDI-filer.",
   "midiExport.failed": "MIDI-filen kunne ikke skrives. Kontroller plasseringen og prøv igjen.",
   "midiExport.unsupportedLocation": "Du kan ikke eksportere direkte til denne plasseringen. Velg hvor du vil lagre filen med «Bla gjennom …».",
+  "fbMode.level": "Betjeningsnivå",
+  "fbMode.levelEasy": "Enkel",
+  "fbMode.levelAdvanced": "Avansert",
+  "fbMode.levelHelp": "Enkel viser tips og forklaringer. Avansert skjuler dem og viser bare betjeningen.",
+  "fbMode.defaultInstrument": "Standardinstrument",
+  "fbMode.defaultInstrumentNone": "Ingen (tomt spor)",
+  "fbMode.cmdAddEmptyMidiTrack": "Legg til MIDI-spor «{name}»",
+  "fbMode.projectStartSettingsHint": "Samplingsrate, tempo, enheter og betjeningsnivå kan fortsatt endres i Innstillinger.",
 };

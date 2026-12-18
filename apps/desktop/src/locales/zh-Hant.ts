@@ -2106,4 +2106,12 @@ export const zhHant: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "此編曲已超出 MIDI 檔案格式的限制。",
   "midiExport.failed": "無法寫入 MIDI 檔案。請檢查儲存位置後重試。",
   "midiExport.unsupportedLocation": "無法直接匯出至此位置。請使用「瀏覽⋯」選擇儲存位置。",
+  "fbMode.level": "操作層級",
+  "fbMode.levelEasy": "簡易",
+  "fbMode.levelAdvanced": "詳細",
+  "fbMode.levelHelp": "簡易模式會顯示提示與說明；詳細模式隱藏說明，只保留操作項目。",
+  "fbMode.defaultInstrument": "預設樂器",
+  "fbMode.defaultInstrumentNone": "無（空軌）",
+  "fbMode.cmdAddEmptyMidiTrack": "新增 MIDI 軌道「{name}」",
+  "fbMode.projectStartSettingsHint": "取樣率、速度、裝置與操作層級仍可在設定中調整。",
 };

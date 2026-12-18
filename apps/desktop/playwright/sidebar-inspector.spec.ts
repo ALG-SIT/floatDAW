@@ -24,33 +24,20 @@ for (const theme of ["dark", "light"] as const) {
     await page.locator(".track-header-title").getByText("Keys", { exact: true }).click();
     const inspector = page.getByTestId("ci-track-panel");
     const name = inspector.getByTestId("ci-track-name");
-    const tabs = inspector.getByRole("tablist");
-    const geometry = () => tabs.evaluate(el => [el, ...el.children].map(node => {
-      const { x, y, width, height } = node.getBoundingClientRect();
-      return { x, y, width, height };
-    }));
-    const original = await geometry();
+    // タブは廃止。チャンネル一本の表示で、識別・出力・ストリップを確認する。
+    await expect(inspector.getByRole("tablist")).toHaveCount(0);
     const out = process.env.FLOAT_SIDEBAR_EVIDENCE;
     const evidence = (filename: string) => out ? join(out, filename) : testInfo.outputPath(filename);
-    for (const label of ["Channel", "Inserts", "Sends", "I/O"]) {
-      await tabs.getByRole("tab", { name: label, exact: true }).click();
-      await expect(name).toHaveValue("Keys");
-      await expect(inspector.getByTestId("ci-track-output")).toContainText("Master");
-      expect(await geometry()).toEqual(original);
-      if (label === "Channel") {
-        await expect(inspector.getByTestId("ci-strip-track-name")).toHaveValue("Keys");
-        const strips = inspector.locator(".inspector-strip");
-        await expect(strips).toHaveCount(2);
-        for (const strip of await strips.all()) expect((await strip.boundingBox())!.width).toBe(98);
-      }
-      await page.locator(".browser-pane").screenshot({ path: evidence(`${theme}-${label.replace("/", "")}.png`) });
-    }
+    await expect(name).toHaveValue("Keys");
+    await expect(inspector.getByTestId("ci-track-output")).toContainText("Master");
+    const strips = inspector.locator(".inspector-strip");
+    await expect(strips).toHaveCount(2);
+    for (const strip of await strips.all()) expect((await strip.boundingBox())!.width).toBe(98);
+    await page.locator(".browser-pane").screenshot({ path: evidence(`${theme}-Channel.png`) });
 
-    await tabs.getByRole("tab", { name: "Inserts" }).click();
-    const frame = inspector.locator(".device-chain-effects .ci-insert-frame");
+    const frame = inspector.locator(".inspector-strip").first().locator(".effect-insert-group");
     const row = frame.locator(".plugin-insert-row");
     const add = frame.getByRole("button", { name: "+ Add Effect", exact: true });
-    await expect(frame).toHaveCSS("border-top-width", "1px");
     await expect(row).toHaveCSS("background-color", "rgb(58, 117, 157)");
     await expect(add).toBeVisible();
     const inserted = await frame.boundingBox();
@@ -72,7 +59,7 @@ for (const theme of ["dark", "light"] as const) {
     const vacant = await frame.boundingBox();
     expect(vacant).toMatchObject({ x: inserted!.x, y: inserted!.y, width: inserted!.width });
     await page.locator(".browser-pane").screenshot({ path: evidence(`${theme}-empty.png`) });
-    await writeFile(evidence(`${theme}-geometry.json`), JSON.stringify({ tabs: original, inserted, slot, vacant }, null, 2));
+    await writeFile(evidence(`${theme}-geometry.json`), JSON.stringify({ inserted, slot, vacant }, null, 2));
   });
 }
 
@@ -112,10 +99,9 @@ test("both Inspector name fields share one draft, cancel together, and commit to
   const timeline = page.locator('.track-header[data-track-id="keys"] .track-header-title strong');
   await expect(timeline).toHaveText("Electric Keys");
   await header.fill("Room Keys");
-  await page.getByRole("tab", { name: "Inserts", exact: true }).click();
+  await header.press("Enter");
   await expect(timeline).toHaveText("Room Keys");
   await expect(header).toHaveValue("Room Keys");
-  await page.getByRole("tab", { name: "Channel", exact: true }).click();
   await expect(strip).toHaveValue("Room Keys");
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_sidebar_renames"))).toEqual([
     { track: "keys", name: "Electric Keys" }, { track: "keys", name: "Room Keys" },

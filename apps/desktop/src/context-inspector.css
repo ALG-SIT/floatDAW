@@ -23,42 +23,14 @@
 .ci-track-identity { display: grid; min-width: 0; flex: 1; }
 .ci-track-identity small { padding-inline: 5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ci-clip-summary { display: grid; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--line-soft); }
-.ci-tabs {
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  overflow-x: auto;
-  border-radius: calc(var(--radius-sm) + 3px);
-  background: var(--surface-2);
-}
-/* Keep the browser's general button chrome off the individual segments. */
-.ci-track-panel .ci-tabs > button {
-  flex: 1 0 auto;
-  min-width: 0;
-  min-height: 28px;
-  padding: 3px 2px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: var(--font-xs);
-  font-weight: 600;
-  white-space: nowrap;
-}
-.ci-track-panel .ci-tabs > button:hover:not(:disabled) { color: var(--text-primary); }
-.ci-track-panel .ci-tabs > button:disabled { opacity: .5; }
-.ci-track-panel .ci-tabs > button[aria-selected="true"] {
-  color: var(--selected-fg);
-  background: var(--tab-active-bg);
-  box-shadow: 0 1px 2px var(--shadow-soft);
-}
-.ci-track-panel .ci-tabs > button:focus-visible { outline-offset: -2px; }
-.ci-device-section, .ci-routing-controls, .ci-tab-panel { min-width: 0; }
+.ci-tab-panel { min-width: 0; }
 .browser-pane .browser-content-inspector { display: flex; }
 .browser-pane #browser-panel-inspector { display: flex; flex: 1 1 auto; min-height: 0; }
 .browser-pane #browser-panel-inspector > .ci-track-panel { flex: 1 1 auto; min-height: 0; }
-.ci-track-panel > .ci-track-header, .ci-track-panel > .ci-tabs { flex: 0 0 auto; }
-.ci-tab-panel-channel:not([hidden]) { display: flex; flex: 1 1 auto; min-height: 360px; }
+.ci-track-panel > .ci-track-header { flex: 0 0 auto; }
+.ci-tab-panel-channel { display: flex; flex: 1 1 auto; min-height: 360px; }
+/* チャンネルの下に置く MIDI 設定（入力デバイス・ピッチベンド幅）は高さを取らない。 */
+.ci-midi-section { flex: 0 0 auto; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line-soft); }
 .ci-io-section + .ci-io-section { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line-soft); }
 .ci-io-section > h4 { margin: 4px 0 0; color: var(--text-secondary); font-size: var(--font-2xs); font-weight: 600; }
 .ci-output-route, .ci-bend-range { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 7px 0; color: var(--text-secondary); font-size: var(--font-xs); }
@@ -66,8 +38,6 @@
 .ci-output-route + .ci-output-route { border-top: 1px solid var(--line-soft); }
 .ci-bend-range select, .ci-output-route select { border: 0; background: transparent; }
 .ci-bend-value { display: flex; align-items: center; gap: 4px; color: var(--text-primary); }
-.ci-routing-controls .device-sends-list { gap: 0; }
-.ci-routing-controls .device-send-item { padding: 6px 0; border: 0; border-radius: 0; background: transparent; }
 .ci-routing-controls .device-send-item + .device-send-item { border-top: 1px solid var(--line-soft); }
 .ci-channel-control-wrap { display: flex; flex: 1 1 auto; min-height: 0; }
 .ci-channel-control-wrap .track-channel-controls-inspector { display: flex; flex: 1 1 auto; flex-direction: column; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-width: 0; min-height: 0; }

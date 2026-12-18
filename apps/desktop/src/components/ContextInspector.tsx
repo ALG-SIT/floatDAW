@@ -1,9 +1,8 @@
 import { Icon } from "./Icon";
-import { useEffect, useState, useRef, useId, type ReactNode } from "react";
+import { useEffect, useState, useRef, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import type { Batch, TrackDetail, ClipDetail, EffectInstance, InputDeviceInfo, MeterSegment } from "../types";
 import { formatMusicalTick, meterPosition, tickToBarPosition, TICKS_PER_QUARTER } from "../renderer";
-import DeviceChain from "./DeviceChain";
 import { TrackChannelControls } from "./TrackChannelControls";
 import "../browser-inspector-ux.css";
 import "../context-inspector.css";
@@ -22,7 +21,7 @@ function formatSampleTime(samples: number, sampleRate: number): string {
 // ---- sub-panels ------------------------------------------------------------
 
 function NoSelectionPanel() {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   return (
     <section
       className="ci-panel ci-no-selection"
@@ -32,9 +31,9 @@ function NoSelectionPanel() {
       <h3 className="ci-empty-heading">
         {t("contextInspector.noSelection.heading")}
       </h3>
-      <p className="ci-empty-detail">
-        {t("contextInspector.noSelection.detail")}
-      </p>
+      {!isAdvanced && <p className="ci-empty-detail">
+        {th("contextInspector.noSelection.detail")}
+      </p>}
     </section>
   );
 }
@@ -51,8 +50,6 @@ interface TrackPanelProps {
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   pluginActions?: InspectorPluginActions;
-  routingControls?: ReactNode;
-  instrumentControls?: ReactNode;
   mixActions?: InspectorMixActions;
 }
 
@@ -87,12 +84,6 @@ export interface InspectorPluginActions {
   renderInsertPicker: (effect: EffectInstance | null, dismiss: () => void) => ReactNode;
 }
 
-const tabs = [
-  ["channel", "inspC.channel"], ["inserts", "mixer.inserts"],
-  ["sends", "track.sends"], ["io", "inspC.io"],
-] as const;
-type InspectorTab = typeof tabs[number][0];
-const tabPreference = "float-inspector-tab";
 const kindLabel = { audio: "track.kindAudio", midi: "track.kindMidi", bus: "track.kindBus", master: "track.kindMaster" } as const;
 
 /** Formats a musical start as `bar.beat.pulse` using the project's meter map. */
@@ -131,8 +122,6 @@ function TrackPanel({
   busy,
   onApplyBatch,
   pluginActions,
-  routingControls,
-  instrumentControls,
   mixActions,
 }: TrackPanelProps) {
   const { t } = useI18n();
@@ -236,14 +225,6 @@ function TrackPanel({
     });
   };
 
-  const id = useId();
-  const [preferredTab, setPreferredTab] = useState(() => globalThis.localStorage?.getItem(tabPreference));
-  const availableTabs = tabs.filter(([tab]) => tab !== "sends" || routingControls != null);
-  const activeTab = availableTabs.find(([tab]) => tab === preferredTab)?.[0] ?? "channel";
-  const selectTab = (tab: InspectorTab) => {
-    setPreferredTab(tab);
-    localStorage.setItem(tabPreference, tab);
-  };
   const instrument = track.kind === "midi" && pluginActions
     ? track.effects.find(effect => pluginActions.isInstrument(effect))
     : undefined;
@@ -287,30 +268,9 @@ function TrackPanel({
         </div>
       </header>
 
-      <div className="ci-tabs" role="tablist" aria-label={t("context.tabInspector")}>
-        {tabs.map(([tab, label]) => <button type="button" key={tab} role="tab"
-          id={`${id}-${tab}`} aria-controls={`${id}-panel-${tab}`} aria-selected={activeTab === tab}
-          disabled={tab === "sends" && routingControls == null}
-          tabIndex={activeTab === tab ? 0 : -1} onClick={() => selectTab(tab)}
-          onKeyDown={event => {
-            const index = availableTabs.findIndex(([available]) => available === tab);
-            const last = availableTabs.length - 1;
-            const next = event.key === "ArrowRight" ? (index + 1) % availableTabs.length
-              : event.key === "ArrowLeft" ? (index + last) % availableTabs.length
-              : event.key === "Home" ? 0 : event.key === "End" ? last : -1;
-            if (next < 0) return;
-            event.preventDefault();
-            event.stopPropagation();
-            const nextTab = availableTabs[next][0];
-            selectTab(nextTab);
-            document.getElementById(`${id}-${nextTab}`)?.focus();
-          }}>{t(label)}</button>)}
-      </div>
       {clip && <ClipSummary clip={clip} sampleRate={sampleRate} meterSegments={meterSegments} />}
-      {tabs.map(([tab]) => <div key={tab} className={`ci-tab-panel ci-tab-panel-${tab}`} role="tabpanel"
-        id={`${id}-panel-${tab}`} aria-labelledby={`${id}-${tab}`} hidden={activeTab !== tab}
-        tabIndex={tab === "io" && !recording?.armed ? 0 : undefined}>
-        {activeTab === tab && (tab === "channel" ? channelStrip?.(nameField("strip")) ?? <>
+      <div className="ci-tab-panel ci-tab-panel-channel" data-testid="ci-channel-panel">
+        {channelStrip?.(nameField("strip")) ?? <>
       <div className="ci-channel-control-wrap" data-testid="ci-track-channel-controls">
         <TrackChannelControls
           key={track.track_id}
@@ -356,67 +316,27 @@ function TrackPanel({
             onClick={recording.onArm}><Icon name="record" size={10} /></button>}
         </TrackChannelControls>
       </div>
-        </> : tab === "inserts" ? (
-      <section className="ci-device-section" data-testid="ci-device-chain-section">
-        {pluginActions ? (
-          <DeviceChain
-            key={track.track_id}
-            effects={track.effects}
-            compact
-            showInstrumentSection={track.kind === "midi"}
-            instrumentControls={instrumentControls}
-            openingEditorId={pluginActions.openingEditorId}
-            getDisplayName={pluginActions.getDisplayName}
-            isInstrument={pluginActions.isInstrument}
-            isRoleKnown={pluginActions.isRoleKnown}
-            onOpenEditor={pluginActions.onOpenEditor}
-            onToggleEnabled={pluginActions.onToggleEnabled}
-            onRemove={pluginActions.onRemove}
-            onReorder={pluginActions.onReorder}
-            renderInsertPicker={pluginActions.renderInsertPicker}
-            busy={busy}
-          />
-        ) : (
-          <ul className="ci-plugin-list" aria-label={t("mixer.inserts")}>
-            {track.effects.length === 0 ? <li>{t("contextInspector.track.noEffects")}</li> : track.effects.map((effect) => (
-              <li key={effect.id} className={effect.enabled ? "" : "bypassed"}>
-                <span>{effect.plugin_id.id}</span>
-                <span>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-        ) : tab === "sends" ? <div className="ci-routing-controls" data-testid="ci-track-routing">{routingControls}</div> : <>
-          {recording && <section className="ci-io-section" data-testid="ci-io-input-section">
-            <h4>{t("device.input")}</h4>
-            <label className="ci-output-route"><span>{t("inspectorTidy.recordingInput")}</span>
-              {recording.armed ? <select aria-label={t("track.inputAriaLabel", { name: track.name })}
-                value={recording.inputSource ?? ""} disabled={busy || recording.disabled}
-                onChange={event => recording.onInput(event.target.value || null)}>
-                <option value="">{t("track.defaultInput")}</option>
-                {recording.inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
-                {recording.inputSource && !recording.inputDevices.some(device => device.id === recording.inputSource) &&
-                  <option value={recording.inputSource}>{recording.inputSource}</option>}
-              </select> : <span>{t("inspC.inputWhenArmed")}</span>}
-            </label>
-          </section>}
-          {track.kind === "midi" && <section className="ci-io-section" data-testid="ci-io-midi-section">
-            <h4>MIDI</h4>
-            <label className="ci-output-route ci-bend-range"><span>{t("inspectorTidy.pitchBendWidth")}</span>
-              <span className="ci-bend-value"><select aria-label={t("inspectorTidy.pitchBendWidth")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
-                const value = Number(event.target.value);
-                void onApplyBatch({ label: t("inspectorTidy.pitchBendWidth"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
-              }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</span>
-            </label>
-          </section>}
-          <section className="ci-io-section" data-testid="ci-io-output-section">
-            <h4>{t("device.output")}</h4>
-            <div className="ci-output-route"><span>{t("inspectorTidy.outputDestination")}</span><strong title={output}>{output}</strong></div>
-          </section>
-        </>)}
-      </div>)}
+        </>}
+      </div>
+      {track.kind === "midi" && <section className="ci-io-section ci-midi-section" data-testid="ci-io-midi-section">
+        <h4>MIDI</h4>
+        {recording && <label className="ci-output-route" data-testid="ci-io-input-section"><span>{t("inspectorTidy.recordingInput")}</span>
+          {recording.armed ? <select aria-label={t("track.inputAriaLabel", { name: track.name })}
+            value={recording.inputSource ?? ""} disabled={busy || recording.disabled}
+            onChange={event => recording.onInput(event.target.value || null)}>
+            <option value="">{t("track.defaultInput")}</option>
+            {recording.inputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+            {recording.inputSource && !recording.inputDevices.some(device => device.id === recording.inputSource) &&
+              <option value={recording.inputSource}>{recording.inputSource}</option>}
+          </select> : <span>{t("inspC.inputWhenArmed")}</span>}
+        </label>}
+        <label className="ci-output-route ci-bend-range"><span>{t("inspectorTidy.pitchBendWidth")}</span>
+          <span className="ci-bend-value"><select aria-label={t("inspectorTidy.pitchBendWidth")} disabled={busy} value={track.pitch_bend_range ?? 2} onChange={event => {
+            const value = Number(event.target.value);
+            void onApplyBatch({ label: t("inspectorTidy.pitchBendWidth"), commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type: "pitch_bend_range", value } } }] });
+          }}>{Array.from({ length: 24 }, (_, index) => <option key={index + 1} value={index + 1}>±{index + 1}</option>)}</select> {t("piano.semitones")}</span>
+        </label>
+      </section>}
     </section>
   );
 }
@@ -458,8 +378,6 @@ export interface ContextInspectorProps {
   /** Existing command-backed plugin actions from the app shell. */
   pluginActions?: InspectorPluginActions;
   /** Existing route controls projected by the app shell. */
-  routingControls?: ReactNode;
-  instrumentControls?: ReactNode;
   /** Existing track mix previews/commits for consistent realtime feedback. */
   mixActions?: InspectorMixActions;
 }
@@ -480,8 +398,6 @@ export function ContextInspector({
   busy,
   onApplyBatch,
   pluginActions,
-  routingControls,
-  instrumentControls,
   mixActions,
 }: ContextInspectorProps) {
   if (selection.kind === "track" || selection.kind === "clip") {
@@ -498,8 +414,6 @@ export function ContextInspector({
         busy={busy}
         onApplyBatch={onApplyBatch}
         pluginActions={pluginActions}
-        routingControls={routingControls}
-        instrumentControls={instrumentControls}
         mixActions={mixActions}
       />
     );

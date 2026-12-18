@@ -2214,6 +2214,14 @@ export const en = {
   "midiExport.encodingFailed": "This arrangement exceeds the MIDI file limits.",
   "midiExport.failed": "Could not write the MIDI file. Check the destination and try again.",
   "midiExport.unsupportedLocation": "You can’t export directly to this location. Choose where to save using Browse...",
+  "fbMode.level": "Control level",
+  "fbMode.levelEasy": "Easy",
+  "fbMode.levelAdvanced": "Advanced",
+  "fbMode.levelHelp": "Easy shows hints and explanations. Advanced hides them and keeps only the controls.",
+  "fbMode.defaultInstrument": "Default instrument",
+  "fbMode.defaultInstrumentNone": "None (empty track)",
+  "fbMode.cmdAddEmptyMidiTrack": "Add MIDI track \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Sample rate, tempo, devices, and control level remain available in Settings.",
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -2107,4 +2107,12 @@ export const tr: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "Bu düzenleme MIDI biçiminin sınırlarını aşıyor.",
   "midiExport.failed": "MIDI dosyası yazılamadı. Hedefi kontrol edip yeniden deneyin.",
   "midiExport.unsupportedLocation": "Bu konuma doğrudan dışa aktaramazsınız. Dosyayı nereye kaydedeceğinizi seçmek için “Gözden geçir…” seçeneğini kullanın.",
+  "fbMode.level": "Kontrol düzeyi",
+  "fbMode.levelEasy": "Kolay",
+  "fbMode.levelAdvanced": "Gelişmiş",
+  "fbMode.levelHelp": "Kolay ipuçlarını ve açıklamaları gösterir. Gelişmiş bunları gizler, yalnızca denetimleri bırakır.",
+  "fbMode.defaultInstrument": "Varsayılan enstrüman",
+  "fbMode.defaultInstrumentNone": "Yok (boş iz)",
+  "fbMode.cmdAddEmptyMidiTrack": "\"{name}\" MIDI izini ekle",
+  "fbMode.projectStartSettingsHint": "Örnekleme hızı, tempo, aygıtlar ve kontrol düzeyi Ayarlar'da kullanılabilir durumda kalır.",
 };

@@ -2107,4 +2107,12 @@ export const zhHans: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "此编曲超出了 MIDI 文件格式的限制。",
   "midiExport.failed": "无法写入 MIDI 文件。请检查保存位置后重试。",
   "midiExport.unsupportedLocation": "无法直接导出到此位置。请使用“浏览…”选择保存位置。",
+  "fbMode.level": "操作级别",
+  "fbMode.levelEasy": "简易",
+  "fbMode.levelAdvanced": "详细",
+  "fbMode.levelHelp": "简易模式显示提示和说明；详细模式隐藏说明，只保留操作项。",
+  "fbMode.defaultInstrument": "默认乐器",
+  "fbMode.defaultInstrumentNone": "无（空轨道）",
+  "fbMode.cmdAddEmptyMidiTrack": "添加 MIDI 轨道“{name}”",
+  "fbMode.projectStartSettingsHint": "采样率、速度、设备和操作级别仍可在设置中调整。",
 };

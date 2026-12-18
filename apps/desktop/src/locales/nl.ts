@@ -2106,4 +2106,12 @@ export const nl: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "Dit arrangement overschrijdt de grenzen van het MIDI-formaat.",
   "midiExport.failed": "Het MIDI-bestand kon niet worden geschreven. Controleer de locatie en probeer het opnieuw.",
   "midiExport.unsupportedLocation": "Je kunt niet rechtstreeks naar deze locatie exporteren. Kies via ‘Bladeren…’ waar je het bestand wilt opslaan.",
+  "fbMode.level": "Bedieningsniveau",
+  "fbMode.levelEasy": "Eenvoudig",
+  "fbMode.levelAdvanced": "Geavanceerd",
+  "fbMode.levelHelp": "Eenvoudig toont tips en uitleg. Geavanceerd verbergt die en houdt alleen de bediening over.",
+  "fbMode.defaultInstrument": "Standaardinstrument",
+  "fbMode.defaultInstrumentNone": "Geen (lege track)",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDI-track \"{name}\" toevoegen",
+  "fbMode.projectStartSettingsHint": "Samplefrequentie, tempo, apparaten en bedieningsniveau blijven beschikbaar in Instellingen.",
 };

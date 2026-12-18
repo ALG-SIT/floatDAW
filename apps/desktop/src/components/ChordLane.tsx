@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
+import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import type { ChordEvent, ChordQuality, ChordSymbol, Harmony, KeySignature, ScaleMode, Tension } from "../types";
 import {
@@ -80,6 +81,7 @@ type Menu = { x: number; y: number; tick: number; chordId: string | null; keyId:
 /** Project chord track and key strip, aligned with the arrangement timeline. */
 export function ChordLane(props: ChordLaneProps) {
   const { harmony, startTick, endTick, width, tickToX, xToTick, snapTick, barStartAt, barLengthAt, busy = false, t } = props;
+  const { isAdvanced } = useI18n();
   const laneRef = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
@@ -265,7 +267,7 @@ export function ChordLane(props: ChordLaneProps) {
         style={{ height: CHORD_LANE_HEIGHT - KEY_ROW_HEIGHT }}
         onDoubleClick={event => !busy && openNewChord(event.clientX, event.clientY, Math.max(0, xToTick(localX(event.clientX))))}
       >
-        {chords.length === 0 && <span className="chord-lane-hint">{t("chords.emptyHint")}</span>}
+        {chords.length === 0 && !isAdvanced && <span className="chord-lane-hint">{t("chords.emptyHint")}</span>}
         {blocks}
       </div>
       {menu && <LaneMenu menu={menu} t={t} busy={busy} tools={props.tools ?? []} onClose={() => setMenu(null)}

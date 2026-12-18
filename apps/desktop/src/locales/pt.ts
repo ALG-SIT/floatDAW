@@ -2107,4 +2107,12 @@ export const pt: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "Este arranjo ultrapassa os limites do formato MIDI.",
   "midiExport.failed": "Não foi possível gravar o arquivo MIDI. Verifique o destino e tente novamente.",
   "midiExport.unsupportedLocation": "Não é possível exportar diretamente para este local. Use «Procurar…» para escolher onde salvar o arquivo.",
+  "fbMode.level": "Nível de controle",
+  "fbMode.levelEasy": "Fácil",
+  "fbMode.levelAdvanced": "Avançado",
+  "fbMode.levelHelp": "Fácil mostra dicas e explicações. Avançado as oculta e mantém só os controles.",
+  "fbMode.defaultInstrument": "Instrumento padrão",
+  "fbMode.defaultInstrumentNone": "Nenhum (faixa vazia)",
+  "fbMode.cmdAddEmptyMidiTrack": "Adicionar faixa MIDI \"{name}\"",
+  "fbMode.projectStartSettingsHint": "Taxa de amostragem, andamento, dispositivos e nível de controle continuam disponíveis nas Configurações.",
 };

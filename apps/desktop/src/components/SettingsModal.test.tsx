@@ -158,11 +158,52 @@ describe("SettingsModal", () => {
     expect(html).toContain("General");
     expect(html).toContain("Audio");
     expect(html).toContain("Plugins");
-    expect(html).toContain("Friendly (results)");
+    // 操作レベル: かんたん/詳細（旧「やさしい表現/専門表現」）。
+    expect(html).toContain("Control level");
+    expect(html).toContain("Easy");
+    expect(html).toContain("Advanced");
+    expect(html).not.toContain("Friendly (results)");
     expect(html).toContain('aria-modal="true"');
     expect(html).toContain('role="tablist"');
     expect(html).toContain("settings-modal-layout");
     expect(html).toContain("settings-content");
+  });
+
+  it("既定の楽器の行は詳細モードのときだけ出て、選択を通知する", async () => {
+    const advanced = { ...settings, general: { ...settings.general, terminology_mode: "technical" as const } };
+    expect(renderServerString("en")).not.toContain("settings-default-instrument");
+    expect(renderServerString("en", { settings: advanced })).not.toContain("settings-default-instrument"); // コールバックが無ければ出さない
+    const html = renderServerString("en", { settings: advanced, onChangeDefaultInstrument: () => undefined });
+    expect(html).toContain('id="settings-default-instrument"');
+    expect(html).toContain("None (empty track)");
+    // 詳細モードでは説明文（levelHelp）を出さない。かんたんでは出す。
+    expect(html).toContain("Easy shows hints");
+    const advancedContext = renderToString(
+      <I18nProvider initialLanguage="en" initialTerminologyMode="technical">
+        <SettingsModal settings={advanced} outputDevices={outputDevices} inputDevices={inputDevices}
+          onChangeLanguage={() => undefined} onChangeTerminology={() => undefined} onChangeTheme={() => undefined} onChangeAudio={() => undefined}
+          onApplyAudio={() => undefined} onChangeAi={async () => true} onClose={() => undefined} />
+      </I18nProvider>,
+    );
+    expect(advancedContext).not.toContain("Easy shows hints");
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const onChangeDefaultInstrument = vi.fn();
+    await act(async () => root.render(
+      <I18nProvider initialLanguage="en" initialTerminologyMode="technical">
+        <SettingsModal settings={{ ...advanced, general: { ...advanced.general, default_instrument: "float.synth" } }} outputDevices={outputDevices} inputDevices={inputDevices}
+          onChangeLanguage={() => undefined} onChangeTerminology={() => undefined} onChangeTheme={() => undefined} onChangeAudio={() => undefined}
+          onApplyAudio={() => undefined} onChangeAi={async () => true} onClose={() => undefined} onChangeDefaultInstrument={onChangeDefaultInstrument} />
+      </I18nProvider>,
+    ));
+    const select = container.querySelector<HTMLSelectElement>("#settings-default-instrument")!;
+    expect(select.value).toBe("float.synth");
+    await act(async () => { select.value = "float.piano"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(onChangeDefaultInstrument).toHaveBeenLastCalledWith("float.piano");
+    await act(async () => { select.value = ""; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(onChangeDefaultInstrument).toHaveBeenLastCalledWith(null);
+    await act(async () => root.unmount());
   });
 
   it("renders Japanese labels with ja language", () => {
@@ -171,6 +212,10 @@ describe("SettingsModal", () => {
     expect(html).toContain("一般");
     expect(html).toContain("オーディオ");
     expect(html).toContain("プラグイン");
+
+    expect(html).toContain("操作レベル");
+    expect(html).toContain("かんたん");
+    expect(html).toContain("詳細");
 
     const audioHtml = renderServerString("ja", { initialTab: "audio" });
     expect(audioHtml).toContain("プロジェクトのサンプルレート");

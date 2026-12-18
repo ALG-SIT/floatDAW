@@ -2097,4 +2097,12 @@ export const de: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "Dieses Arrangement überschreitet die Grenzen des MIDI-Dateiformats.",
   "midiExport.failed": "Die MIDI-Datei konnte nicht geschrieben werden. Prüfe den Speicherort und versuche es erneut.",
   "midiExport.unsupportedLocation": "An diesem Ort ist kein direkter Export möglich. Wähle den Speicherort über „Durchsuchen...“.",
+  "fbMode.level": "Bedienungsstufe",
+  "fbMode.levelEasy": "Einfach",
+  "fbMode.levelAdvanced": "Erweitert",
+  "fbMode.levelHelp": "Einfach zeigt Hinweise und Erklärungen. Erweitert blendet sie aus und zeigt nur die Bedienelemente.",
+  "fbMode.defaultInstrument": "Standardinstrument",
+  "fbMode.defaultInstrumentNone": "Keins (leere Spur)",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDI-Spur „{name}“ hinzufügen",
+  "fbMode.projectStartSettingsHint": "Abtastrate, Tempo, Geräte und Bedienungsstufe bleiben in den Einstellungen verfügbar.",
 };

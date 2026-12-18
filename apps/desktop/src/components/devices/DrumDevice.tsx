@@ -75,7 +75,7 @@ async function triggerPad(instanceId: string, note: number, velocity: number): P
 }
 
 export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles, drumTrack, sampleRate, meters }: DeviceProps) {
-  const { t } = useI18n();
+  const { t, th } = useI18n();
   const [selected, setSelected] = useState(0);
   const [flashed, setFlashed] = useState<number | null>(null);
   const [hovered, setHovered] = useState<{ pad: number; velocity: number } | null>(null);
@@ -142,7 +142,7 @@ export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles, drumTrac
               type="button"
               data-pad-button={item.id}
               aria-pressed={index === selected}
-              title={t("drums.padHint")}
+              title={th("drums.padHint")}
               aria-label={t("drums.padAction", { pad: t(item.label), note: item.note })}
               className={classes.filter(Boolean).join(" ")}
               onPointerDown={(event) => {

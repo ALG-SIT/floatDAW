@@ -2211,4 +2211,12 @@ export const ja: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "このアレンジはMIDIファイル形式の上限を超えています。",
   "midiExport.failed": "MIDIファイルを書き込めませんでした。保存先を確認して再試行してください。",
   "midiExport.unsupportedLocation": "この場所には直接書き出せません。「参照...」から保存先を選んでください。",
+  "fbMode.level": "操作レベル",
+  "fbMode.levelEasy": "かんたん",
+  "fbMode.levelAdvanced": "詳細",
+  "fbMode.levelHelp": "かんたんは操作のヒントや説明を表示します。詳細は説明を出さず、操作項目だけを表示します。",
+  "fbMode.defaultInstrument": "既定の楽器",
+  "fbMode.defaultInstrumentNone": "なし（空のトラック）",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDIトラック「{name}」を追加",
+  "fbMode.projectStartSettingsHint": "サンプルレート・テンポ・デバイス・操作レベルは設定から変更できます。",
 };

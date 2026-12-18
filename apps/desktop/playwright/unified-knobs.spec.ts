@@ -114,30 +114,6 @@ for (const theme of ["light", "dark"]) {
 }
 
 for (const theme of ["light", "dark"]) {
-  test(`send drag target covers the compact dB readout in ${theme}`, async ({ page }) => {
-    const piano = {
-      track_id: "piano", name: "Piano", kind: "midi" as const, gain_db: 0, pan: 0,
-      mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
-    };
-    const master = { ...piano, track_id: "master", name: "Master", kind: "master" as const };
-    await installTauriFixture(page, {
-      tracks: [piano, master],
-      sends: [{ source: "piano", destination: "master", gain: 0, enabled: true, pre_fader: false, source_output: null, destination_input: null }],
-    });
-    await page.addInitScript(t => localStorage.setItem("float-theme-preference", t), theme);
-    await page.goto("/");
-    await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
-    await page.getByRole("tab", { name: "Sends", exact: true }).click();
-    const control = page.locator(".ci-routing-controls .send-controls .knob-control");
-    const value = control.locator(".knob-value");
-    await expect(value).toBeVisible();
-    await expect(value).toHaveText("0 dB");
-    await expect(control.locator(".knob-body")).toHaveCSS("opacity", "0");
-    const box = await value.boundingBox();
-    expect(box).toMatchObject({ width: 54, height: 24 });
-    expect(await control.locator("input.knob").boundingBox()).toEqual(box);
-  });
-
   test(`synth dials use the same design in ${theme}`, async ({ page }) => {
     const state: PluginEditorState = {
       instance_id: "synth-unified", name: "float.synth", plugin_id: { backend: "built_in", id: "float.synth" }, enabled: true,

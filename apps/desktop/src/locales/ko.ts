@@ -2096,4 +2096,12 @@ export const ko: Record<MessageKey, string> = {
   "midiExport.encodingFailed": "편곡이 MIDI 파일 형식의 제한을 초과했습니다.",
   "midiExport.failed": "MIDI 파일을 쓸 수 없습니다. 저장 위치를 확인하고 다시 시도하세요.",
   "midiExport.unsupportedLocation": "이 위치로 직접 내보낼 수 없습니다. ‘찾아보기...’에서 저장 위치를 선택하세요.",
+  "fbMode.level": "조작 수준",
+  "fbMode.levelEasy": "간단",
+  "fbMode.levelAdvanced": "상세",
+  "fbMode.levelHelp": "간단은 힌트와 설명을 표시합니다. 상세는 설명을 숨기고 조작 항목만 남깁니다.",
+  "fbMode.defaultInstrument": "기본 악기",
+  "fbMode.defaultInstrumentNone": "없음(빈 트랙)",
+  "fbMode.cmdAddEmptyMidiTrack": "MIDI 트랙 \"{name}\" 추가",
+  "fbMode.projectStartSettingsHint": "샘플 레이트, 템포, 장치, 조작 수준은 설정에서 계속 변경할 수 있습니다.",
 };

@@ -28,7 +28,8 @@ interface Props {
  */
 export default function Knob({ value, min, max, defaultValue, label, size = "normal", centerSnap,
   step = (max - min) / 100, disabled = false, logarithmic = false, taper, tickValue, format = String, entry, variant = "dial", overlay, hideValue = false, onChange, onCommit, onCancel }: Props) {
-  const { t } = useI18n();
+  const { t, th } = useI18n();
+  const knobHelp = th("knob.help");
   const drag = useRef<{ pos: number; span: number; value: number; fine: boolean } | null>(null);
   const fader = variant === "fader";
   const latest = useRef(value);
@@ -84,7 +85,7 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
   const origin = min < 0 && max > 0 ? Math.max(0, Math.min(1, normalized(0))) * 270 : 0;
   const bodyStyle = { "--knob-arc-from": `${Math.min(origin, unit * 270)}deg`, "--knob-arc-to": `${Math.max(origin, unit * 270)}deg`, "--knob-unit": unit } as CSSProperties;
   const openEntry = () => { if (disabled) return; editDone.current = false; setEditing(true); };
-  return <div className={`knob-control ${size}${fader ? " fader" : ""}${editing ? " editing" : ""}`} title={`${label}: ${format(value)} · ${t("knob.help")}`} onClick={event => event.stopPropagation()}>
+  return <div className={`knob-control ${size}${fader ? " fader" : ""}${editing ? " editing" : ""}`} title={knobHelp ? `${label}: ${format(value)} · ${knobHelp}` : `${label}: ${format(value)}`} onClick={event => event.stopPropagation()}>
     <div className="knob-body" style={bodyStyle}>
       {fader
         ? <div className="knob-face" aria-hidden="true">{overlay}<span className="knob-thumb" /></div>
