@@ -141,6 +141,22 @@ export function makeChordsToMidiBatch(
   return { label: t("chords.cmdToMidi"), commands };
 }
 
+/**
+ * 1つのコードを、その長さのMIDIリージョンにする（コードのドラッグ先のMIDIトラックへ）。
+ * 全コード変換と同じ voiceChords を単一コードで使い、元のコードは変えない。
+ * MIDIトラック以外・長さ0のコードでは null。
+ */
+export function makeChordToMidiClipBatch(
+  chord: ChordEvent,
+  target: TrackDetail | null,
+  t: Translate,
+  makeId: () => string = () => crypto.randomUUID(),
+): Batch | null {
+  if (!target || target.kind !== "midi" || chord.length <= 0) return null;
+  const batch = makeChordsToMidiBatch({ key_signatures: [], chords: [chord] }, target, "", t, makeId);
+  return batch && { ...batch, label: t("fbChords.cmdChordToMidi") };
+}
+
 /** Conforms every note of the given MIDI clips to the project harmony. */
 export function makeConformBatch(clips: ClipDetail[], mode: HarmonyFollowMode, t: Translate): Batch | null {
   const commands: Batch["commands"] = clips

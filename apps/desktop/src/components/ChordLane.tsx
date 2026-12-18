@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
+import { copyToChordClipboard, pasteChordAt, pasteKeyAt, readChordClipboard } from "../chordClipboard";
+import { useHeldChords } from "../chordHold";
+import type { ChordDropTrack, ChordDropTrackAt } from "../chordDropTarget";
 import type { MessageKey } from "../locales/en";
 import type { ChordEvent, ChordQuality, ChordSymbol, Harmony, KeySignature, ScaleMode, Tension } from "../types";
 import {
@@ -50,6 +53,10 @@ export interface ChordLaneProps {
   onUpsertKey: (key: KeySignature, label: string) => Promise<unknown> | void;
   onDeleteKey: (id: string) => Promise<unknown> | void;
   onAudition?: (symbol: ChordSymbol) => void;
+  /** ポインタ下のトラック。コードをMIDIトラックへドラッグして、そのコードのMIDIリージョンを作る。 */
+  trackAt?: ChordDropTrackAt;
+  /** `chord`（ドロップ位置へ動かし済み）を鳴らすMIDIリージョンを `trackId` に作る。 */
+  onChordToMidi?: (chord: ChordEvent, trackId: string) => void;
   /** Extra project-level tools shown in the lane's background context menu. */
   tools?: ChordLaneTool[];
 }
@@ -69,6 +76,13 @@ type Drag = {
   original: ChordEvent;
   preview: ChordEvent;
   moved: boolean;
+  /** ポインタがコードレーンの外へ出ている間は、動かさずにMIDIトラックへ置く操作になる。 */
+  away: boolean;
+  dropTrack: ChordDropTrack | null;
+  /** ブロックの画面上の左端・幅（プレビュー用）。 */
+  blockLeft: number;
+  blockWidth: number;
+  grabX: number;
 };
 
 type Picker =
@@ -77,20 +91,30 @@ type Picker =
 
 type Menu = { x: number; y: number; tick: number; chordId: string | null; keyId: string | null };
 
+const AWAY_PX = 10;
+
 /** Project chord track and key strip, aligned with the arrangement timeline. */
 export function ChordLane(props: ChordLaneProps) {
   const { harmony, startTick, endTick, width, tickToX, xToTick, snapTick, barStartAt, barLengthAt, busy = false, t } = props;
   const laneRef = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const hoverTick = useRef<number | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [picker, setPicker] = useState<Picker | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
   const chords = useMemo(() => sortedChords(harmony), [harmony]);
   const keys = useMemo(() => sortedKeys(harmony), [harmony]);
+  const { held, hold } = useHeldChords(chords);
+  /** 既存コードの変更を送り、反映が届くまで確定後の形を保つ。 */
+  const upsertHeld = (chord: ChordEvent, label: string) => hold(chord, props.onUpsertChord(chord, label));
 
   useEffect(() => {
     if (selected && !chords.some(chord => chord.id === selected)) setSelected(null);
   }, [chords, selected]);
+  useEffect(() => {
+    if (selectedKey && !keys.some(key => key.id === selectedKey)) setSelectedKey(null);
+  }, [keys, selectedKey]);
 
   const localX = (clientX: number) => clientX - (laneRef.current?.getBoundingClientRect().left ?? 0);
   const visible = (chord: ChordEvent) => chord.start < endTick && chord.start + chord.length > startTick;
@@ -122,7 +146,33 @@ export function ChordLane(props: ChordLaneProps) {
     const { preview, original } = state;
     if (preview.start === original.start && preview.length === original.length) return;
     if (chordOverlaps(harmony, preview.start, preview.length, preview.id)) return;
-    void props.onUpsertChord(preview, t(state.mode === "move" ? "chords.cmdMove" : "chords.cmdResize"));
+    upsertHeld(preview, t(state.mode === "move" ? "chords.cmdMove" : "chords.cmdResize"));
+  };
+
+  const keyLabel = (key: KeySignature) => `${pitchClassName(key.tonic, keyPrefersFlats(key))} ${t(`chords.mode.${key.mode}` as MessageKey)}`;
+  const copySelection = (chordId = selected, keyId = selectedKey) => {
+    const chord = chordId ? chords.find(item => item.id === chordId) : undefined;
+    const key = keyId ? keys.find(item => item.id === keyId) : undefined;
+    if (chord) copyToChordClipboard({ kind: "chord", chord });
+    else if (key) copyToChordClipboard({ kind: "key", key });
+  };
+  /** コードはグリッド位置、キーは小節頭。重なる位置では何もしない。 */
+  const pasteAt = (tick: number) => {
+    const item = readChordClipboard();
+    if (!item || busy) return;
+    if (item.kind === "chord") {
+      const chord = pasteChordAt(harmony, item.chord, snapTick(tick));
+      if (!chord) return;
+      setSelected(chord.id);
+      setSelectedKey(null);
+      void props.onUpsertChord(chord, t("chords.cmdAdd"));
+    } else {
+      const key = pasteKeyAt(harmony, item.key, barStartAt(Math.max(0, tick)));
+      if (!key) return;
+      setSelectedKey(key.id);
+      setSelected(null);
+      void props.onUpsertKey(key, t("chords.cmdKey", { name: keyLabel(key) }));
+    }
   };
 
   const onChordPointerDown = (event: ReactPointerEvent<HTMLDivElement>, chord: ChordEvent) => {
@@ -130,10 +180,14 @@ export function ChordLane(props: ChordLaneProps) {
     event.stopPropagation();
     laneRef.current?.focus({ preventScroll: true });
     setSelected(chord.id);
+    setSelectedKey(null);
     const rect = event.currentTarget.getBoundingClientRect();
     const mode = rect.right - event.clientX <= EDGE_PX ? "resize" : "move";
     event.currentTarget.setPointerCapture(event.pointerId);
-    setDrag({ id: chord.id, mode, pointerId: event.pointerId, originX: event.clientX, original: chord, preview: chord, moved: false });
+    setDrag({
+      id: chord.id, mode, pointerId: event.pointerId, originX: event.clientX, original: chord, preview: chord, moved: false,
+      away: false, dropTrack: null, blockLeft: rect.left, blockWidth: rect.width, grabX: event.clientX - rect.left,
+    });
   };
 
   const onChordPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -143,7 +197,11 @@ export function ChordLane(props: ChordLaneProps) {
     if (!moved) return;
     if (drag.mode === "move") {
       const start = Math.max(0, snapTick(drag.original.start + deltaTicks));
-      setDrag({ ...drag, moved, preview: { ...drag.original, start } });
+      // レーンの外へ出たら動かす操作ではなく、MIDIトラックへ置く操作にする。
+      const rect = laneRef.current?.getBoundingClientRect();
+      const away = Boolean(props.trackAt && rect && (event.clientY < rect.top - AWAY_PX || event.clientY > rect.bottom + AWAY_PX));
+      const dropTrack = away ? props.trackAt?.(event.clientX, event.clientY) ?? null : null;
+      setDrag({ ...drag, moved, away, dropTrack, preview: { ...drag.original, start } });
     } else {
       const end = Math.max(drag.original.start + TICKS_PER_QUARTER / 4, snapTick(drag.original.start + drag.original.length + deltaTicks));
       setDrag({ ...drag, moved, preview: { ...drag.original, length: end - drag.original.start } });
@@ -152,12 +210,29 @@ export function ChordLane(props: ChordLaneProps) {
 
   const onChordPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!drag || drag.pointerId !== event.pointerId) return;
-    if (drag.moved) commitDrag(drag);
+    if (drag.moved && drag.away) {
+      // 元のコードは残し、MIDIトラック上でだけ、そのコードのMIDIリージョンを作る。
+      if (drag.dropTrack?.kind === "midi") props.onChordToMidi?.(drag.preview, drag.dropTrack.trackId);
+    } else if (drag.moved) commitDrag(drag);
     setDrag(null);
   };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!selected || busy) return;
+    if (busy) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && (event.key === "c" || event.key === "v")) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "c") copySelection();
+      else pasteAt(hoverTick.current ?? (chords.find(item => item.id === selected)?.start ?? 0));
+      return;
+    }
+    if (!selected && selectedKey && (event.key === "Delete" || event.key === "Backspace")) {
+      event.preventDefault();
+      event.stopPropagation();
+      void props.onDeleteKey(selectedKey);
+      return;
+    }
+    if (!selected) return;
     const chord = chords.find(item => item.id === selected);
     if (!chord) return;
     if (event.key === "Delete" || event.key === "Backspace") {
@@ -172,7 +247,8 @@ export function ChordLane(props: ChordLaneProps) {
   };
 
   const blocks = chords.filter(visible).map(chord => {
-    const shown = drag?.id === chord.id ? drag.preview : chord;
+    // ドラッグ中はプレビュー、確定後は反映が届くまで確定後の形を出す。
+    const shown = drag?.id === chord.id ? (drag.away ? chord : drag.preview) : held.get(chord.id) ?? chord;
     const left = tickToX(shown.start);
     const right = tickToX(shown.start + shown.length);
     const invalid = drag?.id === chord.id && drag.moved && chordOverlaps(harmony, shown.start, shown.length, chord.id);
@@ -202,6 +278,7 @@ export function ChordLane(props: ChordLaneProps) {
           event.preventDefault();
           event.stopPropagation();
           setSelected(chord.id);
+          setSelectedKey(null);
           setMenu({ x: event.clientX, y: event.clientY, tick: chord.start, chordId: chord.id, keyId: null });
         }}
         onClick={() => props.onAudition?.(chord.symbol)}
@@ -219,15 +296,18 @@ export function ChordLane(props: ChordLaneProps) {
       <button
         type="button"
         key={key.id}
-        className="key-flag"
+        className={`key-flag${selectedKey === key.id ? " selected" : ""}`}
+        aria-pressed={selectedKey === key.id}
         style={{ left }}
         disabled={busy}
         title={t("chords.editKey")}
-        onPointerDown={event => event.stopPropagation()}
+        onPointerDown={event => { event.stopPropagation(); setSelectedKey(key.id); setSelected(null); laneRef.current?.focus({ preventScroll: true }); }}
         onClick={event => setPicker({ kind: "key", x: event.clientX, y: event.clientY, key, isNew: false })}
         onContextMenu={event => {
           event.preventDefault();
           event.stopPropagation();
+          setSelectedKey(key.id);
+          setSelected(null);
           setMenu({ x: event.clientX, y: event.clientY, tick: key.position, chordId: null, keyId: key.id });
         }}
       >{label}</button>
@@ -242,7 +322,8 @@ export function ChordLane(props: ChordLaneProps) {
       tabIndex={0}
       aria-label={t("chords.laneAria")}
       onKeyDown={onKeyDown}
-      onPointerDown={() => setSelected(null)}
+      onPointerDown={() => { setSelected(null); setSelectedKey(null); }}
+      onPointerMove={event => { hoverTick.current = Math.max(0, xToTick(localX(event.clientX))); }}
       onContextMenu={event => {
         event.preventDefault();
         setMenu({ x: event.clientX, y: event.clientY, tick: Math.max(0, xToTick(localX(event.clientX))), chordId: null, keyId: null });
@@ -268,7 +349,24 @@ export function ChordLane(props: ChordLaneProps) {
         {chords.length === 0 && <span className="chord-lane-hint">{t("chords.emptyHint")}</span>}
         {blocks}
       </div>
+      {drag?.away && drag.dropTrack?.kind === "midi" && createPortal(
+        // 置き先のMIDIトラック上に、できあがるリージョンを半透明で見せる。
+        <div className="chord-drop-preview" aria-hidden="true"
+          style={{
+            left: (laneRef.current?.getBoundingClientRect().left ?? 0) + tickToX(drag.preview.start),
+            top: drag.dropTrack.top,
+            width: Math.max(2, tickToX(drag.preview.start + drag.preview.length) - tickToX(drag.preview.start)),
+            height: drag.dropTrack.height,
+          }}>
+          <span>{chordName(drag.preview.symbol, keyPrefersFlats(keyAt(harmony, drag.preview.start)))}</span>
+        </div>,
+        document.body,
+      )}
       {menu && <LaneMenu menu={menu} t={t} busy={busy} tools={props.tools ?? []} onClose={() => setMenu(null)}
+        canPaste={readChordClipboard() !== null}
+        onCopyChord={() => copySelection(menu.chordId, null)}
+        onCopyKey={() => copySelection(null, menu.keyId)}
+        onPaste={() => pasteAt(menu.tick)}
         onAddChord={() => openNewChord(menu.x, menu.y, menu.tick)}
         onAddKey={() => openNewKey(menu.x, menu.y, menu.tick)}
         onEditChord={() => {
@@ -301,7 +399,8 @@ export function ChordLane(props: ChordLaneProps) {
           setPicker(null);
           // Applying an unchanged chord is a no-op, not a history entry.
           if (!picker.isNew && chordName(picker.chord.symbol) === chordName(symbol)) return;
-          void props.onUpsertChord(chord, t(picker.isNew ? "chords.cmdAdd" : "chords.cmdEdit", { name: chordName(symbol) }));
+          if (picker.isNew) void props.onUpsertChord(chord, t("chords.cmdAdd"));
+          else upsertHeld(chord, t("chords.cmdEdit", { name: chordName(symbol) }));
         }}
       />}
       {picker?.kind === "key" && <KeyPicker
@@ -509,6 +608,10 @@ interface LaneMenuProps {
   onClose: () => void;
   onAddChord: () => void;
   onAddKey: () => void;
+  canPaste: boolean;
+  onCopyChord: () => void;
+  onCopyKey: () => void;
+  onPaste: () => void;
   onEditChord: () => void;
   onDuplicateChord: () => void;
   onDeleteChord: () => void;
@@ -527,14 +630,18 @@ function LaneMenu({ menu, t, busy, tools, onClose, ...actions }: LaneMenuProps) 
     <div ref={ref} className="timeline-context-menu chord-lane-menu" role="menu" style={position}>
       {menu.chordId ? <>
         {item(t("chords.edit"), actions.onEditChord)}
+        {item(t("fbChords.copy"), actions.onCopyChord)}
         {item(t("chords.duplicateNext"), actions.onDuplicateChord)}
         {item(t("chords.delete"), actions.onDeleteChord, true)}
       </> : menu.keyId ? <>
         {item(t("chords.editKey"), actions.onEditKey)}
+        {item(t("fbChords.copy"), actions.onCopyKey)}
         {item(t("chords.deleteKey"), actions.onDeleteKey, true)}
       </> : <>
         {item(t("chords.add"), actions.onAddChord)}
         {item(t("chords.addKey"), actions.onAddKey)}
+        <button type="button" role="menuitem" disabled={busy || !actions.canPaste}
+          onClick={() => { onClose(); actions.onPaste(); }}>{t("fbChords.paste")}</button>
         {tools.length > 0 && <hr className="chord-lane-menu-separator" />}
         {tools.map(tool => (
           <button type="button" role="menuitem" key={tool.id} disabled={busy || tool.disabled}
