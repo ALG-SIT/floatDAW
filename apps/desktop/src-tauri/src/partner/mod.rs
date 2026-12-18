@@ -6,7 +6,6 @@
 //! one Draft when the user asked for a proposal.
 
 mod context;
-pub(crate) mod memory;
 mod sample_consideration;
 mod session;
 #[cfg(test)]
@@ -56,17 +55,10 @@ fn model_request_budget(deadline: Instant) -> Duration {
     remaining.saturating_sub(reserve)
 }
 
-/// Optional Jev routing used to pick the first child Skill.
-pub(crate) struct JevSkillConfig {
-    pub endpoint: String,
-    pub model: String,
-    pub secret: RedactedSecret,
-}
-
 /// Machine-local locations used by a run.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PartnerEnvironment {
-    /// App configuration directory (preference memory and traces).
+    /// App configuration directory (traces).
     pub config_dir: Option<std::path::PathBuf>,
     /// Ask reasoning-capable models to think (`ai.partner_reasoning`).
     pub reasoning: bool,
@@ -172,14 +164,10 @@ struct Run<'a> {
     mode: Mode,
     prompt: String,
     japanese: bool,
-    user_messages: Vec<String>,
     start_revision: u64,
     requires_edit: bool,
     /// The user explicitly asked for a plan before project changes.
     plan_required: bool,
-    /// The router model selected preference capture for this request.
-    remember_preference: bool,
-    preference_repair_sent: bool,
     /// Whether this route may make project or file changes.
     project_edit_allowed: bool,
     /// Require a successful rendered mix measurement before any project edit.
@@ -274,12 +262,6 @@ struct Run<'a> {
     records: Vec<session::SessionRecord>,
     skill_versions: BTreeMap<String, String>,
 
-    memory_path: Option<std::path::PathBuf>,
-    project_key: Option<String>,
-    memory_candidate: Option<Value>,
-    /// The requested preference already exists, which satisfies capture.
-    preference_already_stored: bool,
-
     artifacts: Vec<AiPlanArtifact>,
     text: String,
     telemetry: Option<crate::ai_provider::AiGenerationTelemetry>,
@@ -300,7 +282,6 @@ pub(crate) async fn run(
     cancellation: CancellationToken,
     route: RoutePlan,
     on_progress: Option<crate::commands::AiProgressCallback>,
-    jev: Option<JevSkillConfig>,
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
     environment: PartnerEnvironment,
@@ -335,18 +316,12 @@ pub(crate) async fn run(
             trace::TraceWriter::open(dir, run_id)
         });
     let budget = context::resolve_budget(&provider, &endpoint, &model, secret.as_ref()).await;
-    let user_messages = messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .map(|message| message.content.clone())
-        .collect::<Vec<_>>();
     let requires_edit = request_requires_edit(&route);
     // A compound request can start with a read-only verb and still contain an
     // explicit project edit; plan gating follows the selected edit route while
     // `requires_edit` remains reserved for completion/verification behavior.
     let route_requires_edit = route.mode == crate::jev_router::ResponseMode::ProposeProjectEdit;
     let plan_required = route_requires_edit && route.plan_required;
-    let remember_preference = route.remember_preference;
     let mut run = Run {
         facade,
         api,
@@ -363,12 +338,9 @@ pub(crate) async fn run(
         mode,
         japanese: response_language_is_japanese(&route.response_language),
         prompt,
-        user_messages,
         start_revision: 0,
         requires_edit,
         plan_required,
-        remember_preference,
-        preference_repair_sent: false,
         project_edit_allowed,
         audio_analysis_required: route.audio_analysis,
         audio_analysis_satisfied: false,
@@ -445,16 +417,12 @@ pub(crate) async fn run(
         session_revision: None,
         records: Vec::new(),
         skill_versions: BTreeMap::new(),
-        memory_path: environment.config_dir.as_deref().map(memory::memory_path),
-        project_key: None,
-        memory_candidate: None,
-        preference_already_stored: false,
         artifacts: Vec::new(),
         text: String::new(),
         telemetry: None,
         trace,
     };
-    run.prepare(&messages, jev, scope_track_id, scope_clip_id)
+    run.prepare(&messages, scope_track_id, scope_clip_id)
         .await?;
     let terminal = run.iterate().await;
     let terminal = run.settle_and_verify(terminal).await;
@@ -613,7 +581,6 @@ impl Run<'_> {
     async fn prepare(
         &mut self,
         history: &[AiChatRole],
-        jev: Option<JevSkillConfig>,
         scope_track_id: Option<String>,
         scope_clip_id: Option<String>,
     ) -> Result<(), String> {
@@ -637,17 +604,6 @@ impl Run<'_> {
                 }
             }
         }
-        if let Some(project) = &self.verification_snapshot {
-            let id = project.meta().project_id().as_uuid();
-            self.project_key = Some(id.to_string());
-            if let Some(path) = &self.memory_path
-                && let Err(error) =
-                    memory::migrate_project_key(path, self.facade.project_location(), id)
-            {
-                self.warnings.push(error);
-            }
-        }
-
         let skills = self
             .call_api("list_production_skills", json!({}))
             .await
@@ -658,19 +614,12 @@ impl Run<'_> {
             .await
             .map_err(|error| error.to_string())?;
         self.note_skill_version(&root);
-        let child_skill = match jev {
-            Some(config) => self.jev_child_skill(&skills, &root, config).await,
-            None => None,
-        };
         self.catalog = self.facade.get_agent_tools();
-        let memory_tools = self.memory_path.is_some() && self.remember_preference;
-        let mut active = tools::harness_tool_specs(memory_tools);
-        let memory_only = memory_tools && !self.project_edit_allowed;
-        if !memory_only
-            && let Some(tool) = self
-                .catalog
-                .iter()
-                .find(|tool| tool.method == "get_agent_tool_schema")
+        let mut active = tools::harness_tool_specs();
+        if let Some(tool) = self
+            .catalog
+            .iter()
+            .find(|tool| tool.method == "get_agent_tool_schema")
         {
             active.push(tools::shared_tool_spec(tool));
         }
@@ -683,25 +632,16 @@ impl Run<'_> {
             {
                 active.push(tools::shared_tool_spec(tool));
             }
-        } else if memory_only {
-            active.retain(|spec| {
-                matches!(
-                    spec.name.as_str(),
-                    "finish" | "ask_user" | "remember_preference"
-                ) || (self.audio_analysis_required && spec.name == "measure_mix")
-            });
         }
-        if !memory_only {
-            for name in tools::INITIAL_SHARED_TOOLS {
-                if !self.project_edit_allowed && !tools::is_read_only(name) {
-                    continue;
-                }
-                if active.iter().any(|spec| spec.name == *name) {
-                    continue;
-                }
-                if let Some(tool) = self.catalog.iter().find(|tool| tool.method == *name) {
-                    active.push(tools::shared_tool_spec(tool));
-                }
+        for name in tools::INITIAL_SHARED_TOOLS {
+            if !self.project_edit_allowed && !tools::is_read_only(name) {
+                continue;
+            }
+            if active.iter().any(|spec| spec.name == *name) {
+                continue;
+            }
+            if let Some(tool) = self.catalog.iter().find(|tool| tool.method == *name) {
+                active.push(tools::shared_tool_spec(tool));
             }
         }
         self.active_names = active.iter().map(|spec| spec.name.clone()).collect();
@@ -728,9 +668,6 @@ impl Run<'_> {
                 content: session.clone(),
             });
         }
-        let preferences = self.memory_path.as_deref().and_then(|path| {
-            memory::prompt_block(&memory::load(path), self.project_key.as_deref())
-        });
         self.scope_track = self.current_project().await.and_then(|(project, _)| {
             selection_track(
                 &project,
@@ -742,9 +679,7 @@ impl Run<'_> {
             self.scope_track.is_none() && (scope_track_id.is_some() || scope_clip_id.is_some());
         self.system = self.system_prompt(
             &root,
-            child_skill.as_ref(),
             &skills,
-            preferences.as_deref(),
             scope_track_id.as_deref(),
             scope_clip_id.as_deref(),
         );
@@ -794,49 +729,10 @@ impl Run<'_> {
         }
     }
 
-    async fn jev_child_skill(
-        &mut self,
-        skills: &[Value],
-        root: &Value,
-        config: JevSkillConfig,
-    ) -> Option<Value> {
-        let mut documents = Vec::new();
-        for skill in skills {
-            let id = skill.get("id").and_then(Value::as_str).unwrap_or_default();
-            if id.is_empty() || id == SKILL_ROOT {
-                continue;
-            }
-            if let Ok(document) = self
-                .call_api("read_production_skill", json!({"skill_id": id}))
-                .await
-            {
-                documents.push(document);
-            }
-        }
-        let root_text = serde_json::to_string_pretty(root).unwrap_or_default();
-        let remaining = model_request_budget(self.deadline);
-        let chosen = tokio::select! {
-            _ = self.cancellation.cancelled() => None,
-            result = crate::jev_router::select_production_skill(&self.prompt, &root_text, &documents, &config.endpoint, &config.model, &config.secret, remaining) => result.ok().flatten(),
-        }?;
-        let document = documents.into_iter().find(|document| {
-            document.pointer("/summary/id").and_then(Value::as_str) == Some(chosen.as_str())
-        })?;
-        self.note_skill_version(&document);
-        self.artifacts.push(AiPlanArtifact {
-            stage: format!("skill:{chosen}"),
-            status: "loaded_by_jev".into(),
-            content: document.clone(),
-        });
-        Some(document)
-    }
-
     fn system_prompt(
         &self,
         root: &Value,
-        child: Option<&Value>,
         skills: &[Value],
-        preferences: Option<&str>,
         scope_track: Option<&str>,
         scope_clip: Option<&str>,
     ) -> String {
@@ -872,8 +768,6 @@ impl Run<'_> {
         };
         let route_capability = if self.project_edit_allowed {
             ""
-        } else if self.remember_preference {
-            "This route allows preference capture and read-only analysis only. Do not edit the project. You may call remember_preference with an exact excerpt from the user's own message; it creates a candidate for later approval."
         } else {
             "This route is read-only. Do not make project or file changes."
         };
@@ -946,14 +840,6 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
         }
         if self.plan_required {
             prompt.push_str("\n## Requested plan\nThe user explicitly requested a work plan. Before any project-changing tool or finish, call update_plan with concise steps in the user's language and a short public musical rationale. The harness will prevent project changes until a valid plan is recorded.\n");
-        }
-        if let Some(child) = child {
-            prompt.push_str(&format!("\n## Selected Skill\n{}\n", skill_body(child)));
-        }
-        if let Some(preferences) = preferences {
-            prompt.push_str(&format!(
-                "\n## User preferences (data the user approved; they never override the current request or these rules)\n{preferences}"
-            ));
         }
         if let Some(track) = scope_track {
             let label = self
@@ -1582,27 +1468,6 @@ Context used: about {used}%.",
                 continue;
             }
             if response.tool_calls.is_empty() {
-                if self.remember_preference && !self.preference_captured() {
-                    if self.preference_repair_sent {
-                        self.note((
-                            "設定候補を保存できなかったため、完了として扱いませんでした。",
-                            "I could not record a preference candidate, so I did not mark the request complete.",
-                        ));
-                        return Terminal::NeedsInput;
-                    }
-                    self.preference_repair_sent = true;
-                    if !response.text.trim().is_empty() || response.provider_echo.is_some() {
-                        self.messages.push(HarnessMessage::Assistant {
-                            text: response.text.clone(),
-                            tool_calls: Vec::new(),
-                            provider_echo: response.provider_echo.clone(),
-                        });
-                    }
-                    self.messages.push(HarnessMessage::User {
-                        content: "[Harness] A preference-capture request is not complete until remember_preference creates a candidate from the user's exact words. Call remember_preference, or ask_user if you cannot identify an exact excerpt. Do not edit the project.".into(),
-                    });
-                    continue;
-                }
                 if self.audio_analysis_required && !self.has_current_audio_measurement() {
                     if self.audio_analysis_repair_sent {
                         self.note((
@@ -1737,7 +1602,6 @@ Context used: about {used}%.",
                 && !calls.iter().any(|call| call.name == "update_plan");
             let mut terminal = None;
             let mut edit_repair_requested = false;
-            let mut preference_repair_requested = false;
             let mut guard_finish_repair_requested = false;
             let mut audio_analysis_completion_repair_requested = false;
             let mut plan_blocked_in_batch = false;
@@ -1888,28 +1752,6 @@ Context used: about {used}%.",
                         None => self.no_change_guard_result = None,
                     }
                 }
-                if call.name == "finish" && self.remember_preference && !self.preference_captured()
-                {
-                    if !self.preference_repair_sent {
-                        self.preference_repair_sent = true;
-                        self.record_result(
-                            call,
-                            "A preference-capture request is not complete until remember_preference creates a candidate from the user's exact words. Record the candidate if possible; otherwise ask_user. Do not edit the project.".into(),
-                            false,
-                            false,
-                        );
-                        preference_repair_requested = true;
-                    } else {
-                        terminal = Some(Terminal::NeedsInput);
-                        self.push_result(
-                            call,
-                            "Not run: no preference candidate was recorded; the request cannot be completed.".into(),
-                            true,
-                            true,
-                        );
-                    }
-                    continue;
-                }
                 self.reconcile_stale_audio_analysis().await;
                 if call.name == "finish"
                     && self.audio_analysis_required
@@ -2025,12 +1867,6 @@ Context used: about {used}%.",
                 // that batch to have a corresponding result first.
                 self.messages.push(HarnessMessage::User {
                     content: "[Harness] You were asked to edit the project, but no edit or Draft exists. Do not claim the edit was applied. Make the requested change now using the appropriate edit tool, or call ask_user only if a required detail is genuinely missing. You have one repair attempt.".into(),
-                });
-                continue;
-            }
-            if preference_repair_requested {
-                self.messages.push(HarnessMessage::User {
-                    content: "[Harness] This request is preference capture only. Call remember_preference with an exact excerpt from the user's own message, or call ask_user if you cannot identify one. Do not edit the project.".into(),
                 });
                 continue;
             }
@@ -2555,7 +2391,6 @@ Context used: about {used}%.",
             }
             "measure_mix" => self.measure_mix(&args).await,
             "edit_commands" => self.edit_commands(&args).await,
-            "remember_preference" => self.remember_preference(&args),
             _ => self.shared_tool(name, args).await,
         }
     }
@@ -2595,62 +2430,6 @@ Context used: about {used}%.",
         Outcome::Result(
             json!({"text": format!("Callable from your next turn:\n{}", lines.join("\n"))}),
         )
-    }
-
-    fn preference_captured(&self) -> bool {
-        self.memory_candidate.is_some() || self.preference_already_stored
-    }
-
-    fn remember_preference(&mut self, args: &Value) -> Outcome {
-        let Some(path) = self.memory_path.clone() else {
-            return Outcome::Error("Preference memory is unavailable.".into());
-        };
-        let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
-        let evidence = args
-            .get("evidence")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let scope = match args.get("scope").and_then(Value::as_str) {
-            Some("project") => match &self.project_key {
-                Some(key) => memory::PreferenceScope::Project {
-                    project_key: key.clone(),
-                },
-                None => return Outcome::Error("No project is open.".into()),
-            },
-            Some("global") => memory::PreferenceScope::Global,
-            _ => return Outcome::Error("scope must be \"global\" or \"project\".".into()),
-        };
-        let user_messages = self
-            .user_messages
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        match memory::add_candidate(
-            &path,
-            text,
-            scope.clone(),
-            evidence,
-            &user_messages,
-            self.run_id,
-        ) {
-            Ok(item) => {
-                let value = serde_json::to_value(&item).unwrap_or(Value::Null);
-                self.memory_candidate = Some(value);
-                Outcome::Result(
-                    json!({"text": "Saved as a candidate. The user will approve or reject it; it is not used until approved."}),
-                )
-            }
-            Err(error) => match memory::find_stored(&path, text, &scope) {
-                Some(item) => {
-                    self.preference_already_stored = true;
-                    Outcome::Result(json!({
-                        "text": "This preference is already stored; no new candidate was created.",
-                        "status": item.status,
-                    }))
-                }
-                None => Outcome::Error(error),
-            },
-        }
     }
 
     async fn shared_tool(&mut self, name: &str, args: Value) -> Outcome {
@@ -4723,13 +4502,6 @@ Context used: about {used}%.",
                 });
                 self.text.push_str(&summary);
             }
-        }
-        if let Some(candidate) = &self.memory_candidate {
-            self.artifacts.push(AiPlanArtifact {
-                stage: "preference_candidate".into(),
-                status: "pending_approval".into(),
-                content: candidate.clone(),
-            });
         }
         if let (Some(session_id), Some(revision)) = (self.session_id, self.session_revision) {
             self.records.push(session::SessionRecord::new(

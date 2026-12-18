@@ -83,7 +83,6 @@ async fn semantic_routes_use_the_selected_model() {
             true,
             false,
             false,
-            None,
             &RealAiProvider,
             &kind,
             endpoint,
@@ -131,7 +130,6 @@ async fn semantic_routes_use_the_selected_model() {
         true,
         false,
         false,
-        None,
         &RealAiProvider,
         &kind,
         endpoint,
@@ -148,14 +146,13 @@ async fn semantic_routes_use_the_selected_model() {
     );
     let consultation = [AiChatRole {
         role: "user".into(),
-        content: "Measure the project's current loudness and remember that I prefer -14 LUFS. Do not change the project.".into(),
+        content: "Measure the project's current loudness and tell me how it compares with -14 LUFS. Do not change the project.".into(),
     }];
     let route = route_prompt(
         &consultation,
         true,
         false,
         false,
-        None,
         &RealAiProvider,
         &kind,
         endpoint,
@@ -168,5 +165,4 @@ async fn semantic_routes_use_the_selected_model() {
     assert_eq!(route.mode, ResponseMode::AnswerWithProjectContext);
     assert!(!route.command_schema);
     assert!(route.audio_analysis);
-    assert!(route.remember_preference);
 }

@@ -61,7 +61,7 @@ pub struct NamedAiConnection {
 }
 
 /// Settings related to the AI assistant partner.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiSettings {
     /// Registered compatible services.
     #[serde(default)]
@@ -78,44 +78,10 @@ pub struct AiSettings {
     /// Retired: AI requests have no time limit. Older settings files may still
     /// contain a value; it is read and ignored.
     pub timeout_seconds: Option<u32>,
-    /// Prefer TypeSafe Jev for fast typed prompt routing when configured.
-    #[serde(default)]
-    pub jev_enabled: bool,
-    /// TypeSafe System One endpoint. Kept configurable for compatible gateways and tests.
-    #[serde(default = "default_jev_endpoint")]
-    pub jev_endpoint: String,
-    /// TypeSafe System One model identifier.
-    #[serde(default = "default_jev_model")]
-    pub jev_model: String,
     /// Let reasoning-capable models think before answering in Partner runs.
     /// The reasoning is streamed to the Partner panel as it is generated.
     #[serde(default)]
     pub partner_reasoning: bool,
-}
-
-fn default_jev_endpoint() -> String {
-    "https://api.typesafe.ai/v1/systemone".to_owned()
-}
-
-fn default_jev_model() -> String {
-    "jev-latest".to_owned()
-}
-
-impl Default for AiSettings {
-    fn default() -> Self {
-        Self {
-            connections: Vec::new(),
-            local_endpoints: Default::default(),
-            provider: None,
-            endpoint: None,
-            model: None,
-            timeout_seconds: None,
-            jev_enabled: false,
-            jev_endpoint: default_jev_endpoint(),
-            jev_model: default_jev_model(),
-            partner_reasoning: false,
-        }
-    }
 }
 
 /// Settings related to generic user preferences (e.g. language).
@@ -680,6 +646,8 @@ mod tests {
         legacy["ai"]["provider"] = serde_json::json!("gemini");
         legacy["ai"]["model"] = serde_json::json!("gemini-test");
         legacy["ai"]["jev_enabled"] = serde_json::json!(true);
+        legacy["ai"]["jev_endpoint"] = serde_json::json!("https://api.typesafe.ai/v1/systemone");
+        legacy["ai"]["jev_model"] = serde_json::json!("jev-latest");
         legacy["ai"]["cloud_consent"] = serde_json::json!(false);
         legacy["ai"]["jev_cloud_consent"] = serde_json::json!(false);
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -690,11 +658,16 @@ mod tests {
             Some(crate::ai_provider::AiProviderKind::Gemini)
         );
         assert_eq!(settings.ai.model.as_deref(), Some("gemini-test"));
-        assert!(settings.ai.jev_enabled);
         save_settings(&path, &settings).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved["ai"].get("cloud_consent").is_none());
         assert!(saved["ai"].get("jev_cloud_consent").is_none());
+        for retired in ["jev_enabled", "jev_endpoint", "jev_model"] {
+            assert!(
+                saved["ai"].get(retired).is_none(),
+                "{retired} must be dropped"
+            );
+        }
     }
 
     #[test]

@@ -404,7 +404,6 @@ mod tests {
                 draft_only: false,
                 response_language: "ja".to_owned(),
                 plan_kind: crate::jev_router::RoutePlanKind::MidiTrack,
-                remember_preference: false,
                 requires_new_track: true,
                 requires_new_clip: true,
                 sample_consideration: false,

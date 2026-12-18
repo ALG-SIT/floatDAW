@@ -73,7 +73,6 @@ fn macos_reads_one_item_for_all_stored_providers() {
         "gemini",
         "anthropic",
         "chatgpt_plan_session",
-        "jev",
         "compatible-test",
     ];
     let bundle: Bundle = providers
@@ -100,7 +99,7 @@ fn macos_bundle_denial_does_not_probe_legacy_items() {
     let raw = Arc::new(MemoryKeychain::default());
     raw.deny_reads.store(true, Ordering::Relaxed);
     let store = CredentialCache::new(raw.clone(), dir.path().into());
-    for key in ["open_ai", "gemini", "jev", "open_ai"] {
+    for key in ["open_ai", "gemini", "anthropic", "open_ai"] {
         assert!(store.read_secret(key).is_err());
     }
     assert_eq!(*raw.reads.lock().unwrap(), [BUNDLE]);
@@ -155,7 +154,7 @@ fn writes_are_visible_in_other_store_instances_and_keep_unrelated_keys() {
         gui.read_secret("open_ai").unwrap().as_deref(),
         Some("first")
     );
-    headless.save_secret("jev", "unrelated").unwrap();
+    headless.save_secret("anthropic", "unrelated").unwrap();
     assert_eq!(
         headless.read_secret("open_ai").unwrap().as_deref(),
         Some("first")
@@ -169,7 +168,7 @@ fn writes_are_visible_in_other_store_instances_and_keep_unrelated_keys() {
     assert_eq!(gui.read_secret("open_ai").unwrap(), None);
     assert_eq!(headless.read_secret("open_ai").unwrap(), None);
     assert_eq!(
-        gui.read_secret("jev").unwrap().as_deref(),
+        gui.read_secret("anthropic").unwrap().as_deref(),
         Some("unrelated")
     );
 }
@@ -200,20 +199,20 @@ fn refresh_rechecks_successful_reads_without_reprompting_after_denial() {
 fn legacy_denial_stops_automatic_exploration_of_other_keys() {
     let dir = tempfile::tempdir().unwrap();
     let raw = Arc::new(MemoryKeychain::default());
-    for key in ["open_ai", "gemini", "jev"] {
+    for key in ["open_ai", "gemini", "anthropic"] {
         raw.save_secret(key, "fixture").unwrap();
     }
     *raw.denied_key.lock().unwrap() = Some("open_ai".into());
     let store = CredentialCache::new(raw.clone(), dir.path().into());
     assert!(store.read_secret("open_ai").is_err());
     let _ = store.read_secret("gemini");
-    let _ = store.read_secret("jev");
+    let _ = store.read_secret("anthropic");
     assert_eq!(*raw.reads.lock().unwrap(), [BUNDLE, "open_ai"]);
 }
 
 #[test]
-fn explicit_provider_and_jev_reads_retry_but_status_does_not() {
-    for key in ["open_ai", "jev"] {
+fn explicit_provider_reads_retry_but_status_does_not() {
+    for key in ["open_ai", "anthropic"] {
         let dir = tempfile::tempdir().unwrap();
         let raw = Arc::new(MemoryKeychain::default());
         raw.save_secret(key, "fixture").unwrap();

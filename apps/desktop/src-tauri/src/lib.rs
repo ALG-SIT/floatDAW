@@ -56,6 +56,7 @@ pub mod plugin_catalog;
 mod plugin_editors;
 mod plugin_presets;
 mod plugin_sound_library;
+pub(crate) mod retired_data;
 mod runtime;
 mod sample_musical;
 /// Secure storage for credentials and API keys.
@@ -1735,8 +1736,6 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::get_recent_projects,
         commands::remove_recent_project,
         commands::list_project_templates,
-        commands::list_partner_memory,
-        commands::review_partner_memory,
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
@@ -1854,9 +1853,6 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::delete_ai_secret,
         commands::has_ai_secret,
         commands::ai_secret_source,
-        commands::save_jev_secret,
-        commands::delete_jev_secret,
-        commands::jev_secret_source,
         commands::chatgpt_plan_sign_in,
         commands::chatgpt_plan_cancel_sign_in,
         commands::chatgpt_plan_status,
@@ -1885,8 +1881,6 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::get_recent_projects,
         commands::remove_recent_project,
         commands::list_project_templates,
-        commands::list_partner_memory,
-        commands::review_partner_memory,
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
@@ -2007,9 +2001,6 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::delete_ai_secret,
         commands::has_ai_secret,
         commands::ai_secret_source,
-        commands::save_jev_secret,
-        commands::delete_jev_secret,
-        commands::jev_secret_source,
         commands::chatgpt_plan_sign_in,
         commands::chatgpt_plan_cancel_sign_in,
         commands::chatgpt_plan_status,
@@ -2422,6 +2413,14 @@ fn initialize_desktop_runtime(
     );
 
     let config_dir = config_dir_for_app(&app).map_err(std::io::Error::other)?;
+    // Retired Partner memory and Jev credential: removed once; never blocks startup.
+    if let Some(secrets) = app.try_state::<crate::secrets::AiSecretManager>() {
+        for failure in crate::retired_data::retire_partner_memory_and_jev(&config_dir, || {
+            secrets.purge_retired_jev_secret()
+        }) {
+            eprintln!("Float DAW retired-data cleanup skipped: {failure}");
+        }
+    }
     let builtin_only = crate::headless::builtin_only_catalog(
         args.no_audio,
         std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
