@@ -175,4 +175,23 @@ describe("確定後のちらつき（遅延付きIPC）", () => {
     await act(async () => { for (let i = 0; i < 12; i++) await frame(); });
     expect(host.querySelector("#shown")!.textContent).toBe("10");
   });
+
+  it("猶予中に同じkeyで次の確定があっても、後の確定は自分の猶予を最後まで保つ", async () => {
+    let api!: { commit: (x: number) => Promise<boolean> };
+    function Twice() {
+      const [committed] = useState(10);
+      const { view, hold } = useCommitHolds(committed);
+      useEffect(() => { api = { commit: (x) => hold(() => x, async () => true, "value") }; });
+      return <span id="shown">{view}</span>;
+    }
+    await act(async () => root.render(<Twice />));
+    await act(async () => { await api.commit(40); });
+    await act(async () => { for (let i = 0; i < 6; i++) await frame(); });
+    await act(async () => { await api.commit(50); });
+    // 最初の確定の猶予が切れる頃（あと数フレーム）でも、後の確定の値を表示し続ける。
+    await act(async () => { for (let i = 0; i < 4; i++) await frame(); });
+    expect(host.querySelector("#shown")!.textContent).toBe("50");
+    await act(async () => { for (let i = 0; i < 12; i++) await frame(); });
+    expect(host.querySelector("#shown")!.textContent).toBe("10");
+  });
 });

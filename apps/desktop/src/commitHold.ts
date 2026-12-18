@@ -185,7 +185,8 @@ export function useCommitHolds<S>(source: S, scope?: unknown): CommitHolds<S> {
       store.settle(holdKey, gen);
       const cancel = afterFrames(SETTLE_GRACE_FRAMES, () => {
         cancels.current.delete(cancel);
-        if (mounted.current && store.releaseSettled()) setVersion(current => current + 1);
+        // 自分の世代だけを解除する。直後に別の確定があっても、その猶予は奪わない。
+        if (mounted.current && store.release(holdKey, gen)) setVersion(current => current + 1);
       });
       cancels.current.add(cancel);
       return true;
