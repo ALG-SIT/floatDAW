@@ -58,6 +58,9 @@ import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
 import { panToPercent } from "./panUnits";
 import { useMagicArrival, type MagicCommitSignal } from "./partnerMagic";
+import { useCommitHolds } from "./commitHold";
+import { automationPoint, clipEdits, loopRegion, markerPosition, overlapPrediction } from "./commitPredictors";
+import { onLoop, onMarkers, onTracks, useTimelineHolds } from "./timelineCommitHold";
 import { CHORD_LANE_HEIGHT } from "./components/ChordLane";
 import { isTextEditingTarget } from "./desktopInteraction";
 
@@ -112,8 +115,11 @@ interface Props {
   snapMode: SnapMode;
   onSnapModeChange: (mode: SnapMode) => void;
   onSelectionChange: (ids: Set<string>, lastId: string | null) => void;
-  onApplyBatch: (batch: Batch) => void;
-  onApplyInternalBatch: (batch: Batch) => void;
+  /** Promise を返すと、確定後の表示を反映（または失敗）まで保持する。 */
+  onApplyBatch: (batch: Batch) => void | Promise<unknown>;
+  onApplyInternalBatch: (batch: Batch) => void | Promise<unknown>;
+  /** プロジェクトの識別。変わると確定後の保持を破棄する。 */
+  projectScope?: string;
   onConsolidate: (clipIds: string[]) => void;
   loopEnabled: boolean;
   loopStart: number;
@@ -190,10 +196,10 @@ export interface TimelineRef {
 const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const { t, language } = useI18n();
   const {
-    tracks,
-    projectTracks = tracks,
+    tracks: sourceTracks,
+    projectTracks: sourceProjectTracks = sourceTracks,
     trackGroups,
-    markers,
+    markers: sourceMarkers,
     sampleRate,
     tempoBpm,
     tempoChanges = [],
@@ -210,12 +216,19 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     onApplyBatch,
     onApplyInternalBatch,
     onConsolidate,
-    loopEnabled,
-    loopStart,
-    loopEnd,
+    loopEnabled: sourceLoopEnabled,
+    loopStart: sourceLoopStart,
+    loopEnd: sourceLoopEnd,
     expandedTrackIds,
     parameterMetadata,
   } = props;
+  // 確定直後、バックエンドの反映が届くまでは確定後の姿を重ねて表示する（編集前の形を見せない）。
+  const { view: held, hold: holdTimeline } = useTimelineHolds({
+    tracks: sourceTracks, projectTracks: sourceProjectTracks, markers: sourceMarkers,
+    loopEnabled: sourceLoopEnabled, loopStart: sourceLoopStart, loopEnd: sourceLoopEnd,
+  }, props.projectScope);
+  const { tracks, projectTracks, markers } = held;
+  const { enabled: loopEnabled, start: loopStart, end: loopEnd } = held.loop;
 
   const tempoLaneOpen = Boolean(props.renderTempoLane);
   const chordLaneOpen = Boolean(props.renderChordLane);
@@ -968,13 +981,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const position = marker.position.type === "musical"
           ? { type: "musical" as const, start: vp ? sampleToBeatTick(targetSample, vp) : marker.position.start }
           : { type: "absolute" as const, start: targetSample };
-        onApplyBatch({
+        void holdTimeline(onMarkers(markerPosition(markerDrag.id, position)), () => onApplyBatch({
           label: t("cmd.moveMarker"),
           commands: [{
             kind: "move_marker",
             payload: { marker_id: markerDrag.id, position }
           }]
-        });
+        }), `marker:${markerDrag.id}`);
       }
       setMarkerDrag(null);
       setMarkerDragDelta(0);
@@ -991,7 +1004,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const start = Math.min(anchor, endpoint);
         const end = Math.max(anchor, endpoint);
         if (end > start) {
-          onApplyBatch({
+          void holdTimeline(onLoop(loopRegion({ enabled: true, start, end })), () => onApplyBatch({
             label: t("cmd.setLoopRegion"),
             commands: [{
               kind: "set_loop_region",
@@ -1001,7 +1014,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                 end_sample: end,
               }
             }]
-          });
+          }), "loop");
         }
       }
       setLoopDragStart(null);
@@ -1052,17 +1065,29 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           to: activeClip.placement, track: tracks[item.trackIndex + drag.trackDelta].track_id } };
       });
 
-      onApplyInternalBatch({ label: drag.duplicate ? t("cmd.duplicateClips") : t("cmd.moveClips"), commands: [...primaryCmds, ...overlapCmds] });
+      // 確定後の位置・トラックと重なり解消（削除・末尾トリム）を、反映が届くまで重ねて表示する。
+      const overlap = overlapPrediction(overlapCmds);
+      const moved = drag.clips.map((item, idx) => ({
+        clipId: activeClips[idx].clip_id,
+        trackId: tracks[item.trackIndex + drag.trackDelta].track_id,
+        patch: { placement: activeClips[idx].placement },
+        base: drag.duplicate ? activeClips[idx] : undefined,
+      }));
+      void holdTimeline(onTracks(clipEdits([...moved, ...overlap.edits], overlap.removals)), () => onApplyInternalBatch({
+        label: drag.duplicate ? t("cmd.duplicateClips") : t("cmd.moveClips"), commands: [...primaryCmds, ...overlapCmds],
+      }), `clips:${activeClips.map(item => item.clip_id).join(",")}`);
       return;
     }
     const clip = drag.primary.clip;
     const edit = edgeEdit(clip, drag.kind, drag.deltaSamples, s => quantize(s, drag.altPressed), timebase);
     if (!edit || edit.length.value === clip.extent.len) return;
     const edge = drag.kind === "loop-end" ? "loop_end" : drag.kind === "trim-start" ? "start" : "end";
-    onApplyBatch({ label: t("cmd.trimClip"), commands: [{ kind: "trim_clip", payload: {
-      clip: clip.clip_id, edge, new_length: edit.length,
-    }}] });
-  }, [buildViewport, seekAt, clearHover, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
+    const { placement, extent, region_window: regionWindow, content } = edit.preview;
+    void holdTimeline(onTracks(clipEdits([{ clipId: clip.clip_id, patch: { placement, extent, region_window: regionWindow, content } }])),
+      () => onApplyBatch({ label: t("cmd.trimClip"), commands: [{ kind: "trim_clip", payload: {
+        clip: clip.clip_id, edge, new_length: edit.length,
+      }}] }), `clip:${clip.clip_id}`);
+  }, [holdTimeline, buildViewport, seekAt, clearHover, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => projectClips.get(id)).filter((item): item is LocatedClip => Boolean(item)), [projectClips, selectedClipIds]);
@@ -1734,13 +1759,13 @@ interface AutomationLaneViewProps {
   view: ViewState;
   quantize: (sample: number, forceOff?: boolean) => number;
   sampleRate: number;
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => void | Promise<unknown>;
   parameterMetadata: ParameterMetadata[];
   buildViewport: () => Viewport | null;
 }
 
 const AutomationLaneView = ({
-  lane,
+  lane: sourceLane,
   trackId,
   top,
   height,
@@ -1752,6 +1777,9 @@ const AutomationLaneView = ({
   buildViewport,
 }: AutomationLaneViewProps) => {
   const { t } = useI18n();
+  // 点を離した直後、反映が届くまでは確定後の点を重ねて表示する（編集前の位置に戻って見えない）。
+  const { view: heldPoints, hold: holdPoints } = useCommitHolds(sourceLane.points);
+  const lane = useMemo(() => heldPoints === sourceLane.points ? sourceLane : { ...sourceLane, points: heldPoints }, [heldPoints, sourceLane]);
   const [focusedPoint, setFocusedPoint] = useState<number | null>(null);
   const [draggedPoints, setDraggedPoints] = useState<AutomationPoint[] | null>(null);
   const [pointMenu, setPointMenu] = useState<{ index: number; expected: AutomationPoint; target: string; x: number; y: number } | null>(null);
@@ -1900,17 +1928,18 @@ const AutomationLaneView = ({
     previewStartedRef.current = false;
     setDraggedPoints(null);
     const previewer = previewRef.current;
-    void (async () => {
+    // 保持はプレビュー終了の待ちより前に始める（その待ちの間も確定後の点を見せる）。
+    void holdPoints(automationPoint(index, expected, point.at, point.value), async () => {
       // Keep the durable edit in this task's continuation, outside the
       // previewer's lifecycle. Unmounting the lane can retire previews, but
       // it must not discard a point the user already released.
       await previewer?.commit(async () => {});
       await invoke("preview_automation_value", { target: lane.target, value: point.value, end: true }).catch(() => undefined);
-      onApplyBatch({ label: t("cmd.moveAutomationPoint"), commands: [{
+      return onApplyBatch({ label: t("cmd.moveAutomationPoint"), commands: [{
         kind: "update_automation_point",
         payload: { target, point_index: index, expected, at: point.at, value: point.value },
       }] });
-    })();
+    }, `automation:${index}`);
   };
   const handlePointContextMenu = (e: React.MouseEvent, index: number) => {
     e.preventDefault();

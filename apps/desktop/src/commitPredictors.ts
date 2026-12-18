@@ -88,10 +88,13 @@ export function eventEdits(clipId: string, edits: EventEdit[]): HoldApply<ClipDe
   };
 }
 
-/** リージョンの確定後の姿。`patch` を現在のクリップへ重ね、`base` があれば（複製）無いときに追加する。 */
+/**
+ * リージョンの確定後の姿。`patch` を現在のクリップへ重ね、`base` があれば（複製）無いときに追加する。
+ * `trackId` を省くと現在のトラックのまま。
+ */
 export interface ClipHoldEdit {
   clipId: string;
-  trackId: string;
+  trackId?: string;
   patch?: Partial<ClipDetail>;
   base?: ClipDetail;
 }
@@ -100,8 +103,11 @@ function samePlacement(a: ClipPlacement, b: ClipPlacement) {
   return a.type === b.type && a.start === b.start;
 }
 
-function sameExtent(a: ClipDetail["extent"], b: ClipDetail["extent"]) {
-  return a.type === b.type && a.len === b.len;
+/** 位置・長さ・反復窓がすべて`patch`と同じか（中身の差は反映済みの判定に使わない）。 */
+function clipMatches(clip: ClipDetail, patch: Partial<ClipDetail>): boolean {
+  return (patch.placement === undefined || samePlacement(patch.placement, clip.placement))
+    && (patch.extent === undefined || (patch.extent.type === clip.extent.type && patch.extent.len === clip.extent.len))
+    && (patch.region_window === undefined || JSON.stringify(patch.region_window) === JSON.stringify(clip.region_window));
 }
 
 /** 移動・リサイズ・反復・複製・削除したリージョンをトラック配列へ重ねる。 */
@@ -123,7 +129,8 @@ export function clipEdits(edits: ClipHoldEdit[], removals: string[] = []): HoldA
     }
     for (const edit of edits) {
       const found = find(edit.clipId);
-      const targetIndex = next.findIndex(track => track.track_id === edit.trackId);
+      const targetIndex = edit.trackId === undefined
+        ? (found?.trackIndex ?? -1) : next.findIndex(track => track.track_id === edit.trackId);
       if (targetIndex < 0) continue;
       if (!found) {
         if (!edit.base) continue;
@@ -132,10 +139,7 @@ export function clipEdits(edits: ClipHoldEdit[], removals: string[] = []): HoldA
         continue;
       }
       const patch = edit.patch ?? {};
-      const same = found.trackIndex === targetIndex
-        && (!patch.placement || samePlacement(patch.placement, found.clip.placement))
-        && (!patch.extent || sameExtent(patch.extent, found.clip.extent));
-      if (same) continue;
+      if (found.trackIndex === targetIndex && clipMatches(found.clip, patch)) continue;
       const updated = { ...found.clip, ...patch };
       next = next.map((track, index) => {
         if (index === found.trackIndex && index === targetIndex) {
@@ -148,6 +152,23 @@ export function clipEdits(edits: ClipHoldEdit[], removals: string[] = []): HoldA
     }
     return next;
   };
+}
+
+/**
+ * 重なり解消のコマンド（削除と末尾トリム）を重ねる対象へ変換する。
+ * 先頭トリムと分割は、移動したリージョンの下に隠れるため予測せずバックエンドの結果を待つ。
+ */
+export function overlapPrediction(commands: readonly { kind: string; payload: unknown }[]): { edits: ClipHoldEdit[]; removals: string[] } {
+  const edits: ClipHoldEdit[] = [];
+  const removals: string[] = [];
+  for (const command of commands) {
+    if (command.kind === "delete_clip") removals.push((command.payload as { clip: string }).clip);
+    if (command.kind === "trim_clip") {
+      const payload = command.payload as { clip: string; edge: string; new_length: { type: ClipDetail["extent"]["type"]; value: number } };
+      if (payload.edge === "end") edits.push({ clipId: payload.clip, patch: { extent: { type: payload.new_length.type, len: payload.new_length.value } } });
+    }
+  }
+  return { edits, removals };
 }
 
 export function markerPosition(markerId: string, position: ClipPlacement): HoldApply<MarkerDetail[]> {

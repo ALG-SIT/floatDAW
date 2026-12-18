@@ -4965,19 +4965,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
-                  void applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
-                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); });
-                } else {
-                  const source = pendingTimelineSource.current;
-                  pendingTimelineSource.current = "ui";
-                  void applyBatch(batch, source, undefined, ui.project?.revision);
+                  return applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
+                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); return applied; });
                 }
+                const source = pendingTimelineSource.current;
+                pendingTimelineSource.current = "ui";
+                return applyBatch(batch, source, undefined, ui.project?.revision);
               }}
               onApplyInternalBatch={(batch) => {
                 // Overlap cleanup is part of the user's move/paste transaction, not an
                 // independently requested deletion. The facade still validates and audits it.
-                void run(() => invoke("apply_internal_arrangement_batch", { batch }));
+                return run(() => invoke("apply_internal_arrangement_batch", { batch }));
               }}
+              projectScope={ui.project?.project_path}
               onConsolidate={(clipIds) => void run(() => invoke("consolidate_clips", { clipIds }))}
               loopEnabled={transport?.loop_enabled ?? false}
               loopStart={transport?.loop_start ?? 0}

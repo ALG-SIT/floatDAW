@@ -118,7 +118,7 @@ describe("ピアノロールの確定直後表示（IPC遅延100ms）", () => {
 
   it("ベロシティを確定してから反映まで、バーの高さが編集前に戻らない", async () => {
     const original: MidiNote = { start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 72 };
-    const view = mount({ initial: [original], latency: 100, result: [{ ...original, velocity: 72 }], onBatch: vi.fn() });
+    const view = mount({ initial: [original], latency: 100, onBatch: vi.fn() });
     await view.render();
     const wrapper = view.host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
     Object.defineProperty(wrapper, "getBoundingClientRect", { value: () => ({ left: 0, top: 0, right: 900, bottom: 100, width: 900, height: 100, x: 0, y: 0, toJSON() {} }) });
