@@ -312,7 +312,7 @@ export function ChannelStripInserts({
                   builtinEntries={builtinInstruments}
                   catalog={catalog}
                   disabled={busy}
-                  trigger={<span aria-hidden="true">+I</span>}
+                  trigger={<Icon name="plus" size={12} />}
                   onOpen={() => {
                     onAddEffect(track.track_id);
                     onSetEffectBrowserOpen(false);
