@@ -67,22 +67,22 @@ describe("MIDI export dialog", () => {
     expect(checkbox("Muted Keys").checked).toBe(false);
   });
 
-  it("asks once inline before replacing a manually entered path", async () => {
-    mockInvoke.mockRejectedValueOnce("output_exists").mockResolvedValueOnce({ tracks: [{ track_id: "a" }], notes: 3 });
+  it("shows the destination read-only and exports only after choosing it with the OS dialog", async () => {
+    mockInvoke.mockImplementation(async command => {
+      if (command === "plugin:dialog|save") return "/scratch/song.mid";
+      return { tracks: [{ track_id: "a" }], notes: 3 };
+    });
     await show();
     const path = host.querySelector<HTMLInputElement>("#midi-export-path")!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(path, "/scratch/song.mid");
-      path.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    expect(path.readOnly).toBe(true);
+    expect(path.value).toBe("");
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    await act(async () => button("Browse...").click());
+    expect(path.value).toBe("/scratch/song.mid");
     await send();
-    const attempted = { outputPath: "/scratch/song.mid", trackIds: ["a"], rangeKind: "all", includeMuted: false, overwrite: false };
-    expect(mockInvoke).toHaveBeenNthCalledWith(1, "export_midi", attempted);
-    expect(document.activeElement).toBe(button("Cancel"));
-    await act(async () => button("Replace file").click());
-    expect(mockInvoke).toHaveBeenNthCalledWith(2, "export_midi", { ...attempted, overwrite: true });
-    expect(mockInvoke).toHaveBeenCalledTimes(2);
-    expect(document.activeElement?.textContent).toBe("Close");
+    expect(mockInvoke).toHaveBeenLastCalledWith("export_midi", {
+      outputPath: "/scratch/song.mid", trackIds: ["a"], rangeKind: "all", includeMuted: false, overwrite: true,
+    });
     expect(host.querySelector('[role="status"]')?.textContent).toBe("Exported: 1 tracks, 3 notes");
   });
 });

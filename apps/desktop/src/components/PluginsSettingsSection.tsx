@@ -7,7 +7,6 @@ import { useI18n } from "../i18n";
 import type {
   AppSettings,
   PluginBackendKind,
-  PluginCatalogEntry,
   PluginCatalogSnapshot,
   PluginRole,
   PluginScanStatus,
@@ -19,7 +18,6 @@ import { CloseButton } from "./CloseButton";
 
 export interface PluginsSettingsSectionProps {
   settings?: AppSettings;
-  onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
   onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
   onPluginScanStarted?: () => void;
   pollIntervalMs?: number;
@@ -37,12 +35,11 @@ function isPluginScanRunning(status: PluginScanStatus): boolean {
 
 export function PluginsSettingsSection({
   settings,
-  onInsertPlugin,
   onPluginCatalogChange,
   onPluginScanStarted,
   pollIntervalMs = 800,
 }: PluginsSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
 
   const [catalog, setCatalog] = useState<PluginCatalogSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -52,8 +49,6 @@ export function PluginsSettingsSection({
   const [searchQuery, setSearchQuery] = useState("");
   const [formatFilter, setFormatFilter] = useState<"all" | PluginBackendKind>("all");
   const [roleFilter, setRoleFilter] = useState<"all" | PluginRole>("all");
-  const [newVst3Path, setNewVst3Path] = useState("");
-  const [newClapPath, setNewClapPath] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
 
@@ -226,25 +221,27 @@ export function PluginsSettingsSection({
   );
 
   // Search paths management
+  /** OSのフォルダ選択を開き、選ばれたフォルダを検索パスへ追加する（手入力は受け付けない）。 */
   const handleAddPath = useCallback(
-    (kind: "vst3" | "clap") => {
-      const targetPath = (kind === "vst3" ? newVst3Path : newClapPath).trim();
+    async (kind: "vst3" | "clap") => {
+      let picked: string | string[] | null = null;
+      try {
+        picked = await invoke<string | string[] | null>("plugin:dialog|open", {
+          options: { directory: true, multiple: false, title: t("fbSettings.chooseFolder") },
+        });
+      } catch (e) {
+        console.error("Failed to open folder dialog:", e);
+        return;
+      }
+      const targetPath = (Array.isArray(picked) ? picked[0] : picked)?.trim();
       if (!targetPath) return;
 
       const field = kind === "vst3" ? "vst3_paths" : "clap_paths";
       if (preferences[field].includes(targetPath)) return;
 
-      const nextPreferences: PluginSettings = {
-        ...preferences,
-        [field]: [...preferences[field], targetPath],
-      };
-
-      if (kind === "vst3") setNewVst3Path("");
-      else setNewClapPath("");
-
-      void savePreferences(nextPreferences);
+      void savePreferences({ ...preferences, [field]: [...preferences[field], targetPath] });
     },
-    [newVst3Path, newClapPath, preferences, savePreferences],
+    [preferences, savePreferences, t],
   );
 
   const handleRemovePath = useCallback(
@@ -339,7 +336,6 @@ export function PluginsSettingsSection({
       </SettingsGroup>
 
       {!query && <>
-      {onInsertPlugin && <p className="track-bulk-hint">{t("trackBulk.instrumentFocus")} {t("trackBulk.effectsSelection")}</p>}
       {/* Search and Filters */}
       <div className="plugins-filters-row">
         <div className="plugins-search-input-wrapper">
@@ -403,7 +399,7 @@ export function PluginsSettingsSection({
               <Icon name="instrument" size={32} />
             </div>
             <h4>{t("plugins.emptyTitle")}</h4>
-            <p>{t("plugins.emptyDesc")}</p>
+            {!isAdvanced && <p>{th("plugins.emptyDesc")}</p>}
             <button
               type="button"
               className="btn-confirm"
@@ -483,19 +479,6 @@ export function PluginsSettingsSection({
                   </div>
                 </div>
 
-                {onInsertPlugin && (
-                  <div className="plugin-col-action" role="cell">
-                    <button
-                      type="button"
-                      className="btn-insert-plugin"
-                      disabled={!plugin.enabled || !plugin.available}
-                      onClick={() => onInsertPlugin(plugin)}
-                      title={t("plugins.insertToTrack")}
-                    >
-                      {t("plugins.insertToTrack")}
-                    </button>
-                  </div>
-                )}
               </div>
             ))}
             </div>
@@ -529,26 +512,12 @@ export function PluginsSettingsSection({
               ))}
             </ul>
             <div className="plugins-add-path-row">
-              <input
-                type="text"
-                className="plugins-path-input"
-                value={newVst3Path}
-                onChange={(e) => setNewVst3Path(e.target.value)}
-                placeholder={t("plugins.pathPlaceholder")}
-                aria-label={t("plugins.vst3Paths")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddPath("vst3");
-                  }
-                }}
-              />
               <button
                 type="button"
                 className="plugins-btn-add-path"
-                onClick={() => handleAddPath("vst3")}
+                onClick={() => void handleAddPath("vst3")}
               >
-                {t("plugins.addPath")}
+                {t("fbSettings.addFolder")}
               </button>
             </div>
           </div>
@@ -572,26 +541,12 @@ export function PluginsSettingsSection({
               ))}
             </ul>
             <div className="plugins-add-path-row">
-              <input
-                type="text"
-                className="plugins-path-input"
-                value={newClapPath}
-                onChange={(e) => setNewClapPath(e.target.value)}
-                placeholder={t("plugins.pathPlaceholder")}
-                aria-label={t("plugins.clapPaths")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddPath("clap");
-                  }
-                }}
-              />
               <button
                 type="button"
                 className="plugins-btn-add-path"
-                onClick={() => handleAddPath("clap")}
+                onClick={() => void handleAddPath("clap")}
               >
-                {t("plugins.addPath")}
+                {t("fbSettings.addFolder")}
               </button>
             </div>
           </div>

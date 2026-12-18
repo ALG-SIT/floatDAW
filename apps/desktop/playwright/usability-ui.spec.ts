@@ -142,7 +142,9 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     const travel = strip.locator(".fader-travel");
     const read = async () => page.evaluate(() => (window as unknown as { __vol: number[] }).__vol.slice());
     const b = (await travel.boundingBox())!;
-    const x = b.x + b.width / 2;
+    // 目盛りの上は操作領域ではないので、レールとつまみの列（つまみの中心x）を押す。
+    const thumbBox = (await travel.locator("span").boundingBox())!;
+    const x = thumbBox.x + thumbBox.width / 2;
     // Hit test: the travel's top and bottom pixels belong to the travel, not to a covering element.
     for (const y of [b.y + 1, b.y + b.height - 2]) {
       expect(await travel.evaluate((el, point) => el.contains(document.elementFromPoint(point.x, point.y)), { x, y })).toBe(true);
@@ -158,6 +160,13 @@ for (const size of [{ width: 1280, height: 800 }, { width: 1920, height: 1200 }]
     expect(vols[0]).toBeGreaterThan(5);
     expect(vols[1]).toBeLessThan(-80);
     expect(Math.abs(vols[2])).toBeLessThanOrEqual(1);
+    // 目盛りの文字の上でのホイールはフェーダーを動かさない（ミキサーのスクロールに渡す）。
+    const settled = await travel.getAttribute("aria-valuenow");
+    await page.mouse.move(zb.x + zb.width / 2, zb.y + zb.height / 2);
+    await page.mouse.wheel(0, -120);
+    await page.waitForTimeout(300);
+    await expect(travel).toHaveAttribute("aria-valuenow", settled!);
+    expect((await read()).length).toBe(3);
   });
 }
 

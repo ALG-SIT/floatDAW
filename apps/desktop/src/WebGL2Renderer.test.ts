@@ -167,3 +167,21 @@ it("draws musical positions without tempo labels, even at a tempo change", () =>
   expect(labels.mock.calls.map(([label]) => label)).toContain("1");
   expect(labels.mock.calls.map(([label]) => label)).not.toContain("120.0 BPM");
 });
+
+it("thins ruler numbers by absolute bar index so scrolling never swaps odd and even bars", () => {
+  const labelsAt = (startSample: number) => {
+    const labels: string[] = [];
+    const ctx = { fillText: (label: string) => labels.push(label), fillRect: vi.fn() } as unknown as CanvasRenderingContext2D;
+    // 26px per bar (3692.3 samples/px): numbers must be thinned to every 2nd bar.
+    drawTimelineRuler(ctx, {
+      startSample, endSample: startSample + 96_000 / 26 * 400, widthPx: 400, heightPx: 400,
+      trackCount: 1, laneHeightPx: 80, sampleRate: 48_000, tempoBpm: 120, dpr: 1,
+    });
+    return labels.map(Number);
+  };
+  for (const start of [0, 4_000, 100_000, 190_000, 300_000]) {
+    const labels = labelsAt(start);
+    expect(labels.length).toBeGreaterThan(3);
+    expect(labels.every(bar => (bar - 1) % 2 === 0), `start=${start}: ${labels}`).toBe(true);
+  }
+});

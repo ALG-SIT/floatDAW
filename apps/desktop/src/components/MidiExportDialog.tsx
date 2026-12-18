@@ -93,8 +93,7 @@ export function MidiExportDialog({ tracks, trackColors, onClose }: {
         <div className="export-field">
           <label htmlFor="midi-export-path">{t("export.outputPath")}</label>
           <div className="path-row">
-            <input id="midi-export-path" type="text" value={outputPath} disabled={locked} placeholder="export.mid"
-              onChange={event => { setOutputPath(event.target.value); setPickerPath(null); setError(null); }} />
+            <input id="midi-export-path" type="text" value={outputPath} readOnly disabled={locked} placeholder={t("fbSettings.notChosen")} />
             <button type="button" disabled={locked} onClick={() => void browse()}>{t("export.browse")}</button>
           </div>
         </div>

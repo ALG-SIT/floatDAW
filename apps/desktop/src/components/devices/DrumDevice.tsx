@@ -10,6 +10,7 @@ import type { DeviceController } from "./useDeviceController";
 import { clamp, formatDb, formatMs } from "./deviceMath";
 import { drumPattern } from "./drumPattern";
 import "./drum-v5.css";
+import { Icon } from "../Icon";
 
 /** Pads in kit order, matching `float_dsp::drum_synth::DRUM_PADS`. */
 export const DRUM_PADS = [
@@ -75,7 +76,7 @@ async function triggerPad(instanceId: string, note: number, velocity: number): P
 }
 
 export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles, drumTrack, sampleRate, meters }: DeviceProps) {
-  const { t } = useI18n();
+  const { t, th } = useI18n();
   const [selected, setSelected] = useState(0);
   const [flashed, setFlashed] = useState<number | null>(null);
   const [hovered, setHovered] = useState<{ pad: number; velocity: number } | null>(null);
@@ -142,7 +143,7 @@ export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles, drumTrac
               type="button"
               data-pad-button={item.id}
               aria-pressed={index === selected}
-              title={t("drums.padHint")}
+              title={th("drums.padHint")}
               aria-label={t("drums.padAction", { pad: t(item.label), note: item.note })}
               className={classes.filter(Boolean).join(" ")}
               onPointerDown={(event) => {
@@ -199,7 +200,7 @@ export function DrumDevice({ ctl, instanceId, mediaSlots, canLoadFiles, drumTrac
       {pattern && <section className="drum-pattern">
         <div className="drum-pattern-head">
           <span>{t("drumV5.pattern")} · {pattern.section && `${pattern.section} · `}{t("drumV5.bars", { first: pattern.bar, last: pattern.bar + 1 })}</span>
-          <button type="button" onClick={() => openClip(pattern.clipId)}>{t("drumV5.openClip")} ›</button>
+          <button type="button" onClick={() => openClip(pattern.clipId)}>{t("drumV5.openClip")} <Icon name="chevronRight" size={12} /></button>
         </div>
         {openFailed && <span role="alert">{t("drumV5.openFailed")}</span>}
         {pattern.rows.map(row => <div className="drum-pattern-row" key={row.pad} style={{ "--pad-tone": PAD_TONES[row.pad] } as CSSProperties}>

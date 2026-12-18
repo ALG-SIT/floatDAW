@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { useModalFocus } from "../useModalFocus";
 import type { PluginBusPort, SendRoute } from "../types";
+import { Icon } from "./Icon";
 
 export interface SendChoice {
   destination: string;
@@ -62,7 +63,7 @@ export function MixerSendMenu({ x, y, label, send, choices, onChoose, onCreate, 
     return <button type="button" className="send-choice" key={JSON.stringify([item.destination, item.port])}
       disabled={!!item.reason} title={item.reason ?? item.label} aria-current={current}
       onClick={() => current ? onClose() : onChoose(item)}>
-      <span aria-hidden="true">{current && "✓"}</span><span>{item.label}</span>
+      <span aria-hidden="true">{current && <Icon name="check" size={12} />}</span><span>{item.label}</span>
     </button>;
   }) : <small>{t("common.na")}</small>;
 
@@ -93,12 +94,12 @@ export function MixerSendMenu({ x, y, label, send, choices, onChoose, onCreate, 
         <input ref={search} type="search" placeholder={t("send.search")} aria-label={t("send.searchBuses")}
           value={query} onChange={event => { setBranch(false); setQuery(event.target.value); }} />
         {send && !filter ? <>
-          <button type="button" onClick={onClose} title={label}><span aria-hidden="true">✓</span><span>{label}</span></button>
+          <button type="button" onClick={onClose} title={label}><span aria-hidden="true"><Icon name="check" size={12} /></span><span>{label}</span></button>
           <hr />
           {send.source_output ? <small>{t("send.pluginOutputPreFader")}</small> : [false, true].map(pre =>
             <button type="button" key={String(pre)} aria-pressed={pre === send.pre_fader}
               onClick={pre === send.pre_fader ? onClose : onTogglePre}>
-              <span aria-hidden="true">{pre === send.pre_fader && "✓"}</span>{t(pre ? "send.preFader" : "send.postFader")}
+              <span aria-hidden="true">{pre === send.pre_fader && <Icon name="check" size={12} />}</span>{t(pre ? "send.preFader" : "send.postFader")}
             </button>)}
           <hr />
           <button type="button" onClick={onRemove}>{t("send.disconnect")}</button>
@@ -106,7 +107,7 @@ export function MixerSendMenu({ x, y, label, send, choices, onChoose, onCreate, 
           <button type="button" className="send-menu-buses" ref={buses} aria-expanded={branch}
             onPointerEnter={() => { if (!narrow) setBranch(true); }} onClick={() => setBranch(true)}
             onKeyDown={event => { if (event.key === "ArrowRight") setBranch(true); }}>
-            {t("track.kindBus")}<b aria-hidden="true">›</b>
+            {t("track.kindBus")}<b aria-hidden="true"><Icon name="chevronRight" size={12} /></b>
           </button>
           <hr />
           <button type="button" className="send-menu-copy" disabled={!onCopy} onClick={onCopy}>{t("send.copyFader")}</button>
@@ -118,7 +119,7 @@ export function MixerSendMenu({ x, y, label, send, choices, onChoose, onCreate, 
       </div>}
       {branch && <div ref={pane} className="send-menu send-menu-branch"
         style={{ left: narrow ? origin : origin + (flip ? -242 : 252) }}>
-        {narrow && <button type="button" onClick={back}>‹ {t("send.back")}</button>}
+        {narrow && <button type="button" onClick={back}><Icon name="chevronLeft" size={12} /> {t("send.back")}</button>}
         {destinations}
       </div>}
     </div>

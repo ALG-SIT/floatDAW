@@ -15,6 +15,9 @@ int float_native_editor_show(void *);
 int float_native_editor_hide(void *);
 int float_native_editor_is_open(void *, int *, int *);
 void float_native_editor_close(void *);
+void *float_native_editor_retain_au_view(void *);
+void *float_native_editor_mount_bar(void *, int);
+int float_native_editor_take_vendor_click(void *);
 }
 
 static bool require(bool condition, const char *message) {
@@ -64,6 +67,43 @@ static bool verify_visible_callbacks() {
     [[NSNotificationCenter defaultCenter] removeObserver:observer];
     return require(timerCallbacks == 1, "visible editor pump did not service AppKit timer") &&
            require(updateCallbacks > 0, "visible editor pump did not service window update");
+}
+
+@interface FixtureVendorView : NSView
+@property(nonatomic) int clicks;
+@end
+@implementation FixtureVendorView
+- (void)mouseDown:(NSEvent *)event { self.clicks++; }
+@end
+
+// AU側の参照を残したまま、同じビューで窓を作り直す。実製品のGUIは使わない。
+static bool verify_borrowed_view() {
+    FixtureVendorView *view = [[FixtureVendorView alloc] initWithFrame:NSMakeRect(0, 0, 320, 200)];
+    void *borrowed = (__bridge void *)view;
+    void *background = nullptr;
+    std::thread worker([&] { background = float_native_editor_retain_au_view(borrowed); });
+    worker.join();
+    if (!require(!background, "メインスレッド外のビュー取得を拒否しなかった")) return false;
+    for (int i = 1; i <= 2; ++i) {
+        @autoreleasepool {
+            void *raw = float_native_editor_open(float_native_editor_retain_au_view(borrowed),
+                320, 200, "Float AU fixture", nullptr, nullptr, 0);
+            NSWindow *window = (__bridge NSWindow *)raw;
+            if (!require(float_native_editor_mount_bar(raw, 80) && !window.visible &&
+                         view.window == window && NSHeight(window.contentView.bounds) == 280 &&
+                         NSHeight(view.bounds) == 200, "取り付け時に純正ビューの寸法が変化した")) return false;
+            if (!float_native_editor_show(raw)) return false;
+            [window sendEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                location:NSMakePoint(20, 25) modifierFlags:0 timestamp:0 windowNumber:window.windowNumber
+                context:nil eventNumber:1 clickCount:1 pressure:1]];
+            int observed = float_native_editor_take_vendor_click(raw);
+            bool delivered = view.clicks == i && observed && !float_native_editor_take_vendor_click(raw);
+            if (!delivered) std::fprintf(stderr, "期待=%d 到達=%d 検出=%d\n", i, view.clicks, observed);
+            float_native_editor_close(raw);
+            if (!require(delivered, "純正ビューにクリックが一度だけ届かなかった")) return false;
+        }
+    }
+    return true;
 }
 
 int main(int argc, char **) {
@@ -116,6 +156,7 @@ int main(int argc, char **) {
         float_native_editor_close(window);
         window = nullptr;
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
+        if (!showImmediately) ok &= verify_borrowed_view();
         return ok ? 0 : 1;
     }
 }

@@ -137,28 +137,12 @@ for (const theme of ["dark", "light"] as const) {
         await bank.screenshot({ path: info.outputPath(`${theme}-${surface}-${name}.png`) });
       }
     }
+    // 旧「Sends」タブの詳細リスト（device-sends-panel）は廃止し、センドはチャンネルストリップの枠に一本化した。
     await page.locator(".track-header-title").getByText("Keys", { exact: true }).click();
     const inspector = page.getByTestId("ci-track-panel");
-    await inspector.getByRole("tab", { name: "Sends" }).click();
-    const row = inspector.locator(".device-send-item").first();
-    await expect(row).toHaveCSS("height", "24px");
-    await expect(row.locator(".send-dest-name")).toHaveText("Reverb");
-    await expect(row.locator(".knob-value")).toHaveText("-12 dB");
-    await expect(inspector.locator('.add-send-select option[value="Reverb"]')).toBeDisabled();
-    await expect(inspector.locator('.add-send-select option[value="Hall"]')).toBeEnabled();
-    await inspector.screenshot({ path: info.outputPath(`${theme}-detail.png`) });
-    for (const selector of [".send-enable-toggle", ".send-dest-name", ".knob", ".send-pre-toggle", ".send-bus-route", ".send-remove-btn"]) {
-      const box = (await row.locator(selector).boundingBox())!;
-      metrics.push({ selector, box });
-      expect(Math.abs(box.y + box.height / 2 - (await row.boundingBox())!.y - 12)).toBeLessThan(1);
-    }
+    await expect(inspector.getByRole("tab")).toHaveCount(0);
+    await expect(inspector.locator(".device-sends-panel")).toHaveCount(0);
+    await expect(inspector.locator(".mixer-sends .mixer-send-row")).toHaveCount(3);
     await writeFile(info.outputPath("geometry.json"), JSON.stringify(metrics, null, 2));
-    await row.locator(".knob").dblclick();
-    await expect(row.locator(".knob-value-input")).toBeFocused();
-    await row.locator(".knob-value-input").press("Escape");
-    await row.locator(".send-enable-toggle").click();
-    await expect(row.locator(".send-enable-toggle")).toHaveAttribute("aria-pressed", "false");
-    await row.locator(".send-pre-toggle").click();
-    await expect(row.locator(".send-pre-toggle")).toHaveAttribute("aria-pressed", "true");
   });
 }

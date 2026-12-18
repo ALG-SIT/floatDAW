@@ -199,55 +199,6 @@ pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Resul
     .await
 }
 
-/// Lists every remembered Partner preference, candidates and approved items.
-pub(crate) fn list_partner_memory_in(
-    config_dir: &std::path::Path,
-) -> Vec<crate::partner::memory::PreferenceItem> {
-    crate::partner::memory::load(&crate::partner::memory::memory_path(config_dir)).items
-}
-
-/// Approves (optionally with edited text) or removes one Partner preference and
-/// returns the remaining items.
-pub(crate) fn review_partner_memory_in(
-    config_dir: &std::path::Path,
-    id: &str,
-    approve: bool,
-    text: Option<&str>,
-) -> Result<Vec<crate::partner::memory::PreferenceItem>, String> {
-    let id = uuid::Uuid::parse_str(id).map_err(|_| "Invalid preference id".to_owned())?;
-    crate::partner::memory::review(
-        &crate::partner::memory::memory_path(config_dir),
-        id,
-        approve,
-        text,
-    )
-    .map(|store| store.items)
-}
-
-/// Lists the preferences the AI Partner remembers (candidates and approved).
-#[tauri::command]
-pub async fn list_partner_memory(
-    app: tauri::AppHandle,
-) -> Result<Vec<crate::partner::memory::PreferenceItem>, String> {
-    Ok(list_partner_memory_in(&crate::config_dir_for_app(&app)?))
-}
-
-/// Approves a preference candidate (optionally editing its text) or forgets it.
-#[tauri::command]
-pub async fn review_partner_memory(
-    app: tauri::AppHandle,
-    id: String,
-    approve: bool,
-    text: Option<String>,
-) -> Result<Vec<crate::partner::memory::PreferenceItem>, String> {
-    review_partner_memory_in(
-        &crate::config_dir_for_app(&app)?,
-        &id,
-        approve,
-        text.as_deref(),
-    )
-}
-
 /// Lists immutable factory starting points and the user's saved templates.
 #[tauri::command]
 pub async fn list_project_templates(
@@ -929,9 +880,14 @@ pub async fn save_project(
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
 ) -> Result<u64, String> {
     let editors = editors.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
-        .await
-        .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
+    let flush_facade = state.facade.clone();
+    // 再生中にエディタの未確定入力が残っていても、確定済みのプロジェクトの保存は止めない。
+    // 外部プラグイン状態の取得だけをエンジンが延期し、結果に `plugin_state_capture_deferred` が立つ。
+    tauri::async_runtime::spawn_blocking(move || {
+        editors.flush_pending_gestures_for_save(|| flush_facade.transport_active())
+    })
+    .await
+    .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("save_project", move || {
         facade.save_project().map_err(error_string)
@@ -2688,32 +2644,6 @@ pub async fn ai_secret_source(
 }
 
 #[tauri::command]
-pub async fn save_jev_secret(
-    secrets: State<'_, crate::secrets::AiSecretManager>,
-    secret: String,
-    session_only: bool,
-) -> Result<(), String> {
-    if secret.trim().is_empty() {
-        return Err("Secret key cannot be empty".to_owned());
-    }
-    secrets.save_jev_secret(&secret, session_only)
-}
-
-#[tauri::command]
-pub async fn delete_jev_secret(
-    secrets: State<'_, crate::secrets::AiSecretManager>,
-) -> Result<(), String> {
-    secrets.delete_jev_secret()
-}
-
-#[tauri::command]
-pub async fn jev_secret_source(
-    secrets: State<'_, crate::secrets::AiSecretManager>,
-) -> Result<crate::secrets::CredentialSource, String> {
-    Ok(secrets.jev_secret_source())
-}
-
-#[tauri::command]
 pub async fn list_ai_models(
     provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
     secrets: State<'_, crate::secrets::AiSecretManager>,
@@ -3332,7 +3262,6 @@ pub(crate) async fn chat_ai_core(
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
     on_progress: Option<AiProgressCallback>,
-    jev_skill_config: Option<crate::partner::JevSkillConfig>,
     partner_environment: crate::partner::PartnerEnvironment,
 ) -> Result<ChatAiResult, String> {
     let facade = facade.clone();
@@ -3355,7 +3284,6 @@ pub(crate) async fn chat_ai_core(
             cancellation_token,
             route,
             on_progress,
-            jev_skill_config,
             scope_track_id,
             scope_clip_id,
             partner_environment,
@@ -3821,11 +3749,7 @@ pub(crate) async fn chat_ai_core(
 }
 
 fn should_run_partner_harness(route: &crate::jev_router::RoutePlan) -> bool {
-    // A classified clarification stays on the clarification path even when it
-    // also names a preference; the harness has no obligation to ask it.
     route.allows_proposal()
-        || (route.remember_preference
-            && route.mode != crate::jev_router::ResponseMode::AskClarifyingQuestion)
 }
 
 fn local_router_fallback(route: crate::jev_router::RoutePlan) -> Option<ChatAiResult> {
@@ -3953,8 +3877,6 @@ async fn chat_ai_request(
 
     let raw_secret = secrets.read_secret(&provider)?;
     let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
-    let jev_secret =
-        crate::jev_router::resolve_jev_secret(&settings.ai, || secrets.read_jev_secret())?;
     let project = {
         let facade = state.facade.clone();
         run_service_call("chat_ai query_state", move || Ok(facade.query_state().ok())).await?
@@ -3982,13 +3904,6 @@ async fn chat_ai_request(
             project.is_some(),
             scope_track_id.is_some(),
             scope_clip_id.is_some(),
-            jev_secret
-                .as_ref()
-                .map(|secret| crate::jev_router::JevConfig {
-                    endpoint: &settings.ai.jev_endpoint,
-                    model: &settings.ai.jev_model,
-                    secret,
-                }),
             &**provider_boundary,
             &provider,
             &ep,
@@ -4046,11 +3961,6 @@ async fn chat_ai_request(
         scope_track_id,
         scope_clip_id,
         Some(on_progress),
-        jev_secret.map(|secret| crate::partner::JevSkillConfig {
-            endpoint: settings.ai.jev_endpoint.clone(),
-            model: settings.ai.jev_model.clone(),
-            secret,
-        }),
         crate::partner::PartnerEnvironment {
             config_dir: Some(config_dir),
             reasoning: settings.ai.partner_reasoning,
@@ -4351,15 +4261,11 @@ mod tests {
     }
 
     #[test]
-    fn read_only_preference_routes_use_partner_without_project_edit_capability() {
-        let mut route = crate::jev_router::RoutePlan::conservative();
-        route.remember_preference = true;
+    fn read_only_routes_do_not_use_the_partner_harness() {
+        let route = crate::jev_router::RoutePlan::conservative();
 
         assert!(!route.allows_proposal());
         assert!(!route.command_schema);
-        assert!(should_run_partner_harness(&route));
-
-        route.mode = crate::jev_router::ResponseMode::AskClarifyingQuestion;
         assert!(!should_run_partner_harness(&route));
     }
 
@@ -4519,7 +4425,6 @@ mod tests {
                 draft_only: false,
                 response_language: "en".to_owned(),
                 plan_kind: crate::jev_router::RoutePlanKind::Mix,
-                remember_preference: false,
                 requires_new_track: false,
                 requires_new_clip: false,
                 sample_consideration: false,
@@ -4985,65 +4890,6 @@ pub async fn set_plugin_editor_parameters(
         facade.set_plugin_editor_parameters(instance_id, parameters, base_revision)
     })
     .await
-}
-
-#[cfg(test)]
-mod partner_memory_ipc_tests {
-    use super::{list_partner_memory_in, review_partner_memory_in};
-    use crate::partner::memory::{self, PreferenceItem, PreferenceScope, PreferenceStatus};
-
-    fn candidate(text: &str) -> PreferenceItem {
-        PreferenceItem {
-            id: uuid::Uuid::new_v4(),
-            text: text.to_owned(),
-            scope: PreferenceScope::Global,
-            evidence: "いつもこうして".to_owned(),
-            run_id: None,
-            created_at_ms: 1,
-            status: PreferenceStatus::Candidate,
-        }
-    }
-
-    fn seed(dir: &std::path::Path, items: Vec<PreferenceItem>) {
-        let store = memory::PreferenceStore { version: 1, items };
-        memory::save(&memory::memory_path(dir), &store).unwrap();
-    }
-
-    #[test]
-    fn lists_approves_edits_and_forgets() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(list_partner_memory_in(dir.path()).is_empty());
-        let (a, b, c) = (candidate("A"), candidate("B"), candidate("C"));
-        seed(dir.path(), vec![a.clone(), b.clone(), c.clone()]);
-        assert_eq!(list_partner_memory_in(dir.path()).len(), 3);
-
-        let items = review_partner_memory_in(dir.path(), &a.id.to_string(), true, None).unwrap();
-        assert_eq!(items[0].status, PreferenceStatus::Approved);
-        let items =
-            review_partner_memory_in(dir.path(), &b.id.to_string(), true, Some(" B2 ")).unwrap();
-        assert_eq!(items[1].text, "B2");
-        assert_eq!(items[1].status, PreferenceStatus::Approved);
-        let items = review_partner_memory_in(dir.path(), &c.id.to_string(), false, None).unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(list_partner_memory_in(dir.path()).len(), 2);
-    }
-
-    #[test]
-    fn rejects_bad_ids_unknown_items_and_invalid_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = candidate("A");
-        seed(dir.path(), vec![a.clone()]);
-        assert!(review_partner_memory_in(dir.path(), "nope", true, None).is_err());
-        assert!(
-            review_partner_memory_in(dir.path(), &uuid::Uuid::new_v4().to_string(), true, None)
-                .is_err()
-        );
-        assert!(review_partner_memory_in(dir.path(), &a.id.to_string(), true, Some("  ")).is_err());
-        assert_eq!(
-            list_partner_memory_in(dir.path())[0].status,
-            PreferenceStatus::Candidate
-        );
-    }
 }
 
 /// Connects and controls an external ACP agent from the trusted Partner screen.

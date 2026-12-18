@@ -239,9 +239,6 @@ describe("StartupHub", () => {
             endpoint: null,
             model: null,
             timeout_seconds: null,
-            jev_enabled: false,
-            jev_endpoint: "https://api.typesafe.ai/v1/systemone",
-            jev_model: "jev-latest",
             partner_reasoning: false,
           },
         };
@@ -456,9 +453,9 @@ describe("StartupHub", () => {
     expect(container.textContent).toContain("11");
     const button = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
       .find(b => b.textContent === label);
-    expect(button("Check for new loops")).toBeDefined();
-    await act(async () => { button("Check for new loops")?.click(); });
-    await act(async () => { button("Re-analyze loops")?.click(); });
+    expect(button("Check")).toBeDefined();
+    await act(async () => { button("Check")?.click(); });
+    await act(async () => { button("Re-analyze")?.click(); });
     expect(calls).toContain("refresh_loop_library_index");
     expect(calls).toContain("reanalyze_loop_library");
   });

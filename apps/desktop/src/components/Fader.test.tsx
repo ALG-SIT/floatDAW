@@ -436,4 +436,51 @@ describe("Fader", () => {
     expect(onChange).toHaveBeenLastCalledWith(3.5);
     expect(onCommit).toHaveBeenLastCalledWith(3.5);
   });
+
+  describe("hit area (scale labels are not a control)", () => {
+    function stubStrip() {
+      const el = travel();
+      // strip-bank の実寸: travel 48x202、つまみは x=30..48、目盛りは左側。
+      el.getBoundingClientRect = () => ({ top: 0, height: 202, left: 0, width: 48, bottom: 202, right: 48, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      el.querySelector("span")!.getBoundingClientRect = () => ({ top: 80, height: 35, left: 30, width: 18, bottom: 115, right: 48, x: 30, y: 80, toJSON: () => ({}) }) as DOMRect;
+      return el;
+    }
+    function wheelAt(el: HTMLElement, clientX: number) {
+      const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100, clientX });
+      el.dispatchEvent(event);
+      return event;
+    }
+    function pointerAt(el: HTMLElement, clientX: number, clientY: number) {
+      const event = new Event("pointerdown", { bubbles: true, cancelable: true }) as Event & { button: number; clientX: number; clientY: number; pointerId: number; shiftKey: boolean };
+      Object.assign(event, { button: 0, clientX, clientY, pointerId: 1, shiftKey: false });
+      el.dispatchEvent(event);
+    }
+
+    it("ignores the wheel over the scale labels and lets the page scroll", async () => {
+      const { onChange } = await renderFader({ value: -6 });
+      const el = stubStrip();
+      let event!: WheelEvent;
+      await act(async () => { event = wheelAt(el, 10); });
+      expect(onChange).not.toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    it("still adjusts on the wheel over the rail / thumb", async () => {
+      const { onChange } = await renderFader({ value: -6 });
+      const el = stubStrip();
+      let event!: WheelEvent;
+      await act(async () => { event = wheelAt(el, 38); });
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(event.defaultPrevented).toBe(true);
+    });
+
+    it("does not start a drag from the scale labels but does from the rail", async () => {
+      const { onChange } = await renderFader({ value: -6 });
+      const el = stubStrip();
+      await act(async () => { pointerAt(el, 10, 40); });
+      expect(onChange).not.toHaveBeenCalled();
+      await act(async () => { pointerAt(el, 38, 40); });
+      expect(onChange).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -5,27 +5,27 @@ import { useI18n } from "../../i18n";
 import { aiServices, compatibleDetails, listModels, providerKey, sameProvider, serviceConnected, type AiService, type CredentialSource, type PartnerAiSettings, type SetupTarget } from "../../partnerProviders";
 import type { CompatibleAiProvider, NamedAiConnection } from "../../types";
 import { ChatgptPlanSettings } from "../ChatgptPlanSettings";
-import PartnerMemorySettings from "../PartnerMemorySettings";
 import "./ai-partner-settings.css";
 
 import { AiSettingsRow } from "./AiSettingsRow";
 import { AcpSettingsSection } from "./AcpSettingsSection";
+import { Icon } from "../Icon";
 
-function KeyRow({ service, initial, label, onConnectionChange }: { service?: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
+function KeyRow({ service, initial, label, onConnectionChange }: { service: AiService; initial?: boolean; label: string; onConnectionChange?: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(Boolean(initial));
   const [source, setSource] = useState<CredentialSource>();
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>();
-  const provider = service?.id;
-  const check = () => invoke<CredentialSource>(provider ? "ai_secret_source" : "jev_secret_source", provider ? { provider } : {});
+  const provider = service.id;
+  const check = () => invoke<CredentialSource>("ai_secret_source", { provider });
   useEffect(() => { let active = true; void check().then(result => { if (active) setSource(result); }).catch(() => {}); return () => { active = false; }; }, [provider]);
   const change = async (remove: boolean) => {
     setBusy(true); setFeedback(undefined);
     try {
-      const command = `${remove ? "delete" : "save"}_${provider ? "ai" : "jev"}_secret`;
-      await invoke(command, { ...(provider ? { provider } : {}), ...(remove ? {} : { secret: secret.trim(), sessionOnly: false }) });
+      const command = `${remove ? "delete" : "save"}_ai_secret`;
+      await invoke(command, { provider, ...(remove ? {} : { secret: secret.trim(), sessionOnly: false }) });
       onConnectionChange?.();
       setSource(await check()); setSecret("");
       setFeedback({ error: false, text: t(remove ? "aiSettings.secretDeleted" : "aiSettings.secretSaved") });
@@ -131,20 +131,22 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
     } catch { setError(true); } finally { setBusy(false); }
   };
   return <div className="aiP-overlay" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); if (!busy) onClose(); } }}>
-    <form className="aiP-compatible" role="dialog" aria-label={t(editing ? "aiP.change" : "aiP.addCompatible")} onSubmit={event => { event.preventDefault(); if (!busy && valid && tested) void save(); }}>
+    <form className="aiP-compatible" role="dialog" aria-label={t(editing ? "aiP.change" : "aiP.addCompatible")} onSubmit={event => { event.preventDefault(); if (!busy && valid) void save(); }}>
       <h3>{t(editing ? "aiP.change" : "aiP.addCompatible")}</h3>
       <div className="aiP-format"><button type="button" className="secondary" aria-pressed={!anthropic} disabled={busy} onClick={() => { setAnthropic(false); reset(); }}>{t("aiP.openCompat")}</button><button type="button" className="secondary" aria-pressed={anthropic} disabled={busy} onClick={() => { setAnthropic(true); reset(); }}>{t("aiP.anthCompat")}</button></div>
       <label>{t("aiP.name")}<input autoFocus disabled={busy} value={name} onChange={event => setName(event.target.value)} /></label>
       <label>{t("aiP.baseUrl")}<input type="url" disabled={busy} value={endpoint} placeholder={anthropic ? "http://127.0.0.1:8080/v1" : "http://127.0.0.1:8000/v1"} onChange={event => { setEndpoint(event.target.value); reset(); }} /><small>{t("aiP.baseHelp", { path: anthropic ? "/messages" : "/chat/completions" })}</small></label>
       <label>{t("aiP.optionalKey")}<input type="password" autoComplete="off" disabled={busy} value={secret} onChange={event => { setSecret(event.target.value); reset(); }} /></label>
-      {tested !== undefined && <small role="status">{t("aiSettings.modelsLoaded", { count: tested })}</small>}
-      {error && <small role="alert">{t("aiP.connectionFailed")}</small>}
       {cleanupFailed && editing && <small role="alert">{t("settings.applyFailed", { message: `${t("aiSettings.deleteSecret")} · ${editing.name}` })}</small>}
       <div className="aiP-actions">
-        {editing && <button type="button" className="secondary" disabled={busy} onClick={async () => { setBusy(true); setError(false); try { if (!await deleteOldKey(editing)) return; if (await onDelete(editing)) onClose(); else setError(true); } catch { setError(true); } finally { setBusy(false); } }}>{t("aiP.remove")}</button>}
+        <div className="aiP-actions-start">
+        {editing && <button type="button" className="secondary aiP-delete" disabled={busy} onClick={async () => { setBusy(true); setError(false); try { if (!await deleteOldKey(editing)) return; if (await onDelete(editing)) onClose(); else setError(true); } catch { setError(true); } finally { setBusy(false); } }}>{t("aiP.remove")}</button>}
         <button type="button" className="secondary" disabled={busy || !valid} onClick={() => void test()}>{t("aiSettings.testConnection")}</button>
+        {error ? <small role="alert">{t("aiP.connectionFailed")}</small>
+          : <small role="status">{tested !== undefined ? t("aiSettings.modelsLoaded", { count: tested }) : t("fbSettings.untested")}</small>}
+        </div>
         <button type="button" className="secondary" disabled={busy} onClick={onClose}>{t("partner.cancel")}</button>
-        <button type="submit" disabled={busy || !valid || !tested}>{t(editing ? "aiP.save" : "aiP.add")}</button>
+        <button type="submit" disabled={busy || !valid}>{t(editing ? "aiP.save" : "aiP.add")}</button>
       </div>
     </form>
   </div>;
@@ -166,16 +168,9 @@ export function AiPartnerSettingsPage({ ai, initial, onSave, onConnectionChange,
         if (!connection) return null;
         return <CompatibleRow key={providerKey(id)} service={service} onEdit={() => setEditor(connection)} />;
       })}
-      <button type="button" className="aiP-add" onClick={() => setEditor(null)}>＋ {t("aiP.addCompatible")}</button>
+      <button type="button" className="aiP-add" onClick={() => setEditor(null)}><Icon name="plus" size={14} /> {t("aiP.addCompatible")}</button>
     </div></section>
     <AcpSettingsSection agents={agents} onConnectAgent={onConnectAgent} />
-    <section><h3>{t("aiP.behavior")}</h3><div className="aiP-group">
-      <AiSettingsRow name={t("aiSettings.jevRoutingTitle")} detail={t("aiSettings.jevRoutingBody")}>
-        <input type="checkbox" aria-label={t("aiSettings.jevRoutingTitle")} checked={ai.jev_enabled} onChange={event => void onSave({ ...ai, jev_enabled: event.target.checked })} />
-      </AiSettingsRow>
-      {ai.jev_enabled && <KeyRow label="Jev" />}
-      <PartnerMemorySettings />
-    </div></section>
     {editor !== undefined && <CompatibleForm editing={editor} onClose={() => setEditor(undefined)} onSave={async connection => {
       const connections = [...(ai.connections ?? [])];
       const i = editor ? connections.findIndex(c => sameProvider(c.provider, editor.provider)) : -1;

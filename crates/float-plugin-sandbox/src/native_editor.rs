@@ -1,8 +1,14 @@
 //! Child-owned native editor window host.
 
-#[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+#[cfg(any(
+    all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+    all(windows, feature = "vst3-child")
+))]
 mod settings;
-#[cfg(any(windows, all(target_os = "macos", feature = "vst3-child")))]
+#[cfg(any(
+    windows,
+    all(target_os = "macos", any(feature = "vst3-child", feature = "au-child"))
+))]
 const SETTINGS_HEIGHT: i32 = 80;
 #[cfg(windows)]
 mod windows_computer;
@@ -78,7 +84,11 @@ mod platform {
             resize_callback: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>,
             show: c_int,
         ) -> *mut c_void;
-        #[cfg(feature = "vst3-child")]
+        #[cfg(feature = "au-child")]
+        pub fn float_native_editor_retain_au_view(view: *mut c_void) -> *mut c_void;
+        #[cfg(any(feature = "vst3-child", feature = "au-child"))]
+        pub fn float_native_editor_take_vendor_click(window: *mut c_void) -> c_int;
+        #[cfg(any(feature = "vst3-child", feature = "au-child"))]
         pub fn float_native_editor_mount_bar(window: *mut c_void, height: c_int) -> *mut c_void;
         pub fn float_native_editor_show(window: *mut c_void) -> c_int;
         pub fn float_native_editor_hide(window: *mut c_void) -> c_int;
@@ -951,6 +961,21 @@ mod platform {
         ) || message == 0x200 && buttons & (1 | 2 | 16 | 32 | 64) != 0
     }
 
+    // 非フォーカス型の純正ノブでもクリックを検出する。メッセージ自体は通常どおり渡す。
+    #[cfg(feature = "vst3-child")]
+    thread_local! { static MOUSE_TARGET: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) }; }
+
+    #[cfg(feature = "vst3-child")]
+    pub(super) fn take_vendor_click(hwnd: HWND) -> bool {
+        let target = MOUSE_TARGET.replace(null_mut());
+        let vendor = vendor_handle(hwnd);
+        // SAFETY: 所有スレッド上の窓ハンドルの親子判定のみ。破棄済みの入力先はIsChildが拒否する。
+        !target.is_null()
+            && (target == vendor
+                || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsChild(vendor, target) }
+                    != 0)
+    }
+
     pub unsafe fn pump() {
         let mut message = MSG::default();
         for _ in 0..256 {
@@ -960,6 +985,10 @@ mod platform {
             #[cfg(feature = "vst3-child")]
             let _input_scope = is_user_input_message(message.message, message.wParam)
                 .then(float_vst3::Vst3EditorInputScope::enter);
+            #[cfg(feature = "vst3-child")]
+            if matches!(message.message, 0x201 | 0x204 | 0x207 | 0x20b | 0x246) {
+                MOUSE_TARGET.set(message.hwnd);
+            }
             unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }
@@ -982,7 +1011,10 @@ pub enum NativeEditorError {
 
 /// Child-owned native editor window.
 pub struct NativeEditor {
-    #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+    #[cfg(any(
+        all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+        all(windows, feature = "vst3-child")
+    ))]
     bar: Option<settings::Strip>,
     #[cfg(any(target_os = "macos", windows))]
     raw: *mut c_void,
@@ -1009,7 +1041,10 @@ impl NativeEditor {
 
     /// Captures this window's content to a generated PNG path on the child main thread.
     pub fn snapshot(&self, path: &std::path::Path) -> Result<(u32, u32), NativeEditorError> {
-        #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+        #[cfg(any(
+            all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+            all(windows, feature = "vst3-child")
+        ))]
         if self.bar.as_ref().is_some_and(settings::Strip::expanded) {
             return Err(NativeEditorError::OperationFailed);
         }
@@ -1044,7 +1079,10 @@ impl NativeEditor {
 
     /// Dispatches only validated content-local inputs; unsupported platforms fail closed.
     pub fn input(&self, input: &crate::PluginEditorInput) -> Result<(), NativeEditorError> {
-        #[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
+        #[cfg(any(
+            all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+            all(windows, feature = "vst3-child")
+        ))]
         if self.bar.as_ref().is_some_and(settings::Strip::expanded) {
             return Err(NativeEditorError::OperationFailed);
         }
@@ -1174,36 +1212,29 @@ impl NativeEditor {
         platform::DpiScope::for_window(raw.cast())
     }
 
-    /// Opens an AppKit window around a plug-in-provided content view.
-    #[cfg(target_os = "macos")]
-    pub fn open(
-        content: *mut c_void,
+    /// AUが所有するビューを借り、窓用の参照だけを既存の生成経路に渡す。
+    #[cfg(all(target_os = "macos", feature = "au-child"))]
+    pub(crate) fn open_au(
+        view: &float_au::AuView,
         width: i32,
         height: i32,
         title: &str,
+        bar: Option<&crate::EditorBar>,
     ) -> Result<Self, NativeEditorError> {
-        Self::open_with_resize_callback(content, width, height, title, std::ptr::null_mut(), None)
-    }
-
-    /// Opens a window and forwards user-driven size changes to the plug-in view.
-    #[cfg(target_os = "macos")]
-    pub fn open_with_resize_callback(
-        content: *mut c_void,
-        width: i32,
-        height: i32,
-        title: &str,
-        resize_context: *mut c_void,
-        resize_callback: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
-    ) -> Result<Self, NativeEditorError> {
-        Self::open_with_resize_callback_visibility(
+        // SAFETY: 子のメインスレッドで生存中のAuViewを借用する。窓生成側が成功・失敗ともに追加の参照を一度だけ消費する。
+        let content =
+            unsafe { platform::float_native_editor_retain_au_view(view.as_native_view()) };
+        let mut editor = Self::open_hidden_with_resize_callback(
             content,
             width,
             height,
             title,
-            resize_context,
-            resize_callback,
-            true,
-        )
+            std::ptr::null_mut(),
+            None,
+        )?;
+        editor.mount_bar(content, width, height, bar)?;
+        editor.show()?;
+        Ok(editor)
     }
 
     /// Creates a window-backed parent view without presenting the window.
@@ -1255,7 +1286,7 @@ impl NativeEditor {
         (!raw.is_null())
             .then_some(Self {
                 raw,
-                #[cfg(feature = "vst3-child")]
+                #[cfg(any(feature = "vst3-child", feature = "au-child"))]
                 bar: None,
             })
             .ok_or(NativeEditorError::OperationFailed)
@@ -1306,7 +1337,10 @@ impl NativeEditor {
         let shown = unsafe { platform::float_native_editor_show(self.raw) } != 0;
         #[cfg(windows)]
         let shown = unsafe { platform::show_window(self.raw.cast()) } != 0;
-        #[cfg(feature = "vst3-child")]
+        #[cfg(any(
+            all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+            all(windows, feature = "vst3-child")
+        ))]
         if shown {
             self.layout_bar();
         }
@@ -1646,6 +1680,12 @@ mod windows_tests {
         assert_eq!(unsafe { GetParent(vendor) }, raw);
         assert_eq!(super::platform::vendor_handle(raw), vendor);
         assert_eq!(super::platform::bar_dimensions(raw), Some((320, 280)));
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN};
+        // SAFETY: 所有スレッドで生存中の子窓にポインタを含まないクリックを送る。
+        assert_ne!(unsafe { PostMessageW(vendor, WM_LBUTTONDOWN, 0, 0) }, 0);
+        NativeEditor::pump_events();
+        assert!(super::platform::take_vendor_click(raw));
+        assert!(!super::platform::take_vendor_click(raw));
         assert_eq!(probe.calls, 0, "must not call onSize before attached");
         assert!(NativeEditor::resize_raw(raw, 440, 260));
         assert_eq!((probe.width, probe.height), (440, 260));
@@ -1962,7 +2002,10 @@ mod tests {
 #[cfg(any(target_os = "macos", windows))]
 impl Drop for NativeEditor {
     fn drop(&mut self) {
-        #[cfg(feature = "vst3-child")]
+        #[cfg(any(
+            all(target_os = "macos", any(feature = "vst3-child", feature = "au-child")),
+            all(windows, feature = "vst3-child")
+        ))]
         drop(self.bar.take());
         #[cfg(target_os = "macos")]
         unsafe {

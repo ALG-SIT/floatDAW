@@ -125,13 +125,15 @@ export function StartupHub({
   initialTab = "home",
   pluginScanStatus,
 }: StartupHubProps) {
-  const { t, language, setLanguage } = useI18n();
+  const { t, th, isAdvanced, language, setLanguage, setTerminologyMode } = useI18n();
   const [showSamples, setShowSamples] = useState(initialTab === "samples");
   const [searchQuery, setSearchQuery] = useState("");
 
   // SettingsModal state
   const [showSettings, setShowSettings] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const savedTerminologyMode = appSettings?.general.terminology_mode;
+  useEffect(() => { if (savedTerminologyMode) setTerminologyMode(savedTerminologyMode); }, [savedTerminologyMode, setTerminologyMode]);
   const [outputDevices, setOutputDevices] = useState<OutputDeviceView[]>([]);
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const [settingsBusy, setSettingsBusy] = useState(false);
@@ -380,7 +382,7 @@ export function StartupHub({
               {templateList.map((template) => {
                 const count = "tracks" in template ? template.tracks : undefined;
                 const requirements = getPluginRequirements("required_plugins" in template ? template.required_plugins : undefined);
-                const desc = getTemplateDisplayDesc(template, t);
+                const desc = isAdvanced ? "" : getTemplateDisplayDesc(template, t);
                 const factoryIcon = "factory_key" in template && template.factory_key ? factoryTileIcon[template.factory_key] : undefined;
                 const metadata = [count != null ? t("hubS.trackCount", { count }) : desc,
                   "user_created" in template && template.user_created ? t("template.userBadge") : undefined,
@@ -423,7 +425,7 @@ export function StartupHub({
                     {!project.available && <button className="startup-hub-btn" disabled={busy}
                       onClick={() => onChooseProject({ kind: "open" })}>{t("hubS.locate")}</button>}
                     {onRemoveRecent && <button type="button" className="hub-remove startup-hub-row-action" disabled={busy}
-                      onClick={() => onRemoveRecent(project.path)} title={t("hub.recentRemoveHint")}
+                      onClick={() => onRemoveRecent(project.path)} title={th("hub.recentRemoveHint") || undefined}
                       aria-label={`${t("hub.recentRemove")}: ${project.name}`}><Icon name="delete" size={17} /></button>}
                   </div>
                   <span className="hub-recent-time">{formatRelativeTime(project.last_opened_unix, language)}</span>
@@ -439,14 +441,14 @@ export function StartupHub({
             <header className="startup-hub-header">
               <button type="button" className="startup-hub-btn" onClick={() => setShowSamples(false)}>{t("hub.backToHub")}</button>
               <h1>{t("hub.samplesTitle")}</h1>
-              <p className="startup-hub-lead">{t("hub.samplesDesc")}</p>
+              {!isAdvanced && <p className="startup-hub-lead">{th("hub.samplesDesc")}</p>}
             </header>
 
             {sampleList.length === 0 ? (
               <div className="startup-hub-empty-state">
                 <Icon name="sample" size={48} />
                 <h2>{t("hub.samplesEmptyTitle")}</h2>
-                <p>{t("hub.samplesEmptyDesc")}</p>
+                {!isAdvanced && <p>{th("hub.samplesEmptyDesc")}</p>}
                 <div className="startup-hub-empty-actions">
                   <button
                     type="button"
@@ -498,7 +500,7 @@ export function StartupHub({
                           by {author}
                         </span>
                       )}
-                      <p>{displayDesc}</p>
+                      {!isAdvanced && <p>{displayDesc}</p>}
                       {(reqs.externalCount > 0 || reqs.hasBuiltin) && (
                         <div className="startup-hub-item-meta">
                           {reqs.externalCount > 0 ? (
@@ -573,6 +575,15 @@ export function StartupHub({
               {
                 ...appSettings,
                 general: { ...appSettings.general, terminology_mode: mode },
+              },
+              false,
+            );
+          }}
+          onChangeDefaultInstrument={(default_instrument) => {
+            void persistSettings(
+              {
+                ...appSettings,
+                general: { ...appSettings.general, default_instrument },
               },
               false,
             );

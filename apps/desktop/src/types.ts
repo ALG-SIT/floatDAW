@@ -368,6 +368,8 @@ export interface AppSettings {
     terminology_mode: "friendly" | "technical";
     /** Light/dark appearance; absent in settings saved before themes existed. */
     theme?: "system" | "light" | "dark";
+    /** 詳細モードで新規MIDIトラックに入れる内蔵楽器ID（例 `float.piano`）。未設定・null は「なし」。 */
+    default_instrument?: string | null;
   };
   audio: {
     output_device: string | null;
@@ -386,9 +388,6 @@ export interface AppSettings {
     endpoint: string | null;
     model: string | null;
     timeout_seconds: number | null;
-    jev_enabled: boolean;
-    jev_endpoint: string;
-    jev_model: string;
     /** Let reasoning-capable models think before answering and stream that thinking into the Partner panel. */
     partner_reasoning: boolean;
   };

@@ -244,6 +244,7 @@ static void float_native_configure_window_stacking(NSWindow *window) {
 // The original NSView stays the IPlugView parent and the computer-use surface.
 @property(nonatomic, strong) NSView *vendorView;
 @property(nonatomic, assign) CGFloat barHeight;
+@property(nonatomic, assign) BOOL vendorClicked;
 @property(nonatomic, assign) BOOL ownedSpaceDown;
 @property(nonatomic, strong) id moveObserver;
 @end
@@ -295,6 +296,11 @@ static bool float_native_responder_is_text_input(id responder) {
 
 - (void)sendEvent:(NSEvent *)event {
     const NSEventType type = event.type;
+    // フォーカスを移さないノブも対象にする。イベントは消費しない。
+    if (self.barHeight && (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown)) {
+        NSView *hit = [self.contentView hitTest:event.locationInWindow];
+        if ([hit isDescendantOf:self.vendorView]) self.vendorClicked = YES;
+    }
     if (type == NSEventTypeKeyDown && !event.isARepeat) self.ownedSpaceDown = NO;  // fresh sequence
     if ((type == NSEventTypeKeyDown || type == NSEventTypeKeyUp) && event.keyCode == 49 /* kVK_Space */) {
         const NSEventModifierFlags blocked = NSEventModifierFlagCommand | NSEventModifierFlagControl |
@@ -443,6 +449,20 @@ void *float_native_editor_open(void *content, int width, int height, const char 
             activateWithOptions:NSApplicationActivateAllWindows];
     }
     return (__bridge_retained void *)window;
+}
+
+// AUは借用、VST3は所有権移動。窓生成側が解放する参照をここで揃える。
+void *float_native_editor_retain_au_view(void *view) {
+    if (!view || ![NSThread isMainThread]) return nullptr;
+    return (__bridge_retained void *)(__bridge NSView *)view;
+}
+
+int float_native_editor_take_vendor_click(void *raw) {
+    if (!raw || ![NSThread isMainThread]) return 0;
+    FloatNativeEditorWindow *window = (__bridge FloatNativeEditorWindow *)raw;
+    BOOL clicked = window.vendorClicked;
+    window.vendorClicked = NO;
+    return clicked;
 }
 
 // Called before IPlugView::attached, while the window is hidden. The top sibling is

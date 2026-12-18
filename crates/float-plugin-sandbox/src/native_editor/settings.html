@@ -8,6 +8,8 @@
 :root { --surface:#fbfaf8; --field:#efede9; --hover:#e6e2dc; --text:#292c30; --muted:#62666b; --line:#d5d0c8; --accent:#8f513d; --soft:#e5d4ca; --selected:#603c2e; --edge:#b48b76; color-scheme:light }
 :root.dark { --surface:#161618; --field:#1d1d20; --hover:#26262a; --text:#efeef1; --muted:#9c9ca4; --line:#3e3e45; --accent:#d4906f; --soft:#4a3329; --selected:#f2cdb9; --edge:#8a5a45; color-scheme:dark }
 body { margin:0; overflow:hidden; background:var(--surface); color:var(--text); font:12px system-ui,sans-serif; user-select:none }
+body.popup header { display:none }
+body.popup { overflow:auto; height:100vh; scrollbar-width:thin }
 header { display:flex; align-items:center; gap:10px; height:80px; padding:8px 14px; border-bottom:1px solid var(--line) }
 button, input { border:1px solid var(--line); color:inherit; background:var(--surface); font:inherit; padding:2px 7px; border-radius:7px; min-width:26px; min-height:26px }
 button:enabled { cursor:pointer }
@@ -18,12 +20,13 @@ button:disabled { opacity:.48 }
 #power[aria-pressed=true] { color:var(--selected); border-color:var(--edge); background:var(--soft) }
 .stack { flex:auto; min-width:0 }
 #settings { width:min(100%,280px); display:flex; align-items:center; justify-content:space-between; gap:10px; padding:0 10px; height:31px; font-size:13px; font-weight:600 }
+#tools button { display:inline-grid; place-items:center }
 #name, #tools, #choices button { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 #tools { font-size:11px; display:flex; gap:4px; margin-top:4px; overflow-x:auto; scrollbar-width:none }
-#panel { position:absolute; inset:80px 0 0; padding:6px 14px 12px 54px; overflow:auto; background:var(--surface) }
+#panel { padding:6px; background:var(--surface); border:1px solid var(--line); border-radius:8px }
 #panel button { text-align:left; border-color:transparent }
 #panel button[aria-pressed=true] { color:var(--accent) }
-#choices, #list:not([hidden]), form:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr); max-width:440px; gap:2px }
+#choices, #list:not([hidden]), form:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr); gap:2px }
 #choices small { border-top:1px solid var(--line); padding-top:6px; margin-top:4px }
 small { font-size:11px; color:var(--muted); margin:3px 7px; overflow-wrap:anywhere }
 input { width:100%; padding:5px; background:var(--field); margin:5px 0; user-select:text }
@@ -35,10 +38,10 @@ form button[type=submit] { color:var(--accent) }
 <header>
   <button id="power" aria-pressed="false" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6" aria-hidden="true"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg></button>
   <div class="stack">
-    <button id="settings" aria-controls="panel" aria-expanded="false" disabled><span id="name"></span>⌄</button>
-    <div id="tools"><button id="prev" disabled>‹</button><button id="next" disabled>›</button>
+    <button id="settings" aria-controls="panel" aria-expanded="false" disabled><span id="name"></span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div id="tools"><button id="prev" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button id="next" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
       <!-- Like the generic editor, opaque vendor states cannot use parameter-only tools. -->
-      <button id="compare" disabled></button><button id="copy" disabled></button><button id="paste" disabled></button><button id="undo" disabled>↶</button><button id="redo" disabled>↷</button></div>
+      <button id="compare" disabled></button><button id="copy" disabled></button><button id="paste" disabled></button><button id="undo" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button><button id="redo" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button></div>
   </div>
 </header>
 <section id="panel" hidden>
@@ -59,18 +62,33 @@ form button[type=submit] { color:var(--accent) }
 const el = id => document.getElementById(id);
 const send = value => window.ipc.postMessage(value);
 const panel = el('panel'), trigger = el('settings'), form = document.querySelector('form');
+const popup = window.isSettingsPopup === true;
+document.body.classList.toggle('popup', popup);
+if (popup) {
+  new ResizeObserver(() => {
+    if (!panel.hidden) send(`height:${Math.ceil(panel.getBoundingClientRect().height)}`);
+  }).observe(panel);
+  window.addEventListener('blur', () => { if (!panel.hidden) closeMenu(false); });
+} else {
+  document.addEventListener('pointerdown', event => {
+    if (!trigger.contains(event.target) && trigger.getAttribute('aria-expanded') === 'true') closeMenu(false);
+  });
+}
 let state, pending = false, makeDefault = false;
 const text = (ja, en) => state.japanese ? ja : en;
-function closeMenu() {
-  panel.hidden = true;
+window.menuClosed = restore => {
   trigger.setAttribute('aria-expanded','false');
-  send('collapse');
+  if (restore) trigger.focus({preventScroll:true});
+};
+function closeMenu(restore = true) {
+  panel.hidden = true;
+  send(restore ? 'collapse' : 'dismiss');
 }
 function request(action) {
   if (pending || !state) return;
   pending = true;
   document.body.setAttribute('aria-busy','true');
-  if (action.kind !== 'list') closeMenu();
+  if (popup && action.kind !== 'list') closeMenu();
   send(JSON.stringify({ticket:state.ticket, action}));
 }
 function showForm(saveDefault) {
@@ -90,7 +108,7 @@ window.projectSettings = (projection, reset) => {
   state = projection;
   pending = false;
   document.body.setAttribute('aria-busy','false');
-  if (reset) closeMenu();
+  if (reset) { panel.hidden = true; window.menuClosed(false); }
   theme();
   document.documentElement.lang = text('ja','en');
   el('power').disabled = trigger.disabled = false;
@@ -144,19 +162,22 @@ el('power').onclick = () => request({kind:'power'});
 el('prev').onclick = () => request({kind:'step',forward:false});
 el('next').onclick = () => request({kind:'step',forward:true});
 trigger.onclick = () => {
-  if (!panel.hidden) { closeMenu(); return; }
+  if (trigger.getAttribute('aria-expanded') === 'true') { closeMenu(); return; }
   if (pending) return;
+  const {left,bottom} = trigger.getBoundingClientRect();
+  trigger.setAttribute('aria-expanded','true');
+  send(`popup:${Math.round(left)}:${Math.ceil(bottom)}`);
+};
+window.openMenu = () => {
   panel.hidden = false;
   form.hidden = true;
   el('list').hidden = false;
-  trigger.setAttribute('aria-expanded','true');
-  send('expand');
-  request({kind:'list',direction:0});
+  document.body.scrollTop = 0;
   el('saveAs').focus({preventScroll:true});
-  panel.scrollTop = 0;
+  request({kind:'list',direction:0});
 };
 trigger.onkeydown = event => {
-  if (panel.hidden && event.key === 'ArrowDown') { event.preventDefault(); trigger.click(); }
+  if (trigger.getAttribute('aria-expanded') === 'false' && event.key === 'ArrowDown') { event.preventDefault(); trigger.click(); }
 };
 el('back').onclick = () => request({kind:'list',direction:-1});
 el('more').onclick = () => request({kind:'list',direction:1});
@@ -170,10 +191,10 @@ form.onsubmit = event => {
   else { el('alert').hidden = false; el('sound').focus(); }
 };
 el('alert').onclick = () => { el('alert').hidden = true; };
-el('cancel').onclick = () => { closeMenu(); trigger.focus(); };
+el('cancel').onclick = () => { closeMenu(); };
 document.onkeydown = event => {
   if (event.defaultPrevented || panel.hidden) return;
-  if (event.key === 'Escape') { closeMenu(); trigger.focus(); return; }
+  if (event.key === 'Escape') { closeMenu(); return; }
   if (!form.hidden || !['ArrowUp','ArrowDown','Home','End'].includes(event.key)) return;
   event.preventDefault();
   const items = [...el('list').querySelectorAll('button:enabled:not([hidden])')];

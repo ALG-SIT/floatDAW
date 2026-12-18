@@ -155,6 +155,7 @@ for (const language of ["en", "ja"] as const) {
             settings.general.language = language;
             return settings;
           }
+          if (command === "plugin:dialog|save") return "/tmp/audit-fixture-only.wav";
           if (command === "export_audio") {
             document.body.dataset.auditExport = JSON.stringify(args);
             // Keep pending: verifies submission and visible progress, not file rendering.
@@ -171,7 +172,7 @@ for (const language of ["en", "ja"] as const) {
       const path = page.locator("#export-output-path");
       const tail = page.locator("#export-tail-seconds");
       const issues = page.locator("#export-preflight");
-      await path.fill("   ");
+      await expect(path).toHaveJSProperty("readOnly", true);
       await tail.fill("-1");
       await page.locator("#export-range").selectOption("loop");
       await expect(issues.getByRole("listitem")).toHaveCount(3);
@@ -201,7 +202,8 @@ for (const language of ["en", "ja"] as const) {
       const invalidButtonBox = await start.boundingBox();
       await inViewport(start);
       await screenshot(page, `export-invalid-last-message-${label}`);
-      await path.fill("/tmp/audit-fixture-only.wav");
+      await dialog.locator(".path-row button").click();
+      await expect(path).toHaveValue("/tmp/audit-fixture-only.wav");
       await expect(start).toBeDisabled();
       for (const invalidTail of ["", "121"]) {
         await tail.fill(invalidTail);

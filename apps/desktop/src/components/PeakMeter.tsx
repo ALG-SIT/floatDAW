@@ -29,7 +29,7 @@ interface Props {
 export default function PeakMeter({ trackId, level: propLevel, orientation = "vertical", scale, decorative = false }: Props) {
   const storeLevel = useTrackMeter(trackId ?? "");
   const level = trackId ? storeLevel : propLevel;
-  const { t } = useI18n();
+  const { t, th } = useI18n();
   const [clip, setClip] = useState(false);
   // Held peak per channel (L, R). The shared marker of the older meters uses the louder one.
   const [holds, setHolds] = useState<[number, number]>([0, 0]);
@@ -121,7 +121,8 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
 
   return <button
     className={`peak-meter ${orientation}${clip ? " clipped" : ""}`}
-    title={t("peakmeter.resetTitle")}
+    title={th("peakmeter.resetTitle") || undefined}
+    aria-label={t("peakmeter.resetTitle")}
     onClick={(e) => { e.stopPropagation(); reset(); }}
   >
     <i style={{ [axis]: pct(level[0]), transition: levelTransition(0) }} /><i style={{ [axis]: pct(level[1]), transition: levelTransition(1) }} />

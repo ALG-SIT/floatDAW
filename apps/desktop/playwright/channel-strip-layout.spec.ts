@@ -310,7 +310,9 @@ test("short Mixer dock scrolls through the full strip and keeps control rows ali
   const containerBox = (await strips.boundingBox())!;
   expect((await firstStrip.locator(".strip-header").boundingBox())!.y).toBeCloseTo(containerBox.y, 0);
   expect(travelBox.y).toBeGreaterThanOrEqual(containerBox.y);
-  const x = travelBox.x + travelBox.width / 2;
+  // 目盛りの上は操作領域ではないので、レールとつまみの列（つまみの中心x）を押す。
+  const thumbBox = (await travel.locator("span").boundingBox())!;
+  const x = thumbBox.x + thumbBox.width / 2;
   for (const bound of ["max", "min"]) {
     // A 280px dock has only 200px below its sticky header. Scroll to each end.
     if (bound === "min") await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -338,8 +340,8 @@ test("Inspector keeps identity above the inserts and separates the fader from it
   await page.goto("/");
   await page.locator(".track-header-title").getByText("Six effects", { exact: true }).click();
   const inspector = page.getByTestId("ci-track-panel");
-  const channel = inspector.getByRole("tab", { name: "Channel", exact: true });
-  await expect(channel).toHaveAttribute("aria-selected", "true");
+  // タブは廃止し、チャンネル一本で表示する。
+  await expect(inspector.getByRole("tablist")).toHaveCount(0);
   const name = inspector.getByTestId("ci-track-name");
   await expect(name).toHaveValue("Six effects");
   const strip = inspector.locator(".inspector-strip").first();
@@ -393,7 +395,8 @@ test("Inspector keeps identity above the inserts and separates the fader from it
     [idleTravel.y + idleTravel.height + 10, "-90"],
     [unityTick.y + unityTick.height / 2, "0"],
   ] as const) {
-    const x = idleTravel.x + idleTravel.width / 2;
+    const thumbBox = (await slider.locator("span").boundingBox())!;
+    const x = thumbBox.x + thumbBox.width / 2;
     await page.mouse.move(x, idleTravel.y + idleTravel.height / 2);
     await page.mouse.down();
     await page.mouse.move(x, y, { steps: 3 });
@@ -403,36 +406,26 @@ test("Inspector keeps identity above the inserts and separates the fader from it
     expect(meter.x - thumb.x - thumb.width).toBeGreaterThanOrEqual(4);
     await page.mouse.up();
   }
-  await channel.press("ArrowRight");
-  await expect(inspector.locator(".ci-device-section .device-chain-item")).toHaveCount(6);
+  await expect(strip.locator(".effect-insert-group .plugin-insert-row")).toHaveCount(6);
   await page.reload();
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
   await page.locator(".mixer-strips").getByRole("button", { name: "Six effects", exact: true }).click();
-  await expect(inspector.getByRole("tab", { name: "Inserts" })).toHaveAttribute("aria-selected", "true");
+  await expect(inspector.getByTestId("ci-channel-panel")).toBeVisible();
   await page.getByRole("tab", { name: "Mixer", exact: true }).click();
-  await page.locator(".master-strip").getByRole("button", { name: "Master", exact: true }).click();
+  await page.locator(".mixer-strips .master-strip").getByRole("button", { name: "Master", exact: true }).click();
   await expect(name).toHaveValue("Master");
   await expect(inspector.getByTestId("ci-track-output")).toContainText("Stereo");
-  await expect(inspector.getByRole("tab", { name: "Sends", exact: true })).toBeDisabled();
 });
 
-test("Inspector shows one segmented tab control", async ({ page }) => {
+test("Inspector has no tab control: channel, inserts, sends and I/O share one view", async ({ page }) => {
   await installTauriFixture(page, { tracks: layoutTracks });
   await page.goto("/");
   await page.locator(".track-header-title").getByText("Six effects", { exact: true }).click();
-  const group = page.getByTestId("ci-track-panel").getByRole("tablist");
-  const tabs = group.getByRole("tab");
-  await expect(tabs).toHaveCount(4);
-  const selected = group.getByRole("tab", { selected: true });
-  const inactive = group.getByRole("tab", { selected: false });
-  await expect(selected).not.toHaveCSS("background-color", await group.evaluate(node => getComputedStyle(node).backgroundColor));
-  for (const tab of await tabs.all()) await expect(tab).toHaveCSS("border-width", "0px");
-  for (const tab of await inactive.all()) await expect(tab).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  expect(await group.evaluate(node => node.scrollWidth)).toBe(await group.evaluate(node => node.clientWidth));
-  const tops = await tabs.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
-  expect(new Set(tops).size).toBe(1);
-  await selected.press("ArrowRight");
-  await expect(group.getByRole("tab", { name: "Inserts", selected: true })).toBeFocused();
+  const panel = page.getByTestId("ci-track-panel");
+  await expect(panel.getByRole("tablist")).toHaveCount(0);
+  await expect(panel.getByRole("tab")).toHaveCount(0);
+  await expect(panel.getByTestId("ci-channel-panel")).toBeVisible();
+  await expect(panel.locator(".inspector-strip .channel-strip-inserts").first()).toBeVisible();
 });
 
 test("Inspector fields and rows have open sides instead of individual boxes", async ({ page }) => {
@@ -453,30 +446,15 @@ test("Inspector fields and rows have open sides instead of individual boxes", as
   await expect(name).toBeFocused();
   await expect(name).not.toHaveCSS("border-color", unframed);
   await name.press("Escape");
-  await expect(inspector.locator(".ci-channel-control-wrap .ci-bend-range")).toHaveCount(0);
-  await inspector.getByRole("tab", { name: "I/O" }).click();
+  // MIDI入力デバイスとピッチベンド幅はタブ廃止後もチャンネル下の MIDI 欄に残る。
+  await expect(inspector.getByRole("tab")).toHaveCount(0);
   await expect.soft(inspector.locator(".ci-bend-range select")).toHaveCSS("border-width", "0px", { timeout: 750 });
-  await expect.soft(inspector.locator(".ci-bend-range")).toHaveCSS("border-width", "0px", { timeout: 750 });
   await expect.soft(inspector.locator('[data-testid="ci-io-midi-section"]')).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
-  await expect(inspector.locator(".ci-io-section > h4")).toHaveText(["Input", "MIDI", "Output"]);
-
-  await inspector.getByRole("tab", { name: "Inserts" }).click();
+  await expect(inspector.locator(".ci-io-section > h4")).toHaveText(["MIDI"]);
   const inserts = inspector.locator(".plugin-insert-row");
   await expect(inserts).toHaveCount(2);
-  for (const row of await inserts.all()) await expect.soft(row).toHaveCSS("border-width", "0px", { timeout: 750 });
-
-  await inspector.getByRole("tab", { name: "Sends" }).click();
-  await expect.soft(inspector.locator(".device-sends-panel")).toHaveCSS("border-width", "1px", { timeout: 750 });
-  const send = inspector.locator(".device-send-item");
-  await expect(send).toContainText("Room");
-  await expect.soft(send).toHaveCSS("border-width", "0px", { timeout: 750 });
-
-  await inspector.getByRole("tab", { name: "I/O" }).click();
   const routes = inspector.locator(".ci-output-route");
-  await expect(routes).toHaveCount(3);
-  await expect(routes).toHaveText([/Recording input/, /Pitch bend width/, /Destination/]);
-  for (const row of await routes.all()) await expect.soft(row).toHaveCSS("border-width", "0px", { timeout: 750 });
-  await expect.soft(inspector.locator('[data-testid="ci-io-output-section"]')).toHaveCSS("border-width", "1px 0px 0px", { timeout: 750 });
+  await expect(routes).toHaveText([/Recording input/, /Pitch bend width/]);
 });
 
 test("Mixer fader retains its full travel across dock resizes", async ({ page }) => {
@@ -517,8 +495,7 @@ test("Mixer power buttons stay within their insert row in both enabled and bypas
     await expect(button).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   }
   await page.locator(".track-header-title").getByText("Power bounds", { exact: true }).click();
-  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
-  const inspectorRows = page.locator(".ci-device-section .plugin-insert-row");
+  const inspectorRows = page.locator(".inspector-strip .plugin-insert-row");
   await expect(inspectorRows).toHaveCount(2);
   const styleOf = (element: Element) => {
     const row = getComputedStyle(element);
@@ -563,11 +540,10 @@ test("dynamics inserts keep the same row height as other plugins", async ({ page
     await expect(row.locator(".dynamics-gr-meter")).toHaveCount(0);
   }
   await page.locator(".track-header-title").getByText("Dynamics", { exact: true }).click();
-  await page.getByTestId("ci-track-panel").getByRole("tab", { name: "Inserts" }).click();
-  const inspectorRows = page.locator(".ci-device-section .plugin-insert-row");
+  const inspectorRows = page.locator(".inspector-strip .plugin-insert-row");
   await expect(inspectorRows).toHaveCount(4);
   for (const row of await inspectorRows.all()) expect((await row.boundingBox())!.height).toBe(21);
-  await expect(page.locator(".ci-device-section .dynamics-gr-meter")).toHaveCount(0);
+  await expect(page.locator(".inspector-strip .dynamics-gr-meter")).toHaveCount(0);
 });
 
 for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }]) {
@@ -650,7 +626,8 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 1920, height: 108
       const before = await travel.getAttribute("aria-valuenow");
       await strips.evaluate(el => { el.scrollTop = el.scrollHeight; });
       const box = (await travel.boundingBox())!;
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height - 2);
+      const thumbBox = (await travel.locator("span").boundingBox())!;
+      await page.mouse.move(thumbBox.x + thumbBox.width / 2, box.y + box.height - 2);
       await page.mouse.down();
       await expect.poll(() => travel.getAttribute("aria-valuenow")).not.toBe(before);
       await page.mouse.up();

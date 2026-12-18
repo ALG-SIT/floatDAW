@@ -241,7 +241,7 @@ export function ChannelStripInserts({
                   event.stopPropagation();
                   onSetEffectBrowserOpen(false);
                   setReplaceId(replaceId === effect.id ? null : effect.id);
-                }}>⌄</button>
+                }}><Icon name="chevronDown" size={12} /></button>
               {replaceId === effect.id && <PluginCatalogBrowser
                 ariaLabel={t("mixer.replace")} overlay disabled={busy}
                 replacement={{ name: effectName, id: effect.plugin_id.backend === "built_in" ? `builtin:${effect.plugin_id.id}` : `${effect.plugin_id.backend}:${effect.plugin_id.id}`, remove: () => { setReplaceId(null); onRemoveEffect(track, effect); } }}
@@ -312,7 +312,7 @@ export function ChannelStripInserts({
                   builtinEntries={builtinInstruments}
                   catalog={catalog}
                   disabled={busy}
-                  trigger={<span aria-hidden="true">+I</span>}
+                  trigger={<Icon name="plus" size={12} />}
                   onOpen={() => {
                     onAddEffect(track.track_id);
                     onSetEffectBrowserOpen(false);

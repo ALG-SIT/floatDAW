@@ -111,28 +111,55 @@ export function formatMessage(
   return message;
 }
 
+/** 操作レベル。`friendly`=かんたん、`technical`=詳細（保存値は `AppSettings.general.terminology_mode`）。 */
+export type TerminologyMode = AppSettings["general"]["terminology_mode"];
+
 interface I18nContextValue {
   language: Language;
   setLanguage: (language: Language) => void;
   t: (key: MessageKey, vars?: Record<string, string | number>) => string;
+  /** 現在の操作レベル。 */
+  terminologyMode: TerminologyMode;
+  /** 詳細モードなら true。説明文を出さない・応用項目を出す判断はこれで行う。 */
+  isAdvanced: boolean;
+  setTerminologyMode: (mode: TerminologyMode) => void;
+  /**
+   * 操作説明・機能説明・空状態の案内など「説明文」専用の翻訳関数。
+   * 詳細モードでは空文字を返すので、呼び出し側は空なら描画しない（または `||` で省く）。
+   * エラー・検証メッセージ、aria 属性（読み上げ用）には使わず `t` を使う。
+   */
+  th: (key: MessageKey, vars?: Record<string, string | number>) => string;
 }
 
 const I18nContext = createContext<I18nContextValue>({
   language: "en",
   setLanguage: () => undefined,
   t: (key, vars) => formatMessage("en", key, vars),
+  terminologyMode: "friendly",
+  isAdvanced: false,
+  setTerminologyMode: () => undefined,
+  th: (key, vars) => formatMessage("en", key, vars),
 });
 
 /** Provides the active language and translation function to the UI tree. */
 export function I18nProvider({
   children,
   initialLanguage,
+  initialTerminologyMode,
 }: {
   children: ReactNode;
   initialLanguage?: Language;
+  initialTerminologyMode?: TerminologyMode;
 }) {
   const [language, setLanguageState] = useState<Language>(initialLanguage ?? resolveLanguage(null));
+  const [terminologyMode, setTerminologyModeState] = useState<TerminologyMode>(initialTerminologyMode ?? "friendly");
   const userChangedRef = useRef(false);
+  const userChangedModeRef = useRef(initialTerminologyMode !== undefined);
+
+  const setTerminologyMode = useCallback((mode: TerminologyMode) => {
+    userChangedModeRef.current = true;
+    setTerminologyModeState(mode);
+  }, []);
 
   const setLanguage = useCallback((newLang: Language) => {
     userChangedRef.current = true;
@@ -147,8 +174,14 @@ export function I18nProvider({
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const loaded = await invoke<AppSettings>("get_app_settings");
-        if (!cancelled && !userChangedRef.current && loaded?.general?.language) {
+        if (cancelled) return;
+        if (!userChangedRef.current && loaded?.general?.language) {
           setLanguageState(resolveLanguage(loaded.general.language));
+        }
+        // 起動直後から保存済みの操作レベルで描画し、詳細モードで説明文が一瞬出るのを避ける。
+        const savedMode = loaded?.general?.terminology_mode;
+        if (!userChangedModeRef.current && (savedMode === "friendly" || savedMode === "technical")) {
+          setTerminologyModeState(savedMode);
         }
       } catch {
         // Backend unavailable (e.g. test environment or startup)
@@ -168,7 +201,15 @@ export function I18nProvider({
     (key: MessageKey, vars?: Record<string, string | number>) => formatMessage(language, key, vars),
     [language],
   );
-  const value = useMemo(() => ({ language, setLanguage, t }), [language, setLanguage, t]);
+  const isAdvanced = terminologyMode === "technical";
+  const th = useCallback(
+    (key: MessageKey, vars?: Record<string, string | number>) => (isAdvanced ? "" : formatMessage(language, key, vars)),
+    [language, isAdvanced],
+  );
+  const value = useMemo(
+    () => ({ language, setLanguage, t, terminologyMode, isAdvanced, setTerminologyMode, th }),
+    [language, setLanguage, t, terminologyMode, isAdvanced, setTerminologyMode, th],
+  );
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

@@ -3,6 +3,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SettingsModal from "./SettingsModal";
 import { I18nProvider } from "../i18n";
@@ -32,9 +33,6 @@ const settings: AppSettings = {
     endpoint: null,
     model: null,
     timeout_seconds: null,
-    jev_enabled: false,
-    jev_endpoint: "https://api.typesafe.ai/v1/systemone",
-    jev_model: "jev-latest",
     partner_reasoning: false,
   },
 };
@@ -116,7 +114,7 @@ describe("SettingsModal", () => {
     root = createRoot(container);
     mockInvoke.mockReset();
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "ai_secret_source" || cmd === "jev_secret_source") return "missing";
+      if (cmd === "ai_secret_source") return "missing";
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [
@@ -158,11 +156,52 @@ describe("SettingsModal", () => {
     expect(html).toContain("General");
     expect(html).toContain("Audio");
     expect(html).toContain("Plugins");
-    expect(html).toContain("Friendly (results)");
+    // 操作レベル: かんたん/詳細（旧「やさしい表現/専門表現」）。
+    expect(html).toContain("Control level");
+    expect(html).toContain("Easy");
+    expect(html).toContain("Advanced");
+    expect(html).not.toContain("Friendly (results)");
     expect(html).toContain('aria-modal="true"');
     expect(html).toContain('role="tablist"');
     expect(html).toContain("settings-modal-layout");
     expect(html).toContain("settings-content");
+  });
+
+  it("既定の楽器の行は詳細モードのときだけ出て、選択を通知する", async () => {
+    const advanced = { ...settings, general: { ...settings.general, terminology_mode: "technical" as const } };
+    expect(renderServerString("en")).not.toContain("settings-default-instrument");
+    expect(renderServerString("en", { settings: advanced })).not.toContain("settings-default-instrument"); // コールバックが無ければ出さない
+    const html = renderServerString("en", { settings: advanced, onChangeDefaultInstrument: () => undefined });
+    expect(html).toContain('id="settings-default-instrument"');
+    expect(html).toContain("None (empty track)");
+    // 詳細モードでは説明文（levelHelp）を出さない。かんたんでは出す。
+    expect(html).toContain("Easy shows hints");
+    const advancedContext = renderToString(
+      <I18nProvider initialLanguage="en" initialTerminologyMode="technical">
+        <SettingsModal settings={advanced} outputDevices={outputDevices} inputDevices={inputDevices}
+          onChangeLanguage={() => undefined} onChangeTerminology={() => undefined} onChangeTheme={() => undefined} onChangeAudio={() => undefined}
+          onApplyAudio={() => undefined} onChangeAi={async () => true} onClose={() => undefined} />
+      </I18nProvider>,
+    );
+    expect(advancedContext).not.toContain("Easy shows hints");
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const onChangeDefaultInstrument = vi.fn();
+    await act(async () => root.render(
+      <I18nProvider initialLanguage="en" initialTerminologyMode="technical">
+        <SettingsModal settings={{ ...advanced, general: { ...advanced.general, default_instrument: "float.synth" } }} outputDevices={outputDevices} inputDevices={inputDevices}
+          onChangeLanguage={() => undefined} onChangeTerminology={() => undefined} onChangeTheme={() => undefined} onChangeAudio={() => undefined}
+          onApplyAudio={() => undefined} onChangeAi={async () => true} onClose={() => undefined} onChangeDefaultInstrument={onChangeDefaultInstrument} />
+      </I18nProvider>,
+    ));
+    const select = container.querySelector<HTMLSelectElement>("#settings-default-instrument")!;
+    expect(select.value).toBe("float.synth");
+    await act(async () => { select.value = "float.piano"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(onChangeDefaultInstrument).toHaveBeenLastCalledWith("float.piano");
+    await act(async () => { select.value = ""; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(onChangeDefaultInstrument).toHaveBeenLastCalledWith(null);
+    await act(async () => root.unmount());
   });
 
   it("renders Japanese labels with ja language", () => {
@@ -171,6 +210,10 @@ describe("SettingsModal", () => {
     expect(html).toContain("一般");
     expect(html).toContain("オーディオ");
     expect(html).toContain("プラグイン");
+
+    expect(html).toContain("操作レベル");
+    expect(html).toContain("かんたん");
+    expect(html).toContain("詳細");
 
     const audioHtml = renderServerString("ja", { initialTab: "audio" });
     expect(audioHtml).toContain("プロジェクトのサンプルレート");
@@ -204,7 +247,11 @@ describe("SettingsModal", () => {
       onReanalyzeLoops: async () => undefined,
     });
     expect(idleHtml).toContain("10件中9件を解析済み");
-    expect(idleHtml).toMatch(/<button type="button">ループを再解析<\/button>/);
+    expect(idleHtml).toMatch(/<button type="button">再解析<\/button>/);
+    // 解析欄は枠の入れ子なしの平らな設定行（ループの解析グループ1つだけ）
+    expect(idleHtml).not.toContain("settings-loop-analysis");
+    expect(idleHtml).not.toContain("settings-model-download");
+    expect(idleHtml.match(/settings-group-surface/g)?.length).toBe(2);
 
     const aiHtml = renderServerString("en", { initialTab: "acp" });
     expect(aiHtml).toContain("settings-ai-panel");
@@ -213,40 +260,26 @@ describe("SettingsModal", () => {
     expect(aiHtml).not.toContain("settings-acp-backend");
   });
 
-  it("exposes persistent snap and playhead-follow defaults in the editing tab", async () => {
-    await act(async () => {
-      root.render(
-        <I18nProvider initialLanguage="en">
-          <SettingsModal
-            settings={settings}
-            outputDevices={outputDevices}
-            inputDevices={inputDevices}
-            initialTab="editing"
-            onChangeLanguage={() => undefined}
-            onChangeTerminology={() => undefined}
-            onChangeTheme={() => undefined}
-            onChangeAudio={() => undefined}
-            onApplyAudio={() => undefined}
-            onChangeAi={async () => true}
-            onClose={() => undefined}
-          />
-        </I18nProvider>,
-      );
-    });
+  it("has no editing tab and keeps one fixed 900px shell on every tab", () => {
+    const html = renderServerString("en", { initialTab: "general" });
+    expect(html).not.toContain('data-tab="editing"');
+    expect(html).not.toContain("settings-editor-snap");
+    for (const tab of ["general", "audio", "plugins", "library", "ai", "integrations", "update"] as const) {
+      const tabHtml = renderServerString("en", { initialTab: tab });
+      expect(tabHtml, tab).not.toContain("settings-roomy");
+    }
+    const css = readFileSync(`${process.cwd()}/src/components/settings-modal.css`, "utf8");
+    expect(css).toContain("width: min(900px, calc(100vw - 32px))");
+    expect(css).not.toContain("1042px");
+  });
 
-    const snapMode = container.querySelector<HTMLSelectElement>("#settings-editor-snap");
-    const followPlayhead = container.querySelector<HTMLInputElement>("#settings-follow-playhead");
-    expect(snapMode?.value).toBe("auto");
-    expect(snapMode?.options.length).toBe(13);
-    expect(followPlayhead?.checked).toBe(true);
-
-    act(() => {
-      snapMode!.value = "1/16";
-      snapMode!.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    act(() => followPlayhead!.click());
-    expect(localStorage.getItem("float-snap-mode")).toBe("1/16");
-    expect(localStorage.getItem("float-follow-playhead")).toBe("false");
+  it("moved the metronome volume out of the audio tab and labels the terminology group correctly", () => {
+    const audio = renderServerString("en", { initialTab: "audio" });
+    expect(audio).not.toContain("Metronome volume");
+    expect(audio).not.toContain("knob-body");
+    const general = renderServerString("en", { initialTab: "general" });
+    expect(general).not.toContain(">History<");
+    expect(general).toContain("Display");
   });
 
   it("lists output devices and marks the default", () => {
@@ -420,7 +453,8 @@ describe("SettingsModal", () => {
   it("shows all providers in one settings page without model or consent fields", () => {
     const html = renderServerString("en", { initialTab: "ai", initialAiProvider: "open_ai" });
     expect(html).toContain("OpenAI API key");
-    expect(html).toContain("Use Jev for ambiguous requests");
+    expect(html).not.toContain("Jev");
+    expect(html).not.toContain("remembers");
     for (const name of ["ChatGPT", "Anthropic", "Gemini", "Ollama", "LM Studio", "ACP connections"]) expect(html).toContain(name);
     expect(html).not.toContain("settings-ai-model");
     expect(html).not.toContain("Cloud consent");
@@ -485,7 +519,6 @@ describe("SettingsModal", () => {
 
     const generalTab = container.querySelector("button[data-tab='general']") as HTMLButtonElement;
     const audioTab = container.querySelector("button[data-tab='audio']") as HTMLButtonElement;
-    const editingTab = container.querySelector("button[data-tab='editing']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
     const integrationsTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
@@ -500,13 +533,6 @@ describe("SettingsModal", () => {
     });
     expect(audioTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(audioTab);
-
-    // ArrowDown -> editing
-    act(() => {
-      tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    });
-    expect(editingTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(editingTab);
 
     mockInvoke.mockResolvedValueOnce({ current_version: "0.4.0", unavailable: "not_configured", offer: null });
     const updateTab = container.querySelector("button[data-tab='update']");

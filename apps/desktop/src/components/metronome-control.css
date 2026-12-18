@@ -33,3 +33,5 @@
 .metronome-menu button svg { display: block; }
 .metronome-menu hr { border: 0; border-top: 1px solid var(--line); margin: 3px 4px; }
 .metronome-menu-heading { color: var(--text-secondary); padding: 3px 6px; font-size: var(--font-2xs); }
+.metronome-menu .metronome-menu-volume { display: grid; grid-template-columns: auto minmax(110px, 1fr); align-items: center; gap: 8px; padding: 4px 6px; font-size: var(--font-sm); }
+.metronome-menu .metronome-menu-volume .metronome-menu-heading { padding: 0; }

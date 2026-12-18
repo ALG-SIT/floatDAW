@@ -131,6 +131,12 @@ const change = async (selector: string, value: string) => {
     input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
   });
 };
+/** 書き出し先はOSの保存ダイアログでだけ選ぶ（入力欄は読み取り専用）。 */
+const pick = async (path: string) => {
+  const base = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => command === "plugin:dialog|save" ? path : base(command, args));
+  await act(async () => host.querySelector<HTMLButtonElement>(".export-field .path-row button")!.click());
+};
 const start = () => host.querySelector<HTMLButtonElement>(".export-actions .btn-confirm")!;
 const exportsSent = () => calls.filter(c => c.command === "export_audio");
 const openExport = async () => {
@@ -142,21 +148,24 @@ const openExport = async () => {
 const clickStart = async () => {
   await act(async () => start().click());
 };
-it("disables export for an invalid path without registering progress or sending IPC, then exports after correction", async () => {
-  await openExport(); await change("#export-output-path", "   ");
+it("keeps the output path read-only, blocks export until a file is chosen, then exports", async () => {
+  await openExport();
+  const input = host.querySelector<HTMLInputElement>("#export-output-path")!;
+  expect(input.readOnly).toBe(true);
   expect(start().disabled).toBe(true);
   const count = vi.mocked(listen).mock.calls.length;
   await clickStart();
   expect(exportsSent()).toHaveLength(0);
   expect(vi.mocked(listen).mock.calls.length).toBe(count);
-  await change("#export-output-path", "mix.wav");
+  await pick("mix.wav");
+  expect(input.value).toBe("mix.wav");
   expect(start().disabled).toBe(false);
   await clickStart();
   expect(exportsSent()).toHaveLength(1);
   expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.wav" } });
 });
 it.each(["", "-1", "121"])("disables export for tail %j without sending IPC, then exports after correction", async value => {
-  await openExport(); await change("#export-output-path", "mix.wav");
+  await openExport(); await pick("mix.wav");
   await change("#export-tail-seconds", value);
   expect(start().disabled).toBe(true);
   expect(host.querySelector("#export-preflight")?.textContent).toContain("0 to 120");
@@ -170,7 +179,7 @@ it.each([{ start: 0, end: 0 }, { start: 20, end: 10 }])("disables export for emp
   project.transport.loop_start = range.start; project.transport.loop_end = range.end;
   await act(async () => { root.unmount(); }); root = createRoot(host);
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
-  await openExport(); await change("#export-output-path", "mix.wav"); await change("#export-range", "loop");
+  await openExport(); await pick("mix.wav"); await change("#export-range", "loop");
   expect(start().disabled).toBe(true);
   expect(host.querySelector("#export-preflight")?.textContent).toContain("non-empty loop range");
   await clickStart(); expect(exportsSent()).toHaveLength(0);
@@ -182,23 +191,22 @@ it("exports a valid loop even when loop playback is disabled", async () => {
   project.transport.loop_start = 10; project.transport.loop_end = 20;
   await act(async () => { root.unmount(); }); root = createRoot(host);
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart /></I18nProvider>));
-  await openExport(); await change("#export-output-path", "mix.mp3"); await change("#export-range", "loop");
+  await openExport(); await change("#export-format", "mp3"); await pick("mix.mp3"); await change("#export-range", "loop");
   expect(start().disabled).toBe(false);
   await clickStart(); expect(exportsSent()).toHaveLength(1);
   expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.mp3", range_kind: "loop" } });
 });
 
-it("blocks whitespace paths inline and re-enables after correction in the real App", async () => {
+it("blocks an empty path inline and re-enables after choosing a file in the real App", async () => {
   await openExport();
   expect(start()).not.toBeNull();
-  await change("#export-output-path", "   ");
   expect(start().disabled).toBe(true);
   expect(host.querySelector("#export-preflight")?.textContent).toContain("Choose an output file path");
   await act(async () => start().click());
   expect(exportsSent()).toHaveLength(0);
-  await change("#export-output-path", " mix ");
+  await pick("mix");
   expect(start().disabled).toBe(false);
   await act(async () => start().click());
   expect(exportsSent()).toHaveLength(1);
-  expect(exportsSent()[0].args).toMatchObject({ config: { output_path: " mix .wav" } });
+  expect(exportsSent()[0].args).toMatchObject({ config: { output_path: "mix.wav" } });
 });

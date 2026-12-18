@@ -8,7 +8,8 @@ import "./export-audio.css";
 import { TempoLane } from "./components/TempoLane";
 import { ChordLane } from "./components/ChordLane";
 import { voicingPitchClasses, chordBassPitchClass, emptyHarmony, keyAt } from "./harmony";
-import { makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
+import type { ChordDropTrackAt } from "./chordDropTarget";
+import { makeChordToMidiClipBatch, makeChordsToMidiBatch, makeConformBatch, makeDetectChordsBatch, makeDetectKeyBatch } from "./chordTools";
 import { AppIcon } from "./components/AppIcon";
 import { TransportDisplay } from "./components/TransportDisplay";
 import { DspLoadStatus } from "./components/DspLoadStatus";
@@ -72,6 +73,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, chordLabel, shortcutHint } from "./components/ShortcutsDialog";
 import { useUndoNotice } from "./useUndoNotice";
 import { AuditionScheduler } from "./auditionScheduler";
+import { resolveDefaultInstrument, makeAddEmptyMidiTrackCommand } from "./defaultInstrument";
 import { TrackSends, sendRouteKey, sendCreationError } from "./components/TrackSends";
 import { StripAudioInput } from "./components/StripAudioInput";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
@@ -81,7 +83,6 @@ import {
   PluginCatalogBrowser,
   type BuiltinPluginBrowserEntry,
 } from "./components/PluginCatalogBrowser";
-import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SYNTH_PRESETS } from "./components/SynthDevice";
 import { isPartnerMagicAudioBusy, usePartnerMagic } from "./partnerMagic";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
@@ -136,12 +137,11 @@ export interface AiRouteSummary {
   plugin_catalog: boolean;
   action_catalog: boolean;
   command_schema: boolean;
-  source: "llm" | "jev" | "fallback";
+  source: "llm" | "fallback";
   plan_required: boolean;
   audio_analysis: boolean;
   draft_only: boolean;
   response_language: string;
-  remember_preference: boolean;
   requires_new_track: boolean;
   requires_new_clip: boolean;
   plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
@@ -281,9 +281,9 @@ import { noteName } from "./components/devices/deviceMath";
 import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
-import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
-import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
-import { HistoryList, historyClock, type HistoryMovePlan } from "./components/HistoryList";
+import { partnerRun } from "./partnerArtifacts";
+import { HistoryList, type HistoryMovePlan } from "./components/HistoryList";
+import { SaveStatus, isSongSavedPluginDeferred } from "./components/SaveStatus";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -461,7 +461,7 @@ function LivePartnerPlan({ plan, t }: {
   return <div className="partner-live-plan" role="group" aria-label={t("partner.planProgress", { complete, total: plan.length })}>
     <div className="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
     <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
-      <span className="partner-plan-mark" aria-hidden="true">{step.status === "done" ? "✓" : step.status === "in_progress" ? "•" : "○"}</span>
+      <span className="partner-plan-mark" aria-hidden="true"><Icon name={step.status === "done" ? "check" : "circle"} size={12} /></span>
       <span>{step.text}</span>
       <small>{t(statusKeys[step.status])}</small>
     </li>)}</ol>
@@ -1262,8 +1262,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     });
   }, []);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
-  const { t, setLanguage } = useI18n();
+  const { t, th, setLanguage, terminologyMode, setTerminologyMode } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const savedTerminologyMode = appSettings?.general.terminology_mode;
+  useEffect(() => { if (savedTerminologyMode) setTerminologyMode(savedTerminologyMode); }, [savedTerminologyMode, setTerminologyMode]);
   const appSettingsRef = useRef(appSettings);
   useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
   const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
@@ -2233,7 +2235,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const [isSaving, setIsSaving] = useState(false);
-  const [lastSave, setLastSave] = useState<{ path: string; time: number } | null>(null);
+  const [lastSave, setLastSave] = useState<{ path: string; time: number; revision: number } | null>(null);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
@@ -2248,9 +2250,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     setIsSaving(true);
     try {
       await run(async () => {
-        await invoke("save_project");
+        // 保存したrevisionはsave_projectの戻り値が正。直後のquery_stateまでに別の編集が
+        // 確定していると、そのrevisionは未保存なので記録に使わない。
+        const savedRevision = await invoke<number | null>("save_project");
         const project = await invoke<DesktopStateType>("query_state");
-        setLastSave({ path: project.project_path, time: Date.now() });
+        setLastSave({ path: project.project_path, time: Date.now(), revision: typeof savedRevision === "number" ? savedRevision : project.revision });
         if (resyncRef.current) {
           resyncRef.current.applySnapshot(
             { revision: project.revision, project },
@@ -2371,14 +2375,21 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
   }, [revealContextPanel, setLibraryOpen]);
 
-  const addMidiTrack = useCallback(async (instrumentPluginId: string = "float.synth") => {
+  // 既定の楽器は操作レベルで決まる: かんたん=ピアノ、詳細=設定「既定の楽器」（未設定=楽器なしの空トラック）。
+  const addMidiTrack = useCallback(async (instrumentPluginId?: string) => {
     const id = crypto.randomUUID();
-    if (await applyBatch(makeAddMidiTrackWithInstrumentCommand(id, `MIDI ${tracks.length + 1}`, `builtin:${instrumentPluginId}`, crypto.randomUUID(), t))) {
+    const name = `MIDI ${tracks.length + 1}`;
+    const instrument = instrumentPluginId
+      ?? resolveDefaultInstrument(terminologyMode, appSettings?.general.default_instrument);
+    const batch = instrument
+      ? makeAddMidiTrackWithInstrumentCommand(id, name, `builtin:${instrument}`, crypto.randomUUID(), t)
+      : makeAddEmptyMidiTrackCommand(id, name, t("fbMode.cmdAddEmptyMidiTrack", { name }));
+    if (await applyBatch(batch)) {
       setSelectedTrackId(id);
       return true;
     }
     return false;
-  }, [applyBatch, tracks.length]);
+  }, [applyBatch, tracks.length, terminologyMode, appSettings?.general.default_instrument, t]);
 
   const createMidiClip = useCallback(async (trackId: string, startSample: number) => {
     const clipId = crypto.randomUUID();
@@ -2431,7 +2442,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }
     await applyBatch(batch, "ui", undefined, ui.project?.revision);
   }, [applyBatch, t, ui.project?.revision]);
-  const renderChordLane = (viewport: { width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number }) => {
+  const renderChordLane = (viewport: { width: number; startTick: number; endTick: number; tickToX: (tick: number) => number; xToTick: (x: number) => number; trackAt: ChordDropTrackAt }) => {
     const meter = ui.project?.meter_segments ?? [];
     const barStartAt = (tick: number) => barPositionToTick(Math.floor(tickToBarPosition(tick, meter)), meter);
     const barLengthAt = (tick: number) => {
@@ -2450,6 +2461,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     return <ChordLane {...viewport} harmony={harmony} busy={ui.busy} t={t}
       snapTick={snapTick} barStartAt={barStartAt} barLengthAt={barLengthAt}
       onAudition={auditionChord}
+      onChordToMidi={(chord, trackId) => void applyChordToolBatch(makeChordToMidiClipBatch(chord, tracks.find(track => track.track_id === trackId) ?? null, t), "chords.noChords")}
       onUpsertChord={(chord, label) => applyBatch({ label, commands: [{ kind: "upsert_chord", payload: { chord } }] }, "ui", undefined, ui.project?.revision)}
       onDeleteChord={id => applyBatch({ label: t("chords.cmdDelete"), commands: [{ kind: "delete_chord", payload: { chord_id: id } }] }, "ui", undefined, ui.project?.revision)}
       onUpsertKey={(key, label) => applyBatch({ label, commands: [{ kind: "upsert_key_signature", payload: { key } }] }, "ui", undefined, ui.project?.revision)}
@@ -2534,7 +2546,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     }, source, "command.set_loop_region", ui.project?.revision);
   }, [transport, applyBatch, ui.project?.revision, t]);
 
-  // The metronome volume lives in Settings; let the running click follow the knob at once.
+  // The metronome volume lives in the metronome popover; let the running click follow the slider at once.
   const previewMetronomeVolume = useCallback((volume: number) => {
     void invoke("set_metronome", { enabled: transport?.metronome_enabled ?? false, volume })
       .catch(error => dispatch({ type: "error", error: errorMessage(error) }));
@@ -2694,6 +2706,23 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     },
     [refresh, t],
   );
+
+  // ポップオーバーの音量: ドラッグ中は表示と鳴っているクリックへ即時反映し、確定時に設定へ保存する（適用ボタンは不要）。
+  const changeMetronomeVolume = useCallback((volume: number) => {
+    const latest = appSettingsRef.current;
+    if (latest) {
+      const next = { ...latest, audio: { ...latest.audio, metronome_volume: volume } };
+      appSettingsRef.current = next;
+      setAppSettings(next);
+    }
+    previewMetronomeVolume(volume);
+  }, [previewMetronomeVolume]);
+
+  const commitMetronomeVolume = useCallback((volume: number) => {
+    const latest = appSettingsRef.current;
+    if (!latest) return;
+    void persistSettings({ ...latest, audio: { ...latest.audio, metronome_volume: volume } }, false);
+  }, [persistSettings]);
 
   const [openingPluginEditorId, setOpeningPluginEditorId] = useState<string | null>(null);
 
@@ -3227,7 +3256,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     [pendingDrafts],
   );
   const inactiveDrafts = ui.drafts.filter((draft) => draft.status !== "pending");
-  const showTechnicalDetails = appSettings?.general.terminology_mode === "technical";
   const orphanPendingDrafts = visiblePendingDrafts.filter((draft) => !chatMessages.some((message) => message.draftId === draft.draft_id));
 
   const renderProposalCard = (draft: Draft) => (
@@ -3658,7 +3686,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     source_output?: PluginBusPort | null,
     destination_input?: PluginBusPort | null,
   ) => {
-    setSendsDraft(current => {
+    // 確定の応答が返るまでドラッグ中の値を残す（先に消すと反映前の量が一瞬見える）。成功でも失敗でも解除する。
+    const clearDraft = () => setSendsDraft(current => {
       const next = { ...current };
       delete next[sendRouteKey(source, destination, source_output, destination_input)];
       return next;
@@ -3677,7 +3706,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           destination_input: destination_input ?? null,
         },
       }],
-    }, "ui", undefined, ui.project?.revision);
+    }, "ui", undefined, ui.project?.revision).finally(clearDraft);
   };
 
   const cancelSendGain = (source: string, destination: string, sourceOutput?: PluginBusPort | null, destinationInput?: PluginBusPort | null) => {
@@ -4282,7 +4311,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     "view.zoom_out_vertical": () => zoomEditor("outY"),
     "help.shortcuts": () => setShowShortcutsHelp(true),
   };
-  const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
+  const renameTrack = (track: TrackDetail, name: string) => applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
     effect: TrackDetail["effects"][number],
@@ -4306,9 +4335,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     );
   }
 
-  const savePending = ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred;
-  const saveLabel = isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved");
-  const saveStatusHelp = isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined;
+  const savedHere = lastSave?.path === ui.project.project_path ? lastSave : null;
+  const saveStatusProps = { saving: isSaving, capturing: isCaptureActive, hasUnsavedChanges: ui.project.has_unsaved_changes, pluginStateIncomplete: Boolean(ui.project.plugin_state_capture_incomplete), pluginStateDeferred: Boolean(ui.project.plugin_state_capture_deferred), savedAt: savedHere?.time ?? null, songUnchangedSinceSave: savedHere?.revision === ui.project.revision };
+  // 曲が保存済みで外部プラグイン状態だけ延期のときは、未保存の印を付けない（状態バーの二段表示が示す）。
+  const savePending = (ui.project.has_unsaved_changes && !isSongSavedPluginDeferred(saveStatusProps)) || saveStatusProps.pluginStateIncomplete;
 
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
@@ -4353,7 +4383,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   setRenamingStripId(null);
                   if (name && name !== track.name) renameTrack(track, name);
                 }} />
-            : <button type="button" className="strip-name" title={`${track.name} (${t("mixer.renameHintKeys")})`} onDoubleClick={() => setRenamingStripId(stripId)} onKeyDown={event => {
+            : <button type="button" className="strip-name" title={th("mixer.renameHintKeys") ? `${track.name} (${th("mixer.renameHintKeys")})` : track.name} onDoubleClick={() => setRenamingStripId(stripId)} onKeyDown={event => {
                 if (event.key === "Enter" || event.key === "F2") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(stripId); }
               }}>{track.name}</button>}
         </div>
@@ -4571,13 +4601,15 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
             disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
             aria-pressed={transport?.loop_enabled ?? false}
-            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
+            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) && th("transport.loopRangeHint") ? ` · ${th("transport.loopRangeHint")}` : ""}`}>
             <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
           </button>
           <MetronomeControl enabled={transport?.metronome_enabled ?? false} disabled={ui.busy || isCaptureActive}
             recording={ui.project.recording.recording} countInBars={ui.project.recording.count_in_bars}
             onToggle={() => void toggleMetronome()}
-            onCountIn={setCountIn} onSettings={() => void openSettings("audio")} />
+            onCountIn={setCountIn} onSettings={() => void openSettings("audio")}
+            volume={appSettings?.audio.metronome_volume ?? transport?.metronome_volume}
+            onVolume={changeMetronomeVolume} onVolumeCommit={commitMetronomeVolume} />
         </nav>
         <div className="toolbar-actions">
           <div className="transport-group transport-actions">
@@ -4744,24 +4776,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 />;
               },
             } : undefined}
-            instrumentControls={selectedTrack?.kind === "midi" && selectedTrack.effects.every(effect => isEffectRoleKnown(effect, pluginNames)) && !selectedTrack.effects.some(effect => isInstrumentEffect(effect, pluginNames)) ? <InstrumentCatalogPicker
-              trigger={<span aria-hidden="true">+I</span>}
-              ariaLabel={t("device.instrumentBrowser")}
-              builtinEntries={builtinInstruments}
-              catalog={pluginNames}
-              disabled={ui.busy}
-              onOpen={() => setEffectBrowser(null)}
-              onInsert={plugin => { if (!ui.busy) handleInsertPluginFromCatalog(plugin, false, selectedTrack.track_id); }}
-            /> : undefined}
-            routingControls={selectedTrack && selectedTrack.kind !== "master" ? <TrackSends
-              track={selectedTrack} tracks={tracks} sends={ui.project?.sends || []} sendsDraft={sendsDraft}
-              layouts={pluginBusLayouts} layoutsLoading={layoutsLoading} layoutsError={layoutsError}
-              onRefreshLayouts={refreshPluginBusLayouts} variant="device"
-              onPreviewGain={previewSendGain} onCommitGain={commitSendGain} onCancelGain={cancelSendGain}
-              onTogglePreFader={toggleSendPreFader} onToggleEnabled={toggleSendEnabled}
-              onRemoveSend={removeSendRoute} onAddSend={addSendRoute} onUpdateSendRoute={updateSendRoute}
-              onCreateBusSend={createBusSend} disabled={ui.busy}
-            /> : undefined}
           /></div>
         )}
 
@@ -4965,19 +4979,19 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
-                  void applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
-                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); });
-                } else {
-                  const source = pendingTimelineSource.current;
-                  pendingTimelineSource.current = "ui";
-                  void applyBatch(batch, source, undefined, ui.project?.revision);
+                  return applyBatch(batch, source, "command.delete_clip", ui.project?.revision)
+                    .then(applied => { if (applied && count === batch.commands.length) showUndoNotice(t("notice.clipsDeleted", { count })); return applied; });
                 }
+                const source = pendingTimelineSource.current;
+                pendingTimelineSource.current = "ui";
+                return applyBatch(batch, source, undefined, ui.project?.revision);
               }}
               onApplyInternalBatch={(batch) => {
                 // Overlap cleanup is part of the user's move/paste transaction, not an
                 // independently requested deletion. The facade still validates and audits it.
-                void run(() => invoke("apply_internal_arrangement_batch", { batch }));
+                return run(() => invoke("apply_internal_arrangement_batch", { batch }));
               }}
+              projectScope={ui.project?.project_path}
               onConsolidate={(clipIds) => void run(() => invoke("consolidate_clips", { clipIds }))}
               loopEnabled={transport?.loop_enabled ?? false}
               loopStart={transport?.loop_start ?? 0}
@@ -4998,7 +5012,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             setBottomHeight(next);
             localStorage.setItem("float-bottom-height", String(next));
           }}
-          title={t("layout.resizerHint")} />
+          title={th("layout.resizerHint")} />
 
         {availableBottomTabs.length > 0 && <section className="bottom-dock" hidden={!detailVisible} style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
           <div className="dock-header">
@@ -5078,7 +5092,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="draw" size={14} /></button>
             <details className="acp-account-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
               <summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
-              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled ? " ✓" : ""}</button></div>
+              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button></div>
             </details>
           </div>
           {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} connectionRevision={providerConnectionRevision} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}
@@ -5162,10 +5176,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                             {(() => {
                               const run = partnerRun(msg.planArtifacts);
                               return run ? <PartnerRunSummary run={run} history={ui.project?.history ?? []} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
-                            })()}
-                            {(() => {
-                              const candidate = preferenceCandidate(msg.planArtifacts);
-                              return candidate ? <PreferenceCandidateCard key={candidate.id} candidate={candidate} /> : null;
                             })()}
                           </div>
                         </>
@@ -5305,7 +5315,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </button>}
         <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
         <DspLoadStatus key={ui.project.project_path} backend={backend} playing={isPlaying} onBufferSettings={() => void openSettings("audio")} />
-        <div className="status-save"><span role="status" title={saveStatusHelp} className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
+        <SaveStatus {...saveStatusProps} />
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5409,8 +5419,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     type="text"
                     id="export-output-path"
                     value={exportConfig.output_path}
-                    onChange={(e) => { const path = e.target.value; const format = exportFormatFromPath(path); setExportConfig(normalizeExportOptions({ ...exportConfig, output_path: path }, format ?? exportFileFormat)); if (format) setExportFileFormat(format); }}
-                    placeholder={t("export.outputPathPlaceholder")}
+                    readOnly
+                    placeholder={t("fbSettings.notChosen")}
                     disabled={isExporting}
                   />
                   <button
@@ -5608,6 +5618,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               );
             }
           }}
+          onChangeDefaultInstrument={(default_instrument) => {
+            if (appSettings) {
+              void persistSettings(
+                { ...appSettings, general: { ...appSettings.general, default_instrument } },
+                false,
+              );
+            }
+          }}
           onChangeTheme={(theme) => {
             applyThemePreference(theme);
             if (appSettings) {
@@ -5618,7 +5636,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             }
           }}
           onChangeAudio={(audio) => setAppSettings((prev) => (prev ? { ...prev, audio } : prev))}
-          onPreviewMetronomeVolume={previewMetronomeVolume}
           onApplyAudio={() => {
             if (appSettings) void persistSettings(appSettings, true);
           }}
@@ -5635,10 +5652,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
           }}
           onProviderConnectionChange={refreshProviderConnections}
           onClose={() => { setShowSettings(false); refreshProviderConnections(); }}
-          onInsertPlugin={(plugin) => {
-            handleInsertPluginFromCatalog(plugin);
-            setShowSettings(false);
-          }}
           onPluginCatalogChange={handlePluginCatalogChange}
           onPluginScanStarted={() => setPluginCatalogScanActive(true)}
         />

@@ -351,8 +351,33 @@ test("a deferred vendor state capture remains visible after saving", async ({ pa
   await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
   await expect(page.locator('.status-save [role="status"]')).toHaveAttribute("title", "Stop and save to capture plug-in state");
   await runNativeMenuCommand(page, "project.save");
-  await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
+  // 保存後は「曲は保存済み」と「プラグイン設定は停止後」の二段に分かれる。
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Song saved");
+  await expect(page.locator(".status-save-deferred")).toHaveText("Plug-in settings save after stop");
+  await expect(page.locator(".status-save-deferred")).toHaveAttribute("title", "Stop and save to capture plug-in state");
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+});
+
+test("an edit committed between save and refresh keeps the song unsaved", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track("Voice")], has_unsaved_changes: true, plugin_state_capture_deferred: true });
+  // 保存の直後、状態を取り直す前に外部エージェントの編集が確定したことにする。
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let saved = false;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      const value = await original(command, args);
+      if (command === "save_project") saved = true;
+      if (command === "query_state" && saved) {
+        const state = value as { revision: number; has_unsaved_changes: boolean };
+        return { ...state, revision: state.revision + 1, has_unsaved_changes: true };
+      }
+      return value;
+    };
+  });
+  await page.goto("/");
+  await runNativeMenuCommand(page, "project.save");
+  await expect(page.locator('.status-save [role="status"]')).toHaveText("Plug-in save pending");
+  await expect(page.locator(".status-save-deferred")).toHaveCount(0);
 });
 
 test("mixer gain controls align despite different insert counts", async ({ page }) => {

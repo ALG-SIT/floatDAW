@@ -5,6 +5,7 @@ import { isTrackControl, type TrackSelectionModifiers } from "../trackSelection"
 import { createPortal } from "react-dom";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
+import { useCommitHolds } from "../commitHold";
 import { TrackChannelControls } from "./TrackChannelControls";
 import { panToPercent } from "../panUnits";
 import PeakMeter from "./PeakMeter";
@@ -40,7 +41,8 @@ interface Props {
   onCommit: (type: "volume" | "pan", value?: number) => void;
   onCancel: (type: "volume" | "pan") => void;
   onToggle: (type: "mute" | "solo") => void;
-  onRename: (name: string) => void;
+  /** Promise を返すと、確定した名前を反映（または失敗）まで表示に保持する。 */
+  onRename: (name: string) => void | Promise<unknown>;
   onDelete: () => void;
   onReorder: (trackId: string, toIndex: number) => void;
   customColor?: string;
@@ -110,6 +112,9 @@ export default function TrackHeader({
 }: Props) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
+  // 改名の確定直後、反映が届くまでは新しい名前を表示する（旧名が一瞬戻らない）。
+  const { view: shownName, hold: holdName } = useCommitHolds(track.name, track.track_id);
+  const commitRename = (name: string) => void holdName(source => source === name ? source : name, () => onRename(name));
   const reorderDrag = useTrackReorderDrag({ trackId: track.track_id, busy, onReorder });
   const [menu, setMenu] = useState(false);
   const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
@@ -513,7 +518,7 @@ export default function TrackHeader({
                 return;
               }
               const name = e.target.value.trim();
-              if (name && name !== track.name) onRename(name);
+              if (name && name !== track.name) commitRename(name);
               setEditing(false);
             }}
             onKeyDown={(e) => {
@@ -527,7 +532,7 @@ export default function TrackHeader({
               } else if (e.key === "Enter") {
                 e.preventDefault();
                 const name = e.currentTarget.value.trim();
-                if (name && name !== track.name) onRename(name);
+                if (name && name !== track.name) commitRename(name);
                 isCancellingRef.current = true;
                 setEditing(false);
               }
@@ -551,7 +556,7 @@ export default function TrackHeader({
               setEditing(true);
             }}
           >
-            {track.name}
+            {shownName}
           </strong>
         )}
         {armed && (track.kind === "audio" || track.kind === "midi") && (

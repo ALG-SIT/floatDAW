@@ -1,42 +1,34 @@
-import { AudioLines, Braces, Download, Pencil, Puzzle, Repeat2, Search, Settings, Sparkles } from "lucide-react";
+import { AudioLines, Braces, Download, Puzzle, Repeat2, Search, Settings, Sparkles } from "lucide-react";
 import { SettingsFilter, SettingsGroup, SettingsRow, matchesSettings } from "./settings/SettingsRow";
 import { DEFAULT_AI, type SetupTarget } from "../partnerProviders";
 import { AiPartnerSettingsPage } from "./settings/AiPartnerSettingsPage";
 import { AppUpdateSettings } from "./settings/AppUpdateSettings";
 import { useEffect, useRef, useState } from "react";
-import Knob from "./Knob";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry, PluginCatalogSnapshot } from "../types";
+import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogSnapshot } from "../types";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
+import { BUILTIN_INSTRUMENT_CATALOG, BUILTIN_INSTRUMENT_TITLES } from "../builtinInstruments";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
 import { CloseButton } from "./CloseButton";
 import { parseThemePreference } from "../theme";
 import type { ThemePreference } from "../theme";
-import { SNAP_MODES, type SnapMode } from "../arrangementEditing";
 import type { AcpAgent, PartnerBackend } from "../acp";
-import {
-  readEditorPreferences,
-  subscribeEditorPreferences,
-  writeFollowPlayhead,
-  writeSnapMode,
-} from "../editorPreferences";
 import "./settings-modal.css";
 import type { LoopLibraryIndexStatus } from "./LoopLibrary";
 
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
 const NAV = [
-  { title: "hubS.app", tabs: ["general", "audio", "editing", "update"] },
+  { title: "hubS.app", tabs: ["general", "audio", "update"] },
   { title: "hubS.assets", tabs: ["plugins", "library"] },
   { title: "hubS.ai", tabs: ["ai", "integrations"] },
 ] as const;
 const PAGES = {
-  general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme", "hubS.themeHelp"], ["settings.terminology", "hubS.historyHelp"]], lead: "hubS.generalLead" },
+  general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme", "hubS.themeHelp"], ["fbMode.level", "fbMode.levelHelp"], ["fbMode.defaultInstrument"]], lead: "hubS.generalLead" },
   update: { label: "appUpdate.tab", icon: Download, color: "#56738d", rows: [["appUpdate.check", "appUpdate.source"]], lead: undefined },
-  audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput", "hubS.inputHelp"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"], ["settings.metronomeVolume"]], lead: "hubS.audioLead" },
-  editing: { label: "settings.tabEditing", icon: Pencil, color: "#4779b8", rows: [["timeline.snap", "settings.editorSnapModeDescription"], ["timeline.follow", "settings.editorFollowPlayheadDescription"]], lead: "settings.editorPreferencesDescription" },
+  audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput", "hubS.inputHelp"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"]], lead: "hubS.audioLead" },
   plugins: { label: "settings.tabPlugins", icon: Puzzle, color: "#805db1", rows: [["plugins.scan"], ["plugins.vst3Paths", "plugins.clapPaths"]], lead: undefined },
   library: { label: "browser.loopLibrary", icon: Repeat2, color: "#387e62", rows: [["browser.loopFolders"], ["settings.loopAnalysis", "settings.loopAnalysisHelp"]], lead: undefined },
   ai: { label: "settings.tabAi", icon: Sparkles, color: "#af6345", rows: [], lead: "aiP.settingsIntro" },
@@ -45,7 +37,7 @@ const PAGES = {
 
 
 
-export type SettingsTab = "general" | "editing" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp" | "update";
+export type SettingsTab = "general" | "audio" | "plugins" | "ai" | "integrations" | "library" | "acp" | "update";
 
 
 
@@ -60,17 +52,16 @@ export interface SettingsModalProps {
   error?: string | null;
   onChangeLanguage: (language: Language) => void;
   onChangeTerminology: (mode: "friendly" | "technical") => void;
+  /** 詳細モードで新規MIDIトラックに入れる楽器（null=なし）。 */
+  onChangeDefaultInstrument?: (instrument: string | null) => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
-  /** Hears the metronome volume right away; the value is still saved with Apply. */
-  onPreviewMetronomeVolume?: (volume: number) => void;
   onProviderConnectionChange?: () => void;
   onChangeAi: (ai: AppSettings["ai"]) => Promise<boolean>;
   onClose: () => void;
   initialTab?: SettingsTab;
   initialAiProvider?: SetupTarget;
-  onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
   onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
   onPluginScanStarted?: () => void;
   onAddLoopFolder?: () => void;
@@ -97,16 +88,15 @@ export default function SettingsModal({
   error,
   onChangeLanguage,
   onChangeTerminology,
+  onChangeDefaultInstrument,
   onChangeTheme,
   onChangeAudio,
   onApplyAudio,
-  onPreviewMetronomeVolume,
   onChangeAi,
   onProviderConnectionChange,
   onClose,
   initialTab,
   initialAiProvider,
-  onInsertPlugin,
   onPluginCatalogChange,
   onPluginScanStarted,
   onAddLoopFolder,
@@ -118,7 +108,7 @@ export default function SettingsModal({
   onChangePartnerBackend,
   connectedAgents,
 }: SettingsModalProps) {
-  const { t } = useI18n();
+  const { t, th, setTerminologyMode } = useI18n();
   const [selectedTab, setTab] = useState<SettingsTab>(initialTab === "acp" ? "ai" : initialTab ?? "general");
   const [query, setQuery] = useState("");
   const shownTabs = NAV.flatMap(group => group.tabs).filter(id => {
@@ -131,7 +121,6 @@ export default function SettingsModal({
   const rowQuery = page && matchesSettings(query, t(page.label), page.lead ? t(page.lead) : undefined) ? "" : query;
   const contentRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (contentRef.current) contentRef.current.scrollTop = 0; }, [tab]);
-  const [editorPreferences, setEditorPreferences] = useState(readEditorPreferences);
   const audio = settings.audio;
   const selectedOutput = audio.output_device === null
     ? outputDevices.find((device) => device.is_default_output)
@@ -141,8 +130,6 @@ export default function SettingsModal({
   const channelCount = Math.max(0, outputChannels - (outputMode === "stereo" ? 1 : 0));
   const currentChannel = audio.master_output?.first_channel ?? 1;
   const dialogRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => subscribeEditorPreferences(setEditorPreferences), []);
 
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -216,7 +203,7 @@ export default function SettingsModal({
     <div className="export-dialog-backdrop" onClick={() => !busy && onClose()}>
       <div
         ref={dialogRef}
-        className={`export-dialog-content settings-dialog settings-modal-shell${tab === "ai" || tab === "update" ? " settings-roomy" : ""}`}
+        className={`export-dialog-content settings-dialog settings-modal-shell`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
@@ -282,14 +269,26 @@ export default function SettingsModal({
                 ))}
               </div>
             </SettingsRow>
-            </SettingsGroup>
-            <SettingsGroup title={t("hubS.history")}>
-            <SettingsRow label={t("settings.terminology")} htmlFor="settings-terminology" description={t("hubS.historyHelp")} >
-              <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => onChangeTerminology(event.target.value as "friendly" | "technical")}>
-                <option value="friendly">{t("settings.terminologyFriendly")}</option>
-                <option value="technical">{t("settings.terminologyTechnical")}</option>
+            <SettingsRow label={t("fbMode.level")} htmlFor="settings-terminology" description={th("fbMode.levelHelp") || undefined} >
+              <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => {
+                const mode = event.target.value as "friendly" | "technical";
+                setTerminologyMode(mode);
+                onChangeTerminology(mode);
+              }}>
+                <option value="friendly">{t("fbMode.levelEasy")}</option>
+                <option value="technical">{t("fbMode.levelAdvanced")}</option>
               </select>
             </SettingsRow>
+            {settings.general.terminology_mode === "technical" && onChangeDefaultInstrument && (
+              <SettingsRow label={t("fbMode.defaultInstrument")} htmlFor="settings-default-instrument">
+                <select id="settings-default-instrument" value={settings.general.default_instrument ?? ""} onChange={(event) => onChangeDefaultInstrument(event.target.value || null)}>
+                  <option value="">{t("fbMode.defaultInstrumentNone")}</option>
+                  {BUILTIN_INSTRUMENT_CATALOG.map((item) => (
+                    <option key={item.id} value={item.id}>{t(BUILTIN_INSTRUMENT_TITLES[item.id])}</option>
+                  ))}
+                </select>
+              </SettingsRow>
+            )}
             </SettingsGroup>
           </div>
         )}
@@ -412,11 +411,6 @@ export default function SettingsModal({
                 ))}
               </select>
             </SettingsRow>
-            <SettingsRow label={t("settings.metronomeVolume")}>
-              <Knob label={t("settings.metronomeVolume")} value={audio.metronome_volume} min={0} max={1} step={0.01} defaultValue={1}
-                disabled={busy} format={value => `${Math.round(value * 100)}%`}
-                onChange={value => onChangeAudio({ ...audio, metronome_volume: value })} onCommit={value => onPreviewMetronomeVolume?.(value)} />
-            </SettingsRow>
             </SettingsGroup>
             {actualSampleRate != null && actualBufferSize != null && !rowQuery && <p className="settings-actual">
               {t("settings.actual", { sampleRate: actualSampleRate, bufferSize: actualBufferSize })}
@@ -429,41 +423,9 @@ export default function SettingsModal({
           </div>
         )}
 
-        {tab === "editing" && (
-          <div className="settings-section" id="settings-editing-panel" role="tabpanel" aria-labelledby="settings-tab-editing">
-            <SettingsGroup>
-            <SettingsRow label={t("timeline.snap")} htmlFor="settings-editor-snap" description={t("settings.editorSnapModeDescription")} >
-              <select
-                id="settings-editor-snap"
-                value={editorPreferences.snapMode}
-                onChange={(event) => setEditorPreferences(writeSnapMode(event.target.value as SnapMode))}
-              >
-                {SNAP_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode === "off" ? t("timeline.snapOff")
-                      : mode === "bar" ? t("timeline.snapBar")
-                        : mode === "beat" ? t("timeline.snapBeat")
-                          : mode === "auto" ? t("timeline.snapAuto") : mode}
-                  </option>
-                ))}
-              </select>
-            </SettingsRow>
-            <SettingsRow label={t("timeline.follow")} htmlFor="settings-follow-playhead" description={t("settings.editorFollowPlayheadDescription")}>
-              <input
-                id="settings-follow-playhead"
-                type="checkbox"
-                checked={editorPreferences.followPlayhead}
-                onChange={(event) => setEditorPreferences(writeFollowPlayhead(event.target.checked))}
-              />
-            </SettingsRow>
-            </SettingsGroup>
-          </div>
-        )}
-
         {tab === "plugins" && (
           <PluginsSettingsSection
             settings={settings}
-            onInsertPlugin={onInsertPlugin}
             onPluginCatalogChange={onPluginCatalogChange}
             onPluginScanStarted={onPluginScanStarted}
           />
@@ -482,15 +444,17 @@ export default function SettingsModal({
                   <button type="button" disabled={busy} onClick={() => onRemoveLoopFolder?.(folder)}>{t("browser.removeFolder")}</button>
                 </SettingsRow>)}
               </SettingsFilter.Provider>}
-            {onReanalyzeLoops && <LoopAnalysisSettings
-              status={loopIndexStatus ?? null}
-              hasFolders={settings.library.loop_folders.length > 0}
-              disabled={busy === true}
-              onPoll={onPollLoopIndex}
-              onReanalyze={onReanalyzeLoops}
-              onRescan={onRescanLoops}
-            />}
             </SettingsGroup>
+            {onReanalyzeLoops && <SettingsGroup title={t("settings.loopAnalysis")}>
+              <LoopAnalysisSettings
+                status={loopIndexStatus ?? null}
+                hasFolders={settings.library.loop_folders.length > 0}
+                disabled={busy === true}
+                onPoll={onPollLoopIndex}
+                onReanalyze={onReanalyzeLoops}
+                onRescan={onRescanLoops}
+              />
+            </SettingsGroup>}
           </div>
         )}
 
@@ -552,27 +516,24 @@ function LoopAnalysisSettings({ status, hasFolders, disabled, onPoll, onReanalyz
         ? t("browser.loopIndexTagging", { done: phaseDone, total: phaseTotal, percent })
         : t("browser.vectorizationProgress", { processed: phaseDone, total: phaseTotal, percent })
     : status ? t("settings.loopAnalysisSummary", { total: status.total, embedded: status.embedded }) : "";
+  const busyNow = disabled || requesting || indexing || !hasFolders;
   return (
-    <SettingsRow label={t("settings.loopAnalysis")} description={t("settings.loopAnalysisHelp")}>
-      <div className="settings-loop-analysis">
+    <>
       <EmbeddingModelDownload />
-      {summary && <span className="settings-loop-analysis-status" role="status" aria-live="polite">{summary}</span>}
-      {indexing && phaseTotal > 0 && <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />}
-      {failed && <small role="alert" className="settings-loop-analysis-error">{t(failed === "rescan" ? "settings.loopRescanFailed" : "settings.loopReanalyzeFailed")}</small>}
-      <div className="settings-loop-analysis-actions">
-        {onRescan && <button
-          type="button"
-          disabled={disabled || requesting || indexing || !hasFolders}
-          onClick={() => void run("rescan", onRescan)}
-        >{t("settings.loopRescan")}</button>}
-        <button
-          type="button"
-          disabled={disabled || requesting || indexing || !hasFolders}
-          onClick={() => void run("reanalyze", onReanalyze)}
-        >{indexing ? t("settings.loopReanalyzeRunning") : t("settings.loopReanalyze")}</button>
-      </div>
-      </div>
-    </SettingsRow>
+      <SettingsRow label={t("fbSettings.loopStatus")} description={summary || undefined}>
+        {indexing && phaseTotal > 0 && <progress max={phaseTotal} value={phaseDone} aria-label={t("browser.vectorizationLabel")} />}
+      </SettingsRow>
+      {onRescan && <SettingsRow label={t("settings.loopRescan")}>
+        {failed === "rescan" && <small role="alert" className="settings-loop-analysis-error">{t("settings.loopRescanFailed")}</small>}
+        <button type="button" disabled={busyNow} onClick={() => void run("rescan", onRescan)}>{t("fbSettings.loopCheck")}</button>
+      </SettingsRow>}
+      <SettingsRow label={t("fbSettings.loopReanalyzeAll")}>
+        {failed === "reanalyze" && <small role="alert" className="settings-loop-analysis-error">{t("settings.loopReanalyzeFailed")}</small>}
+        <button type="button" disabled={busyNow} onClick={() => void run("reanalyze", onReanalyze)}>
+          {indexing ? t("settings.loopReanalyzeRunning") : t("fbSettings.loopReanalyze")}
+        </button>
+      </SettingsRow>
+    </>
   );
 }
 
@@ -610,22 +571,21 @@ export function EmbeddingModelDownload() {
     setStartFailed(false);
     try { setStatus(await invoke<EmbeddingModelStatus>("download_embedding_model")); } catch { setStartFailed(true); }
   };
+  const label = t("fbSettings.loopModel");
+  if (downloading) {
+    return (
+      <SettingsRow label={label} description={t("settings.soundModelDownloading", { done: gigabytes(status.downloaded_bytes), total: gigabytes(status.total_bytes) })}>
+        <progress max={status.total_bytes} value={status.downloaded_bytes} aria-label={t("settings.soundModelDownloadLabel")} />
+      </SettingsRow>
+    );
+  }
+  const failed = Boolean(status.error || startFailed);
   return (
-    <div className="settings-model-download">
-      {downloading
-        ? <>
-          <span className="settings-loop-analysis-status" role="status" aria-live="polite">
-            {t("settings.soundModelDownloading", { done: gigabytes(status.downloaded_bytes), total: gigabytes(status.total_bytes) })}
-          </span>
-          <progress max={status.total_bytes} value={status.downloaded_bytes} aria-label={t("settings.soundModelDownloadLabel")} />
-        </>
-        : <>
-          <small>{t("settings.soundModelMissing", { size: gigabytes(status.total_bytes) })}</small>
-          {(status.error || startFailed) && <small role="alert" className="settings-loop-analysis-error">{t("settings.soundModelDownloadFailed")}</small>}
-          <button type="button" onClick={() => void start()}>
-            {t(status.error || startFailed ? "settings.soundModelRetry" : "settings.soundModelDownload")}
-          </button>
-        </>}
-    </div>
+    <SettingsRow label={label} description={t("fbSettings.loopModelMissing", { size: gigabytes(status.total_bytes) })}>
+      {failed && <small role="alert" className="settings-loop-analysis-error">{t("settings.soundModelDownloadFailed")}</small>}
+      <button type="button" onClick={() => void start()}>
+        {t(failed ? "settings.soundModelRetry" : "settings.soundModelDownload")}
+      </button>
+    </SettingsRow>
   );
 }

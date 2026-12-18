@@ -16,7 +16,7 @@ const keys = [
   "partner.activityMeasureMix", "partner.activityWriteMusic", "partner.activityAdjustMix",
   "partner.activityChooseInstrument", "partner.activityAddEffect", "partner.activityAdjustEffect",
   "partner.activityFindTools", "partner.activityReadGuide", "partner.activityReviewFindings",
-  "partner.activityPrepareEdit", "partner.activitySavePreference",
+  "partner.activityPrepareEdit",
 ];
 
 describe("AI partner panel layout regressions", () => {

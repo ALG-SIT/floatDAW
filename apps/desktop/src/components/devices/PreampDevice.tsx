@@ -23,13 +23,13 @@ function GainScale({ ctl, id, active = true }: { ctl: DeviceController; id: stri
 }
 
 export function PreampDevice({ ctl }: { ctl: DeviceController }) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
   // Match the DSP threshold without rewriting fractional saved state on mount.
   const analog = ctl.value("mode") >= 0.5;
   return (
     <div className="device-layout device-preamp" data-mode={analog ? "analog" : "clean"}>
       <header className="preamp-header">
-        <div><span className="preamp-eyebrow">FLOAT / PREAMP</span><p>{t("effect.preamp.description")}</p></div>
+        <div><span className="preamp-eyebrow">FLOAT / PREAMP</span>{!isAdvanced && <p>{th("effect.preamp.description")}</p>}</div>
         <DeviceHeaderControls><DeviceSegmented ctl={ctl} id="mode" label={t("effect.preamp.name")} options={[
           { value: 0, label: t("effect.preamp.mode.clean") },
           { value: 1, label: t("effect.preamp.mode.analog") },
@@ -52,7 +52,7 @@ export function PreampDevice({ ctl }: { ctl: DeviceController }) {
           <GainScale ctl={ctl} id="output_gain_db" />
         </section>
       </div>
-      {!analog && <p className="preamp-clean-hint">{t("effect.preamp.cleanHint")}</p>}
+      {!analog && !isAdvanced && <p className="preamp-clean-hint">{th("effect.preamp.cleanHint")}</p>}
     </div>
   );
 }

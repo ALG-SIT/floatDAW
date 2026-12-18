@@ -82,3 +82,5 @@
 | [ADR-0126: トラックヘッダーの横フェーダーとダブルクリックによる数値入力](0126-track-header-fader-and-double-click-entry.md) | `0126-track-header-fader-and-double-click-entry.md` |
 | [ADR-0132: Undoで戻せる編集は承認なしで反映する](0132-reversible-edits-need-no-approval.md) | `0132-reversible-edits-need-no-approval.md` |
 | [ADR-0136: MIDIファイルの書き出し](0136-midi-file-export.md) | `0136-midi-file-export.md` |
+| [ADR-0137: 操作レベル（かんたん／詳細）](0137-operation-level-easy-advanced.md) | `0137-operation-level-easy-advanced.md` |
+| [ADR-0138: Jevと好みの記憶を廃止する](0138-retire-jev-and-partner-memory.md) | `0138-retire-jev-and-partner-memory.md` |

@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { Icon } from "./Icon";
+import Knob from "./Knob";
 import "./metronome-control.css";
 
 /** Count-in choices in bars (index = bars), shared with the command palette. */
@@ -15,9 +16,15 @@ interface Props {
   onToggle: () => void;
   onCountIn: (bars: number) => void;
   onSettings: () => void;
+  /** メトロノーム音量（0〜1）。省略時は音量の操作を出さない。 */
+  volume?: number;
+  /** ドラッグ中も鳴っているクリックへ即時反映する。 */
+  onVolume?: (volume: number) => void;
+  /** 操作の確定時に設定へ保存する。 */
+  onVolumeCommit?: (volume: number) => void;
 }
 
-export function MetronomeControl({ enabled, disabled, recording, countInBars, onToggle, onCountIn, onSettings }: Props) {
+export function MetronomeControl({ enabled, disabled, recording, countInBars, onToggle, onCountIn, onSettings, volume, onVolume, onVolumeCommit }: Props) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const closedByTrigger = useRef(false);
@@ -83,11 +90,13 @@ export function MetronomeControl({ enabled, disabled, recording, countInBars, on
         if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
       }}
       onKeyDown={event => {
+        // 音量スライダー上の矢印キーはスライダー自身の操作に使う。
+        const onSlider = event.target instanceof HTMLInputElement;
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
           close(true);
-        } else if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "Home" || event.key === "End") {
+        } else if (!onSlider && (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "Home" || event.key === "End")) {
           event.preventDefault();
           const items = Array.from(event.currentTarget.querySelectorAll("button"));
           const current = items.findIndex(item => item === document.activeElement);
@@ -110,6 +119,15 @@ export function MetronomeControl({ enabled, disabled, recording, countInBars, on
           </button>
         ))}
       </div>
+      {volume !== undefined && onVolume && <>
+        <hr role="separator" />
+        <div className="metronome-menu-volume">
+          <span className="metronome-menu-heading">{t("fbSettings.metronomeVolume")}</span>
+          <Knob variant="fader" label={t("fbSettings.metronomeVolume")} value={volume} min={0} max={1} step={0.01} defaultValue={1}
+            disabled={disabled} format={value => `${Math.round(value * 100)}%`}
+            onChange={onVolume} onCommit={value => onVolumeCommit?.(value)} />
+        </div>
+      </>}
       <hr role="separator" />
       <button type="button" role="menuitem" tabIndex={-1} onClick={() => select(onSettings)}><span aria-hidden="true" />{t("uiTidy.metronomeSettings")}</button>
     </div>, document.body)}

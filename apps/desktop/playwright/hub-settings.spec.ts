@@ -130,7 +130,7 @@ test("settings search finds rows by description and opens their page", async ({ 
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(dialog.getByRole("tab", { name: "ACP", exact: true })).toHaveCount(0);
   const search = dialog.getByRole("searchbox", { name: "Search settings" });
-  await search.fill("Undo");
+  await search.fill("explanations");
   await expect(search).toHaveCSS("border-top-width", "0px");
   await expect(search).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(search).toHaveCSS("outline-style", "none");
@@ -219,7 +219,7 @@ for (const theme of ["light", "dark"] as const) {
     const check = card.getByRole("button", { name: "更新を確認", exact: true });
     await expect(check).toBeEnabled();
     const update = await card.boundingBox();
-    expect(update?.width).toBe(786);
+    expect(update?.width).toBe(636); // 全タブ900px固定（以前はアップデートだけ1042px）
     expect(update?.height).toBe(129);
     console.log(JSON.stringify({ theme, tiles: geometry, recentHeight: 53, update }));
     if (evidence) await dialog.screenshot({ path: join(evidence, `update-${theme}.png`) });
@@ -251,7 +251,7 @@ if (evidence) {
       await page.screenshot({ path: join(evidence, `hub-${theme}.png`) });
       await page.getByRole("button", { name: "Settings" }).click();
       const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-      for (const [key, label] of [["general", "General"], ["audio", "Audio"], ["editing", "Editing"],
+      for (const [key, label] of [["general", "General"], ["audio", "Audio"],
         ["plugins", "Plugins"], ["library", "Loop library"], ["integrations", "External Tool Integrations"]]) {
         await dialog.getByRole("tab", { name: label, exact: true }).click();
         if (key === "plugins") await expect(dialog.getByText("Catalog ready (0 plugins)").first()).toBeVisible();

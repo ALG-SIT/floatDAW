@@ -1,4 +1,4 @@
-//! Bounded, non-RT control protocol for the child-owned VST3 settings strip.
+//! VST3・AUの子プロセスが所有する設定バーの非RT制御プロトコル。
 //! No native pointers, instance IDs, preset IDs, paths or arbitrary commands.
 use crate::{MAX_CONTROL_LINE_BYTES, SANDBOX_EDITOR_TIMEOUT, SandboxError, SandboxGainChain};
 use serde::{Deserialize, Serialize};
@@ -118,7 +118,7 @@ fn command(name: &str, value: &impl Serialize) -> Result<String, SandboxError> {
 }
 
 impl SandboxGainChain {
-    /// Opens the existing VST3 processor with a settings strip in its own window.
+    /// 既存のプロセッサーの編集窓を設定バー付きで開く。
     pub fn open_editor_with_bar(
         &self,
         title: &str,

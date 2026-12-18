@@ -187,6 +187,14 @@ describe("PianoRoll Coordinates and Helpers", () => {
       await act(async () => grid.dispatchEvent(new MouseEvent("mousedown", {
         bubbles: true, button: 0, clientX: 500, clientY: 500,
       })));
+      // 押下だけでは前回の長さのプレビューを出さない。確定済みノートはそのまま見える。
+      expect(host.querySelectorAll(".grid-note")).toHaveLength(1);
+      expect(Array.from(host.querySelectorAll<HTMLElement>(".grid-note")).some(note => note.style.left === "0px"))
+        .toBe(true);
+      // 閾値を超えて動かすとドラッグ中のノートが現れ、既存ノートも見えたまま。
+      await act(async () => grid.dispatchEvent(new MouseEvent("mousemove", {
+        bubbles: true, buttons: 1, clientX: 560, clientY: 500,
+      })));
       expect(host.querySelectorAll(".grid-note")).toHaveLength(2);
       expect(Array.from(host.querySelectorAll<HTMLElement>(".grid-note")).some(note => note.style.left === "0px"))
         .toBe(true);
@@ -308,6 +316,19 @@ describe("PianoRoll Coordinates and Helpers", () => {
       const key = host.querySelector<HTMLElement>('.keyboard-key[data-key="60"]')!;
       await act(async () => key.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
       expect(onAudition).toHaveBeenCalledWith(60, undefined);
+      await act(async () => root.unmount());
+      host.remove();
+    });
+
+    it("stacks the sticky keyboard above the scrolling playhead so the line never crosses the keys", async () => {
+      const host = document.createElement("div"); document.body.append(host);
+      const root = createRoot(host);
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([])} busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const z = (selector: string) => Number(host.querySelector<HTMLElement>(selector)!.style.zIndex);
+      expect(z(".piano-keyboard")).toBeGreaterThan(z(".playhead-line"));
       await act(async () => root.unmount());
       host.remove();
     });

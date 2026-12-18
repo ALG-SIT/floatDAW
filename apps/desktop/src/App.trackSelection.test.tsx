@@ -208,16 +208,13 @@ async function chooseInsert(picker: Element, category: string, name: string) {
   }
 }
 
-it.each(["Channel", "Inserts"])("replaces one inspector slot in place from %s with a fresh instance, not a bulk insert", async tab => {
+it("replaces one inspector slot in place with a fresh instance, not a bulk insert", async () => {
   await select("B"); await select("C", { ctrlKey: true });
   const strip = host.querySelector(".inspector-strip")!;
   await click(strip.querySelector(".inserts-add-btn")!);
   await chooseInsert(document.querySelector(".plugin-catalog-browser")!, "Modulation", "Chorus");
   const previous = project.tracks.find(item => item.track_id === "C")!.effects[0];
-  if (tab === "Inserts") {
-    await click(Array.from(host.querySelectorAll('.ci-tabs [role="tab"]')).find(item => item.textContent === tab)!);
-  }
-  await click(host.querySelector(tab === "Channel" ? ".inspector-strip .insert-replace" : ".ci-insert-replace")!);
+  await click(host.querySelector(".inspector-strip .insert-replace")!);
   expect(document.querySelector(".plugin-catalog-browser")?.textContent).toContain("No plug-in");
   await chooseInsert(document.querySelector(".plugin-catalog-browser")!, "Reverb", "Reverb");
   const commands = (edits[1].args.batch as Batch).commands;
@@ -228,21 +225,14 @@ it.each(["Channel", "Inserts"])("replaces one inspector slot in place from %s wi
   ]);
 });
 
-it("uses the same bulk insertion policy from the inspector and global catalog", async () => {
+it("uses the bulk insertion policy from the inspector catalog", async () => {
   await select("B"); await select("C", { ctrlKey: true });
-  await click(Array.from(host.querySelectorAll('.ci-tabs [role="tab"]')).find(tab => tab.textContent === "Inserts")!);
-  await click(host.querySelector(".ci-panel .plugin-insert-add")!);
+  // インスペクターのタブは廃止済み。インサートはチャンネルストリップ上で追加する。
+  expect(host.querySelector(".ci-tabs")).toBeNull();
+  await click(host.querySelector(".ci-panel .inspector-strip .inserts-add-btn")!);
   const picker = document.querySelector('[role="dialog"][aria-label="Effect browser"]')!;
   await chooseInsert(picker, "Modulation", "Chorus");
   expect((edits[0].args.batch as Batch).commands.filter(c => c.kind === "insert_effect").map(c => c.payload.track)).toEqual(["B", "C"]);
-
-  const original = vi.mocked(invoke).getMockImplementation()!;
-  vi.mocked(invoke).mockImplementation(async (command, args) => command === "get_plugin_catalog" ? { plugins: [{ id: "builtin:float.eq", backend: "builtin", name: "Test global effect", role: "midi_effect", available: true, enabled: true, bundle_path: null }], status: { phase: "ready", worker_running: false, scan_id: 1, discovered: 1, stage: null, error: null, pass_index: 1, remaining_bundles: 0, stop_reason: null, catalog_revision: 1 } } : original(command, args));
-  await select("B"); await select("Return", { ctrlKey: true });
-  await act(async () => host.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: ",", ctrlKey: true })));
-  await click(Array.from(document.querySelectorAll<HTMLElement>('.settings-modal-shell [role="tab"]')).find(el => el.textContent?.includes("Plugins"))!);
-  await click(document.querySelector(".btn-insert-plugin")!);
-  expect((edits[1]?.args.batch as Batch | undefined)?.commands.filter(c => c.kind === "insert_effect").map(c => c.payload.track)).toEqual(["B"]);
 });
 
 it("refreshes the open effect picker for a same-count catalog revision without editing the project", async () => {
@@ -256,8 +246,9 @@ it("refreshes the open effect picker for a same-count catalog revision without e
   } : original(command, args));
   await act(async () => root.render(<I18nProvider initialLanguage="en"><App skipProjectStart pluginCatalogVersion="revision-2" /></I18nProvider>));
   await select("B");
-  await click(Array.from(host.querySelectorAll('.ci-tabs [role="tab"]')).find(tab => tab.textContent === "Inserts")!);
-  await click(host.querySelector(".ci-panel .plugin-insert-add")!);
+  // インスペクターのタブは廃止済み。インサートはチャンネルストリップ上で追加する。
+  expect(host.querySelector(".ci-tabs")).toBeNull();
+  await click(host.querySelector(".ci-panel .inspector-strip .inserts-add-btn")!);
   const picker = document.querySelector('[role="dialog"][aria-label="Effect browser"]')!;
   await click(picker.querySelector('.catalog-pane button[title="VST3"]')!);
   expect(picker.textContent).toContain("Old scanned effect");

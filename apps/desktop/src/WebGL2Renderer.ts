@@ -99,22 +99,17 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
   ctx.fillStyle = palette.rulerText;
   ctx.font = `${10 * vp.dpr}px monospace`;
   ctx.textBaseline = "top";
-  let lastLabelX = -Infinity;
   const marks = timelineGridMarks(vp);
-  for (let i = 0; i < marks.length; i++) {
-    const { x, bar, beat, isBar, isGroup } = marks[i];
+  for (const { x, bar, beat, isBar, isGroup, labelled } of marks) {
     const height = (isBar ? 4 : isGroup ? 3 : 2) * vp.dpr;
     ctx.fillRect(x, timeScaleHeight - height, vp.dpr, height);
-    const label = isBar ? `${bar}` : `${bar}.${beat}`;
-    const nextX = marks[i + 1]?.x ?? vp.widthPx;
-    if (x - lastLabelX >= 36 * vp.dpr && (isBar || nextX - x >= 36 * vp.dpr)) {
-      ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
-      lastLabelX = x;
-    }
+    if (labelled) ctx.fillText(isBar ? `${bar}` : `${bar}.${beat}`, x + 2 * vp.dpr, 2 * vp.dpr);
   }
 }
 
-interface TimelineGridMark { x: number; bar: number; beat: number; isBar: boolean; isGroup?: boolean }
+/** `labelled`: 番号を出す印。小節番号は曲頭からの絶対位置で間引き、スクロールしても奇偶が入れ替わらない。 */
+interface TimelineGridMark { x: number; bar: number; beat: number; isBar: boolean; isGroup?: boolean; labelled: boolean }
+const RULER_LABEL_MIN_SPACING_PX = 36;
 
 /** Pixel-aligned musical marks shared by the pinned ruler and the grid. */
 export function timelineGridMarks(vp: Viewport): TimelineGridMark[] {
@@ -129,15 +124,19 @@ export function timelineGridMarks(vp: Viewport): TimelineGridMark[] {
     const end = barPositionToTick(bar + 1, meterSegments);
     const x = projectX(start);
     const pixel = Math.round(x);
-    if (x >= 0 && pixel < vp.widthPx && pixel !== marks.at(-1)?.x) marks.push({ x: pixel, bar, beat: 1, isBar: true });
     const barWidth = projectX(end) - x;
+    // 画面左端ではなく曲頭の小節1から数える: (小節-1) が間隔で割り切れる小節だけに番号を出す。
+    const barStride = Math.max(1, Math.ceil(RULER_LABEL_MIN_SPACING_PX * vp.dpr / Math.max(barWidth, 1e-6)));
+    if (x >= 0 && pixel < vp.widthPx && pixel !== marks.at(-1)?.x) marks.push({ x: pixel, bar, beat: 1, isBar: true, labelled: (bar - 1) % barStride === 0 });
     if (barWidth > 48 * vp.dpr) {
       const step = meterBeatTicksAt(start, meterSegments);
       const groups = meterGroupStartsAt(start, meterSegments);
       for (let beat = 2, tick = start + step; tick < end; beat++, tick = start + (beat - 1) * step) {
         const beatX = projectX(tick);
+        const beatPx = projectX(Math.min(tick + step, end)) - beatX;
         if (beatX >= 0 && Math.round(beatX) < vp.widthPx) marks.push({
-          x: Math.round(beatX), bar, beat, isBar: false, ...(groups.includes(beat) ? { isGroup: true } : {}),
+          x: Math.round(beatX), bar, beat, isBar: false, labelled: beatPx >= RULER_LABEL_MIN_SPACING_PX * vp.dpr,
+          ...(groups.includes(beat) ? { isGroup: true } : {}),
         });
       }
     }

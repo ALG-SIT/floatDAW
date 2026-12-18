@@ -123,6 +123,18 @@ fn live_kontakt_editors_stay_out_of_dock_and_close_cleanly() {
 fn live_vital_integrated_bar_reopens_on_the_same_processor() {
     let host = Path::new(env!("CARGO_BIN_EXE_float-plugin-host"));
     let chain = SandboxGainChain::spawn_vst3(host, Path::new(VITAL_VST3), None).unwrap();
+    assert_integrated_bar_reopens(chain, "Vital");
+}
+
+#[test]
+#[ignore = "macOS・Kontakt 8 AU・対話可能なデスクトップが必要"]
+fn live_kontakt_au_integrated_bar_reopens_on_the_same_processor() {
+    let host = Path::new(env!("CARGO_BIN_EXE_float-plugin-host"));
+    let chain = SandboxGainChain::spawn_au(host, KONTAKT_AU).unwrap();
+    assert_integrated_bar_reopens(chain, "Kontakt 8");
+}
+
+fn assert_integrated_bar_reopens(chain: SandboxGainChain, title: &str) {
     let owner = chain.editor_process().unwrap();
     for dark in [true, false] {
         let mut bar = EditorBar {
@@ -132,8 +144,8 @@ fn live_vital_integrated_bar_reopens_on_the_same_processor() {
             dark: Some(dark),
             ..Default::default()
         };
-        // Opening requires both the child WebView handshake and IPlugView::attached.
-        let (width, height) = chain.open_editor_with_bar("Vital", &bar).unwrap();
+        // バーとメニュー両方の初期化、純正ビューの取り付けが済んでから表示する。
+        let (width, height) = chain.open_editor_with_bar(title, &bar).unwrap();
         assert!(width > 0 && height > 0);
         chain.focus_editor().unwrap();
         assert_eq!(chain.editor_process().as_ref(), Some(&owner));

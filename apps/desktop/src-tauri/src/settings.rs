@@ -61,7 +61,7 @@ pub struct NamedAiConnection {
 }
 
 /// Settings related to the AI assistant partner.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiSettings {
     /// Registered compatible services.
     #[serde(default)]
@@ -78,44 +78,10 @@ pub struct AiSettings {
     /// Retired: AI requests have no time limit. Older settings files may still
     /// contain a value; it is read and ignored.
     pub timeout_seconds: Option<u32>,
-    /// Prefer TypeSafe Jev for fast typed prompt routing when configured.
-    #[serde(default)]
-    pub jev_enabled: bool,
-    /// TypeSafe System One endpoint. Kept configurable for compatible gateways and tests.
-    #[serde(default = "default_jev_endpoint")]
-    pub jev_endpoint: String,
-    /// TypeSafe System One model identifier.
-    #[serde(default = "default_jev_model")]
-    pub jev_model: String,
     /// Let reasoning-capable models think before answering in Partner runs.
     /// The reasoning is streamed to the Partner panel as it is generated.
     #[serde(default)]
     pub partner_reasoning: bool,
-}
-
-fn default_jev_endpoint() -> String {
-    "https://api.typesafe.ai/v1/systemone".to_owned()
-}
-
-fn default_jev_model() -> String {
-    "jev-latest".to_owned()
-}
-
-impl Default for AiSettings {
-    fn default() -> Self {
-        Self {
-            connections: Vec::new(),
-            local_endpoints: Default::default(),
-            provider: None,
-            endpoint: None,
-            model: None,
-            timeout_seconds: None,
-            jev_enabled: false,
-            jev_endpoint: default_jev_endpoint(),
-            jev_model: default_jev_model(),
-            partner_reasoning: false,
-        }
-    }
 }
 
 /// Settings related to generic user preferences (e.g. language).
@@ -129,6 +95,11 @@ pub struct GeneralSettings {
     /// Light/dark appearance; `system` follows the OS setting.
     #[serde(default)]
     pub theme: ThemePreference,
+    /// 新規MIDIトラックに自動で入れる内蔵楽器のID（例: `float.piano`）。
+    /// `None` は「なし」（空のMIDIトラック）。操作レベルが「詳細」のときだけ使い、
+    /// 「かんたん」は常にピアノ。旧設定ファイルには無いので `None` で読む。
+    #[serde(default)]
+    pub default_instrument: Option<String>,
 }
 
 /// Color theme preference resolved by the frontend (`apps/desktop/src/theme.ts`).
@@ -254,6 +225,7 @@ impl Default for AppSettings {
                 language: lang,
                 terminology_mode: TerminologyMode::Friendly,
                 theme: ThemePreference::System,
+                default_instrument: None,
             },
             audio: AudioSettings {
                 output_device: None,
@@ -680,6 +652,8 @@ mod tests {
         legacy["ai"]["provider"] = serde_json::json!("gemini");
         legacy["ai"]["model"] = serde_json::json!("gemini-test");
         legacy["ai"]["jev_enabled"] = serde_json::json!(true);
+        legacy["ai"]["jev_endpoint"] = serde_json::json!("https://api.typesafe.ai/v1/systemone");
+        legacy["ai"]["jev_model"] = serde_json::json!("jev-latest");
         legacy["ai"]["cloud_consent"] = serde_json::json!(false);
         legacy["ai"]["jev_cloud_consent"] = serde_json::json!(false);
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -690,11 +664,16 @@ mod tests {
             Some(crate::ai_provider::AiProviderKind::Gemini)
         );
         assert_eq!(settings.ai.model.as_deref(), Some("gemini-test"));
-        assert!(settings.ai.jev_enabled);
         save_settings(&path, &settings).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved["ai"].get("cloud_consent").is_none());
         assert!(saved["ai"].get("jev_cloud_consent").is_none());
+        for retired in ["jev_enabled", "jev_endpoint", "jev_model"] {
+            assert!(
+                saved["ai"].get(retired).is_none(),
+                "{retired} must be dropped"
+            );
+        }
     }
 
     #[test]
@@ -899,6 +878,7 @@ mod tests {
         settings.general.language = "ja".to_owned();
         settings.general.terminology_mode = TerminologyMode::Technical;
         settings.general.theme = ThemePreference::Dark;
+        settings.general.default_instrument = Some("float.synth".to_owned());
         settings.audio.output_device = Some("dev-1".to_owned());
         settings.audio.sample_rate = Some(96_000);
         settings.audio.buffer_size = Some(128);
@@ -907,6 +887,41 @@ mod tests {
         save_settings(&path, &settings).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn default_instrument_roundtrips_and_null_means_none() {
+        // 既定の設定をJSON化し、操作レベルと既定の楽器だけを差し替えて読み込む。
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value["general"]["terminology_mode"] = serde_json::json!("technical");
+        value["general"]["default_instrument"] = serde_json::json!("float.piano");
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            settings.general.terminology_mode,
+            TerminologyMode::Technical
+        );
+        assert_eq!(
+            settings.general.default_instrument.as_deref(),
+            Some("float.piano")
+        );
+        let again: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            again.general.default_instrument.as_deref(),
+            Some("float.piano")
+        );
+
+        // 明示的な null と、キー自体が無い旧ファイルはどちらも「なし」。
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value["general"]["default_instrument"] = serde_json::Value::Null;
+        let explicit: AppSettings = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(explicit.general.default_instrument, None);
+        value["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("default_instrument");
+        let legacy: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.general.default_instrument, None);
     }
 
     #[test]
@@ -932,6 +947,8 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(encoded).unwrap();
         assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
         assert_eq!(settings.general.theme, ThemePreference::System);
+        // 旧設定ファイルには「既定の楽器」が無い。未設定＝なし（空のMIDIトラック）。
+        assert_eq!(settings.general.default_instrument, None);
         assert_eq!(
             settings.audio.master_output,
             float_engine::MasterOutputMapping::default()

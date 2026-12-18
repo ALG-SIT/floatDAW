@@ -23,13 +23,13 @@ export function EmptyTimelinePrompt({
   onAskAI,
   busy = false,
 }: EmptyTimelinePromptProps) {
-  const { t } = useI18n();
+  const { t, th, isAdvanced } = useI18n();
 
   return (
     <div className="empty-timeline-prompt" data-testid="empty-timeline-prompt">
       <div className="empty-timeline-inner">
         <h2 className="empty-timeline-heading">{t("emptyTimeline.heading")}</h2>
-        <p className="empty-timeline-sub">{t("emptyTimeline.subheading")}</p>
+        {!isAdvanced && <p className="empty-timeline-sub">{th("emptyTimeline.subheading")}</p>}
 
         <div className="empty-timeline-actions">
           <button
@@ -41,7 +41,7 @@ export function EmptyTimelinePrompt({
             <Icon name="record" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.record")}</strong>
-              <small>{t("emptyTimeline.recordDetail")}</small>
+              {!isAdvanced && <small>{th("emptyTimeline.recordDetail")}</small>}
             </span>
           </button>
 
@@ -54,7 +54,7 @@ export function EmptyTimelinePrompt({
             <Icon name="fileAudio" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.importFile")}</strong>
-              <small>{t("emptyTimeline.importFileDetail")}</small>
+              {!isAdvanced && <small>{th("emptyTimeline.importFileDetail")}</small>}
             </span>
           </button>
 
@@ -67,12 +67,12 @@ export function EmptyTimelinePrompt({
             <Icon name="partner" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.aiHelp")}</strong>
-              <small>{t("emptyTimeline.aiHelpDetail")}</small>
+              {!isAdvanced && <small>{th("emptyTimeline.aiHelpDetail")}</small>}
             </span>
           </button>
         </div>
 
-        <p className="empty-timeline-drop">{t("emptyTimeline.drop")}</p>
+        {!isAdvanced && <p className="empty-timeline-drop">{th("emptyTimeline.drop")}</p>}
       </div>
     </div>
   );
