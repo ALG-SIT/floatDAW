@@ -129,6 +129,11 @@ pub struct GeneralSettings {
     /// Light/dark appearance; `system` follows the OS setting.
     #[serde(default)]
     pub theme: ThemePreference,
+    /// 新規MIDIトラックに自動で入れる内蔵楽器のID（例: `float.piano`）。
+    /// `None` は「なし」（空のMIDIトラック）。操作レベルが「詳細」のときだけ使い、
+    /// 「かんたん」は常にピアノ。旧設定ファイルには無いので `None` で読む。
+    #[serde(default)]
+    pub default_instrument: Option<String>,
 }
 
 /// Color theme preference resolved by the frontend (`apps/desktop/src/theme.ts`).
@@ -254,6 +259,7 @@ impl Default for AppSettings {
                 language: lang,
                 terminology_mode: TerminologyMode::Friendly,
                 theme: ThemePreference::System,
+                default_instrument: None,
             },
             audio: AudioSettings {
                 output_device: None,
@@ -899,6 +905,7 @@ mod tests {
         settings.general.language = "ja".to_owned();
         settings.general.terminology_mode = TerminologyMode::Technical;
         settings.general.theme = ThemePreference::Dark;
+        settings.general.default_instrument = Some("float.synth".to_owned());
         settings.audio.output_device = Some("dev-1".to_owned());
         settings.audio.sample_rate = Some(96_000);
         settings.audio.buffer_size = Some(128);
@@ -907,6 +914,41 @@ mod tests {
         save_settings(&path, &settings).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn default_instrument_roundtrips_and_null_means_none() {
+        // 既定の設定をJSON化し、操作レベルと既定の楽器だけを差し替えて読み込む。
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value["general"]["terminology_mode"] = serde_json::json!("technical");
+        value["general"]["default_instrument"] = serde_json::json!("float.piano");
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            settings.general.terminology_mode,
+            TerminologyMode::Technical
+        );
+        assert_eq!(
+            settings.general.default_instrument.as_deref(),
+            Some("float.piano")
+        );
+        let again: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            again.general.default_instrument.as_deref(),
+            Some("float.piano")
+        );
+
+        // 明示的な null と、キー自体が無い旧ファイルはどちらも「なし」。
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value["general"]["default_instrument"] = serde_json::Value::Null;
+        let explicit: AppSettings = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(explicit.general.default_instrument, None);
+        value["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("default_instrument");
+        let legacy: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.general.default_instrument, None);
     }
 
     #[test]
@@ -932,6 +974,8 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(encoded).unwrap();
         assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
         assert_eq!(settings.general.theme, ThemePreference::System);
+        // 旧設定ファイルには「既定の楽器」が無い。未設定＝なし（空のMIDIトラック）。
+        assert_eq!(settings.general.default_instrument, None);
         assert_eq!(
             settings.audio.master_output,
             float_engine::MasterOutputMapping::default()
