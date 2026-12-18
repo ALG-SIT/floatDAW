@@ -167,6 +167,8 @@ export const da: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Indstil automationskurve",
   "topbar.pluginStatePending": "Plug-in-lagring afventer",
   "topbar.pluginStatePendingHelp": "Stop og gem for at gemme plug-in-tilstanden",
+  "fbEngine.songSaved": "Sang gemt",
+  "fbEngine.pluginAfterStop": "Plug-in-indstillinger gemmes efter stop",
   "topbar.pluginStateIncomplete": "Plug-in-lagring ufuldstændig",
   "topbar.pluginStateIncompleteHelp": "Arrangement gemt; prøv at gemme plug-in-tilstanden igen",
   "topbar.pluginStateCapturingHelp": "Gemmer plug-in-tilstand…",

@@ -488,6 +488,8 @@ export const en = {
   "topbar.partner": "partner",
   "topbar.pluginStatePending": "Plug-in save pending",
   "topbar.pluginStatePendingHelp": "Stop and save to capture plug-in state",
+  "fbEngine.songSaved": "Song saved",
+  "fbEngine.pluginAfterStop": "Plug-in settings save after stop",
   "topbar.pluginStateIncomplete": "Plug-in save incomplete",
   "topbar.pluginStateIncompleteHelp": "Arrangement saved; retry plug-in state capture",
   "topbar.pluginStateCapturingHelp": "Saving plug-in state…",

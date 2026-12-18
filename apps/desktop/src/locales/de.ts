@@ -168,6 +168,8 @@ export const de: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Automationskurve festlegen",
   "topbar.pluginStatePending": "Plug-in-Speicherung ausstehend",
   "topbar.pluginStatePendingHelp": "Anhalten und speichern, um den Plug-in-Zustand zu sichern",
+  "fbEngine.songSaved": "Song gespeichert",
+  "fbEngine.pluginAfterStop": "Plug-in-Einstellungen werden nach dem Stopp gespeichert",
   "topbar.pluginStateIncomplete": "Plug-in-Speicherung unvollständig",
   "topbar.pluginStateIncompleteHelp": "Arrangement gespeichert; Plug-in-Zustand erneut sichern",
   "topbar.pluginStateCapturingHelp": "Plug-in-Zustand wird gesichert…",

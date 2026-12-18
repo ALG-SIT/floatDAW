@@ -283,7 +283,8 @@ import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 import PreferenceCandidateCard from "./components/PreferenceCandidateCard";
 import { partnerRun, preferenceCandidate } from "./partnerArtifacts";
-import { HistoryList, historyClock, type HistoryMovePlan } from "./components/HistoryList";
+import { HistoryList, type HistoryMovePlan } from "./components/HistoryList";
+import { SaveStatus, isSongSavedPluginDeferred } from "./components/SaveStatus";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
@@ -2233,7 +2234,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   );
 
   const [isSaving, setIsSaving] = useState(false);
-  const [lastSave, setLastSave] = useState<{ path: string; time: number } | null>(null);
+  const [lastSave, setLastSave] = useState<{ path: string; time: number; revision: number } | null>(null);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   /** The project load notice the user dismissed; a different notice text shows again. */
@@ -2250,7 +2251,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       await run(async () => {
         await invoke("save_project");
         const project = await invoke<DesktopStateType>("query_state");
-        setLastSave({ path: project.project_path, time: Date.now() });
+        setLastSave({ path: project.project_path, time: Date.now(), revision: project.revision });
         if (resyncRef.current) {
           resyncRef.current.applySnapshot(
             { revision: project.revision, project },
@@ -4306,9 +4307,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     );
   }
 
-  const savePending = ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred;
-  const saveLabel = isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved");
-  const saveStatusHelp = isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined;
+  const savedHere = lastSave?.path === ui.project.project_path ? lastSave : null;
+  const saveStatusProps = { saving: isSaving, capturing: isCaptureActive, hasUnsavedChanges: ui.project.has_unsaved_changes, pluginStateIncomplete: Boolean(ui.project.plugin_state_capture_incomplete), pluginStateDeferred: Boolean(ui.project.plugin_state_capture_deferred), savedAt: savedHere?.time ?? null, songUnchangedSinceSave: savedHere?.revision === ui.project.revision };
+  // 曲が保存済みで外部プラグイン状態だけ延期のときは、未保存の印を付けない（状態バーの二段表示が示す）。
+  const savePending = (ui.project.has_unsaved_changes && !isSongSavedPluginDeferred(saveStatusProps)) || saveStatusProps.pluginStateIncomplete;
 
   const contextDockVisible = contextOpen && !(browserOpen && isNarrow);
   const contextAvailableWidth = windowWidth - (browserOpen ? browserWidth + 8 : 0);
@@ -5305,7 +5307,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         </button>}
         <AudioStatusReadout backend={backend} projectRate={ui.project.sample_rate} />
         <DspLoadStatus key={ui.project.project_path} backend={backend} playing={isPlaying} onBufferSettings={() => void openSettings("audio")} />
-        <div className="status-save"><span role="status" title={saveStatusHelp} className={savePending ? "status-save-pending" : undefined}>{saveLabel}</span>{!isSaving && !isCaptureActive && !savePending && lastSave?.path === ui.project.project_path && <time dateTime={new Date(lastSave.time).toISOString()}>{historyClock(lastSave.time)}</time>}</div>
+        <SaveStatus {...saveStatusProps} />
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">

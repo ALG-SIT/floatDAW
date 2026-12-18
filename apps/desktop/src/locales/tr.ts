@@ -161,6 +161,8 @@ export const tr: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Otomasyon eğrisini ayarla",
   "topbar.pluginStatePending": "Eklenti kaydı bekliyor",
   "topbar.pluginStatePendingHelp": "Eklenti durumunu kaydetmek için durdurup kaydedin",
+  "fbEngine.songSaved": "Şarkı kaydedildi",
+  "fbEngine.pluginAfterStop": "Eklenti ayarları durdurduktan sonra kaydedilir",
   "topbar.pluginStateIncomplete": "Eklenti kaydı tamamlanmadı",
   "topbar.pluginStateIncompleteHelp": "Düzenleme kaydedildi; eklenti durumunu yeniden kaydetmeyi deneyin",
   "topbar.pluginStateCapturingHelp": "Eklenti durumu kaydediliyor…",

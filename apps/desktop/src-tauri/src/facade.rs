@@ -2640,6 +2640,12 @@ impl DesktopFacade {
         Ok(self.service.snapshot()?.revision().get())
     }
 
+    /// 再生または録音で、外部プラグインの完全状態取得が延期される状態か。
+    pub(crate) fn transport_active(&self) -> bool {
+        let transport = self.service.transport();
+        transport.is_playing() || transport.is_recording()
+    }
+
     /// Returns the small set of state needed to decide whether autosave should run.
     ///
     /// The project snapshot is structurally shared, so this does not build the UI's

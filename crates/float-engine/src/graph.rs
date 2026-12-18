@@ -315,26 +315,100 @@ fn group_destination(project: &Project, id: TrackId) -> Option<TrackId> {
         .map(|group| group.bus)
 }
 
-fn audible_by_solo(project: &Project, track: &float_core::Track) -> bool {
-    if !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
-        return true;
-    }
-    let any_solo = project.tracks().iter().any(|other| {
-        #[cfg(test)]
-        count_group_lookup_visit();
-        (matches!(other.kind(), TrackKind::Audio | TrackKind::Midi)
-            || project.track_groups().iter().any(|group| {
+/// Solo判定の全体像。コンパイル、再生中の更新、書き出しの到達判定が同じ規則を使う。
+///
+/// 優先順位（高い順）:
+/// 1. マスターのMuteはすべてを無音にする。
+/// 2. 明示Muteは、そのトラック自身のフェーダー後の信号（直接出力・ポストセンド・
+///    ポスト取り出しの経路）を常に止める。Soloが付いていても同じ。プリフェーダーの取り出しだけは従来どおり残る。
+/// 3. Soloの対象は、Audio/MIDI、グループバス、**グループに属さないリターンバス**。
+///    複数のSoloは和集合で、どれかに入っていれば鳴る。
+/// 4. 直接Solo（Audio/MIDI/グループバス）だけがあるときは従来どおり。Soloでない送り元は
+///    直接出力もポストセンドも止まり、グループに属さないバスは常に鳴る。
+/// 5. リターンバスのSoloがあるときは、マスターへの直接出力を「Soloしたバス」「Soloしたトラック」
+///    「Soloしたグループとそのメンバー」に限る。送り元の処理とPre/Postセンドは止めないので、
+///    Soloしたバスにはセンド成分がそのまま届く。
+#[derive(Debug, Default)]
+pub(crate) struct SoloPlan {
+    group_of: HashMap<TrackId, TrackId>,
+    group_buses: std::collections::HashSet<TrackId>,
+    soloed_group_buses: std::collections::HashSet<TrackId>,
+    buses_with_soloed_member: std::collections::HashSet<TrackId>,
+    any_direct_solo: bool,
+    any_return_solo: bool,
+}
+
+impl SoloPlan {
+    /// プロジェクト全体から一度だけ構築する。トラック数とグループ数に線形。
+    pub(crate) fn new(project: &Project) -> Self {
+        let mut plan = Self::default();
+        for group in project.track_groups() {
+            #[cfg(test)]
+            count_group_lookup_visit();
+            plan.group_buses.insert(group.bus);
+            for member in &group.members {
                 #[cfg(test)]
                 count_group_lookup_visit();
-                group.bus == other.id()
-            }))
-            && other.solo()
-    });
-    !any_solo
-        || track.solo()
-        || group_destination(project, track.id())
-            .and_then(|bus| project.track(bus))
-            .is_some_and(float_core::Track::solo)
+                plan.group_of.entry(*member).or_insert(group.bus);
+            }
+        }
+        for track in project.tracks() {
+            #[cfg(test)]
+            count_group_lookup_visit();
+            if !track.solo() {
+                continue;
+            }
+            let id = track.id();
+            if plan.group_buses.contains(&id) {
+                plan.soloed_group_buses.insert(id);
+                plan.any_direct_solo = true;
+            } else if matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
+                if let Some(bus) = plan.group_of.get(&id) {
+                    plan.buses_with_soloed_member.insert(*bus);
+                }
+                plan.any_direct_solo = true;
+            } else if track.kind() == TrackKind::Bus {
+                plan.any_return_solo = true;
+            }
+        }
+        plan
+    }
+
+    /// グループの出力バス。最初に見つかった所属を採用する。
+    pub(crate) fn group_bus_of(&self, track: TrackId) -> Option<TrackId> {
+        self.group_of.get(&track).copied()
+    }
+
+    /// マスターまたはグループバスへの直接出力がSoloを通るか。Muteは含まない。
+    pub(crate) fn output_audible(&self, track: &float_core::Track) -> bool {
+        let id = track.id();
+        match track.kind() {
+            TrackKind::Audio | TrackKind::Midi => {
+                !(self.any_direct_solo || self.any_return_solo)
+                    || track.solo()
+                    || self
+                        .group_of
+                        .get(&id)
+                        .is_some_and(|bus| self.soloed_group_buses.contains(bus))
+            }
+            TrackKind::Bus => {
+                !self.any_return_solo || track.solo() || self.buses_with_soloed_member.contains(&id)
+            }
+            TrackKind::Master => true,
+        }
+    }
+
+    /// フェーダー後のセンドと取り出し経路がSoloを通るか。Muteは含まない。
+    ///
+    /// リターンSoloの間は、送り元が直接出力を止められていてもセンドは生かす。
+    pub(crate) fn send_audible(&self, track: &float_core::Track) -> bool {
+        match track.kind() {
+            TrackKind::Audio | TrackKind::Midi => {
+                self.any_return_solo || self.output_audible(track)
+            }
+            TrackKind::Bus | TrackKind::Master => true,
+        }
+    }
 }
 
 /// Whether an enabled send taps this track before its fader and mute, or
@@ -362,8 +436,9 @@ pub fn track_reaches_output_target(
     track: &float_core::Track,
     master_sum_target: Option<TrackId>,
 ) -> bool {
-    let output_enabled =
-        |track: &float_core::Track| !track.mute() && audible_by_solo(project, track);
+    let plan = SoloPlan::new(project);
+    let output_enabled = |track: &float_core::Track| !track.mute() && plan.output_audible(track);
+    let post_send_enabled = |track: &float_core::Track| !track.mute() && plan.send_audible(track);
     if project
         .tracks()
         .iter()
@@ -385,11 +460,12 @@ pub fn track_reaches_output_target(
             continue;
         };
         let direct = output_enabled(source);
+        let post_send = post_send_enabled(source);
         if direct {
             if master_sum_target == Some(id) {
                 return true;
             }
-            if let Some(bus) = group_destination(project, id) {
+            if let Some(bus) = plan.group_bus_of(id) {
                 pending.push(bus);
             } else if master_sum_target.is_none_or(|target| target == id) {
                 return true;
@@ -398,7 +474,7 @@ pub fn track_reaches_output_target(
         for send in project.mixer().sends() {
             if send.source != id
                 || !send.enabled
-                || !(direct || send.pre_fader || send.source_output.is_some())
+                || !(post_send || send.pre_fader || send.source_output.is_some())
             {
                 continue;
             }
@@ -2802,33 +2878,7 @@ impl GraphCompiler {
         BufferPlan::preflight_minimum(compiled_track_count, block_frames)?;
         let route_payload_reserved = preflight_route_payload(project, block_frames)?;
         // Construct once on the control-side compile path, preserving ordered first membership.
-        let mut destinations = HashMap::new();
-        let mut group_buses = std::collections::HashSet::new();
-        for group in project.track_groups() {
-            #[cfg(test)]
-            count_group_lookup_visit();
-            group_buses.insert(group.bus);
-            for member in &group.members {
-                #[cfg(test)]
-                count_group_lookup_visit();
-                destinations.entry(*member).or_insert(group.bus);
-            }
-        }
-        let mut solo_buses = std::collections::HashSet::new();
-        let mut any_solo = false;
-        for track in project.tracks() {
-            #[cfg(test)]
-            count_group_lookup_visit();
-            if track.solo() {
-                let is_group_bus = group_buses.contains(&track.id());
-                if is_group_bus {
-                    solo_buses.insert(track.id());
-                }
-                if is_group_bus || matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) {
-                    any_solo = true;
-                }
-            }
-        }
+        let solo_plan = SoloPlan::new(project);
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
         let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
@@ -3942,7 +3992,7 @@ impl GraphCompiler {
                 pitch_bend_range: track.pitch_bend_range(),
                 pending_pitch_bend_range: AtomicBool::new(true),
                 live_pitch_bend_channels: AtomicU16::new(0),
-                group_bus: destinations.get(&track.id()).copied(),
+                group_bus: solo_plan.group_bus_of(track.id()),
                 clips,
                 midi_notes,
                 midi_note_off_indices,
@@ -3984,14 +4034,8 @@ impl GraphCompiler {
                 peak_left_bits: std::sync::atomic::AtomicU32::new(0),
                 peak_right_bits: std::sync::atomic::AtomicU32::new(0),
                 mute: AtomicBool::new(track.mute()),
-                audible_by_solo: AtomicBool::new(
-                    !matches!(track.kind(), TrackKind::Audio | TrackKind::Midi)
-                        || !any_solo
-                        || track.solo()
-                        || destinations
-                            .get(&track.id())
-                            .is_some_and(|bus| solo_buses.contains(bus)),
-                ),
+                audible_by_solo: AtomicBool::new(solo_plan.output_audible(track)),
+                send_by_solo: AtomicBool::new(solo_plan.send_audible(track)),
                 last_midi_sample: AtomicI64::new(i64::MIN),
                 external_event_cursor: SampleEventCursor::new(),
                 external_note_on_cursor: SampleEventCursor::new(),
@@ -4034,6 +4078,7 @@ impl GraphCompiler {
                     gain: db_to_gain(send.gain.get()),
                     enabled: send.enabled,
                     pre_fader: send.pre_fader,
+                    group_output: false,
                     delay: crate::bus_stage::RouteDelay::new(
                         crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
                     ),
@@ -4057,6 +4102,7 @@ impl GraphCompiler {
                     gain: 1.0,
                     enabled: true,
                     pre_fader: false,
+                    group_output: true,
                     delay: crate::bus_stage::RouteDelay::new(
                         crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
                     ),
@@ -6079,6 +6125,7 @@ impl CompiledGraph {
         {
             return false;
         }
+        let solo_plan = SoloPlan::new(project);
         for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
             if compiled.id != track.id() || compiled.clips.len() != track.clips().len() {
                 return false;
@@ -6104,7 +6151,10 @@ impl CompiledGraph {
             compiled.mute.store(track.mute(), Ordering::Release);
             compiled
                 .audible_by_solo
-                .store(audible_by_solo(project, track), Ordering::Release);
+                .store(solo_plan.output_audible(track), Ordering::Release);
+            compiled
+                .send_by_solo
+                .store(solo_plan.send_audible(track), Ordering::Release);
             for (compiled_clip, clip) in compiled.clips.iter().zip(track.clips()) {
                 if compiled_clip.id != clip.id {
                     return false;
@@ -6207,6 +6257,7 @@ impl CompiledGraph {
         if !self.can_update_mix_parameters(project) {
             return false;
         }
+        let solo_plan = SoloPlan::new(project);
         for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
             compiled
                 .gain_db_bits
@@ -6229,7 +6280,10 @@ impl CompiledGraph {
             compiled.mute.store(track.mute(), Ordering::Release);
             compiled
                 .audible_by_solo
-                .store(audible_by_solo(project, track), Ordering::Release);
+                .store(solo_plan.output_audible(track), Ordering::Release);
+            compiled
+                .send_by_solo
+                .store(solo_plan.send_audible(track), Ordering::Release);
             for (compiled_clip, clip) in compiled.clips.iter().zip(
                 track
                     .clips()
@@ -8229,8 +8283,9 @@ impl CompiledGraph {
             return false;
         }
         let track = &self.tracks[source];
-        let direct =
-            !track.mute.load(Ordering::Acquire) && track.audible_by_solo.load(Ordering::Acquire);
+        let not_muted = !track.mute.load(Ordering::Acquire);
+        let direct = not_muted && track.audible_by_solo.load(Ordering::Acquire);
+        let post_send = not_muted && track.send_by_solo.load(Ordering::Acquire);
         if Some(source) == self.master
             || (direct
                 && (target == Some(source) || (track.group_bus.is_none() && target.is_none())))
@@ -8240,12 +8295,16 @@ impl CompiledGraph {
         self.sends.iter().any(|send| {
             send.source == source
                 && send.enabled
-                && (direct || send.pre_fader)
+                && (if send.group_output {
+                    direct
+                } else {
+                    post_send || send.pre_fader
+                })
                 && self.track_reaches_master_target(send.destination, target, remaining - 1)
         }) || self.port_routes.iter().any(|route| {
             route.source_track == source
                 && route.enabled
-                && (direct
+                && (post_send
                     || matches!(route.source, RouteSource::Stage { .. })
                     || matches!(route.source, RouteSource::TrackOutput { pre_fader: true }))
                 && self.track_reaches_master_target(route.destination_track, target, remaining - 1)
@@ -8848,6 +8907,12 @@ impl CompiledGraph {
             let mut right = 0.0;
             for send in &self.sends {
                 if send.enabled && send.destination == track_index {
+                    // グループの暗黙経路は直接出力そのもの。Soloで止められた
+                    // メンバーはグループバスにも届けない（ユーザーのセンドは別）。
+                    let group_silenced = send.group_output
+                        && !self.tracks[send.source]
+                            .audible_by_solo
+                            .load(Ordering::Acquire);
                     let source = if send.pre_fader {
                         &self.track_pre_fader_scratch[send.source]
                     } else {
@@ -8855,8 +8920,10 @@ impl CompiledGraph {
                     };
                     let (source_left, source_right) = source[frame].load();
                     let (source_left, source_right) = send.delay.process(source_left, source_right);
-                    left += source_left * send.gain;
-                    right += source_right * send.gain;
+                    if !group_silenced {
+                        left += source_left * send.gain;
+                        right += source_right * send.gain;
+                    }
                 }
             }
             for route in &self.port_routes {
@@ -8953,10 +9020,14 @@ impl CompiledGraph {
         mut right: f32,
     ) {
         let track = &self.tracks[track_index];
+        let direct_audible = track.audible_by_solo.load(Ordering::Acquire);
         let Some(tap) = &track.route_tap else {
             self.track_pre_fader_scratch[track_index][frame].store(left, right);
-            track.apply_mix(timeline_sample, &mut left, &mut right);
+            track.apply_send_mix(timeline_sample, &mut left, &mut right);
             self.track_send_output_scratch[track_index][frame].store(left, right);
+            if !direct_audible {
+                (left, right) = (0.0, 0.0);
+            }
             let (left, right) = track.main_output_delay.process(left, right);
             self.track_output_scratch[track_index][frame].store(left, right);
             return;
@@ -8964,7 +9035,7 @@ impl CompiledGraph {
         tap.pre_fader[frame].store(left, right);
         let (pre_left, pre_right) = tap.pre_delay.process(left, right);
         self.track_pre_fader_scratch[track_index][frame].store(pre_left, pre_right);
-        track.apply_mix(
+        track.apply_send_mix(
             timeline_sample.saturating_add(i64::from(tap.pre_delay.delay())),
             &mut left,
             &mut right,
@@ -8973,7 +9044,11 @@ impl CompiledGraph {
         tap.post_fader[frame].store(left, right);
         let (post_left, post_right) = tap.post_delay.process(left, right);
         let (post_left, post_right) = track.main_output_delay.process(post_left, post_right);
-        self.track_output_scratch[track_index][frame].store(post_left, post_right);
+        if direct_audible {
+            self.track_output_scratch[track_index][frame].store(post_left, post_right);
+        } else {
+            self.track_output_scratch[track_index][frame].store(0.0, 0.0);
+        }
     }
 
     /// Reads one frame of a plug-in bus route after conversion, delay and gain.
@@ -10479,6 +10554,7 @@ fn pdc_history_track_program_compatible(
                 && load64(&source.pan_bits) == load64(&target.pan_bits)))
         && flag(&source.mute) == flag(&target.mute)
         && flag(&source.audible_by_solo) == flag(&target.audible_by_solo)
+        && flag(&source.send_by_solo) == flag(&target.send_by_solo)
         && source.clips.len() == target.clips.len()
         && source
             .clips
@@ -10692,7 +10768,10 @@ struct CompiledTrack {
     peak_left_bits: std::sync::atomic::AtomicU32,
     peak_right_bits: std::sync::atomic::AtomicU32,
     mute: AtomicBool,
+    /// マスターまたはグループバスへの直接出力がSoloを通るか（Muteは別に判定）。
     audible_by_solo: AtomicBool,
+    /// フェーダー後のセンド・取り出し経路がSoloを通るか。リターンSoloでは直接出力が止まっても生きる。
+    send_by_solo: AtomicBool,
     last_midi_sample: AtomicI64,
     external_event_cursor: SampleEventCursor,
     external_note_on_cursor: SampleEventCursor,
@@ -11788,7 +11867,23 @@ impl CompiledTrack {
     }
 
     fn apply_mix(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
+        self.apply_mix_gated(timeline_sample, left, right, &self.audible_by_solo);
+    }
+
+    /// フェーダーとパンを適用する。Muteは止めるが、リターンSoloで直接出力だけが
+    /// 止まっているトラックのポストセンドは通す（直接出力の遮断は呼び出し側）。
+    fn apply_send_mix(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
+        self.apply_mix_gated(timeline_sample, left, right, &self.send_by_solo);
+    }
+
+    fn apply_mix_gated(
+        &self,
+        timeline_sample: i64,
+        left: &mut f32,
+        right: &mut f32,
+        solo_gate: &AtomicBool,
+    ) {
+        if self.mute.load(Ordering::Acquire) || !solo_gate.load(Ordering::Acquire) {
             *left = 0.0;
             *right = 0.0;
             return;
@@ -13511,6 +13606,7 @@ struct PreparedTrackParameters {
     pan_bits: u64,
     mute: bool,
     audible_by_solo: bool,
+    send_by_solo: bool,
     clips: Vec<PreparedClipParameters>,
     track_automation: Vec<(
         CompiledTrackParamKind,
@@ -13561,6 +13657,7 @@ impl PreparedSemanticState {
                     pan_bits: track.pan_bits.load(Ordering::Acquire),
                     mute: track.mute.load(Ordering::Acquire),
                     audible_by_solo: track.audible_by_solo.load(Ordering::Acquire),
+                    send_by_solo: track.send_by_solo.load(Ordering::Acquire),
                     track_automation: track
                         .track_automation
                         .iter()
@@ -14240,6 +14337,8 @@ struct CompiledSend {
     gain: f32,
     enabled: bool,
     pre_fader: bool,
+    /// グループの暗黙の出力経路。送り元の直接出力と同じSolo判定に従う。
+    group_output: bool,
     /// Edge-specific PDC from this source output to the destination input.
     delay: crate::bus_stage::RouteDelay,
 }
@@ -14461,6 +14560,10 @@ fn equal_sample_range_by<T>(
     let end = first + sorted[first..].partition_point(|item| sample_of(item) == sample);
     first..end
 }
+
+#[cfg(test)]
+#[path = "graph/solo_tests.rs"]
+mod solo_tests;
 
 #[cfg(test)]
 #[path = "graph/hostblock_regression_tests.rs"]

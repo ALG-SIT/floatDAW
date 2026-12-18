@@ -496,6 +496,8 @@ export const ja: Record<MessageKey, string> = {
   "topbar.partner": "partner",
   "topbar.pluginStatePending": "プラグイン保存待ち",
   "topbar.pluginStatePendingHelp": "プラグイン状態の保存には停止して再保存",
+  "fbEngine.songSaved": "曲は保存済み",
+  "fbEngine.pluginAfterStop": "プラグイン設定は停止後に保存",
   "topbar.pluginStateIncomplete": "プラグイン保存未完了",
   "topbar.pluginStateIncompleteHelp": "編集内容は保存済み・プラグイン状態の再保存が必要",
   "topbar.pluginStateCapturingHelp": "プラグイン状態を保存中…",

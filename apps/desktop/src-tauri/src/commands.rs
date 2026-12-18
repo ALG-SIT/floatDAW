@@ -929,9 +929,14 @@ pub async fn save_project(
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
 ) -> Result<u64, String> {
     let editors = editors.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
-        .await
-        .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
+    let flush_facade = state.facade.clone();
+    // 再生中にエディタの未確定入力が残っていても、確定済みのプロジェクトの保存は止めない。
+    // 外部プラグイン状態の取得だけをエンジンが延期し、結果に `plugin_state_capture_deferred` が立つ。
+    tauri::async_runtime::spawn_blocking(move || {
+        editors.flush_pending_gestures_for_save(|| flush_facade.transport_active())
+    })
+    .await
+    .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("save_project", move || {
         facade.save_project().map_err(error_string)

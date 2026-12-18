@@ -181,6 +181,8 @@ export const nl: Record<MessageKey, string> = {
   "cmd.setAutomationCurve": "Automatiseringscurve instellen",
   "topbar.pluginStatePending": "Plug-in opslaan wacht",
   "topbar.pluginStatePendingHelp": "Stop en sla op om de plug-instatus vast te leggen",
+  "fbEngine.songSaved": "Nummer opgeslagen",
+  "fbEngine.pluginAfterStop": "Plug-in-instellingen worden na stoppen opgeslagen",
   "topbar.pluginStateIncomplete": "Plug-in onvolledig opgeslagen",
   "topbar.pluginStateIncompleteHelp": "Arrangement opgeslagen; probeer de plug-instatus opnieuw op te slaan",
   "topbar.pluginStateCapturingHelp": "Plug-instatus opslaan…",
