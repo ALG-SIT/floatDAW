@@ -9,32 +9,61 @@ const strip = readFileSync(resolve(process.cwd(), "../../crates/float-plugin-san
 const output = process.env.VST_SHOTS;
 for (const theme of ["light", "dark"]) {
   test(`VST3 child settings: bounded intents and acknowledged state (${theme})`, async ({ page }) => {
-    await page.setViewportSize({ width: 780, height: 80 });
+    await page.setViewportSize({ width: 780, height: 500 });
     const messages: string[] = [];
     await page.exposeFunction("recordIPC", (message: string) => messages.push(message));
-    await page.evaluate(() => {
-      Reflect.set(window, "ipc", { postMessage: Reflect.get(window, "recordIPC") });
-    });
-    await page.setContent(strip);
-    await expect.poll(() => messages.at(-1)).toBe("ready");
+    // 同一窓の兄弟WebViewを再現。背面のボタンで、外側の最初のクリックが届くか確認する。
+    await page.setContent(`<style>body{margin:0} iframe{display:block;border:none} #popup{position:absolute}</style>
+      <iframe id="bar" width="100%" height="80"></iframe>
+      <button style="width:100%;height:420px" onclick="this.textContent='clicked'">vendor</button>
+      <iframe id="popup" style="display:none" width="232" height="160"></iframe>`);
+    await page.evaluate(html => {
+      const bar = document.querySelector<HTMLIFrameElement>("#bar")!;
+      const popup = document.querySelector<HTMLIFrameElement>("#popup")!;
+      const send = (message: string) => {
+        Reflect.get(window, "recordIPC")(message);
+        if (message.startsWith("popup:")) {
+          const [, x, y] = message.split(":");
+          Object.assign(popup.style, { display: "block", left: `${x}px`, top: `${y}px` });
+          popup.contentWindow!.focus();
+          Reflect.get(popup.contentWindow!, "openMenu")();
+        } else if (message.startsWith("height:")) {
+          popup.height = String(Math.min(360, Number(message.slice(7))));
+        } else if (message === "collapse" || message === "dismiss") {
+          popup.style.display = "none";
+          Reflect.get(bar.contentWindow!, "menuClosed")(message === "collapse");
+        }
+      };
+      for (const frame of [bar, popup]) {
+        const child = frame.contentWindow!;
+        child.document.open();
+        Reflect.set(child, "ipc", { postMessage: send });
+        Reflect.set(child, "isSettingsPopup", frame === popup);
+        child.document.write(html);
+        child.document.close();
+      }
+    }, strip);
+    const bar = page.frameLocator("#bar");
+    const menu = page.frameLocator("#popup");
+    await expect.poll(() => messages.filter(m => m === "ready").length).toBe(2);
     const projection = {
       ticket: "c201216f-8ecd-44fe-b06e-7df7c672544f", japanese: true, dark: theme === "dark", enabled: true,
       previous: false, more: true, recall: true, selected: null, error: false,
       rows: [{ name: "Warm Pad", bank: "Keys" }, { name: "<img src=x>", bank: null }],
     };
     const project = (values: Partial<typeof projection>, reset = false) => page.evaluate(([data, fresh]) => {
-      Reflect.get(window, "projectSettings")(data, fresh);
+      for (const frame of document.querySelectorAll("iframe")) Reflect.get(frame.contentWindow!, "projectSettings")(data, fresh);
     }, [{ ...projection, ...values }, reset]);
     const expectIntent = async (action: object) => {
-      await expect.poll(() => messages.at(-1)).toBe(JSON.stringify({ ticket: projection.ticket, action }));
+      await expect.poll(() => messages.filter(m => m.startsWith("{")).at(-1)).toBe(JSON.stringify({ ticket: projection.ticket, action }));
     };
     await project({ rows: [], more: false }, true);
-    await expect(page.locator("#prev")).toBeDisabled();
-    await expect(page.locator("#next")).toBeDisabled();
+    await expect(bar.locator("#prev")).toBeDisabled();
+    await expect(bar.locator("#next")).toBeDisabled();
     await expect.poll(() => messages.at(-1)).toBe("painted");
-    const header = page.locator("header");
-    const power = page.locator("#power");
-    const settings = page.locator("#settings");
+    const header = bar.locator("header");
+    const power = bar.locator("#power");
+    const settings = bar.locator("#settings");
     const geometry = await Promise.all([header.boundingBox(), power.boundingBox(), settings.boundingBox()]);
     console.log("VST3 strip", theme, geometry);
     expect(geometry[0]).toEqual({ x: 0, y: 0, width: 780, height: 80 });
@@ -52,46 +81,53 @@ for (const theme of ["light", "dark"]) {
     expect(messages.filter(message => message.includes('"kind":"power"'))).toHaveLength(1);
     await settings.click();
     await expectIntent({ kind: "list", direction: 0 });
-    expect(messages).toContain("expand");
-    await page.setViewportSize({ width: 780, height: 440 });
+    expect(messages).toContain("popup:54:40");
+    await expect(page.locator("#bar")).toHaveCSS("height", "80px");
     await project({});
-    await expect(page.locator("#choices img")).toHaveCount(0);
-    await expect(page.locator("#choices")).toContainText("<img src=x>");
+    await expect(menu.locator("#choices img")).toHaveCount(0);
+    await expect(menu.locator("#choices")).toContainText("<img src=x>");
     await project({ rows: [projection.rows[0], { name: "Desk", bank: null }] });
     await expect(header).toHaveCount(1);
-    await expect(page.locator("#panel")).toHaveCSS("height", "360px");
-    // Wait for the resized child viewport to replace its previous 80px backing store.
+    await expect.poll(async () => (await page.locator("#popup").boundingBox())?.height).toBeGreaterThan(160);
+    expect(await page.locator("#popup").boundingBox()).toMatchObject({ x: 54, y: 40, width: 232 });
+    expect((await page.locator("#popup").boundingBox())!.height).toBeLessThan(360);
     if (output) {
       await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
       await page.screenshot({ path: `${output}/menu-${theme}.png` });
     }
-    await page.locator("#choices button").first().click();
+    await menu.locator("#choices button").first().click();
     await expectIntent({ kind: "load", index: 0 });
-    await expect(page.locator("#panel")).toBeHidden();
+    await expect(menu.locator("#panel")).toBeHidden();
     await project({});
-    await page.locator("#next").click();
+    await bar.locator("#next").click();
     await expectIntent({ kind: "step", forward: true });
     await project({});
     await settings.press("ArrowDown");
     await expectIntent({ kind: "list", direction: 0 });
     await project({});
-    await expect(page.locator("#saveAs")).toBeFocused();
+    await expect(menu.locator("#saveAs")).toBeFocused();
     await page.keyboard.press("End");
-    await expect(page.locator("#more")).toBeFocused();
-    await page.locator("#setDefault").click();
-    await page.locator("#sound").fill("Desk 1");
-    await page.locator("#save").click();
+    await expect(menu.locator("#more")).toBeFocused();
+    await menu.locator("#setDefault").click();
+    await menu.locator("#sound").fill("Desk 1");
+    await menu.locator("#save").click();
     await expectIntent({ kind: "save", name: "Desk 1", make_default: true });
     await project({ error: true });
-    await expect(page.getByRole("alert")).toBeVisible();
-    await page.getByRole("alert").click();
+    await expect(bar.getByRole("alert")).toBeVisible();
+    await bar.getByRole("alert").click();
     await settings.click();
     await project({});
     await page.keyboard.press("Escape");
     await expect.poll(() => messages.at(-1)).toBe("collapse");
     await expect(settings).toBeFocused();
+    await settings.click();
+    await expect(menu.locator("#saveAs")).toBeFocused();
+    await page.mouse.click(520, 130);
+    await expect(page.locator("#popup")).toBeHidden();
+    await expect(page.getByText("clicked")).toBeFocused();
+    await expect(settings).toHaveAttribute("aria-expanded", "false");
     await page.setViewportSize({ width: 280, height: 80 });
-    expect(await page.evaluate(() => document.body.scrollWidth)).toBe(280);
+    expect(await bar.locator("body").evaluate(body => body.scrollWidth)).toBe(280);
   });
 
   test(`VST3 no-view fallback keeps power and settings, not a second launch (${theme})`, async ({ page }) => {

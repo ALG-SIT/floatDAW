@@ -265,7 +265,12 @@ pub(crate) fn open_for_ui(
 }
 
 fn prefers_native(backend: float_core::PluginBackendKind, requested: bool) -> bool {
-    requested || backend == float_core::PluginBackendKind::Vst3
+    requested || uses_native_bar(backend)
+}
+
+fn uses_native_bar(backend: float_core::PluginBackendKind) -> bool {
+    use float_core::PluginBackendKind::{Au, Vst3};
+    backend == Vst3 || (cfg!(target_os = "macos") && backend == Au)
 }
 
 // The caller holds the per-instance *window* gate, not the supervisor's
@@ -308,7 +313,7 @@ pub(crate) fn open_window(
         .unwrap_or_else(|| crate::facade::friendly_plugin_name(&state.plugin_id));
     // The editor label and native session carry identity, not the visible title.
     let title = display_name;
-    let bar = (state.plugin_id.backend == float_core::PluginBackendKind::Vst3)
+    let bar = uses_native_bar(state.plugin_id.backend)
         .then(|| crate::native_plugin_editors::settings::Controller::new(app, &state, resume));
     if editors.prepare_window(
         facade,
@@ -458,11 +463,15 @@ fn close_generic_window(app: &tauri::AppHandle, label: &str) -> Result<(), Strin
 mod tests {
     use super::*;
     #[test]
-    fn vst3_uses_native_from_the_strip_and_agent_without_changing_au_or_builtin() {
+    fn first_open_prefers_vst3_and_macos_au_only() {
         use float_core::PluginBackendKind::*;
         for requested in [false, true] {
             assert!(prefers_native(Vst3, requested));
-            for backend in [Au, Clap, BuiltIn] {
+            assert_eq!(
+                prefers_native(Au, requested),
+                requested || cfg!(target_os = "macos")
+            );
+            for backend in [Clap, BuiltIn] {
                 assert_eq!(prefers_native(backend, requested), requested);
             }
         }
