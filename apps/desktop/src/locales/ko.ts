@@ -1994,7 +1994,6 @@ export const ko: Record<MessageKey, string> = {
   "aiP.notConnected": "연결되지 않음",
   "aiP.openCompat": "OpenAI 호환",
   "aiP.optionalKey": "API 키(선택 사항)",
-  "aiP.otherNew": "다른 AI와 새 대화…",
   "aiP.register": "API 키 등록",
   "aiP.remove": "제거",
   "aiP.save": "저장",

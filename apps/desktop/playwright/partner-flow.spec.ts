@@ -670,7 +670,7 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
   await expect(pane.locator(".role-model").last().getByTestId("partner-work")).toBeVisible();
 
   await pane.locator(".role-model").last().getByRole("button", { name: "Apply 2 changes" }).click();
-  await expect(pane.locator(".role-model").last()).toContainText("Applied to the project");
+  await expect(pane.locator(".role-model").last()).toContainText("Applied");
   await expect.poll(() => page.evaluate(() => (window as unknown as { __PARTNER_TEST_CAPTURE__: { merge?: { change_ids?: string[] } } }).__PARTNER_TEST_CAPTURE__.merge?.change_ids)).toEqual(["pad", "chords"]);
 
   await prompt.fill("What key is this?");
@@ -790,7 +790,8 @@ test("switches model from the composer without clearing the dialogue or sending 
   await expect(page.getByText("Using qwen3:8b")).toBeVisible();
   await trigger.click();
   await expect(composer.getByRole("button", { name: "Gemini", exact: true })).toHaveCount(0);
-  await composer.getByRole("button", { name: "New conversation with another AI…" }).click();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
   await expect(page.getByRole("button", { name: /Ollama/ })).toBeVisible();
   await expect(page.locator(".aiP-services")).not.toContainText("qwen3");
 });

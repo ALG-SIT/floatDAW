@@ -2004,7 +2004,6 @@ export const sv: Record<MessageKey, string> = {
   "aiP.notConnected": "Inte ansluten",
   "aiP.openCompat": "OpenAI-kompatibel",
   "aiP.optionalKey": "API-nyckel (valfri)",
-  "aiP.otherNew": "Ny konversation med en annan AI…",
   "aiP.register": "Registrera API-nyckel",
   "aiP.remove": "Ta bort",
   "aiP.save": "Spara",

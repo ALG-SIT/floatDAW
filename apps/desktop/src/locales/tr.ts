@@ -2005,7 +2005,6 @@ export const tr: Record<MessageKey, string> = {
   "aiP.notConnected": "Bağlı değil",
   "aiP.openCompat": "OpenAI uyumlu",
   "aiP.optionalKey": "API anahtarı (isteğe bağlı)",
-  "aiP.otherNew": "Başka bir yapay zekâyla yeni konuşma…",
   "aiP.register": "API anahtarını kaydet",
   "aiP.remove": "Kaldır",
   "aiP.save": "Kaydet",

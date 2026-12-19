@@ -3854,8 +3854,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   };
   const showPartnerChooser = choosingPartner || (partnerBackend === "builtin" && !appSettings?.ai?.model);
   const partnerTitle = showPartnerChooser ? t("aiP.newChat") : partnerBackend === "builtin"
-    ? chatMessages.find(message => message.role === "user")?.content || aiServices(appSettings?.ai).find(service => sameProvider(service.id, appSettings?.ai?.provider))?.name
+    ? aiServices(appSettings?.ai).find(service => sameProvider(service.id, appSettings?.ai?.provider))?.name
     : acpAgentLabel(partnerBackend);
+  // The edit-sound switch lives in the model pill's menu of whichever partner is active.
+  const partnerSoundSwitch = <button type="button" className="partner-model-option" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button>;
 
   const startBeatProject = async () => {
     setShowProjectStart(false);
@@ -5036,17 +5038,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <section hidden={contextTab !== "partner"} id="context-panel-partner" className="partner-panel partner-panel-acp" role="tabpanel">
           <div className="section-heading aiP-header">
             <strong>{partnerTitle}</strong>
-            <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="draw" size={14} /></button>
-            <details className="acp-account-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
-              <summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
-              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button></div>
-            </details>
+            <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="plus" size={15} /></button>
           </div>
           {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} connectionRevision={providerConnectionRevision} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}
             choose={service => void choosePartnerService(service)} chooseAgent={agent => choosePartnerAgent(agent, true)} setup={openPartnerSettings} />
             {aiError && <small role="alert" className="aiP-feedback">{aiError}</small>}</>}
           {ACP_AGENTS.map(agent => <ExternalPartnerPanel key={agent} agent={agent} active={!showPartnerChooser && partnerBackend === agent} onBusy={setExternalBusy}
-            onConnectionChange={reportAgentConnection} newSessionRequest={newAgentSession[agent] ?? 0} onNewConversation={newPartnerConversation} />)}
+            onConnectionChange={reportAgentConnection} newSessionRequest={newAgentSession[agent] ?? 0} menuExtra={partnerSoundSwitch} />)}
           {partnerBackend === "builtin" && (!showPartnerChooser || (!choosingPartner && (orphanPendingDrafts.length > 0 || inactiveDrafts.length > 0))) && <>
           <div className="partner-content-scroll">
             <>
@@ -5163,7 +5161,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
               >
                 <div className="acp-composer-toolbar">
                   <PartnerModelPicker ai={appSettings?.ai} disabled={aiGenerating || settingsBusy || !appSettings}
-                    onSave={savePartnerModel} onNew={newPartnerConversation} onUsage={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))} />
+                    onSave={savePartnerModel} onUsage={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{partnerSoundSwitch}</PartnerModelPicker>
                   {aiGenerating ? (
                     <button
                       className="acp-send ai-send-button"

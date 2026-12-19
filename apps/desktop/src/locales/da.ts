@@ -2004,7 +2004,6 @@ export const da: Record<MessageKey, string> = {
   "aiP.notConnected": "Ikke tilsluttet",
   "aiP.openCompat": "OpenAI-kompatibel",
   "aiP.optionalKey": "API-nøgle (valgfri)",
-  "aiP.otherNew": "Ny samtale med en anden AI…",
   "aiP.register": "Registrer API-nøgle",
   "aiP.remove": "Fjern",
   "aiP.save": "Gem",

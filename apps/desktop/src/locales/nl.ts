@@ -2004,7 +2004,6 @@ export const nl: Record<MessageKey, string> = {
   "aiP.notConnected": "Niet verbonden",
   "aiP.openCompat": "OpenAI-compatibel",
   "aiP.optionalKey": "API-sleutel (optioneel)",
-  "aiP.otherNew": "Nieuw gesprek met een andere AI…",
   "aiP.register": "API-sleutel registreren",
   "aiP.remove": "Verwijderen",
   "aiP.save": "Opslaan",

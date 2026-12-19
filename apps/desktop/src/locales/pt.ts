@@ -2005,7 +2005,6 @@ export const pt: Record<MessageKey, string> = {
   "aiP.notConnected": "Sem ligação",
   "aiP.openCompat": "Compatível com OpenAI",
   "aiP.optionalKey": "Chave API (opcional)",
-  "aiP.otherNew": "Nova conversa com outra IA…",
   "aiP.register": "Registar chave API",
   "aiP.remove": "Remover",
   "aiP.save": "Guardar",

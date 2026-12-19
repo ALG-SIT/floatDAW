@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { PartnerChoices } from "./PartnerChoices";
 import { useI18n } from "../i18n";
 import {
@@ -18,14 +18,15 @@ export function PartnerModelPicker({
   ai,
   disabled,
   onSave,
-  onNew,
   onUsage,
+  children,
 }: {
   ai: PartnerAiSettings | undefined;
   disabled: boolean;
   onSave: (ai: PartnerAiSettings) => Promise<boolean>;
-  onNew: () => void;
   onUsage: () => void;
+  /** Extra menu rows shown after the model settings (for example the edit-sound switch). */
+  children?: ReactNode;
 }) {
   const { t } = useI18n();
   const [browse, setBrowse] = useState(false);
@@ -57,7 +58,6 @@ export function PartnerModelPicker({
     <PartnerChoices
       provider={active?.name ?? t("acp.model")}
       disabled={disabled}
-      onNew={onNew}
       onOpen={(open) => {
         setBrowse(open);
         setSaveFailed(false);
@@ -106,6 +106,7 @@ export function PartnerModelPicker({
           {t("chatgptPlan.manage")}
         </button>
       )}
+      {children}
     </PartnerChoices>
   );
 }

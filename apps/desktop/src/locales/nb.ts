@@ -2005,7 +2005,6 @@ export const nb: Record<MessageKey, string> = {
   "aiP.notConnected": "Ikke tilkoblet",
   "aiP.openCompat": "OpenAI-kompatibel",
   "aiP.optionalKey": "API-nøkkel (valgfri)",
-  "aiP.otherNew": "Ny samtale med en annen KI…",
   "aiP.register": "Registrer API-nøkkel",
   "aiP.remove": "Fjern",
   "aiP.save": "Lagre",

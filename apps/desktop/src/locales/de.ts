@@ -1995,7 +1995,6 @@ export const de: Record<MessageKey, string> = {
   "aiP.notConnected": "Nicht verbunden",
   "aiP.openCompat": "OpenAI-kompatibel",
   "aiP.optionalKey": "API-Schlüssel (optional)",
-  "aiP.otherNew": "Neues Gespräch mit anderer KI…",
   "aiP.register": "API-Schlüssel hinterlegen",
   "aiP.remove": "Entfernen",
   "aiP.save": "Speichern",

@@ -2111,7 +2111,6 @@ export const en = {
   "aiP.notConnected": "Not connected",
   "aiP.openCompat": "OpenAI compatible",
   "aiP.optionalKey": "API key (optional)",
-  "aiP.otherNew": "New conversation with another AI…",
   "aiP.register": "Register API key",
   "aiP.remove": "Remove",
   "aiP.save": "Save",

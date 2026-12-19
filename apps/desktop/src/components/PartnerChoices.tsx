@@ -99,7 +99,6 @@ export function PartnerChoices({
   disabled,
   onModel,
   onConfig,
-  onNew,
   onOpen,
   children,
   launch,
@@ -110,7 +109,6 @@ export function PartnerChoices({
   disabled: boolean;
   onModel: (value: string) => void;
   onConfig: (id: string, value: string) => void;
-  onNew?: () => void;
   onOpen?: (open: boolean) => void;
   children?: ReactNode;
   launch?: { current: string; change: (value: string) => void };
@@ -164,15 +162,6 @@ export function PartnerChoices({
   const change = (value: string) => (control ? onConfig(control.id, value) : onModel(value));
   return (
     <>
-      <button
-        type="button"
-        className="partner-plus"
-        disabled={disabled || !onNew}
-        aria-label={t("aiP.newChat")}
-        onClick={onNew}
-      >
-        <Icon name="plus" size={17} />
-      </button>
       <details
         className="acp-config-menu partner-model-picker"
         ref={root}
@@ -309,19 +298,6 @@ export function PartnerChoices({
             </details>
           )}
           {children}
-          {onNew && (
-            <button
-              className="partner-model-option"
-              type="button"
-              disabled={disabled}
-              onClick={() => {
-                if (root.current) root.current.open = false;
-                onNew();
-              }}
-            >
-              {t("aiP.otherNew")}
-            </button>
-          )}
         </div>
       </details>
     </>

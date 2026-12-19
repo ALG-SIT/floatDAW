@@ -2108,7 +2108,6 @@ export const ja: Record<MessageKey, string> = {
   "aiP.notConnected": "未接続",
   "aiP.openCompat": "OpenAI互換",
   "aiP.optionalKey": "APIキー（任意）",
-  "aiP.otherNew": "別のAIで新しい会話…",
   "aiP.register": "APIキーを登録",
   "aiP.remove": "削除",
   "aiP.save": "保存",

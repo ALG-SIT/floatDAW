@@ -2004,7 +2004,6 @@ export const zhHant: Record<MessageKey, string> = {
   "aiP.notConnected": "未連線",
   "aiP.openCompat": "相容 OpenAI",
   "aiP.optionalKey": "API 金鑰（選填）",
-  "aiP.otherNew": "與其他 AI 開始新對話…",
   "aiP.register": "註冊 API 金鑰",
   "aiP.remove": "移除",
   "aiP.save": "儲存",

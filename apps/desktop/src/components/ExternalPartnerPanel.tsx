@@ -13,7 +13,7 @@ import { PartnerComposer } from "./PartnerComposer";
 import { PartnerMessageFrame } from "./PartnerMessageFrame";
 import { PartnerResponse } from "./PartnerResponse";
 import type { ActivityEntry, PartnerActivity } from "../partnerActivity";
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 import type { MessageKey } from "../locales/en";
 import "../acp.css";
 const request = <T,>(value: object): Promise<T> => invoke<T>("acp_request", { request: value });
@@ -84,7 +84,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
   return { requestId: "acp", entries: timeline, stage: "finished" };
 }
 
-export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange, onConnectionChange, newSessionRequest = 0, onNewConversation }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void; onConnectionChange?: (agent: AcpAgent, ready: boolean) => void; newSessionRequest?: number; onNewConversation?: () => void }) {
+export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange, onConnectionChange, newSessionRequest = 0, menuExtra }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void; onConnectionChange?: (agent: AcpAgent, ready: boolean) => void; newSessionRequest?: number; menuExtra?: ReactNode }) {
   const { t } = useI18n();
   const [session, setSession] = useState<AcpSession | null>(null);
   const [sessionId, setSessionId] = useState("");
@@ -396,8 +396,8 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       </div>}
       {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">
-        <PartnerChoices provider={label} model={view.model} configs={view.configs} disabled={!ready || busy} onModel={setModel} onConfig={setConfig} onNew={onNewConversation}
-          launch={agent === "opencode" ? {current:connectOptions(agent).opencode_permission ?? "default", change:value=>reconnect(value)} : undefined}/>
+        <PartnerChoices provider={label} model={view.model} configs={view.configs} disabled={!ready || busy} onModel={setModel} onConfig={setConfig}
+          launch={agent === "opencode" ? {current:connectOptions(agent).opencode_permission ?? "default", change:value=>reconnect(value)} : undefined}>{menuExtra}</PartnerChoices>
         {busy && session ? <button className="acp-send" type="button" aria-label={t("acp.stop")} title={t("acp.stop")} onClick={() => { stopping.current = true; void request({ action: "cancel", connection: session.connection }).catch(e => { stopping.current = false; setError(String(e)); }); }}><Icon name="stop" /></button>
           : <button className="acp-send" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={!ready || !prompt.trim()}><Icon name="send" /></button>}
       </div>

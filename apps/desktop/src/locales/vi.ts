@@ -2004,7 +2004,6 @@ export const vi: Record<MessageKey, string> = {
   "aiP.notConnected": "Chưa kết nối",
   "aiP.openCompat": "Tương thích OpenAI",
   "aiP.optionalKey": "Khóa API (tùy chọn)",
-  "aiP.otherNew": "Trò chuyện mới với AI khác…",
   "aiP.register": "Đăng ký khóa API",
   "aiP.remove": "Xóa",
   "aiP.save": "Lưu",
