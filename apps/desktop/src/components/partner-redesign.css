@@ -18,10 +18,6 @@
 .partner-model-reasoning { display: flex; align-items: center; gap: 6px; padding-inline: 6px; color: var(--text-secondary); font-size: var(--font-xs); }
 .partner-panel .partner-model-settings { justify-content: start; color: var(--text-secondary); }
 .partner-model-popover [role="alert"] { color: var(--danger); }
-.partner-changes-head, .partner-changes-list li { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
-.partner-changes-list { margin: 4px 0 0; padding: 0; list-style: none; }
-.partner-changes-list li { padding-block: 4px; border-block-start: 1px solid var(--line-soft); }
-.partner-changes-list li > span:last-child:not(:only-child) { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .acp-composer-toolbar .partner-plus { min-height:28px;display:grid;place-items:center;width:28px;height:28px;padding:0;background:transparent;color:var(--text-secondary);border:1px solid var(--line);border-radius:50% }
 .partner-panel .acp-config-menu > .partner-model-trigger { width:fit-content;max-width:100%;box-sizing:border-box;white-space:nowrap;gap:5px;background:var(--surface-2);border-radius:99px;font-size:12px }
 .partner-model-trigger svg,.partner-model-option svg { flex:none }

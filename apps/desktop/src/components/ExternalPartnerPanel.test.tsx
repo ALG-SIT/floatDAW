@@ -150,7 +150,7 @@ it("exposes live ACP model controls to the Settings controller", async () => {
   expect(controllerRef.current?.model?.current).toBe("b");
 });
 
-it("renders streamed tool work as a connected timeline with expandable status", async () => {
+it("lists no finished tool work and never shows the tool name", async () => {
   mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
     if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
     if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "update", update: { sessionUpdate: "tool_call", toolCallId: "read", title: "get_project_overview", status: "completed" } }] });
@@ -159,12 +159,11 @@ it("renders streamed tool work as a connected timeline with expandable status", 
   await mount();
 
   await act(async () => button("Claude Agentに接続").click());
-  expect(container.querySelectorAll(".partner-activity-list > li")).toHaveLength(1);
-  expect(container.querySelector(".partner-activity")?.textContent).not.toContain("get_project_overview");
-  expect(container.querySelector(".partner-activity details")?.hasAttribute("open")).toBe(false);
+  expect(container.querySelector(".partner-activity")).toBeNull();
+  expect(container.textContent).not.toContain("get_project_overview");
 });
 
-it("shows the musical target, input and observed result without opening technical details", async () => {
+it("leaves no rows, counts or measured values behind for finished edits and measurements", async () => {
   mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
     if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
     if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "float_tool", id: "write", method: "create_midi_part", status: "completed", input: { name: "Drums", instrument: "Float Drums", bars: "1-4" }, outcome: { track_count: 2, note_count: 48, base_revision: 1, revision: 2 } }, { type: "float_tool", id: "measure", method: "analyze_audio", status: "completed", input: { track: "Bass" }, outcome: { frames: 384000, sample_rate: 48000, true_peak_dbtp: -11.06, integrated_lufs: -23.87, truncated: true } }] });
@@ -173,14 +172,8 @@ it("shows the musical target, input and observed result without opening technica
   await mount();
 
   await act(async () => button("Claude Agentに接続").click());
-  const timeline = container.querySelector(".partner-activity");
-  expect(timeline?.querySelector("summary")?.textContent).toContain("Drums");
-  expect(timeline?.querySelector(".partner-activity-detail")?.textContent).toContain("Float Drums · 1-4小節");
-  expect(timeline?.textContent).toContain("2トラック · 48音符");
-  expect(timeline?.querySelector("details")?.open).toBe(false);
-  expect(timeline?.textContent).toContain("8.00 s · -11.06 dBTP · -23.87 LUFS");
-  expect(timeline?.textContent).toContain("音声の測定 · Bass");
-  expect(timeline?.textContent).toContain("範囲");
+  expect(container.querySelector(".partner-activity")).toBeNull();
+  expect(container.textContent).not.toMatch(/Float Drums|48音符|dBTP|LUFS/);
 });
 
 it("offers live ACP slash commands, plans and non-model settings", async () => {
@@ -396,68 +389,6 @@ it("displays safe generic error for unknown failures without asserting login pro
   expect(container.textContent).not.toContain("ログインが必要です");
 });
 
-it("renders measurement revision scope fidelity and clipping instead of unlabeled peak alone", async () => {
-  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
-    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
-    if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "float_tool", id: "scope", method: "analyze_audio", status: "completed", input: {}, outcome: {
-      render_scope: "isolated_clip", measurement_revision: 17, observed_revision: 19, range: { start_sample: 48000, end_sample: 144000 }, project_end_sample: 240000,
-      fidelity: { status: "degraded" }, clipping_interval_count: 2, full_project_analysis: false, true_peak_dbtp: 6.3
-    } }] });
-    return Promise.resolve({});
-  });
-  await mount();
-
-  await act(async () => button("Claude Agent\u306b\u63a5\u7d9a").click());
-  expect(container.textContent).toContain("scope isolated clip");
-  expect(container.textContent).toContain("measurement r17");
-  expect(container.textContent).toContain("observed r19");
-  expect(container.textContent).not.toContain("measurement r19");
-  expect(container.textContent).toContain("range 48000\u2013144000 samples");
-  expect(container.textContent).toContain("fidelity degraded");
-  expect(container.textContent).toContain("clipping 2");
-  expect(container.textContent).toContain("partial project");
-  expect(container.textContent).not.toContain("persisted record");
-  expect(container.textContent).not.toContain("not reverified");
-});
-
-it.each([
-  { method: "get_analysis_job_status", recovered: true, source: "persisted_record" },
-  { method: "get_analysis_job_status", recovered: false, source: "worker_output" },
-  { method: "start_analysis_job", recovered: true, source: "persisted_record" },
-  { method: "start_analysis_job", recovered: false, source: "worker_output" },
-])("renders analysis provenance through poll for $method recovered=$recovered", async ({ method, recovered, source }) => {
-  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
-    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
-    if (request.action === "poll") return Promise.resolve({ connected: true, events: [{
-      type: "float_tool", id: "analysis", method, status: "completed", input: { job_id: "PRIVATE_JOB" }, outcome: {
-        recovered, result_source: source, ...(recovered ? { result_verification: "not_reverified" } : {}),
-        measurement_revision: 17, observed_revision: 19, render_scope: "project_mix",
-        range: { start_sample: 0, end_sample: 144000 }, fidelity: { status: "full" }, clipping_interval_count: 0,
-        true_peak_dbtp: -1.5, job_id: "PRIVATE_JOB", path: "/PRIVATE_PATH",
-      },
-    }] });
-    return Promise.resolve({});
-  });
-  await mount();
-
-  await act(async () => button("Claude Agentに接続").click());
-  const timeline = container.querySelector(".partner-activity");
-  if (recovered) expect(timeline?.textContent).toContain("persisted record · not reverified");
-  else {
-    expect(timeline?.textContent).not.toContain("persisted record");
-    expect(timeline?.textContent).not.toContain("not reverified");
-  }
-  expect(timeline?.querySelector("summary")?.textContent).toContain("ミックス");
-  expect(timeline?.textContent).toContain("measurement r17 · observed r19");
-  expect(timeline?.textContent).not.toContain("measurement r19");
-  expect(timeline?.textContent).toContain("scope project mix");
-  expect(timeline?.textContent).toContain("range 0–144000 samples");
-  expect(timeline?.textContent).toContain("fidelity full · clipping 0");
-  expect(timeline?.textContent).toContain("-1.50 dBTP");
-  expect(timeline?.textContent).not.toContain("PRIVATE");
-});
-
-
 const lifecycleCases = [
   { lifecycle: "pending", style: "running", label: "ミックス解析の状態を確認中" },
   { lifecycle: "running", style: "running", label: "ミックスを測定中" },
@@ -471,7 +402,7 @@ it.each(["start_analysis_job", "get_analysis_job_status"].flatMap(method => [
     label: method === "start_analysis_job" ? "ミックス解析ジョブを受理しました" : "ミックスを測定しました" })),
   { method, recovered: false, lifecycle: "completed", style: method === "start_analysis_job" ? "ok" : "running", measured: false,
     label: method === "start_analysis_job" ? "ミックス解析ジョブを受理しました" : "ミックス解析の状態を確認中", noResult: true },
-]))("poll renders $method lifecycle=$lifecycle recovered=$recovered noResult=$noResult", async ({ method, lifecycle, recovered, style, label, measured, ...options }) => {
+]))("poll renders $method lifecycle=$lifecycle recovered=$recovered noResult=$noResult", async ({ method, lifecycle, recovered, style, label, ...options }) => {
   mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
     if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
     if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "float_tool", id: "job", method, status: "completed", outcome: {
@@ -484,35 +415,20 @@ it.each(["start_analysis_job", "get_analysis_job_status"].flatMap(method => [
   await mount();
 
   await act(async () => button("Claude Agentに接続").click());
-  const step = container.querySelector(".partner-activity-step");
-  expect(step?.getAttribute("data-status")).toBe(style);
-  expect(step?.querySelector("summary")?.textContent).toContain(label);
-  expect(step?.querySelector("summary")?.textContent?.includes("ミックスを測定しました")).toBe(measured);
-  if (recovered) expect(step?.textContent).toContain("persisted record · not reverified");
-  if (measured) expect(step?.textContent).toContain("measurement r17 · observed r19");
-  expect(step?.textContent).not.toContain("SECRET");
+  // Only work still in motion is named, as one line; finished or failed jobs leave nothing behind.
+  const live = container.querySelectorAll(".partner-activity-live");
+  if (style === "running") {
+    expect(live).toHaveLength(1);
+    expect(live[0].textContent).toBe(`${label}…`);
+  } else {
+    expect(live).toHaveLength(0);
+    expect(container.querySelector(".partner-activity")).toBeNull();
+  }
+  expect(container.textContent).not.toContain("ミックスを測定しました");
+  expect(container.textContent).not.toMatch(/SECRET|persisted record|measurement r17/);
 });
 
 
-it.each([
-  { method: "analyze_audio", label: "音声の測定" },
-  { method: "analyze_project", label: "ミックスを測定しました" },
-])("preserves synchronous $method completion through poll", async ({ method, label }) => {
-  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
-    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession });
-    if (request.action === "poll") return Promise.resolve({ connected: true, events: [{ type: "float_tool", id: "sync", method, status: "completed",
-      outcome: { status: "failed", measurement_revision: 17, observed_revision: 19, true_peak_dbtp: -1.5 } }] });
-    return Promise.resolve({});
-  });
-  await mount();
-
-  await act(async () => button("Claude Agentに接続").click());
-  const step = container.querySelector(".partner-activity-step");
-  expect(step?.getAttribute("data-status")).toBe("ok");
-  expect(step?.querySelector("summary")?.textContent).toContain(label);
-  expect(step?.textContent).toContain("measurement r17 · observed r19");
-  expect(step?.textContent).toContain("-1.50 dBTP");
-});
 it("restarts OpenCode to apply a launch policy without changing build/plan", async () => {
   let count = 0;
   mockInvoke.mockImplementation(async (_, { request }) => {

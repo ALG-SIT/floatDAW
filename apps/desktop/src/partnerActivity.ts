@@ -1,8 +1,8 @@
 /**
  * Live activity timeline of one Partner run.
  *
- * `float://ai-progress` events are folded into an ordered list of entries. Completed work is
- * appended to, never replaced, so the user can see what the Partner already did while it moves on.
+ * `float://ai-progress` events are folded into an ordered list of entries. The panel shows only
+ * the reply text and the entry still in motion; finished work is kept here but never listed.
  */
 
 export type ActivityStatus = "running" | "ok" | "failed";
@@ -136,13 +136,4 @@ export function finalizeActivity(state: PartnerActivity | undefined): PartnerAct
     return entry;
   });
   return { ...state, entries };
-}
-
-/** The entry whose start or end should be announced to screen readers (never streamed text). */
-export function latestAnnouncement(entries: ActivityEntry[]): { id: string; entry: Extract<ActivityEntry, { kind: "step" | "phase" }> } | null {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (entry.kind === "step" || entry.kind === "phase") return { id: `${entry.id}:${entry.status}`, entry };
-  }
-  return null;
 }

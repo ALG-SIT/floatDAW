@@ -278,10 +278,8 @@ import type {
 } from "./types";
 import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, barPositionToTick, nearestBarTick, tickToBarPosition, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
-import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
-import { partnerRun } from "./partnerArtifacts";
 import { HistoryList, type HistoryMovePlan } from "./components/HistoryList";
 import { SaveStatus, isSongSavedPluginDeferred } from "./components/SaveStatus";
 
@@ -445,34 +443,6 @@ function planStepLabel(step: AiPlanStep, t: (key: MessageKey) => string): string
     set_effect_param: "partner.actionSetEffect",
   };
   return keys[step.action_id] ? t(keys[step.action_id]) : step.label;
-}
-
-function LivePartnerPlan({ plan, t }: {
-  plan: AiProgressPlanStep[];
-  t: (key: MessageKey, params?: Record<string, string | number>) => string;
-}) {
-  const complete = plan.filter((step) => step.status === "done").length;
-  const statusKeys: Record<AiProgressPlanStep["status"], MessageKey> = {
-    pending: "partner.planPending",
-    in_progress: "partner.planCurrent",
-    done: "partner.planDone",
-    blocked: "partner.planBlocked",
-  };
-  return <div className="partner-live-plan" role="group" aria-label={t("partner.planProgress", { complete, total: plan.length })}>
-    <div className="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
-    <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
-      <span className="partner-plan-mark" aria-hidden="true"><Icon name={step.status === "done" ? "check" : "circle"} size={12} /></span>
-      <span>{step.text}</span>
-      <small>{t(statusKeys[step.status])}</small>
-    </li>)}</ol>
-  </div>;
-}
-
-function PartnerDecisionSummary({ summary, t }: {
-  summary: string;
-  t: (key: MessageKey) => string;
-}) {
-  return <p className="partner-decision-summary"><strong>{t("partner.decisionSummary")}</strong><span>{summary}</span></p>;
 }
 
 function compatibleInput(track: TrackDetail, source: string | null | undefined): string | null {
@@ -1384,19 +1354,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setFocusPartnerTarget(null);
     });
   }, [focusPartnerTarget, ui.drafts]);
-  const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
   const [productionRefreshToken, setProductionRefreshToken] = useState(0);
-  useEffect(() => {
-    if (!aiGenerating) {
-      setAiElapsedSeconds(0);
-      return;
-    }
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      setAiElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [aiGenerating]);
   const [aiError, setAiError] = useState<string | null>(null);
   const [lastPrompt, setLastPrompt] = useState("");
   const aiRequestGateRef = useRef(new AiRequestGate());
@@ -3863,11 +3821,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
   }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
-  const undoPartnerChanges = (group: string) => void run(async () => {
-    const current = await invoke<DesktopState>("query_state");
-    if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
-    await invokeHistoryMove("undo", current.revision);
-  });
   const openPartnerSettings = (provider?: SetupTarget) => void openSettings("ai", provider);
   const savePartnerModel = async (ai: PartnerAiSettings) => {
     const latest = appSettingsRef.current;
@@ -5129,33 +5082,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                         <>
                           <span className="acp-avatar" aria-label={t("partner.rolePartner")}><Icon name="audio" size={18} /></span>
                           <div>
-                            {msg.streaming && !msg.content && !msg.activity?.entries.length ? (
-                              <div className="ai-magic-wait">
-                                <div className="ai-magic-wave" aria-hidden="true">
-                                  <span /><span /><span /><span /><span /><span /><span />
-                                </div>
-                                <div className="ai-magic-copy">
-                                  <strong role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}</strong>
-                                  <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
-                                </div>
-                                {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
-                                {aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                                <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
-                              </div>
-                            ) : (
-                              <>
-                                {msg.streaming && <div className="partner-progress">
-                                  <span className="partner-progress-dot" aria-hidden="true" />
-                                  <span>{t("partner.activityHeader")}</span>
-                                  <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
-                                  <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
-                                </div>}
-                                {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
-                                {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                                {!msg.streaming && msg.plan?.length ? <LivePartnerPlan plan={msg.plan} t={t} /> : null}
-                                <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
-                              </>
-                            )}
+                            <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
                             {msg.draftId && (() => {
                               const draft = ui.drafts.find((item) => item.draft_id === msg.draftId);
                               if (!draft) return null;
@@ -5174,10 +5101,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                                 </button>
                               </div>
                             )}
-                            {(() => {
-                              const run = partnerRun(msg.planArtifacts);
-                              return run ? <PartnerRunSummary run={run} history={ui.project?.history ?? []} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
-                            })()}
                           </div>
                         </>
                       )}
