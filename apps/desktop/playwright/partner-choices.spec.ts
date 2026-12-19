@@ -45,7 +45,7 @@ for (const width of [330, 430]) {
     const panel = page.locator(".partner-panel");
     await page.locator(".acp-onboarding button").click();
     await expect(panel.locator(".acp-permission")).toContainText("ls -la");
-    const pill = panel.locator(".partner-model-trigger");
+    const pill = panel.getByRole("button", { name: "モデルを切り替え", exact: true });
     for (const theme of ["light", "dark"]) {
       await page.evaluate((theme) => (document.documentElement.dataset.theme = theme), theme);
       const capture = async (state: string) =>

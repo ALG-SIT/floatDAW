@@ -205,7 +205,7 @@ export function PartnerChoices({
           if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
         }}
       >
-        <summary className="partner-model-trigger" aria-label={t("partF.switch")} title={current}>
+        <summary role="button" className="partner-model-trigger" aria-label={t("partF.switch")} title={current}>
           <Mark provider={provider} />
           <span>{current}</span>
           {effort && index >= 0 && <small>{levelName(effort.options[index])}</small>}
@@ -255,6 +255,7 @@ export function PartnerChoices({
               <input
                 type="range"
                 aria-label={control?.name || (ja ? "推論の強さ" : "Reasoning effort")}
+                aria-valuetext={index >= 0 ? levelName(effort.options[index]) : undefined}
                 min={0}
                 max={effort.options.length - 1}
                 step={1}

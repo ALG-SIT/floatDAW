@@ -760,9 +760,16 @@ test("switches model from the composer without clearing the dialogue or sending 
   await expect(page.getByText("Using qwen3:30b")).toBeVisible();
   const trigger = composer.getByRole("button", { name: "Switch model" });
   await trigger.click();
-  await expect(composer.getByRole("checkbox", { name: /Let the Partner think/ })).toBeVisible();
+  const thinking = composer.getByRole("slider", { name: /Let the Partner think/ });
+  await expect(thinking).toBeVisible();
+  await thinking.press("Home");
+  await expect(thinking).toHaveValue("0");
+  await thinking.press("End");
+  await expect(thinking).toHaveValue("1");
+  await expect(thinking).toHaveAttribute("aria-valuetext", "on");
   await composer.getByRole("button", { name: "qwen3:8b", exact: true }).click();
   await expect(trigger).toContainText("qwen3:8b");
+  await expect(thinking).toHaveAttribute("aria-valuetext", "on");
   await expect(page.getByText("Using qwen3:30b")).toBeVisible();
   await input.fill("Second question");
   const sent = page.evaluate(() => {

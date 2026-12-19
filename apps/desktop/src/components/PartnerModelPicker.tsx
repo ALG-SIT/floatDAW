@@ -74,7 +74,7 @@ export function PartnerModelPicker({
               {
                 id: "effort",
                 category: "thought_level",
-                name: "Reasoning effort",
+                name: t("aiSettings.partnerReasoningTitle"),
                 current: ai?.partner_reasoning
                   ? levels.includes("on")
                     ? "on"
