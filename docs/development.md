@@ -24,8 +24,8 @@ sudo apt-get install -y \
 ## セットアップと起動
 
 ```bash
-git clone https://github.com/ALG-SIT/floatAIDAW.git
-cd floatAIDAW
+git clone https://github.com/ALG-SIT/floatDAW.git
+cd floatDAW
 rustup component add clippy rustfmt
 python3 -m venv training_venv
 training_venv/bin/pip install -r training/requirements.txt
@@ -49,7 +49,7 @@ macOSでプラグインを使う開発GUIは、`apps/desktop`から次のコマ�
 bun run gui:launch --project /absolute/project.floatproj --non-interactive
 ```
 
-`float-desktop`を直接GUI起動すると、親アプリの識別子を引き継いでDockに同じアイコンが増える場合がある。起動条件は[GUIプラグイン監査](reports/2026-10-01-gui-plugin-performance-ux.md)を参照する。
+`float-desktop`を直接GUI起動すると、親アプリの識別子を引き継いでDockに同じアイコンが増える場合がある。
 
 フロントエンドをブラウザで起動する場合は、`apps/desktop`で`bun run dev`を実行する。Tauri IPCを使う機能の検証にはデスクトップまたは実バックエンドに接続した`floatui`を使う。
 

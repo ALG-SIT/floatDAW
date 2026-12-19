@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8">
 <style>
-/* chat-diagrams kit — Hermes Desktop の ::preview 用。make_preview.py が <style> に埋め込む。
+/* chat-diagrams kit — プレビュー用の共通スタイル。
    色はフレームが注入するテーマ変数を使い、フレーム外の確認用に代替値を付ける。 */
 .dg{--fg:var(--foreground,#e8e8ea);--mu:var(--muted-foreground,#9a9aa3);--ac:var(--accent,#7c8cff);
   --bd:var(--border,#3a3a44);--cd:var(--card,#1d1d24);
@@ -216,12 +216,12 @@
 .dg-step .n{min-width:42px;text-align:center;font-variant-numeric:tabular-nums}
 .dg-sumrow{display:flex;justify-content:space-between;font-size:13.5px;padding:3px 0}
 .dg-total{font-size:clamp(28px,9cqi,36px);font-weight:800;font-variant-numeric:tabular-nums;line-height:1.15}
-/* 続きを頼むボタン（data-hermes-send。押すと nox に送る） */
+/* 続きを頼むボタン */
 .dg-ask{display:flex;flex-wrap:wrap;gap:6px}
 .dg-ask button{border:1px solid var(--bd);background:transparent;color:var(--fg);font:inherit;font-size:12.5px;padding:5px 12px;border-radius:999px;cursor:pointer}
 .dg-ask button:hover{border-color:var(--ac)}
 .dg-ask button.sent{opacity:.55}
-.dg a,.dg button,.dg [data-check],.dg [data-hermes-send]{cursor:pointer}
+.dg a,.dg button,.dg [data-check],.dg [data-send]{cursor:pointer}
 /* ================= 比較の部品（見出しごとに1つ置く） ================= */
 /* 系列の色：1つ目 .s1（青）、2つ目 .s2（緑）、3つ目 .s3（橙）。凡例は .dg-legend */
 .dg-legend{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px 12px;font-size:12px;color:var(--mu)}

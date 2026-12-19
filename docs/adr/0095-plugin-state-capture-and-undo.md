@@ -78,7 +78,7 @@ AU/VST sandbox取得中もproject query/editは進むが、同一sandbox control
 
 Core回帰はfader Undo、既存redo tail、exact preset boundary、same-reference preset command、permission rejection、snapshot immutabilityを検査する。Engine testはprocessor identity、instance単位failure、durable capture audit、backend不在時degradeを確認する。barrier-based capture testはquery/edit liveness、最新arrangementを使うSave/Autosave coalesce、stale edit/Undo拒否、panic、transport排他、bounded shutdown responderを確認する。
 
-native GUIの再現/再確認は`docs/reports/2026-10-02-gui-production-audit.md`に記録する。warm-open testは遅延edit拒否、final-save/seal順序、pending capture拒否、cancel/failure後thaw、native open in-flight順序、atomic transport admissionを確認する。VST3 callback contract probeはgesture境界を検査する。sandbox callback burstとanimated callbackの回復はgeneration-fenced capture token、override clearのatomicity、protected/vendor sequence分離を含めて検証する。Windows real-input経路の検証はSDK callbackとhost input dispatch scopeの対応を対象とし、SDK外変更をparameter Undoで捕捉できるとは主張しない。
+native GUIの再現/再確認は内部の検証で行った。warm-open testは遅延edit拒否、final-save/seal順序、pending capture拒否、cancel/failure後thaw、native open in-flight順序、atomic transport admissionを確認する。VST3 callback contract probeはgesture境界を検査する。sandbox callback burstとanimated callbackの回復はgeneration-fenced capture token、override clearのatomicity、protected/vendor sequence分離を含めて検証する。Windows real-input経路の検証はSDK callbackとhost input dispatch scopeの対応を対象とし、SDK外変更をparameter Undoで捕捉できるとは主張しない。
 
 ## 追記: 読み込んだ状態を取り込みで戻さない（2026-10-12）
 

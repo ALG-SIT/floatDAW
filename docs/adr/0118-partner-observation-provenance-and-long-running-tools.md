@@ -42,4 +42,4 @@ Backend活動投影、TypeScript allowlist、React表示で、測定revisionと�
 - project永続schema、CommandBusの編集経路、権限・明示承認、RT処理は変更しない。
 - Ozoneの実機確認、切断後のdurable結果復旧、最終WAVとproject revisionの厳密な対応づけは別途必要。
 
-検証条件・実測値は[開発報告](../reports/2026-10-23-partner-history-reliability-fixes.md)を参照。
+検証条件・実測値は内部の検証による。

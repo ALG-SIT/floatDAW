@@ -156,13 +156,13 @@ pub(crate) fn keychain_store() -> &'static dyn SecretStore {
     #[cfg(target_os = "macos")]
     static STORE: LazyLock<CredentialCache<KeychainSecretStore>> = LazyLock::new(|| {
         CredentialCache::new(
-            KeychainSecretStore::new("floatAIDAW"),
+            KeychainSecretStore::new("Float DAW"),
             crate::headless::default_config_dir(),
         )
     });
     #[cfg(not(target_os = "macos"))]
     static STORE: LazyLock<KeychainSecretStore> =
-        LazyLock::new(|| KeychainSecretStore::new("floatAIDAW"));
+        LazyLock::new(|| KeychainSecretStore::new("Float DAW"));
     &*STORE
 }
 

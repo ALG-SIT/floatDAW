@@ -34,8 +34,21 @@ def _find_bash():
 class LocalPlatformChecksTests(unittest.TestCase):
     def dry_run(self, *args):
         script_arg = SCRIPT.relative_to(ROOT).as_posix()
-        return subprocess.run([_find_bash(), script_arg, "--dry-run", *args], cwd=ROOT,
+        env = dict(os.environ, FLOAT_WINDOWS_HOST="windows-host",
+                   FLOAT_WINDOWS_REPO=r"C:\\work\\floatdaw",
+                   FLOAT_WINDOWS_WORKTREE=r"C:\\work\\floatdaw-platform-check")
+        return subprocess.run([_find_bash(), script_arg, "--dry-run", *args], cwd=ROOT, env=env,
                               capture_output=True, text=True, timeout=30, check=True).stdout
+
+    def test_windows_requires_explicit_host_and_paths(self):
+        script_arg = SCRIPT.relative_to(ROOT).as_posix()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLOAT_WINDOWS_")}
+        result = subprocess.run([_find_bash(), script_arg, "--windows-only", "--dry-run"], cwd=ROOT,
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        for name in ("FLOAT_WINDOWS_HOST", "FLOAT_WINDOWS_REPO", "FLOAT_WINDOWS_WORKTREE"):
+            with self.subTest(name=name):
+                self.assertIn(name, result.stderr)
 
     def test_windows_executes_export_manifest_and_native_regressions(self):
         out = self.dry_run("--windows-only", "--ref", "HEAD")

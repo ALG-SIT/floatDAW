@@ -2142,7 +2142,7 @@ mod tests {
             "id": 42,
             "error": {
                 "code": -32603,
-                "message": "secret token /Users/maluyuu/.secret",
+                "message": "secret token /Users/someone/.secret",
                 "data": {
                     "status": 429,
                     "error": {
@@ -2158,7 +2158,7 @@ mod tests {
         assert!(err_msg.contains("Agent usage limit reached"));
         assert!(err_msg.contains("1729684800"));
         assert!(!err_msg.contains("secret"));
-        assert!(!err_msg.contains("/Users/maluyuu"));
+        assert!(!err_msg.contains("/Users/someone"));
         assert!(!err_msg.to_lowercase().contains("login"));
     }
 

@@ -8,7 +8,7 @@ ADR-0108は、新規作成時にmacOSだけpackage ディレクトリを使う�
 
 従来の`.floatproj`はフォルダ形式のプロジェクトだった。macOSではdocument package（`com.apple.package`）としてFinder上で一つの書類に見える。一方、Windows ExplorerやLinuxのファイル管理画面では通常のフォルダとして見える。そのため、一つのファイルとして移動・コピー・ダブルクリックできず、ファイル関連付けもフォルダには適用できない。
 
-[Task 0076](../archive/0076_floatproj_document_package.md)は、プロジェクトをZIP/SQLiteなどの巨大な単一ファイルへ直列化しないことを対象外とし、持ち運べる単一ファイル形式を将来課題にしていた。このADRではWindows/Linux向けにその判断を改めた。
+過去のタスク0076は、プロジェクトをZIP/SQLiteなどの巨大な単一ファイルへ直列化しないことを対象外とし、持ち運べる単一ファイル形式を将来課題にしていた。このADRではWindows/Linux向けにその判断を改めた。
 
 ## 決定
 
