@@ -69,10 +69,3 @@ Transport、Add、track header、timeline、inspector、device chain、mixer、A
 6. 空のプロジェクトから録音、import、loopで最初の音を作れる。
 7. 簡略表示と詳細表示から同じeffect stateを往復して編集できる。
 8. Core、tools、desktopのRustテスト、TypeScriptテスト、型検査、production buildが成功する。
-
-## 検証資料
-
-- [Song Mapの画面と操作](../reports/2026-09-13-song-map-interface.md)
-- [画面比較](../reports/2026-09-13-song-map-visual-qa.md)
-- [テーマとKnob](../reports/2026-09-13-theme-and-knob-audit.md)
-- [ライブラリ・ドック・トランスポート](../reports/2026-10-03-workspace-ux.md)

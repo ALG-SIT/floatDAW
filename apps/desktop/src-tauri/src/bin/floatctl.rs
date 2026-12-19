@@ -2,7 +2,7 @@
 //!
 //! Every Tauri command is callable by name with one JSON object of parameters; a few
 //! convenience subcommands cover the common agent loop (launch → edit → play → capture →
-//! analyze → shutdown). See `docs/tasks/0081_automation_rpc.md`.
+//! analyze → shutdown). See `docs/ai/agent_verification_guide.md`.
 
 #[cfg(unix)]
 use std::io::Write;

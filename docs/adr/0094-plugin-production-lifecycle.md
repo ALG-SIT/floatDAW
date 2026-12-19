@@ -42,7 +42,7 @@ AU host callbackとsandbox ring payloadは、processing pathでlockやallocation
 
 ## 検証
 
-証拠と未確認事項は`docs/reports/2026-10-01-plugin-song-production-issues.md`に記録する。Native windowの動作、インストール済みKontaktのaudio、child cleanup、wall-clockとtransportの一致は、compileやunit testとは別に確認する。
+証拠と未確認事項は内部の検証記録に残した。Native windowの動作、インストール済みKontaktのaudio、child cleanup、wall-clockとtransportの一致は、compileやunit testとは別に確認する。
 
 ## Output ringの有効性を検証する
 
@@ -90,7 +90,7 @@ macOS開発GUI起動にも独立したmain/helper bundleが必要である。Loc
 
 Scanの報告deadlineはAU/CLAP discoveryをcancelしない。単一scan workerを維持し、timeout時は待機または再開の方法を説明する。Scan IDだけを変えてslotを回収すると無制限のabandoned threadが生じるため行わない。
 
-Validation: `docs/reports/2026-10-01-gui-plugin-performance-ux.md`。
+Validation: 内部の検証による。
 
 ## Commit済みforeign processorの再利用（2026-10-02）
 
@@ -112,7 +112,7 @@ Sandbox healthの`IntentionallyClosed`はshutdown中の終端状態とする。�
 
 Windowを保持することで再現したclose時teardown経路を避けるが、hidden時もvendor editorのmemoryを保持する。Installed Vitalのresource sampleでは、hidden状態のhelper RSSは407,344 KiB、open前は201,632 KiBであり、差は205,712 KiB（約201 MiB、10進で211 MB）だった。別々の10秒idle sampleではhelper CPU timeはhidden 0.49 s、未open 0.40 s、visible時2.95 sだった。これはCPU timeとRSSの測定であり、GPU計測ではなく、他pluginのmemory影響も示さない。
 
-DelayなしでInstalled Vitalをopen/closeするstress testは30 cycleを2回通過した。Fresh childを使った即時close/shutdownも3回正常終了した。成功runのraw consoleと`ps` logは保存されていない。計測値は`docs/reports/2026-10-02-gui-production-audit.md`に記録されており、このADRで独立に再現した結果として扱わない。約490 msに集中する周期的close latencyは原因不明のままである。新しいbundled GUIでの検証が必要である。
+DelayなしでInstalled Vitalをopen/closeするstress testは30 cycleを2回通過した。Fresh childを使った即時close/shutdownも3回正常終了した。成功runのraw consoleと`ps` logは保存されていない。計測値は内部の検証記録によるもので、このADRで独立に再現した結果として扱わない。約490 msに集中する周期的close latencyは原因不明のままである。新しいbundled GUIでの検証が必要である。
 
 参考: Steinbergの[`IPlugView::removed()`契約](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugview.h#L1016-L1020)と、JUCEの[`setFrame`/`removed`/`setFrame(nullptr)`順序](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp#L1856-L1918)。
 

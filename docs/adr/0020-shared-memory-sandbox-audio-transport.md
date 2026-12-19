@@ -39,4 +39,4 @@ Task 0016で確認したのは、process内の決定的sandbox-gain ブリッジ
 
 明示的なstate load/resetが回復に割り込んだ場合は古いイベントの再生を打ち切り、既に配送した音とsustainの解放を次の新しい音より先に積む。retire済みのparameter変更を新しいstateへ再適用しない。共有メモリのlayout、Command、保存schemaは変更せず、新しいunsafe、RTの割り当て、ロック、I/Oも追加しない。
 
-WindowsのMassive Xで停止後の持続音を修正前に再現し、同じプロジェクトの同じ停止位置で修正後のrelease減衰を数値確認した。条件と検証限界は[検証報告](../reports/2026-10-29-transport-hub-track-controls.md)を参照。
+WindowsのMassive Xで停止後の持続音を修正前に再現し、同じプロジェクトの同じ停止位置で修正後のrelease減衰を数値確認した。条件と検証限界は内部の検証記録による。

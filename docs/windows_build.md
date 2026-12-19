@@ -234,14 +234,11 @@ Windowsのプラグイン、梱包、音声backend、自動化を次の条件で
 
 2026-10-02、Windows 11 Home でソースからの debug ビルド、ネイティブ WebView2、
 トラック追加、Undo/Redo、保存・再読み込み、48 kHz WASAPI 出力を実機確認した。
-NullBackend の `agent_accept.sh` も成功した。詳細は
-[初回検証](reports/2026-10-02-windows-local-verification.md) と
-[Windows 修正・再検証](reports/2026-10-02-windows-verification-fixes.md) を参照。
+NullBackend の `agent_accept.sh` も成功した。詳細な記録は内部の検証による。
 
 同日、release製品ビルドとNSIS/MSIの生成も成功し、開発サーバーなしで同梱UIの
 起動・トラック追加・保存・書き出し画面を確認した。
-[成果物と製品起動の検証記録](reports/2026-10-02-windows-production-build.md)を参照。
 
 インストール・アンインストール、ASIO、長時間性能は今回未確認。外部 VST3 の実機検証は
-[Windows VST3 実制作検証](reports/2026-10-02-windows-vst3-production.md) を参照。
+内部の検証で行った。
 GitHub Actions の実行状況は今回のローカル検証では確認していない。

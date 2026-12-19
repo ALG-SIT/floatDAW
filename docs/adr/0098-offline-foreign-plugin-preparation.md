@@ -47,4 +47,4 @@ CommandBus、永続スキーマ、RPC method、依存、RT コールバックは
 
 ## 検証
 
-Engine テストは復元後にwall time経過で利用可能になるプロセッサーを模擬し、cold時の無音と初回音声、保持出力/identity、予算警告、cancellationを確認する。SDK AGain 状態 roundtripで複数resetを検証する。既存`golden_render_0082` gateで内蔵音声の決定性を確認する。実機cold preview/exportの測定と未解決点は`docs/reports/2026-10-03-offline-foreign-plugin-preparation.md`に記録する。
+Engine テストは復元後にwall time経過で利用可能になるプロセッサーを模擬し、cold時の無音と初回音声、保持出力/identity、予算警告、cancellationを確認する。SDK AGain 状態 roundtripで複数resetを検証する。既存`golden_render_0082` gateで内蔵音声の決定性を確認する。実機cold preview/exportの測定と未解決点は内部の検証で確認した。
