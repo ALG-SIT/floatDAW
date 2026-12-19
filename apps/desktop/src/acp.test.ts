@@ -4,7 +4,7 @@ import {
   ACP_AGENTS,
   acpAgentLabel,
   acpCommands,
-  acpConfigs,
+  acpConfigs, acpModel,
   applyAcpEvents,
   emptyAcpView,
   isAcpAgent,
@@ -211,4 +211,39 @@ it.each(["pending", "running", "completed", "failed", "interrupted"])("preserves
 it.each([undefined, null, 1, true, {}, [], "unknown", "/private/SECRET"])("drops malformed analysis lifecycle %j", status => {
   const state = applyAcpEvents(emptyAcpView(), [{ type: "float_tool", id: "job", method: "get_analysis_job_status", status: "completed", outcome: { status } }]);
   expect(state.entries[0].facts?.outcome).toEqual({});
+});
+it("keeps every provider model and only falls back to modes without a mode select", () => {
+  const options = Array.from({length:265}, (_,i)=>({value:`provider/${i}`,name:`Model ${i}`}));
+  expect(acpModel({configOptions:[{id:"model",type:"select",currentValue:"provider/264",options}]})?.options).toHaveLength(265);
+  const modes={currentModeId:"default",availableModes:[{id:"default",name:"Default"},{id:"yolo",name:"YOLO"}]};
+  expect(acpConfigs({modes})[0]?.options[1].value).toBe("yolo");
+  expect(acpConfigs({modes,configOptions:[{id:"mode",category:"mode",type:"select",currentValue:"yolo",options:[{value:"yolo",name:"YOLO"}]}]}).map(x=>x.id)).toEqual(["mode"]);
+});
+it("restores only explicitly selected values after refreshing model-dependent choices", async () => {
+  const {remember, restoreChoices} = await import("./acpPreferences");
+  localStorage.clear();
+  remember("codex", "model", "b"); remember("codex", "config:thought_level:effort", "ultra");
+  const model = {id:"model",type:"select",currentValue:"a",options:[{name:"A",value:"a"},{name:"B",value:"b"}]};
+  const sent:object[]=[];
+  const request = async (payload:object) => {
+    sent.push(payload);
+    return {configOptions:[{...model,currentValue:"b"},{id:"effort",type:"select",category:"thought_level",currentValue:sent.length===1?"low":"ultra",options:[{name:"Low",value:"low"},{name:"Ultra",value:"ultra"}]}]};
+  };
+  for (const agent of ["claude","codex"] as const) await restoreChoices(agent,"c",{configOptions:[model]},request,()=>{throw Error()});
+  expect(sent).toEqual([{action:"set_model",connection:"c",config_id:"model",value:"b"},{action:"set_config",connection:"c",config_id:"effort",value:"ultra"}]);
+});
+it("reads agy diff and command fields, retaining opaque option IDs",()=>{
+  const events=[{kind:"edit",content:[{type:"diff",path:"hello.txt",newText:"hello"}],rawInput:{TargetFile:"hello.txt"}},
+    {kind:"execute",rawInput:{CommandLine:"ls -la",Cwd:"workspace"}}].map((tool,i)=>({type:"permission",request_id:String(i),tool,options:[{optionId:`allow-${i}`,kind:"allow_once",name:"Allow"}]}));
+  const [edit,execute]=applyAcpEvents(emptyAcpView(),events).permissions;
+  expect(edit.diffs).toEqual([{path:"hello.txt",before:"",after:"hello"}]);
+  expect(execute).toMatchObject({command:"ls -la",locations:["workspace"],options:[{id:"allow-1",kind:"allow_once"}]});
+});
+it("keeps unrecognized permission input fields inspectable",()=>{
+  const event={type:"permission",request_id:"r",tool:{kind:"edit",title:"Edit",rawInput:{file_path:"song.txt",old_string:"old",new_string:"new",command:"",options:{replace_all:true}}},
+    options:[{optionId:"ok",kind:"allow_once",name:"Allow"}]};
+  const [permission]=applyAcpEvents(emptyAcpView(),[event]).permissions;
+  expect(permission.extra).toEqual([{key:"file_path",value:"song.txt"},{key:"old_string",value:"old"},{key:"new_string",value:"new"},{key:"options",value:'{"replace_all":true}'}]);
+  const [shown]=applyAcpEvents(emptyAcpView(),[{...event,tool:{rawInput:{command:"ls",cwd:"w"}}}]).permissions;
+  expect(shown.extra).toEqual([]);
 });

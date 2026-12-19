@@ -6791,6 +6791,7 @@ fn reasoning_exhaustion_disables_reasoning_and_guides_recovery() {
             PartnerEnvironment {
                 config_dir: None,
                 reasoning: true,
+                effort: None,
             },
         ))
         .unwrap();

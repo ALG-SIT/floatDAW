@@ -3964,6 +3964,7 @@ async fn chat_ai_request(
         crate::partner::PartnerEnvironment {
             config_dir: Some(config_dir),
             reasoning: settings.ai.partner_reasoning,
+            effort: settings.ai.partner_effort,
         },
     )
     .await

@@ -708,6 +708,7 @@ pub(super) async fn chat(
             tools: &specs,
             require_tool: !specs.is_empty(),
             reasoning: false,
+            effort: None,
             on_stream: callback.map(|cb| {
                 Arc::new(move |delta| {
                     if let ToolStreamDelta::Text(text) = delta {

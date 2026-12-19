@@ -1569,6 +1569,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     crate::partner::PartnerEnvironment {
                         config_dir: Some(config_dir),
                         reasoning: settings.ai.partner_reasoning,
+                        effort: settings.ai.partner_effort,
                     },
                 )
                 .await

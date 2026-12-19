@@ -57,9 +57,9 @@ export function subscribePartnerBackendPreference(listener: (backend: PartnerBac
 }
 export interface AcpSessionInfo { sessionId: string; title?: string; updatedAt?: string }
 export interface AcpSession { connection: string; session_id?: string; initialize: { authMethods?: { id: string; name: string; type?: string }[]; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { list?: object | null; resume?: object | null } } }; session: unknown; session_error: string | null }
-export interface AcpPermission { id: string; title: string; detail: string; options: { id: string; name: string }[] }
-export interface AcpModel { id: string; current: string; options: { value: string; name: string; group?: string }[] }
-export interface AcpConfig { id: string; name: string; category: string; current: string; options: { value: string; name: string; group?: string }[] }
+export interface AcpPermission { id: string; title: string; kind: string; command: string; locations: string[]; description: string; diffs: {path:string;before:string;after:string}[]; extra: {key:string;value:string}[]; options: { id: string; name: string; kind?: string }[] }
+export interface AcpModel { id: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
+export interface AcpConfig { legacyMode?: boolean; id: string; name: string; category: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
 /** Live model and option controls exposed by the connected ACP panel to Settings. */
 export interface AcpSettingsController {
   agent: AcpAgent;
@@ -71,7 +71,7 @@ export interface AcpSettingsController {
 }
 export interface AcpCommand { name: string; description: string; hint?: string }
 export interface AcpToolFacts { method: string; input: Record<string, string | number>; outcome: Record<string, string | number | boolean> }
-export interface AcpEntry { id: string; kind: "user" | "text" | "tool"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
+export interface AcpEntry { started?:number; ended?:number; stream?:string; id: string; kind: "user" | "text" | "tool" | "receipt"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
 export interface AcpMedia { type: "image" | "audio"; mimeType: string; data: string }
 export interface AcpMessageEntry extends AcpEntry { kind: "user" | "text"; media?: AcpMedia[]; unsupported?: boolean }
 export interface AcpSettled { settled: boolean; failed: boolean; pendingImports: number; exportPending: boolean; revision?: number }
@@ -82,9 +82,9 @@ export function acpModel(value: unknown): AcpModel | null {
   for (const raw of config.configOptions.slice(0, 100)) {
     const option = object(raw);
     if (option.type !== "select" || !(option.category === "model" || (!option.category && option.id === "model"))) continue;
-    const options = Array.isArray(option.options) ? option.options.slice(0, 200).flatMap(raw => {
+    const options = Array.isArray(option.options) ? option.options.flatMap(raw => {
       const item = object(raw);
-      const values = Array.isArray(item.options) && typeof item.group === "string" ? item.options.slice(0, 200) : [item];
+      const values = Array.isArray(item.options) && typeof item.group === "string" ? item.options : [item];
       return values.flatMap(raw => {
         const value = object(raw); const id = text(value.value); const name = text(value.name);
         return id && name ? [{ value: id, name, group: text(item.group) ? text(item.name) : undefined }] : [];
@@ -97,22 +97,31 @@ export function acpModel(value: unknown): AcpModel | null {
 }
 export function acpConfigs(value: unknown): AcpConfig[] {
   const config = object(value);
-  if (!Array.isArray(config.configOptions)) return [];
-  return config.configOptions.slice(0, 100).flatMap(raw => {
+  const configs: AcpConfig[] = (Array.isArray(config.configOptions) ? config.configOptions : []).slice(0, 100).flatMap(raw => {
     const option = object(raw);
     if (option.type !== "select" || option.category === "model" || (!option.category && option.id === "model") || !Array.isArray(option.options)) return [];
-    const choices = option.options.slice(0, 200).flatMap(rawChoice => {
+    const choices = option.options.flatMap(rawChoice => {
       const choice = object(rawChoice);
-      const values = Array.isArray(choice.options) && typeof choice.group === "string" ? choice.options.slice(0, 200) : [choice];
+      const values = Array.isArray(choice.options) && typeof choice.group === "string" ? choice.options : [choice];
       return values.flatMap(rawValue => {
         const value = object(rawValue); const id = text(value.value); const name = text(value.name);
-        return id && name ? [{ value: id, name, group: text(choice.group) ? text(choice.name) : undefined }] : [];
+        return id && name ? [{ value: id, name, description: text(value.description) || undefined, group: text(choice.group) ? text(choice.name) : undefined }] : [];
       });
     });
     const id = text(option.id); const current = text(option.currentValue);
     return id && choices.length && choices.some(choice => choice.value === current)
       ? [{ id, name: text(option.name) || id, category: text(option.category) || "", current, options: choices }] : [];
   });
+  const modes = object(config.modes);
+  if (!configs.some(item => item.category === "mode") && Array.isArray(modes.availableModes)) {
+    const current = text(modes.currentModeId);
+    const options = modes.availableModes.flatMap(raw => {
+      const mode = object(raw); const value = text(mode.id);
+      return value ? [{ value, name: text(mode.name) || value, description: text(mode.description) }] : [];
+    });
+    if (options.some(item => item.value === current)) configs.push({ id: "@mode", name: "Mode", category: "mode", current, options, legacyMode: true });
+  }
+  return configs;
 }
 export function acpCommands(value: unknown): AcpCommand[] {
   const update = object(value);
@@ -129,6 +138,15 @@ export const emptyAcpView = (): AcpView => ({ entries: [], permissions: [], conn
 function isObject(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function object(value: unknown): Record<string, unknown> { return isObject(value) ? value : {}; }
 function text(value: unknown): string { return typeof value === "string" ? value : ""; }
+// rawInput fields the card already shows; anything else stays inspectable so a request is never shown as detail-free.
+const PERMISSION_SHOWN_INPUT = new Set(["command", "CommandLine", "cwd", "workdir", "Cwd", "TargetFile", "path", "description", "Description"]);
+function permissionExtra(input: Record<string, unknown>): { key: string; value: string }[] {
+  return Object.entries(input).flatMap(([key, value]) => {
+    if (PERMISSION_SHOWN_INPUT.has(key) && typeof value === "string" || value === undefined || value === null || value === "") return [];
+    const shown = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+    return shown ? [{ key: key.slice(0, 80), value: shown.slice(0, 4000) }] : [];
+  }).slice(0, 24);
+}
 function acpMedia(value: unknown): AcpMedia | null {
   const content = object(value); const type = content.type; const mimeType = text(content.mimeType); const data = text(content.data);
   if (!((type === "image" && ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType))
@@ -179,12 +197,19 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       const id = text(event.request_id);
       const options = Array.isArray(event.options) ? event.options.flatMap(raw => {
         const option = object(raw); const id = text(option.optionId); const name = text(option.name);
-        return id && name ? [{ id, name }] : [];
+        return id && name ? [{ id, name, kind:text(option.kind) || undefined }] : [];
       }) : [];
       if (id && options.length && !state.permissions.some(p => p.id === id)) {
         const tool = object(event.tool);
-        const detail = JSON.stringify({ input: tool.rawInput, locations: tool.locations }, null, 2);
-        state.permissions.push({ id, title: text(tool.title), detail, options });
+        const input = object(tool.rawInput);
+        const content = Array.isArray(tool.content) ? tool.content.map(object) : [];
+        const locations = Array.isArray(tool.locations) ? tool.locations.map(item => text(object(item).path)) : [];
+        locations.push(text(input.cwd),text(input.workdir),text(input.Cwd),text(input.TargetFile),text(input.path));
+        const diffs = content.filter(c => c.type === "diff").map(c => ({path:text(c.path),before:text(c.oldText),after:text(c.newText)}));
+        const description = [text(input.description),text(input.Description),...content.map(c => text(c.text) || text(object(c.content).text))];
+        state.permissions.push({ id, title:text(tool.title),kind:text(tool.kind),command:text(input.command) || text(input.CommandLine),
+          locations:[...new Set(locations.filter(path=>path && !diffs.some(d=>d.path===path)))],
+          description:[...new Set(description.filter(Boolean))].join("\n"),diffs,extra:permissionExtra(input),options });
       }
     }
     if (event.type === "float_tool") {
@@ -220,11 +245,14 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       if (fidelity === "full" || fidelity === "degraded" || fidelity === "failed") outcome.fidelity_status = fidelity;
       const entry: AcpEntry = { id: `float-${id}`, kind: "tool", text: method, title: method, status: text(event.status), facts: { method, input, outcome } };
       const index = state.entries.findIndex(e => e.id === entry.id);
+      entry.started = state.entries[index]?.started ?? Date.now();
+      if (["completed","succeeded","failed"].includes(entry.status ?? "")) entry.ended = state.entries[index]?.ended ?? Date.now();
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
     }
     if (event.type !== "update") continue;
     const update = object(event.update);
-    if (update.sessionUpdate === "config_option_update") { state.model = acpModel(update); state.configs = acpConfigs(update); }
+    if (update.sessionUpdate === "config_option_update") { state.model = acpModel(update); state.configs = mergeModes(state.configs, acpConfigs(update)); }
+    if (update.sessionUpdate === "current_mode_update") state.configs = state.configs.map(item => item.legacyMode && item.options.some(o => o.value === update.currentModeId) ? {...item,current:text(update.currentModeId)} : item);
     if (update.sessionUpdate === "available_commands_update") state.commands = acpCommands(update);
     if (update.sessionUpdate === "plan") {
       state.plan = Array.isArray(update.entries) ? update.entries.slice(0, 64).flatMap(raw => {
@@ -246,10 +274,17 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       const index = state.entries.findIndex(entry => entry.id === `tool-${id}`);
       const title = text(update.title); const status = text(update.status);
       const old = state.entries[index];
-      const entry: AcpEntry = { id: `tool-${id}`, kind: "tool", title: title || old?.title || text(update.name), status: status || old?.status, text: `${title || old?.text.split(" · ")[0] || text(update.name)}${status ? ` · ${status}` : ""}` };
+      const output = Array.isArray(update.content) ? update.content.map(item => text(object(object(item).content).text)).join("\n") : "";
+      const stream = (output || old?.stream || "").slice(-1500);
+      const entry: AcpEntry = { stream, id: `tool-${id}`, kind: "tool", title: title || old?.title || text(update.name), status: status || old?.status, text: `${title || old?.text.split(" · ")[0] || text(update.name)}${status ? ` · ${status}` : ""}` };
+      entry.started = state.entries[index]?.started ?? Date.now();
+      if (["completed","succeeded","failed"].includes(entry.status ?? "")) entry.ended = state.entries[index]?.ended ?? Date.now();
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
     }
   }
-  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + JSON.stringify(e.facts ?? {}).length + ((e as AcpMessageEntry).media?.reduce((size, media) => size + media.data.length, 0) ?? 0), 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
+  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + (e.stream?.length ?? 0) + JSON.stringify(e.facts ?? {}).length + ((e as AcpMessageEntry).media?.reduce((size, media) => size + media.data.length, 0) ?? 0), 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
   return state;
+}
+export function mergeModes(previous: AcpConfig[], next: AcpConfig[]) {
+  return next.some(item => item.category === "mode") ? next : [...next, ...previous.filter(item => item.legacyMode)];
 }

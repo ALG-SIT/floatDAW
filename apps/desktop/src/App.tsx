@@ -65,7 +65,7 @@ import { RealtimeParamPreview } from "./realtimeParamPreview";
 import { readEditorPreferences, writeSnapMode, subscribeEditorPreferences } from "./editorPreferences";
 import { PartnerModelPicker } from "./components/PartnerModelPicker";
 import { PartnerServiceChooser } from "./components/PartnerServiceChooser";
-import { DEFAULT_AI, aiServices, listModels, providerKey, sameProvider, withAiProvider, type AiService, type PartnerAiSettings, type SetupTarget } from "./partnerProviders";
+import { DEFAULT_AI, aiServices, listModels, providerKey, sameProvider, saveApiChoice, selectApiService, type AiService, type PartnerAiSettings, type SetupTarget } from "./partnerProviders";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
@@ -3873,7 +3873,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     const latest = appSettingsRef.current;
     if (!latest || savingPartnerModel.current || aiRequestGateRef.current.hasActive()) return false;
     savingPartnerModel.current = true;
-    try { return await persistSettings({ ...latest, ai }, false, true); }
+    try { const saved = await persistSettings({ ...latest, ai }, false, true); if (saved) saveApiChoice(ai); return saved; }
     finally { savingPartnerModel.current = false; }
   };
 
@@ -3893,9 +3893,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       if (!latest) return;
       const current = latest.ai ?? DEFAULT_AI;
       const models = await listModels(service, { retryCredential: true });
-      const model = models.find(model => sameProvider(current.provider, service.id) && model.id === current.model) ?? models[0];
-      if (!model) { setAiError(t("partF.noModels")); return; }
-      if (!await persistSettings({ ...latest, ai: { ...withAiProvider(current, service.id), endpoint: service.endpoint, model: model.id } }, false, true)) { setAiError(t("aiP.connectionFailed")); return; }
+      const next = selectApiService(current, service, models);
+      if (!next.model) { setAiError(t("partF.noModels")); return; }
+      if (!await persistSettings({ ...latest, ai: next }, false, true)) { setAiError(t("aiP.connectionFailed")); return; }
+      saveApiChoice(current);
       resetPartnerDraft(); setPartnerBackend("builtin"); setChoosingPartner(false);
     } catch { setAiError(t("aiP.connectionFailed")); }
     finally { savingPartnerModel.current = false; }

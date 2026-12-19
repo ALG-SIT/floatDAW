@@ -11,7 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mockInv
 let container: HTMLDivElement; let root: Root;
 async function mount(onSettingsControllerChange?: React.ComponentProps<typeof ExternalPartnerPanel>["onSettingsControllerChange"], agent: import("../acp").AcpAgent = "claude") { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent={agent} active onBusy={() => {}} onSettingsControllerChange={onSettingsControllerChange} /></I18nProvider>); }); }
 function button(label: string) { const element = [...container.querySelectorAll("button")].find(b => (b.textContent === label || b.getAttribute("aria-label") === label)); if (!element) throw new Error(label); return element; }
-beforeEach(() => { mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
+beforeEach(() => { localStorage.clear(); mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
 describe("external Partner connection", () => {
   it("connects on explicit user action without a consent checkbox and retains subscription login", async () => {
@@ -114,16 +114,14 @@ it("hides login choices after connecting and changes only the model acknowledged
   expect(container.querySelector(".acp-sign-in")).toBeNull();
   expect(button("Subscription").closest("details")?.open).toBe(false);
   expect(container.querySelector('[aria-label="参照する範囲"]')).toBeNull();
-  const select = container.querySelector<HTMLSelectElement>('select[aria-label="モデル"]');
-  if (!select) throw new Error("model picker");
-  expect([...select.options].map(o => o.textContent)).toEqual(["Model A", "Model B"]);
-  await act(async () => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(button("Model A").getAttribute("aria-pressed")).toBe("true");
+  await act(async () => button("Model B").click());
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_model", connection: "c", config_id: "model", value: "b" } });
-  expect(select.value).toBe("a");
+  expect(button("Model A").getAttribute("aria-pressed")).toBe("true");
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Model unavailable");
   rejectModel = false;
-  await act(async () => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-  expect(select.value).toBe("b");
+  await act(async () => button("Model B").click());
+  expect(button("Model B").getAttribute("aria-pressed")).toBe("true");
   const menu = container.querySelector<HTMLDetailsElement>(".acp-account-menu");
   const summary = menu?.querySelector("summary");
   if (!menu || !summary) throw new Error("account menu");
@@ -222,9 +220,7 @@ it("offers live ACP slash commands, plans and non-model settings", async () => {
   expect(choose.defaultPrevented).toBe(true);
   expect(prompt.value).toBe("/review ");
   expect(container.querySelector(".acp-argument-hint")?.textContent).toBe("Focus on arrangement");
-  const reasoning = container.querySelector<HTMLSelectElement>('select[aria-label="Reasoning"]');
-  if (!reasoning) throw new Error("reasoning selector");
-  await act(async () => { reasoning.value = "high"; reasoning.dispatchEvent(new Event("change", { bubbles: true })); });
+  await act(async () => button("高").click());
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_config", connection: "c", config_id: "reasoning", value: "high" } });
 });
 
@@ -516,4 +512,29 @@ it.each([
   expect(step?.querySelector("summary")?.textContent).toContain(label);
   expect(step?.textContent).toContain("measurement r17 · observed r19");
   expect(step?.textContent).toContain("-1.50 dBTP");
+});
+it("restarts OpenCode to apply a launch policy without changing build/plan", async () => {
+  let count = 0;
+  mockInvoke.mockImplementation(async (_, { request }) => {
+    if (request.action === "connect") return { connection: `c${++count}`, initialize: {}, session: modelSession };
+    return { events: [], connected: true };
+  });
+  await mount(undefined, "opencode");
+  await act(async () => button("OpenCodeに接続").click());
+  await act(async () => button("編集は自動").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "disconnect", connection: "c1" } });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode", opencode_permission: "edits" } });
+  expect(button("編集は自動").getAttribute("aria-pressed")).toBe("true");
+});
+it("uses set_mode when only legacy modes are advertised", async () => {
+  const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "YOLO" }] };
+  mockInvoke.mockImplementation(async (_, { request }) => {
+    if (request.action === "connect") return { connection: "c", initialize: {}, session: { ...modelSession, modes } };
+    return { events: [], connected: true };
+  });
+  await mount(undefined, "antigravity");
+  await act(async () => button("Antigravityに接続").click());
+  await act(async () => button("すべて自動").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_mode", connection: "c", value: "yolo" } });
+  expect(button("すべて自動").getAttribute("aria-pressed")).toBe("true");
 });

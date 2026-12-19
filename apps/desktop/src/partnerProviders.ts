@@ -49,7 +49,7 @@ export function withAiProvider(ai: PartnerAiSettings, provider: AiProviderId | n
   if (sameProvider(ai.provider, provider)) return ai;
   const local_endpoints = { ...ai.local_endpoints };
   if ((ai.provider === "ollama" || ai.provider === "lm_studio") && ai.endpoint && !local_endpoints[ai.provider]) local_endpoints[ai.provider] = ai.endpoint;
-  return { ...ai, local_endpoints, provider, endpoint: aiServices(ai).find(item => sameProvider(item.id, provider))?.endpoint ?? null, model: "", partner_reasoning: false };
+  return { ...ai, local_endpoints, provider, endpoint: aiServices(ai).find(item => sameProvider(item.id, provider))?.endpoint ?? null, model: "", partner_reasoning: false, partner_effort: undefined };
 }
 export const listModels = (service: AiService, options?: { testSecret?: string; retryCredential?: boolean }) => invoke<AiModelInfo[]>("list_ai_models", { provider: service.id, endpoint: service.endpoint, timeoutSeconds: 8, ...options });
 export async function serviceConnected(service: AiService): Promise<boolean> {
@@ -70,4 +70,30 @@ export function canSetPartnerReasoning(ai: PartnerAiSettings): boolean {
   if (ai.provider === "lm_studio") return /(?:^|[/_-])qwen3(?:[._:-]|$)/i.test(ai.model);
   if (ai.provider === "ollama") return /^(?:[^/]+\/)*(?:qwen3(?:[._:-]|$)|deepseek-r1(?:[:\-]|$))/i.test(ai.model);
   return false;
+}
+export function apiLevels(ai: PartnerAiSettings) {
+  if (!canSetPartnerReasoning(ai)) return [];
+  return ai.provider === "lm_studio" ? ["none", "low", "medium", "high"] : ["none", "on"];
+}
+
+export function saveApiChoice(ai: PartnerAiSettings) {
+  if (!ai.provider || !ai.model) return;
+  try {
+    localStorage.setItem(`floatdaw.partner.choice.${providerKey(ai.provider)}`, JSON.stringify({model:ai.model, enabled:ai.partner_reasoning, effort:ai.partner_effort}));
+  } catch { /* current settings still persist */ }
+}
+export function selectApiService(ai: PartnerAiSettings, service: AiService, models: AiModelInfo[]) {
+  const next = { ...withAiProvider(ai, service.id) };
+  let model = next.model;
+  if (!model) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(`floatdaw.partner.choice.${providerKey(service.id)}`) ?? "null");
+      if (typeof saved?.model === "string" && models.some(item => item.id === saved.model)) {
+        model = saved.model;
+        next.partner_reasoning = saved.enabled === true;
+        if (saved.effort === "low" || saved.effort === "medium" || saved.effort === "high") next.partner_effort = saved.effort;
+      }
+    } catch { /* use first advertised model */ }
+  }
+  return {...next, endpoint:service.endpoint, model:models.find(item => item.id === model)?.id ?? models[0]?.id};
 }

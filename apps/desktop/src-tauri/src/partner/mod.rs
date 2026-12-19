@@ -62,6 +62,7 @@ pub(crate) struct PartnerEnvironment {
     pub config_dir: Option<std::path::PathBuf>,
     /// Ask reasoning-capable models to think (`ai.partner_reasoning`).
     pub reasoning: bool,
+    pub effort: Option<crate::ai_tools::PartnerEffort>,
 }
 
 /// How the run applies edits.
@@ -159,6 +160,7 @@ struct Run<'a> {
     on_progress: Option<crate::commands::AiProgressCallback>,
     /// Ask a reasoning-capable model to think before each answer.
     reasoning: bool,
+    effort: Option<crate::ai_tools::PartnerEffort>,
 
     run_id: uuid::Uuid,
     mode: Mode,
@@ -334,6 +336,7 @@ pub(crate) async fn run(
         cancellation,
         on_progress,
         reasoning: environment.reasoning,
+        effort: environment.effort,
         run_id,
         mode,
         japanese: response_language_is_japanese(&route.response_language),
@@ -1141,6 +1144,7 @@ Context used: about {used}%.",
                 require_tool: false,
                 on_stream: None,
                 reasoning: false,
+                effort: None,
             };
             let timeout = (model_request_budget(self.deadline) / 2).min(Duration::from_secs(45));
             let response = tokio::select! {
@@ -1353,6 +1357,7 @@ Context used: about {used}%.",
                 require_tool: true,
                 on_stream: self.stream_callback(),
                 reasoning: self.reasoning,
+                effort: self.effort,
             };
             // The model may use the time up to the settling reserve only.
             let remaining = model_request_budget(self.deadline);
