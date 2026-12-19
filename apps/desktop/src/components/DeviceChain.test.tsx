@@ -187,9 +187,9 @@ describe("DeviceChain", () => {
     expect(handlers.onToggleEnabled).not.toHaveBeenCalled();
   });
 
-  it("shows an empty hint and the add controls with no devices", () => {
+  it("shows the add controls without an empty hint when there are no devices", () => {
     render({ effects: [] });
-    expect(container.querySelector(".device-chain-empty")).toBeTruthy();
+    expect(container.querySelector(".device-chain-empty")).toBeNull();
     expect(container.textContent).toContain("+ Add Effect");
   });
 
@@ -249,8 +249,8 @@ describe("DeviceChain", () => {
     expect(moved.id).toBe("b");
   });
 
-  it("shows the compact empty hint once when the chain is empty", () => {
+  it("omits the compact empty hint when the chain is empty", () => {
     render({ effects: [], compact: true });
-    expect(container.querySelectorAll(".device-chain-empty")).toHaveLength(1);
+    expect(container.querySelectorAll(".device-chain-empty")).toHaveLength(0);
   });
 });

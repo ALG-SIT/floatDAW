@@ -235,7 +235,7 @@ describe("PluginsSettingsSection", () => {
     await renderSection();
 
     expect(container.textContent).toContain("No plugins discovered");
-    expect(container.textContent).toContain("Scan your system to discover installed VST3, CLAP, and Audio Unit plugins.");
+    expect(container.textContent).not.toContain("Scan your system to discover");
   });
 
   it("starts background scan and polls until completion", async () => {

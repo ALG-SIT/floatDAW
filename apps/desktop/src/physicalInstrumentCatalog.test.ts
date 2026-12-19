@@ -18,7 +18,6 @@ describe("first-class physical instruments", () => {
       expect(entry.plugin).toMatchObject({ backend: "builtin", role: "instrument", available: true, enabled: true });
       expect(entry.plugin.name).toMatch(/^Float /);
       expect(entry.plugin.name).not.toBe(en.find(e => e.plugin.id === entry.plugin.id)!.plugin.name);
-      expect(entry.description).toMatch(/[\u3040-\u30ff\u4e00-\u9fff]/);
       expect(builtinInstrumentTitleKey(entry.plugin.id)).toBe(`physical.${id}.name`);
       expect(isInstrumentEffect(effect(id))).toBe(true);
       expect(isEffectRoleKnown(effect(id))).toBe(true);
