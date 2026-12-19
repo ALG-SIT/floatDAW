@@ -751,7 +751,10 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
                 // user reads is written knowing it.
                 let reported = self.failed_effects.len();
                 self.settle().await;
-                if self.failed_effects.len() > reported && !self.cancellation.is_cancelled() {
+                if self.cancellation.is_cancelled() {
+                    return Ok(Terminal::Cancelled);
+                }
+                if self.failed_effects.len() > reported {
                     self.messages.push(HarnessMessage::Assistant {
                         text: response.text,
                         tool_calls: Vec::new(),

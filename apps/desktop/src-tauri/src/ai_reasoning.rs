@@ -544,13 +544,13 @@ pub fn anthropic_control(model: &str, resolved: Resolved) -> Option<AnthropicCon
 
 /// Output cap for a Messages request. The API requires `max_tokens`, and
 /// thinking counts toward it, so it is set to the model's documented maximum
-/// (128K for every Claude 4.6 and newer model above); unknown models keep the
-/// 64K that every current Claude model accepts.
+/// (128K for every Claude 4.6 and newer model above). Models without a profile
+/// keep the 8192 that older builds sent: Claude Opus 4 and 4.1 reject more than 32K.
 pub fn anthropic_max_tokens(model: &str) -> u32 {
     if anthropic_profile(&model.trim().to_ascii_lowercase()).is_some() {
         128_000
     } else {
-        64_000
+        8192
     }
 }
 
