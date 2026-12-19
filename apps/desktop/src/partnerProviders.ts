@@ -83,7 +83,7 @@ export function saveApiChoice(ai: PartnerAiSettings) {
   } catch { /* current settings still persist */ }
 }
 export function selectApiService(ai: PartnerAiSettings, service: AiService, models: AiModelInfo[]) {
-  const next = withAiProvider(ai, service.id);
+  const next = { ...withAiProvider(ai, service.id) };
   let model = next.model;
   if (!model) {
     try {
