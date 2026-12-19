@@ -17,11 +17,22 @@ description: トラックの役割と制作条件に合う音源、パッチ、�
 
 `get_factory_instrument_catalog`と`get_plugin_catalog`で音を取得する。`load_factory_instrument`、`load_factory_drum_kit`、`load_instrument_sample`、`clear_instrument_sample`の前にschemaを取得する。保存するロードには現在のproject revisionを渡す。
 
-## 外部音源との比較
+## 外部音源の優先
 
-楽器パートの作成や音源選びでは、名前の指定がなくても `list_sounds` の `kind: "instrument", source: "plugin"` と `source: "builtin"` で、その役割に合う候補を比較する。続きは `next_offset`、外部候補が少ないときは `plugin_scan` を確認する。捕獲済みの音色は `search_plugin_sounds` を使う。`get_plugin_sound` で解析値と試聴条件を読み、選んだ音色だけを同じプラグインのインスタンスへ `load_plugin_sound` で読み込む。類似度は検索の順位であり、音質の採点ではない。
+楽器パートの作成や音源選びでは、外部音源（AU・VST3・CLAP）が入っていれば、内蔵音源よりまず外部音源を選ぶ。内蔵音源は、合う外部音源がないとき、または利用者が内蔵音源を名指ししたときだけ使う。
 
-ロード後はプラグインのhealthと実際の発音を確かめる。`retry_hint` が返る場合は少し待って測り直し、無音が続く場合は再生や読み込み状態を確認する。外部に適した候補がない、読み込めない、または発音を確認できない場合は、指定のないパートを内蔵音源で進め、その理由を伝える。名指しされた外部プラグインは無断で差し替えない。保存済みの試聴音は、現在の環境でサンプルやライセンスを復元できた証拠にはならない。候補を試すためだけのトラックは作らない。
+`list_sounds` は、登録済みの外部音色がある外部音源を先頭、次に未登録だが入っている外部音源（`sound_status: "unregistered"`）、最後に内蔵音源を並べる。続きは `next_offset`、外部候補が少ないときは `plugin_scan` を確認する。登録済みの音色は `list_plugin_presets` や `search_plugin_sounds` で探し、`get_plugin_sound` で解析値と試聴条件を読んで `load_plugin_sound` または `load_plugin_preset` で同じプラグインのインスタンスへ読み込む。類似度は検索の順位であり、音質の採点ではない。
+
+外部音源が鳴らない、または音色が未登録のときは、内蔵音源へ逃げたり「音色を選んでください」と利用者に頼んで止まったりせず、次の手順で自分で進める。
+
+1. `open_plugin_editor` で対象インスタンスのプラグイン画面を開く（`kind: "native"` を確認する）。
+2. `get_plugin_editor_snapshot` で画面の画像を取得して実際に確認する。
+3. `plugin_editor_input` でベンダーの音色ブラウザーを操作し、依頼に合う音色を選ぶ。操作のたびに画像を取り直して確認する。
+4. 鳴ることを確かめる（発音・試聴・レンダー確認）。`retry_hint` が返る場合は少し待って測り直す。
+5. 再生を止め、`save_plugin_preset`（AU・VST3）でその音色をFloatの音色として名前を付けて登録する。
+6. 登録した音色を使ってトラックを作り（または復元し）、発音を確認する。
+
+名指しされた外部プラグインは無断で差し替えない。保存済みの試聴音は、現在の環境でサンプルやライセンスを復元できた証拠にはならない。候補を試すためだけのトラックは作らない。
 
 捕獲に失敗した音色の状態データだけを探す場合は `include_unready: true` を使う。プラグイン画面で音色を選んだ直後は、再生を止めて保存または画面を閉じ、`get_plugin_sound_capture_status` が `pending: 0, active: false` になるまで捕獲を待つ。ベンダーのプリセットファイルには `list_plugin_presets` と `load_plugin_preset` を使う。この読み込み経路はVST3を対象にする。マスターでは `save_track_preset` の代わりに、対応する各プラグインで `save_plugin_preset` を使う。
 
@@ -47,7 +58,7 @@ description: トラックの役割と制作条件に合う音源、パッチ、�
 4. `plugin_editor_input`へ画像の`snapshot_id`と`revision`を`expected_revision`として渡す。座標は画像左上を原点とする0以上1未満の比率で指定する。画像は120秒以内の1回の入力に使え、操作後は必ず取得し直す。失敗応答でも`input_dispatched: true`なら再操作の前に新しい画像を確認する。ライセンス、サンプル不足、読み込み中の表示を確認したら、その状態を区別して扱う。
 5. transportを停止し、操作が終わった状態を保存する。`save_plugin_preset`でAU／VST3の音色を保存する。チェーン全体には`save_track_preset`を使う。返却された正確な`preset_id`を保存し、`PLACEHOLDER`や`PENDING`をIDとして使わない。AUとVST3は状態形式が異なるため、保存音色は同じバックエンドと同じプラグインへ読み込む。新しい`observed_revision`から状態を読み直して逐次編集し、古いrevisionを次の編集へ使わない。保存成功後は音色を復元し、対象音域内の発音を確認する。復元後は`open_plugin_editor`で新しいプロセッサーの画面を開き直し、画像と、新しくレンダーした音声の有限値・発音を確認する。画面表示、音色選択、状態保存、復元、発音はそれぞれ結果を確認する。
 
-FloatはACPへプラグイン専用の画像取得と入力ツールを提供する。headless、汎用エディター、未対応OSで取得に失敗した場合は、その制約を伝える。保存済みpresetまたは`get_parameter_metadata`と`set_plugin_parameter`を使い、画面を操作したとは報告しない。ブラウザーだけを操作できるツールでは、別プロセスのベンダー画面を扱えない。
+FloatはACPおよびPartnerへプラグイン専用の画像取得と入力ツール（`get_plugin_editor_snapshot` / `plugin_editor_input`）を提供する。headless、汎用エディター、未対応OS、またはネイティブ画面・状態保存が未対応の形式（CLAP等）で取得・保存に失敗した場合は、その制約を伝える。保存済みpresetまたは`get_parameter_metadata`と`set_plugin_parameter`を使い、画面を操作したとは報告しない。ブラウザーだけを操作できるツールでは、別プロセスのベンダー画面を扱えない。
 
 再利用する音色は名前を付けて保存する。有用な楽器・エフェクト・SENDバスの組み合わせは`save_track_preset`で保存する。`list_track_presets`と`search_sounds`で検索し、`load_track_preset`で新しいトラックへ呼び出す。保存音の試聴を検索に使う場合は、その試聴範囲とFXの適用範囲を確認する。
 

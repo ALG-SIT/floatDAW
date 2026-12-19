@@ -223,7 +223,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<ListSoundsArgs>(
             "list_sounds",
-            "List sounds by kind (instrument, effect, or preset); compare sources or filter by source and query. Returns source counts, scan status, and next_offset for paging.",
+            "List sounds by kind (instrument, effect, or preset), preferring external plug-ins over built-ins: registered external sounds come first, then unregistered installed plug-ins (with registration_hint), then built-ins. Filter by source or query. Returns source counts, scan status, and next_offset for paging.",
         ),
         description::<CreateMidiPartArgs>(
             "create_midi_part",

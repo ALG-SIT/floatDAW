@@ -4411,10 +4411,11 @@ fn external_sounds_comparison_guidance_reaches_the_scripted_provider() {
     assert!(
         instructions
             .iter()
-            .any(|s| s.contains("even when none is named")
-                && s.contains("source=plugin")
+            .any(|s| s.contains("prefer installed external instruments over built-ins")
                 && s.contains("search_plugin_sounds")
-                && s.contains("use a built-in and say why"))
+                && s.contains("open_plugin_editor")
+                && s.contains("save_plugin_preset")
+                && s.contains("do not stop to ask the user to choose a sound"))
     );
     let requests = provider.requests.lock().unwrap();
     let page = requests[2]
