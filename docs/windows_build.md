@@ -90,19 +90,26 @@ CIと同じくテスト本体は直列に実行する。`-j 2`はコンパイル
 
 ### ローカルplatform検証（マージ前）
 
-macOS と Windows の検証は GitHub Actions では行わない。hosted runner の分数は macOS が10倍、Windows が2倍で課金されるためである。Rust crate や OS 固有コードを変えた PR は、マージ前に手元で次を実行して結果を PR に書く。
+macOS と Windows の検証は、CI 時間を抑えるため GitHub Actions では行わない。Rust crate や OS 固有コードを変えた PR は、マージ前に手元で次を実行して結果を PR に書く。
 
 ```sh
 scripts/local_platform_checks.sh               # macOS: cargo check（desktop・tools・plugin・sandbox の bin）
-scripts/local_platform_checks.sh --windows     # macOS に加えて Windows 機でも実行
+scripts/local_platform_checks.sh --windows     # macOS に加えて Windows 機でも実行（下の環境変数が必要）
 scripts/local_platform_checks.sh --windows-only --ref <commit>
 scripts/local_platform_checks.sh --windows --dry-run   # 実行せず PowerShell を表示
 ```
 
-`--windows` は `ssh nextgear`（`--host` で変更）上の PowerShell で次を行う。
+`--windows` は、次の環境変数（または `--host` `--remote-repo` `--remote-worktree`）で指定した Windows 機へ ssh し、その PowerShell で次を行う。環境変数が未設定ならスクリプトは使い方を表示して終了する。
 
-1. `C:\Users\yuyam\dev\floatAIDAW` で `git fetch origin <sha>` する。この checkout の作業ツリーとブランチは変更しない。
-2. 専用の detached worktree `C:\Users\yuyam\dev\floatAIDAW-platform-check`（`--remote-worktree` で変更）を作るか、`git checkout --detach <sha>` で更新する。worktree に未コミット変更があれば中止する。
+| 環境変数 | 内容 |
+| --- | --- |
+| `FLOAT_WINDOWS_HOST` | Windows 機の ssh ホスト名 |
+| `FLOAT_WINDOWS_REPO` | Windows 機にある Float DAW の checkout のパス（例 `C:\work\floatdaw`） |
+| `FLOAT_WINDOWS_WORKTREE` | 検証用の detached worktree のパス（例 `C:\work\floatdaw-platform-check`） |
+
+
+1. `FLOAT_WINDOWS_REPO` の checkout で `git fetch origin <sha>` する。この checkout の作業ツリーとブランチは変更しない。
+2. 専用の detached worktree（`FLOAT_WINDOWS_WORKTREE`）を作るか、`git checkout --detach <sha>` で更新する。worktree に未コミット変更があれば中止する。
 3. 以前の `platform-build (windows-latest)` と同じコマンドを順に実行し、最初の失敗で止める。
 
 ```powershell
@@ -124,12 +131,12 @@ Windows 側は commit を origin から取得するため、検証前に push �
 - `workflow_dispatch` から手動実行できる。`publish` を false（既定）にすると
   Actions の artifact としてだけ残り、リリースには触らない。
 
-Actions の実行枠を節約するため、意図的に絞ってある。
+CI 時間を抑えるため、意図的に絞ってある。
 
 - PR やブランチ push では回さない。通常の CI（`.github/workflows/ci.yml`）は Linux だけで動く。
   Windows 固有コードのコンパイルとテストは、マージ前にローカルの Windows 機で確認する（§2「ローカルplatform検証」）。
 - macOS の `.app` / `.dmg` はこの workflow では作らない。macOSの配布物は手元のMacで`bun run bundle`を実行して作る。
-  macOS・Windows の検証用 job は課金倍率が高いため ci.yml に置かない。
+  macOS・Windows の検証用 job は CI 時間を抑えるため ci.yml に置かない。
 
 macOSのローカル梱包は、証明書なしでもアプリ全体のresource sealを作るため、
 既定でad-hoc署名（`bundle.macOS.signingIdentity = "-"`）を行う。

@@ -12,7 +12,7 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 2. `docs/float_daw_architecture_v3_1_addendum.md`
 3. `docs/float_daw_v3_2_pre_implementation_fixes.md`
 4. `docs/float_daw_v3_3_final_patch.md`
-5. 対象領域の`docs/adr/`、`docs/tasks/`、`docs/reports/`
+5. 対象領域の`docs/adr/`
 
 後の文書が前の文書を明示的に修正している場合は、後の文書を優先してください。コードと文書が食い違う場合は推測で大きく変更せず、現状をテストで確認し、必要ならADRを追加または更新します。
 
@@ -52,11 +52,11 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 5. 振る舞い、schema、権限境界、運用手順が変わる場合はREADME、ADR、関連文書を同じPRで更新する。
 6. 生成物やローカル状態（`target/`、`node_modules/`、`dist/`、`tmp/`、`artifacts/`、`.floatdaw/`、プロジェクト実データ）をコミットしない。
 
-## 楽曲調査・制作記録の保存先
+## 楽曲の制作記録
 
-参考曲の調査、試聴・分析メモ、作曲・編曲の意図、音色やミックスの設定履歴、個別楽曲の制作・納品ログは、Obsidian Vaultの既存の `02_Areas/music-production/` で管理する。リポジトリの `docs/`、`tmp/`、`artifacts/` をこれらの継続的な保存先にせず、Float DAWのコミットへ含めない。音声、プロジェクト実データ、一時的な機械ログは既存の生成物ルールに従う。
+個別の楽曲の制作記録や参考曲の調査メモ（試聴・分析、作曲・編曲の意図、音色やミックスの設定履歴、納品ログ）は、リポジトリに置かない。音声、プロジェクト実データ、一時的な機械ログは既存の生成物ルールに従い、コミットしない。
 
-リポジトリの `docs/reports/` には、Float DAWの開発に必要な不具合、再現手順、検証条件、測定結果、既知の制約を残す。制作記録と混在した場合は制作部分をVaultへ分け、開発レポートは個人のVaultを参照しなくても理解できる内容にする。製品に同梱するデモの仕様・検証や設計判断は、開発文書としてリポジトリで管理する。
+開発に必要な不具合、再現手順、検証条件、測定結果、既知の制約は、Issue、PR、または関連するADRや`docs/`の文書に書く。製品に同梱するデモの仕様・検証や設計判断は、開発文書としてリポジトリで管理する。
 
 ## worktreeと依存関係
 
@@ -71,11 +71,11 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 
 CIはDraft PRの作成・更新では、差分に対応するfrontend build/unitとRust fmtだけを実行する。`ready_for_review`でDraft状態が解除されると、選択された検証をすべて実行する。PRの更新時もイベントpayloadの`draft`を見て実行範囲を決める。
 
-CIはfrontend、mocked browser UI、Rust fmt/Clippy/tests、headless backend acceptance、Miri、Python trainingを独立したレーンとして選ぶ。GitHub ActionsはLinuxだけで動かす。macOSとWindowsはrunnerの課金倍率が高いため、Rust crateやOS固有コードを変えたPRはマージ前に`scripts/local_platform_checks.sh --windows`でローカル検証し、結果をPRに書く（`docs/windows_build.md`）。trainingの変更ではPythonテストに加えてworkspace Rust testsを実行し、Rust ONNX契約も検証する。未知のパス、CI・build・依存設定、差分取得失敗、空差分、rename、削除は全レーンを選ぶ。安全なMarkdownだけの差分はselector以外を省略する。workflow自体にはpath filterを付けない。
+CIはfrontend、mocked browser UI、Rust fmt/Clippy/tests、headless backend acceptance、Miri、Python trainingを独立したレーンとして選ぶ。GitHub ActionsはGitHub-hostedのLinuxだけで動かす。macOSとWindowsはCI時間を抑えるためCIで回さず、Rust crateやOS固有コードを変えたPRはマージ前に`scripts/local_platform_checks.sh --windows`でローカル検証し、結果をPRに書く（`docs/windows_build.md`）。trainingの変更ではPythonテストに加えてworkspace Rust testsを実行し、Rust ONNX契約も検証する。未知のパス、CI・build・依存設定、差分取得失敗、空差分、rename、削除は全レーンを選ぶ。安全なMarkdownだけの差分はselector以外を省略する。workflow自体にはpath filterを付けない。
 
 安全なMarkdownは混在差分からも除外する。Rust crateの変更では、core、DSP、media、persist、pluginなど依存関係の見落としを避けるためMiriも実行する。Rust fmtはOS依存パッケージ導入より前に実行し、Clippy成功後にRust tests、backend、Miriを開始する。rust-testは独立runnerで動くため、Tauri/ALSA system package、Python 3.12とtraining requirements、desktop npm依存とfrontend buildをjob内で用意する。backendの実UI layout sweepもChromiumを必要とし、Playwright cacheをjob内でrestore/installする。Frontend build/unit成功後にmocked browser UIテストを開始する。`CI gate`はselectorを含む必須ジョブの実結果を照合し、失敗・cancelled・予期しないskipを成功として扱わない。
 
-Draft PRはReady for Reviewへ変更する前に全CIを通す必要はない。Ready後は選択されたCI gateを通し、最新headに対するCodexレビューで新しい指摘がないことを確認してからマージする。main pushは通常、差分に対応するレーンを実行する。成功したReady PR runのCI gateが作るversion付き証拠artifactが、mainのcheckout tree、policy fingerprint、必要laneと一致し、GitHub API上のworkflow path、同一repository、source commit tree、run attempt、必要job conclusions、artifact所有runも一致する場合だけ、そのレーンを再利用する。API障害、証拠欠落、期限切れ、tree/policy/lane不一致ではmain検証を実行する。手動dispatchは全レーンを選び、毎週月曜の定期実行もmain全レーンを検証する。
+Draft PRはReady for Reviewへ変更する前に全CIを通す必要はない。Ready後は選択されたCI gateを通し、最新headに対するCodexレビューで新しい指摘がないことを確認してからマージする。main pushは通常、差分に対応するレーンを実行する。成功したReady PR runのCI gateが作るversion付き証拠artifactが、mainのcheckout tree、policy fingerprint、必要laneと一致し、GitHub API上のworkflow path、同一repository、source commit tree、run attempt、必要job conclusions、artifact所有runも一致する場合だけ、そのレーンを再利用する。API障害、証拠欠落、期限切れ、tree/policy/lane不一致ではmain検証を実行する。手動dispatchは全レーンを選び。
 
 選択、gate、証拠の回帰テストとevent matrixを次で実行する。
 
@@ -143,7 +143,7 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
   `scripts/plugin_degrade_matrix.sh`（`FLOAT_DISABLED_PLUGIN_BACKENDS` によるプラグイン欠如時の degrade）、
   `cargo test -p float-engine --test engine_integration golden_render_0082::`（ゴールデン WAV 回帰。意図した DSP 変更は `FLOAT_UPDATE_GOLDEN=1` で更新し PR に説明）。
   録音は `floatctl record-audio` / `record-midi`（`file:<wav>` / `midi-inject` 入力）で無人検証する。
-  受け入れ条件は `docs/tasks/_acceptance_template.md` の形式で機械判定可能に書く。
+  受け入れ条件は `docs/acceptance_template.md` の形式で機械判定可能に書く。
 - 報告書には、実行した `floatctl` / `floatui` / `float-audio-lab` の手順と数値（peak/rms/dropped/xrun、track 数、revision）、
   スクリーンショットのパスを貼る。「動くはず」を成功扱いにしない。
 
@@ -173,7 +173,7 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
 
 ### PRタイトル
 
-PRのタイトルと本文は日本語で書いてください（2026-10-04のユーザー指示。今後のPRにも適用）。`fix:`などの種別、コード識別子、コマンド、製品名は元の表記を保ちます。タイトルはコミットと同じ形式を推奨します。
+PRのタイトルと本文は日本語で書いてください（外部の寄稿者は英語でもかまいません）。`fix:`などの種別、コード識別子、コマンド、製品名は元の表記を保ちます。タイトルはコミットと同じ形式を推奨します。
 
 ```text
 fix(dsp): 最新のClippyでもステレオ処理を維持する
@@ -207,12 +207,12 @@ docs: 開発者向けのテスト手順を追加する
 
 ### PRの進め方（マージまで）
 
-リポジトリは`ALG-SIT/floatAIDAW`（2026-12に`maluyuu/floatAIDAW`から移した）。PRは次の順で進める。
+リポジトリは`ALG-SIT/floatDAW`。PRは次の順で進める。
 
 1. Draft PRを作り、selectorとDraft用preflightを通す。Readyにする前に全検証を通す必要はない。
 2. `ready_for_review`でReadyにし、選択された全レーンと`CI gate`を通す。
 3. ReadyにするとCodex（`chatgpt-codex-connector`）が自動でレビューする。修正をpushしたら`@codex review`とコメントして再依頼する。指摘は検証して修正をpushし、スレッドに返信して解決する。push後は選択CIが通ることを確認する。
-4. `CI gate`が成功し、最新headのCodexレビューで新しい指摘が出なくなったら`main`へマージする。GitHub Copilotのレビューは使わない（2026-12-11決定。利用枠不足で動かないことが続いたため）。
+4. `CI gate`が成功し、最新headのCodexレビューで新しい指摘が出なくなったら`main`へマージする。GitHub Copilotのレビューは使わない。
 
 レビューしやすいよう、大きなPRは責務単位で分割します。PR本文にはファイル一覧ではなく、利用者とシステムに起きる振る舞いの変化を書いてください。Draft PRは未確定事項を早期共有するときに使い、Readyにする前に説明、スクリーンショット、migration情報を揃えます。Ready後に選択CIと最新headのレビューを完了します。
 

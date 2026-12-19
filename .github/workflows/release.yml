@@ -1,11 +1,10 @@
 name: Release
 
-# Windows インストーラー専用。Actions の実行枠を使い切らないよう、
+# Windows インストーラー専用。CI 時間を抑えるため、
 # PR やブランチ push では回さず、タグ push か手動実行のときだけ起動する。
 #
-# macOS の .app / .dmg はこの workflow では作らない。macOS runner は
-# 課金レートが 10 倍で、同じものを手元の Mac の `bun run bundle` で
-# 生成できるため（docs/windows_build.md）。
+# macOS の .app / .dmg はこの workflow では作らない。同じものを
+# 手元の Mac の `bun run bundle` で生成できるため（docs/windows_build.md）。
 on:
   push:
     tags: ["v*"]

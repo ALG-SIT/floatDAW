@@ -85,29 +85,21 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn('failed', result.stdout)
 
     def test_macos_and_windows_are_verified_locally_not_on_hosted_runners(self):
-        # Owner decision: Actions minutes bill macOS x10 and Windows x2; these run on local machines.
+        # macOS and Windows are checked on local machines to keep CI time down.
         for text in ('macos-', 'windows-', 'platform-build', 'lane_platform', "runner.os == '"):
             with self.subTest(text=text):
                 self.assertNotIn(text, WORKFLOW)
-        heavy = "${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}"
         for runner in re.findall(r'runs-on:\s*(.+)', WORKFLOW):
             with self.subTest(runner=runner):
-                self.assertIn(runner.strip(), ('ubuntu-latest', heavy))
+                self.assertEqual(runner.strip(), 'ubuntu-latest')
 
-    def test_heavy_lanes_can_move_to_the_self_hosted_linux_runner(self):
-        # Hosted Linux minutes are capped by the organization's included usage.
-        # CI_HEAVY_RUNNER names the label served by ci/self-hosted-runner; unset falls back to hosted.
-        heavy = "    runs-on: ${{ vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}\n"
-        for name in ('browser-ui', 'rust-clippy', 'rust-test', 'backend'):
-            with self.subTest(job=name):
-                self.assertIn(heavy, WORKFLOW.split(f'  {name}:\n', 1)[1].split('    steps:', 1)[0])
-        # Hosted (x86_64) and self-hosted (arm64) runners must not share browser binaries.
+    def test_workflow_uses_only_github_hosted_runners(self):
+        for text in ('CI_HEAVY_RUNNER', 'self-hosted', 'vars.'):
+            with self.subTest(text=text):
+                self.assertNotIn(text, WORKFLOW)
         for key in re.findall(r'key: (playwright-.+)', WORKFLOW):
             with self.subTest(cache_key=key):
                 self.assertIn('${{ runner.arch }}', key)
-        for name in ('selector', 'gate'):
-            with self.subTest(job=name):
-                self.assertNotIn('CI_HEAVY_RUNNER', WORKFLOW.split(f'  {name}:\n', 1)[1].split('    steps:', 1)[0])
 
     def test_dispatch_is_an_unconditional_full_escape_hatch(self):
         self.assertNotIn('force_full:', WORKFLOW)
