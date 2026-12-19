@@ -517,25 +517,35 @@ pub(super) fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolRe
             })
         })
         .collect();
-    let sources = [
-        SoundSource::BuiltIn,
-        SoundSource::Plugin,
-        SoundSource::Factory,
-    ];
-    let groups = sources.map(|source| {
-        matching
-            .iter()
-            .copied()
-            .filter(|e| e.source == source)
-            .collect::<Vec<_>>()
-    });
-    let (builtin, plugin, preset) = (groups[0].len(), groups[1].len(), groups[2].len());
-    let ordered = match args.source {
-        Some(ListSoundsSource::Builtin) => groups[0].clone(),
-        Some(ListSoundsSource::Plugin) => groups[1].clone(),
-        Some(ListSoundsSource::Preset) => groups[2].clone(),
-        None => (0..builtin.max(plugin).max(preset))
-            .flat_map(|i| groups.iter().filter_map(move |group| group.get(i).copied()))
+    let mut registered_plugins = Vec::new();
+    let mut unregistered_plugins = Vec::new();
+    let mut builtins = Vec::new();
+    let mut factories = Vec::new();
+    for entry in matching {
+        match entry.source {
+            SoundSource::Plugin if entry.registered_sound_count > 0 => {
+                registered_plugins.push(entry);
+            }
+            SoundSource::Plugin => unregistered_plugins.push(entry),
+            SoundSource::BuiltIn => builtins.push(entry),
+            SoundSource::Factory => factories.push(entry),
+        }
+    }
+    let builtin = builtins.len();
+    let plugin = registered_plugins.len() + unregistered_plugins.len();
+    let preset = factories.len();
+    let ordered: Vec<_> = match args.source {
+        Some(ListSoundsSource::Builtin) => builtins,
+        Some(ListSoundsSource::Plugin) => registered_plugins
+            .into_iter()
+            .chain(unregistered_plugins)
+            .collect(),
+        Some(ListSoundsSource::Preset) => factories,
+        None => registered_plugins
+            .into_iter()
+            .chain(unregistered_plugins)
+            .chain(builtins)
+            .chain(factories)
             .collect(),
     };
     let items: Vec<Value> = ordered
@@ -543,12 +553,24 @@ pub(super) fn list_sounds(sounds: &SoundCatalog, args: ListSoundsArgs) -> ToolRe
         .skip(args.offset)
         .take(limit)
         .map(|e| {
-            json!({
+            let mut item = json!({
                 "id": e.id,
                 "name": e.name,
                 "role": e.role.label(),
                 "source": e.source.label(),
-            })
+            });
+            if e.source == SoundSource::Plugin {
+                if e.registered_sound_count > 0 {
+                    item["sound_status"] = json!("registered");
+                    item["registered_sound_count"] = json!(e.registered_sound_count);
+                } else {
+                    item["sound_status"] = json!("unregistered");
+                    item["registration_hint"] = json!(
+                        "No registered sound yet. Open the editor (open_plugin_editor), inspect (get_plugin_editor_snapshot), select a sound (plugin_editor_input), verify audio, then register it with save_plugin_preset."
+                    );
+                }
+            }
+            item
         })
         .collect();
     let next_offset = args.offset.saturating_add(items.len());

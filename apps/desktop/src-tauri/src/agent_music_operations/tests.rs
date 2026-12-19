@@ -1171,6 +1171,50 @@ fn external_sounds_odd_pages_reproduce_order_without_gaps_or_duplicates() {
 }
 
 #[test]
+fn external_sounds_prioritize_registered_then_unregistered_then_builtin() {
+    let plugins = [
+        crate::plugin_catalog::PluginCatalogEntry {
+            id: "vst3:unregistered".into(),
+            backend: float_plugin::BackendKind::Vst3,
+            name: "Unregistered Synth".into(),
+            role: float_plugin::PluginCapability::Instrument,
+            available: true,
+            enabled: true,
+            availability_reason: None,
+            bundle_path: None,
+        },
+        crate::plugin_catalog::PluginCatalogEntry {
+            id: "au:registered".into(),
+            backend: float_plugin::BackendKind::Au,
+            name: "Registered Keys".into(),
+            role: float_plugin::PluginCapability::Instrument,
+            available: true,
+            enabled: true,
+            availability_reason: None,
+            bundle_path: None,
+        },
+    ];
+    let mut catalog = SoundCatalog::new(&plugins);
+    catalog.set_registered_sound_count("au:registered", 2);
+    let result =
+        read_music_state("list_sounds", json!({"kind": "instrument"}), &empty(), &catalog)
+            .unwrap();
+    let items = result["sounds"].as_array().unwrap();
+    assert_eq!(items[0]["id"], json!("au:registered"));
+    assert_eq!(items[0]["sound_status"], json!("registered"));
+    assert_eq!(items[0]["registered_sound_count"], json!(2));
+    assert_eq!(items[1]["id"], json!("vst3:unregistered"));
+    assert_eq!(items[1]["sound_status"], json!("unregistered"));
+    assert!(
+        items[1]["registration_hint"]
+            .as_str()
+            .unwrap()
+            .contains("save_plugin_preset")
+    );
+    assert_eq!(items[2]["source"], json!("built-in"));
+}
+
+#[test]
 fn external_sounds_report_unstarted_scan() {
     let result = read(&empty(), "list_sounds", json!({"kind":"instrument"}));
     assert_eq!(result["plugin_scan"]["phase"], "idle");

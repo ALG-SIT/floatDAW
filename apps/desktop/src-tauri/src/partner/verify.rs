@@ -145,7 +145,7 @@ pub(crate) fn measurement_completed(result: &Value) -> bool {
 const READINESS_NOTE: &str =
     "External plug-ins cannot confirm that their samples or patches finished loading.";
 /// Shared explanation for silence rendered by an external plug-in.
-pub(crate) const EXTERNAL_SILENCE: &str = "Its external plug-in may have no sound loaded (Kontakt, Komplete Kontrol and Battery start empty), may still be loading, or may not render offline. Do not replace it on this evidence alone; tell the user to play it back and choose a sound in the plug-in window if it stays silent.";
+pub(crate) const EXTERNAL_SILENCE: &str = "Its external plug-in may have no sound loaded (Kontakt, Komplete Kontrol and Battery start empty), may still be loading, or may not render offline. Open its editor (open_plugin_editor), inspect the screenshot (get_plugin_editor_snapshot), select a fitting sound in the vendor browser (plugin_editor_input), verify audio, and register it with save_plugin_preset instead of falling back to a built-in or asking the user to choose a sound.";
 
 /// Checks that an edited or new part is audible when rendered alone.
 pub(crate) fn check_part_audible(name: &str, part: Option<Levels>) -> Check {

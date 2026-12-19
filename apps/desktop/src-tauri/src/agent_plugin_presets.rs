@@ -135,7 +135,7 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<SaveArgs>(
             "save_plugin_preset",
-            "Save the current sound of an AU or VST3 plug-in instance under a new name for list_plugin_presets and load_plugin_preset. Stop transport and finish native gestures first. Captures opaque backend-specific state; AU and VST3 presets are not interchangeable. Use after selecting a sound with native computer use or the user.",
+            "Register the current sound of an AU or VST3 plug-in instance under a new name for list_plugin_presets and load_plugin_preset. Use after opening the editor (open_plugin_editor), inspecting it (get_plugin_editor_snapshot), selecting a sound (plugin_editor_input), and confirming it plays. Stop transport and finish native gestures first. Captures opaque backend-specific state; AU and VST3 presets are not interchangeable.",
         ),
         description::<SearchSoundsArgs>(
             "search_plugin_sounds",
@@ -213,6 +213,35 @@ fn headers(config_dir: &Path, refresh: bool) -> Vec<PresetHeader> {
         .as_ref()
         .map(|(_, _, _, headers)| headers.clone())
         .unwrap_or_default()
+}
+
+/// Canonical lookup key for matching backend-qualified plug-in IDs across catalogs.
+pub(crate) fn plugin_id_key(id: &str) -> String {
+    match id.split_once(':') {
+        Some((backend, _)) if backend.eq_ignore_ascii_case("vst3") => id.to_ascii_lowercase(),
+        _ => id.to_owned(),
+    }
+}
+
+/// Counts registered presets and ready captured sounds per installed plug-in ID.
+pub(crate) fn registered_sound_counts(
+    config_dir: &Path,
+    plugins: &[PluginCatalogEntry],
+) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    for preset in plugin_presets::resolve(&headers(config_dir, false), plugins) {
+        *counts.entry(plugin_id_key(&preset.plugin_id)).or_default() += 1;
+    }
+    for (manifest, _) in plugin_sound_library::list_captured_sounds(config_dir) {
+        if manifest.probe.status == "ready"
+            && plugin_sound_library::is_ready(config_dir, &manifest.sound_id)
+        {
+            *counts
+                .entry(plugin_id_key(&manifest.plugin_id))
+                .or_default() += 1;
+        }
+    }
+    counts
 }
 
 fn invalid(field: &str, message: impl Into<String>) -> ToolError {
