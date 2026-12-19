@@ -756,27 +756,6 @@ impl AiProvider for RealAiProvider {
             let client = build_client(timeout)?;
             match kind {
                 AiProviderKind::OpenAi
-                    if !crate::ai_reasoning::static_levels(kind, model)
-                        .levels
-                        .is_empty() =>
-                {
-                    // Chat Completions cannot combine function calling with
-                    // reasoning on these models; Responses can.
-                    chatgpt_chat(
-                        &client,
-                        kind,
-                        endpoint,
-                        model,
-                        secret,
-                        messages,
-                        system_instruction,
-                        schema,
-                        on_text_delta,
-                        allow_loopback_http_for_https,
-                    )
-                    .await
-                }
-                AiProviderKind::OpenAi
                 | AiProviderKind::Anthropic
                 | AiProviderKind::OpenAiCompatible(_)
                 | AiProviderKind::AnthropicCompatible(_) => {
@@ -3508,6 +3487,10 @@ async fn responses_tools(
             crate::ai_reasoning::resolve(kind, &levels, request.reasoning, request.effort);
         if let Some(reasoning) = crate::ai_reasoning::responses_reasoning(resolved) {
             body["reasoning"] = reasoning;
+            // Stateless turns carry the reasoning thread as encrypted items;
+            // the public API returns them by default, and this value keeps the
+            // ChatGPT endpoint (which follows the Codex client) doing the same.
+            body["include"] = json!(["reasoning.encrypted_content"]);
         }
     }
     let value = chatgpt_send(client, &base, &token, &body, request.on_stream.as_ref()).await?;
@@ -4290,6 +4273,7 @@ mod chatgpt_plan_adapter_tests {
         let body: serde_json::Value =
             serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["reasoning"], json!({"effort": "xhigh"}));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert!(body.get("max_output_tokens").is_none());
     }
 
