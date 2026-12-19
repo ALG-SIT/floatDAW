@@ -18,6 +18,8 @@ mod agent_visual;
 mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;
+/// Reasoning levels per provider and model.
+pub mod ai_reasoning;
 mod ai_reply_style;
 pub mod ai_tools;
 mod app_update;
