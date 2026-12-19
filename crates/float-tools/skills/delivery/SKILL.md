@@ -27,4 +27,4 @@ description: 保存したプロジェクトと全曲のレンダーを確認し�
 
 ## 書き出しartifactの照合
 
-`export_audio`が返した`request_id`を`get_export_status`へ渡して完了を確認する。完了した`artifact`のengine `job_id`、ProjectId、`render_revision`、範囲とsample rate、`durable`、`manifest_path`を記録する。request IDとengine job IDを混同しない。再起動後は`get_export_artifact`が公開されている場合だけ、記録したmanifestを渡し、保存されたfile length／hashとの一致を確認する。非公開ならschema照会を繰り返さず、回収できない検証項目を報告する。同じpathへの再exportや移動・改変で一致しなくなった場合は、古いmanifestを現在のWAVの根拠にしない。復旧・hash一致は音質や現在revisionの検証ではなく、最終WAVの測定を省略しない。指定がなければrevision等で区別できる出力名を使い、過去の成果物を不用意に上書きしない。
+`export_audio`が返した`request_id`を`get_export_status`へ渡して完了を確認する。完了した`artifact`のengine `job_id`、ProjectId、`render_revision`、範囲とsample rate、`durable`、`manifest_path`を記録する。request IDとengine job IDを混同しない。manifestは音声ファイルの隣ではなくアプリデータ配下の`exports/<job_id>.float-export.json`に保存される（直近200件を保持）。再起動後は`get_export_artifact`が公開されている場合だけ、記録したmanifestを渡し、保存されたfile length／hashとの一致を確認する。非公開ならschema照会を繰り返さず、回収できない検証項目を報告する。同じpathへの再exportや移動・改変で一致しなくなった場合は、古いmanifestを現在のWAVの根拠にしない。復旧・hash一致は音質や現在revisionの検証ではなく、最終WAVの測定を省略しない。指定がなければrevision等で区別できる出力名を使い、過去の成果物を不用意に上書きしない。
