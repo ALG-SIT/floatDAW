@@ -71,7 +71,7 @@ function analyzerPath(columns: readonly number[], close: boolean): string {
 }
 
 export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; meters: DeviceMeters; sampleRate: number }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const settings = {
     lowGainDb: ctl.value("low_gain_db"),
     midGainDb: ctl.value("mid_gain_db"),
@@ -139,8 +139,6 @@ export function EqDevice({ ctl, meters, sampleRate }: { ctl: DeviceController; m
     <div className="device-layout device-eq">
       <DeviceScreen
         label={t("device.eq.display")}
-        hint={th("device.eq.hint")}
-        idleText={t("device.idle")}
         live={meters.live}
         footer={
           <span className="device-legend">

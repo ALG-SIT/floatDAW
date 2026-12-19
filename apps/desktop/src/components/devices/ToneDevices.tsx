@@ -23,7 +23,7 @@ function heat(driveDb: number): string {
 }
 
 export function SaturatorDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const drive = ctl.value("drive_db");
   const trim = ctl.value("output_trim_db");
   const mix = ctl.value("mix", 1);
@@ -65,7 +65,7 @@ export function SaturatorDevice({ ctl, meters }: { ctl: DeviceController; meters
   return (
     <div className="device-layout device-tone" style={{ ["--device-heat" as string]: tone }}>
       <div className="device-stage">
-        <DeviceScreen label={t("device.sat.display")} hint={th("device.sat.hint")}>
+        <DeviceScreen label={t("device.sat.display")}>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${SW} ${SH}`} className="device-svg" data-testid="saturator-display" {...drag}>
             <rect x={box.x} y={box.y} width={box.size} height={box.size} className="device-plot-bg" />
             <line x1={tx(-1.25)} y1={ty(-1.25)} x2={tx(1.25)} y2={ty(1.25)} className="device-unity" />
@@ -125,7 +125,7 @@ const CHORUS_WINDOW_S = 4;
 const VOICE_TONES = ["#6fc3d9", "#e3b25a", "#c792d8"];
 
 export function ChorusDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const rate = ctl.value("rate_hz", 0.8);
   const depth = ctl.value("depth_ms", 6);
   const voices = Math.round(ctl.value("voices", 3)) >= 3 ? 3 : 2;
@@ -163,7 +163,7 @@ export function ChorusDevice({ ctl, meters }: { ctl: DeviceController; meters: D
   return (
     <div className="device-layout device-tone">
       <div className="device-stage">
-        <DeviceScreen label={t("device.chorus.display")} hint={th("device.chorus.hint")}>
+        <DeviceScreen label={t("device.chorus.display")}>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${CW} ${CH}`} className="device-svg" data-testid="chorus-display" {...drag}>
             <rect x={CP.left} y={CP.top} width={plotW} height={plotH} className="device-plot-bg" />
             {[0, 1, 2, 3, 4].map((second) => (

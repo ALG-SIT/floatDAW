@@ -390,7 +390,7 @@ describe("built-in device editors", () => {
     expect(previews.at(-1)).toMatchObject({ paramId: "high_gain_db", value: 0 });
   });
 
-  it("draws the live analyzer for the EQ and hides the idle hint while audio runs", async () => {
+  it("draws the live analyzer for the EQ without idle explanation text", async () => {
     meters = {
       instance_id: "inst-float.eq",
       processed_frames: 0,
@@ -400,7 +400,7 @@ describe("built-in device editors", () => {
       spectrum: { bin_hz: 23.4375, input_db: new Array(854).fill(-40), output_db: new Array(854).fill(-30) },
     };
     await render("float.eq");
-    expect(container.querySelector(".device-screen-idle")).not.toBeNull();
+    expect(container.querySelector(".device-screen-idle")).toBeNull();
     await act(async () => {
       // The first idle read backs off to 250 ms before live polling resumes.
       await vi.advanceTimersByTimeAsync(700);
@@ -538,11 +538,10 @@ describe("built-in device editors", () => {
     ]);
   });
 
-  it("says so plainly when no zone holds a sample", async () => {
+  it("renders no key zone tints or empty explanation when no zone holds a sample", async () => {
     await render("float.sampler");
-    // A sampler has no voice of its own, so an empty one must explain itself.
     expect(container.querySelectorAll(".sampler-key-zone")).toHaveLength(0);
-    expect(container.querySelector(".sampler-empty")).not.toBeNull();
+    expect(container.querySelector(".sampler-empty")).toBeNull();
   });
 
   it("pages all MIDI notes without committing or leaving a held key sounding", async () => {

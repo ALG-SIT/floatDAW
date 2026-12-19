@@ -174,8 +174,8 @@ describe("SettingsModal", () => {
     const html = renderServerString("en", { settings: advanced, onChangeDefaultInstrument: () => undefined });
     expect(html).toContain('id="settings-default-instrument"');
     expect(html).toContain("None (empty track)");
-    // 詳細モードでは説明文（levelHelp）を出さない。かんたんでは出す。
-    expect(html).toContain("Easy shows hints");
+    // 説明文（levelHelp）はかんたん・詳細のどちらでも出さない。
+    expect(html).not.toContain("Easy shows hints");
     const advancedContext = renderToString(
       <I18nProvider initialLanguage="en" initialTerminologyMode="technical">
         <SettingsModal settings={advanced} outputDevices={outputDevices} inputDevices={inputDevices}

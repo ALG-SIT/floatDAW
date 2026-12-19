@@ -16,10 +16,9 @@ describe("float.preamp frontend registration", () => {
   });
 
   for (const { code } of LANGUAGE_OPTIONS) {
-    it(`${code} has a name and description`, () => {
+    it(`${code} has a name`, () => {
       const dictionary = dictionaryFor(code);
       expect(dictionary["effect.preamp.name"].trim().length).toBeGreaterThan(0);
-      expect(dictionary["effect.preamp.description"].trim().length).toBeGreaterThan(0);
     });
   }
 

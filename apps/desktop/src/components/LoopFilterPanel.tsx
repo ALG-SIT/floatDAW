@@ -1,5 +1,4 @@
 import { useId, useState, type ReactNode } from "react";
-import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import {
@@ -105,7 +104,7 @@ export function LoopFilterPanel({ draft, onChange, bpmError, children }: {
   bpmError: boolean;
   children: ReactNode;
 }) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
   const [open, setOpen] = useState<"bpm" | "key" | "genre" | "mood" | null>(null);
   const panelId = useId();
   const errorId = useId();
@@ -172,17 +171,14 @@ export function LoopFilterPanel({ draft, onChange, bpmError, children }: {
           />
         </div>
       </div>}
-      {(open === "genre" || open === "mood") && <>
+      {(open === "genre" || open === "mood") && (
         <div className="loop-candidate-options" role="group" aria-label={t(open === "genre" ? "loopFilter.genre" : "loopFilter.mood")}>
           {[...(open === "genre" ? GENRE_CANDIDATES : MOOD_CANDIDATES), "unknown"].map(value => <button key={value} type="button"
             aria-pressed={draft[open] === value} onClick={() => update({ [open]: draft[open] === value ? "" : value })}>
             {value === "unknown" ? t("loopFilter.unknown") : t("loopE.candidate", { genre: candidateLabel(t, open, value) })}
           </button>)}
         </div>
-        {!isAdvanced && <p className="loop-filter-hint" title={th("loopFilter.hintDetail")}>
-          <Icon name="info" size={12} /><span>{th("loopFilter.hint")}</span>
-        </p>}
-      </>}
+      )}
     </div>}
   </section>;
 }

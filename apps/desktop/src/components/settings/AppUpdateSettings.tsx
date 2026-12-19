@@ -89,7 +89,6 @@ export function AppUpdateSettings({ disabled, onClose }: { disabled?: boolean; o
         ? "appUpdate.notConfigured" : "appUpdate.unavailable")}</p>
         : <>
           <h3 role="status">{stateLabel}</h3>
-          {!action && !offer && !checked && !error && <p>{t("appUpdate.manual")}</p>}
           {offer && <>
             {offer.verified && <p>{t("appUpdate.available", { version: offer.version })}</p>}
             {offer.notes && <p className="app-update-notes">{offer.notes}</p>}

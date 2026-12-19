@@ -308,15 +308,3 @@
   color: #111;
   box-shadow: 0 0 0 1px #111, 0 0 8px var(--shadow-color);
 }
-.piano-roll-container .piano-empty-hint {
-  position: absolute;
-  left: 16px;
-  padding: 4px 10px;
-  border: 1px dashed var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-1);
-  color: var(--text-secondary);
-  font-size: var(--font-xs);
-  pointer-events: none;
-  white-space: nowrap;
-}

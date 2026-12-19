@@ -104,7 +104,6 @@ input[type=range] { accent-color: var(--accent); }
 .song-section-list small { font-size: var(--font-sm); color: var(--text-secondary); }
 .song-section-list > button[aria-current=location] { background: var(--accent-soft); color: var(--selected-fg); }
 .song-section-dot { width: 10px; height: 10px; flex: 0 0 10px; border-radius: 50%; }
-.song-sections-empty { font-size: var(--font-sm); line-height: 1.6; color: var(--text-secondary); }
 .song-section-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .song-section-form label { font-size: var(--font-sm); }
 .song-section-form input { width: 100%; margin-top: 5px; padding: 6px; }
@@ -211,7 +210,6 @@ input[type=range] { accent-color: var(--accent); }
   .song-section-list small { font-size: var(--font-2xs); }
   /* In-flow inside the section strip, so it can never float over unrelated UI. */
   .song-section-form { flex: 0 0 220px; margin: 0; background: var(--surface-1); padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-lg); }
-  .song-sections-empty { display: none; }
   .selection-toolbar small { display: none; }
   .arrangement-grid { grid-template-columns: 150px minmax(0,1fr); }
   .timeline-viewport > .empty-timeline-prompt { left: 150px; }

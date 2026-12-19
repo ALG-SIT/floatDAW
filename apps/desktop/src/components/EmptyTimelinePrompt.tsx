@@ -23,13 +23,12 @@ export function EmptyTimelinePrompt({
   onAskAI,
   busy = false,
 }: EmptyTimelinePromptProps) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
 
   return (
     <div className="empty-timeline-prompt" data-testid="empty-timeline-prompt">
       <div className="empty-timeline-inner">
         <h2 className="empty-timeline-heading">{t("emptyTimeline.heading")}</h2>
-        {!isAdvanced && <p className="empty-timeline-sub">{th("emptyTimeline.subheading")}</p>}
 
         <div className="empty-timeline-actions">
           <button
@@ -41,7 +40,6 @@ export function EmptyTimelinePrompt({
             <Icon name="record" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.record")}</strong>
-              {!isAdvanced && <small>{th("emptyTimeline.recordDetail")}</small>}
             </span>
           </button>
 
@@ -54,7 +52,6 @@ export function EmptyTimelinePrompt({
             <Icon name="fileAudio" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.importFile")}</strong>
-              {!isAdvanced && <small>{th("emptyTimeline.importFileDetail")}</small>}
             </span>
           </button>
 
@@ -67,12 +64,9 @@ export function EmptyTimelinePrompt({
             <Icon name="partner" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.aiHelp")}</strong>
-              {!isAdvanced && <small>{th("emptyTimeline.aiHelpDetail")}</small>}
             </span>
           </button>
         </div>
-
-        {!isAdvanced && <p className="empty-timeline-drop">{th("emptyTimeline.drop")}</p>}
       </div>
     </div>
   );

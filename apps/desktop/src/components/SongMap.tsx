@@ -84,6 +84,5 @@ export function SectionNavigator({ project, selectedId, onSelect, busy, onAdd, o
         </div>;
       })}
     </div>
-    {!sections.length && <p className="song-sections-empty">{t('song.empty')}</p>}
   </nav>;
 }

@@ -49,25 +49,26 @@ describe("useI18n の操作レベル", () => {
   });
 });
 
-describe("詳細モードで説明文を出さない", () => {
+describe("説明文を出さない", () => {
   const empty = (mode: TerminologyMode) => withMode(mode, <EmptyTimelinePrompt onImportFile={() => {}} onRecord={() => {}} onAskAI={() => {}} busy={false} />);
 
-  it("空のタイムライン案内: 見出しと操作は残り、説明文だけ消える", () => {
-    const easy = empty("friendly");
-    const advanced = empty("technical");
-    for (const key of ["emptyTimeline.subheading", "emptyTimeline.recordDetail", "emptyTimeline.importFileDetail", "emptyTimeline.aiHelpDetail", "emptyTimeline.drop"] as const) {
-      expect(easy).toContain(en[key].replace(/'/g, "&#x27;"));
-      expect(advanced).not.toContain(en[key].replace(/'/g, "&#x27;"));
+  it("空のタイムライン案内: 見出しと操作だけを出す", () => {
+    for (const mode of ["friendly", "technical"] as const) {
+      const html = empty(mode);
+      expect(html).not.toContain("empty-timeline-sub");
+      expect(html).not.toContain("empty-timeline-drop");
+      expect(html).not.toContain("<small>");
+      expect(html).toContain(en["emptyTimeline.record"]);
     }
-    expect(advanced).toContain(en["emptyTimeline.record"]);
   });
 
-  it("選択なしのインスペクター: 見出しは残り、案内文が消える", () => {
+  it("選択なしのインスペクター: 見出しだけを出し、案内文は出さない", () => {
     const node = <ContextInspector selection={{ kind: "none" }} sampleRate={48000} busy={false} onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} />;
-    expect(withMode("friendly", node)).toContain(en["contextInspector.noSelection.detail"]);
-    const advanced = withMode("technical", node);
-    expect(advanced).not.toContain(en["contextInspector.noSelection.detail"]);
-    expect(advanced).toContain(en["contextInspector.noSelection.heading"]);
+    for (const mode of ["friendly", "technical"] as const) {
+      const html = withMode(mode, node);
+      expect(html).not.toContain("ci-empty-detail");
+      expect(html).toContain(en["contextInspector.noSelection.heading"]);
+    }
   });
 
   it("ノブのツールチップ: 値は残り、操作説明（knob.help）だけ消える。aria-label は変わらない", () => {

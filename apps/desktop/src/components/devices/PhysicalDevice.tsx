@@ -82,7 +82,7 @@ export function PhysicalDevice({ ctl, parameters, pluginId, meters, noteRange, i
   const title = t(`physical.float.${family}.name`);
   return <div className={`device-physical physical-${family}`} style={{ "--physical-accent": config.accent } as CSSProperties} aria-label={title}>
     <header className="physical-header">
-      <div className="physical-identity"><span className="physical-series">FLOAT / {String(Object.keys(FAMILIES).indexOf(family) + 1).padStart(2, "0")}</span><h2>{title}</h2><p>{t(`instrument.${family}.description`)}</p></div>
+      <div className="physical-identity"><span className="physical-series">FLOAT / {String(Object.keys(FAMILIES).indexOf(family) + 1).padStart(2, "0")}</span><h2>{title}</h2></div>
       <DeviceHeaderControls><div className="physical-model"><span className="physical-caption">{pt("physical.model")}</span>{model && <DeviceSegmented ctl={ctl} id="model" label={pt("physical.model")} options={options} />}</div></DeviceHeaderControls>
     </header>
     <PhysicalInsight key={instanceId} meters={meters} noteRange={noteRange}

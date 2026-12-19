@@ -441,14 +441,12 @@ export function StartupHub({
             <header className="startup-hub-header">
               <button type="button" className="startup-hub-btn" onClick={() => setShowSamples(false)}>{t("hub.backToHub")}</button>
               <h1>{t("hub.samplesTitle")}</h1>
-              {!isAdvanced && <p className="startup-hub-lead">{th("hub.samplesDesc")}</p>}
             </header>
 
             {sampleList.length === 0 ? (
               <div className="startup-hub-empty-state">
                 <Icon name="sample" size={48} />
                 <h2>{t("hub.samplesEmptyTitle")}</h2>
-                {!isAdvanced && <p>{th("hub.samplesEmptyDesc")}</p>}
                 <div className="startup-hub-empty-actions">
                   <button
                     type="button"

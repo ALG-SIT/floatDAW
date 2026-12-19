@@ -36,7 +36,7 @@ const SEGMENT = (EW - EP.left - EP.right) / 4;
 const LIMITS = { attack_ms: 5000, decay_ms: 5000, release_ms: 10000 } as const;
 
 function EnvelopeEditor({ ctl }: { ctl: DeviceController }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const attack = v(ctl, "attack_ms");
   const decay = v(ctl, "decay_ms");
   const sustain = v(ctl, "sustain");
@@ -98,7 +98,7 @@ function EnvelopeEditor({ ctl }: { ctl: DeviceController }) {
     release: `${t("device.release")} ${formatMs(release)}`,
   };
   return (
-    <DeviceScreen label={t("device.synth.envelope")} hint={th("device.synth.envelopeHint")}>
+    <DeviceScreen label={t("device.synth.envelope")}>
       <svg preserveAspectRatio="none" viewBox={`0 0 ${EW} ${EH}`} className="device-svg" data-testid="synth-envelope" {...drag}>
         <rect x={EP.left} y={top} width={EW - EP.left - EP.right} height={bottom - top} className="device-plot-bg" />
         <line x1={x3} x2={x3} y1={top} y2={bottom} className="device-grid" />
@@ -131,7 +131,7 @@ const fY = (db: number) => FP.top + (1 - (clamp(db, F_FLOOR_DB, F_TOP_DB) - F_FL
 const F_SPAN_Y = FH - FP.top - FP.bottom;
 
 function FilterEditor({ ctl }: { ctl: DeviceController }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const cutoff = v(ctl, "filter_cutoff_hz");
   const resonance = v(ctl, "filter_resonance");
   const envAmount = v(ctl, "filter_env_amount");
@@ -164,7 +164,7 @@ function FilterEditor({ ctl }: { ctl: DeviceController }) {
     return { filter_resonance: clamp(resonance + (direction === "up" ? 1 : -1) * (fine ? 0.01 : 0.05), 0, 1) };
   });
   return (
-    <DeviceScreen label={t("device.synth.filter")} hint={th("device.synth.filterHint")}>
+    <DeviceScreen label={t("device.synth.filter")}>
       <svg preserveAspectRatio="none" viewBox={`0 0 ${FW} ${FH}`} className="device-svg" data-testid="synth-filter" {...drag}>
         <rect x={FP.left} y={FP.top} width={FW - FP.left - FP.right} height={F_SPAN_Y} className="device-plot-bg" />
         {[100, 1000, 10000].map((hz) => (
