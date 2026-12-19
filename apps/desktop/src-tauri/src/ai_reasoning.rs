@@ -239,6 +239,48 @@ fn lm_studio_levels(id: &str) -> ReasoningLevels {
     }
 }
 
+/// LM Studio Responses `reasoning.effort` for a saved setting. A listed model
+/// gets the level its slider shows, so an untouched setting sends the model's
+/// default. Other models keep the older on/off mapping.
+pub fn lm_studio_effort(
+    model: &str,
+    reasoning: bool,
+    effort: Option<PartnerEffort>,
+) -> &'static str {
+    let levels = lm_studio_levels(&model.to_ascii_lowercase());
+    if levels.levels.is_empty() {
+        return crate::ai_tools::response_effort(reasoning, effort);
+    }
+    let level = match resolve(&AiProviderKind::LmStudio, &levels, reasoning, effort) {
+        Resolved::Off => PartnerEffort::Off,
+        Resolved::Level(level) => level,
+        Resolved::Default | Resolved::On => levels
+            .default
+            .as_deref()
+            .and_then(PartnerEffort::parse)
+            .unwrap_or(PartnerEffort::Medium),
+    };
+    match level {
+        PartnerEffort::Off => "none",
+        level => level.as_str(),
+    }
+}
+
+#[test]
+fn lm_studio_sends_the_level_the_slider_shows() {
+    // gpt-oss has no off position: an untouched setting runs at its default.
+    assert_eq!(
+        lm_studio_effort("openai/gpt-oss-20b", false, None),
+        "medium"
+    );
+    assert_eq!(lm_studio_effort("qwen/qwen3-30b", false, None), "none");
+    assert_eq!(
+        lm_studio_effort("qwen/qwen3-30b", true, Some(PartnerEffort::High)),
+        "high"
+    );
+    assert_eq!(lm_studio_effort("some-model", false, None), "none");
+}
+
 /// Reads one entry of the ChatGPT sign-in model list (`supported_reasoning_levels`
 /// and `default_reasoning_level`). Levels this app cannot send (such as
 /// `ultra` or `persistent`) are left out.

@@ -1848,7 +1848,7 @@ async fn chat_tools_lm_studio(
     let tools = request.tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)})).collect::<Vec<_>>();
     let started = std::time::Instant::now();
     let streaming = request.on_stream.is_some();
-    let effort = crate::ai_tools::response_effort(request.reasoning, request.effort);
+    let effort = crate::ai_reasoning::lm_studio_effort(model, request.reasoning, request.effort);
     let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":effort},"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":streaming});
     let mut retried_malformed_tool_xml = false;
     let value: serde_json::Value = loop {
