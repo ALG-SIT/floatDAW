@@ -229,6 +229,22 @@ fn export_writes_only_audio_to_output_dir_and_manifest_to_configured_dir() {
         std::fs::canonicalize(&output).unwrap()
     );
     assert_eq!(recovered.files, artifact.files);
+    // Manifests written before 0.5.0 sit beside the audio and stay recoverable.
+    let mut legacy_name = recovered.output_path.file_name().unwrap().to_os_string();
+    legacy_name.push(format!(".{}.float-export.json", artifact.job_id));
+    let legacy_path = recovered.output_path.with_file_name(legacy_name);
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    legacy["manifest_path"] = serde_json::json!(legacy_path);
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let legacy_recovered = float_engine::recover_export_artifact(
+        &legacy_path,
+        artifact.project_id,
+        Some(&artifact.job_id),
+    )
+    .unwrap();
+    assert_eq!(legacy_recovered.files, artifact.files);
+    std::fs::remove_file(&legacy_path).unwrap();
     drop(runtime);
     service.shutdown().unwrap();
 }

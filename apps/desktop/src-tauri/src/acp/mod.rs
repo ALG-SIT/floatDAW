@@ -1565,11 +1565,23 @@ async fn dispatch(
             // An agent that ignores session/cancel (or a native background tool that
             // outlives it) is disconnected after a short grace period.
             let watched = Arc::clone(&connection);
+            // Only the turn being cancelled is watched; a prompt that starts after it
+            // ends installs a new run and must not inherit this deadline.
+            let cancelled_run = connection
+                .gate
+                .lock()
+                .ok()
+                .and_then(|gate| gate.run_api.clone());
             tokio::spawn(async move {
                 let deadline = tokio::time::Instant::now() + CANCEL_GRACE;
                 let turn_running = || {
                     watched.busy.load(Ordering::Acquire)
-                        && watched.gate.lock().is_ok_and(|gate| gate.run_api.is_some())
+                        && watched.gate.lock().is_ok_and(|gate| {
+                            match (&gate.run_api, &cancelled_run) {
+                                (Some(current), Some(cancelled)) => Arc::ptr_eq(current, cancelled),
+                                _ => false,
+                            }
+                        })
                 };
                 while turn_running() && !watched.stop.is_cancelled() {
                     if tokio::time::Instant::now() >= deadline {

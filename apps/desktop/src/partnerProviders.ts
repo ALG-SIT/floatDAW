@@ -78,10 +78,7 @@ export function reasoningCurrent(ai: PartnerAiSettings, info: ReasoningLevels | 
   const levels = info?.levels ?? [];
   const effort = ai.partner_effort;
   if (effort && levels.includes(effort)) return effort;
-  if (ai.partner_reasoning && !effort) {
-    if (levels.includes("on")) return "on";
-    if (levels.includes("medium")) return "medium";
-  }
+  if (ai.partner_reasoning && !effort && levels.includes("on")) return "on";
   return info?.default && levels.includes(info.default) ? info.default : levels[0] ?? "";
 }
 /** Settings that carry one slider position: the boolean stays for older builds, the level is stored beside it. */

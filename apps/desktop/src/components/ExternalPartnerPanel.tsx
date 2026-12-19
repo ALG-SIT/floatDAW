@@ -94,6 +94,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
   const composer = useRef<HTMLTextAreaElement | null>(null);
   const sessionHistory = useRef(new Map<string, AcpEntry[]>());
   const pendingSettings = useRef(new Map<string, PendingSetting>());
+  const settingsQueue = useRef(Promise.resolve());
   const [commandIndex, setCommandIndex] = useState(0);
   const follow = useRef(true);
   const label = acpAgentLabel(agent);
@@ -163,7 +164,14 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     const current = latest.current;
     if (!entry || entry.inflight || entry.value === undefined || !current.session) return;
     clearTimeout(entry.timer); entry.timer = undefined;
-    const value = entry.value; entry.value = undefined; entry.inflight = true;
+    entry.inflight = true;
+    // The agent takes one request at a time, so settings queue behind each other and a prompt waits for them.
+    const previous = settingsQueue.current;
+    let release = () => {};
+    settingsQueue.current = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    const value = entry.value; entry.value = undefined;
+    if (value === undefined) { entry.inflight = false; release(); return; }
     const connectionId = current.session.connection;
     const model = current.view.model; const config = current.view.configs.find(item => item.id === key);
     try {
@@ -192,7 +200,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         setError(String(e));
       }
     } finally {
-      entry.inflight = false;
+      entry.inflight = false; release();
       if (entry.value !== undefined) void sendSetting(key);
       else if (pendingSettings.current.get(key) === entry) pendingSettings.current.delete(key);
     }
@@ -305,6 +313,8 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     follow.current = true;
     void run(async () => {
       setView(previous => ({ ...previous, settled: null, entries: [...previous.entries, { id: crypto.randomUUID(), kind: "user", text }] })); setPrompt("");
+      for (const key of [...pendingSettings.current.keys()]) void sendSetting(key);
+      while ([...pendingSettings.current.values()].some(entry => entry.inflight)) await settingsQueue.current;
       const result = await request<{ stopReason?: string }>({ action: "prompt", connection: session?.connection, text });
       if (result.stopReason !== "end_turn" && result.stopReason !== "cancelled" && !stopping.current) setError(t("acp.stopped", { reason: result.stopReason ?? "unknown" }));
     });

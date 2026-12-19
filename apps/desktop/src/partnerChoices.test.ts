@@ -34,8 +34,8 @@ it("offers only the levels the model reports and maps slider positions to settin
   const local = { levels: ["off", "low", "medium", "high"], default: "off" };
   expect(withReasoning(ai, "off")).toMatchObject({ partner_reasoning: false, partner_effort: "off" });
   expect(reasoningCurrent(withReasoning(ai, "off"), local)).toBe("off");
-  // Settings saved by older builds: the boolean alone means on (LM Studio's old default level) or off.
-  expect(reasoningCurrent({ ...ai, partner_reasoning: true }, local)).toBe("medium");
+  // Settings saved by older builds: the boolean alone runs at the model's default, as the backend resolves it.
+  expect(reasoningCurrent({ ...ai, partner_reasoning: true }, { ...info, default: "high" })).toBe("high");
   expect(reasoningCurrent({ ...ai, partner_reasoning: false }, local)).toBe("off");
   expect(reasoningCurrent(withReasoning(ai, "on"), { levels: ["off", "on"], default: "off" })).toBe("on");
 });

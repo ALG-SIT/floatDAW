@@ -588,6 +588,13 @@ fn export_manifest_path(manifest_dir: &Path, job_id: &str) -> PathBuf {
     manifest_dir.join(format!("{job_id}{EXPORT_MANIFEST_SUFFIX}"))
 }
 
+/// Where builds before 0.5.0 wrote the manifest: beside the audio, named after it.
+fn legacy_export_manifest_path(output: &Path, job_id: &str) -> PathBuf {
+    let mut name = output.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{job_id}{EXPORT_MANIFEST_SUFFIX}"));
+    output.with_file_name(name)
+}
+
 fn prepare_export_manifest_dir(dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let canonical = std::fs::canonicalize(dir)?;
@@ -811,7 +818,9 @@ pub fn recover_export_artifact(
                 .rendered_end_sample
                 .saturating_sub(artifact.selected_end_sample)
         || artifact.manifest_path.as_deref() != Some(manifest_path.as_path())
-        || export_manifest_path(manifest_dir, &job_uuid.to_string()) != manifest_path
+        || (export_manifest_path(manifest_dir, &job_uuid.to_string()) != manifest_path
+            && legacy_export_manifest_path(&artifact.output_path, &job_uuid.to_string())
+                != manifest_path)
     {
         return Err(ExportArtifactRecoveryError::InvalidManifest);
     }
