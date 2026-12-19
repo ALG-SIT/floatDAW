@@ -3,7 +3,7 @@
 //!
 //! Each chat request and each Draft refinement appends one JSON line to
 //! `<config_dir>/partner-conversations/<UTC date>.jsonl`: the messages sent,
-//! the provider and model, and the reply, route, Draft, artifacts, or error.
+//! the provider and model, and the reply, Draft, artifacts, or error.
 //! The record is never pruned, so a conversation can be diagnosed long after
 //! the chat panel was closed. Unlike the bounded per-run traces, it keeps the
 //! user's text, paths included; it stays on this machine. Credentials are
@@ -391,41 +391,13 @@ mod tests {
             },
             draft_id: None,
             base_revision: None,
-            route: crate::jev_router::RoutePlan {
-                mode: crate::jev_router::ResponseMode::ProposeProjectEdit,
-                project_summary: true,
-                selection_detail: false,
-                timeline_structure: false,
-                plugin_catalog: true,
-                action_catalog: false,
-                command_schema: false,
-                plan_required: false,
-                audio_analysis: false,
-                draft_only: false,
-                response_language: "ja".to_owned(),
-                plan_kind: crate::jev_router::RoutePlanKind::MidiTrack,
-                requires_new_track: true,
-                requires_new_clip: true,
-                sample_consideration: false,
-                existing_clip_edits_requested: false,
-                no_change_guard: crate::jev_router::NoChangeGuard::Unconditional,
-                source: crate::jev_router::RouteSource::Fallback,
-                reason: "test".to_owned(),
-                confidence: None,
-            },
-            proposal_status: crate::ai_planning::ProposalStatus::NotRequested,
-            validation_errors: Vec::new(),
-            repairable_plan: None,
-            repair_attempts: 0,
-            music_validation: None,
             plan_artifacts: artifacts,
             context_bytes: 0,
-            schema_bytes: None,
         }
     }
 
     #[test]
-    fn replies_keep_the_route_artifacts_and_partner_run_id() {
+    fn replies_keep_the_artifacts_and_partner_run_id() {
         let directory = tempfile::tempdir().unwrap();
         let artifact = |stage: &str, content: Value| crate::ai_planning::AiPlanArtifact {
             stage: stage.into(),
@@ -466,7 +438,6 @@ mod tests {
         assert_eq!(lines[0]["status"], "ok");
         assert_eq!(lines[0]["reply"], "Kontakt 8のトラックを作りました。");
         assert_eq!(lines[0]["run_id"], "1b83c3aa-705f-4d03-96b4-854a53b8a3fa");
-        assert_eq!(lines[0]["result"]["route"]["mode"], "propose_project_edit");
         assert_eq!(
             lines[0]["result"]["plan_artifacts"][0]["content"]["tool_calls"],
             3

@@ -40,7 +40,6 @@ mod factory_kit;
 /// Headless (no window, no Tauri) entry point.
 pub mod headless;
 mod hub_handoff;
-pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
 mod loop_search;

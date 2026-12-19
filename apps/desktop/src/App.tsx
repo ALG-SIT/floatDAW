@@ -98,7 +98,6 @@ export interface ChatMessage {
   content: string;
   provider?: string;
   draftId?: string;
-  route?: AiRouteSummary;
   streaming?: boolean;
   sourcePrompt?: string;
   productionSessionId?: string;
@@ -110,43 +109,9 @@ export interface ChatMessage {
   activity?: PartnerActivity;
 }
 
-export function localizedRouterFallback(
-  route: AiRouteSummary,
-  t: (key: MessageKey) => string,
-): string | null {
-  if (route.source !== "fallback") return null;
-  switch (route.reason) {
-    case "clarification_router_context_limit": return t("partner.fallbackContextLimit");
-    case "clarification_missing_user_message": return t("partner.fallbackMissingRequest");
-    case "clarification_router_timeout":
-    case "clarification_router_unavailable": return t("partner.fallbackRouterUnavailable");
-    default: return null;
-  }
-}
-
 interface AiProgressPlanStep {
   text: string;
   status: "pending" | "in_progress" | "done" | "blocked";
-}
-
-export interface AiRouteSummary {
-  mode: "answer_only" | "answer_with_project_context" | "propose_project_edit" | "ask_clarifying_question";
-  project_summary: boolean;
-  selection_detail: boolean;
-  timeline_structure: boolean;
-  plugin_catalog: boolean;
-  action_catalog: boolean;
-  command_schema: boolean;
-  source: "llm" | "fallback";
-  plan_required: boolean;
-  audio_analysis: boolean;
-  draft_only: boolean;
-  response_language: string;
-  requires_new_track: boolean;
-  requires_new_clip: boolean;
-  plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
-  reason: string;
-  confidence: number | null;
 }
 
 type AiPlanStep = Draft["plan"][number];
@@ -4093,9 +4058,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         response: { text: string; proposed_batch: unknown };
         draft_id?: string;
         base_revision?: number;
-        route: AiRouteSummary;
-        proposal_status: "not_requested" | "ready" | "needs_repair";
-        validation_errors: { code: string; message: string }[];
         plan_artifacts: { stage: string; status: string; content: unknown }[];
       }
 
@@ -4112,14 +4074,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       const modelMsg: ChatMessage = {
         id: `assistant-${reqId}`,
         role: "model",
-        content: localizedRouterFallback(res.route, t) ?? res.response.text,
+        content: res.response.text,
         provider: providerKey(provider),
         draftId: res.draft_id,
-        route: res.route,
         streaming: false,
         sourcePrompt: prompt,
-        proposalStatus: res.proposal_status,
-        validationErrors: res.validation_errors,
         planArtifacts: res.plan_artifacts ?? [],
       };
 

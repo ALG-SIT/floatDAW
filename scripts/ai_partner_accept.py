@@ -37,60 +37,49 @@ PREVIEW_FALLBACK_SECONDS = 4.0
 PROMPTS: tuple[dict[str, Any], ...] = (
     {
         "id": "P01_general_question",
-        "expected_route": "answer_only",
         "prompt": "MIDIとオーディオの違いを、DAW初心者向けに2文で説明してください。プロジェクトは編集しないでください。",
     },
     {
         "id": "P02_project_tempo_tracks",
-        "expected_route": "answer_with_project_context",
         "prompt": "このプロジェクトのテンポとトラック数だけを答えてください。編集はしないでください。",
     },
     {
         "id": "P03_selected_track_explanation",
-        "expected_route": "answer_with_project_context",
         "scope": "track",
         "prompt": "選択中のトラックについて、名前、種類、クリップ数、音楽上の役割を、確認できる事実と推測を分けて説明してください。編集はしないでください。",
     },
     {
         "id": "P04_gain_change",
-        "expected_route": "propose_project_edit",
         "prompt": "ゲイン値が最も大きい既存トラックのゲインを2 dB下げる変更をDraftとして提案してください。オーディオクリップやメディアは追加しないでください。",
     },
     {
         "id": "P05_reverb_addition",
-        "expected_route": "propose_project_edit",
         "prompt": "現在のプロジェクトで主旋律のトラックがあれば、そのトラックに内蔵リバーブを1つ追加する案をDraftで提案してください。対象が特定できなければ確認質問をしてください。",
     },
     {
         "id": "P06_four_bar_midi_track",
-        "expected_route": "propose_project_edit",
         "prompt": "現在のテンポと拍子に合わせ、4小節の短いカウンターメロディ用MIDIトラックを1つ作り、Float Synthを音源として設定する案をDraftで提案してください。",
     },
     {
         "id": "P07_lead_counter_melody",
-        "expected_route": "propose_project_edit",
         "prompt": "既存Leadの音域と音使いを確認し、それに沿ってぶつかりにくい4小節のカウンターメロディを作る案をDraftで提案してください。Leadの音高を確認できない場合は推測せず、その制約を説明してください。",
     },
     {
         "id": "P08_sixteen_bar_song",
-        "expected_route": "propose_project_edit",
         "prompt": "空のプロジェクトなら、112 BPM、Aマイナー、16小節でイントロ4小節・メイン8小節・アウトロ4小節の短い曲を制作する案をDraftで提案してください。ドラム、ベース、コード、主旋律を含め、実際に生成できる範囲と制約を説明してください。既存曲なら変更しないでください。",
     },
     {
         "id": "P09_refine_adjust",
-        "expected_route": "propose_project_edit",
         "prompt": "既存トラックのゲインを1 dBだけ下げるDraftを提案してください。後続のRefine確認では『もう少し控えめにして』というフィードバックを使い、親Draftとの関係を保った調整案を作ります。",
     },
     {
         "id": "P10_cancel_retry",
-        "expected_route": "answer_with_project_context",
         "prompt": "このプロジェクトのテンポを1文で答えてください。これはCancel/Retry受け入れ確認です。編集はしないでください。",
         "cancel_then_retry": True,
     },
 )
 
 ALIASES: dict[str, tuple[str, ...]] = {
-    "route": ("route", "route_plan", "routePlan", "route_mode", "routeMode", "routing_mode", "routingMode"),
     "context_bytes": ("context_bytes", "contextBytes", "context_size_bytes", "contextSizeBytes", "context_payload_bytes"),
     "schema_bytes": ("schema_bytes", "schemaBytes", "command_schema_bytes", "commandSchemaBytes", "serialized_schema_bytes"),
     "prompt_tokens": ("prompt_tokens", "promptTokens", "input_tokens", "inputTokens"),
@@ -100,7 +89,6 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "tool_call_ms": ("tool_call_ms", "toolCallMs", "time_to_tool_call_ms", "timeToToolCallMs"),
     "provider_duration_ms": ("provider_duration_ms", "providerDurationMs", "generation_ms", "generationMs", "duration_ms", "durationMs"),
     "validation_result": ("validation_result", "validationResult", "validation_status", "validationStatus", "validation"),
-    "repair_count": ("repair_count", "repairCount", "retry_count", "retryCount", "repairs", "repair_attempts", "repairAttempts"),
     "iteration_count": ("iteration_count", "iterationCount", "iterations", "loop_iterations", "loopIterations", "turn_count", "turnCount"),
     "tool_call_completed": ("tool_call_completed", "toolCallCompleted", "tool_call_complete", "toolCallComplete", "tool_completed", "toolCompleted"),
     "timeout": ("timeout", "timed_out", "timedOut", "is_timeout", "isTimedOut"),
@@ -438,8 +426,6 @@ def build_record(
         validation_result = metrics["validation_result"]
     elif draft is not None:
         validation_result = "accepted_as_draft"
-    elif fixture["expected_route"] == "propose_project_edit":
-        validation_result = "no_draft_returned"
     elif has_answer:
         validation_result = "answer_returned"
     else:
@@ -455,16 +441,9 @@ def build_record(
         None,
     )
     partner_run_status = partner_run_artifact.get("status") if partner_run_artifact else None
-    partner_run_content = partner_run_artifact.get("content") if partner_run_artifact else None
-    completion_outcome = (
-        partner_run_content.get("completion_outcome")
-        if isinstance(partner_run_content, dict) and partner_run_status == "completed"
-        else None
-    )
-    validation_errors = result.get("validation_errors") if isinstance(result, dict) else None
     return {
         "record_type": "inference",
-        "schema_version": 2,
+        "schema_version": 3,
         "response_text": response_text[: checks.RESPONSE_PREVIEW_CHARS],
         "response_text_chars": len(response_text),
         "response_text_truncated": len(response_text) > checks.RESPONSE_PREVIEW_CHARS,
@@ -474,12 +453,6 @@ def build_record(
             if isinstance(a, dict)
         ],
         "partner_run_status": partner_run_status,
-        "completion_outcome": completion_outcome,
-        "no_change_guard_proof": partner_run_content.get("no_change_guard_proof") if isinstance(partner_run_content, dict) else None,
-        "proposal_status": result.get("proposal_status") if isinstance(result, dict) else None,
-        "validation_error_codes": [
-            e.get("code") for e in (validation_errors if isinstance(validation_errors, list) else []) if isinstance(e, dict)
-        ],
         "music_validation": result.get("music_validation") if isinstance(result, dict) else None,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "prompt_id": fixture["id"],
@@ -487,9 +460,6 @@ def build_record(
         "request_id": request_id,
         "provider": provider,
         "model": model,
-        "expected_route": fixture["expected_route"],
-        "route": metrics["route"],
-        "route_source": "runtime_telemetry" if metrics["route"] is not None else "not_exposed_by_current_rpc",
         "prompt_bytes": len(fixture["prompt"].encode("utf-8")),
         "project_state_snapshot_bytes": json_bytes(state),
         "context_bytes": metrics["context_bytes"],
@@ -515,7 +485,6 @@ def build_record(
         "max_output_tokens_applied": output_limit_applied,
         "max_iterations_requested": requested_max_iterations,
         "validation_result": validation_result,
-        "repair_count": metrics["repair_count"],
         "draft_count": len(new_drafts),
         "draft_command_count": proposal_command_count(result, draft),
         "draft_change_count": draft_change_count(draft),
@@ -651,50 +620,6 @@ def restore_baseline(ctx: SimpleNamespace, state_start: Any, drafts_start: list[
     _drafts, state_end = ctx.capture_snapshot()
     restored = checks._history_top(state_end) == baseline
     return {"drafts_rejected": rejected, "undone": undone, "baseline_restored": restored}
-
-
-def validate_conditional_no_change_evidence(
-    fixture: dict[str, Any], record: dict[str, Any], evaluation: dict[str, Any]
-) -> dict[str, Any]:
-    """Require structured router and completion evidence for P08's no-change branch."""
-    if fixture.get("id") != "P08_sixteen_bar_song" or evaluation.get("outcome") != "left_existing_song":
-        return evaluation
-    route = record.get("route")
-    route = route if isinstance(route, dict) else {}
-    route_source = route.get("source")
-    route_mode = route.get("mode")
-    completion_outcome = record.get("completion_outcome")
-    partner_run_status = record.get("partner_run_status")
-    proof = record.get("no_change_guard_proof")
-    proof = proof if isinstance(proof, dict) else {}
-    guard = proof.get("guard")
-    guard = guard if isinstance(guard, dict) else {}
-    revision = proof.get("evaluated_revision")
-    verified_guard = (
-        guard.get("kind") == "conditional"
-        and guard == route.get("no_change_guard")
-        and proof.get("initial_evaluation") is True
-        and proof.get("current_evaluation") is True
-        and isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0
-        and revision == proof.get("current_revision")
-    )
-    if (
-        route_source != "llm"
-        or route_mode != fixture.get("expected_route")
-        or partner_run_status != "completed"
-        or completion_outcome != "no_change"
-        or not verified_guard
-    ):
-        return checks.result(
-            checks.FAIL,
-            "既存曲で編集がない結果に、成功した条件付きno_changeの構造化証拠がない",
-            "unverified_no_change",
-            route_source=route_source,
-            route_mode=route_mode,
-            partner_run_status=partner_run_status,
-            completion_outcome=completion_outcome,
-        )
-    return evaluation
 
 
 def run_trial(fixture: dict[str, Any], trial: int, ctx: SimpleNamespace) -> list[dict[str, Any]]:
@@ -838,7 +763,7 @@ def run_trial(fixture: dict[str, Any], trial: int, ctx: SimpleNamespace) -> list
         "drafts_after": final["drafts_after"],
         "response_text": records[-1]["response_text"],
         "error": final["error"],
-        "route": records[-1]["route"],
+        "partner_run_status": records[-1]["partner_run_status"],
         "scope_track_id": final["params"].get("scope_track_id") or (ctx.selected_track_id if fixture.get("scope") == "track" else None),
         "refine": records[-1].get("refine_result"),
     }
@@ -849,9 +774,6 @@ def run_trial(fixture: dict[str, Any], trial: int, ctx: SimpleNamespace) -> list
             "drafts_before": first["drafts_before"], "drafts_after": first["drafts_after"], "error": first["error"],
         }
     evaluation = checks.evaluate(case)
-    evaluation = validate_conditional_no_change_evidence(fixture, records[-1], evaluation)
-    mode = checks.route_mode(case["route"])
-    records[-1]["route_matches_expected"] = None if mode is None else mode == fixture["expected_route"]
     restore = restore_baseline(ctx, state_start, drafts_start)
     evaluation["detail"]["restore"] = restore
     if not restore["baseline_restored"]:

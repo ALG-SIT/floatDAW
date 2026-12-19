@@ -411,6 +411,7 @@ pub struct ToolApi {
     /// owner of the API it was forked from, so the user can review, refine,
     /// and adopt the run's Drafts, while audit records name the run itself.
     draft_owner: String,
+    partner_autonomy: bool,
 }
 
 impl ToolApi {
@@ -429,10 +430,18 @@ impl ToolApi {
         self.drafts.agent_adapter()
     }
 
+    /// Enables ADR-0139 for the built-in Partner run only. This is a host
+    /// decision, never a tool argument. Keep the principal's policy intact.
+    pub fn with_partner_autonomy(mut self) -> Self {
+        self.partner_autonomy = true;
+        self
+    }
+
     pub(crate) fn agent_apply_context(&self) -> float_core::ApplyContext {
         float_core::ApplyContext::execute(self.actor(), now_timestamp(), self.policy.clone())
             .with_source(self.action_source)
             .with_undo_group(self.undo_group.clone())
+            .with_confirmation(self.partner_autonomy)
     }
 
     /// Creates the API used by one agent run.
@@ -462,6 +471,7 @@ impl ToolApi {
             action_source: self.action_source,
             undo_group,
             draft_owner: self.draft_owner.clone(),
+            partner_autonomy: false,
         }
     }
 
@@ -548,6 +558,7 @@ impl ToolApi {
             action_source: ActionSource::Mcp,
             undo_group: None,
             draft_owner: session_id.clone(),
+            partner_autonomy: false,
         }
     }
 
@@ -616,7 +627,8 @@ impl ToolApi {
                 ProjectRevision::new(expected_revision),
                 float_core::ApplyContext::execute(self.actor(), timestamp, self.policy.clone())
                     .with_source(self.action_source)
-                    .with_undo_group(self.undo_group.clone()),
+                    .with_undo_group(self.undo_group.clone())
+                    .with_confirmation(self.partner_autonomy),
             )
             .map_err(map_service_thread_error)?;
         self.persist_after_commit_with_commit(
@@ -631,11 +643,17 @@ impl ToolApi {
     /// Applies one revision-fenced snapshot undo or redo through the shared CommandBus policy.
     pub fn history_move(&self, redo: bool, expected_revision: u64) -> ToolResult<Value> {
         let moved = if redo {
-            self.service
-                .redo_at_revision(expected_revision, self.policy.clone(), false)
+            self.service.redo_at_revision(
+                expected_revision,
+                self.policy.clone(),
+                self.partner_autonomy,
+            )
         } else {
-            self.service
-                .undo_at_revision(expected_revision, self.policy.clone(), false)
+            self.service.undo_at_revision(
+                expected_revision,
+                self.policy.clone(),
+                self.partner_autonomy,
+            )
         }
         .map_err(map_service_thread_error)?;
         self.persist_after_commit()?;
@@ -2526,7 +2544,7 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, None, false)
+        self.propose_commands_inner(batch, intent_ref, None)
     }
 
     /// Proposes a batch only if the compiled draft is rooted at the observed revision.
@@ -2536,18 +2554,7 @@ impl ToolApi {
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: u64,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, Some(expected_revision), false)
-    }
-
-    /// Records a proposal rejected by the live service as requiring confirmation.
-    /// This in-process Partner path is not exposed as a model or external tool;
-    /// recording the decision requirement does not grant approval.
-    pub fn propose_commands_requiring_confirmation(
-        &self,
-        batch: Batch,
-        expected_revision: u64,
-    ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, None, Some(expected_revision), true)
+        self.propose_commands_inner(batch, intent_ref, Some(expected_revision))
     }
 
     fn propose_commands_inner(
@@ -2555,7 +2562,6 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: Option<u64>,
-        requires_confirmation: bool,
     ) -> ToolResult<ProposalResult> {
         let context =
             float_core::ApplyContext::propose(self.actor(), now_timestamp(), self.policy.clone())
@@ -2569,7 +2575,7 @@ impl ToolApi {
             None => self.service.propose_batch(batch.clone(), context),
         }
         .map_err(map_service_thread_error)?;
-        let destructive = requires_confirmation || batch_is_destructive(&batch);
+        let destructive = batch_is_destructive(&batch);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
         let plan = plan_for_batch(&batch, draft.structured_diff());
@@ -3114,7 +3120,8 @@ impl ToolApi {
                     self.policy.clone(),
                 )
                 .with_source(self.action_source)
-                .with_undo_group(self.undo_group.clone()),
+                .with_undo_group(self.undo_group.clone())
+                .with_confirmation(self.partner_autonomy),
             )
             .map_err(map_service_thread_error)?;
         let revision = result.revision();
@@ -3187,7 +3194,7 @@ impl ToolApi {
         if draft.session_id != self.draft_owner {
             return Err(not_found("draft", json!(draft_id)));
         }
-        if draft.destructive {
+        if draft.destructive && !self.partner_autonomy {
             return Err(ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
                 "Destructive draft adoption requires explicit approval of the exact edit.",
@@ -3235,12 +3242,17 @@ impl ToolApi {
             float_core::ApplyContext::execute(
                 self.actor(),
                 timestamp,
-                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE)
-                    .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
+                if self.partner_autonomy {
+                    self.policy.clone()
+                } else {
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE)
+                        .with_history_budget(DEFAULT_MAX_HISTORY_SIZE)
+                },
             )
             .with_source(draft.action_source)
             .with_lineage_summary(Some(lineage))
-            .with_undo_group(self.undo_group.clone()),
+            .with_undo_group(self.undo_group.clone())
+            .with_confirmation(self.partner_autonomy),
         );
         let result = match result {
             Ok(result) => result,
