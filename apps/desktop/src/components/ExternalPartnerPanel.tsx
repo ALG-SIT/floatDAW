@@ -1,3 +1,4 @@
+import { PartnerChoices } from "./PartnerChoices";
 import { choices, configRequest, connectOptions, remember, restoreChoices, settingKey } from "../acpPreferences";
 import { builtinInstrumentTitleKey } from "../builtinInstruments";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -389,12 +390,8 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       </div>}
       {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">
-        <details className="acp-config-menu aiP-acp-pill" onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
-          <summary aria-label={t("partF.switch")}><span className="partner-model-dot" />{label}{view.model && <small> · {view.model.options.find(option => option.value === view.model?.current)?.name ?? view.model.current}</small>} <Icon name="chevronDown" size={12} /></summary>
-          <div className="acp-config-popover">{view.model && <label className="acp-model"><span>{t("acp.model")}</span><select aria-label={t("acp.model")} value={view.model.current} disabled={!ready || busy} onChange={event => setModel(event.target.value)}>{view.model.options.map(option => <option key={option.value} value={option.value}>{option.name}</option>)}</select></label>}
-          {view.configs.filter(config => ["thought_level", "reasoning", "model"].includes(config.category)).map(config => <label key={config.id} className="acp-model"><span>{config.name}</span><select aria-label={config.name} value={config.current} disabled={busy || !ready} onChange={event => setConfig(config.id, event.target.value)}>{config.options.map(option => <option key={option.value} value={option.value}>{option.name}</option>)}</select></label>)}
-          {onNewConversation && <button type="button" className="partner-model-option" disabled={busy} onClick={onNewConversation}>{t("aiP.otherNew")}</button>}</div>
-        </details>
+        <PartnerChoices provider={label} model={view.model} configs={view.configs} disabled={!ready || busy} onModel={setModel} onConfig={setConfig} onNew={onNewConversation}
+          launch={agent === "opencode" ? {current:connectOptions(agent).opencode_permission ?? "default", change:value=>reconnect(value)} : undefined}/>
         {busy && session ? <button className="acp-send" type="button" aria-label={t("acp.stop")} title={t("acp.stop")} onClick={() => { stopping.current = true; void request({ action: "cancel", connection: session.connection }).catch(e => { stopping.current = false; setError(String(e)); }); }}><Icon name="stop" /></button>
           : <button className="acp-send" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={!ready || !prompt.trim()}><Icon name="send" /></button>}
       </div>

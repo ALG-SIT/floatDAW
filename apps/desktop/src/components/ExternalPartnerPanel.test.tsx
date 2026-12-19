@@ -114,16 +114,14 @@ it("hides login choices after connecting and changes only the model acknowledged
   expect(container.querySelector(".acp-sign-in")).toBeNull();
   expect(button("Subscription").closest("details")?.open).toBe(false);
   expect(container.querySelector('[aria-label="参照する範囲"]')).toBeNull();
-  const select = container.querySelector<HTMLSelectElement>('select[aria-label="モデル"]');
-  if (!select) throw new Error("model picker");
-  expect([...select.options].map(o => o.textContent)).toEqual(["Model A", "Model B"]);
-  await act(async () => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(button("Model A").getAttribute("aria-pressed")).toBe("true");
+  await act(async () => button("Model B").click());
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_model", connection: "c", config_id: "model", value: "b" } });
-  expect(select.value).toBe("a");
+  expect(button("Model A").getAttribute("aria-pressed")).toBe("true");
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Model unavailable");
   rejectModel = false;
-  await act(async () => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-  expect(select.value).toBe("b");
+  await act(async () => button("Model B").click());
+  expect(button("Model B").getAttribute("aria-pressed")).toBe("true");
   const menu = container.querySelector<HTMLDetailsElement>(".acp-account-menu");
   const summary = menu?.querySelector("summary");
   if (!menu || !summary) throw new Error("account menu");
@@ -222,9 +220,7 @@ it("offers live ACP slash commands, plans and non-model settings", async () => {
   expect(choose.defaultPrevented).toBe(true);
   expect(prompt.value).toBe("/review ");
   expect(container.querySelector(".acp-argument-hint")?.textContent).toBe("Focus on arrangement");
-  const reasoning = container.querySelector<HTMLSelectElement>('select[aria-label="Reasoning"]');
-  if (!reasoning) throw new Error("reasoning selector");
-  await act(async () => { reasoning.value = "high"; reasoning.dispatchEvent(new Event("change", { bubbles: true })); });
+  await act(async () => button("高").click());
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_config", connection: "c", config_id: "reasoning", value: "high" } });
 });
 

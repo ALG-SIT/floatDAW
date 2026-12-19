@@ -22,3 +22,21 @@
 .partner-changes-list { margin: 4px 0 0; padding: 0; list-style: none; }
 .partner-changes-list li { padding-block: 4px; border-block-start: 1px solid var(--line-soft); }
 .partner-changes-list li > span:last-child:not(:only-child) { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.acp-composer-toolbar .partner-plus { display:grid;place-items:center;width:28px;height:28px;padding:0;background:transparent;color:var(--text-secondary);border:1px solid var(--line);border-radius:50% }
+.partner-panel .acp-config-menu > .partner-model-trigger { width:fit-content;max-width:100%;box-sizing:border-box;white-space:nowrap;gap:5px;background:var(--surface-2);border-radius:99px;font-size:12px }
+.partner-model-trigger svg,.partner-model-option svg { flex:none }
+.partner-model-trigger small { color:var(--text-secondary);max-width:38%;overflow:hidden;text-overflow:ellipsis }
+.partner-panel .partner-model-popover.acp-config-popover { inset-inline:0;width:100%;max-height:min(510px,60vh);grid-template-columns:minmax(0,1fr);gap:6px;padding:12px;font-size:12px;border-radius:14px;overscroll-behavior:contain;color:var(--text-primary);background:var(--surface-1) }
+.partner-model-popover b { display:flex;justify-content:space-between;font-size:11px;color:var(--text-secondary);font-weight:550 }
+.partner-model-popover b:not(:first-child) { border-top:1px solid var(--line);padding-top:9px }
+.partner-model-popover input[type=search],.partner-model-popover select { width:100%;min-width:0;box-sizing:border-box;height:28px;padding:4px 8px;border:1px solid var(--line);border-radius:7px;color:inherit;background:var(--surface-2) }
+.partner-model-popover .model-list { overflow:auto;max-height:126px;overscroll-behavior:contain }
+.partner-model-popover .model-list span { flex:1;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis }
+.partner-model-popover small { display:block;color:var(--text-secondary);overflow-wrap:anywhere;line-height:1.45;font-size:11px }
+.partner-model-popover output,.effort-rail button[aria-pressed=true] { color:var(--draft-accent) }
+.effort-rail input[type=range] { display:block;width:100%;margin:0;accent-color:var(--draft-accent) }
+.effort-rail > div,.policy-list { display:flex;justify-content:space-between;gap:3px;flex-wrap:wrap }
+.partner-panel .effort-rail button,.partner-panel .policy-list button { font-size:11px;background:transparent;color:var(--text-secondary);padding:2px;border:0;min-height:20px;overflow-wrap:anywhere }
+.partner-panel .policy-list button { flex:auto;min-height:26px;padding:3px 6px;border-radius:6px;background:var(--surface-2) }
+.partner-panel .policy-list button[aria-pressed=true],.partner-panel .effort-rail button[aria-pressed=true] { background:var(--surface-3);color:var(--text-primary);font-weight:600 }
+.partner-model-popover details summary {cursor:pointer;padding:4px 0}
