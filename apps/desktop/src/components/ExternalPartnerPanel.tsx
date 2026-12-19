@@ -315,6 +315,8 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       setView(previous => ({ ...previous, settled: null, entries: [...previous.entries, { id: crypto.randomUUID(), kind: "user", text }] })); setPrompt("");
       for (const key of [...pendingSettings.current.keys()]) void sendSetting(key);
       while ([...pendingSettings.current.values()].some(entry => entry.inflight)) await settingsQueue.current;
+      // Stop pressed while the settings were still going out: nothing reaches the agent.
+      if (stopping.current) return;
       const result = await request<{ stopReason?: string }>({ action: "prompt", connection: session?.connection, text });
       if (result.stopReason !== "end_turn" && result.stopReason !== "cancelled" && !stopping.current) setError(t("acp.stopped", { reason: result.stopReason ?? "unknown" }));
     });

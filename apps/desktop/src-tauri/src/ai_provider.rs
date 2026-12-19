@@ -411,6 +411,8 @@ pub const NO_AI_TIME_LIMIT: Duration = Duration::from_secs(100 * 365 * 24 * 60 *
 /// Bound on establishing a connection, so an endpoint that is not running
 /// fails instead of waiting forever. It does not limit a response.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total time the model listing spends asking Ollama for per-model reasoning levels.
+const OLLAMA_LEVELS_BUDGET: Duration = Duration::from_secs(3);
 
 /// Maximum number of characters of a provider-supplied error message forwarded to the UI.
 const MAX_PROVIDER_ERROR_CHARS: usize = 300;
@@ -639,10 +641,16 @@ impl AiProvider for RealAiProvider {
                         })
                         .collect::<Vec<_>>();
                     if *kind == AiProviderKind::Ollama {
-                        // Ollama reports each model's accepted values itself.
+                        // Ollama reports each model's accepted values itself. The lookups
+                        // share one deadline so a slow server cannot hold the listing;
+                        // models past it keep no reasoning control.
+                        let deadline = tokio::time::Instant::now() + OLLAMA_LEVELS_BUDGET;
                         for model in models.iter_mut().take(64) {
-                            model.reasoning =
-                                ollama_levels(&client, endpoint, &model.id, secret).await;
+                            let lookup = ollama_levels(&client, endpoint, &model.id, secret);
+                            match tokio::time::timeout_at(deadline, lookup).await {
+                                Ok(levels) => model.reasoning = levels,
+                                Err(_) => break,
+                            }
                         }
                     }
                     Ok(models)
