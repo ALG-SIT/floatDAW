@@ -396,7 +396,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         <button type="submit">{t("acp.loginSubmit")}</button>
       </form>}
       {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, t)} /> : (() => {
-        if (group[0].kind === "receipt") return <small role="status" key={group[0].id}>{group[0].text}</small>;
+        if (group[0].kind === "receipt") return null;
         const message = group[0] as AcpMessageEntry;
         return <PartnerMessageFrame as="article" key={message.id} messageId={message.id} role={message.kind === "user" ? "user" : "model"} className={`acp-message acp-message-${message.kind}`}>
           {message.kind === "text" && <span className="acp-avatar" aria-label={label}><Icon name="audio" size={18} /></span>}
@@ -412,12 +412,11 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       {view.settled && (view.settled.failed || !view.settled.settled) && <p role="status" className="ai-error-text">{t(view.settled.failed ? "acp.settledFailed" : "acp.settledIncomplete")}</p>}
       {busy && !turnTools && <p className="acp-working" role="status"><Icon name="loader" size={14} />{t("acp.working")}</p>}
       {view.plan.length > 0 && <section className="acp-plan" aria-label={t("acp.planTitle")}><strong>{t("acp.planTitle")}</strong><ol>{view.plan.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol></section>}
-      {view.permissions.map(item => <AcpPermissionCard key={item.id} item={item} answer={async (option_id, text) => {
+      {view.permissions.map(item => <AcpPermissionCard key={item.id} item={item} answer={async (option_id) => {
         try {
           await request({action:"permission", connection:session?.connection, request_id:item.id, option_id});
           if (session?.connection === connection.current) setView(previous => ({...previous,
-            permissions:previous.permissions.filter(p=>p.id!==item.id),
-            entries:[...previous.entries,{id:`receipt-${item.id}`,kind:"receipt",text}]}));
+            permissions:previous.permissions.filter(p=>p.id!==item.id)}));
         } catch(error) { setError(String(error)); }
       }}/>)}
       {error && <p role="alert" className="ai-error-text">{error}</p>}
