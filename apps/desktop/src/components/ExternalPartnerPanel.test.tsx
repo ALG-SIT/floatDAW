@@ -112,7 +112,7 @@ it("hides login choices after connecting and changes only the model acknowledged
 
   await act(async () => button("Claude Agentに接続").click());
   expect(container.querySelector(".acp-sign-in")).toBeNull();
-  expect(button("Subscription").closest("details")?.open).toBe(false);
+  expect(container.textContent).not.toContain("Subscription");
   expect(container.querySelector('[aria-label="参照する範囲"]')).toBeNull();
   expect(button("Model A").getAttribute("aria-pressed")).toBe("true");
   await act(async () => button("Model B").click());
@@ -122,15 +122,8 @@ it("hides login choices after connecting and changes only the model acknowledged
   rejectModel = false;
   await act(async () => button("Model B").click());
   expect(button("Model B").getAttribute("aria-pressed")).toBe("true");
-  const menu = container.querySelector<HTMLDetailsElement>(".acp-account-menu");
-  const summary = menu?.querySelector("summary");
-  if (!menu || !summary) throw new Error("account menu");
-  await act(async () => { summary.click(); });
-  expect(menu.open).toBe(true);
-  const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-  await act(async () => { summary.dispatchEvent(escape); });
-  expect(menu.open).toBe(false);
-  expect(escape.defaultPrevented).toBe(true);
+  expect(container.querySelector(".acp-account-menu")).toBeNull();
+  expect(container.querySelector(".acp-session-bar")).toBeNull();
 });
 
 it("exposes live ACP model controls to the Settings controller", async () => {
@@ -214,25 +207,22 @@ it("offers live ACP slash commands, plans and non-model settings", async () => {
   expect(prompt.value).toBe("/review ");
   expect(container.querySelector(".acp-argument-hint")?.textContent).toBe("Focus on arrangement");
   await act(async () => button("高").click());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_config", connection: "c", config_id: "reasoning", value: "high" } });
 });
 
-it("resumes sessions only when advertised and explains that ACP resume does not replay history", async () => {
+it("hides past-session switching and does not list sessions", async () => {
   mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
     if (request.action === "connect") return Promise.resolve({ connection: "opaque-connection", session_id: "active-session", initialize: { agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } }, session: modelSession });
-    if (request.action === "list_sessions") return Promise.resolve({ supported: true, sessions: [{ sessionId: "active-session", title: "Current" }, { sessionId: "older-session", title: "Earlier" }] });
-    if (request.action === "load_session") return Promise.resolve({ configOptions: [] });
     if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
     return Promise.resolve({});
   });
   await mount();
 
   await act(async () => button("Claude Agentに接続").click());
-  const select = container.querySelector<HTMLSelectElement>('select[aria-label="会話履歴"]');
-  if (!select) throw new Error("session picker");
-  await act(async () => { select.value = "older-session"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "load_session", connection: "opaque-connection", session_id: "older-session" } });
-  expect(container.querySelector(".acp-history-unavailable")?.textContent).toContain("以前のメッセージがありません");
+  expect(container.querySelector('select[aria-label="会話履歴"]')).toBeNull();
+  expect(container.querySelector(".acp-session-bar")).toBeNull();
+  expect(mockInvoke.mock.calls.some(call => call[1]?.request.action === "list_sessions")).toBe(false);
 });
 
 it("does not reopen editors from legacy poll events after the backend owns opening", async () => {
@@ -451,6 +441,116 @@ it("uses set_mode when only legacy modes are advertised", async () => {
   await mount(undefined, "antigravity");
   await act(async () => button("Antigravityに接続").click());
   await act(async () => button("すべて自動").click());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
   expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_mode", connection: "c", value: "yolo" } });
   expect(button("すべて自動").getAttribute("aria-pressed")).toBe("true");
+});
+
+const effortOptions = ["low", "medium", "high", "xhigh"].map(value => ({ value, name: value }));
+const effortSession = { sessionId: "s", configOptions: [...modelSession.configOptions, { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: "low", options: effortOptions }] };
+const setRange = async (input: HTMLInputElement, value: number) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, String(value));
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+it("moves the effort slider at once and sends only the last value once", async () => {
+  const onBusy = vi.fn();
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string; value?: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: effortSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    if (request.action === "set_config") return Promise.resolve({ configOptions: effortSession.configOptions.map(option => option.id === "effort" ? { ...option, currentValue: request.value } : option) });
+    return Promise.resolve({});
+  });
+  await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent="claude" active onBusy={onBusy} /></I18nProvider>); });
+  await act(async () => button("Claude Agentに接続").click());
+  onBusy.mockClear();
+  const slider = container.querySelector<HTMLInputElement>('input[type="range"]')!;
+  expect(slider.value).toBe("0");
+  for (const value of [1, 2, 3]) {
+    await setRange(slider, value);
+    expect(slider.value).toBe(String(value));
+    expect(slider.disabled).toBe(false);
+  }
+  expect(mockInvoke.mock.calls.filter(call => call[1]?.request.action === "set_config")).toHaveLength(0);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+  const sent = mockInvoke.mock.calls.filter(call => call[1]?.request.action === "set_config");
+  expect(sent).toHaveLength(1);
+  expect(sent[0][1].request).toEqual({ action: "set_config", connection: "c", config_id: "effort", value: "xhigh" });
+  expect(slider.value).toBe("3");
+  expect(onBusy).not.toHaveBeenCalled();
+});
+
+it("returns the effort slider to the last accepted value when the agent rejects the change", async () => {
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: effortSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    if (request.action === "set_config") return Promise.reject("Effort unavailable");
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => button("Claude Agentに接続").click());
+  const slider = container.querySelector<HTMLInputElement>('input[type="range"]')!;
+  await setRange(slider, 3);
+  expect(slider.value).toBe("3");
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+  expect(slider.value).toBe("0");
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Effort unavailable");
+});
+
+it("stops without disconnecting and offers disconnect from the model menu", async () => {
+  let finish: (value: { stopReason: string }) => void = () => {};
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected: true });
+    if (request.action === "prompt") return new Promise(resolve => { finish = resolve; });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => button("Claude Agentに接続").click());
+  const input = container.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(input, "Go");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button("送信").click());
+  await act(async () => button("停止").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "cancel", connection: "c" } });
+  await act(async () => finish({ stopReason: "cancelled" }));
+  expect(mockInvoke.mock.calls.some(call => call[1]?.request.action === "disconnect")).toBe(false);
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(button("送信").disabled).toBe(true);
+  await act(async () => button("切断").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "disconnect", connection: "c" } });
+});
+
+it("shows a one-line reconnect notice only when the connection is gone", async () => {
+  let connected = true;
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [], connected });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => button("Claude Agentに接続").click());
+  expect(container.querySelector(".acp-session-bar")).toBeNull();
+  connected = false;
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+  expect(container.querySelector(".acp-session-bar")?.textContent).toContain("接続が終了しました");
+  expect(button("再接続").disabled).toBe(false);
+});
+
+it("says nothing about finished background work and reports only failures", async () => {
+  let result: object = { settled: true, failed: false, pending_imports: 0, export_pending: false, revision: 3 };
+  mockInvoke.mockImplementation((_command: string, { request }: { request: { action: string } }) => {
+    if (request.action === "connect") return Promise.resolve({ connection: "c", initialize: {}, session: modelSession, session_error: null });
+    if (request.action === "poll") return Promise.resolve({ events: [{ type: "settled", result }], connected: true });
+    return Promise.resolve({});
+  });
+  await mount();
+  await act(async () => button("Claude Agentに接続").click());
+  expect(container.textContent).not.toContain("バックグラウンド処理");
+  expect(container.textContent).not.toContain("音質は検証していません");
+  result = { settled: false, failed: true, pending_imports: 1, export_pending: false };
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+  expect(container.textContent).toContain("失敗したバックグラウンド処理があります。");
 });

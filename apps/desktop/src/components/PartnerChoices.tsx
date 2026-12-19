@@ -100,6 +100,7 @@ export function PartnerChoices({
   disabled,
   onModel,
   onConfig,
+  onDisconnect,
   onOpen,
   children,
   launch,
@@ -110,6 +111,8 @@ export function PartnerChoices({
   disabled: boolean;
   onModel: (value: string) => void;
   onConfig: (id: string, value: string) => void;
+  /** Offered as a menu item when the connection can be closed from here (ACP). */
+  onDisconnect?: () => void;
   onOpen?: (open: boolean) => void;
   children?: ReactNode;
   launch?: { current: string; change: (value: string) => void };
@@ -299,6 +302,19 @@ export function PartnerChoices({
             </details>
           )}
           {children}
+          {onDisconnect && (
+            <button
+              className="partner-model-option"
+              type="button"
+              disabled={disabled}
+              onClick={() => {
+                if (root.current) root.current.open = false;
+                onDisconnect();
+              }}
+            >
+              {t("acp.disconnect")}
+            </button>
+          )}
         </div>
       </details>
     </>
