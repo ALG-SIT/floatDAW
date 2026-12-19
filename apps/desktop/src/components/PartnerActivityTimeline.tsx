@@ -116,7 +116,7 @@ export default function PartnerActivityTimeline({ activity }: { activity: Partne
         {language==="ja"?`${elapsed}秒の作業${running?"中":""}`:`${elapsed}s of work`}
         {running ? <small>{language==="ja"?`${running}件実行中`:`${running} running`}</small> : <Icon name={open?"chevronDown":"chevronRight"} size={13}/>}
       </button>}
-      <ol className={`partner-activity-list${proseOnly ? " is-prose-only" : ""}`} aria-label={t("partner.activityTimeline")}>
+      <ol onClickCapture={()=>{if(!running) setExpanded(true);}} className={`partner-activity-list${proseOnly ? " is-prose-only" : ""}`} aria-label={t("partner.activityTimeline")}>
         {entries.map((entry) => {
           if (entry.kind === "thinking") return <ThinkingBlock key={entry.id} entry={entry} />;
           if (entry.kind === "narration") {

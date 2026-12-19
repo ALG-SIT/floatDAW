@@ -22,10 +22,10 @@
 .partner-changes-list { margin: 4px 0 0; padding: 0; list-style: none; }
 .partner-changes-list li { padding-block: 4px; border-block-start: 1px solid var(--line-soft); }
 .partner-changes-list li > span:last-child:not(:only-child) { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-.acp-composer-toolbar .partner-plus { display:grid;place-items:center;width:28px;height:28px;padding:0;background:transparent;color:var(--text-secondary);border:1px solid var(--line);border-radius:50% }
+.acp-composer-toolbar .partner-plus { min-height:28px;display:grid;place-items:center;width:28px;height:28px;padding:0;background:transparent;color:var(--text-secondary);border:1px solid var(--line);border-radius:50% }
 .partner-panel .acp-config-menu > .partner-model-trigger { width:fit-content;max-width:100%;box-sizing:border-box;white-space:nowrap;gap:5px;background:var(--surface-2);border-radius:99px;font-size:12px }
 .partner-model-trigger svg,.partner-model-option svg { flex:none }
-.partner-model-trigger small { color:var(--text-secondary);max-width:38%;overflow:hidden;text-overflow:ellipsis }
+.partner-model-trigger small { flex:none;color:var(--text-secondary);max-width:38%;overflow:hidden;text-overflow:ellipsis }
 .partner-panel .partner-model-popover.acp-config-popover { inset-inline:0;width:100%;max-height:min(510px,60vh);grid-template-columns:minmax(0,1fr);gap:6px;padding:12px;font-size:12px;border-radius:14px;overscroll-behavior:contain;color:var(--text-primary);background:var(--surface-1) }
 .partner-model-popover b { display:flex;justify-content:space-between;font-size:11px;color:var(--text-secondary);font-weight:550 }
 .partner-model-popover b:not(:first-child) { border-top:1px solid var(--line);padding-top:9px }
