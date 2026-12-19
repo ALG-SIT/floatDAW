@@ -30,7 +30,7 @@ ACPの閉じた公開一覧にも`start_analysis_job`と`get_analysis_job_status
 
 実際にrenderするService snapshotからProjectId、revision、project/output sample rate、要求bit depth、sample範囲とtail、fidelityに関するwarning/readinessを記録する。engine job UUIDとadapterのrequest_idは別の識別子であり、混同しない。
 
-音声を出力先と同じfilesystemのjob専用stageへrenderし、閉じたstage bytesのBLAKE3とbyte lengthを計算してから公開する。置換された最終パスをこのjobのrenderとしてhashしない。manifestは`<output>.<job_id>.float-export.json`へno-clobberで保存する。同じ出力先へ再exportしてもmanifestは上書きしないが、古いmanifestの音声パスは置換され得る。
+音声を出力先と同じfilesystemのjob専用stageへrenderし、閉じたstage bytesのBLAKE3とbyte lengthを計算してから公開する。置換された最終パスをこのjobのrenderとしてhashしない。manifestは音声の隣ではなくアプリデータフォルダ配下の`exports/<job_id>.float-export.json`（未指定時はOS一時フォルダ配下の`float-daw-exports/<job_id>.float-export.json`）へno-clobberで保存し、直近200件だけ保持する。同じ出力先へ再exportしてもmanifestは上書きしないが、古いmanifestの音声パスは置換され得る。
 
 公開失敗時は以前の音声をrollbackする。rollback自体に失敗した場合は明示的に失敗を返し、唯一のbackupを含むrecovery directoryを保持する。別writerの置換ファイルを削除しない。writerとreaderに共通の上限を適用し、最大256出力・1 MiB manifestを超える場合は公開前に拒否する。
 
