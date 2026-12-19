@@ -3,9 +3,14 @@ import { expect, test } from "@playwright/test";
 // Real production React components with deterministic display data, not a live AI response.
 for (const width of [330, 430]) {
   test(`ACP permission and effort choices fit at ${width}px`, async ({ page }, testInfo) => {
-    page.on("pageerror", error => { throw error; });
+    page.on("pageerror", (error) => {
+      throw error;
+    });
     await page.setViewportSize({ width: width + 80, height: 900 });
-    await page.route("**/partner-response-harness", route => route.fulfill({ contentType: "text/html", body: `<!doctype html><html><head><meta charset="utf-8"><style>body { min-width: 0 !important; }</style></head><body><div id="root"></div><script type="module">
+    await page.route("**/partner-response-harness", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><head><meta charset="utf-8"><style>body { min-width: 0 !important; }</style></head><body><div id="root"></div><script type="module">
       import RefreshRuntime from '/@react-refresh';
       RefreshRuntime.injectIntoGlobalHook(window);
       window.$RefreshReg$ = () => {};
@@ -33,32 +38,45 @@ for (const width of [330, 430]) {
         return session;
       }};
       root.render(React.createElement(I18nProvider,{initialLanguage:'ja'},React.createElement('section',{className:'partner-panel partner-panel-acp',style:{width:'${width}px',height:'760px',background:'var(--surface-2)'}},React.createElement('strong',null,'Antigravity'),React.createElement(Panel,{active:true,agent:'antigravity',onBusy:()=>{},onNewConversation:()=>{}}))));
-    </script></body></html>` }));
+    </script></body></html>`,
+      }),
+    );
     await page.goto("/partner-response-harness");
-    const panel=page.locator(".partner-panel");
+    const panel = page.locator(".partner-panel");
     await page.locator(".acp-onboarding button").click();
     await expect(panel.locator(".acp-permission")).toContainText("ls -la");
-    const pill=panel.locator(".partner-model-trigger");
-    for (const theme of ["light","dark"]) {
-      await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);
-      const capture=async (state:string)=>panel.screenshot({path:process.env.PANEL_SHOTS ? `${process.env.PANEL_SHOTS}/${theme}-${width}-${state}.png` : testInfo.outputPath(`${theme}-${state}.png`)});
+    const pill = panel.locator(".partner-model-trigger");
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => (document.documentElement.dataset.theme = theme), theme);
+      const capture = async (state: string) =>
+        panel.screenshot({
+          path: process.env.PANEL_SHOTS
+            ? `${process.env.PANEL_SHOTS}/${theme}-${width}-${state}.png`
+            : testInfo.outputPath(`${theme}-${state}.png`),
+        });
       await capture("permission");
       await pill.click();
-      await panel.getByRole("button",{name:"特高",exact:true}).click();
-      await panel.getByRole("button",{name:"すべて自動"}).click();
+      await panel.getByRole("button", { name: "特高", exact: true }).click();
+      await panel.getByRole("button", { name: "すべて自動" }).click();
       await expect(pill).toContainText("特高すべて自動");
-      expect(await pill.locator("small").evaluateAll(nodes=>nodes.every(node=>node.scrollWidth<=node.clientWidth))).toBe(true);
+      expect(
+        await pill.locator("small").evaluateAll((nodes) => nodes.every((node) => node.scrollWidth <= node.clientWidth)),
+      ).toBe(true);
       await capture("menu");
-      const geometry=await panel.evaluate(el=>[".partner-plus",".partner-model-trigger",".acp-send",".partner-model-popover"].map(selector=>{
-        const node=el.querySelector(selector)!;const box=node.getBoundingClientRect();return [box.x,box.width,box.y+box.height/2,node.scrollWidth-node.clientWidth];
-      }));
-      console.log(width,theme,JSON.stringify(geometry));
+      const geometry = await panel.evaluate((el) =>
+        [".partner-plus", ".partner-model-trigger", ".acp-send", ".partner-model-popover"].map((selector) => {
+          const node = el.querySelector(selector)!;
+          const box = node.getBoundingClientRect();
+          return [box.x, box.width, box.y + box.height / 2, node.scrollWidth - node.clientWidth];
+        }),
+      );
+      console.log(width, theme, JSON.stringify(geometry));
       expect(geometry[0][2]).toBeCloseTo(geometry[1][2]);
       expect(geometry[1][2]).toBeCloseTo(geometry[2][2]);
       expect(geometry[3][3]).toBeLessThanOrEqual(1);
       await page.keyboard.press("Escape");
     }
-    await panel.getByRole("button",{name:"今回だけ許可"}).click();
+    await panel.getByRole("button", { name: "今回だけ許可" }).click();
     await expect(panel.getByText("今回だけ許可しました")).toBeVisible();
   });
 }

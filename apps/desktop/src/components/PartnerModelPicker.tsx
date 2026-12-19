@@ -1,13 +1,26 @@
 import { useEffect, useState } from "react";
 import { PartnerChoices } from "./PartnerChoices";
 import { useI18n } from "../i18n";
-import { aiServices, apiLevels, listModels, sameProvider, type AiModelInfo, type PartnerAiSettings } from "../partnerProviders";
+import {
+  aiServices,
+  apiLevels,
+  listModels,
+  sameProvider,
+  type AiModelInfo,
+  type PartnerAiSettings,
+} from "../partnerProviders";
 
 import "./partner-redesign.css";
 
 type Listing = { state: "loading" | "disconnected" | "error" } | { state: "ready"; models: AiModelInfo[] };
 
-export function PartnerModelPicker({ ai, disabled, onSave, onNew, onUsage }: {
+export function PartnerModelPicker({
+  ai,
+  disabled,
+  onSave,
+  onNew,
+  onUsage,
+}: {
   ai: PartnerAiSettings | undefined;
   disabled: boolean;
   onSave: (ai: PartnerAiSettings) => Promise<boolean>;
@@ -18,7 +31,7 @@ export function PartnerModelPicker({ ai, disabled, onSave, onNew, onUsage }: {
   const [browse, setBrowse] = useState(false);
   const [listing, setListing] = useState<Listing>({ state: "loading" });
   const [saveFailed, setSaveFailed] = useState(false);
-  const active = aiServices(ai).find(provider => sameProvider(provider.id, ai?.provider));
+  const active = aiServices(ai).find((provider) => sameProvider(provider.id, ai?.provider));
   const target = browse ? active : undefined;
 
   const provider = target?.id;
@@ -26,24 +39,73 @@ export function PartnerModelPicker({ ai, disabled, onSave, onNew, onUsage }: {
   useEffect(() => {
     if (!provider || !target) return;
     let current = true;
-    void listModels({ ...target, endpoint: endpoint ?? null }).then(models => {
-      if (current) setListing({ state: "ready", models });
-    }).catch(() => { if (current) setListing({ state: "error" }); });
-    return () => { current = false; };
+    void listModels({ ...target, endpoint: endpoint ?? null })
+      .then((models) => {
+        if (current) setListing({ state: "ready", models });
+      })
+      .catch(() => {
+        if (current) setListing({ state: "error" });
+      });
+    return () => {
+      current = false;
+    };
   }, [provider, endpoint]);
 
   const levels = ai ? apiLevels(ai) : [];
-  const save = async (next: PartnerAiSettings) => setSaveFailed(!await onSave(next));
-  return <PartnerChoices provider={active?.name ?? t("acp.model")} disabled={disabled} onNew={onNew}
-    onOpen={open => {setBrowse(open);setSaveFailed(false);if(!open) setListing({state:"loading"});}}
-    model={{id:"model",current:ai?.model ?? "",options:listing.state === "ready" ? listing.models.map(m=>({value:m.id,name:m.name || m.id})) : []}}
-    configs={levels.length ? [{id:"effort",category:"thought_level",name:"Reasoning effort",current:ai?.partner_reasoning ? (levels.includes("on")?"on":ai.partner_effort ?? "medium") : "none",options:levels.map(value=>({value,name:value}))}] : []}
-    onModel={model=>{if(ai) void save({...ai,model});}}
-    onConfig={(_,value)=>{if(ai) void save({...ai,partner_reasoning:value!=="none",partner_effort:value==="low"||value==="medium"||value==="high"?value:undefined});}}>
-    {listing.state === "loading" && <small role="status">{t("aiSettings.fetching")}</small>}
-    {listing.state === "ready" && !listing.models.length && <small>{t("partF.noModels")}</small>}
-    {listing.state === "error" && <small role="alert">{t("aiP.connectionFailed")}</small>}
-    {saveFailed && <small role="alert">{t("settings.applyFailed",{message:""})}</small>}
-    {active?.id === "chatgpt_plan" && <button type="button" className="partner-model-option" onClick={onUsage}>{t("chatgptPlan.manage")}</button>}
-  </PartnerChoices>;
+  const save = async (next: PartnerAiSettings) => setSaveFailed(!(await onSave(next)));
+  return (
+    <PartnerChoices
+      provider={active?.name ?? t("acp.model")}
+      disabled={disabled}
+      onNew={onNew}
+      onOpen={(open) => {
+        setBrowse(open);
+        setSaveFailed(false);
+        if (!open) setListing({ state: "loading" });
+      }}
+      model={{
+        id: "model",
+        current: ai?.model ?? "",
+        options: listing.state === "ready" ? listing.models.map((m) => ({ value: m.id, name: m.name || m.id })) : [],
+      }}
+      configs={
+        levels.length
+          ? [
+              {
+                id: "effort",
+                category: "thought_level",
+                name: "Reasoning effort",
+                current: ai?.partner_reasoning
+                  ? levels.includes("on")
+                    ? "on"
+                    : (ai.partner_effort ?? "medium")
+                  : "none",
+                options: levels.map((value) => ({ value, name: value })),
+              },
+            ]
+          : []
+      }
+      onModel={(model) => {
+        if (ai) void save({ ...ai, model });
+      }}
+      onConfig={(_, value) => {
+        if (ai)
+          void save({
+            ...ai,
+            partner_reasoning: value !== "none",
+            partner_effort: value === "low" || value === "medium" || value === "high" ? value : undefined,
+          });
+      }}
+    >
+      {listing.state === "loading" && <small role="status">{t("aiSettings.fetching")}</small>}
+      {listing.state === "ready" && !listing.models.length && <small>{t("partF.noModels")}</small>}
+      {listing.state === "error" && <small role="alert">{t("aiP.connectionFailed")}</small>}
+      {saveFailed && <small role="alert">{t("settings.applyFailed", { message: "" })}</small>}
+      {active?.id === "chatgpt_plan" && (
+        <button type="button" className="partner-model-option" onClick={onUsage}>
+          {t("chatgptPlan.manage")}
+        </button>
+      )}
+    </PartnerChoices>
+  );
 }
