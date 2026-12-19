@@ -2271,6 +2271,9 @@ p {
 }
 
 .ci-no-selection {
+  /* The inspector tab panel is a row flexbox; fill it so the centred content sits mid-panel. */
+  flex: 1 1 auto;
+  align-self: stretch;
   align-items: center;
   text-align: center;
   padding-top: 40px;

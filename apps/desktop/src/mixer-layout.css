@@ -165,10 +165,10 @@
   font-size: 9px; font-style: normal; line-height: 1; white-space: nowrap; color: var(--text-secondary);
 }
 .strip-bank .channel-fader .fader-scale i { right: 28px; }
-.strip-bank .fader-scale::before {
-  content: ""; position: absolute; inset: 0 11px 0 auto; width: 7px;
-  background: repeating-linear-gradient(to bottom, var(--text-secondary) 0 1px, transparent 1px 5.05px);
-  opacity: .4;
+/* Minor ticks share the labelled ticks' curve (STRIP_MINOR_TICK_UNITS), so they never drift between majors. */
+.strip-bank .fader-scale .fader-minor-tick {
+  position: absolute; right: 11px; width: 7px; height: 1px; transform: translateY(50%);
+  background: var(--text-secondary); opacity: .4;
 }
 .strip-bank .fader-scale i::after {
   content: ""; position: absolute; left: calc(100% + 2px); top: 50%; width: 15px; height: 1px;
