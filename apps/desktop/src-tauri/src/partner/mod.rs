@@ -746,6 +746,25 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
                     });
                     continue;
                 }
+                // Imports, exports and the owned recording end before the reply is
+                // accepted. One that failed goes back to the model, so the reply the
+                // user reads is written knowing it.
+                let reported = self.failed_effects.len();
+                self.settle().await;
+                if self.failed_effects.len() > reported && !self.cancellation.is_cancelled() {
+                    self.messages.push(HarnessMessage::Assistant {
+                        text: response.text,
+                        tool_calls: Vec::new(),
+                        provider_echo: response.provider_echo,
+                    });
+                    self.messages.push(HarnessMessage::User {
+                        content: format!(
+                            "Operations this request started did not complete: {}. Retry them, or reply again and tell the user what did not complete.",
+                            self.failed_effects[reported..].join("; ")
+                        ),
+                    });
+                    continue;
+                }
                 self.text = response.text;
                 return Ok(Terminal::Completed);
             }
