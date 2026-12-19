@@ -76,7 +76,15 @@
 .acp-send:hover:not(:disabled) { background: var(--draft-accent); filter: brightness(1.08); }
 .acp-send:disabled { opacity: .4; }
 .acp-send .ui-icon { width: 18px; height: 18px; }
-.acp-permission { margin: 16px 0; padding: 12px 0; border-block: 1px solid var(--line); }
+.acp-permission { margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-1);font-size:12px;overflow-wrap:anywhere }
+.acp-permission strong {display:flex;gap:7px;align-items:center;margin-bottom:6px}
+.acp-permission small {display:block;color:var(--text-secondary)}
+.acp-permission pre {padding:8px;background:var(--surface-2);border-radius:7px;user-select:text}
+.acp-permission [data-add=true] {color:var(--success)}
+.acp-permission [data-add=false] {color:var(--danger)}
+.partner-panel .acp-actions button {flex:1 1 40%;border:0;border-radius:8px;padding:7px;background:var(--surface-2);color:var(--text-primary)}
+.partner-panel .acp-actions button[data-kind=allow_once] {order:-1;flex-basis:100%;background:var(--draft-accent);color:white}
+.partner-panel .acp-actions button[data-kind^=reject] {order:1}
 .acp-permission pre, .acp-login pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; font-size: var(--font-sm); }
 .acp-login label { display: grid; gap: 4px; margin-bottom: 8px; }
 .acp-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

@@ -232,3 +232,10 @@ it("restores only explicitly selected values after refreshing model-dependent ch
   for (const agent of ["claude","codex"] as const) await restoreChoices(agent,"c",{configOptions:[model]},request,()=>{throw Error()});
   expect(sent).toEqual([{action:"set_model",connection:"c",config_id:"model",value:"b"},{action:"set_config",connection:"c",config_id:"effort",value:"ultra"}]);
 });
+it("reads agy diff and command fields, retaining opaque option IDs",()=>{
+  const events=[{kind:"edit",content:[{type:"diff",path:"hello.txt",newText:"hello"}],rawInput:{TargetFile:"hello.txt"}},
+    {kind:"execute",rawInput:{CommandLine:"ls -la",Cwd:"workspace"}}].map((tool,i)=>({type:"permission",request_id:String(i),tool,options:[{optionId:`allow-${i}`,kind:"allow_once",name:"Allow"}]}));
+  const [edit,execute]=applyAcpEvents(emptyAcpView(),events).permissions;
+  expect(edit.diffs).toEqual([{path:"hello.txt",before:"",after:"hello"}]);
+  expect(execute).toMatchObject({command:"ls -la",locations:["workspace"],options:[{id:"allow-1",kind:"allow_once"}]});
+});

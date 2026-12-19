@@ -1,3 +1,4 @@
+import { AcpPermissionCard } from "./AcpPermissionCard";
 import { PartnerChoices } from "./PartnerChoices";
 import { choices, configRequest, connectOptions, remember, restoreChoices, settingKey } from "../acpPreferences";
 import { builtinInstrumentTitleKey } from "../builtinInstruments";
@@ -122,7 +123,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     const timer = setInterval(tick, 500);
     return () => { stopped = true; clearInterval(timer); };
   }, [agent, busy, session]);
-  useEffect(() => { if (messages.current && follow.current) messages.current.scrollTop = messages.current.scrollHeight; }, [view.entries]);
+  useEffect(() => { if (messages.current && follow.current) messages.current.scrollTop = messages.current.scrollHeight; }, [view.entries, view.permissions.length]);
   useEffect(() => {
     if (!session || switchingSession) return;
     let stopped = false;
@@ -357,6 +358,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       </form>}
       {ready && !groups.length && !isAdvanced && <p className="acp-empty">{th("partner.noHistory")}</p>}
       {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, null, t)} /> : (() => {
+        if (group[0].kind === "receipt") return <small role="status" key={group[0].id}>{group[0].text}</small>;
         const message = group[0] as AcpMessageEntry;
         return <PartnerMessageFrame as="article" key={message.id} messageId={message.id} role={message.kind === "user" ? "user" : "model"} className={`acp-message acp-message-${message.kind}`}>
           {message.kind === "text" && <span className="acp-avatar" aria-label={label}><Icon name="audio" size={18} /></span>}
@@ -372,12 +374,14 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
       {view.settled && <PartnerActivityTimeline activity={acpTimeline([], view.settled, t)} />}
       {busy && <p className="acp-working" role="status"><Icon name="loader" size={14} />{t("acp.working")}</p>}
       {view.plan.length > 0 && <section className="acp-plan" aria-label={t("acp.planTitle")}><strong>{t("acp.planTitle")}</strong><ol>{view.plan.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol></section>}
-      {view.permissions.map(permission => <section key={permission.id} className="acp-permission" aria-label={t("acp.permission")}>
-        <strong>{t("acp.permission")}</strong><p>{permission.title}</p><details><summary>{t("acp.details")}</summary><pre>{permission.detail}</pre></details>
-        <div className="acp-actions">{permission.options.map(option => <button key={option.id} type="button" onClick={() => {
-          void request({ action: "permission", connection: session?.connection, request_id: permission.id, option_id: option.id }).then(() => setView(previous => ({ ...previous, permissions: previous.permissions.filter(p => p.id !== permission.id) }))).catch(e => setError(String(e)));
-        }}>{option.name}</button>)}</div>
-      </section>)}
+      {view.permissions.map(item => <AcpPermissionCard key={item.id} item={item} answer={async (option_id, text) => {
+        try {
+          await request({action:"permission", connection:session?.connection, request_id:item.id, option_id});
+          if (session?.connection === connection.current) setView(previous => ({...previous,
+            permissions:previous.permissions.filter(p=>p.id!==item.id),
+            entries:[...previous.entries,{id:`receipt-${item.id}`,kind:"receipt",text}]}));
+        } catch(error) { setError(String(error)); }
+      }}/>)}
       {view.overflow && <p role="alert">{t("acp.disconnected")}</p>}
       {error && <p role="alert" className="ai-error-text">{error}</p>}
     </div>

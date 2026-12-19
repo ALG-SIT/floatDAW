@@ -1,3 +1,4 @@
+import { Terminal, TriangleAlert } from "lucide-react";
 import {
   UserRound, AlertCircle, ArrowLeftRight, ArrowUpDown, ChevronDown, ChevronUp, Gauge, ArrowDown, ArrowRight, ArrowUp, AudioLines,
   ChartNoAxesCombined, Check, ChevronLeft, ChevronRight, RotateCw, Circle, Clock, Copy, Disc, Download, FileInput, Keyboard, Scissors, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
@@ -9,7 +10,7 @@ import {
 const icons = {
   chevronLeft: ChevronLeft, chevronRight: ChevronRight, rotate: RotateCw, circle: Circle,
   resizeHorizontal: ArrowLeftRight, resizeVertical: ArrowUpDown,
-  user: UserRound, alert: AlertCircle, chevronDown: ChevronDown, chevronUp: ChevronUp, tempo: Gauge, arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
+  terminal: Terminal, triangle: TriangleAlert, user: UserRound, alert: AlertCircle, chevronDown: ChevronDown, chevronUp: ChevronUp, tempo: Gauge, arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
   automation: ChartNoAxesCombined, check: Check, record: Circle, recent: Clock, sample: Disc, more: Ellipsis, tempoLane: Music2,
   fileAudio: FileAudio, folderOpen: FolderOpen, home: Home, info: Info, instrument: KeyboardMusic, template: LayoutTemplate,
   loader: Loader2, snap: Magnet, expand: Maximize2, collapse: Minimize2, partner: MessageSquare, metronome: Metronome, minus: Minus,

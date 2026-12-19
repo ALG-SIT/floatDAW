@@ -57,7 +57,7 @@ export function subscribePartnerBackendPreference(listener: (backend: PartnerBac
 }
 export interface AcpSessionInfo { sessionId: string; title?: string; updatedAt?: string }
 export interface AcpSession { connection: string; session_id?: string; initialize: { authMethods?: { id: string; name: string; type?: string }[]; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { list?: object | null; resume?: object | null } } }; session: unknown; session_error: string | null }
-export interface AcpPermission { id: string; title: string; detail: string; options: { id: string; name: string }[] }
+export interface AcpPermission { id: string; title: string; kind: string; command: string; locations: string[]; description: string; diffs: {path:string;before:string;after:string}[]; options: { id: string; name: string; kind?: string }[] }
 export interface AcpModel { id: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
 export interface AcpConfig { legacyMode?: boolean; id: string; name: string; category: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
 /** Live model and option controls exposed by the connected ACP panel to Settings. */
@@ -71,7 +71,7 @@ export interface AcpSettingsController {
 }
 export interface AcpCommand { name: string; description: string; hint?: string }
 export interface AcpToolFacts { method: string; input: Record<string, string | number>; outcome: Record<string, string | number | boolean> }
-export interface AcpEntry { id: string; kind: "user" | "text" | "tool"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
+export interface AcpEntry { id: string; kind: "user" | "text" | "tool" | "receipt"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
 export interface AcpMedia { type: "image" | "audio"; mimeType: string; data: string }
 export interface AcpMessageEntry extends AcpEntry { kind: "user" | "text"; media?: AcpMedia[]; unsupported?: boolean }
 export interface AcpSettled { settled: boolean; failed: boolean; pendingImports: number; exportPending: boolean; revision?: number }
@@ -188,12 +188,19 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       const id = text(event.request_id);
       const options = Array.isArray(event.options) ? event.options.flatMap(raw => {
         const option = object(raw); const id = text(option.optionId); const name = text(option.name);
-        return id && name ? [{ id, name }] : [];
+        return id && name ? [{ id, name, kind:text(option.kind) || undefined }] : [];
       }) : [];
       if (id && options.length && !state.permissions.some(p => p.id === id)) {
         const tool = object(event.tool);
-        const detail = JSON.stringify({ input: tool.rawInput, locations: tool.locations }, null, 2);
-        state.permissions.push({ id, title: text(tool.title), detail, options });
+        const input = object(tool.rawInput);
+        const content = Array.isArray(tool.content) ? tool.content.map(object) : [];
+        const locations = Array.isArray(tool.locations) ? tool.locations.map(item => text(object(item).path)) : [];
+        locations.push(text(input.cwd),text(input.workdir),text(input.Cwd),text(input.TargetFile),text(input.path));
+        const diffs = content.filter(c => c.type === "diff").map(c => ({path:text(c.path),before:text(c.oldText),after:text(c.newText)}));
+        const description = [text(input.description),text(input.Description),...content.map(c => text(c.text) || text(object(c.content).text))];
+        state.permissions.push({ id, title:text(tool.title),kind:text(tool.kind),command:text(input.command) || text(input.CommandLine),
+          locations:[...new Set(locations.filter(path=>path && !diffs.some(d=>d.path===path)))],
+          description:[...new Set(description.filter(Boolean))].join("\n"),diffs,options });
       }
     }
     if (event.type === "float_tool") {
