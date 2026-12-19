@@ -63,6 +63,19 @@ for (const theme of ["dark", "light"] as const) {
   });
 }
 
+test("centres the empty Inspector in its panel", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track, empty, master] });
+  await page.goto("/");
+  const panel = page.getByTestId("ci-no-selection");
+  await expect(panel).toBeVisible();
+  const centres = await panel.evaluate(el => {
+    const mid = (r: DOMRect) => r.left + r.width / 2;
+    return { parent: mid(el.parentElement!.getBoundingClientRect()), kids: [...el.children].map(k => mid(k.getBoundingClientRect())) };
+  });
+  expect(centres.kids.length).toBeGreaterThan(0);
+  for (const kid of centres.kids) expect(Math.abs(kid - centres.parent)).toBeLessThan(1);
+});
+
 test("both Inspector name fields share one draft, cancel together, and commit to the selected track", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track, empty, master] });
   await page.addInitScript(() => {

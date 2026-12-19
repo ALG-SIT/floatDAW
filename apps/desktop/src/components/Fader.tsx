@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { STRIP_TICKS, stripDbToUnit, stripUnitToDb, dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
+import { STRIP_MINOR_TICK_UNITS, STRIP_TICKS, stripDbToUnit, stripUnitToDb, dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
 import { useI18n } from "../i18n";
 import { isFaderHitX } from "./faderHit";
 
@@ -273,6 +273,7 @@ export default function Fader({ value, onChange, onCommit, onCancel, detailedSca
       {readoutLabel && <span aria-hidden="true">{readoutLabel}</span>}{readout}{readoutAside}
     </div>}
     <div className="fader-scale" aria-hidden="true">
+      {detailedScale && STRIP_MINOR_TICK_UNITS.map(unit => <b key={unit} className="fader-minor-tick" style={{ bottom: `${unit * 100}%` }} />)}
       {(detailedScale ? STRIP_TICKS : FADER_TICKS).map(db => <i key={db} className={db === 0 ? "fader-tick-unity" : db === FADER_MAX_DB || db === FADER_MIN_DB ? "fader-tick-end" : undefined} style={{ bottom: `${toUnit(db) * 100}%` }}>{db <= FADER_MIN_DB ? NEG_INFINITY : db > 0 ? `+${db}` : db}</i>)}
     </div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}

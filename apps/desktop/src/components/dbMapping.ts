@@ -20,6 +20,16 @@ function interpolate(value: number, from: number[], to: number[]): number {
 
 export const stripDbToUnit = (db: number) => 1 - interpolate(db, stripDb, stripDepth);
 export const stripUnitToDb = (unit: number) => interpolate(1 - unit, stripDepth, stripDb);
+/**
+ * Unlabelled strip ticks: three per printed interval, placed on the same
+ * curve as the labelled ticks so every minor tick sits between two majors.
+ * Values are fader units (0 = bottom, 1 = top).
+ */
+export const STRIP_MINOR_TICK_UNITS: readonly number[] = STRIP_TICKS.slice(1).flatMap((db, i) => {
+  const upper = stripDbToUnit(STRIP_TICKS[i]);
+  const lower = stripDbToUnit(db);
+  return [1, 2, 3].map(step => upper + (lower - upper) * step / 4);
+});
 export const stripMeterUnit = (amplitude: number) => 1 - interpolate(-20 * Math.log10(amplitude), METER_TICKS, meterDepth);
 
 export function dbToUnit(db: number): number {
