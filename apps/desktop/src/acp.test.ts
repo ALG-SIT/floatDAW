@@ -239,3 +239,11 @@ it("reads agy diff and command fields, retaining opaque option IDs",()=>{
   expect(edit.diffs).toEqual([{path:"hello.txt",before:"",after:"hello"}]);
   expect(execute).toMatchObject({command:"ls -la",locations:["workspace"],options:[{id:"allow-1",kind:"allow_once"}]});
 });
+it("keeps unrecognized permission input fields inspectable",()=>{
+  const event={type:"permission",request_id:"r",tool:{kind:"edit",title:"Edit",rawInput:{file_path:"song.txt",old_string:"old",new_string:"new",command:"",options:{replace_all:true}}},
+    options:[{optionId:"ok",kind:"allow_once",name:"Allow"}]};
+  const [permission]=applyAcpEvents(emptyAcpView(),[event]).permissions;
+  expect(permission.extra).toEqual([{key:"file_path",value:"song.txt"},{key:"old_string",value:"old"},{key:"new_string",value:"new"},{key:"options",value:'{"replace_all":true}'}]);
+  const [shown]=applyAcpEvents(emptyAcpView(),[{...event,tool:{rawInput:{command:"ls",cwd:"w"}}}]).permissions;
+  expect(shown.extra).toEqual([]);
+});

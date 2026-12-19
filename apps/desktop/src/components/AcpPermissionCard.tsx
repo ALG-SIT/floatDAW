@@ -66,7 +66,22 @@ export function AcpPermissionCard({
       {item.locations.map((path) => (
         <small key={path}>{path}</small>
       ))}
-      {!item.command && !item.diffs.length && !item.description && !item.locations.length && (
+      {item.extra.length > 0 && (
+        <details className="acp-permission-extra" open={!item.command && !item.diffs.length}>
+          <summary>{ja ? "その他の入力" : "Other input"}</summary>
+          <dl>
+            {item.extra.map((field) => (
+              <div key={field.key}>
+                <dt>{field.key}</dt>
+                <dd>
+                  <pre>{field.value}</pre>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+      {!item.command && !item.diffs.length && !item.description && !item.locations.length && !item.extra.length && (
         <p>{ja ? "エージェントが詳細を送っていません" : "The agent sent no details."}</p>
       )}
       <div className="acp-actions">

@@ -81,6 +81,12 @@
 .acp-permission small {display:block;color:var(--text-secondary)}
 .acp-permission pre {padding:8px;background:var(--surface-2);border-radius:7px;user-select:text}
 .acp-permission [data-add=true] {color:var(--success)}
+.acp-permission-extra {margin:6px 0}
+.acp-permission-extra summary {cursor:pointer;color:var(--text-secondary)}
+.acp-permission-extra dl {margin:6px 0 0}
+.acp-permission-extra dt {color:var(--text-secondary);font-family:var(--font-mono, ui-monospace, monospace)}
+.acp-permission-extra dd {margin:2px 0 6px}
+.acp-permission-extra pre {margin:0;max-height:160px;overflow:auto;white-space:pre-wrap}
 .acp-permission [data-add=false] {color:var(--danger)}
 .partner-panel .acp-actions button {flex:1 1 40%;border:0;border-radius:8px;padding:7px;background:var(--surface-2);color:var(--text-primary)}
 .partner-panel .acp-actions button[data-kind=allow_once] {order:-1;flex-basis:100%;background:var(--draft-accent);color:white}

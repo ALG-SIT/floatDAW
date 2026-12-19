@@ -57,7 +57,7 @@ export function subscribePartnerBackendPreference(listener: (backend: PartnerBac
 }
 export interface AcpSessionInfo { sessionId: string; title?: string; updatedAt?: string }
 export interface AcpSession { connection: string; session_id?: string; initialize: { authMethods?: { id: string; name: string; type?: string }[]; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { list?: object | null; resume?: object | null } } }; session: unknown; session_error: string | null }
-export interface AcpPermission { id: string; title: string; kind: string; command: string; locations: string[]; description: string; diffs: {path:string;before:string;after:string}[]; options: { id: string; name: string; kind?: string }[] }
+export interface AcpPermission { id: string; title: string; kind: string; command: string; locations: string[]; description: string; diffs: {path:string;before:string;after:string}[]; extra: {key:string;value:string}[]; options: { id: string; name: string; kind?: string }[] }
 export interface AcpModel { id: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
 export interface AcpConfig { legacyMode?: boolean; id: string; name: string; category: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
 /** Live model and option controls exposed by the connected ACP panel to Settings. */
@@ -138,6 +138,15 @@ export const emptyAcpView = (): AcpView => ({ entries: [], permissions: [], conn
 function isObject(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function object(value: unknown): Record<string, unknown> { return isObject(value) ? value : {}; }
 function text(value: unknown): string { return typeof value === "string" ? value : ""; }
+// rawInput fields the card already shows; anything else stays inspectable so a request is never shown as detail-free.
+const PERMISSION_SHOWN_INPUT = new Set(["command", "CommandLine", "cwd", "workdir", "Cwd", "TargetFile", "path", "description", "Description"]);
+function permissionExtra(input: Record<string, unknown>): { key: string; value: string }[] {
+  return Object.entries(input).flatMap(([key, value]) => {
+    if (PERMISSION_SHOWN_INPUT.has(key) && typeof value === "string" || value === undefined || value === null || value === "") return [];
+    const shown = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+    return shown ? [{ key: key.slice(0, 80), value: shown.slice(0, 4000) }] : [];
+  }).slice(0, 24);
+}
 function acpMedia(value: unknown): AcpMedia | null {
   const content = object(value); const type = content.type; const mimeType = text(content.mimeType); const data = text(content.data);
   if (!((type === "image" && ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType))
@@ -200,7 +209,7 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
         const description = [text(input.description),text(input.Description),...content.map(c => text(c.text) || text(object(c.content).text))];
         state.permissions.push({ id, title:text(tool.title),kind:text(tool.kind),command:text(input.command) || text(input.CommandLine),
           locations:[...new Set(locations.filter(path=>path && !diffs.some(d=>d.path===path)))],
-          description:[...new Set(description.filter(Boolean))].join("\n"),diffs,options });
+          description:[...new Set(description.filter(Boolean))].join("\n"),diffs,extra:permissionExtra(input),options });
       }
     }
     if (event.type === "float_tool") {
