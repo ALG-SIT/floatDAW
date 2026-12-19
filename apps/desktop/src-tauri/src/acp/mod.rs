@@ -117,11 +117,34 @@ impl Agent {
     }
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenCodePermission {
+    Ask,
+    Edits,
+    All,
+}
+impl OpenCodePermission {
+    fn config(self) -> Value {
+        match self {
+            Self::Ask => json!({"permission":{"edit":"ask","bash":"ask"}}),
+            Self::Edits => json!({"permission":{"edit":"allow","bash":"ask"}}),
+            Self::All => json!({"permission":"allow"}),
+        }
+    }
+}
+fn mode_allowed(modes: &Value, value: &str) -> bool {
+    modes["availableModes"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["id"].as_str() == Some(value)))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
     Connect {
         agent: Agent,
+        opencode_permission: Option<OpenCodePermission>,
         // Accept the retired field from older clients; Connect itself is sufficient.
         #[serde(default, rename = "cloud_consent")]
         _cloud_consent: Option<bool>,
@@ -164,6 +187,10 @@ pub(crate) enum Request {
     Authenticate {
         connection: String,
         method_id: String,
+    },
+    SetMode {
+        connection: String,
+        value: String,
     },
     SetModel {
         connection: String,
@@ -283,6 +310,8 @@ struct Connection {
     auth_missing: AtomicBool,
     quota_read: tokio::sync::Mutex<()>,
     initialize: Mutex<Value>,
+    modes: Mutex<Value>,
+    opencode_permission: Option<OpenCodePermission>,
     config_options: Mutex<Value>,
     mcp: Mutex<Value>,
     cwd: std::path::PathBuf,
@@ -393,10 +422,18 @@ impl Connection {
         if let Ok(mut usage) = self.usage.lock() {
             usage.clear_context();
         }
-        self.update_config(&result)?;
+        self.reset_choices(&result)?;
         Ok(result)
     }
 
+    fn reset_choices(&self, result: &Value) -> Result<(), String> {
+        *self.modes.lock().map_err(|_| "ACP modes unavailable")? = result["modes"].clone();
+        *self
+            .config_options
+            .lock()
+            .map_err(|_| "ACP configuration unavailable")? = result["configOptions"].clone();
+        Ok(())
+    }
     fn update_config(&self, result: &Value) -> Result<(), String> {
         if let Some(options) = result.get("configOptions") {
             *self
@@ -497,7 +534,7 @@ impl Connection {
             .await;
         match result {
             Ok(result) => {
-                self.update_config(&result)?;
+                self.reset_choices(&result)?;
                 Ok(result)
             }
             Err(error) => {
@@ -515,7 +552,7 @@ impl Connection {
     }
 }
 
-// Only advertised select choices are writable; permission controls stay agent-owned.
+// Only advertised select choices are writable including agent-side permissions.
 fn config_value_allowed(options: &Value, config_id: &str, value: &str, model_only: bool) -> bool {
     fn contains(options: &Value, value: &str) -> bool {
         options.as_array().is_some_and(|options| {
@@ -529,7 +566,6 @@ fn config_value_allowed(options: &Value, config_id: &str, value: &str, model_onl
         options.iter().any(|option| {
             option["id"].as_str() == Some(config_id)
                 && option["type"] == "select"
-                && option["category"] != "permission"
                 && (!model_only
                     || option["category"] == "model"
                     || (option["category"].is_null() && option["id"] == "model"))
@@ -767,6 +803,7 @@ async fn launch(
     agent: Agent,
     facade: &DesktopFacade,
     existing_launcher: Option<executable::Launcher>,
+    opencode_permission: Option<OpenCodePermission>,
 ) -> Result<Arc<Connection>, String> {
     let agent_name = agent.name();
     let project_key = blake3::hash(facade.project_location().to_string_lossy().as_bytes())
@@ -794,6 +831,9 @@ async fn launch(
     let mut command = Command::new(&launcher.executable);
     process::hide_console(command.as_std_mut());
     command.env("PATH", &launcher.path);
+    if let (Agent::OpenCode, Some(policy)) = (agent, opencode_permission) {
+        command.env("OPENCODE_CONFIG_CONTENT", policy.config().to_string());
+    }
     command
         .args(&launcher.arguments)
         .current_dir(&workspace)
@@ -817,6 +857,7 @@ async fn launch(
         agent,
         trace: Arc::new(Mutex::new(crate::agent_trace::TraceWriter::disabled())),
         launcher,
+        opencode_permission,
         login_input: Mutex::new(None),
         writer,
         pending: Mutex::new(HashMap::new()),
@@ -832,6 +873,7 @@ async fn launch(
         auth_missing: AtomicBool::new(false),
         quota_read: tokio::sync::Mutex::new(()),
         initialize: Mutex::new(Value::Null),
+        modes: Mutex::new(Value::Null),
         config_options: Mutex::new(Value::Null),
         mcp: Mutex::new(Value::Null),
         cwd: workspace.clone(),
@@ -1035,7 +1077,12 @@ async fn dispatch(
         }
         _ => {}
     }
-    if let Request::Connect { agent, .. } = request {
+    if let Request::Connect {
+        agent,
+        opencode_permission,
+        ..
+    } = request
+    {
         if connections
             .lock()
             .map_err(|_| "ACP state unavailable")?
@@ -1044,7 +1091,7 @@ async fn dispatch(
         {
             return Err("Disconnect an existing agent first".into());
         }
-        let connection = launch(agent, &facade, None).await?;
+        let connection = launch(agent, &facade, None, opencode_permission).await?;
         let id = uuid::Uuid::new_v4().to_string();
         let initialized = connection
             .initialize
@@ -1073,6 +1120,7 @@ async fn dispatch(
         | Request::NewSession { connection }
         | Request::LoginInput { connection, .. }
         | Request::Authenticate { connection, .. }
+        | Request::SetMode { connection, .. }
         | Request::SetModel { connection, .. }
         | Request::SetConfig { connection, .. }
         | Request::Prompt { connection, .. }
@@ -1150,6 +1198,7 @@ async fn dispatch(
                                 connection.agent,
                                 &facade,
                                 Some(connection.launcher.clone()),
+                                connection.opencode_permission,
                             )
                             .await;
                             match next {
@@ -1185,6 +1234,37 @@ async fn dispatch(
                 }
                 _ => Err("Login method is not supported".into()),
             };
+            connection.busy.store(false, Ordering::Release);
+            result
+        }
+        Request::SetMode { value, .. } => {
+            if connection.busy.swap(true, Ordering::AcqRel) {
+                return Err("Agent is busy".into());
+            }
+            let result = async {
+                let session = connection
+                    .session
+                    .lock()
+                    .map_err(|_| "ACP state unavailable")?
+                    .clone()
+                    .ok_or("Log in to the agent first")?;
+                let modes = connection
+                    .modes
+                    .lock()
+                    .map_err(|_| "ACP modes unavailable")?
+                    .clone();
+                if !mode_allowed(&modes, &value) {
+                    return Err("Invalid mode".to_owned());
+                }
+                connection
+                    .rpc(
+                        "session/set_mode",
+                        json!({"sessionId":session,"modeId":value}),
+                    )
+                    .await?;
+                Ok(json!({"currentModeId":value}))
+            }
+            .await;
             connection.busy.store(false, Ordering::Release);
             result
         }
@@ -1495,6 +1575,7 @@ mod tests {
         (
             Arc::new(Connection {
                 agent: Agent::Codex,
+                opencode_permission: None,
                 trace: Arc::new(Mutex::new(crate::agent_trace::TraceWriter::disabled())),
                 launcher: executable::Launcher::at(std::path::PathBuf::from("npx")),
                 login_input: Mutex::new(None),
@@ -1512,6 +1593,7 @@ mod tests {
                 auth_missing: AtomicBool::new(false),
                 quota_read: tokio::sync::Mutex::new(()),
                 initialize: Mutex::new(Value::Null),
+                modes: Mutex::new(Value::Null),
                 config_options: Mutex::new(Value::Null),
                 mcp: Mutex::new(Value::Null),
                 cwd: std::env::temp_dir(),
@@ -1693,6 +1775,24 @@ mod tests {
     }
 
     #[test]
+    fn adapter_permissions_are_closed() {
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"action":"connect","agent":"opencode","opencode_permission":"arbitrary"})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            OpenCodePermission::Edits.config()["permission"]["bash"],
+            "ask"
+        );
+        assert_eq!(OpenCodePermission::All.config()["permission"], "allow");
+        let modes = json!({"availableModes":[{"id":"yolo"}]});
+        assert!(mode_allowed(&modes, "yolo"));
+        assert!(!mode_allowed(&modes, "invented"));
+    }
+
+    #[test]
     fn model_selection_accepts_advertised_models_only() {
         let options = json!([
             {"id":"model","type":"select","category":"model","options":[{"value":"a","name":"A"},{"group":"more","options":[{"value":"b","name":"B"}]}]},
@@ -1720,7 +1820,7 @@ mod tests {
             "invented",
             false
         ));
-        assert!(!config_value_allowed(
+        assert!(config_value_allowed(
             &options,
             "permissions",
             "bypass",
