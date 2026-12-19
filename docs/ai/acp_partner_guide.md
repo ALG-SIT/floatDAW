@@ -26,7 +26,7 @@ APIキーやプロバイダー設定がエージェント側で有効な場合�
 
 ## 編集と停止
 
-Partnerの対象ピッカーは表示しない。内蔵Partnerと外部エージェントは曲全体を参照し、具体的な対象は依頼文で伝える。編集はFloatのMCPとCommandBusを通り、履歴とUndoに残る。トラックの削除や楽器の差し替えなど、Undoで戻せる編集は付与された実行権限で直接反映する。Undoで戻せない操作の承認はFloat側で行う（[ADR-0132](../adr/0132-reversible-edits-need-no-approval.md)）。
+Partnerの対象ピッカーは表示しない。内蔵Partnerと外部エージェントは曲全体を参照し、具体的な対象は依頼文で伝える。内蔵PartnerはUndoで戻せない操作も承認なしで実行する（[ADR-0139](../adr/0139-partner-autonomy.md)）。外部エージェントの編集はFloatのMCPとCommandBusを通る。付与された権限でUndo可能な編集を直接反映し、Undoで戻せない操作はFloat側で承認する（[ADR-0132](../adr/0132-reversible-edits-need-no-approval.md)）。
 
 作業の進捗は縦につながる一覧へ表示する。トラック名、音源、小節、ゲイン、実行後のトラック数や音符数を、その操作の入力とFloatが返した結果から表示する。各行を開くとrevisionと完了・失敗・実行中の状態を確認できる。会話を読み返している間は新しいイベントで末尾へ移動しない。
 
