@@ -3,9 +3,11 @@ import { PartnerChoices } from "./PartnerChoices";
 import { useI18n } from "../i18n";
 import {
   aiServices,
-  apiLevels,
   listModels,
+  reasoningCurrent,
+  reasoningLevels,
   sameProvider,
+  withReasoning,
   type AiModelInfo,
   type PartnerAiSettings,
 } from "../partnerProviders";
@@ -51,7 +53,8 @@ export function PartnerModelPicker({
     };
   }, [provider, endpoint]);
 
-  const levels = ai ? apiLevels(ai) : [];
+  const info = ai && listing.state === "ready" ? listing.models.find((m) => m.id === ai.model)?.reasoning : undefined;
+  const levels = ai && listing.state === "ready" ? reasoningLevels(listing.models, ai) : [];
   const save = async (next: PartnerAiSettings) => setSaveFailed(!(await onSave(next)));
   return (
     <PartnerChoices
@@ -75,11 +78,7 @@ export function PartnerModelPicker({
                 id: "effort",
                 category: "thought_level",
                 name: t("aiSettings.partnerReasoningTitle"),
-                current: ai?.partner_reasoning
-                  ? levels.includes("on")
-                    ? "on"
-                    : (ai.partner_effort ?? "medium")
-                  : "none",
+                current: ai ? reasoningCurrent(ai, info) : "",
                 options: levels.map((value) => ({ value, name: value })),
               },
             ]
@@ -89,12 +88,7 @@ export function PartnerModelPicker({
         if (ai) void save({ ...ai, model });
       }}
       onConfig={(_, value) => {
-        if (ai)
-          void save({
-            ...ai,
-            partner_reasoning: value !== "none",
-            partner_effort: value === "low" || value === "medium" || value === "high" ? value : undefined,
-          });
+        if (ai) void save(withReasoning(ai, value));
       }}
     >
       {listing.state === "loading" && <small role="status">{t("aiSettings.fetching")}</small>}

@@ -680,6 +680,38 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_level_settings_keep_reading_the_old_boolean_form() {
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        old["ai"]["partner_reasoning"] = serde_json::json!(true);
+        old["ai"]["partner_effort"] = serde_json::json!("medium");
+        let old: AppSettings = serde_json::from_value(old).unwrap();
+        assert!(old.ai.partner_reasoning);
+        assert_eq!(
+            old.ai.partner_effort,
+            Some(crate::ai_tools::PartnerEffort::Medium)
+        );
+        // A boolean with no level means "on at the model's default".
+        let mut bare = serde_json::to_value(AppSettings::default()).unwrap();
+        bare["ai"]["partner_reasoning"] = serde_json::json!(true);
+        bare["ai"].as_object_mut().unwrap().remove("partner_effort");
+        let bare: AppSettings = serde_json::from_value(bare).unwrap();
+        assert!(bare.ai.partner_reasoning && bare.ai.partner_effort.is_none());
+        // Levels added with graded reasoning round-trip.
+        let mut graded = serde_json::to_value(AppSettings::default()).unwrap();
+        graded["ai"]["partner_reasoning"] = serde_json::json!(true);
+        graded["ai"]["partner_effort"] = serde_json::json!("xhigh");
+        let graded: AppSettings = serde_json::from_value(graded).unwrap();
+        assert_eq!(
+            graded.ai.partner_effort,
+            Some(crate::ai_tools::PartnerEffort::Xhigh)
+        );
+        assert_eq!(
+            serde_json::to_value(&graded).unwrap()["ai"]["partner_effort"],
+            "xhigh"
+        );
+    }
+
+    #[test]
     fn old_provider_selection_and_multiple_compatible_connections_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");

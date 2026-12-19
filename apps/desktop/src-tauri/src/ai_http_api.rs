@@ -255,6 +255,7 @@ pub(super) async fn models(
                                     })
                             })),
                     name: m.display_name.unwrap_or_else(|| m.id.clone()),
+                    reasoning: crate::ai_reasoning::static_levels(kind, &m.id),
                     id: m.id,
                 }),
         );
@@ -304,10 +305,14 @@ fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -
                 }
             }
             HarnessMessage::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                provider_echo,
             } => {
                 if anthropic {
-                    let mut content = Vec::new();
+                    // Thinking blocks go back unmodified and first, ahead of the
+                    // tool_use they accompanied.
+                    let mut content = anthropic_thinking_echo(provider_echo.as_ref());
                     if !text.is_empty() {
                         content.push(json!({"type":"text","text":text}));
                     }
@@ -367,8 +372,25 @@ fn message_payload(messages: &[HarnessMessage], system: &str, anthropic: bool) -
     out
 }
 
+/// The thinking blocks a previous Claude turn returned, if `echo` holds them.
+fn anthropic_thinking_echo(echo: Option<&Value>) -> Vec<Value> {
+    echo.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 #[derive(Default)]
 struct Output {
+    /// Claude thinking and redacted_thinking blocks by content index.
+    thinking: BTreeMap<u64, Value>,
     text: String,
     calls: BTreeMap<u64, (String, String, String)>,
     initial_inputs: BTreeMap<u64, Value>,
@@ -422,10 +444,39 @@ impl Output {
                         }
                     } else if block["type"] == "text" {
                         self.text(block["text"].as_str(), request);
+                    } else if matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    ) {
+                        let index = value["index"].as_u64().ok_or_else(invalid)?;
+                        self.thinking.insert(index, block.clone());
                     }
                 }
                 Some("content_block_delta") => match value["delta"]["type"].as_str() {
                     Some("text_delta") => self.text(value["delta"]["text"].as_str(), request),
+                    Some("thinking_delta") => {
+                        let index = value["index"].as_u64().ok_or_else(invalid)?;
+                        let text = value["delta"]["thinking"].as_str().unwrap_or_default();
+                        if let Some(block) = self.thinking.get_mut(&index) {
+                            let joined =
+                                format!("{}{text}", block["thinking"].as_str().unwrap_or_default());
+                            block["thinking"] = Value::String(joined);
+                        }
+                        if let Some(cb) = &request.on_stream {
+                            emit_stream(cb, ToolStreamDelta::Thinking(text.to_owned()));
+                        }
+                    }
+                    Some("signature_delta") => {
+                        let index = value["index"].as_u64().ok_or_else(invalid)?;
+                        if let Some(block) = self.thinking.get_mut(&index) {
+                            let joined = format!(
+                                "{}{}",
+                                block["signature"].as_str().unwrap_or_default(),
+                                value["delta"]["signature"].as_str().unwrap_or_default()
+                            );
+                            block["signature"] = Value::String(joined);
+                        }
+                    }
                     Some("input_json_delta") => {
                         let index = value["index"].as_u64().ok_or_else(invalid)?;
                         self.calls.get_mut(&index).ok_or_else(invalid)?.2.push_str(
@@ -492,6 +543,9 @@ impl Output {
                     Some("text") => output
                         .text
                         .push_str(item["text"].as_str().ok_or_else(invalid)?),
+                    Some("thinking" | "redacted_thinking") => {
+                        output.thinking.insert(i as u64, item.clone());
+                    }
                     Some("tool_use") => {
                         output.calls.insert(
                             i as u64,
@@ -582,10 +636,11 @@ impl Output {
             }
             Vec::new()
         };
+        let echo = self.thinking.into_values().collect::<Vec<_>>();
         Ok(ToolChatResponse {
             text: self.text,
             tool_calls: calls,
-            provider_echo: None,
+            provider_echo: (!echo.is_empty()).then(|| Value::Array(echo)),
             telemetry: None,
             recovered_from_text: false,
             incomplete_reason: (!complete)
@@ -615,16 +670,39 @@ pub(super) async fn tools(
     };
     let stream = request.on_stream.is_some();
     let mut body = json!({"model":model,"messages":message_payload(request.messages, request.system, anthropic),"stream":stream});
+    let mut thinking_requested = false;
     if anthropic {
-        body["max_tokens"] = json!(8192);
+        // `max_tokens` is required and thinking counts toward it, so it is the
+        // model's documented maximum rather than a small fixed value.
+        body["max_tokens"] = json!(if matches!(kind, AiProviderKind::Anthropic) {
+            crate::ai_reasoning::anthropic_max_tokens(model)
+        } else {
+            64_000
+        });
         if !request.system.is_empty() {
             body["system"] = json!(request.system);
+        }
+        if matches!(kind, AiProviderKind::Anthropic) {
+            let resolved =
+                crate::ai_reasoning::resolve_static(kind, model, request.reasoning, request.effort);
+            if let Some(control) = crate::ai_reasoning::anthropic_control(model, resolved) {
+                thinking_requested = control.effort.is_some();
+                if let Some(thinking) = control.thinking {
+                    body["thinking"] = thinking;
+                }
+                if let Some(effort) = control.effort {
+                    body["output_config"] = json!({"effort": effort});
+                }
+            }
         }
     }
     if !request.tools.is_empty() {
         body["tools"] = json!(request.tools.iter().map(|t| if anthropic { json!({"name":t.name,"description":t.description,"input_schema":normalized_tool(t)}) } else { json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":normalized_tool(t)}}) }).collect::<Vec<_>>());
         if request.require_tool {
-            body["tool_choice"] = if anthropic {
+            body["tool_choice"] = if anthropic && thinking_requested {
+                // Forcing a tool is documented to error or skip thinking.
+                json!({"type":"auto"})
+            } else if anthropic {
                 json!({"type":"any"})
             } else {
                 json!("required")
@@ -740,6 +818,42 @@ pub(super) async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_thinking_blocks_are_collected_and_echoed_first() {
+        let request = ToolChatRequest {
+            image_limit: None,
+            system: "",
+            messages: &[],
+            tools: &[],
+            require_tool: false,
+            on_stream: None,
+            reasoning: true,
+            effort: None,
+        };
+        let mut output = Output::default();
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+        ] {
+            output.event(&event, true, &request).unwrap();
+        }
+        let echo = output.thinking.values().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            echo,
+            [json!({"type":"thinking","thinking":"Plan","signature":"sig"})]
+        );
+        let messages = [HarnessMessage::Assistant {
+            text: "ok".into(),
+            tool_calls: vec![],
+            provider_echo: Some(Value::Array(echo)),
+        }];
+        let payload = message_payload(&messages, "", true);
+        assert_eq!(payload[0]["content"][0]["type"], "thinking");
+        assert_eq!(payload[0]["content"][0]["signature"], "sig");
+        assert_eq!(payload[0]["content"][1]["type"], "text");
+    }
 
     #[tokio::test]
     async fn api_compatible_http_accepts_local_ip_literals() {

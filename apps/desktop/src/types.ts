@@ -390,7 +390,8 @@ export interface AppSettings {
     timeout_seconds: number | null;
     /** Let reasoning-capable models think before answering and stream that thinking into the Partner panel. */
     partner_reasoning: boolean;
-    partner_effort?: "low" | "medium" | "high";
+    /** Reasoning level chosen on the slider. Which levels exist comes from the backend per model. */
+    partner_effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   };
 }
 

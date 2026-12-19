@@ -62,6 +62,10 @@ pub struct AiModelInfo {
     /// Whether the documented catalog entry accepts image input.
     #[serde(default)]
     pub supports_vision: bool,
+    /// Reasoning levels the model accepts; empty when it has no control the
+    /// app can send, which hides the reasoning field.
+    #[serde(default)]
+    pub reasoning: crate::ai_reasoning::ReasoningLevels,
 }
 
 /// Single turn of chat message.
@@ -135,8 +139,8 @@ pub struct GenerationControl {
     pub use_case: GenerationUseCase,
     /// Whether hidden reasoning is enabled.
     pub reasoning: ReasoningMode,
-    /// Hard upper bound for generated output tokens.
-    pub max_output_tokens: u32,
+    /// Output cap, or `None` to let the server use the model's own limit.
+    pub max_output_tokens: Option<u32>,
 }
 
 impl GenerationControl {
@@ -148,10 +152,9 @@ impl GenerationControl {
         Some(Self {
             use_case,
             reasoning: ReasoningMode::Off,
-            max_output_tokens: match use_case {
-                GenerationUseCase::Conversation => 2_048,
-                GenerationUseCase::ToolPlanner => 8_192,
-            },
+            // No fixed cap: a cap that suits one use case truncates reasoning
+            // models, and the server already stops at the model's limit.
+            max_output_tokens: None,
         })
     }
 }
@@ -624,16 +627,25 @@ impl AiProvider for RealAiProvider {
                     }
 
                     let body: OpenAiModelsResponse = read_response_json(resp, secret).await?;
-                    Ok(body
+                    let mut models = body
                         .data
                         .into_iter()
                         .filter(|model| is_generation_model_candidate(&model.id))
                         .map(|m| AiModelInfo {
                             name: m.id.clone(),
                             supports_vision: vision::documented_model(kind, &m.id),
+                            reasoning: crate::ai_reasoning::static_levels(kind, &m.id),
                             id: m.id,
                         })
-                        .collect())
+                        .collect::<Vec<_>>();
+                    if *kind == AiProviderKind::Ollama {
+                        // Ollama reports each model's accepted values itself.
+                        for model in models.iter_mut().take(64) {
+                            model.reasoning =
+                                ollama_levels(&client, endpoint, &model.id, secret).await;
+                        }
+                    }
+                    Ok(models)
                 }
                 AiProviderKind::ChatgptPlan => {
                     let (base, token) =
@@ -664,6 +676,7 @@ impl AiProvider for RealAiProvider {
                                     kind,
                                     m.get("slug")?.as_str()?,
                                 ),
+                                reasoning: crate::ai_reasoning::levels_from_chatgpt_model(m),
                                 id: m.get("slug")?.as_str()?.to_owned(),
                                 name: m.get("display_name")?.as_str()?.to_owned(),
                             })
@@ -714,6 +727,7 @@ impl AiProvider for RealAiProvider {
                                 .to_string();
                             AiModelInfo {
                                 supports_vision: vision::documented_model(kind, &short_id),
+                                reasoning: crate::ai_reasoning::static_levels(kind, &short_id),
                                 id: short_id,
                                 name: m.display_name.unwrap_or(m.name),
                             }
@@ -763,6 +777,7 @@ impl AiProvider for RealAiProvider {
                 AiProviderKind::ChatgptPlan => {
                     chatgpt_chat(
                         &client,
+                        kind,
                         endpoint,
                         model,
                         secret,
@@ -888,7 +903,8 @@ impl AiProvider for RealAiProvider {
                         messages: req_messages,
                         tools,
                         tool_choice,
-                        max_tokens: generation_control.map(|control| control.max_output_tokens),
+                        max_tokens: generation_control
+                            .and_then(|control| control.max_output_tokens),
                         // Qwen's documented non-thinking defaults for local
                         // generation. These fields are only sent to LM Studio.
                         temperature: generation_control.map(|_| 0.7),
@@ -1439,6 +1455,22 @@ impl AiProvider for RealAiProvider {
             let includes_image = vision::has_image(request.messages);
             let response = match kind {
                 AiProviderKind::OpenAi
+                    if !crate::ai_reasoning::static_levels(kind, model)
+                        .levels
+                        .is_empty() =>
+                {
+                    responses_tools(
+                        &client,
+                        kind,
+                        endpoint,
+                        model,
+                        secret,
+                        request,
+                        allow_loopback_http_for_https,
+                    )
+                    .await
+                }
+                AiProviderKind::OpenAi
                 | AiProviderKind::Anthropic
                 | AiProviderKind::OpenAiCompatible(_)
                 | AiProviderKind::AnthropicCompatible(_) => {
@@ -1455,8 +1487,9 @@ impl AiProvider for RealAiProvider {
                     .await
                 }
                 AiProviderKind::ChatgptPlan => {
-                    chatgpt_tools(
+                    responses_tools(
                         &client,
+                        kind,
                         endpoint,
                         model,
                         secret,
@@ -1619,7 +1652,7 @@ async fn chat_tools_gemini(
     let mut body = json!({
         "systemInstruction":{"parts":[{"text":request.system}]},
         "contents":contents,
-        "generationConfig":{"maxOutputTokens":8192}
+        "generationConfig":{}
     });
     if !tools.is_empty() {
         // Unlike ANY, VALIDATED lets streamed turns explain their next action.
@@ -1631,8 +1664,14 @@ async fn chat_tools_gemini(
         body["tools"] = json!([{"functionDeclarations":tools}]);
         body["toolConfig"] = json!({"functionCallingConfig":{"mode":mode}});
     }
-    if streaming {
-        body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts":true});
+    let resolved = crate::ai_reasoning::resolve_static(
+        &AiProviderKind::Gemini,
+        model,
+        request.reasoning,
+        request.effort,
+    );
+    if let Some(config) = crate::ai_reasoning::gemini_thinking_config(resolved, streaming) {
+        body["generationConfig"]["thinkingConfig"] = config;
     }
     let started = std::time::Instant::now();
     let mut builder = client.post(url).json(&body);
@@ -1755,8 +1794,8 @@ async fn chat_tools_gemini(
                 .and_then(serde_json::Value::as_u64),
             duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
             reasoning_mode: None,
-            max_output_tokens: Some(8_192),
-            cap_applied: true,
+            max_output_tokens: None,
+            cap_applied: false,
         }),
     })
 }
@@ -1802,7 +1841,7 @@ async fn chat_tools_lm_studio(
     let started = std::time::Instant::now();
     let streaming = request.on_stream.is_some();
     let effort = crate::ai_tools::response_effort(request.reasoning, request.effort);
-    let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":effort},"max_output_tokens":control.max_output_tokens,"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":streaming});
+    let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":effort},"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":streaming});
     let mut retried_malformed_tool_xml = false;
     let value: serde_json::Value = loop {
         let mut builder = client.post(&url).json(&body);
@@ -1927,8 +1966,8 @@ async fn chat_tools_lm_studio(
         } else {
             ReasoningMode::Off
         }),
-        max_output_tokens: Some(control.max_output_tokens),
-        cap_applied: true,
+        max_output_tokens: control.max_output_tokens,
+        cap_applied: control.max_output_tokens.is_some(),
     };
     Ok(ToolChatResponse {
         text,
@@ -2342,6 +2381,41 @@ fn finish_local_tool_calls(
     }
 }
 
+/// Reads the thinking values an Ollama model accepts from `/api/show`. A
+/// failed lookup means no control is offered.
+async fn ollama_levels(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+) -> crate::ai_reasoning::ReasoningLevels {
+    if validate_endpoint(endpoint, false, false, true).is_err() {
+        return Default::default();
+    }
+    let Ok(mut url) = reqwest::Url::parse(endpoint) else {
+        return Default::default();
+    };
+    url.set_path("/api/show");
+    let mut request = client
+        .post(url)
+        .json(&json!({"model": model}))
+        .timeout(Duration::from_secs(3));
+    if let Some(secret) = secret.filter(|secret| !secret.as_str().is_empty()) {
+        request = request.bearer_auth(secret.as_str());
+    }
+    let Ok(response) = request
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+    else {
+        return Default::default();
+    };
+    read_response_json::<serde_json::Value>(response, secret)
+        .await
+        .map(|show| crate::ai_reasoning::levels_from_ollama_show(&show))
+        .unwrap_or_default()
+}
+
 async fn ollama_model_vision(
     client: &reqwest::Client,
     endpoint: &str,
@@ -2409,9 +2483,25 @@ async fn chat_tools_ollama(
     }
     let tools = request.tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)}})).collect::<Vec<_>>();
     let streaming = request.on_stream.is_some();
-    let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":streaming,"options":{"num_predict":8192}});
-    if streaming {
-        body["think"] = json!(request.reasoning);
+    let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":streaming});
+    // The earlier on/off switch keeps its behavior without a lookup; only a
+    // chosen level is checked against what the model reports.
+    let resolved = match request.effort {
+        None if streaming && request.reasoning => crate::ai_reasoning::Resolved::On,
+        None if streaming => crate::ai_reasoning::Resolved::Off,
+        None => crate::ai_reasoning::Resolved::Default,
+        Some(_) => {
+            let levels = ollama_levels(client, endpoint, model, secret).await;
+            crate::ai_reasoning::resolve(
+                &AiProviderKind::Ollama,
+                &levels,
+                request.reasoning,
+                request.effort,
+            )
+        }
+    };
+    if let Some(think) = crate::ai_reasoning::ollama_think(resolved) {
+        body["think"] = think;
     }
     let started = std::time::Instant::now();
     let mut builder = client.post(url).json(&body);
@@ -2518,8 +2608,8 @@ async fn chat_tools_ollama(
             reasoning_tokens: None,
             duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
             reasoning_mode: None,
-            max_output_tokens: Some(8_192),
-            cap_applied: true,
+            max_output_tokens: None,
+            cap_applied: false,
         }),
         recovered_from_text,
         incomplete_reason,
@@ -2573,7 +2663,8 @@ async fn chat_lm_studio_responses(
         #[serde(skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
         reasoning: Reasoning,
-        max_output_tokens: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_output_tokens: Option<u32>,
         temperature: f32,
         top_p: f32,
         top_k: u32,
@@ -2698,8 +2789,8 @@ async fn chat_lm_studio_responses(
             .and_then(serde_json::Value::as_u64),
         duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
         reasoning_mode: Some(control.reasoning),
-        max_output_tokens: Some(control.max_output_tokens),
-        cap_applied: true,
+        max_output_tokens: control.max_output_tokens,
+        cap_applied: control.max_output_tokens.is_some(),
     };
     Ok(AiResponse {
         text,
@@ -3082,6 +3173,61 @@ async fn chatgpt_connection(
     ))
 }
 
+/// Connection for the Responses transport shared by ChatGPT sign-in and the
+/// OpenAI API. The API key is never sent to a test endpoint outside tests.
+async fn responses_connection(
+    kind: &AiProviderKind,
+    endpoint: &str,
+    injected: Option<&RedactedSecret>,
+    allow_loopback: bool,
+) -> Result<(String, RedactedSecret), String> {
+    if *kind == AiProviderKind::ChatgptPlan {
+        return chatgpt_connection(endpoint, injected, allow_loopback).await;
+    }
+    let key = injected
+        .filter(|key| !key.as_str().is_empty())
+        .ok_or_else(|| "OpenAI API key is not set".to_owned())?;
+    let base = if cfg!(test) && allow_loopback && !endpoint.trim().is_empty() {
+        validate_endpoint(endpoint, true, true, true)?;
+        endpoint.trim_end_matches('/').to_owned()
+    } else {
+        "https://api.openai.com".to_owned()
+    };
+    Ok((base, RedactedSecret(key.as_str().to_owned())))
+}
+
+/// Reads a ChatGPT sign-in model's reasoning levels from its model list.
+async fn chatgpt_levels(
+    client: &reqwest::Client,
+    base: &str,
+    token: &RedactedSecret,
+    model: &str,
+) -> crate::ai_reasoning::ReasoningLevels {
+    let Ok(response) = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(token.as_str())
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+    else {
+        return Default::default();
+    };
+    let Ok(value) = read_response_json::<serde_json::Value>(response, Some(token)).await else {
+        return Default::default();
+    };
+    value
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|entry| entry.get("slug").and_then(serde_json::Value::as_str) == Some(model))
+        })
+        .map(crate::ai_reasoning::levels_from_chatgpt_model)
+        .unwrap_or_default()
+}
+
 async fn chatgpt_http_error(response: reqwest::Response, token: &RedactedSecret) -> String {
     let status = response.status();
     let request_id = response
@@ -3231,6 +3377,7 @@ fn chatgpt_output(
 #[allow(clippy::too_many_arguments)]
 async fn chatgpt_chat(
     client: &reqwest::Client,
+    kind: &AiProviderKind,
     endpoint: &str,
     model: &str,
     secret: Option<&RedactedSecret>,
@@ -3240,7 +3387,7 @@ async fn chatgpt_chat(
     callback: Option<TextDeltaCallback>,
     allow_loopback: bool,
 ) -> Result<AiResponse, String> {
-    let (base, token) = chatgpt_connection(endpoint, secret, allow_loopback).await?;
+    let (base, token) = responses_connection(kind, endpoint, secret, allow_loopback).await?;
     let input = messages.iter().map(|m| json!({"role": if m.role == "model" || m.role == "assistant" {"assistant"} else {"user"}, "content":m.content})).collect();
     let tools = schema.map(|parameters| vec![json!({"name":"propose_commands","description":"Propose editing commands", "parameters":parameters})]).unwrap_or_default();
     let allowed = tools
@@ -3267,8 +3414,12 @@ async fn chatgpt_chat(
     })
 }
 
-async fn chatgpt_tools(
+/// Tool turn over the stateless Responses API, for ChatGPT sign-in and the
+/// OpenAI API. The chosen reasoning level is sent as `reasoning.effort`, and
+/// reasoning items are echoed back so the model keeps its thread across calls.
+async fn responses_tools(
     client: &reqwest::Client,
+    kind: &AiProviderKind,
     endpoint: &str,
     model: &str,
     secret: Option<&RedactedSecret>,
@@ -3276,7 +3427,7 @@ async fn chatgpt_tools(
     allow_loopback: bool,
 ) -> Result<crate::ai_tools::ToolChatResponse, String> {
     use crate::ai_tools::{HarnessMessage, ToolChatResponse, normalized_tool};
-    let (base, token) = chatgpt_connection(endpoint, secret, allow_loopback).await?;
+    let (base, token) = responses_connection(kind, endpoint, secret, allow_loopback).await?;
     let mut input = Vec::new();
     let mut pending_images = Vec::new();
     for (index, message) in request.messages.iter().enumerate() {
@@ -3285,8 +3436,13 @@ async fn chatgpt_tools(
                 input.push(json!({"role":"user","content":content}))
             }
             HarnessMessage::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                provider_echo,
             } => {
+                if let Some(items) = provider_echo.as_ref().and_then(serde_json::Value::as_array) {
+                    input.extend(items.iter().cloned());
+                }
                 if !text.is_empty() {
                     input.push(json!({"role":"assistant","content":text}));
                 }
@@ -3319,7 +3475,24 @@ async fn chatgpt_tools(
         .iter()
         .map(|t| json!({"name":t.name,"description":t.description,"parameters":normalized_tool(t)}))
         .collect();
-    let body = crate::chatgpt_plan::responses_request(model, request.system, input, tools);
+    let mut body = crate::chatgpt_plan::responses_request(model, request.system, input, tools);
+    // Untouched settings send nothing and need no lookup.
+    if request.reasoning || request.effort.is_some() {
+        let levels = if *kind == AiProviderKind::ChatgptPlan {
+            chatgpt_levels(client, &base, &token, model).await
+        } else {
+            crate::ai_reasoning::static_levels(kind, model)
+        };
+        let resolved =
+            crate::ai_reasoning::resolve(kind, &levels, request.reasoning, request.effort);
+        if let Some(reasoning) = crate::ai_reasoning::responses_reasoning(resolved) {
+            body["reasoning"] = reasoning;
+            // Stateless turns carry the reasoning thread as encrypted items;
+            // the public API returns them by default, and this value keeps the
+            // ChatGPT endpoint (which follows the Codex client) doing the same.
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+    }
     let value = chatgpt_send(client, &base, &token, &body, request.on_stream.as_ref()).await?;
     let allowed = request
         .tools
@@ -3329,10 +3502,27 @@ async fn chatgpt_tools(
     // The harness interprets an empty tool list according to its current stage:
     // it can request another tool or accept a final response after the work.
     let (text, tool_calls) = chatgpt_output(&value, &allowed)?;
+    // Stateless turns must return the encrypted reasoning items that came
+    // with a tool call; text-only turns need none.
+    let reasoning_items = if tool_calls.is_empty() {
+        Vec::new()
+    } else {
+        value
+            .get("output")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("reasoning")
+                    && item.get("encrypted_content").is_some_and(|c| !c.is_null())
+            })
+            .cloned()
+            .collect()
+    };
     Ok(ToolChatResponse {
         text,
         tool_calls,
-        provider_echo: None,
+        provider_echo: (!reasoning_items.is_empty()).then(|| json!(reasoning_items)),
         telemetry: None,
         recovered_from_text: false,
         incomplete_reason: None,
@@ -4025,8 +4215,9 @@ mod chatgpt_plan_adapter_tests {
             "text/event-stream",
             "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"Finished\"}]}]}}\n\n",
         );
-        let result = chatgpt_tools(
+        let result = responses_tools(
             &build_client(Duration::from_secs(5)).unwrap(),
+            &AiProviderKind::ChatgptPlan,
             &url,
             "fixture-model",
             Some(&token),
@@ -4047,6 +4238,43 @@ mod chatgpt_plan_adapter_tests {
         let result = result.unwrap();
         assert_eq!(result.text, "Finished");
         assert!(result.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn openai_api_tool_turn_sends_the_chosen_effort_and_no_output_cap() {
+        let token = RedactedSecret("fixture-credential".to_owned());
+        let (url, handle) = server(
+            "200 OK",
+            "text/event-stream",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"Done\"}]}]}}\n\n",
+        );
+        let result = responses_tools(
+            &build_client(Duration::from_secs(5)).unwrap(),
+            &AiProviderKind::OpenAi,
+            &url,
+            "gpt-6.3-astra",
+            Some(&token),
+            crate::ai_tools::ToolChatRequest {
+                image_limit: None,
+                system: "rules",
+                messages: &[],
+                tools: &[],
+                require_tool: false,
+                on_stream: None,
+                reasoning: true,
+                effort: Some(crate::ai_tools::PartnerEffort::Xhigh),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.text, "Done");
+        let request = handle.join().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort": "xhigh"}));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert!(body.get("max_output_tokens").is_none());
     }
 
     #[test]

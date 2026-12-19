@@ -3,24 +3,65 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// Explicit effort for providers supporting graded reasoning.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Reasoning level chosen for a provider. `Off` and the graded levels are
+/// stored in `ai.partner_effort`; "enabled with the provider's own default"
+/// is `ai.partner_reasoning == true` with no level. Which levels a provider
+/// and model accept is decided in [`crate::ai_reasoning`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PartnerEffort {
+    /// No reasoning where the provider can switch it off.
+    Off,
+    /// Near-off reasoning (Gemini `minimal`).
+    Minimal,
     /// Favor latency.
     Low,
     /// Legacy enabled level.
     Medium,
     /// Favor reasoning depth.
     High,
+    /// Deeper than `High` where documented.
+    Xhigh,
+    /// Deepest level where documented.
+    Max,
 }
 
-/// Disabled reasoning overrides a saved level during budget recovery.
+impl PartnerEffort {
+    /// Wire/settings spelling shared with the UI slider.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Parses a documented provider level; unknown spellings are ignored.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "off" | "none" => Self::Off,
+            "minimal" => Self::Minimal,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" => Self::Xhigh,
+            "max" => Self::Max,
+            _ => return None,
+        })
+    }
+}
+
+/// LM Studio's Responses `reasoning.effort`. Disabled reasoning overrides a
+/// saved level during budget recovery.
 pub fn response_effort(enabled: bool, effort: Option<PartnerEffort>) -> &'static str {
     match (enabled, effort) {
-        (false, _) => "none",
-        (_, Some(PartnerEffort::Low)) => "low",
-        (_, Some(PartnerEffort::High)) => "high",
+        (_, Some(PartnerEffort::Off)) | (false, _) => "none",
+        (_, Some(PartnerEffort::Minimal | PartnerEffort::Low)) => "low",
+        (_, Some(PartnerEffort::High | PartnerEffort::Xhigh | PartnerEffort::Max)) => "high",
         _ => "medium",
     }
 }

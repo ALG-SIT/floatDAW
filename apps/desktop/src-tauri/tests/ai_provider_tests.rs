@@ -21,18 +21,18 @@ struct MockServer {
 }
 
 #[test]
-fn lm_studio_generation_control_disables_reasoning_and_bounds_by_use_case() {
+fn lm_studio_generation_control_disables_reasoning_and_leaves_the_output_cap_to_the_model() {
     let conversation =
         GenerationControl::for_provider(&AiProviderKind::LmStudio, GenerationUseCase::Conversation)
             .unwrap();
     assert_eq!(conversation.reasoning, ReasoningMode::Off);
-    assert_eq!(conversation.max_output_tokens, 2_048);
+    assert_eq!(conversation.max_output_tokens, None);
 
     let planner =
         GenerationControl::for_provider(&AiProviderKind::LmStudio, GenerationUseCase::ToolPlanner)
             .unwrap();
     assert_eq!(planner.reasoning, ReasoningMode::Off);
-    assert_eq!(planner.max_output_tokens, 8_192);
+    assert_eq!(planner.max_output_tokens, None);
     assert!(
         GenerationControl::for_provider(&AiProviderKind::Ollama, GenerationUseCase::Conversation)
             .is_none()
@@ -47,7 +47,7 @@ fn lm_studio_generation_control_disables_reasoning_and_bounds_by_use_case() {
 async fn lm_studio_sends_qwen_non_thinking_sampling_controls() {
     let server = MockServer::start(|request| {
         assert!(request.contains("/v1/responses"));
-        assert!(request.contains("\"max_output_tokens\":2048"));
+        assert!(!request.contains("max_output_tokens"));
         assert!(request.contains("\"reasoning\":{\"effort\":\"none\"}"));
         assert!(request.contains("\"temperature\":0.7"));
         assert!(request.contains("\"top_p\":0.8"));
@@ -83,8 +83,8 @@ async fn lm_studio_sends_qwen_non_thinking_sampling_controls() {
     assert_eq!(telemetry.output_tokens, Some(2));
     assert_eq!(telemetry.reasoning_tokens, Some(0));
     assert_eq!(telemetry.reasoning_mode, Some(ReasoningMode::Off));
-    assert_eq!(telemetry.max_output_tokens, Some(2_048));
-    assert!(telemetry.cap_applied);
+    assert_eq!(telemetry.max_output_tokens, None);
+    assert!(!telemetry.cap_applied);
 }
 
 #[tokio::test]
@@ -1481,7 +1481,7 @@ async fn gemini_native_tools_round_trip_calls_and_signature() {
             body["contents"][2]["parts"][0]["functionResponse"]["name"],
             "finish"
         );
-        assert_eq!(body["generationConfig"]["maxOutputTokens"], 8192);
+        assert!(body["generationConfig"].get("maxOutputTokens").is_none());
         // "call-7" was not issued by Gemini, so it is not echoed as an ID.
         assert!(
             body["contents"][2]["parts"][0]["functionResponse"]
@@ -1956,7 +1956,7 @@ async fn ollama_native_tools_round_trip_and_decode_string_arguments() {
         assert!(request.starts_with("POST /api/chat "));
         let body = request_body(&request);
         assert_eq!(body["tools"].as_array().unwrap().len(), 2);
-        assert_eq!(body["options"]["num_predict"], 8192);
+        assert!(body.get("options").is_none());
         assert_eq!(body["messages"][2]["role"], "assistant");
         assert_eq!(
             body["messages"][2]["tool_calls"][0]["function"]["arguments"]["message"],
@@ -1988,7 +1988,7 @@ async fn ollama_native_tools_round_trip_and_decode_string_arguments() {
     let telemetry = result.telemetry.unwrap();
     assert_eq!(telemetry.input_tokens, Some(17));
     assert_eq!(telemetry.output_tokens, Some(9));
-    assert_eq!(telemetry.max_output_tokens, Some(8192));
+    assert_eq!(telemetry.max_output_tokens, None);
 }
 
 #[tokio::test]
