@@ -71,7 +71,7 @@ export interface AcpSettingsController {
 }
 export interface AcpCommand { name: string; description: string; hint?: string }
 export interface AcpToolFacts { method: string; input: Record<string, string | number>; outcome: Record<string, string | number | boolean> }
-export interface AcpEntry { id: string; kind: "user" | "text" | "tool" | "receipt"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
+export interface AcpEntry { started?:number; ended?:number; stream?:string; id: string; kind: "user" | "text" | "tool" | "receipt"; text: string; title?: string; status?: string; facts?: AcpToolFacts }
 export interface AcpMedia { type: "image" | "audio"; mimeType: string; data: string }
 export interface AcpMessageEntry extends AcpEntry { kind: "user" | "text"; media?: AcpMedia[]; unsupported?: boolean }
 export interface AcpSettled { settled: boolean; failed: boolean; pendingImports: number; exportPending: boolean; revision?: number }
@@ -236,6 +236,8 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       if (fidelity === "full" || fidelity === "degraded" || fidelity === "failed") outcome.fidelity_status = fidelity;
       const entry: AcpEntry = { id: `float-${id}`, kind: "tool", text: method, title: method, status: text(event.status), facts: { method, input, outcome } };
       const index = state.entries.findIndex(e => e.id === entry.id);
+      entry.started = state.entries[index]?.started ?? Date.now();
+      if (["completed","succeeded","failed"].includes(entry.status ?? "")) entry.ended = state.entries[index]?.ended ?? Date.now();
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
     }
     if (event.type !== "update") continue;
@@ -263,11 +265,15 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
       const index = state.entries.findIndex(entry => entry.id === `tool-${id}`);
       const title = text(update.title); const status = text(update.status);
       const old = state.entries[index];
-      const entry: AcpEntry = { id: `tool-${id}`, kind: "tool", title: title || old?.title || text(update.name), status: status || old?.status, text: `${title || old?.text.split(" · ")[0] || text(update.name)}${status ? ` · ${status}` : ""}` };
+      const output = Array.isArray(update.content) ? update.content.map(item => text(object(object(item).content).text)).join("\n") : "";
+      const stream = (output || old?.stream || "").slice(-1500);
+      const entry: AcpEntry = { stream, id: `tool-${id}`, kind: "tool", title: title || old?.title || text(update.name), status: status || old?.status, text: `${title || old?.text.split(" · ")[0] || text(update.name)}${status ? ` · ${status}` : ""}` };
+      entry.started = state.entries[index]?.started ?? Date.now();
+      if (["completed","succeeded","failed"].includes(entry.status ?? "")) entry.ended = state.entries[index]?.ended ?? Date.now();
       if (index >= 0) state.entries[index] = entry; else state.entries.push(entry);
     }
   }
-  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + JSON.stringify(e.facts ?? {}).length + ((e as AcpMessageEntry).media?.reduce((size, media) => size + media.data.length, 0) ?? 0), 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
+  if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + (e.stream?.length ?? 0) + JSON.stringify(e.facts ?? {}).length + ((e as AcpMessageEntry).media?.reduce((size, media) => size + media.data.length, 0) ?? 0), 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
   return state;
 }
 export function mergeModes(previous: AcpConfig[], next: AcpConfig[]) {

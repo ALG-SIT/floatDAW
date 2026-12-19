@@ -2,7 +2,7 @@
 
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PartnerActivityTimeline, { stepLabel } from "./PartnerActivityTimeline";
 import { I18nProvider } from "../i18n";
 import { applyPartnerProgress, emptyActivity, type PartnerProgressPayload } from "../partnerActivity";
@@ -101,4 +101,17 @@ describe("stepLabel for tools outside the fixed set", () => {
     expect(stepLabel("rename_track", "failed", t as never)).toBe("partner.activityFailedPrepareEdit");
     expect(stepLabel("mystery", "ok", t as never)).toBe("partner.activityDoneWorking");
   });
+});
+it.each([[true,1600],[false,3000]] as const)("auto-folds completed work after its hold (%s)",async(ok,delay)=>{
+  vi.useFakeTimers();
+  try {
+    await render(build([{stage:"partner_tool:measure_mix",step_id:"a",tool:"measure_mix"},{stage:"partner_tool_finished",step_id:"a",ok}]));
+    const toggle=container.querySelector<HTMLButtonElement>(".work-heading")!;
+    act(()=>vi.advanceTimersByTime(delay-1));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    act(()=>vi.advanceTimersByTime(1));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    act(()=>toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  } finally {vi.useRealTimers();}
 });

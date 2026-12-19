@@ -8,12 +8,12 @@
 export type ActivityStatus = "running" | "ok" | "failed";
 export type ActivityPhase = "verifying" | "settling";
 
-export type ActivityEntry =
+export type ActivityEntry = { started?:number; ended?:number; stream?:string } & (
   | { kind: "narration"; id: string; turn: number; text: string; streaming: boolean }
   | { kind: "thinking"; id: string; turn: number; text: string; streaming: boolean }
   | { kind: "step"; id: string; stepId: string; tool: string; status: ActivityStatus; label?: string; target?: string; detail?: string }
   | { kind: "phase"; id: string; phase: ActivityPhase; status: Exclude<ActivityStatus, "failed"> }
-  | { kind: "notice"; id: string; status: ActivityStatus; title: string; detail: string };
+  | { kind: "notice"; id: string; status: ActivityStatus; title: string; detail: string });
 
 export interface PartnerActivity {
   requestId: string;
@@ -45,7 +45,7 @@ export function emptyActivity(requestId: string): PartnerActivity {
 /** Closes phases that are still marked running; they end when anything else happens. */
 function settlePhases(entries: ActivityEntry[]): ActivityEntry[] {
   if (!entries.some((entry) => entry.kind === "phase" && entry.status === "running")) return entries;
-  return entries.map((entry) => entry.kind === "phase" && entry.status === "running" ? { ...entry, status: "ok" as const } : entry);
+  return entries.map((entry) => entry.kind === "phase" && entry.status === "running" ? { ...entry, ended: Date.now(), status: "ok" as const } : entry);
 }
 
 function nextId(state: PartnerActivity, prefix: string): string {
@@ -94,7 +94,7 @@ export function applyPartnerProgress(state: PartnerActivity, payload: PartnerPro
     const tool = payload.tool ?? stage.slice(TOOL_PREFIX.length);
     const stepId = payload.step_id ?? `${tool}#${state.created ?? 0}`;
     if (entries.some((entry) => entry.kind === "step" && entry.stepId === stepId)) return { ...state, stage };
-    entries = [...settlePhases(entries), { kind: "step", id: nextId(state, "step"), stepId, tool, status: "running" }];
+    entries = [...settlePhases(entries), { kind: "step", id: nextId(state, "step"), stepId, tool, started: Date.now(), status: "running" }];
     return { ...state, entries, stage, created: created(state) };
   }
 
@@ -111,7 +111,7 @@ export function applyPartnerProgress(state: PartnerActivity, payload: PartnerPro
       }
     }
     if (target < 0) return state;
-    entries = entries.map((entry, i) => i === target && entry.kind === "step" ? { ...entry, status } : entry);
+    entries = entries.map((entry, i) => i === target && entry.kind === "step" ? { ...entry, ended: Date.now(), status } : entry);
     return { ...state, entries };
   }
 
@@ -119,7 +119,7 @@ export function applyPartnerProgress(state: PartnerActivity, payload: PartnerPro
     const phase: ActivityPhase = stage === "partner_settling" ? "settling" : "verifying";
     const last = entries.at(-1);
     if (last?.kind === "phase" && last.phase === phase && last.status === "running") return { ...state, stage };
-    entries = [...settlePhases(entries), { kind: "phase", id: nextId(state, "phase"), phase, status: "running" }];
+    entries = [...settlePhases(entries), { kind: "phase", id: nextId(state, "phase"), phase, started: Date.now(), status: "running" }];
     return { ...state, entries, stage, created: created(state) };
   }
 
@@ -130,8 +130,8 @@ export function applyPartnerProgress(state: PartnerActivity, payload: PartnerPro
 export function finalizeActivity(state: PartnerActivity | undefined): PartnerActivity | undefined {
   if (!state) return state;
   const entries = state.entries.map((entry): ActivityEntry => {
-    if (entry.kind === "step" && entry.status === "running") return { ...entry, status: "failed" };
-    if (entry.kind === "phase" && entry.status === "running") return { ...entry, status: "ok" };
+    if (entry.kind === "step" && entry.status === "running") return { ...entry, ended: Date.now(), status: "failed" };
+    if (entry.kind === "phase" && entry.status === "running") return { ...entry, ended: Date.now(), status: "ok" };
     if ((entry.kind === "narration" || entry.kind === "thinking") && entry.streaming) return { ...entry, streaming: false };
     return entry;
   });

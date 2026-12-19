@@ -77,13 +77,32 @@ function ThinkingBlock({ entry }: { entry: Extract<ActivityEntry, { kind: "think
   );
 }
 
-/**
- * Ordered record of what the Partner said and did during one run. Finished steps stay visible;
- * only the step that is running shows a spinner.
- */
+/** Keep elapsed time stable after completion, including when restored from history. */
 export default function PartnerActivityTimeline({ activity }: { activity: PartnerActivity }) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { entries } = activity;
+  const steps = entries.filter(item => "status" in item);
+  const running = steps.filter(item => item.status === "running").length;
+  const failed = steps.some(item => item.status === "failed");
+  const [now, setNow] = useState(Date.now);
+  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const [mounted] = useState(Date.now);
+  const start = Math.min(...steps.map(item=>item.started ?? mounted));
+  const end = Math.max(...steps.map(item=>item.ended ?? mounted));
+  const seconds = (ms:number) => Math.max(0,Math.round(ms/1000));
+  const elapsed = seconds((running ? now : end)-start);
+  const open = !!running || expanded !== false;
+  useEffect(()=>{
+    if (!steps.length) return;
+    if (running) {
+      setExpanded(null);
+      const timer = setInterval(()=>setNow(Date.now()),500);
+      return ()=>clearInterval(timer);
+    }
+    if (expanded !== null) return;
+    const timer = setTimeout(()=>setExpanded(false), Math.max(0,start+1600-Date.now(),end+(failed?3000:800)-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[running,failed,start,end,expanded,steps.length]);
   if (entries.length === 0) return null;
   const announcement = latestAnnouncement(entries);
   // Plain prose has no step marks to line up with, so it starts at the message edge.
@@ -91,7 +110,12 @@ export default function PartnerActivityTimeline({ activity }: { activity: Partne
   // The closing prose is the answer itself; it reads from the message edge, not inside the step rail.
   const answerId = entries.at(-1)?.kind === "narration" ? entries.at(-1)!.id : null;
   return (
-    <div className="partner-activity">
+    <div className="partner-activity" data-history={!steps.length || open} data-live={!!running}>
+      {!!steps.length && <button type="button" className="work-heading" disabled={!!running} aria-expanded={open} onClick={()=>setExpanded(!open)}>
+        <Icon name={failed?"triangle":running?"loader":"recent"} size={14}/>
+        {language==="ja"?`${elapsed}秒の作業${running?"中":""}`:`${elapsed}s of work`}
+        {running ? <small>{language==="ja"?`${running}件実行中`:`${running} running`}</small> : <Icon name={open?"chevronDown":"chevronRight"} size={13}/>}
+      </button>}
       <ol className={`partner-activity-list${proseOnly ? " is-prose-only" : ""}`} aria-label={t("partner.activityTimeline")}>
         {entries.map((entry) => {
           if (entry.kind === "thinking") return <ThinkingBlock key={entry.id} entry={entry} />;
@@ -112,9 +136,10 @@ export default function PartnerActivityTimeline({ activity }: { activity: Partne
           return (
             <li key={entry.id} className={`partner-activity-step is-${entry.status}`} data-status={entry.status}>
               <span className="partner-activity-mark" aria-hidden="true">
-                <Icon name={running ? "loader" : "record"} size={running ? 12 : 7} />
+                <Icon name={running ? "loader" : entry.status==="failed" ? "triangle" : "check"} size={13} />
               </span>
-              <details className="partner-step-detail"><summary><span>{entry.kind === "step" && entry.label ? entry.label : entryLabel(entry, t)}{entry.kind === "step" && entry.target ? ` · ${entry.target}` : ""}{running ? "…" : ""}</span><Icon name="chevronDown" size={14} /></summary><p>{t(running ? "acp.stepRunning" : entry.status === "ok" ? "acp.stepCompleted" : "acp.stepFailed")}</p></details>
+              <details className="partner-step-detail"><summary><span>{entry.kind === "step" && entry.label ? entry.label : entryLabel(entry, t)}{entry.kind === "step" && entry.target ? ` · ${entry.target}` : ""}{running ? "…" : ""}</span><time>{seconds((entry.ended ?? now)-(entry.started ?? mounted))}s</time><Icon name="chevronDown" size={14} /></summary><p>{t(running ? "acp.stepRunning" : entry.status === "ok" ? "acp.stepCompleted" : "acp.stepFailed")}</p></details>
+              {running && entry.stream && <pre className="work-stream">{entry.stream.trimEnd().split("\n").slice(-4).join("\n")}</pre>}
               {entry.kind === "step" && entry.detail && <p className="partner-activity-detail">{entry.detail}</p>}
             </li>
           );

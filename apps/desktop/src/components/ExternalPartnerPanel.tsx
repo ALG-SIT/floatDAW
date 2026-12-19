@@ -74,7 +74,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
       typeof outcome.change_count === "number" ? t("acp.activityChanges", { count: outcome.change_count }) : "", outcome.error_code, outcome.error_message, outcome.summary,
       outcome.commit_applied === true || outcome.outcome === "committed_save_failed" ? t("acp.activityCommitted") : "", outcome.truncated === true ? t("analysis.truncated") : ""].filter(Boolean).map(String).join(" · ");
     const customLabel = jobLabel ?? (method === "analyze_audio" ? t("acp.activityMeasurement") : method === "execute_commands" && typeof input.label === "string" ? input.label : /[\u3040-\u30ff\u3400-\u9fff]/u.test(method) ? method : undefined);
-    return { kind: "step", id: `acp-${entry.id}`, stepId: entry.id, tool: activityMethods[method] ?? method, status, label: customLabel, target: typeof target === "string" ? target : undefined, detail };
+    return { kind: "step", started:entry.started, ended:entry.ended, stream:entry.stream, id: `acp-${entry.id}`, stepId: entry.id, tool: activityMethods[method] ?? method, status, label: customLabel, target: typeof target === "string" ? target : undefined, detail };
   });
   if (settled) {
     const status = settled.failed || !settled.settled ? "failed" : "ok";
@@ -295,10 +295,14 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     return false;
   };
   const groups: AcpEntry[][] = [];
+  let turnTools: AcpEntry[] | undefined;
   for (const entry of view.entries) {
-    const last = groups.at(-1);
-    if (entry.kind === "tool" && last?.[0].kind === "tool") last.push(entry);
-    else groups.push([entry]);
+    if (entry.kind === "user") turnTools = undefined;
+    if (entry.kind === "tool" && turnTools) turnTools.push(entry);
+    else {
+      const group = [entry]; groups.push(group);
+      if (entry.kind === "tool") turnTools = group;
+    }
   }
   return <div className="acp-panel" hidden={!active}>
     {session && <div className="acp-session-bar">
@@ -357,7 +361,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         <button type="submit">{t("acp.loginSubmit")}</button>
       </form>}
       {ready && !groups.length && !isAdvanced && <p className="acp-empty">{th("partner.noHistory")}</p>}
-      {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, null, t)} /> : (() => {
+      {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, group===turnTools ? view.settled : null, t)} /> : (() => {
         if (group[0].kind === "receipt") return <small role="status" key={group[0].id}>{group[0].text}</small>;
         const message = group[0] as AcpMessageEntry;
         return <PartnerMessageFrame as="article" key={message.id} messageId={message.id} role={message.kind === "user" ? "user" : "model"} className={`acp-message acp-message-${message.kind}`}>
@@ -371,8 +375,8 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
           {message.kind === "user" && <span className="acp-avatar" aria-hidden="true"><Icon name="user" size={16} /></span>}
         </PartnerMessageFrame>;
       })())}
-      {view.settled && <PartnerActivityTimeline activity={acpTimeline([], view.settled, t)} />}
-      {busy && <p className="acp-working" role="status"><Icon name="loader" size={14} />{t("acp.working")}</p>}
+      {!turnTools && view.settled && <PartnerActivityTimeline activity={acpTimeline([], view.settled, t)} />}
+      {busy && !turnTools && <p className="acp-working" role="status"><Icon name="loader" size={14} />{t("acp.working")}</p>}
       {view.plan.length > 0 && <section className="acp-plan" aria-label={t("acp.planTitle")}><strong>{t("acp.planTitle")}</strong><ol>{view.plan.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol></section>}
       {view.permissions.map(item => <AcpPermissionCard key={item.id} item={item} answer={async (option_id, text) => {
         try {
