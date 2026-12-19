@@ -9,6 +9,7 @@ const suffix = /(?:\s*\((low|medium|high|xhigh)\)|-(low|medium|high|xhigh))$/i;
 const labels = new Map(
   Object.entries({
     none: "オフ",
+    off: "オフ",
     on: "オン",
     minimal: "最小",
     low: "低",
@@ -246,39 +247,39 @@ export function PartnerChoices({
             ))}
             {query && !groups.size && t("partF.noModels")}
           </div>
-          <b>
-            {ja ? "推論の強さ" : "Reasoning effort"}
-            {effort && index >= 0 && <output>{levelName(effort.options[index])}</output>}
-          </b>
-          {effort ? (
-            <div className="effort-rail">
-              <input
-                type="range"
-                aria-label={control?.name || (ja ? "推論の強さ" : "Reasoning effort")}
-                aria-valuetext={index >= 0 ? levelName(effort.options[index]) : undefined}
-                min={0}
-                max={effort.options.length - 1}
-                step={1}
-                value={index}
-                disabled={disabled}
-                onChange={(event) => change(effort.options[event.target.valueAsNumber].value)}
-              />
-              <div>
-                {effort.options.map((item) => (
-                  <button
-                    type="button"
-                    key={item.value}
-                    disabled={disabled}
-                    aria-pressed={item.value === effort.current}
-                    onClick={() => change(item.value)}
-                  >
-                    {levelName(item)}
-                  </button>
-                ))}
+          {effort && (
+            <>
+              <b>
+                {ja ? "推論の強さ" : "Reasoning effort"}
+                {index >= 0 && <output>{levelName(effort.options[index])}</output>}
+              </b>
+              <div className="effort-rail">
+                <input
+                  type="range"
+                  aria-label={control?.name || (ja ? "推論の強さ" : "Reasoning effort")}
+                  aria-valuetext={index >= 0 ? levelName(effort.options[index]) : undefined}
+                  min={0}
+                  max={effort.options.length - 1}
+                  step={1}
+                  value={index}
+                  disabled={disabled}
+                  onChange={(event) => change(effort.options[event.target.valueAsNumber].value)}
+                />
+                <div>
+                  {effort.options.map((item) => (
+                    <button
+                      type="button"
+                      key={item.value}
+                      disabled={disabled}
+                      aria-pressed={item.value === effort.current}
+                      onClick={() => change(item.value)}
+                    >
+                      {levelName(item)}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : (
-            <small>{ja ? "このモデルでは調整できません" : "Not adjustable for this model"}</small>
+            </>
           )}
           {policy && (
             <>

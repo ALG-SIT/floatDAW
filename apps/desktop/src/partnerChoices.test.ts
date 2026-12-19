@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { it, expect } from "vitest";
-import { apiLevels, aiServices, DEFAULT_AI, saveApiChoice, selectApiService } from "./partnerProviders";
-it("restores advertised API models per service and only offers supported effort levels", () => {
+import { aiServices, DEFAULT_AI, reasoningCurrent, reasoningLevels, saveApiChoice, selectApiService, withReasoning } from "./partnerProviders";
+it("restores advertised API models and the chosen reasoning level per service", () => {
   const ai = {
     ...DEFAULT_AI,
     provider: "lm_studio",
@@ -19,9 +19,25 @@ it("restores advertised API models per service and only offers supported effort 
   const previous = Object.freeze({ ...ai, model: null, partner_reasoning: false });
   expect(selectApiService(previous, service, [{ id: "qwen3" }]).partner_reasoning).toBe(true);
   expect(previous.partner_reasoning).toBe(false);
-  expect(apiLevels(ai)).toEqual(["none", "low", "medium", "high"]);
-  expect(apiLevels({ ...ai, provider: "ollama" })).toEqual(["none", "on"]);
-  expect(apiLevels({ ...ai, provider: "gemini" })).toEqual([]);
+});
+it("offers only the levels the model reports and maps slider positions to settings", () => {
+  const info = { levels: ["low", "medium", "high", "xhigh", "max"], default: "medium" };
+  const models = [{ id: "gpt-6.3-astra", reasoning: info }, { id: "plain" }];
+  const ai = { ...DEFAULT_AI, provider: "open_ai", model: "gpt-6.3-astra" } as const;
+  expect(reasoningLevels(models, ai)).toEqual(info.levels);
+  expect(reasoningLevels(models, { ...ai, model: "plain" })).toEqual([]);
+  expect(reasoningCurrent(ai, info)).toBe("medium");
+  expect(withReasoning(ai, "xhigh")).toMatchObject({ partner_reasoning: true, partner_effort: "xhigh" });
+  expect(reasoningCurrent(withReasoning(ai, "xhigh"), info)).toBe("xhigh");
+  // A level this model does not list falls back to its default instead of being shown.
+  expect(reasoningCurrent({ ...ai, partner_effort: "minimal" }, info)).toBe("medium");
+  const local = { levels: ["off", "low", "medium", "high"], default: "off" };
+  expect(withReasoning(ai, "off")).toMatchObject({ partner_reasoning: false, partner_effort: "off" });
+  expect(reasoningCurrent(withReasoning(ai, "off"), local)).toBe("off");
+  // Settings saved by older builds: the boolean alone means on (LM Studio's old default level) or off.
+  expect(reasoningCurrent({ ...ai, partner_reasoning: true }, local)).toBe("medium");
+  expect(reasoningCurrent({ ...ai, partner_reasoning: false }, local)).toBe("off");
+  expect(reasoningCurrent(withReasoning(ai, "on"), { levels: ["off", "on"], default: "off" })).toBe("on");
 });
 it("groups the 15 agy models and switches by exact advertised value", async () => {
   const { modelFamilies } = await import("./components/PartnerChoices");
