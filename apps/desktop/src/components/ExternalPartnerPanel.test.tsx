@@ -11,7 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mockInv
 let container: HTMLDivElement; let root: Root;
 async function mount(onSettingsControllerChange?: React.ComponentProps<typeof ExternalPartnerPanel>["onSettingsControllerChange"], agent: import("../acp").AcpAgent = "claude") { await act(async () => { root.render(<I18nProvider initialLanguage="ja"><ExternalPartnerPanel agent={agent} active onBusy={() => {}} onSettingsControllerChange={onSettingsControllerChange} /></I18nProvider>); }); }
 function button(label: string) { const element = [...container.querySelectorAll("button")].find(b => (b.textContent === label || b.getAttribute("aria-label") === label)); if (!element) throw new Error(label); return element; }
-beforeEach(() => { mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
+beforeEach(() => { localStorage.clear(); mockInvoke.mockReset(); container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container); });
 afterEach(() => { act(() => root.unmount()); container.remove(); });
 describe("external Partner connection", () => {
   it("connects on explicit user action without a consent checkbox and retains subscription login", async () => {

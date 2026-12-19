@@ -4,7 +4,7 @@ import {
   ACP_AGENTS,
   acpAgentLabel,
   acpCommands,
-  acpConfigs,
+  acpConfigs, acpModel,
   applyAcpEvents,
   emptyAcpView,
   isAcpAgent,
@@ -211,4 +211,24 @@ it.each(["pending", "running", "completed", "failed", "interrupted"])("preserves
 it.each([undefined, null, 1, true, {}, [], "unknown", "/private/SECRET"])("drops malformed analysis lifecycle %j", status => {
   const state = applyAcpEvents(emptyAcpView(), [{ type: "float_tool", id: "job", method: "get_analysis_job_status", status: "completed", outcome: { status } }]);
   expect(state.entries[0].facts?.outcome).toEqual({});
+});
+it("keeps every provider model and only falls back to modes without a mode select", () => {
+  const options = Array.from({length:265}, (_,i)=>({value:`provider/${i}`,name:`Model ${i}`}));
+  expect(acpModel({configOptions:[{id:"model",type:"select",currentValue:"provider/264",options}]})?.options).toHaveLength(265);
+  const modes={currentModeId:"default",availableModes:[{id:"default",name:"Default"},{id:"yolo",name:"YOLO"}]};
+  expect(acpConfigs({modes})[0]?.options[1].value).toBe("yolo");
+  expect(acpConfigs({modes,configOptions:[{id:"mode",category:"mode",type:"select",currentValue:"yolo",options:[{value:"yolo",name:"YOLO"}]}]}).map(x=>x.id)).toEqual(["mode"]);
+});
+it("restores only explicitly selected values after refreshing model-dependent choices", async () => {
+  const {remember, restoreChoices} = await import("./acpPreferences");
+  localStorage.clear();
+  remember("codex", "model", "b"); remember("codex", "config:thought_level:effort", "ultra");
+  const model = {id:"model",type:"select",currentValue:"a",options:[{name:"A",value:"a"},{name:"B",value:"b"}]};
+  const sent:object[]=[];
+  const request = async (payload:object) => {
+    sent.push(payload);
+    return {configOptions:[{...model,currentValue:"b"},{id:"effort",type:"select",category:"thought_level",currentValue:sent.length===1?"low":"ultra",options:[{name:"Low",value:"low"},{name:"Ultra",value:"ultra"}]}]};
+  };
+  for (const agent of ["claude","codex"] as const) await restoreChoices(agent,"c",{configOptions:[model]},request,()=>{throw Error()});
+  expect(sent).toEqual([{action:"set_model",connection:"c",config_id:"model",value:"b"},{action:"set_config",connection:"c",config_id:"effort",value:"ultra"}]);
 });

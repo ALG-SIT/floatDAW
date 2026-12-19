@@ -58,8 +58,8 @@ export function subscribePartnerBackendPreference(listener: (backend: PartnerBac
 export interface AcpSessionInfo { sessionId: string; title?: string; updatedAt?: string }
 export interface AcpSession { connection: string; session_id?: string; initialize: { authMethods?: { id: string; name: string; type?: string }[]; agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { list?: object | null; resume?: object | null } } }; session: unknown; session_error: string | null }
 export interface AcpPermission { id: string; title: string; detail: string; options: { id: string; name: string }[] }
-export interface AcpModel { id: string; current: string; options: { value: string; name: string; group?: string }[] }
-export interface AcpConfig { id: string; name: string; category: string; current: string; options: { value: string; name: string; group?: string }[] }
+export interface AcpModel { id: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
+export interface AcpConfig { legacyMode?: boolean; id: string; name: string; category: string; current: string; options: { value: string; name: string; description?: string; group?: string }[] }
 /** Live model and option controls exposed by the connected ACP panel to Settings. */
 export interface AcpSettingsController {
   agent: AcpAgent;
@@ -82,9 +82,9 @@ export function acpModel(value: unknown): AcpModel | null {
   for (const raw of config.configOptions.slice(0, 100)) {
     const option = object(raw);
     if (option.type !== "select" || !(option.category === "model" || (!option.category && option.id === "model"))) continue;
-    const options = Array.isArray(option.options) ? option.options.slice(0, 200).flatMap(raw => {
+    const options = Array.isArray(option.options) ? option.options.flatMap(raw => {
       const item = object(raw);
-      const values = Array.isArray(item.options) && typeof item.group === "string" ? item.options.slice(0, 200) : [item];
+      const values = Array.isArray(item.options) && typeof item.group === "string" ? item.options : [item];
       return values.flatMap(raw => {
         const value = object(raw); const id = text(value.value); const name = text(value.name);
         return id && name ? [{ value: id, name, group: text(item.group) ? text(item.name) : undefined }] : [];
@@ -97,22 +97,31 @@ export function acpModel(value: unknown): AcpModel | null {
 }
 export function acpConfigs(value: unknown): AcpConfig[] {
   const config = object(value);
-  if (!Array.isArray(config.configOptions)) return [];
-  return config.configOptions.slice(0, 100).flatMap(raw => {
+  const configs: AcpConfig[] = (Array.isArray(config.configOptions) ? config.configOptions : []).slice(0, 100).flatMap(raw => {
     const option = object(raw);
     if (option.type !== "select" || option.category === "model" || (!option.category && option.id === "model") || !Array.isArray(option.options)) return [];
-    const choices = option.options.slice(0, 200).flatMap(rawChoice => {
+    const choices = option.options.flatMap(rawChoice => {
       const choice = object(rawChoice);
-      const values = Array.isArray(choice.options) && typeof choice.group === "string" ? choice.options.slice(0, 200) : [choice];
+      const values = Array.isArray(choice.options) && typeof choice.group === "string" ? choice.options : [choice];
       return values.flatMap(rawValue => {
         const value = object(rawValue); const id = text(value.value); const name = text(value.name);
-        return id && name ? [{ value: id, name, group: text(choice.group) ? text(choice.name) : undefined }] : [];
+        return id && name ? [{ value: id, name, description: text(value.description) || undefined, group: text(choice.group) ? text(choice.name) : undefined }] : [];
       });
     });
     const id = text(option.id); const current = text(option.currentValue);
     return id && choices.length && choices.some(choice => choice.value === current)
       ? [{ id, name: text(option.name) || id, category: text(option.category) || "", current, options: choices }] : [];
   });
+  const modes = object(config.modes);
+  if (!configs.some(item => item.category === "mode") && Array.isArray(modes.availableModes)) {
+    const current = text(modes.currentModeId);
+    const options = modes.availableModes.flatMap(raw => {
+      const mode = object(raw); const value = text(mode.id);
+      return value ? [{ value, name: text(mode.name) || value, description: text(mode.description) }] : [];
+    });
+    if (options.some(item => item.value === current)) configs.push({ id: "@mode", name: "Mode", category: "mode", current, options, legacyMode: true });
+  }
+  return configs;
 }
 export function acpCommands(value: unknown): AcpCommand[] {
   const update = object(value);
@@ -224,7 +233,8 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
     }
     if (event.type !== "update") continue;
     const update = object(event.update);
-    if (update.sessionUpdate === "config_option_update") { state.model = acpModel(update); state.configs = acpConfigs(update); }
+    if (update.sessionUpdate === "config_option_update") { state.model = acpModel(update); state.configs = mergeModes(state.configs, acpConfigs(update)); }
+    if (update.sessionUpdate === "current_mode_update") state.configs = state.configs.map(item => item.legacyMode && item.options.some(o => o.value === update.currentModeId) ? {...item,current:text(update.currentModeId)} : item);
     if (update.sessionUpdate === "available_commands_update") state.commands = acpCommands(update);
     if (update.sessionUpdate === "plan") {
       state.plan = Array.isArray(update.entries) ? update.entries.slice(0, 64).flatMap(raw => {
@@ -252,4 +262,7 @@ export function applyAcpEvents(current: AcpView, events: unknown[]): AcpView {
   }
   if (state.entries.length > 4096 || state.entries.reduce((n, e) => n + e.text.length + JSON.stringify(e.facts ?? {}).length + ((e as AcpMessageEntry).media?.reduce((size, media) => size + media.data.length, 0) ?? 0), 0) > 2_000_000) return { ...current, connected: false, permissions: [], overflow: true };
   return state;
+}
+export function mergeModes(previous: AcpConfig[], next: AcpConfig[]) {
+  return next.some(item => item.category === "mode") ? next : [...next, ...previous.filter(item => item.legacyMode)];
 }
