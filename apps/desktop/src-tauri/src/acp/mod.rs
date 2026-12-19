@@ -327,7 +327,16 @@ impl Connection {
             Some("update" | "float_tool" | "turn_end" | "disconnected")
         ) && let Ok(mut trace) = self.trace.lock()
         {
-            trace.event("acp_event", value.clone());
+            let mut record = value.clone();
+            // Live tool output is for this panel only, never the persistent trace.
+            if matches!(
+                record["update"]["sessionUpdate"].as_str(),
+                Some("tool_call" | "tool_call_update")
+            ) && let Some(update) = record["update"].as_object_mut()
+            {
+                update.remove("content");
+            }
+            trace.event("acp_event", record);
         }
         if let Ok(mut events) = self.events.lock() {
             let bytes = serde_json::to_vec(&value).map_or(MAX_EVENT_BYTES + 1, |bytes| bytes.len());
@@ -769,6 +778,32 @@ fn display_update(update: &Value) -> Value {
     }
     if let Some(server) = update["rawInput"]["server"].as_str() {
         display.insert("rawInput".into(), json!({"server":server}));
+    }
+    // Keep only a short live text tail, never raw results or binary content.
+    if update["status"] != "completed"
+        && update["rawInput"]["server"].is_null()
+        && let Some(content) = update["content"].as_array()
+        && let Some(text) = content.iter().rev().find_map(|item| {
+            let block = &item["content"];
+            if item["type"] == "content" && block["type"] == "text" {
+                block["text"].as_str()
+            } else {
+                None
+            }
+        })
+    {
+        let tail = text
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        display.insert(
+            "content".into(),
+            json!([{"type":"content","content":{"type":"text","text":tail}}]),
+        );
     }
     Value::Object(display)
 }
@@ -1484,6 +1519,13 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_preview_only_forwards_the_text_tail() {
+        let update = json!({"sessionUpdate":"tool_call_update","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"音".repeat(1800)}}],"rawOutput":"private"});
+        let visible = display_update(&update);
+        assert_eq!(visible["content"][0]["content"]["text"], "音".repeat(1500));
+        assert!(visible.get("rawOutput").is_none());
+    }
     #[test]
     fn tool_display_preserves_identity_and_server_without_echoed_payloads() {
         let update = json!({"sessionUpdate":"tool_call","toolCallId":"mcp-1",
