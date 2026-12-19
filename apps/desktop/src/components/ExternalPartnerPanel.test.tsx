@@ -513,3 +513,28 @@ it.each([
   expect(step?.textContent).toContain("measurement r17 · observed r19");
   expect(step?.textContent).toContain("-1.50 dBTP");
 });
+it("restarts OpenCode to apply a launch policy without changing build/plan", async () => {
+  let count = 0;
+  mockInvoke.mockImplementation(async (_, { request }) => {
+    if (request.action === "connect") return { connection: `c${++count}`, initialize: {}, session: modelSession };
+    return { events: [], connected: true };
+  });
+  await mount(undefined, "opencode");
+  await act(async () => button("OpenCodeに接続").click());
+  await act(async () => button("編集は自動").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "disconnect", connection: "c1" } });
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "connect", agent: "opencode", opencode_permission: "edits" } });
+  expect(button("編集は自動").getAttribute("aria-pressed")).toBe("true");
+});
+it("uses set_mode when only legacy modes are advertised", async () => {
+  const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "YOLO" }] };
+  mockInvoke.mockImplementation(async (_, { request }) => {
+    if (request.action === "connect") return { connection: "c", initialize: {}, session: { ...modelSession, modes } };
+    return { events: [], connected: true };
+  });
+  await mount(undefined, "antigravity");
+  await act(async () => button("Antigravityに接続").click());
+  await act(async () => button("すべて自動").click());
+  expect(mockInvoke).toHaveBeenCalledWith("acp_request", { request: { action: "set_mode", connection: "c", value: "yolo" } });
+  expect(button("すべて自動").getAttribute("aria-pressed")).toBe("true");
+});
