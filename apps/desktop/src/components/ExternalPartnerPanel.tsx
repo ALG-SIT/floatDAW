@@ -85,7 +85,7 @@ function acpTimeline(entries: AcpEntry[], settled: ReturnType<typeof emptyAcpVie
 }
 
 export default function ExternalPartnerPanel({ agent, active, onBusy, onSettingsControllerChange, onConnectionChange, newSessionRequest = 0, onNewConversation }: { agent: AcpAgent; active: boolean; onBusy: (busy: boolean) => void; onSettingsControllerChange?: (controller: AcpSettingsController | null) => void; onConnectionChange?: (agent: AcpAgent, ready: boolean) => void; newSessionRequest?: number; onNewConversation?: () => void }) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
   const [session, setSession] = useState<AcpSession | null>(null);
   const [sessionId, setSessionId] = useState("");
   const [sessions, setSessions] = useState<AcpSessionInfo[]>([]);
@@ -337,7 +337,7 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
     <div ref={messages} className="acp-conversation" tabIndex={0} aria-label={t("acp.conversation", { agent: label })} onScroll={event => {
       const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
     }}>
-      {!session && <div className="acp-onboarding"><Icon name="audio" size={28} /><h3>{t("acp.connect", { agent: label })}</h3><p>{t("acp.description", { agent: label })}</p>
+      {!session && <div className="acp-onboarding"><Icon name="audio" size={28} /><h3>{t("acp.connect", { agent: label })}</h3>
         <button className="btn-confirm" type="button" disabled={busy} onClick={() => void run(async () => {
           const result = await request<AcpSession>({ action: "connect", agent, ...connectOptions(agent) });
           if (!live.current) { void request({ action: "disconnect", connection: result.connection }); return; }
@@ -360,7 +360,6 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         <label>{t("acp.loginInput")}<input name="acp-login-input" type="password" autoComplete="off" value={loginInput} onChange={event => setLoginInput(event.target.value)} /></label>
         <button type="submit">{t("acp.loginSubmit")}</button>
       </form>}
-      {ready && !groups.length && !isAdvanced && <p className="acp-empty">{th("partner.noHistory")}</p>}
       {groups.map(group => group[0].kind === "tool" ? <PartnerActivityTimeline key={group[0].id} activity={acpTimeline(group, group===turnTools ? view.settled : null, t)} /> : (() => {
         if (group[0].kind === "receipt") return <small role="status" key={group[0].id}>{group[0].text}</small>;
         const message = group[0] as AcpMessageEntry;
@@ -394,7 +393,6 @@ export default function ExternalPartnerPanel({ agent, active, onBusy, onSettings
         {commandMatches.map((command, index) => <button type="button" role="option" aria-selected={index === commandIndex} key={command.name} onMouseDown={event => event.preventDefault()} onClick={() => chooseCommand(command.name)}>
           <span>/{command.name}</span>{command.description && <small>{command.description}</small>}
         </button>)}
-        {!isAdvanced && <small>{th("acp.commandHint")}</small>}
       </div>}
       {selectedCommand?.hint && <small className="acp-argument-hint" role="status">{selectedCommand.hint}</small>}
       <div className="acp-composer-toolbar">

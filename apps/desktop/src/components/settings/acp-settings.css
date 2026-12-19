@@ -19,4 +19,3 @@
   .aiP-acp-meter { grid-template-columns:minmax(0,1fr) minmax(44px,1fr) 8ch }
   .aiP-acp-meter time { grid-column:1/-1; text-align:start }
 }
-.aiP-acp-note { display:block; padding-top:10px; color:var(--text-secondary); font-size:11px }

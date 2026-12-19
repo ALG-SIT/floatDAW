@@ -31,7 +31,7 @@ const PAGES = {
   audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput", "hubS.inputHelp"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"]], lead: "hubS.audioLead" },
   plugins: { label: "settings.tabPlugins", icon: Puzzle, color: "#805db1", rows: [["plugins.scan"], ["plugins.vst3Paths", "plugins.clapPaths"]], lead: undefined },
   library: { label: "browser.loopLibrary", icon: Repeat2, color: "#387e62", rows: [["browser.loopFolders"], ["settings.loopAnalysis", "settings.loopAnalysisHelp"]], lead: undefined },
-  ai: { label: "settings.tabAi", icon: Sparkles, color: "#af6345", rows: [], lead: "aiP.settingsIntro" },
+  ai: { label: "settings.tabAi", icon: Sparkles, color: "#af6345", rows: [], lead: undefined },
   integrations: { label: "hubS.integrations", icon: Braces, color: "#61758b", rows: [["mcp.title"], ["mcp.endpoint"], ["mcp.httpDescriptor"], ["mcp.stdioConfig"]], lead: undefined },
 } as const;
 

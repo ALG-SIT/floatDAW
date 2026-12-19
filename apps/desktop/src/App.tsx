@@ -3397,13 +3397,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     {refineProgressByDraft[draft.draft_id] && (
                       <RefineProgress progress={refineProgressByDraft[draft.draft_id]} onCancel={() => void cancelRefine(refineProgressByDraft[draft.draft_id])} />
                     )}
-                    <small className="refine-routing-hint">
-                      {(refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "extend"
-                        ? t("partner.refineExtendHint")
-                        : (refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "replace"
-                        ? t("partner.refineReplaceHint")
-                        : t("partner.refineAdjustHint")}
-                    </small>
                   </div>
   <button
                       className="secondary"

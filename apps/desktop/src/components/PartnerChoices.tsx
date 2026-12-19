@@ -20,21 +20,6 @@ const labels = new Map(
     default: "既定",
   }),
 );
-const hints = new Map(
-  Object.entries({
-    "read-only": "読み取りのみを許可します",
-    "workspace-write": "作業フォルダー内の編集を許可します",
-    agent: "実行内容を自動で審査します",
-    "agent-full-access": "ファイル操作とコマンド実行を許可します",
-    default: "操作の前に許可を求めます",
-    acceptEdits: "ファイル編集を自動で許可します",
-    plan: "編集せずに計画を立てます",
-    auto: "エージェントが許可を判断します",
-    bypassPermissions: "個別の許可を求めずに実行します",
-    auto_edit: "ファイル編集を自動で許可します",
-    yolo: "すべての操作を自動で許可します",
-  }),
-);
 const permissions = new Map(
   Object.entries({
     "read-only": "読み取りのみ",
@@ -299,13 +284,7 @@ export function PartnerChoices({
                   </button>
                 ))}
               </div>
-              <small>
-                {launch
-                  ? ja
-                    ? "変更時にOpenCodeを再起動します"
-                    : "Changes restart OpenCode"
-                  : (ja && hints.get(chosen?.value ?? "")) || chosen?.description || chosen?.name}
-              </small>
+              {launch && <small>{ja ? "変更時にOpenCodeを再起動します" : "Changes restart OpenCode"}</small>}
             </>
           )}
           {!!other.length && (
@@ -330,7 +309,6 @@ export function PartnerChoices({
             </details>
           )}
           {children}
-          <small>{ja ? "選んだ設定は次の会話にも引き継ぎます" : "Selections carry over to new conversations."}</small>
           {onNew && (
             <button
               className="partner-model-option"
