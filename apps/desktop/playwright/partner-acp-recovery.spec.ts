@@ -93,7 +93,7 @@ test("keeps the ACP composer compact and resumes a conversation after a disconne
   // Two rows at the inherited 14px font and 1.5 line-height, plus textarea padding.
   expect((await input.boundingBox())!.height).toBeLessThanOrEqual(48);
   await panel.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(panel.getByRole("button", { name: "Stop and disconnect" })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
   await input.fill("Continue the mix");
   await page.evaluate(() => window.dispatchEvent(new Event("disconnect-turn")));
   await panel.getByRole("button", { name: "Reconnect", exact: true }).click();

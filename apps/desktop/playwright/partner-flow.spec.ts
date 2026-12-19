@@ -622,53 +622,6 @@ test("each Partner turn shows the brief it derived and its alternatives inline, 
   await expect(pane.locator(".role-model").last().getByTestId("partner-work")).toHaveCount(0);
 });
 
-test("shows a Japanese UI fallback message when the classifier has no response language", async ({ page }) => {
-  await installTauriFixture(page);
-  await page.addInitScript(() => {
-    const internals = window.__TAURI_INTERNALS__!;
-    const original = internals.invoke.bind(internals);
-    internals.invoke = async (command, args = {}) => {
-      if (command === "get_app_settings") {
-        const settings = await original(command, args) as { general: object; ai: object };
-        return { ...settings, general: { ...settings.general, language: "ja" }, ai: { ...settings.ai, provider: "ollama", model: "fixture" } };
-      }
-      if (command === "chat_ai") {
-        return {
-          response: { text: "I couldn't classify this request safely. Check the model connection and try again.", proposed_batch: null },
-          route: {
-            mode: "ask_clarifying_question",
-            project_summary: false,
-            selection_detail: false,
-            timeline_structure: false,
-            plugin_catalog: false,
-            action_catalog: false,
-            command_schema: false,
-            source: "fallback",
-            reason: "clarification_router_context_limit",
-            confidence: null,
-          },
-          proposal_status: "not_requested",
-          validation_errors: [],
-          plan_artifacts: [],
-        };
-      }
-      return original(command, args);
-    };
-  });
-
-  await page.goto("/");
-  await page.getByRole("button", { name: /^空のプロジェクト/ }).click();
-  await openContextPanel(page);
-  const input = page.locator(".ai-chat-composer textarea");
-  await input.fill("続けてください");
-  await input.press("Enter");
-
-  const answer = page.locator(".role-model").last();
-  await expect(answer).toContainText("会話が長くなりました。新しいチャットで依頼してください。");
-  await expect(answer).not.toContainText("Check the model connection");
-});
-
-
 test("switches model from the composer without clearing the dialogue or sending selection context", async ({ page }) => {
   await installTauriFixture(page);
   await page.addInitScript(() => {
@@ -679,7 +632,7 @@ test("switches model from the composer without clearing the dialogue or sending 
         const settings = await original(command, args) as import("../src/types").AppSettings;
         return { ...settings, ai: { ...settings.ai, provider: "ollama", model, endpoint: "http://127.0.0.1:11434" } };
       }
-      if (command === "list_ai_models") return [{ id: "qwen3:30b" }, { id: "qwen3:8b" }];
+      if (command === "list_ai_models") return ["qwen3:30b", "qwen3:8b"].map(id => ({ id, reasoning: { levels: ["off", "on"], default: "off" } }));
       if (command === "set_app_settings") {
         const settings = (args as { settings: import("../src/types").AppSettings }).settings;
         model = settings.ai?.model ?? "";

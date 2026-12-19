@@ -76,6 +76,7 @@ for (const width of [330, 430]) {
       await page.keyboard.press("Escape");
     }
     await panel.getByRole("button", { name: "今回だけ許可" }).click();
-    await expect(panel.getByText("今回だけ許可しました")).toBeVisible();
+    await expect(panel.getByRole("button", { name: "今回だけ許可" })).toHaveCount(0);
+    await expect(panel.getByText("今回だけ許可しました")).toHaveCount(0);
   });
 }
