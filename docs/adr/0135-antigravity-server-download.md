@@ -8,7 +8,7 @@
 
 外部エージェント「Antigravity」は、Googleが配布するACPサーバー `agy_acp_server` を使う。利用者の環境にサーバーが見つからないとき、Floatはnpmのラッパー `@bamoo456/antigravity-acp@0.1.1` を `npx --yes` で起動していた。このラッパーは初回起動時にサーバー本体をダウンロードする。サイズはWindows版で約470MB、Linux版で約680MBある。
 
-Windowsの利用者から「Antigravityに接続」を押すと `Agent request timed out or disconnected` になるという報告があった。Windows検証機（nextgear）で、npmのキャッシュを空にしてFloatと同じ起動方法を試すと、`initialize` の応答まで43.6秒かかった。この時間のほとんどはサーバーのダウンロードと展開である。Floatは `initialize` を90秒で打ち切るので、検証機より遅い回線ではダウンロードが終わる前に失敗する。
+Windowsの利用者から「Antigravityに接続」を押すと `Agent request timed out or disconnected` になるという報告があった。Windows検証機で、npmのキャッシュを空にしてFloatと同じ起動方法を試すと、`initialize` の応答まで43.6秒かかった。この時間のほとんどはサーバーのダウンロードと展開である。Floatは `initialize` を90秒で打ち切るので、検証機より遅い回線ではダウンロードが終わる前に失敗する。
 
 打ち切ったあとは、ダウンロードの途中でラッパーが止まる。次の接続では、ラッパーがダウンロードをやり直し、その進捗を標準出力に書く。Floatは標準出力の各行をJSON-RPCのフレームとして読み、JSONでない行が1行でもあると接続を切っていた。この2つ目の経路はコードから推定したもので、利用者の環境ではまだ再現していない。
 

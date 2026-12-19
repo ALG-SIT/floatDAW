@@ -24,8 +24,8 @@ sudo apt-get install -y \
 ## セットアップと起動
 
 ```bash
-git clone https://github.com/ALG-SIT/floatAIDAW.git
-cd floatAIDAW
+git clone https://github.com/ALG-SIT/floatDAW.git
+cd floatDAW
 rustup component add clippy rustfmt
 python3 -m venv training_venv
 training_venv/bin/pip install -r training/requirements.txt
