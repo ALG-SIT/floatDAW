@@ -589,7 +589,7 @@ pub(super) fn trim_history(messages: &mut Vec<HarnessMessage>, prompt: &str, bud
                 [HarnessMessage::Assistant {
                     text: format!(
                         "[Previous tool exchange, context only] {}",
-                        &text[text.ceil_char_boundary(offset)..]
+                        &text[ceil_char_boundary(&text, offset)..]
                     ),
                     tool_calls: Vec::new(),
                     provider_echo: None,
@@ -980,4 +980,13 @@ mod visual_budget_tests {
         assert!(!bytes.admit(&image(2)));
         assert!(bytes.admit(&image(1)));
     }
+}
+
+/// Smallest char boundary at or after `index` (`str::ceil_char_boundary` needs a newer MSRV).
+pub(super) fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }

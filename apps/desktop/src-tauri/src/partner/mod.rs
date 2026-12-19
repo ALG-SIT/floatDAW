@@ -558,7 +558,7 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
             )
             .saturating_mul(3);
         let offset = transcript.len().saturating_sub(chunk_bytes);
-        let transcript = &transcript[transcript.ceil_char_boundary(offset)..];
+        let transcript = &transcript[context::ceil_char_boundary(&transcript, offset)..];
         if transcript.is_empty() {
             return;
         }
@@ -1198,7 +1198,8 @@ Example:\n1:1 C4 1 96\n1:2.5 E4 1/2 80\n\n\
             return crate::agent_music_operations::SoundCatalog::default();
         }
         let facade = self.facade.clone();
-        tokio::task::spawn_blocking(move || facade.agent_sound_catalog())
+        let method = method.to_owned();
+        tokio::task::spawn_blocking(move || facade.agent_sound_catalog(&method))
             .await
             .unwrap_or_else(|_| crate::agent_music_operations::SoundCatalog::builtin())
     }

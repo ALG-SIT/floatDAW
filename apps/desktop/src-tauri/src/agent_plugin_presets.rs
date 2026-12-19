@@ -233,9 +233,8 @@ pub(crate) fn registered_sound_counts(
         *counts.entry(plugin_id_key(&preset.plugin_id)).or_default() += 1;
     }
     for (manifest, _) in plugin_sound_library::list_captured_sounds(config_dir) {
-        if manifest.probe.status == "ready"
-            && plugin_sound_library::is_ready(config_dir, &manifest.sound_id)
-        {
+        // Manifest only: verifying each state blob here would hash the whole library on every tool call.
+        if manifest.probe.status == "ready" && manifest.status == "ready" {
             *counts
                 .entry(plugin_id_key(&manifest.plugin_id))
                 .or_default() += 1;

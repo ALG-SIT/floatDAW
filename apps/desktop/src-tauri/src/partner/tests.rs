@@ -2099,11 +2099,12 @@ fn external_sounds_comparison_guidance_reaches_the_scripted_provider() {
         CancellationToken::new(),
     );
     let instructions = provider.system_instructions.lock().unwrap();
-    assert!(
-        instructions
-            .iter()
-            .any(|s| s.contains("source=plugin") && s.contains("search_plugin_sounds"))
-    );
+    assert!(instructions.iter().any(|s| {
+        s.contains("prefer installed external instruments over built-ins")
+            && s.contains("open_plugin_editor")
+            && s.contains("save_plugin_preset")
+            && s.contains("do not stop to ask the user to choose a sound")
+    }));
     let requests = provider.requests.lock().unwrap();
     let page = requests[2]
         .1

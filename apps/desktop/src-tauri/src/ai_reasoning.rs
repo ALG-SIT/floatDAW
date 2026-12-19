@@ -352,7 +352,7 @@ pub fn gemini_thinking_config(resolved: Resolved, streaming: bool) -> Option<Val
     if let Resolved::Level(level) = resolved {
         config.insert("thinkingLevel".to_owned(), json!(level.as_str()));
     }
-    (!config.is_empty()).then(|| Value::Object(config))
+    (!config.is_empty()).then_some(Value::Object(config))
 }
 
 /// Ollama `think`: boolean for on/off models, the exact level name otherwise.

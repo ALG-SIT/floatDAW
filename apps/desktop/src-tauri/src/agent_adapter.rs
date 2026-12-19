@@ -826,6 +826,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
                 crate::agent_music_operations::SoundCatalog::from_manager(
                     &self.catalog,
                     &self.config_dir,
+                    method,
                 )
             } else {
                 crate::agent_music_operations::SoundCatalog::default()

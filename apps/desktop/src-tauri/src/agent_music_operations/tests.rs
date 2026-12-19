@@ -1196,9 +1196,13 @@ fn external_sounds_prioritize_registered_then_unregistered_then_builtin() {
     ];
     let mut catalog = SoundCatalog::new(&plugins);
     catalog.set_registered_sound_count("au:registered", 2);
-    let result =
-        read_music_state("list_sounds", json!({"kind": "instrument"}), &empty(), &catalog)
-            .unwrap();
+    let result = read_music_state(
+        "list_sounds",
+        json!({"kind": "instrument"}),
+        &empty(),
+        &catalog,
+    )
+    .unwrap();
     let items = result["sounds"].as_array().unwrap();
     assert_eq!(items[0]["id"], json!("au:registered"));
     assert_eq!(items[0]["sound_status"], json!("registered"));

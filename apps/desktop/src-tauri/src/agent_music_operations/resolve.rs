@@ -488,12 +488,19 @@ impl SoundCatalog {
     }
 
     /// Reads a single snapshot for listings and edit compilation, without a page limit.
+    ///
+    /// `method` decides whether registered sounds are counted: only `list_sounds` orders by
+    /// them, and counting scans the preset library.
     pub(crate) fn from_manager(
         catalog: &PluginCatalogManager,
         config_dir: &std::path::Path,
+        method: &str,
     ) -> Self {
         let _ = catalog.refresh_settings(config_dir);
         let snapshot = catalog.snapshot();
+        if method != "list_sounds" {
+            return Self::from_snapshot(snapshot);
+        }
         let registered =
             crate::agent_plugin_presets::registered_sound_counts(config_dir, &snapshot.plugins);
         let mut sound_catalog = Self::from_snapshot(snapshot);

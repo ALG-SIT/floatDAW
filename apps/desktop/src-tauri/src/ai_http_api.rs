@@ -640,7 +640,7 @@ impl Output {
         Ok(ToolChatResponse {
             text: self.text,
             tool_calls: calls,
-            provider_echo: (!echo.is_empty()).then(|| Value::Array(echo)),
+            provider_echo: (!echo.is_empty()).then_some(Value::Array(echo)),
             telemetry: None,
             recovered_from_text: false,
             incomplete_reason: (!complete)
