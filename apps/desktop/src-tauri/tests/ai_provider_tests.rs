@@ -1410,6 +1410,7 @@ fn tool_request<'a>(messages: &'a [HarnessMessage], tools: &'a [ToolSpec]) -> To
         require_tool: true,
         on_stream: None,
         reasoning: false,
+        effort: None,
     }
 }
 

@@ -82,6 +82,9 @@ pub struct AiSettings {
     /// The reasoning is streamed to the Partner panel as it is generated.
     #[serde(default)]
     pub partner_reasoning: bool,
+    /// Optional level; older enabled settings use medium.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_effort: Option<crate::ai_tools::PartnerEffort>,
 }
 
 /// Settings related to generic user preferences (e.g. language).

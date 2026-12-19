@@ -3,6 +3,34 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Explicit effort for providers supporting graded reasoning.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartnerEffort {
+    /// Favor latency.
+    Low,
+    /// Legacy enabled level.
+    Medium,
+    /// Favor reasoning depth.
+    High,
+}
+
+/// Disabled reasoning overrides a saved level during budget recovery.
+pub fn response_effort(enabled: bool, effort: Option<PartnerEffort>) -> &'static str {
+    match (enabled, effort) {
+        (false, _) => "none",
+        (_, Some(PartnerEffort::Low)) => "low",
+        (_, Some(PartnerEffort::High)) => "high",
+        _ => "medium",
+    }
+}
+#[test]
+fn effort_honors_old_settings_and_recovery() {
+    assert_eq!(response_effort(true, None), "medium");
+    assert_eq!(response_effort(true, Some(PartnerEffort::High)), "high");
+    assert_eq!(response_effort(false, Some(PartnerEffort::High)), "none");
+}
+
 /// One tool declaration sent to a model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSpec {
@@ -78,6 +106,8 @@ pub struct ToolChatRequest<'a> {
     /// Ask a reasoning-capable model to think before answering. Providers
     /// that cannot control reasoning ignore it.
     pub reasoning: bool,
+    /// Graded setting for Responses.
+    pub effort: Option<PartnerEffort>,
 }
 
 /// One incremental piece of a streamed tool-enabled response.

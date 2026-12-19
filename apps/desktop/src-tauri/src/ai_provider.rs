@@ -1801,7 +1801,7 @@ async fn chat_tools_lm_studio(
     let tools = request.tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":normalized_tool(tool)})).collect::<Vec<_>>();
     let started = std::time::Instant::now();
     let streaming = request.on_stream.is_some();
-    let effort = if request.reasoning { "medium" } else { "none" };
+    let effort = crate::ai_tools::response_effort(request.reasoning, request.effort);
     let body = json!({"model":model,"input":input,"instructions":request.system,"reasoning":{"effort":effort},"max_output_tokens":control.max_output_tokens,"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5,"repeat_penalty":1.0,"tools":tools,"tool_choice":if request.require_tool {"required"} else {"auto"},"stream":streaming});
     let mut retried_malformed_tool_xml = false;
     let value: serde_json::Value = loop {
@@ -3479,6 +3479,7 @@ mod chatgpt_plan_adapter_tests {
                     require_tool: false,
                     on_stream: None,
                     reasoning: false,
+                    effort: None,
                 },
                 Duration::from_secs(5),
                 true,
@@ -3618,6 +3619,7 @@ mod chatgpt_plan_adapter_tests {
                         require_tool: false,
                         on_stream: None,
                         reasoning: false,
+                        effort: None,
                     },
                     Duration::from_secs(5),
                     true,
@@ -3713,6 +3715,7 @@ mod chatgpt_plan_adapter_tests {
                     require_tool: false,
                     on_stream: None,
                     reasoning: false,
+                    effort: None,
                 },
                 Duration::from_secs(5),
                 true,
@@ -3775,6 +3778,7 @@ mod chatgpt_plan_adapter_tests {
                         tools: &tools,
                         require_tool: true,
                         reasoning: false,
+                        effort: None,
                         on_stream: Some(Arc::new(|_| {})),
                     },
                     Duration::from_secs(3),
@@ -4034,6 +4038,7 @@ mod chatgpt_plan_adapter_tests {
                 require_tool: true,
                 on_stream: None,
                 reasoning: false,
+                effort: None,
             },
             true,
         )

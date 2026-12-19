@@ -852,6 +852,7 @@ async fn route_with_provider(
                     require_tool: true,
                     on_stream: None,
                     reasoning: false,
+                    effort: None,
                 },
                 remaining,
                 false,
