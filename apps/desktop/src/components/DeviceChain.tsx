@@ -34,7 +34,7 @@ const BACKEND_LABEL = { built_in: "", clap: "CLAP", vst3: "VST3", au: "AU" } as 
 
 /** Compact horizontal device chain: cards in signal-flow order, no inline parameter UI. */
 export default function DeviceChain(props: DeviceChainProps) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
   const { effects } = props;
   const busy = props.busy ?? false;
   const compact = props.compact ?? false;
@@ -181,7 +181,6 @@ export default function DeviceChain(props: DeviceChainProps) {
   return (
     <div className="device-chain-wrap">
       <div className="real-device-chain" role="list" aria-label={t("device.chainLabel")}>
-        {!compact && effects.length === 0 && !isAdvanced && <div className="device-chain-empty">{th("device.emptyHint")}</div>}
         {compact ? <>
           {(compactInstruments.length > 0 || props.showInstrumentSection) && <div className="device-chain-section device-chain-instruments plugin-insert-group" role="group" aria-label={t("device.kindInstrument")}>
             <div className="plugin-insert-group-header"><span>{t("device.kindInstrument")}</span>{canOfferInstrument ? props.instrumentControls : undefined}</div>
@@ -204,7 +203,6 @@ export default function DeviceChain(props: DeviceChainProps) {
                 {picker?.instance === null && props.renderInsertPicker(null, dismissPicker)}
               </span> : props.addControls}</div>
               <div className="plugin-insert-list" ref={pointerReorder.containerRef} {...pointerReorder.containerProps}>
-                {reorderableEffects.length === 0 && compactUnknowns.length === 0 && !isAdvanced && <div className="device-chain-empty">{th("device.emptyHint")}</div>}
                 {reorderableEffects.map((effect, index) => renderCard(effect, index + compactInstruments.length, false, index))}
               </div>
             </div>

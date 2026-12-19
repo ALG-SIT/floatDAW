@@ -808,7 +808,7 @@ function builtinEffectBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[
       enabled: true,
       bundle_path: null,
     },
-    description: t(`effect.${item.key}.description`),
+    description: "",
   }));
 }
 
@@ -823,7 +823,7 @@ export function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBr
       enabled: true,
       bundle_path: null,
     },
-    description: t(`instrument.${item.key}.description`),
+    description: "",
   }));
 }
 

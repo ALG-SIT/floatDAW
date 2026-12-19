@@ -1,8 +1,6 @@
 .device-preamp { container-type: inline-size; gap: 18px; }
-.preamp-clean-hint { margin: -4px 4px 0; font-size: var(--font-sm); line-height: 1.6; color: var(--text-secondary, #62666b); }
 .preamp-header { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 8px 4px 0; }
 .preamp-eyebrow { color: var(--text-secondary, #62666b); font-size: var(--font-2xs); font-weight: 700; letter-spacing: .18em; }
-.preamp-header p { margin: 7px 0 0; max-width: 44ch; color: var(--text-secondary, #62666b); font-size: var(--font-sm); line-height: 1.6; }
 .preamp-header .device-segmented { flex-shrink: 0; }
 .preamp-header .device-segmented button { min-width: 72px; min-height: 34px; }
 .preamp-stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }

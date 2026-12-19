@@ -23,7 +23,7 @@ const FREE_SPAN_MS = 2400;
 const SYNC_SPAN_QUARTERS = 8;
 
 export function DelayDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const sync = ctl.value("sync") >= 0.5;
   const division = Math.round(ctl.value("division", 6));
   const time = ctl.value("time_ms", 375);
@@ -74,7 +74,7 @@ export function DelayDevice({ ctl, meters }: { ctl: DeviceController; meters: De
   return (
     <div className="device-layout device-space">
       <div className="device-stage">
-        <DeviceScreen label={t("device.delay.display")} hint={th("device.delay.hint")}>
+        <DeviceScreen label={t("device.delay.display")}>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${DW} ${DH}`} className="device-svg" data-testid="delay-display" {...drag}>
             <rect x={DP.left} y={DP.top} width={plotW} height={DH - DP.top - DP.bottom} className="device-plot-bg" />
             {Array.from({ length: gridCount + 1 }, (_, index) => {
@@ -166,7 +166,7 @@ const rX = (seconds: number) => RP.left + Math.sqrt(clamp(seconds, 0, R_SPAN_S) 
 const rSeconds = (x: number) => ((clamp(x - RP.left, 0, RW - RP.left - RP.right) / (RW - RP.left - RP.right)) ** 2) * R_SPAN_S;
 
 export function ReverbDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const predelay = ctl.value("predelay_ms", 20);
   const size = ctl.value("room_size", 0.65);
   const damping = ctl.value("damping", 0.35);
@@ -221,7 +221,6 @@ export function ReverbDevice({ ctl, meters }: { ctl: DeviceController; meters: D
       <div className="device-stage">
         <DeviceScreen
           label={t("device.reverb.display")}
-          hint={th("device.reverb.hint")}
           footer={<span className="device-readout-chip">{t("device.reverb.decay", { seconds: decay.low.toFixed(1) })}</span>}
         >
           <svg preserveAspectRatio="none" viewBox={`0 0 ${RW} ${RH}`} className="device-svg" data-testid="reverb-display" {...drag}>

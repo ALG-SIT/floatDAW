@@ -29,7 +29,7 @@ export function ProjectStart({
   onGuidedTemplate,
   onClose,
 }: ProjectStartProps) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -37,12 +37,12 @@ export function ProjectStart({
     return () => previous?.focus();
   }, []);
   const options = [
-    ["record", t("projectStart.record"), th("projectStart.recordDetail"), onRecord],
-    ["instrument", t("projectStart.beat"), th("projectStart.beatDetail"), onBeat],
-    ["fileAudio", t("projectStart.editAudio"), th("projectStart.editAudioDetail"), onImport],
-    ["mix", t("projectStart.mix"), th("projectStart.mixDetail"), onMix],
-    ["partner", t("projectStart.ai"), th("projectStart.aiDetail"), onAskAI],
-    ["plus", t("projectStart.blank"), th("projectStart.blankDetail"), onBlank],
+    ["record", t("projectStart.record"), onRecord],
+    ["instrument", t("projectStart.beat"), onBeat],
+    ["fileAudio", t("projectStart.editAudio"), onImport],
+    ["mix", t("projectStart.mix"), onMix],
+    ["partner", t("projectStart.ai"), onAskAI],
+    ["plus", t("projectStart.blank"), onBlank],
   ] as const;
 
   return (
@@ -59,21 +59,17 @@ export function ProjectStart({
         <AppIcon className="project-start-mark" />
         <p className="eyebrow">FLOAT</p>
         <h2 id="project-start-title">{t("projectStart.title")}</h2>
-        {!isAdvanced && <p className="project-start-lead">{th("projectStart.lead")}</p>}
         <div className="project-start-grid">
-          {options.map(([icon, label, detail, action]) => (
+          {options.map(([icon, label, action]) => (
             <button key={label} data-testid={icon === "plus" ? "project-start-blank" : undefined} disabled={busy} onClick={action}>
               <Icon name={icon} size={22} />
               <strong>{label}</strong>
-              {detail && <small>{detail}</small>}
             </button>
           ))}
         </div>
         <button className="project-start-template" disabled={busy} onClick={onGuidedTemplate}>
           <strong>{t("projectStart.guided")}</strong>
-          {!isAdvanced && <span>{th("projectStart.guidedDetail")}</span>}
         </button>
-        {!isAdvanced && <p className="project-start-footnote">{th("fbMode.projectStartSettingsHint")}</p>}
       </section>
     </div>
   );

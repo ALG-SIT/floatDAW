@@ -83,7 +83,6 @@
 .ci-track-panel .device-card-compact .device-card-name,
 .ci-track-panel .device-card-compact .device-card-status,
 .ci-track-panel .device-card-compact .device-card-body:not(.device-card-compact-editor) { display: none; }
-.ci-track-panel .ci-device-section .device-chain-empty { align-self: stretch; padding: 5px 0; color: var(--text-secondary); font-size: var(--font-xs); }
 .ci-insert-frame {
   display: flex;
   flex-direction: column;

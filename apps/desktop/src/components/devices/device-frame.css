@@ -29,7 +29,6 @@
 .device-frame .device-pad-hint { margin: 0; }
 .device-frame .device-pad { min-height: 38px; }
 .device-frame .sampler-factory { padding-block: 4px; gap: 4px; }
-.device-frame .sampler-factory-hint { display: none; }
 /* Keep the full-range rail and four-octave keyboard above a scrollable deck. */
 .device-frame-content:has(.device-sampler) { padding: 14px; }
 .device-frame .device-sampler { gap: 10px; }
@@ -157,7 +156,7 @@
   .device-frame .device-synth-top .synth-section { gap: 0; }
   .device-frame .device-synth-top .synth-section > span { display: none; }
   .device-frame .synth-waveforms button { min-width: 0; padding: 2px 4px; }
-  .device-frame .preamp-header, .device-frame .preamp-clean-hint { display: none; }
+  .device-frame .preamp-header { display: none; }
   .device-frame .preamp-section { min-height: 0; }
   .device-frame .synth-stage .device-screen-caption { display: none; }
   .device-frame .preamp-section .preamp-scale { padding: 0; }

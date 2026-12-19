@@ -127,7 +127,7 @@ export function velocityFromKey(offsetY: number, height: number): number {
 type Handle = "low" | "root" | "high";
 
 export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: DeviceProps) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t, th } = useI18n();
   const [selected, setSelected] = useState(0);
   const [assignRoot, setAssignRoot] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -422,7 +422,6 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
 
       <div className="sampler-deck"><div className="sampler-deck-content">
       <div className={`sampler-factory ${loaded ? "" : "inviting"}`}>
-        {!loaded && !isAdvanced && <span className="sampler-empty">{th("sampler.emptyInstrument")}</span>}
         <span className="device-sample-label">{t("sampler.factory")}</span>
         {FACTORY_INSTRUMENTS.map((instrument) => (
           <button
@@ -436,7 +435,6 @@ export function SamplerDevice({ ctl, instanceId, mediaSlots, canLoadFiles }: Dev
             {t(instrument.label)}
           </button>
         ))}
-        {!isAdvanced && <small className="sampler-factory-hint">{th("sampler.factoryHint")}</small>}
       </div>
 
       <div className="device-pad-row sampler-zones" aria-label={t("device.sampler.zoneSelector")}>

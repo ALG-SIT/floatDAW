@@ -26,11 +26,11 @@ const NAV = [
   { title: "hubS.ai", tabs: ["ai", "integrations"] },
 ] as const;
 const PAGES = {
-  general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme", "hubS.themeHelp"], ["fbMode.level", "fbMode.levelHelp"], ["fbMode.defaultInstrument"]], lead: "hubS.generalLead" },
+  general: { label: "settings.tabGeneral", icon: Settings, color: "#797981", rows: [["settings.language"], ["settings.theme"], ["fbMode.level"], ["fbMode.defaultInstrument"]], lead: undefined },
   update: { label: "appUpdate.tab", icon: Download, color: "#56738d", rows: [["appUpdate.check", "appUpdate.source"]], lead: undefined },
-  audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput", "hubS.inputHelp"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"]], lead: "hubS.audioLead" },
+  audio: { label: "settings.tabAudio", icon: AudioLines, color: "#bb554a", rows: [["settings.outputDevice"], ["settings.outputMode"], ["settings.outputChannel"], ["settings.defaultInput"], ["settings.sampleRate"], ["settings.bufferSize", "hubS.bufferHelp"]], lead: undefined },
   plugins: { label: "settings.tabPlugins", icon: Puzzle, color: "#805db1", rows: [["plugins.scan"], ["plugins.vst3Paths", "plugins.clapPaths"]], lead: undefined },
-  library: { label: "browser.loopLibrary", icon: Repeat2, color: "#387e62", rows: [["browser.loopFolders"], ["settings.loopAnalysis", "settings.loopAnalysisHelp"]], lead: undefined },
+  library: { label: "browser.loopLibrary", icon: Repeat2, color: "#387e62", rows: [["browser.loopFolders"], ["settings.loopAnalysis"]], lead: undefined },
   ai: { label: "settings.tabAi", icon: Sparkles, color: "#af6345", rows: [], lead: "aiP.settingsIntro" },
   integrations: { label: "hubS.integrations", icon: Braces, color: "#61758b", rows: [["mcp.title"], ["mcp.endpoint"], ["mcp.httpDescriptor"], ["mcp.stdioConfig"]], lead: undefined },
 } as const;
@@ -108,7 +108,7 @@ export default function SettingsModal({
   onChangePartnerBackend,
   connectedAgents,
 }: SettingsModalProps) {
-  const { t, th, setTerminologyMode } = useI18n();
+  const { t, setTerminologyMode } = useI18n();
   const [selectedTab, setTab] = useState<SettingsTab>(initialTab === "acp" ? "ai" : initialTab ?? "general");
   const [query, setQuery] = useState("");
   const shownTabs = NAV.flatMap(group => group.tabs).filter(id => {
@@ -261,7 +261,7 @@ export default function SettingsModal({
                 ))}
               </select>
             </SettingsRow>
-            <SettingsRow label={t("settings.theme")} description={t("hubS.themeHelp")}>
+            <SettingsRow label={t("settings.theme")}>
               <div className="settings-segments" id="settings-theme" role="group" aria-label={t("settings.theme")}>
                 {([ ["light", "settings.themeLight"], ["dark", "settings.themeDark"], ["system", "settings.themeSystem"] ] as const).map(([value, label]) => (
                   <button type="button" key={value} aria-pressed={parseThemePreference(settings.general.theme) === value}
@@ -269,7 +269,7 @@ export default function SettingsModal({
                 ))}
               </div>
             </SettingsRow>
-            <SettingsRow label={t("fbMode.level")} htmlFor="settings-terminology" description={th("fbMode.levelHelp") || undefined} >
+            <SettingsRow label={t("fbMode.level")} htmlFor="settings-terminology">
               <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => {
                 const mode = event.target.value as "friendly" | "technical";
                 setTerminologyMode(mode);
@@ -352,7 +352,7 @@ export default function SettingsModal({
                 ))}
               </select>
             </SettingsRow>
-            <SettingsRow label={t("settings.defaultInput")} htmlFor="settings-default-input" description={t("hubS.inputHelp")} >
+            <SettingsRow label={t("settings.defaultInput")} htmlFor="settings-default-input">
               <select
                 id="settings-default-input"
                 value={audio.default_input_device ?? ""}

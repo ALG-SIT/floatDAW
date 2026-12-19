@@ -559,8 +559,6 @@
 .sampler-key-hit:hover { fill: rgb(255 255 255 / 18%); }
 .sampler-key-hit:active { fill: rgb(255 255 255 / 34%); }
 
-.sampler-empty { flex-basis: 100%; font-size: var(--font-xs); color: var(--text-secondary); }
-
 /* A zone chip carries its own colour so the chip, the bar and the keys agree. */
 .device-pad.sampler-zone {
   border-left: 4px solid var(--zone-color, var(--line, #d5d0c8));
@@ -610,12 +608,6 @@
 .sampler-factory button:focus-visible {
   outline: 2px solid var(--info, #365f8b);
   outline-offset: 2px;
-}
-
-.sampler-factory-hint {
-  flex: 1 1 100%;
-  font-size: 10.5px;
-  color: var(--text-secondary, #62666b);
 }
 
 /* ---------------------------------------------------------------------------

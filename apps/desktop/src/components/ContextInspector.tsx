@@ -21,7 +21,7 @@ function formatSampleTime(samples: number, sampleRate: number): string {
 // ---- sub-panels ------------------------------------------------------------
 
 function NoSelectionPanel() {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
   return (
     <section
       className="ci-panel ci-no-selection"
@@ -31,9 +31,6 @@ function NoSelectionPanel() {
       <h3 className="ci-empty-heading">
         {t("contextInspector.noSelection.heading")}
       </h3>
-      {!isAdvanced && <p className="ci-empty-detail">
-        {th("contextInspector.noSelection.detail")}
-      </p>}
     </section>
   );
 }

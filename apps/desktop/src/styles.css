@@ -2190,12 +2190,6 @@ p {
   margin: 0;
 }
 
-.empty-timeline-sub {
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-  margin: 0;
-}
-
 .empty-timeline-actions {
   display: flex;
   flex-direction: column;
@@ -2249,17 +2243,6 @@ p {
   font-weight: 500;
 }
 
-.empty-action-text small {
-  font-size: 0.72rem;
-  color: var(--text-secondary);
-}
-
-.empty-timeline-drop {
-  font-size: 0.72rem;
-  color: var(--text-secondary);
-  margin: 0;
-}
-
 /* ============================================================
    Phase 1: ContextInspector
    ============================================================ */
@@ -2290,13 +2273,6 @@ p {
   font-weight: 600;
   color: var(--text-primary);
   margin: 0;
-}
-
-.ci-empty-detail {
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-  margin: 0;
-  max-width: 220px;
 }
 
 .ci-track-header {
@@ -2458,15 +2434,14 @@ p {
   object-fit: contain;
 }
 
-.project-start h2 { margin: 5px 0 7px; font-size: clamp(25px, 4vw, 38px); }
-.project-start-lead { max-width: 650px; margin: 0 0 22px; color: var(--text-secondary); }
+.project-start h2 { margin: 5px 0 18px; font-size: clamp(25px, 4vw, 38px); }
 .project-start-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .project-start-grid button {
-  min-height: 118px;
+  min-height: 96px;
   display: grid;
   grid-template-columns: 26px 1fr;
-  grid-template-rows: auto auto;
   gap: 5px 10px;
+  align-items: center;
   align-content: center;
   text-align: left;
   border: 1px solid var(--line);
@@ -2477,15 +2452,12 @@ p {
   transition: background var(--motion-press) var(--ease-ui-out), border-color var(--motion-press) var(--ease-ui-out);
 }
 .project-start-grid button:hover { border-color: var(--mint); background: var(--surface-3); }
-.project-start-grid button > span { grid-row: 1 / 3; color: var(--mint); font-size: var(--font-xl); }
+.project-start-grid button > span { color: var(--mint); font-size: var(--font-xl); }
 .project-start-grid strong { font-size: var(--font-body); }
-.project-start-grid small { color: var(--text-secondary); line-height: 1.4; }
 .project-start-template {
   width: 100%; margin-top: 10px; display: flex; justify-content: space-between; gap: 18px;
   border: 1px dashed var(--line); border-radius: var(--radius-md); padding: 12px 15px; color: var(--text-primary); background: transparent;
 }
-.project-start-template span, .project-start-footnote { color: var(--text-secondary); }
-.project-start-footnote { margin: 16px 0 0; font-size: var(--font-xs); }
 
 /* Add surface and loop library --------------------------------------------- */
 .add-surface { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 0 5px 10px; }

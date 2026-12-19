@@ -302,7 +302,6 @@ export function PluginSettingsBar({ state, name, builtin, canSwitchToVendor, syn
       onFocus={event => { if (!event.target.closest("details")) setBankOpen(undefined); }}
       onPointerOver={event => { if (event.target instanceof Element && event.target.matches("button") && !event.target.closest("details")) setBankOpen(undefined); }}>
       <small>{t("settings.title")}</small>
-      {!builtin && <small>{t("pluginEditor.savesProject")}</small>}
       <button disabled={disabled || !canReplace} onClick={() => active && void perform(() => save(active.name, !!active.partner, active.preset_id))}>{t("app.save")}</button>
       <button disabled={disabled || (builtin && !editable)} onClick={() => setMenu("save")}>{t("pluginEditor.saveAs")}…</button>
       <button disabled={disabled || (builtin && !editable)} onClick={() => builtin ? void perform(() => save(initial.name, false, savedDefault?.preset_id, true)) : setMenu("default")}>{t("pluginEditor.setDefault")}</button>
@@ -325,7 +324,7 @@ export function PluginSettingsBar({ state, name, builtin, canSwitchToVendor, syn
       void perform(() => save(String(form.get("name")).trim(), !builtin || form.has("partner"), undefined, menu === "default"));
     }}>
       <label>{t(menu === "default" ? "pluginEditor.setDefault" : "pluginEditor.saveAs")}<input name="name" required maxLength={48} autoFocus defaultValue={active ? `${active.name} 2` : ""} /></label>
-      {(!builtin || state.media_slots?.length > 0) && <small>{t(builtin ? "pluginEditor.paramsOnly" : "pluginEditor.savesProject")}</small>}
+      {builtin && state.media_slots?.length > 0 && <small>{t("pluginEditor.paramsOnly")}</small>}
       <label><input type="checkbox" name="partner" defaultChecked disabled={!builtin} /> {t("pluginEditor.partner")}</label>
       <button type="button" onClick={() => { setMenu(null); trigger.current?.focus(); }}>{t("track.cancel")}</button>
       <button disabled={disabled}>{t("app.save")}</button>

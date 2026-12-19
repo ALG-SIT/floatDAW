@@ -207,9 +207,10 @@ export function PluginCatalogBrowser({
   const product = (plugin: PluginCatalogEntry, description?: string) => {
     const available = plugin.available && plugin.enabled;
     const output = plugin.backend === "builtin" ? t("send.stereo") : t("mixer.defaultOutput");
+    const meta = description !== undefined ? description : pluginStatus(plugin, t);
     const button = <button key={plugin.id} type="button" disabled={disabled || !available} onClick={() => onInsert(plugin)}>
       <strong>{plugin.name}</strong>
-      <small>{description ?? pluginStatus(plugin, t)}</small>
+      {meta && <small>{meta}</small>}
       {available && <small>{output}</small>}
     </button>;
     if (!available || query.trim()) return button;

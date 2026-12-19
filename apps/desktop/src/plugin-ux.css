@@ -129,7 +129,6 @@
 .rack-device .device-card-actions > button { width: auto; flex: 1; }
 .device-card-actions.secondary > button { flex: 1 1 0; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .device-move-left svg { transform: rotate(180deg); }
-.device-chain-empty { align-self: center; color: var(--text-secondary); font-size: var(--font-xs); padding: 0 8px; }
 
 .device-chain-wrap { container-type: size; display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; height: 100%; box-sizing: border-box; }
 .device-chain-wrap > .real-device-chain { flex: 1 1 auto; height: auto; min-height: 0; align-items: stretch; padding: 10px; gap: 6px; overflow-y: hidden; }
@@ -145,7 +144,6 @@
 .device-card-actions:not(.secondary) > button { flex: 1; }
 .device-chain-wrap .device-add-controls { flex: 0 0 150px; min-width: 150px; align-self: stretch; justify-content: center; align-items: stretch; gap: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: var(--radius-md); box-sizing: border-box; }
 .device-chain-wrap .device-add-controls > .effect-add > button { min-height: 40px; font-size: var(--font-sm); }
-.device-chain-wrap .device-chain-empty { align-self: center; }
 @container (max-height: 270px) {
   .device-card-hint, .device-card-glyph { display: none; } /* keep .device-card-status: it holds the Retry action for unhealthy plug-ins */
   .real-device-chain .rack-device.device-card { gap: 4px; padding: 8px; }
