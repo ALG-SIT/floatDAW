@@ -321,7 +321,7 @@ pub(crate) struct Observation {
     pub tool: String,
     /// Full text as first shown to the model.
     pub text: String,
-    /// Whether it must stay in full (errors, baselines, pending approvals).
+    /// Keep errors and save warnings intact during the first pass.
     pub protected: bool,
     /// Whether the conversation copy has been replaced by a digest.
     pub elided: bool,
@@ -404,6 +404,9 @@ impl ObservationStore {
                 item.tool,
                 item.text.chars().count()
             );
+            if digest.len() >= content.len() {
+                continue;
+            }
             total = total.saturating_sub(estimate_tokens(content)) + estimate_tokens(&digest);
             *content = digest;
             item.elided = true;

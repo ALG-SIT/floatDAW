@@ -485,7 +485,7 @@ fn compacts_old_history_and_continues_with_latest_request() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
     let provider = ScriptedProvider::new(vec![finish("Continued successfully.")]);
-    let old = "old verbose discussion ".repeat(2_500);
+    let old = "old verbose discussion ".repeat(10_000);
     let messages = [
         ("user", "Original goal"),
         ("assistant", old.as_str()),
@@ -567,7 +567,7 @@ fn incomplete_summary_with_text_does_not_replace_history() {
     provider.summary_incomplete_reason = Some("Gemini stopped with MAX_TOKENS".into());
     let messages = [
         ("user", "Original goal".to_owned()),
-        ("assistant", "old discussion ".repeat(4_000)),
+        ("assistant", "old discussion ".repeat(14_000)),
         ("user", "Continue the mix".to_owned()),
     ]
     .into_iter()
@@ -582,6 +582,7 @@ fn incomplete_summary_with_text_does_not_replace_history() {
     assert!(!provider.requests.lock().unwrap()[0].1.iter().any(
         |m| matches!(m,HarnessMessage::Assistant { text,.. } if text.contains("Keep the drums dry"))
     ));
+    booted.runtime.close_session().unwrap();
 }
 #[test]
 fn failed_compaction_trims_history_and_continues() {
@@ -596,7 +597,7 @@ fn failed_compaction_trims_history_and_continues() {
         },
         AiChatRole {
             role: "assistant".into(),
-            content: "old discussion ".repeat(4_000),
+            content: "old discussion ".repeat(14_000),
         },
         AiChatRole {
             role: "user".into(),
@@ -606,8 +607,17 @@ fn failed_compaction_trims_history_and_continues() {
     let result = run_messages(&booted.facade, &provider, messages);
     assert_eq!(result.response.text, "Continued.");
     assert_eq!(provider.summary_requests.lock().unwrap().len(), 1);
-    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        matches!(requests[0].1.last(), Some(HarnessMessage::User{ content }) if content == "Continue the mix")
+    );
+    assert!(!requests[0].1.iter().any(
+        |m| matches!(m,HarnessMessage::Assistant {text,..} if text.contains("old discussion"))
+    ));
+    booted.runtime.close_session().unwrap();
 }
+
 fn run_scoped(
     facade: &crate::facade::DesktopFacade,
     provider: &ScriptedProvider,
@@ -1848,5 +1858,271 @@ fn a_draft_request_builds_one_draft_and_never_commits() {
         .unwrap();
     let adopted = booted.facade.query_state().unwrap();
     assert_eq!(adopted.tracks.len(), before.tracks.len() + 1);
+    booted.runtime.close_session().unwrap();
+}
+#[test]
+fn review_partner_card_undo_uses_full_retained_history() {
+    for interleaved in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot_for_test(directory.path());
+        booted
+            .facade
+            .agent_call(
+                "create_midi_part".into(),
+                json!({"name":"Keys", "instrument":"Float Synth", "bars":"1-1", "notes":MELODY}),
+            )
+            .unwrap();
+        let before = booted.facade.query_state().unwrap();
+        let track = before
+            .tracks
+            .iter()
+            .find(|track| track.name == "Keys")
+            .unwrap();
+        let before_gain = track.gain_db;
+        let original_track = track.track_id;
+        let mut responses = (0..101)
+            .collect::<Vec<_>>()
+            .chunks(10)
+            .map(|batch| {
+                calls(
+                    batch
+                        .iter()
+                        .map(|i| {
+                            (
+                                "set_track_mix",
+                                json!({"track":"Keys", "gain_db": f64::from(*i) * 0.125 - 30.0}),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        responses.push(finish("Applied the track changes."));
+        let facade = booted.facade.clone();
+        let provider = ScriptedProvider::new(responses).before_request(5, move || {
+            if interleaved {
+                facade
+                    .apply_batch(float_core::Batch::new(
+                        "Human edit",
+                        vec![float_core::Command::AddTrack(float_core::AddTrack {
+                            id: float_core::TrackId::from_uuid(uuid::Uuid::new_v4()),
+                            kind: float_core::TrackKind::Audio,
+                            name: "Unrelated".into(),
+                        })],
+                    ))
+                    .unwrap();
+            }
+        });
+        let result = run_scripted(
+            &booted.facade,
+            &provider,
+            "Adjust the Keys level",
+            None,
+            CancellationToken::new(),
+        );
+        let artifact = run_artifact(&result);
+        assert_eq!(artifact.content["edits"].as_array().unwrap().len(), 101);
+        if interleaved {
+            assert_eq!(artifact.content["undo_steps"], 3);
+            assert!(artifact.content["undo_group"].is_null());
+        } else {
+            assert_eq!(artifact.status, "completed", "{}", result.response.text);
+            assert_eq!(artifact.content["undo_steps"], 1);
+            let id = artifact.content["undo_group"]
+                .as_str()
+                .expect("card has an Undo group");
+            let history = booted
+                .facade
+                .agent_call("get_history".into(), json!({"n": 100}))
+                .unwrap();
+            assert_eq!(history["entries"][0]["undo_group"]["id"], id);
+            booted.facade.undo(false).unwrap();
+            let after = booted.facade.query_state().unwrap();
+            assert_eq!(
+                after
+                    .tracks
+                    .iter()
+                    .find(|track| track.track_id == original_track)
+                    .unwrap()
+                    .gain_db,
+                before_gain
+            );
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}
+#[test]
+fn an_incomplete_response_runs_nothing_and_asks_for_a_shorter_call() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let before = booted.facade.revision().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        Ok(ToolChatResponse {
+            text: String::new(),
+            tool_calls: Vec::new(),
+            provider_echo: None,
+            telemetry: None,
+            recovered_from_text: false,
+            incomplete_reason: Some("max_output_tokens".into()),
+        }),
+        finish("ok"),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Write a long part",
+        None,
+        CancellationToken::new(),
+    );
+    assert_eq!(booted.facade.revision().unwrap(), before);
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].1.iter().any(|message| matches!(
+        message,
+        HarnessMessage::User { content } if content.contains("shorter response")
+    )));
+    booted.runtime.close_session().unwrap();
+}
+#[test]
+fn queued_import_exposes_specific_poll_instead_of_reimporting() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+    let job = uuid::Uuid::new_v4().to_string();
+    let provider = ScriptedProvider::new(vec![
+        call("find_tools", json!({"query":"import_media_new_track"})),
+        call(
+            "import_media_new_track",
+            json!({"path":wav,"start_sample":0,"job_id":job}),
+        ),
+        call("get_import_status", json!({"job_id":job})),
+        finish("Done"),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Import audio",
+        None,
+        CancellationToken::new(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[2].0.iter().any(|n| n == "get_import_status"));
+    assert!(requests[2].1.iter().any(|m| matches!(m, HarnessMessage::ToolResult { name, content, is_error:false, .. } if name == "import_media_new_track" && content.contains("next_action") && content.contains("get_import_status"))));
+    booted.runtime.close_session().unwrap();
+}
+#[test]
+fn prompt_examples_match_commands_and_the_builtin_drum_map() {
+    let directory = tempfile::tempdir().unwrap();
+    let booted = boot_for_test(directory.path());
+    let provider = ScriptedProvider::new(vec![finish("Which part?")]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Create a drum part",
+        None,
+        CancellationToken::new(),
+    );
+    let instructions = provider.system_instructions.lock().unwrap();
+    let prompt = &instructions[0];
+    let map = prompt
+        .lines()
+        .find(|line| line.starts_with("Float Drums pad map"))
+        .unwrap();
+    let notes: Vec<u8> = map
+        .split_once(": ")
+        .unwrap()
+        .1
+        .split('(')
+        .skip(1)
+        .map(|s| s.split(')').next().unwrap().parse().unwrap())
+        .collect();
+    let actual: Vec<u8> = (0..float_dsp::DRUM_PAD_COUNT)
+        .map(|slot| float_dsp::drum_pad_note(slot).unwrap())
+        .collect();
+    assert_eq!(notes, actual);
+    let examples = prompt
+        .lines()
+        .find(|line| line.starts_with("- Common raw Commands"))
+        .unwrap();
+    for kind in ["set_tempo", "add_marker", "add_track"] {
+        let payload = examples
+            .split(&format!("{kind} (`"))
+            .nth(1)
+            .unwrap()
+            .split('`')
+            .next()
+            .unwrap();
+        let payload: Value = serde_json::from_str(
+            &payload.replace("<uuid>", "00000000-0000-0000-0000-000000000001"),
+        )
+        .unwrap();
+        serde_json::from_value::<float_core::Command>(json!({"kind":kind,"payload":payload}))
+            .unwrap();
+    }
+    booted.runtime.close_session().unwrap();
+}
+#[test]
+fn external_sounds_comparison_guidance_reaches_the_scripted_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = crate::plugin_catalog::PluginCatalogManager::default();
+    catalog.publish_test_catalog(
+        (0..2)
+            .map(|i| crate::plugin_catalog::PluginCatalogEntry {
+                id: format!("vst3:instrument-{i}"),
+                backend: float_plugin::BackendKind::Vst3,
+                name: format!("External instrument {i}"),
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                enabled: true,
+                availability_reason: None,
+                bundle_path: None,
+            })
+            .collect(),
+    );
+    let booted = boot_for_test_with_catalog(directory.path(), Some(catalog));
+    let provider = ScriptedProvider::new(vec![
+        call(
+            "create_midi_part",
+            json!({"name":"Lead", "instrument":"Float Synth", "bars":"1-1", "notes":"1:1 C4 1"}),
+        ),
+        call(
+            "list_sounds",
+            json!({"kind":"instrument", "source":"plugin", "limit":1, "offset":1}),
+        ),
+        finish("Done."),
+    ]);
+    run_scripted(
+        &booted.facade,
+        &provider,
+        "Choose a lead instrument",
+        None,
+        CancellationToken::new(),
+    );
+    let instructions = provider.system_instructions.lock().unwrap();
+    assert!(
+        instructions
+            .iter()
+            .any(|s| s.contains("source=plugin") && s.contains("search_plugin_sounds"))
+    );
+    let requests = provider.requests.lock().unwrap();
+    let page = requests[2]
+        .1
+        .iter()
+        .find_map(|message| match message {
+            HarnessMessage::ToolResult {
+                name,
+                content,
+                is_error: false,
+                ..
+            } if name == "list_sounds" => serde_json::from_str::<Value>(
+                content.split_once("] ").expect("observation prefix").1,
+            )
+            .ok(),
+            _ => None,
+        })
+        .expect("the model receives the real catalog page");
+    assert_eq!(page["sounds"][0]["id"], "vst3:instrument-1");
+    assert_eq!(page["plugin_scan"]["phase"], "ready");
+    assert_eq!(page["total"], 2);
     booted.runtime.close_session().unwrap();
 }

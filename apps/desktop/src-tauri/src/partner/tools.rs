@@ -11,6 +11,8 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "propose_commands",
     "get_command_schema",
     "adopt_draft",
+    "get_import_status",
+    "get_agent_tool_schema",
     "project_summary",
     "inspect_track",
     "read_notes",
@@ -119,7 +121,13 @@ fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
 pub(crate) fn shared_tool_spec(tool: &float_tools::AgentToolDescription) -> ToolSpec {
     ToolSpec {
         name: tool.method.clone(),
-        description: tool.description.clone(),
+        description: match tool.method.as_str() {
+            "adopt_draft" => {
+                "Commit a validated candidate at its base revision, including irreversible edits."
+                    .into()
+            }
+            _ => tool.description.clone(),
+        },
         parameters: tool.parameters.clone(),
     }
 }
