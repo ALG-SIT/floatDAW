@@ -234,6 +234,7 @@ import ImportStageList from "./components/ImportStageList";
 import { ImportTempoDialog, type ImportTempoDecision } from "./components/ImportTempoDialog";
 import { planImport, type ImportFileInfo, type ImportTempoApplied, type TempoChoice } from "./fileImport";
 import RefineProgress from "./components/RefineProgress";
+import { describePartnerFailure } from "./partnerErrors";
 import { applyRefineStage, isCancelledError, startRefineProgress, type RefineProgress as RefineProgressState } from "./refineProgress";
 import { completedFileCount } from "./importProgress";
 import {
@@ -1356,6 +1357,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   }, [focusPartnerTarget, ui.drafts]);
   const [productionRefreshToken, setProductionRefreshToken] = useState(0);
   const [aiError, setAiError] = useState<string | null>(null);
+  // Small print and usage shortcut for the failure whose sentence is currently in `aiError`.
+  const [aiFailure, setAiFailure] = useState<{ message: string; code?: string; manageUsage?: boolean } | null>(null);
   const [lastPrompt, setLastPrompt] = useState("");
   const aiRequestGateRef = useRef(new AiRequestGate());
   useEffect(() => {
@@ -3350,7 +3353,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   {draft.parent && (
                     <div className="lineage-map">
                       <strong>{t("partner.lineage")}</strong>
-                      <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
+                      <span>{t("partner.lineageBase")}</span>
                       <Icon name="arrowRight" />
                       <span className="lineage-route">
                         {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
@@ -3856,6 +3859,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const partnerTitle = showPartnerChooser ? t("aiP.newChat") : partnerBackend === "builtin"
     ? aiServices(appSettings?.ai).find(service => sameProvider(service.id, appSettings?.ai?.provider))?.name
     : acpAgentLabel(partnerBackend);
+  // Enter and the send button share this one rule, so neither can send when the other cannot.
+  const canSendAiPrompt = !ui.busy && !settingsBusy && !aiGenerating && Boolean(aiPrompt.trim()) && Boolean(appSettings?.ai?.provider && appSettings.ai.model);
   // The edit-sound switch lives in the model pill's menu of whichever partner is active.
   const partnerSoundSwitch = <button type="button" className="partner-model-option" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button>;
 
@@ -4087,22 +4092,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     } catch (err) {
       if (!aiRequestGateRef.current.isCurrent(reqId)) return;
       const errStr = String(err);
-      let userFriendlyError = t("ai.errorUnexpected");
-      if (errStr.includes("timeout") || errStr.includes("timed out")) {
-        userFriendlyError = t("ai.errorTimeout");
-      } else if (errStr.includes("HTTP error: status 429")) {
-        userFriendlyError = t("ai.errorRateLimit");
-      } else if (/HTTP error: status 5\d\d/.test(errStr)) {
-        userFriendlyError = t("ai.errorServer");
-      } else if (errStr.includes("invalid batch schema")) {
-        userFriendlyError = t("ai.errorSchema");
-      } else if (errStr.includes("cancelled")) {
-        userFriendlyError = t("ai.errorCancelled");
-      } else {
-        // Provider-supplied detail (e.g. LM Studio's "Invalid model identifier")
-        // is the only actionable part of most failures, so keep enough of it.
-        userFriendlyError = t("ai.errorRequest", { message: errStr.substring(0, 300) });
-      }
+      const failure = describePartnerFailure(errStr);
+      const userFriendlyError = t(failure.key);
+      setAiFailure({ message: userFriendlyError, code: failure.code, manageUsage: failure.manageUsage });
       setAiError(userFriendlyError);
       setChatMessages((messages) => messages.flatMap((message) => {
         if (message.id !== `assistant-${reqId}`) return [message];
@@ -5133,8 +5125,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
               {aiError && (
                 <div className="ai-error-container" role="alert">
-                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError.includes("subscription_sharing_usage_limit_exceeded") ? t("chatgptPlan.limit") : aiError}</span>
-                  {aiError.includes("subscription_sharing_usage_limit_exceeded") && <button type="button" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button>}
+                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}{aiFailure?.message === aiError && aiFailure.code && <small className="ai-error-code">{aiFailure.code}</small>}</span>
+                  {aiFailure?.message === aiError && aiFailure.manageUsage && <button type="button" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button>}
                   <button className="secondary icon-button ai-retry-button" aria-label={t("partner.btnRetry")} title={t("partner.btnRetry")} onClick={() => void submitAiPrompt(lastPrompt, true)}><Icon name="refresh" /></button>
                 </div>
               )}
@@ -5154,7 +5146,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 value={aiPrompt}
                 placeholder={t("aiDock.label")}
                 autoResize
-                canEnter={!aiGenerating && !settingsBusy && Boolean(appSettings?.ai?.model)}
+                canEnter={canSendAiPrompt}
                 textareaRef={element => { aiPromptRef.current = element; }}
                 onChange={setAiPrompt}
                 onSubmit={() => void submitAiPrompt()}
@@ -5178,7 +5170,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                       type="submit"
                       aria-label={t("partner.send")}
                       title={t("partner.send")}
-                      disabled={ui.busy || settingsBusy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider || !appSettings.ai.model}
+                      disabled={!canSendAiPrompt}
                     >
                       <Icon name="send" />
                     </button>

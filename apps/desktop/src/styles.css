@@ -2883,6 +2883,7 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .ai-status-container { gap: 8px; margin: 0; }
 .ai-status-text { flex: 1; }
 .ai-error-container { margin: 0; overflow-wrap: anywhere; }
+.ai-error-code { display: block; margin-top: 2px; font-size: 10px; color: var(--text-secondary); }
 
 .export-feedback-slot { height: 144px; overflow-y: auto; overflow-wrap: anywhere; }
 .export-audio-dialog { display: flex; flex-direction: column; }
