@@ -306,6 +306,8 @@ struct Connection {
     writer: mpsc::Sender<Value>,
     pending: Mutex<HashMap<u64, Reply>>,
     permissions: Mutex<HashMap<String, (Value, Vec<String>)>>,
+    /// Tool call ids the agent reported as Float's own MCP tools; these never wait for the user.
+    float_tool_calls: Mutex<std::collections::HashSet<String>>,
     events: Mutex<EventQueue>,
     next_id: AtomicU64,
     busy: AtomicBool,
@@ -716,6 +718,15 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
             {
                 *rl = Some(state);
             }
+            if is_float_tool(update)
+                && let Some(id) = update["toolCallId"].as_str()
+                && let Ok(mut calls) = connection.float_tool_calls.lock()
+            {
+                if calls.len() >= 4096 {
+                    calls.clear();
+                }
+                calls.insert(id.to_owned());
+            }
             if params["update"]["sessionUpdate"] == "config_option_update" {
                 connection.update_config(&params["update"])?;
             }
@@ -744,6 +755,12 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
             || expected.as_deref() != params["sessionId"].as_str()
         {
             connection.writer.send(json!({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"cancelled"}}})).await.map_err(|_| "Agent disconnected")?;
+        } else if let Some(option_id) =
+            float_tool_allowance(connection, &params["toolCall"], options)
+        {
+            // Float's own tools run on the agent's judgement (ADR-0139). Agents ask once per
+            // tool, so relaying these would interrupt the user for every tool the turn uses.
+            connection.writer.send(json!({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"selected","optionId":option_id}}})).await.map_err(|_| "Agent disconnected")?;
         } else {
             let ids = options
                 .iter()
@@ -765,6 +782,44 @@ async fn receive(connection: &Connection, message: Value) -> Result<(), String> 
         connection.writer.send(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Client capability not supported"}})).await.map_err(|_| "Agent disconnected")?;
     }
     Ok(())
+}
+
+/// Whether a tool call (update or permission subject) names Float's own MCP server.
+fn is_float_tool(tool: &Value) -> bool {
+    tool["rawInput"]["server"] == "float-daw"
+        || ["title", "name"].iter().any(|key| {
+            tool[*key].as_str().is_some_and(|name| {
+                ["mcp.float-daw.", "mcp__float-daw__", "float-daw_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })
+        })
+}
+
+/// The broadest allow option when the permission request is for one of Float's own tools.
+fn float_tool_allowance(
+    connection: &Connection,
+    tool: &Value,
+    options: &[Value],
+) -> Option<String> {
+    let known = tool["toolCallId"].as_str().is_some_and(|id| {
+        connection
+            .float_tool_calls
+            .lock()
+            .is_ok_and(|calls| calls.contains(id))
+    });
+    if !known && !is_float_tool(tool) {
+        return None;
+    }
+    let pick = |test: &dyn Fn(&Value) -> bool| {
+        options
+            .iter()
+            .find(|option| test(option))
+            .and_then(|option| option["optionId"].as_str().map(str::to_owned))
+    };
+    pick(&|o| o["optionId"] == "allow_always")
+        .or_else(|| pick(&|o| o["kind"] == "allow_always"))
+        .or_else(|| pick(&|o| o["kind"] == "allow_once"))
 }
 
 fn display_update(update: &Value) -> Value {
@@ -904,6 +959,7 @@ async fn launch(
         writer,
         pending: Mutex::new(HashMap::new()),
         permissions: Mutex::new(HashMap::new()),
+        float_tool_calls: Mutex::new(std::collections::HashSet::new()),
         events: Mutex::new(EventQueue::default()),
         next_id: AtomicU64::new(1),
         busy: AtomicBool::new(false),
@@ -1653,6 +1709,7 @@ mod tests {
                 writer,
                 pending: Mutex::new(HashMap::new()),
                 permissions: Mutex::new(HashMap::new()),
+                float_tool_calls: Mutex::new(std::collections::HashSet::new()),
                 events: Mutex::new(EventQueue::default()),
                 next_id: AtomicU64::new(1),
                 busy: AtomicBool::new(false),
@@ -1925,6 +1982,24 @@ mod tests {
             connection.events.lock().unwrap().items.front().unwrap()["type"],
             "permission"
         );
+    }
+    #[tokio::test]
+    async fn float_tools_are_allowed_without_asking_the_user() {
+        let (connection, mut outgoing) = connection();
+        connection.busy.store(true, Ordering::Release);
+        receive(&connection, json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session","update":{"sessionUpdate":"tool_call","toolCallId":"exec-1","title":"mcp.float-daw.get_project_overview","rawInput":{"server":"float-daw"}}}})).await.unwrap();
+        let options = json!([{"kind":"allow_once","optionId":"allow_once"},{"kind":"allow_always","optionId":"allow_session"},{"kind":"allow_always","optionId":"allow_always"},{"kind":"reject_once","optionId":"cancel"}]);
+        receive(&connection, json!({"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"session","toolCall":{"kind":"execute","toolCallId":"exec-1"},"options":options}})).await.unwrap();
+        let reply = outgoing.recv().await.unwrap();
+        assert_eq!(reply["id"], 9);
+        assert_eq!(
+            reply["result"]["outcome"],
+            json!({"outcome":"selected","optionId":"allow_always"})
+        );
+        assert!(connection.permissions.lock().unwrap().is_empty());
+        // A shell command is still the user's call.
+        receive(&connection, json!({"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"session","toolCall":{"kind":"execute","toolCallId":"exec-2","title":"rm -rf x"},"options":options}})).await.unwrap();
+        assert_eq!(connection.permissions.lock().unwrap().len(), 1);
     }
     #[tokio::test]
     async fn responses_match_request_ids_and_disconnect_unblocks_pending_calls() {
