@@ -98,7 +98,7 @@ describe("PartnerWorkCandidates", () => {
     await act(async () => { apply?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(methodCalls("merge_work_branch")[0][1]).toMatchObject({ params: { change_ids: ["base", "notes"], expected_revision: 7 } });
     expect(onStateChanged).toHaveBeenCalled();
-    expect(container.textContent).toContain("Applied to the project");
+    expect(container.textContent).toContain("Applied");
   });
 
   it("explains in plain language when the project changed and hides adopt actions", async () => {

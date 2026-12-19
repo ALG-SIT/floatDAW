@@ -2167,15 +2167,6 @@ const PianoRollBody = memo(function PianoRollBody({
               );
             })}
 
-            {notes.length === 0 && midiContent && !isAdvanced && (
-              <div
-                className="piano-empty-hint"
-                style={{ top: `${keyToY(63, zoomY)}px` }}
-              >
-                {toolMode === "draw" ? t("piano.drawToolHint") : t("piano.selectToolHint")}
-              </div>
-            )}
-
             {/* Rubberband Box Visual */}
             {editMode === "rubberband" && rubberbandStart && rubberbandCurrent && (
               <div

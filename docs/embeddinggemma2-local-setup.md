@@ -17,7 +17,7 @@ EmbeddingGemma 2は、[Googleのmodel card](https://ai.google.dev/gemma/docs/emb
 設定ファイルの例を示す。どの項目も省略できる。
 
     {
-      "model_dir": "/Volumes/Models/embeddinggemma-2",
+      "model_dir": "/path/to/embeddinggemma-2",
       "device": "auto",
       "model_id": "google/embeddinggemma-2",
       "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b"

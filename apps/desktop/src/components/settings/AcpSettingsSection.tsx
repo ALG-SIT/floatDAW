@@ -152,7 +152,6 @@ export function AcpSettingsSection({ agents, onConnectAgent }: { agents?: Partia
         </li>;
       })}
     </ul>
-    <small className="aiP-acp-note">{t("acpSettings.managedOnly")}</small>
     {pending && <div className="aiP-overlay" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); if (!installing) setPending(undefined); } }}>
       <div className="aiP-compatible" role="dialog" aria-modal="true" aria-labelledby="aiP-acp-confirm">
         <h3 id="aiP-acp-confirm">{t("acpSettings.updateAgent", { agent: acpAgentLabel(pending.agent) })}</h3>

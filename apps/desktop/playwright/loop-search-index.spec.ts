@@ -83,7 +83,7 @@ test("acoustic candidate filters disclose source and never display probabilities
   await page.getByRole("button", { name: "Genre", exact: true }).click();
   const options = page.getByRole("group", { name: "Genre", exact: true });
   await options.getByRole("button", { name: "Jazz (candidate)", exact: true }).click();
-  await expect(page.locator(".loop-filter-hint")).toHaveAttribute("title", /audio-embedding/);
+  await expect(page.locator(".loop-filter-hint")).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => window.__musicalRequests)).toContainEqual({ query: "", limit: 300, filters: { genre: "jazz" } });
   const sound = page.locator(".loop-entry-fact.is-sound");
   await expect(sound).toHaveCount(0);

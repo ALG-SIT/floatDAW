@@ -5,7 +5,9 @@ import type { AppSettings, CompatibleAiProvider } from "./types";
 export type PartnerAiSettings = NonNullable<AppSettings["ai"]>;
 export type AiProviderId = NonNullable<PartnerAiSettings["provider"]>;
 export type CredentialSource = "missing" | "session" | "keychain" | "development_env";
-export interface AiModelInfo { id: string; name?: string }
+/** Slider positions for one model, as reported by the backend (`ai_reasoning.rs`); empty means nothing can be sent. */
+export interface ReasoningLevels { levels: string[]; default?: string | null }
+export interface AiModelInfo { id: string; name?: string; reasoning?: ReasoningLevels }
 
 export const DEFAULT_AI: PartnerAiSettings = {
   provider: null, endpoint: null, model: null, timeout_seconds: null,
@@ -64,16 +66,24 @@ export async function serviceConnected(service: AiService): Promise<boolean> {
   } catch { return false; }
 }
 
-/** Only offer the existing binary control where the Partner transport and model support it. */
-export function canSetPartnerReasoning(ai: PartnerAiSettings): boolean {
-  if (!ai.model) return false;
-  if (ai.provider === "lm_studio") return /(?:^|[/_-])qwen3(?:[._:-]|$)/i.test(ai.model);
-  if (ai.provider === "ollama") return /^(?:[^/]+\/)*(?:qwen3(?:[._:-]|$)|deepseek-r1(?:[:\-]|$))/i.test(ai.model);
-  return false;
+const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const asEffort = (value: unknown) => EFFORTS.find(item => item === value);
+
+/** Slider positions the selected model accepts, or none when the model has no reasoning control to send. */
+export function reasoningLevels(models: AiModelInfo[], ai: PartnerAiSettings): string[] {
+  return models.find(item => item.id === ai.model)?.reasoning?.levels ?? [];
 }
-export function apiLevels(ai: PartnerAiSettings) {
-  if (!canSetPartnerReasoning(ai)) return [];
-  return ai.provider === "lm_studio" ? ["none", "low", "medium", "high"] : ["none", "on"];
+/** The slider position that matches the saved setting, falling back to the model's own default. */
+export function reasoningCurrent(ai: PartnerAiSettings, info: ReasoningLevels | undefined): string {
+  const levels = info?.levels ?? [];
+  const effort = ai.partner_effort;
+  if (effort && levels.includes(effort)) return effort;
+  if (ai.partner_reasoning && !effort && levels.includes("on")) return "on";
+  return info?.default && levels.includes(info.default) ? info.default : levels[0] ?? "";
+}
+/** Settings that carry one slider position: the boolean stays for older builds, the level is stored beside it. */
+export function withReasoning(ai: PartnerAiSettings, value: string): PartnerAiSettings {
+  return { ...ai, partner_reasoning: value !== "off", partner_effort: value === "on" ? undefined : asEffort(value) };
 }
 
 export function saveApiChoice(ai: PartnerAiSettings) {
@@ -91,7 +101,7 @@ export function selectApiService(ai: PartnerAiSettings, service: AiService, mode
       if (typeof saved?.model === "string" && models.some(item => item.id === saved.model)) {
         model = saved.model;
         next.partner_reasoning = saved.enabled === true;
-        if (saved.effort === "low" || saved.effort === "medium" || saved.effort === "high") next.partner_effort = saved.effort;
+        next.partner_effort = asEffort(saved.effort);
       }
     } catch { /* use first advertised model */ }
   }

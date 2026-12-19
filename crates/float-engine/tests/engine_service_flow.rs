@@ -145,17 +145,25 @@ fn strict_export_rejects_finite_db_gain_conversion_overflow_without_publishing()
     assert!(Db::new(10_000.0).is_ok());
     assert!(!(10.0_f64.powf(10_000.0 / 20.0) as f32).is_finite());
     let directory = tempdir().unwrap();
+    let manifest_dir = tempdir().unwrap();
     let output = directory.path().join("overflow.wav");
     let (project, media) = strict_export_fixture(10_000.0, 0.0);
-    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    service.set_export_manifest_dir(manifest_dir.path());
     let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
     let before = strict_export_manifest_snapshot(directory.path());
+    let manifests_before = strict_export_manifest_snapshot(manifest_dir.path());
     let terminal = run_strict_export(&service, output.clone());
     assert_failed_strict_export_has_no_durable_artifact(&terminal);
     assert!(!output.exists(), "failed export must not publish an output");
     assert_eq!(
         strict_export_manifest_snapshot(directory.path()),
         before,
+        "failure must not create or change output directory entries"
+    );
+    assert_eq!(
+        strict_export_manifest_snapshot(manifest_dir.path()),
+        manifests_before,
         "failure must not create or change manifests"
     );
     drop(runtime);
@@ -163,11 +171,92 @@ fn strict_export_rejects_finite_db_gain_conversion_overflow_without_publishing()
 }
 
 #[test]
+fn export_writes_only_audio_to_output_dir_and_manifest_to_configured_dir() {
+    let output_dir = tempdir().unwrap();
+    let manifest_dir = tempdir().unwrap();
+    let output = output_dir.path().join("mix.wav");
+    let (project, media) = strict_export_fixture(0.0, 0.0);
+    let mut service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    service.set_export_manifest_dir(manifest_dir.path());
+    let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+    let terminal = run_strict_export(&service, output.clone());
+    assert!(
+        terminal.error.is_none(),
+        "export should complete: {:?}",
+        terminal.error
+    );
+    let output_entries = std::fs::read_dir(output_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        output_entries,
+        vec![std::ffi::OsString::from("mix.wav")],
+        "output directory must contain only the exported audio file"
+    );
+    let artifact = terminal
+        .artifact
+        .as_ref()
+        .expect("successful export must include provenance");
+    assert!(artifact.durable);
+    let manifest_path = artifact
+        .manifest_path
+        .as_ref()
+        .expect("durable export must record a manifest path");
+    assert_eq!(
+        manifest_path.parent(),
+        Some(
+            std::fs::canonicalize(manifest_dir.path())
+                .unwrap()
+                .as_path()
+        )
+    );
+    assert_eq!(
+        manifest_path.file_name(),
+        Some(std::ffi::OsStr::new(&format!(
+            "{}.float-export.json",
+            artifact.job_id
+        )))
+    );
+    let recovered = float_engine::recover_export_artifact(
+        manifest_path,
+        artifact.project_id,
+        Some(&artifact.job_id),
+    )
+    .unwrap();
+    assert_eq!(
+        recovered.output_path,
+        std::fs::canonicalize(&output).unwrap()
+    );
+    assert_eq!(recovered.files, artifact.files);
+    // Manifests written before 0.5.0 sit beside the audio and stay recoverable.
+    let mut legacy_name = recovered.output_path.file_name().unwrap().to_os_string();
+    legacy_name.push(format!(".{}.float-export.json", artifact.job_id));
+    let legacy_path = recovered.output_path.with_file_name(legacy_name);
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    legacy["manifest_path"] = serde_json::json!(legacy_path);
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let legacy_recovered = float_engine::recover_export_artifact(
+        &legacy_path,
+        artifact.project_id,
+        Some(&artifact.job_id),
+    )
+    .unwrap();
+    assert_eq!(legacy_recovered.files, artifact.files);
+    std::fs::remove_file(&legacy_path).unwrap();
+    drop(runtime);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_existing_artifacts() {
     let directory = tempdir().unwrap();
+    let manifest_dir = tempdir().unwrap();
     let output = directory.path().join("stable.wav");
     let (project, media) = strict_export_fixture(0.0, 0.0);
-    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    service.set_export_manifest_dir(manifest_dir.path());
     let (control_service, runtime) = EngineServiceThread::spawn(service).unwrap();
     let control = run_strict_export(&control_service, output.clone());
     assert!(
@@ -195,6 +284,14 @@ fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_exist
         .as_ref()
         .expect("durable export must have a manifest path");
     assert!(manifest_path.exists());
+    assert_eq!(
+        manifest_path.parent(),
+        Some(
+            std::fs::canonicalize(manifest_dir.path())
+                .unwrap()
+                .as_path()
+        )
+    );
     let persisted: float_engine::ExportArtifactProvenance =
         serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
     assert_eq!(
@@ -229,14 +326,15 @@ fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_exist
     control_service.shutdown().unwrap();
 
     let output_before = std::fs::read(&output).unwrap();
-    let manifests_before = strict_export_manifest_snapshot(directory.path());
+    let manifests_before = strict_export_manifest_snapshot(manifest_dir.path());
     // Each 600 dB conversion is finite (~1e30); their f32 product overflows.
     let linear_gain = 10.0_f64.powf(600.0 / 20.0) as f32;
     assert!(linear_gain.is_finite());
     assert!((0.25_f32 * linear_gain).is_finite());
     assert!((0.25_f32 * linear_gain * linear_gain).is_infinite());
     let (project, media) = strict_export_fixture(600.0, 600.0);
-    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    service.set_export_manifest_dir(manifest_dir.path());
     let (overflow_service, overflow_runtime) = EngineServiceThread::spawn(service).unwrap();
     let terminal = run_strict_export(&overflow_service, output.clone());
     assert_failed_strict_export_has_no_durable_artifact(&terminal);
@@ -246,7 +344,7 @@ fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_exist
         "failed overwrite must preserve the valid WAV byte-for-byte"
     );
     assert_eq!(
-        strict_export_manifest_snapshot(directory.path()),
+        strict_export_manifest_snapshot(manifest_dir.path()),
         manifests_before,
         "failed overwrite must preserve every existing manifest"
     );
@@ -256,7 +354,8 @@ fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_exist
     // A finite clip gain conversion overflows f32 before the existing output is published.
     assert!(!(10.0_f64.powf(10_000.0 / 20.0) as f32).is_finite());
     let (project, media) = strict_export_fixture(10_000.0, 0.0);
-    let service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), media, 16).unwrap();
+    service.set_export_manifest_dir(manifest_dir.path());
     let (conversion_service, conversion_runtime) = EngineServiceThread::spawn(service).unwrap();
     let terminal = run_strict_export(&conversion_service, output.clone());
     assert_failed_strict_export_has_no_durable_artifact(&terminal);
@@ -266,7 +365,7 @@ fn strict_export_rejects_finite_linear_gain_product_overflow_and_preserves_exist
         "failed conversion-overflow overwrite must preserve the valid WAV byte-for-byte"
     );
     assert_eq!(
-        strict_export_manifest_snapshot(directory.path()),
+        strict_export_manifest_snapshot(manifest_dir.path()),
         manifests_before,
         "failed conversion-overflow overwrite must preserve every existing manifest"
     );

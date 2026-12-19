@@ -321,7 +321,7 @@ pub(crate) struct Observation {
     pub tool: String,
     /// Full text as first shown to the model.
     pub text: String,
-    /// Whether it must stay in full (errors, baselines, pending approvals).
+    /// Keep errors and save warnings intact during the first pass.
     pub protected: bool,
     /// Whether the conversation copy has been replaced by a digest.
     pub elided: bool,
@@ -346,11 +346,6 @@ impl ObservationStore {
             elided: false,
         });
         (id, shown)
-    }
-
-    /// Number of stored observations; the newest has this id.
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
     }
 
     /// Returns one observation's full text.
@@ -409,6 +404,9 @@ impl ObservationStore {
                 item.tool,
                 item.text.chars().count()
             );
+            if digest.len() >= content.len() {
+                continue;
+            }
             total = total.saturating_sub(estimate_tokens(content)) + estimate_tokens(&digest);
             *content = digest;
             item.elided = true;
@@ -465,16 +463,16 @@ pub(crate) fn conversation_tokens(messages: &[HarnessMessage]) -> usize {
 }
 
 /// Selects old messages while keeping the active request, recent exchanges,
-/// and every tool call/result group containing protected evidence intact.
+/// and tool call/result groups intact.
 pub(crate) fn compactable_messages(
     messages: &[HarnessMessage],
-    observations: &ObservationStore,
     latest_user: &str,
     recent_budget: usize,
 ) -> Vec<usize> {
     let first = messages
         .iter()
-        .position(|m| matches!(m, HarnessMessage::User { .. }));
+        .position(|m| matches!(m, HarnessMessage::User { .. }))
+        .filter(|i| conversation_tokens(&messages[*i..=*i]) <= recent_budget);
     let latest = messages
         .iter()
         .rposition(|m| matches!(m, HarnessMessage::User { content } if content == latest_user));
@@ -501,17 +499,6 @@ pub(crate) fn compactable_messages(
                 .into_iter()
                 .flatten()
                 .any(|i| (start..end).contains(&i))
-            && !messages[start..end].iter().any(|m| match m {
-                HarnessMessage::ToolResult {
-                    content, is_error, ..
-                } => {
-                    *is_error
-                        || observation_id(content)
-                            .and_then(|id| observations.get(id))
-                            .is_some_and(|item| item.protected)
-                }
-                _ => false,
-            })
         {
             old.extend(start..end);
         }
@@ -549,11 +536,74 @@ pub(crate) fn summary_transcript(messages: &[HarnessMessage], old: &[usize]) -> 
     transcript
 }
 
-pub(crate) fn summary_prompt(previous: &str, transcript: &str) -> HarnessMessage {
+pub(crate) fn summary_prompt(transcript: &str) -> HarnessMessage {
     HarnessMessage::User {
-        content: format!(
-            "Prior handoff (if any):\n{previous}\n\nOlder conversation to summarize:\n{transcript}"
-        ),
+        content: format!("Older conversation to summarize:\n{transcript}"),
+    }
+}
+
+/// If summarization is unavailable or insufficient, shorten tool bodies first,
+/// then discard complete turns oldest first. Never orphan a tool result.
+pub(super) fn trim_history(messages: &mut Vec<HarnessMessage>, prompt: &str, budget: usize) {
+    let mut total = conversation_tokens(messages);
+    for message in messages.iter_mut() {
+        if total <= budget {
+            return;
+        }
+        if let HarnessMessage::ToolResult { content, .. } = message
+            && content.len() > 512
+        {
+            let previous = estimate_tokens(content);
+            *content = bounded_text(content, 128);
+            total = total.saturating_sub(previous) + estimate_tokens(content);
+        }
+    }
+    if total <= budget {
+        return;
+    }
+    let mut request = messages.iter().rposition(
+        |message| matches!(message, HarnessMessage::User { content } if content == prompt),
+    );
+    let mut index = 0;
+    while total > budget && index < messages.len() {
+        if Some(index) == request {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while matches!(messages.get(end), Some(HarnessMessage::ToolResult { .. })) {
+            end += 1;
+        }
+        if end == messages.len()
+            && matches!(&messages[index], HarnessMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+        {
+            // Retain a compact observation even if the most recent call itself
+            // (including provider reasoning echoes) no longer fits the window.
+            let text = summary_transcript(messages, &(index..end).collect::<Vec<_>>());
+            let keep = budget
+                .saturating_sub(total.saturating_sub(conversation_tokens(&messages[index..])))
+                .saturating_mul(3);
+            let offset = text.len().saturating_sub(keep.saturating_sub(128));
+            messages.splice(
+                index..,
+                [HarnessMessage::Assistant {
+                    text: format!(
+                        "[Previous tool exchange, context only] {}",
+                        &text[ceil_char_boundary(&text, offset)..]
+                    ),
+                    tool_calls: Vec::new(),
+                    provider_echo: None,
+                }],
+            );
+            break;
+        }
+        total = total.saturating_sub(conversation_tokens(&messages[index..end]));
+        if let Some(pos) = request.as_mut()
+            && *pos >= end
+        {
+            *pos -= end - index;
+        }
+        messages.drain(index..end);
     }
 }
 
@@ -589,33 +639,6 @@ pub(crate) fn observation_text(result: &Value) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
-}
-
-/// Removes a degenerate tail where a short unit (one emoji, a word) repeats
-/// many times, as small local models sometimes do at the end of a reply.
-pub(crate) fn strip_degenerate_repetition(text: &str) -> String {
-    const MIN_REPEATS: usize = 8;
-    let chars = text.chars().collect::<Vec<_>>();
-    for unit in 1..=16usize {
-        if chars.len() < unit * MIN_REPEATS {
-            break;
-        }
-        let pattern = &chars[chars.len() - unit..];
-        let mut start = chars.len() - unit;
-        let mut repeats = 1;
-        while start >= unit && &chars[start - unit..start] == pattern {
-            start -= unit;
-            repeats += 1;
-        }
-        if repeats >= MIN_REPEATS {
-            return chars[..start]
-                .iter()
-                .collect::<String>()
-                .trim_end()
-                .to_owned();
-        }
-    }
-    text.to_owned()
 }
 
 #[cfg(test)]
@@ -826,14 +849,6 @@ mod tests {
         assert_eq!(observation_text(&value), "1:1 C4 1 96\n{\"count\":1}");
     }
 
-    #[test]
-    fn degenerate_tails_are_removed_and_normal_text_is_kept() {
-        let looped = format!("Done.{}", "🎵🎶🎼".repeat(40));
-        assert_eq!(strip_degenerate_repetition(&looped), "Done.");
-        assert_eq!(strip_degenerate_repetition("Done!!!"), "Done!!!");
-        assert_eq!(strip_degenerate_repetition("ok"), "ok");
-    }
-
     #[tokio::test]
     async fn cloud_context_lengths_are_provider_and_model_specific() {
         use crate::ai_provider::AiProviderKind::*;
@@ -965,4 +980,13 @@ mod visual_budget_tests {
         assert!(!bytes.admit(&image(2)));
         assert!(bytes.admit(&image(1)));
     }
+}
+
+/// Smallest char boundary at or after `index` (`str::ceil_char_boundary` needs a newer MSRV).
+pub(super) fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }

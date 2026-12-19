@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyPartnerProgress, emptyActivity, finalizeActivity, latestAnnouncement, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
+import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
 
 const R = "req-1";
 const run = (events: Array<Omit<PartnerProgressPayload, "request_id"> & { request_id?: string }>): PartnerActivity =>
@@ -99,13 +99,5 @@ describe("applyPartnerProgress", () => {
     ]));
     expect(state?.entries).toMatchObject([{ streaming: false }, { status: "failed" }]);
     expect(finalizeActivity(undefined)).toBeUndefined();
-  });
-
-  it("announces only steps and phases, never streamed text", () => {
-    const state = run([
-      { stage: "partner_tool:measure_mix", step_id: "s1", tool: "measure_mix" },
-      { stage: "partner_stream", turn: 1, kind: "text", delta: "x" },
-    ]);
-    expect(latestAnnouncement(state.entries)?.entry).toMatchObject({ kind: "step" });
   });
 });

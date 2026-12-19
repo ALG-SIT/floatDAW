@@ -98,7 +98,6 @@ export interface ChatMessage {
   content: string;
   provider?: string;
   draftId?: string;
-  route?: AiRouteSummary;
   streaming?: boolean;
   sourcePrompt?: string;
   productionSessionId?: string;
@@ -110,43 +109,9 @@ export interface ChatMessage {
   activity?: PartnerActivity;
 }
 
-export function localizedRouterFallback(
-  route: AiRouteSummary,
-  t: (key: MessageKey) => string,
-): string | null {
-  if (route.source !== "fallback") return null;
-  switch (route.reason) {
-    case "clarification_router_context_limit": return t("partner.fallbackContextLimit");
-    case "clarification_missing_user_message": return t("partner.fallbackMissingRequest");
-    case "clarification_router_timeout":
-    case "clarification_router_unavailable": return t("partner.fallbackRouterUnavailable");
-    default: return null;
-  }
-}
-
 interface AiProgressPlanStep {
   text: string;
   status: "pending" | "in_progress" | "done" | "blocked";
-}
-
-export interface AiRouteSummary {
-  mode: "answer_only" | "answer_with_project_context" | "propose_project_edit" | "ask_clarifying_question";
-  project_summary: boolean;
-  selection_detail: boolean;
-  timeline_structure: boolean;
-  plugin_catalog: boolean;
-  action_catalog: boolean;
-  command_schema: boolean;
-  source: "llm" | "fallback";
-  plan_required: boolean;
-  audio_analysis: boolean;
-  draft_only: boolean;
-  response_language: string;
-  requires_new_track: boolean;
-  requires_new_clip: boolean;
-  plan_kind: "mix" | "midi_track" | "effect" | "audio_clip" | "song_structure" | "song_part";
-  reason: string;
-  confidence: number | null;
 }
 
 type AiPlanStep = Draft["plan"][number];
@@ -234,6 +199,7 @@ import ImportStageList from "./components/ImportStageList";
 import { ImportTempoDialog, type ImportTempoDecision } from "./components/ImportTempoDialog";
 import { planImport, type ImportFileInfo, type ImportTempoApplied, type TempoChoice } from "./fileImport";
 import RefineProgress from "./components/RefineProgress";
+import { describePartnerFailure } from "./partnerErrors";
 import { applyRefineStage, isCancelledError, startRefineProgress, type RefineProgress as RefineProgressState } from "./refineProgress";
 import { completedFileCount } from "./importProgress";
 import {
@@ -278,10 +244,8 @@ import type {
 } from "./types";
 import { formatMusicalTick, clipStartSample, meterPosition, sampleToBeatTick, barPositionToTick, nearestBarTick, tickToBarPosition, type Viewport } from "./renderer";
 import { noteName } from "./components/devices/deviceMath";
-import PartnerRunSummary from "./components/PartnerRunSummary";
 import { PartnerResponse } from "./components/PartnerResponse";
 import { applyPartnerProgress, emptyActivity, finalizeActivity, type PartnerActivity, type PartnerProgressPayload } from "./partnerActivity";
-import { partnerRun } from "./partnerArtifacts";
 import { HistoryList, type HistoryMovePlan } from "./components/HistoryList";
 import { SaveStatus, isSongSavedPluginDeferred } from "./components/SaveStatus";
 
@@ -445,34 +409,6 @@ function planStepLabel(step: AiPlanStep, t: (key: MessageKey) => string): string
     set_effect_param: "partner.actionSetEffect",
   };
   return keys[step.action_id] ? t(keys[step.action_id]) : step.label;
-}
-
-function LivePartnerPlan({ plan, t }: {
-  plan: AiProgressPlanStep[];
-  t: (key: MessageKey, params?: Record<string, string | number>) => string;
-}) {
-  const complete = plan.filter((step) => step.status === "done").length;
-  const statusKeys: Record<AiProgressPlanStep["status"], MessageKey> = {
-    pending: "partner.planPending",
-    in_progress: "partner.planCurrent",
-    done: "partner.planDone",
-    blocked: "partner.planBlocked",
-  };
-  return <div className="partner-live-plan" role="group" aria-label={t("partner.planProgress", { complete, total: plan.length })}>
-    <div className="partner-live-plan-heading">{t("partner.planProgress", { complete, total: plan.length })}</div>
-    <ol>{plan.map((step, index) => <li key={`${index}-${step.text}`} className={`plan-${step.status}`}>
-      <span className="partner-plan-mark" aria-hidden="true"><Icon name={step.status === "done" ? "check" : "circle"} size={12} /></span>
-      <span>{step.text}</span>
-      <small>{t(statusKeys[step.status])}</small>
-    </li>)}</ol>
-  </div>;
-}
-
-function PartnerDecisionSummary({ summary, t }: {
-  summary: string;
-  t: (key: MessageKey) => string;
-}) {
-  return <p className="partner-decision-summary"><strong>{t("partner.decisionSummary")}</strong><span>{summary}</span></p>;
 }
 
 function compatibleInput(track: TrackDetail, source: string | null | undefined): string | null {
@@ -808,7 +744,7 @@ function builtinEffectBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[
       enabled: true,
       bundle_path: null,
     },
-    description: t(`effect.${item.key}.description`),
+    description: "",
   }));
 }
 
@@ -823,7 +759,7 @@ export function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBr
       enabled: true,
       bundle_path: null,
     },
-    description: t(`instrument.${item.key}.description`),
+    description: "",
   }));
 }
 
@@ -1384,20 +1320,10 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       setFocusPartnerTarget(null);
     });
   }, [focusPartnerTarget, ui.drafts]);
-  const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
   const [productionRefreshToken, setProductionRefreshToken] = useState(0);
-  useEffect(() => {
-    if (!aiGenerating) {
-      setAiElapsedSeconds(0);
-      return;
-    }
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      setAiElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [aiGenerating]);
   const [aiError, setAiError] = useState<string | null>(null);
+  // Small print and usage shortcut for the failure whose sentence is currently in `aiError`.
+  const [aiFailure, setAiFailure] = useState<{ message: string; code?: string; manageUsage?: boolean } | null>(null);
   const [lastPrompt, setLastPrompt] = useState("");
   const aiRequestGateRef = useRef(new AiRequestGate());
   useEffect(() => {
@@ -3392,7 +3318,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                   {draft.parent && (
                     <div className="lineage-map">
                       <strong>{t("partner.lineage")}</strong>
-                      <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
+                      <span>{t("partner.lineageBase")}</span>
                       <Icon name="arrowRight" />
                       <span className="lineage-route">
                         {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
@@ -3439,13 +3365,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     {refineProgressByDraft[draft.draft_id] && (
                       <RefineProgress progress={refineProgressByDraft[draft.draft_id]} onCancel={() => void cancelRefine(refineProgressByDraft[draft.draft_id])} />
                     )}
-                    <small className="refine-routing-hint">
-                      {(refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "extend"
-                        ? t("partner.refineExtendHint")
-                        : (refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "replace"
-                        ? t("partner.refineReplaceHint")
-                        : t("partner.refineAdjustHint")}
-                    </small>
                   </div>
   <button
                       className="secondary"
@@ -3863,11 +3782,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
   }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
-  const undoPartnerChanges = (group: string) => void run(async () => {
-    const current = await invoke<DesktopState>("query_state");
-    if (current.revision !== ui.project?.revision || !current.can_undo || current.history[0]?.undo_group?.id !== group) return;
-    await invokeHistoryMove("undo", current.revision);
-  });
   const openPartnerSettings = (provider?: SetupTarget) => void openSettings("ai", provider);
   const savePartnerModel = async (ai: PartnerAiSettings) => {
     const latest = appSettingsRef.current;
@@ -3908,8 +3822,12 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   };
   const showPartnerChooser = choosingPartner || (partnerBackend === "builtin" && !appSettings?.ai?.model);
   const partnerTitle = showPartnerChooser ? t("aiP.newChat") : partnerBackend === "builtin"
-    ? chatMessages.find(message => message.role === "user")?.content || aiServices(appSettings?.ai).find(service => sameProvider(service.id, appSettings?.ai?.provider))?.name
+    ? aiServices(appSettings?.ai).find(service => sameProvider(service.id, appSettings?.ai?.provider))?.name
     : acpAgentLabel(partnerBackend);
+  // Enter and the send button share this one rule, so neither can send when the other cannot.
+  const canSendAiPrompt = !ui.busy && !settingsBusy && !aiGenerating && Boolean(aiPrompt.trim()) && Boolean(appSettings?.ai?.provider && appSettings.ai.model);
+  // The edit-sound switch lives in the model pill's menu of whichever partner is active.
+  const partnerSoundSwitch = <button type="button" className="partner-model-option" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button>;
 
   const startBeatProject = async () => {
     setShowProjectStart(false);
@@ -4093,9 +4011,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         response: { text: string; proposed_batch: unknown };
         draft_id?: string;
         base_revision?: number;
-        route: AiRouteSummary;
-        proposal_status: "not_requested" | "ready" | "needs_repair";
-        validation_errors: { code: string; message: string }[];
         plan_artifacts: { stage: string; status: string; content: unknown }[];
       }
 
@@ -4112,14 +4027,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
       const modelMsg: ChatMessage = {
         id: `assistant-${reqId}`,
         role: "model",
-        content: localizedRouterFallback(res.route, t) ?? res.response.text,
+        content: res.response.text,
         provider: providerKey(provider),
         draftId: res.draft_id,
-        route: res.route,
         streaming: false,
         sourcePrompt: prompt,
-        proposalStatus: res.proposal_status,
-        validationErrors: res.validation_errors,
         planArtifacts: res.plan_artifacts ?? [],
       };
 
@@ -4139,22 +4051,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
     } catch (err) {
       if (!aiRequestGateRef.current.isCurrent(reqId)) return;
       const errStr = String(err);
-      let userFriendlyError = t("ai.errorUnexpected");
-      if (errStr.includes("timeout") || errStr.includes("timed out")) {
-        userFriendlyError = t("ai.errorTimeout");
-      } else if (errStr.includes("HTTP error: status 429")) {
-        userFriendlyError = t("ai.errorRateLimit");
-      } else if (/HTTP error: status 5\d\d/.test(errStr)) {
-        userFriendlyError = t("ai.errorServer");
-      } else if (errStr.includes("invalid batch schema")) {
-        userFriendlyError = t("ai.errorSchema");
-      } else if (errStr.includes("cancelled")) {
-        userFriendlyError = t("ai.errorCancelled");
-      } else {
-        // Provider-supplied detail (e.g. LM Studio's "Invalid model identifier")
-        // is the only actionable part of most failures, so keep enough of it.
-        userFriendlyError = t("ai.errorRequest", { message: errStr.substring(0, 300) });
-      }
+      const failure = describePartnerFailure(errStr);
+      const userFriendlyError = t(failure.key);
+      setAiFailure({ message: userFriendlyError, code: failure.code, manageUsage: failure.manageUsage });
       setAiError(userFriendlyError);
       setChatMessages((messages) => messages.flatMap((message) => {
         if (message.id !== `assistant-${reqId}`) return [message];
@@ -5090,17 +4989,13 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
         <section hidden={contextTab !== "partner"} id="context-panel-partner" className="partner-panel partner-panel-acp" role="tabpanel">
           <div className="section-heading aiP-header">
             <strong>{partnerTitle}</strong>
-            <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="draw" size={14} /></button>
-            <details className="acp-account-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
-              <summary aria-label={t("partner.settings")} title={t("partner.settings")}><Icon name="more" /></summary>
-              <div className="acp-account-popover"><button type="button" aria-pressed={partnerMagicSoundEnabled} onClick={() => setPartnerMagicSoundEnabled(!partnerMagicSoundEnabled)}>{t("partner.magicSound")}{partnerMagicSoundEnabled && <Icon name="check" size={12} />}</button></div>
-            </details>
+            <button type="button" className="icon-button secondary" aria-label={t("aiP.newChat")} title={t("aiP.newChat")} disabled={aiGenerating || externalBusy || choosingPartner} onClick={newPartnerConversation}><Icon name="plus" size={15} /></button>
           </div>
           {showPartnerChooser && appSettings && <><PartnerServiceChooser ai={appSettings.ai} connectionRevision={providerConnectionRevision} agents={connectedAgents} disabled={settingsBusy || externalBusy || aiGenerating}
             choose={service => void choosePartnerService(service)} chooseAgent={agent => choosePartnerAgent(agent, true)} setup={openPartnerSettings} />
             {aiError && <small role="alert" className="aiP-feedback">{aiError}</small>}</>}
           {ACP_AGENTS.map(agent => <ExternalPartnerPanel key={agent} agent={agent} active={!showPartnerChooser && partnerBackend === agent} onBusy={setExternalBusy}
-            onConnectionChange={reportAgentConnection} newSessionRequest={newAgentSession[agent] ?? 0} onNewConversation={newPartnerConversation} />)}
+            onConnectionChange={reportAgentConnection} newSessionRequest={newAgentSession[agent] ?? 0} menuExtra={partnerSoundSwitch} />)}
           {partnerBackend === "builtin" && (!showPartnerChooser || (!choosingPartner && (orphanPendingDrafts.length > 0 || inactiveDrafts.length > 0))) && <>
           <div className="partner-content-scroll">
             <>
@@ -5129,33 +5024,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                         <>
                           <span className="acp-avatar" aria-label={t("partner.rolePartner")}><Icon name="audio" size={18} /></span>
                           <div>
-                            {msg.streaming && !msg.content && !msg.activity?.entries.length ? (
-                              <div className="ai-magic-wait">
-                                <div className="ai-magic-wave" aria-hidden="true">
-                                  <span /><span /><span /><span /><span /><span /><span />
-                                </div>
-                                <div className="ai-magic-copy">
-                                  <strong role="status" aria-live="polite" aria-atomic="true">{t("partner.activityIdle")}</strong>
-                                  <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
-                                </div>
-                                {aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
-                                {aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                                <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
-                              </div>
-                            ) : (
-                              <>
-                                {msg.streaming && <div className="partner-progress">
-                                  <span className="partner-progress-dot" aria-hidden="true" />
-                                  <span>{t("partner.activityHeader")}</span>
-                                  <small aria-hidden="true">{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
-                                  <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
-                                </div>}
-                                {msg.streaming && aiProgressPlan.length > 0 && <LivePartnerPlan plan={aiProgressPlan} t={t} />}
-                                {msg.streaming && aiProgressSummary && <PartnerDecisionSummary summary={aiProgressSummary} t={t} />}
-                                {!msg.streaming && msg.plan?.length ? <LivePartnerPlan plan={msg.plan} t={t} /> : null}
-                                <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
-                              </>
-                            )}
+                            <PartnerResponse activity={msg.activity} text={msg.content} streaming={msg.streaming} />
                             {msg.draftId && (() => {
                               const draft = ui.drafts.find((item) => item.draft_id === msg.draftId);
                               if (!draft) return null;
@@ -5174,10 +5043,6 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                                 </button>
                               </div>
                             )}
-                            {(() => {
-                              const run = partnerRun(msg.planArtifacts);
-                              return run ? <PartnerRunSummary run={run} history={ui.project?.history ?? []} onUndo={!ui.busy && !aiGenerating && !externalBusy && ui.project?.can_undo ? undoPartnerChanges : undefined} /> : null;
-                            })()}
                           </div>
                         </>
                       )}
@@ -5219,8 +5084,8 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
 
               {aiError && (
                 <div className="ai-error-container" role="alert">
-                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError.includes("subscription_sharing_usage_limit_exceeded") ? t("chatgptPlan.limit") : aiError}</span>
-                  {aiError.includes("subscription_sharing_usage_limit_exceeded") && <button type="button" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button>}
+                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}{aiFailure?.message === aiError && aiFailure.code && <small className="ai-error-code">{aiFailure.code}</small>}</span>
+                  {aiFailure?.message === aiError && aiFailure.manageUsage && <button type="button" onClick={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{t("chatgptPlan.manage")}</button>}
                   <button className="secondary icon-button ai-retry-button" aria-label={t("partner.btnRetry")} title={t("partner.btnRetry")} onClick={() => void submitAiPrompt(lastPrompt, true)}><Icon name="refresh" /></button>
                 </div>
               )}
@@ -5240,14 +5105,14 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                 value={aiPrompt}
                 placeholder={t("aiDock.label")}
                 autoResize
-                canEnter={!aiGenerating && !settingsBusy && Boolean(appSettings?.ai?.model)}
+                canEnter={canSendAiPrompt}
                 textareaRef={element => { aiPromptRef.current = element; }}
                 onChange={setAiPrompt}
                 onSubmit={() => void submitAiPrompt()}
               >
                 <div className="acp-composer-toolbar">
                   <PartnerModelPicker ai={appSettings?.ai} disabled={aiGenerating || settingsBusy || !appSettings}
-                    onSave={savePartnerModel} onNew={newPartnerConversation} onUsage={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))} />
+                    onSave={savePartnerModel} onUsage={() => void manageChatgptUsage().catch(() => setAiError(t("chatgptPlan.error")))}>{partnerSoundSwitch}</PartnerModelPicker>
                   {aiGenerating ? (
                     <button
                       className="acp-send ai-send-button"
@@ -5264,7 +5129,7 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                       type="submit"
                       aria-label={t("partner.send")}
                       title={t("partner.send")}
-                      disabled={ui.busy || settingsBusy || aiGenerating || !aiPrompt.trim() || !appSettings?.ai?.provider || !appSettings.ai.model}
+                      disabled={!canSendAiPrompt}
                     >
                       <Icon name="send" />
                     </button>

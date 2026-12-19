@@ -62,7 +62,6 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
 - Windows NSISのper-user受け入れでは、HKCUのuninstall登録値が示す
   `%LOCALAPPDATA%\Programs\Float DAW` の4exeから制作・保存・再起動を確認した。
   実際の配置先は[同梱ガイド](../installed_agent_guide.md)の手順で登録値から取得する。
-  条件と数値は[配布物検証報告](../reports/2026-10-04-macos-plugins-and-installed-headless.md)を参照する。
 
 ## バックエンドと音声
 

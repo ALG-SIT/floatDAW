@@ -234,6 +234,9 @@ fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
                 settings.plugins.disabled.clone(),
             )?
         };
+        service
+            .set_export_manifest_dir(options.config_dir.join("exports"))
+            .map_err(std::io::Error::other)?;
         // Admission must succeed before maintenance can modify project storage.
         if sweep_current {
             let _ = session_guard

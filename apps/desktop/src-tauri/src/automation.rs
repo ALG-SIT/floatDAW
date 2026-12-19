@@ -1486,8 +1486,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let boundary = Arc::clone(&ctx.ai_provider);
             let registry = ctx.ai_registry.clone();
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
-            let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
-            let provider_endpoint = endpoint.clone().unwrap_or_default();
             let config_dir = ctx.config_dir.clone();
             let event_sink = ctx.progress_sink();
             let log = crate::conversation_log::ConversationLog::chat(
@@ -1510,40 +1508,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 };
                 // AI requests have no time limit; `timeout_seconds` is accepted and ignored.
                 let _ = timeout_seconds;
-                let deadline =
-                    tokio::time::Instant::now() + crate::ai_provider::NO_AI_TIME_LIMIT;
-                registry.with_current_request(&request_id, generation, || {
-                    event_sink.emit_event(
-                        "float://ai-progress",
-                        json!({"request_id": request_id, "stage":"routing"}),
-                    );
-                });
-                let route_timeout = crate::commands::remaining_ai_timeout(deadline)?;
-                let route = tokio::select! {
-                    route = crate::jev_router::route_prompt(
-                        &messages,
-                        facade.query_state().is_ok(),
-                        scope_track_id.is_some(),
-                        scope_clip_id.is_some(),
-                        &*boundary,
-                        &provider,
-                        &provider_endpoint,
-                        &model,
-                        provider_secret.as_ref(),
-                        route_timeout,
-                    ) => route,
-                    _ = cancellation_token.cancelled() => {
-                        return Err("AI request was cancelled by user".to_owned());
-                    }
-                };
                 let callback_cancellation_token = cancellation_token.clone();
-                let on_text_delta = automation_text_delta_callback(
-                    event_sink.clone(),
-                    request_id.clone(),
-                    registry.clone(),
-                    generation,
-                    callback_cancellation_token.clone(),
-                );
                 let on_progress = automation_ai_progress_callback(
                     event_sink,
                     request_id.clone(),
@@ -1560,9 +1525,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     endpoint,
                     model,
                     messages,
-                    route,
-                    Some(on_text_delta),
-                    deadline,
                     scope_track_id,
                     scope_clip_id,
                     Some(on_progress),
@@ -1672,32 +1634,12 @@ fn automation_ai_progress_callback(
     })
 }
 
-fn automation_text_delta_callback(
-    sink: FanOutSink<EventBroadcaster>,
-    request_id: String,
-    registry: crate::ai_provider::AiRequestRegistry,
-    generation: u64,
-    cancellation_token: tokio_util::sync::CancellationToken,
-) -> crate::ai_provider::TextDeltaCallback {
-    Arc::new(move |delta| {
-        if cancellation_token.is_cancelled() {
-            return;
-        }
-        registry.with_current_request(&request_id, generation, || {
-            sink.emit_event(
-                "float://ai-text-delta",
-                json!({"request_id": request_id, "delta": delta}),
-            );
-        });
-    })
-}
-
 #[cfg(test)]
 mod ai_progress_tests {
     use super::*;
 
     #[test]
-    fn headless_ai_callbacks_emit_the_native_progress_and_text_payloads() {
+    fn headless_ai_callback_emits_the_native_progress_payload() {
         let broadcaster = EventBroadcaster::default();
         let events = broadcaster.subscribe();
         let sink = FanOutSink::new(broadcaster, None);
@@ -1725,19 +1667,6 @@ mod ai_progress_tests {
         assert_eq!(event.payload["stage"], "partner_plan_updated");
         assert_eq!(event.payload["plan"][0]["text"], "Mix kick and bass");
         assert_eq!(event.payload["summary"], "Measure low frequencies first.");
-
-        let text = automation_text_delta_callback(
-            sink,
-            "request-1".into(),
-            registry,
-            generation,
-            tokio_util::sync::CancellationToken::new(),
-        );
-        text("A streamed answer".into());
-        let event = events.recv().unwrap();
-        assert_eq!(event.event, "float://ai-text-delta");
-        assert_eq!(event.payload["request_id"], "request-1");
-        assert_eq!(event.payload["delta"], "A streamed answer");
     }
 
     #[test]
@@ -1758,13 +1687,6 @@ mod ai_progress_tests {
             old_generation,
             old_token.clone(),
         );
-        let old_text = automation_text_delta_callback(
-            sink.clone(),
-            "reused-id".into(),
-            registry.clone(),
-            old_generation,
-            old_token,
-        );
 
         let (new_generation, new_token) = registry.register("reused-id".into());
         assert!(old_token_observer.is_cancelled());
@@ -1774,7 +1696,6 @@ mod ai_progress_tests {
             summary: None,
             detail: None,
         });
-        old_text("stale text".into());
         assert!(events.try_recv().is_err());
 
         let new_progress = automation_ai_progress_callback(

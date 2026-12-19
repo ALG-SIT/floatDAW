@@ -54,12 +54,6 @@
   color: var(--text-primary);
 }
 
-.startup-hub-lead {
-  margin: 0;
-  font-size: var(--font-body);
-  color: var(--text-secondary);
-}
-
 /* Quick Action Cards on Home */
 .startup-hub-action-cards {
   display: flex;

@@ -67,12 +67,12 @@
 .acp-plan ol { margin: 6px 0 0; padding-left: 20px; color: var(--text-secondary); }
 .acp-composer:focus-within { border-color: var(--draft-accent); }
 .acp-composer textarea { width: 100%; min-height: 44px; max-height: 132px; resize: none; box-sizing: border-box; border: 0; outline: none; background: transparent; color: var(--text-primary); font: inherit; line-height: 1.5; padding: 2px; }
-.acp-composer-toolbar { position: relative; display: grid; grid-template-columns: 28px minmax(0, 1fr) 36px; gap: 8px; align-items: center; margin-top: 8px; min-width: 0; }
+.acp-composer-toolbar { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 8px; align-items: center; margin-top: 8px; min-width: 0; }
 .acp-model { display: grid; grid-template-columns: 72px minmax(0, 1fr); min-width: 0; align-items: center; gap: 6px; font-size: var(--font-sm); }
 .acp-model > span { color: var(--text-secondary); flex-shrink: 0; }
 .acp-model select { min-width: 0; width: 100%; padding: 0 20px 0 6px; border-radius: var(--radius-sm); border: 1px solid var(--line); color: var(--text-primary); background-color: var(--surface-1); font-size: var(--font-md); }
 .acp-model-unavailable { font-size: var(--font-xs); color: var(--text-secondary); }
-.acp-send { display: grid; grid-column: 3; grid-row: 1; justify-self: end; place-items: center; flex-shrink: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 50%; color: var(--surface-1); background: var(--draft-accent); }
+.acp-send { display: grid; grid-column: 2; grid-row: 1; justify-self: end; place-items: center; flex-shrink: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; border: 0; border-radius: 50%; color: var(--surface-1); background: var(--draft-accent); }
 .acp-send:hover:not(:disabled) { background: var(--draft-accent); filter: brightness(1.08); }
 .acp-send:disabled { opacity: .4; }
 .acp-send .ui-icon { width: 18px; height: 18px; }
@@ -148,7 +148,7 @@
 
 .acp-composer-toolbar > .acp-model { grid-template-columns: minmax(0, 1fr); }
 .acp-composer-toolbar > .acp-model > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.acp-config-menu { position: static; grid-column: 2; grid-row: 1; }
+.acp-config-menu { position: static; grid-column: 1; grid-row: 1; }
 .acp-config-menu > summary { display: flex; width: fit-content; min-width: 0; cursor: pointer; list-style: none; border-radius: var(--radius-sm); color: var(--text-secondary); }
 .acp-config-menu > summary::-webkit-details-marker { display: none; }
 .acp-config-menu > summary:hover { background: var(--surface-2); }

@@ -1,26 +1,18 @@
-//! Tool sets of the Partner loop (ADR-0110 "ツールの構成").
-//!
-//! Harness tools (finish, ask_user, plan, search, observations, measurement)
-//! are handled by the loop itself. Every other tool is a shared operation
-//! from the common Agent API, exposed natively with its own schema.
+//! Partner's local tools and search over the complete shared catalog.
 
 use crate::ai_tools::ToolSpec;
 use serde_json::{Value, json};
 
-/// Tools implemented by the loop.
-pub(crate) const HARNESS_TOOLS: &[&str] = &[
-    "finish",
-    "ask_user",
-    "update_plan",
-    "find_tools",
-    "read_skill",
-    "read_observation",
-    "measure_mix",
-    "edit_commands",
-];
-
 /// Shared music operations visible from the start of every run.
 pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
+    "undo",
+    "redo",
+    "execute_commands",
+    "propose_commands",
+    "get_command_schema",
+    "adopt_draft",
+    "get_import_status",
+    "get_agent_tool_schema",
     "project_summary",
     "inspect_track",
     "read_notes",
@@ -44,8 +36,6 @@ pub(crate) const INITIAL_SHARED_TOOLS: &[&str] = &[
     "load_plugin_sound",
 ];
 
-/// Music operations that change the project. In Draft mode the loop compiles
-/// them against the Draft project instead of committing.
 pub(crate) const MUSIC_EDIT_TOOLS: &[&str] = &[
     "create_midi_part",
     "write_notes",
@@ -55,122 +45,12 @@ pub(crate) const MUSIC_EDIT_TOOLS: &[&str] = &[
     "set_effect_params",
 ];
 
-/// Music operations that only read project state.
-pub(crate) const MUSIC_READ_TOOLS: &[&str] = &[
-    "project_summary",
-    "inspect_track",
-    "read_notes",
-    "list_sounds",
-];
-
-/// Shared operations the Partner never sees.
-///
-/// - Superseded by harness tools, which keep the loop's bookkeeping.
-/// - Approval and history moves: a destructive change needs the user's own
-///   approval of the exact content, so the model may neither obtain nor
-///   consume a confirmation receipt, nor adopt a Draft or move history.
-const HIDDEN_SHARED_TOOLS: &[&str] = &[
-    "get_agent_tools",
-    "list_production_skills",
-    "read_production_skill",
-    "create_production_session",
-    "propose_commands",
-    "execute_commands",
-    "request_draft_confirmation",
-    "confirm_draft",
-    "request_history_confirmation",
-    "confirm_history",
-    "adopt_draft",
-    "reject_draft",
-    "undo",
-    "redo",
-];
-
-/// Shared operations that use app-level catalogs, schemas, or configured sound
-/// libraries without reading or changing the current project, so they are
-/// equally safe in Draft mode.
-const DRAFT_SAFE_OPERATIONS: &[&str] = &[
-    "get_command_schema",
-    "get_agent_tool_schema",
-    "get_capabilities",
-    "get_factory_instrument_catalog",
-    "get_plugin_catalog",
-    "get_plugin_scan_status",
-    "search_plugin_sounds",
-    "get_plugin_sound",
-    "get_plugin_sound_capture_status",
-    // Refreshes only the derived, app-owned loop index; it never edits project
-    // state or the user's source audio files.
-    "refresh_loop_library_index",
-    "reanalyze_loop_library",
-    // Searches and inspects the configured library without changing the
-    // current project or its source files.
-    "search_loop_library",
-    "get_loop_library_index_status",
-    "inspect_loop_library_item",
-];
-
-/// Prefixes of shared operations that never change the project or files.
-const READ_ONLY_PREFIXES: &[&str] = &[
-    "get_",
-    "list_",
-    "read_",
-    "analyze_",
-    "render_",
-    "compare_",
-    "explain_",
-    "query_",
-    "semantic_",
-    "estimate_",
-    "select_",
-    "recording_inputs",
-    "output_devices",
-];
-
-/// Whether a shared operation may run while the run builds a Draft. Reads of
-/// project state are excluded: they would see the committed project, not the
-/// Draft. The music read tools and measure_mix read the Draft instead.
-pub(crate) fn allowed_in_draft_mode(method: &str) -> bool {
-    MUSIC_EDIT_TOOLS.contains(&method)
-        || MUSIC_READ_TOOLS.contains(&method)
-        || DRAFT_SAFE_OPERATIONS.contains(&method)
-}
-
-/// Whether a shared operation avoids project edits and user-source-file changes.
-pub(crate) fn is_read_only(method: &str) -> bool {
-    MUSIC_READ_TOOLS.contains(&method)
-        || DRAFT_SAFE_OPERATIONS.contains(&method)
-        || READ_ONLY_PREFIXES
-            .iter()
-            .any(|prefix| method.starts_with(prefix))
-}
-
 /// Specifications of the harness tools available in this run.
 pub(crate) fn harness_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec(
-            "finish",
-            "End the request. Call it when the work is done or cannot continue. The harness verifies edits before reporting, so describe what you did and anything you could not do.",
-            json!({"type":"object","properties":{
-                "message":{"type":"string","description":"Final reply to the user, in the user's language."},
-                "sample_decision":{"type":"object","description":"Required only when the route requires registered-sample consideration. Cite actual search/inspection evidence; never invent an ID or a reason without considering candidates.","properties":{
-                    "choice":{"type":"string","enum":["adopted","not_adopted","empty","unavailable"]},
-                    "candidate_id":{"type":"string"},
-                    "reason":{"type":"string"}
-                },"required":["choice","reason"]},
-                "outcome":{"type":"string","enum":["complete","no_change"],"description":"Use no_change only when the harness-verified conditional project-state guard is true. The harness supplies the explanation."}
-            },"required":["message"]}),
-        ),
-        spec(
-            "ask_user",
-            "Stop and ask the user one question when information that blocks the work is missing. Do not use it for confirmations the user already gave.",
-            json!({"type":"object","properties":{
-                "question":{"type":"string","description":"One concise question in the user's language."}
-            },"required":["question"]}),
-        ),
-        spec(
             "update_plan",
-            "Record a concise 1-12 step plan in the user's language and the status of each step. Include an optional short user-facing summary in the user's language explaining the musical decision or next action; never include private reasoning or hidden thoughts. The plan is shown back to you every turn.",
+            "Record a concise 1-12 step plan in the user's language and the status of each step. Include an optional short user-facing summary in the user's language explaining the musical decision or next action; never include private reasoning or hidden thoughts.",
             json!({"type":"object","properties":{
                 "summary":{"type":"string","minLength":1,"maxLength":300,"description":"Optional public-facing decision/action summary in the user's language. Never private reasoning."},
                 "steps":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{
@@ -218,7 +98,7 @@ pub(crate) fn harness_tool_specs() -> Vec<ToolSpec> {
 pub(crate) fn edit_commands_spec() -> ToolSpec {
     spec(
         "edit_commands",
-        "Apply raw Core Commands for edits the music tools do not cover. Fetch each kind's exact payload with get_command_schema first. All commands apply together or not at all.",
+        "Apply raw Core Commands for edits the music tools do not cover. get_command_schema describes the payloads. All commands apply together or not at all.",
         json!({"type":"object","properties":{
             "label":{"type":"string","description":"Short description of the change."},
             "commands":{"type":"array","items":{"type":"object","properties":{
@@ -241,14 +121,15 @@ fn spec(name: &str, description: &str, parameters: Value) -> ToolSpec {
 pub(crate) fn shared_tool_spec(tool: &float_tools::AgentToolDescription) -> ToolSpec {
     ToolSpec {
         name: tool.method.clone(),
-        description: tool.description.clone(),
+        description: match tool.method.as_str() {
+            "adopt_draft" => {
+                "Commit a validated candidate at its base revision, including irreversible edits."
+                    .into()
+            }
+            _ => tool.description.clone(),
+        },
         parameters: tool.parameters.clone(),
     }
-}
-
-/// Whether the Partner may see this shared operation at all.
-pub(crate) fn visible_shared_tool(method: &str) -> bool {
-    !HIDDEN_SHARED_TOOLS.contains(&method) && !HARNESS_TOOLS.contains(&method)
 }
 
 /// Translates common Japanese production terms into English search keywords so
@@ -301,10 +182,7 @@ pub(crate) fn search_tools<'a>(
     }
     // An exact operation request must not be crowded out by schema readers or
     // unrelated operations sharing words such as "track" and "load".
-    if let Some(tool) = catalog
-        .iter()
-        .find(|tool| tool.method == query.trim() && visible_shared_tool(&tool.method))
-    {
+    if let Some(tool) = catalog.iter().find(|tool| tool.method == query.trim()) {
         return vec![tool];
     }
     let normalized_query = query.to_lowercase();
@@ -337,7 +215,6 @@ pub(crate) fn search_tools<'a>(
     }
     let mut scored = catalog
         .iter()
-        .filter(|tool| visible_shared_tool(&tool.method))
         .filter_map(|tool| {
             let name = tool.method.to_lowercase();
             let description = tool.description.to_lowercase();
@@ -397,11 +274,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!names.iter().any(|name| name == "remember_preference"));
         assert!(!INITIAL_SHARED_TOOLS.contains(&"remember_preference"));
-        assert!(names.iter().any(|name| name == "finish"));
     }
 
     #[test]
-    fn search_prefers_name_matches_and_hides_internal_operations() {
+    fn search_prefers_name_matches_without_hiding_commands() {
         let catalog = vec![
             tool("set_tempo_map", "Change tempo"),
             tool("start_recording", "Record audio or MIDI from an input"),
@@ -412,7 +288,7 @@ mod tests {
             .into_iter()
             .map(|tool| tool.method.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(found, ["set_tempo_map"]);
+        assert_eq!(found, ["set_tempo_map", "execute_commands"]);
         assert_eq!(
             search_tools("recordings", &catalog, 5)[0].method,
             "start_recording"
@@ -429,58 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn draft_mode_allows_reads_and_music_edits_only() {
-        assert!(allowed_in_draft_mode("write_notes"));
-        assert!(allowed_in_draft_mode("get_command_schema"));
-        assert!(
-            !allowed_in_draft_mode("get_track_detail"),
-            "would read the committed project"
-        );
-        assert!(!allowed_in_draft_mode("compare_preview"));
-        assert!(!allowed_in_draft_mode("start_recording"));
-        assert!(!allowed_in_draft_mode("export_audio"));
-        assert!(!allowed_in_draft_mode("export_midi"));
-        assert!(!is_read_only("export_midi"));
-        assert!(visible_shared_tool("export_midi"));
-        assert!(!allowed_in_draft_mode("load_factory_instrument"));
-        assert!(allowed_in_draft_mode("search_plugin_sounds"));
-        assert!(allowed_in_draft_mode("get_plugin_sound"));
-        assert!(allowed_in_draft_mode("get_plugin_sound_capture_status"));
-        assert!(allowed_in_draft_mode("refresh_loop_library_index"));
-        assert!(allowed_in_draft_mode("search_loop_library"));
-        assert!(allowed_in_draft_mode("get_loop_library_index_status"));
-        assert!(allowed_in_draft_mode("inspect_loop_library_item"));
-        assert!(!allowed_in_draft_mode("index_plugin_sounds"));
-        assert!(!allowed_in_draft_mode("load_plugin_sound"));
-    }
-
-    #[test]
-    fn approval_and_history_moves_are_never_visible_to_the_model() {
-        for method in [
-            "confirm_history",
-            "confirm_draft",
-            "request_draft_confirmation",
-            "adopt_draft",
-            "reject_draft",
-            "undo",
-        ] {
-            assert!(!visible_shared_tool(method), "{method}");
-        }
-        assert!(is_read_only("get_track_detail"));
-        assert!(is_read_only("search_plugin_sounds"));
-        assert!(is_read_only("get_plugin_sound"));
-        assert!(is_read_only("get_plugin_sound_capture_status"));
-        assert!(is_read_only("refresh_loop_library_index"));
-        assert!(is_read_only("search_loop_library"));
-        assert!(is_read_only("get_loop_library_index_status"));
-        assert!(is_read_only("inspect_loop_library_item"));
-        assert!(!is_read_only("load_plugin_sound"));
-        assert!(!is_read_only("index_plugin_sounds"));
-        assert!(!allowed_in_draft_mode("index_plugin_sounds"));
-        assert!(!is_read_only("import_media_new_track"));
-    }
-
-    #[test]
     fn captured_sound_operations_are_shared_from_the_start() {
         for method in [
             "search_plugin_sounds",
@@ -489,17 +313,13 @@ mod tests {
             "load_plugin_sound",
         ] {
             assert!(INITIAL_SHARED_TOOLS.contains(&method), "{method}");
-            assert!(visible_shared_tool(method), "{method}");
         }
     }
 
     #[test]
-    fn loop_index_refresh_is_shared_and_uses_the_safe_cache_permission() {
+    fn loop_index_refresh_is_shared() {
         let method = "refresh_loop_library_index";
         assert!(INITIAL_SHARED_TOOLS.contains(&method));
-        assert!(visible_shared_tool(method));
-        assert!(is_read_only(method));
-        assert!(allowed_in_draft_mode(method));
     }
 
     #[test]

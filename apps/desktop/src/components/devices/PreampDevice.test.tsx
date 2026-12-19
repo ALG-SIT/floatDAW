@@ -76,7 +76,6 @@ describe("dedicated preamp on the production editor path", () => {
     await act(async () => { radios[0].click(); await vi.advanceTimersByTimeAsync(40); });
     expect(calls("set_plugin_editor_parameter")).toEqual([{ instanceId: "preamp", paramId: "mode", value: 0, baseRevision: 1 }]);
     expect(state.parameters.find(p => p.id === "drive_db")?.value).toBe(9);
-    expect(host.textContent).toContain("Drive is preserved; only applied in Analog mode.");
   });
   it.each(["input_gain_db", "drive_db", "output_gain_db"])("previews %s and commits exactly once on key release", async id => {
     await render();

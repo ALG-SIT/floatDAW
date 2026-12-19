@@ -47,7 +47,7 @@ for (const theme of ["light", "dark"] as const) test(`checks ACP usage and stage
   await openAgentSetup(page, "Codex");
   const panel = page.locator(".acp-panel:visible");
   await panel.getByRole("button", { name: "Connect Codex" }).click();
-  await expect(panel.locator("[data-connected=true]")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Connect Codex" })).toHaveCount(0);
   await runNativeMenuCommand(page, "view.settings");
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await dialog.getByRole("tab", { name: "AI Partner", exact: true }).click();

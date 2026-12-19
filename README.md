@@ -10,7 +10,7 @@
   <a href="https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml"><img src="https://github.com/ALG-SIT/floatDAW/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/ALG-SIT/floatDAW/releases/latest"><img src="https://img.shields.io/github/v/release/ALG-SIT/floatDAW?style=flat&color=8f513d" alt="最新リリース"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-62666b?style=flat" alt="macOS | Windows">
-  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat" alt="License: MIT OR Apache-2.0">
+  <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat" alt="License: Apache-2.0">
   <img src="https://img.shields.io/badge/plugins-VST3%20%7C%20AU%20%7C%20CLAP-62666b?style=flat" alt="VST3 | AU | CLAP">
 </p>
 
@@ -170,3 +170,7 @@ flowchart LR
 ```
 
 [文書一覧](docs/README.md)から、現在の設計、操作ガイド、設計判断（ADR）、検証資料を参照できる。共同開発の境界と品質ゲートは[AGENTS.md](AGENTS.md)に定めている。
+
+## ライセンス
+
+コードとデモ曲は[Apache-2.0](LICENSE)で配布する。同梱のドラム・楽器サンプルはCC0の素材から作った（[同梱の音素材](apps/desktop/src-tauri/factory/README.md)）。第三者のライセンス表記は[`apps/desktop/public/third-party-notices/`](apps/desktop/public/third-party-notices)と、アプリに同梱する`third-party`の文書にある。貢献の方法は[CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の報告は[SECURITY.md](SECURITY.md)に書いている。

@@ -98,7 +98,6 @@ const AWAY_PX = 10;
 /** Project chord track and key strip, aligned with the arrangement timeline. */
 export function ChordLane(props: ChordLaneProps) {
   const { harmony, startTick, endTick, width, tickToX, xToTick, snapTick, barStartAt, barLengthAt, busy = false, t } = props;
-  const { isAdvanced } = useI18n();
   const laneRef = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -350,7 +349,6 @@ export function ChordLane(props: ChordLaneProps) {
         style={{ height: CHORD_LANE_HEIGHT - KEY_ROW_HEIGHT }}
         onDoubleClick={event => !busy && openNewChord(event.clientX, event.clientY, Math.max(0, xToTick(localX(event.clientX))))}
       >
-        {chords.length === 0 && !isAdvanced && <span className="chord-lane-hint">{t("chords.emptyHint")}</span>}
         {blocks}
       </div>
       {drag?.away && drag.dropTrack?.kind === "midi" && createPortal(

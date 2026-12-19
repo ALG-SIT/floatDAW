@@ -1529,7 +1529,7 @@ describe("Piano roll UX helpers", () => {
     expect(snap.querySelector('option[value="off"]')).not.toBeNull();
     expect(host.querySelector('button[aria-label="Snap"]')).toBeNull();
     expect(host.querySelector('.piano-roll-workspace')?.getAttribute('title')).toContain('Alt + wheel');
-    expect(host.querySelector(".piano-empty-hint")).not.toBeNull();
+    expect(host.querySelector(".piano-empty-hint")).toBeNull();
     // The opened viewport centers on C4 and renders only its visible keyboard rows.
     const labels = [...host.querySelectorAll(".keyboard-key .key-label")].map((n) => n.textContent);
     expect(labels).toContain("C4");

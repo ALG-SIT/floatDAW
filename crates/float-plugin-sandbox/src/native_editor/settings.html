@@ -46,13 +46,12 @@ form button[type=submit] { color:var(--accent) }
 </header>
 <section id="panel" hidden>
   <div id="list">
-    <small id="notice"></small>
     <button id="saveAs"></button><button id="setDefault"></button><button id="recall"></button>
     <div id="choices"></div>
     <div><button id="back"></button><button id="more"></button></div>
   </div>
   <form hidden><label><span id="label"></span><input required maxlength="48" autocomplete="off" id="sound"></label>
-    <small id="partner"></small><small id="warning"></small>
+    <small id="partner"></small>
     <div><button type="button" id="cancel"></button><button type="submit" id="save"></button></div>
   </form>
 </section>
@@ -132,7 +131,6 @@ window.projectSettings = (projection, reset) => {
   el('save').textContent = text('保存','Save');
   el('cancel').textContent = text('キャンセル','Cancel');
   el('partner').textContent = text('パートナーの音色候補に含める','Included in Partner suggestions');
-  el('warning').textContent = el('notice').textContent = text('音色の保存・読み込み時にプロジェクトも保存します。','Saving or loading a sound also saves the project.');
   el('alert').textContent = text('設定を扱えません。名前を確認し、再生を止めて再試行してください。','Could not apply settings. Check the name and retry with playback stopped.');
   el('alert').hidden = !state.error;
   el('back').textContent = text('‹ 前のページ','‹ Previous page');

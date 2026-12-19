@@ -362,7 +362,7 @@ describe("LoopLibrary", () => {
     expect(container.querySelectorAll(".loop-entry")).toHaveLength(50);
     expect(container.textContent).toContain("Loop 1");
     expect(container.textContent).not.toContain("Loop 51");
-    expect(container.textContent).toContain("Showing 50 of 65. Scroll to load more.");
+    expect(container.textContent).toContain("50 / 65");
     expect((container.querySelector(".loop-library") as HTMLDivElement).scrollTop).toBe(0);
   });
 

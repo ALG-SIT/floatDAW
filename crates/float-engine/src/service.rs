@@ -576,10 +576,35 @@ fn render_audit_provenance(snapshot: &crate::RenderAuditSnapshot) -> serde_json:
     })
 }
 
-fn export_manifest_path(output: &Path, job_id: &str) -> PathBuf {
+const EXPORT_MANIFEST_SUFFIX: &str = ".float-export.json";
+const MAX_EXPORT_MANIFEST_RECORDS: usize = 200;
+const DEFAULT_EXPORT_MANIFEST_DIR_NAME: &str = "float-daw-exports";
+
+fn default_export_manifest_dir() -> PathBuf {
+    std::env::temp_dir().join(DEFAULT_EXPORT_MANIFEST_DIR_NAME)
+}
+
+fn export_manifest_path(manifest_dir: &Path, job_id: &str) -> PathBuf {
+    manifest_dir.join(format!("{job_id}{EXPORT_MANIFEST_SUFFIX}"))
+}
+
+/// Where builds before 0.5.0 wrote the manifest: beside the audio, named after it.
+fn legacy_export_manifest_path(output: &Path, job_id: &str) -> PathBuf {
     let mut name = output.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{job_id}.float-export.json"));
+    name.push(format!(".{job_id}{EXPORT_MANIFEST_SUFFIX}"));
     output.with_file_name(name)
+}
+
+fn prepare_export_manifest_dir(dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let canonical = std::fs::canonicalize(dir)?;
+    if !std::fs::metadata(&canonical)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export manifest directory is not a directory",
+        ));
+    }
+    Ok(canonical)
 }
 
 fn ensure_manifest_destination_available(path: &Path) -> std::io::Result<()> {
@@ -653,6 +678,9 @@ fn persist_export_manifest(
         return Err(error);
     }
     let _ = std::fs::remove_file(&temp);
+    if let Some(parent) = sidecar.parent() {
+        let _ = prune_old_export_manifests(parent, sidecar, MAX_EXPORT_MANIFEST_RECORDS);
+    }
     Ok(sidecar.to_path_buf())
 }
 
@@ -675,6 +703,61 @@ fn serialize_bounded_export_manifest(
         ));
     }
     Ok(bytes)
+}
+
+fn prune_old_export_manifests(
+    manifest_dir: &Path,
+    keep: &Path,
+    max_records: usize,
+) -> std::io::Result<usize> {
+    let mut others: Vec<(SystemTime, std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut keep_present = false;
+    for entry in std::fs::read_dir(manifest_dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let file_name = entry.file_name();
+        if !file_name
+            .to_string_lossy()
+            .ends_with(EXPORT_MANIFEST_SUFFIX)
+        {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path == keep {
+            keep_present = true;
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        others.push((modified, file_name, path));
+    }
+    let allowed_others = if keep_present {
+        max_records.saturating_sub(1)
+    } else {
+        max_records
+    };
+    if others.len() <= allowed_others {
+        return Ok(0);
+    }
+    others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let remove_count = others.len() - allowed_others;
+    let mut removed = 0;
+    for (_, _, path) in others.into_iter().take(remove_count) {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn validate_export_file_count(count: usize) -> Result<(), EngineServiceError> {
@@ -713,6 +796,9 @@ pub fn recover_export_artifact(
         serde_json::from_slice(&bytes).map_err(|_| ExportArtifactRecoveryError::InvalidManifest)?;
     let job_uuid = uuid::Uuid::parse_str(&artifact.job_id)
         .map_err(|_| ExportArtifactRecoveryError::InvalidManifest)?;
+    let Some(manifest_dir) = manifest_path.parent() else {
+        return Err(ExportArtifactRecoveryError::InvalidManifest);
+    };
     if artifact.schema_version != 1
         || !artifact.durable
         || artifact.project_id != expected_project_id
@@ -732,7 +818,9 @@ pub fn recover_export_artifact(
                 .rendered_end_sample
                 .saturating_sub(artifact.selected_end_sample)
         || artifact.manifest_path.as_deref() != Some(manifest_path.as_path())
-        || export_manifest_path(&artifact.output_path, &job_uuid.to_string()) != manifest_path
+        || (export_manifest_path(manifest_dir, &job_uuid.to_string()) != manifest_path
+            && legacy_export_manifest_path(&artifact.output_path, &job_uuid.to_string())
+                != manifest_path)
     {
         return Err(ExportArtifactRecoveryError::InvalidManifest);
     }
@@ -2037,6 +2125,7 @@ pub struct EngineService {
     callback_timing: crate::CallbackTimingSummary,
     export_active: Arc<AtomicBool>,
     export_cancel: Arc<AtomicBool>,
+    export_manifest_dir: Option<PathBuf>,
     offline_graph: Arc<Mutex<Option<OfflineGraphCache>>>,
     bulk_analysis_active: Arc<AtomicBool>,
     /// Only populated while an async capture is pending; monotonically records
@@ -2861,6 +2950,7 @@ impl EngineService {
             callback_timing: crate::CallbackTimingSummary::default(),
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
+            export_manifest_dir: None,
             offline_graph: Arc::new(Mutex::new(None)),
             bulk_analysis_active: Arc::new(AtomicBool::new(false)),
             capture_touched_instances: None,
@@ -3083,6 +3173,7 @@ impl EngineService {
             callback_timing: crate::CallbackTimingSummary::default(),
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
+            export_manifest_dir: None,
             offline_graph: Arc::new(Mutex::new(None)),
             bulk_analysis_active: Arc::new(AtomicBool::new(false)),
             capture_touched_instances: None,
@@ -3095,6 +3186,14 @@ impl EngineService {
             #[cfg(test)]
             capture_test_current: None,
         })
+    }
+
+    /// Sets the directory where durable export manifests are written.
+    ///
+    /// When unset, manifests are stored in a Float directory under the OS
+    /// temporary directory rather than beside exported audio files.
+    pub fn set_export_manifest_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.export_manifest_dir = Some(dir.into());
     }
 
     /// v3 §8.1 Phase 1: appends every committed transaction to `history.jsonl`.
@@ -5080,7 +5179,13 @@ impl EngineService {
         let history_log_dir = self.history_log_dir.clone();
         let revision = self.bus.revision();
         let job_id = uuid::Uuid::new_v4().to_string();
-        let manifest_path = export_manifest_path(&config.output_path, &job_id);
+        let manifest_dir = prepare_export_manifest_dir(
+            self.export_manifest_dir
+                .as_deref()
+                .unwrap_or(&default_export_manifest_dir()),
+        )
+        .map_err(EngineServiceError::ExportPublication)?;
+        let manifest_path = export_manifest_path(&manifest_dir, &job_id);
         ensure_manifest_destination_available(&manifest_path)
             .map_err(EngineServiceError::ExportPublication)?;
         let initial_artifact = ExportArtifactProvenance {
@@ -6886,8 +6991,9 @@ mod export_artifact_provenance_tests {
             manifest_path: None,
             durable: false,
         };
+        let manifest_dir = prepare_export_manifest_dir(&dir.path().join("exports")).unwrap();
         let manifest = persist_export_manifest(
-            &export_manifest_path(&output, &provenance.job_id),
+            &export_manifest_path(&manifest_dir, &provenance.job_id),
             &provenance,
         )
         .unwrap();
@@ -6898,6 +7004,7 @@ mod export_artifact_provenance_tests {
         assert_eq!(loaded.files[0].blake3, provenance.files[0].blake3);
         assert!(loaded.durable);
         assert_eq!(loaded.manifest_path.as_deref(), Some(manifest.as_path()));
+        assert_eq!(manifest.parent(), Some(manifest_dir.as_path()));
     }
 
     #[test]
@@ -6926,7 +7033,8 @@ mod export_artifact_provenance_tests {
         let output = dir.path().join("mix.wav");
         std::fs::write(&output, b"audio").unwrap();
         let job_id = uuid::Uuid::new_v4().to_string();
-        let sidecar = export_manifest_path(&output, &job_id);
+        let manifest_dir = prepare_export_manifest_dir(&dir.path().join("exports")).unwrap();
+        let sidecar = export_manifest_path(&manifest_dir, &job_id);
         std::fs::write(&sidecar, b"user-owned").unwrap();
         assert!(ensure_manifest_destination_available(&sidecar).is_err());
         let provenance = ExportArtifactProvenance {
@@ -6993,13 +7101,15 @@ mod export_artifact_provenance_tests {
             durable: false,
         };
 
+        let manifest_dir = prepare_export_manifest_dir(&dir.path().join("exports")).unwrap();
         let mut durable = provenance.clone();
-        durable.manifest_path = Some(export_manifest_path(&output, &job_id));
+        durable.manifest_path = Some(export_manifest_path(&manifest_dir, &job_id));
         durable.durable = true;
         assert!(serialize_bounded_export_manifest(&durable).is_err());
         drop(publication);
         assert!(
-            persist_export_manifest(&export_manifest_path(&output, &job_id), &provenance).is_err()
+            persist_export_manifest(&export_manifest_path(&manifest_dir, &job_id), &provenance)
+                .is_err()
         );
         assert_eq!(std::fs::read(output).unwrap(), b"previous user audio");
     }
@@ -7118,7 +7228,8 @@ mod export_artifact_provenance_tests {
         let output = dir.path().join("mix.wav");
         std::fs::write(&output, b"previous user audio").unwrap();
         let job_id = uuid::Uuid::new_v4().to_string();
-        let sidecar = export_manifest_path(&output, &job_id);
+        let manifest_dir = prepare_export_manifest_dir(&dir.path().join("exports")).unwrap();
+        let sidecar = export_manifest_path(&manifest_dir, &job_id);
         ensure_manifest_destination_available(&sidecar).unwrap();
         let mut publication = StemExportPublication::new(&output).unwrap();
         let staged = publication.stage(output.clone());
@@ -7160,13 +7271,40 @@ mod export_artifact_provenance_tests {
 
     #[test]
     fn export_manifests_are_unique_per_job_and_record_format_rates() {
-        let output = Path::new("mix.wav");
+        let manifest_dir = tempfile::tempdir().unwrap();
+        let manifest_root = prepare_export_manifest_dir(manifest_dir.path()).unwrap();
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
-        let first_manifest = export_manifest_path(output, &first);
-        let second_manifest = export_manifest_path(output, &second);
+        let first_manifest = export_manifest_path(&manifest_root, &first);
+        let second_manifest = export_manifest_path(&manifest_root, &second);
         assert_ne!(first_manifest, second_manifest);
+        assert_eq!(first_manifest.parent(), Some(manifest_root.as_path()));
         assert!(first_manifest.to_string_lossy().contains(&first));
+
+        // Retention prunes oldest manifest files first while keeping the newly written record.
+        let mut created = Vec::new();
+        for index in 0..5_u32 {
+            let path = export_manifest_path(&manifest_root, &format!("job-{index}"));
+            std::fs::write(&path, b"{}").unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(100 + u64::from(index));
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            created.push(path);
+        }
+        let unrelated = manifest_root.join("keep.txt");
+        std::fs::write(&unrelated, b"user").unwrap();
+        let removed = prune_old_export_manifests(&manifest_root, &created[0], 3).unwrap();
+        assert_eq!(removed, 2);
+        assert!(created[0].exists(), "current manifest must be retained");
+        assert!(!created[1].exists(), "oldest other manifest must be pruned");
+        assert!(!created[2].exists(), "second oldest must be pruned");
+        assert!(created[3].exists());
+        assert!(created[4].exists());
+        assert!(unrelated.exists(), "non-manifest files must be untouched");
 
         let project_id = float_core::ProjectId::from_uuid(uuid::Uuid::nil());
         let artifact = ExportArtifactProvenance {
@@ -7208,6 +7346,7 @@ mod export_artifact_provenance_tests {
         let dir = tempfile::tempdir().unwrap();
         let output = normalized_absolute_output(&dir.path().join("mix.wav")).unwrap();
         std::fs::write(&output, b"render bytes").unwrap();
+        let manifest_dir = prepare_export_manifest_dir(&dir.path().join("exports")).unwrap();
         let job_id = uuid::Uuid::new_v4().to_string();
         let artifact = ExportArtifactProvenance {
             schema_version: 1,
@@ -7230,7 +7369,7 @@ mod export_artifact_provenance_tests {
             readiness_notes: Vec::new(),
             scope: ExportSignalScope::ProjectMix,
             files: vec![ExportArtifactFile::from_staged_file(&output, &output, None).unwrap()],
-            manifest_path: Some(export_manifest_path(&output, &job_id)),
+            manifest_path: Some(export_manifest_path(&manifest_dir, &job_id)),
             durable: true,
         };
         (dir, artifact)
@@ -7356,8 +7495,10 @@ mod export_artifact_provenance_tests {
             manifest_path: None,
             durable: false,
         };
+        let manifest_dir = prepare_export_manifest_dir(&dir.path().join("exports")).unwrap();
         let manifest =
-            persist_export_manifest(&export_manifest_path(&output, &job_id), &artifact).unwrap();
+            persist_export_manifest(&export_manifest_path(&manifest_dir, &job_id), &artifact)
+                .unwrap();
         artifact.durable = true;
         let recovered = recover_export_artifact(&manifest, project_id, Some(&job_id)).unwrap();
         assert_eq!(recovered.project_id, project_id);
@@ -11661,6 +11802,10 @@ enum ServiceRequest {
     CancelExport {
         response: mpsc::SyncSender<bool>,
     },
+    SetExportManifestDir {
+        dir: PathBuf,
+        response: mpsc::SyncSender<()>,
+    },
 }
 
 /// Dedicated v3 §2 Audio Service thread façade.
@@ -11963,6 +12108,26 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::CancelExport { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Sets the directory where durable export manifests are written.
+    ///
+    /// When unset, manifests are stored under the OS temporary directory rather
+    /// than beside exported audio files.
+    pub fn set_export_manifest_dir(
+        &self,
+        dir: impl Into<PathBuf>,
+    ) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SetExportManifestDir {
+                dir: dir.into(),
+                response,
+            })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         result
             .recv()
@@ -13984,6 +14149,10 @@ fn service_thread_loop(
             }
             ServiceRequest::CancelExport { response } => {
                 let _ = response.send(service.cancel_export());
+            }
+            ServiceRequest::SetExportManifestDir { dir, response } => {
+                service.set_export_manifest_dir(dir);
+                let _ = response.send(());
             }
         }
         // A graph published by the request may still be held by an in-flight RT

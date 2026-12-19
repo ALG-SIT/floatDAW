@@ -12,18 +12,22 @@
 #   scripts/local_platform_checks.sh [--windows | --windows-only] [--ref REF] [--host HOST]
 #                                    [--remote-repo PATH] [--remote-worktree PATH] [--dry-run]
 #
-# Environment: CARGO_TARGET_DIR / CARGO_BUILD_JOBS are honoured for the macOS part.
+# Environment (required with --windows; the options above override them):
+#   FLOAT_WINDOWS_HOST       ssh host name of the Windows machine
+#   FLOAT_WINDOWS_REPO       path of the existing Float DAW checkout on that machine
+#   FLOAT_WINDOWS_WORKTREE   path of the dedicated detached worktree to create or reuse
+# CARGO_TARGET_DIR / CARGO_BUILD_JOBS are honoured for the macOS part.
 set -euo pipefail
 
 run_macos=1
 run_windows=0
 dry_run=0
 ref=HEAD
-host=${FLOAT_WINDOWS_HOST:-nextgear}
-remote_repo=${FLOAT_WINDOWS_REPO:-'C:\Users\yuyam\dev\floatAIDAW'}
-remote_worktree=${FLOAT_WINDOWS_WORKTREE:-'C:\Users\yuyam\dev\floatAIDAW-platform-check'}
+host=${FLOAT_WINDOWS_HOST:-}
+remote_repo=${FLOAT_WINDOWS_REPO:-}
+remote_worktree=${FLOAT_WINDOWS_WORKTREE:-}
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,6 +43,18 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$run_windows" = 1 ]; then
+  missing=''
+  [ -n "$host" ] || missing+=' FLOAT_WINDOWS_HOST'
+  [ -n "$remote_repo" ] || missing+=' FLOAT_WINDOWS_REPO'
+  [ -n "$remote_worktree" ] || missing+=' FLOAT_WINDOWS_WORKTREE'
+  if [ -n "$missing" ]; then
+    echo "missing required setting(s):$missing" >&2
+    usage >&2
+    exit 2
+  fi
+fi
 
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"

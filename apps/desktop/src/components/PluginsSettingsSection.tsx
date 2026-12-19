@@ -39,7 +39,7 @@ export function PluginsSettingsSection({
   onPluginScanStarted,
   pollIntervalMs = 800,
 }: PluginsSettingsSectionProps) {
-  const { t, th, isAdvanced } = useI18n();
+  const { t } = useI18n();
 
   const [catalog, setCatalog] = useState<PluginCatalogSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -399,7 +399,6 @@ export function PluginsSettingsSection({
               <Icon name="instrument" size={32} />
             </div>
             <h4>{t("plugins.emptyTitle")}</h4>
-            {!isAdvanced && <p>{th("plugins.emptyDesc")}</p>}
             <button
               type="button"
               className="btn-confirm"

@@ -95,7 +95,8 @@ def draft(changes: list[dict[str, Any]], draft_id: str = "d1") -> dict[str, Any]
 def case(scenario: str, before: dict[str, Any], after: dict[str, Any] | None = None, drafts: list[dict[str, Any]] | None = None, text: str = "回答です。", **extra: Any) -> dict[str, Any]:
     return {
         "scenario": scenario, "before": before, "after": after if after is not None else before,
-        "drafts_before": [], "drafts_after": drafts or [], "response_text": text, "error": None, "route": None, **extra,
+        "drafts_before": [], "drafts_after": drafts or [], "response_text": text, "error": None,
+        "partner_run_status": "completed", **extra,
     }
 
 
@@ -144,13 +145,12 @@ class NormalizationTests(unittest.TestCase):
 
 class AnswerScenarioTests(unittest.TestCase):
     def test_p01(self) -> None:
-        good = case("P01_general_question", band(), text="MIDIは演奏情報で、オーディオは録音された音そのものです。", route={"mode": "answer_only"})
+        good = case("P01_general_question", band(), text="MIDIは演奏情報で、オーディオは録音された音そのものです。")
         self.assertEqual(verdict(good), "pass")
         self.assertEqual(verdict({**good, "response_text": ""}), "fail")
         self.assertEqual(verdict({**good, "response_text": "音楽の話です。"}), "fail")
         before = band()
         self.assertEqual(verdict({**good, "after": edited(before, before["tracks"]), "before": before}), "fail")
-        self.assertEqual(verdict({**good, "route": {"mode": "propose_project_edit"}}), "fail")
 
     def test_p02(self) -> None:
         good = case("P02_project_tempo_tracks", band(), text="テンポは112 BPM、トラック数は3です。")

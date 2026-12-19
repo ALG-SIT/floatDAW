@@ -3759,12 +3759,15 @@ impl DesktopFacade {
     }
 
     /// Loads the same sound candidates as the shared desktop agent adapter.
-    pub(crate) fn agent_sound_catalog(&self) -> crate::agent_music_operations::SoundCatalog {
+    pub(crate) fn agent_sound_catalog(
+        &self,
+        method: &str,
+    ) -> crate::agent_music_operations::SoundCatalog {
         use crate::agent_music_operations::SoundCatalog;
         self.agent_sound_source
             .as_ref()
             .map_or_else(SoundCatalog::builtin, |(catalog, dir)| {
-                SoundCatalog::from_manager(catalog, dir)
+                SoundCatalog::from_manager(catalog, dir, method)
             })
     }
 

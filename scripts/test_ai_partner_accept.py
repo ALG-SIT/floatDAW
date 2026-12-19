@@ -66,21 +66,17 @@ class AcceptanceHarnessTests(unittest.TestCase):
         result = {
             "response": {"text": "ok"},
             "telemetry": {
-                "route_plan": {"mode": "answer_with_project_context"},
                 "context_bytes": 2314,
                 "schemaBytes": 512,
                 "usage": {"prompt_tokens": 709},
                 "ttft_ms": 125.5,
-                "repair_count": 1,
             },
         }
         metrics = accept.extract_metrics(result)
-        self.assertEqual(metrics["route"], {"mode": "answer_with_project_context"})
         self.assertEqual(metrics["context_bytes"], 2314)
         self.assertEqual(metrics["schema_bytes"], 512)
         self.assertEqual(metrics["prompt_tokens"], 709)
         self.assertEqual(metrics["ttft_ms"], 125.5)
-        self.assertEqual(metrics["repair_count"], 1)
 
     def test_qwen_controls_are_sent_and_applied_state_is_machine_checkable(self) -> None:
         params = accept.make_chat_params(
@@ -151,14 +147,12 @@ class AcceptanceHarnessTests(unittest.TestCase):
             "single",
             "request-1",
         )
-        self.assertIsNone(record["route"])
         self.assertIsNone(record["context_bytes"])
         self.assertIsNone(record["schema_bytes"])
-        self.assertEqual(record["route_source"], "not_exposed_by_current_rpc")
         self.assertEqual(record["project_state_snapshot_bytes"], accept.json_bytes(state))
         self.assertNotEqual(record["project_state_snapshot_bytes"], record["context_bytes"])
 
-    def test_p08_fallback_cannot_pass_as_a_conditional_no_change(self) -> None:
+    def test_p08_existing_song_requires_a_completed_response(self) -> None:
         fixture = next(item for item in accept.PROMPTS if item["id"] == "P08_sixteen_bar_song")
         existing = {
             "tempo_bpm": 120.0,
@@ -175,48 +169,14 @@ class AcceptanceHarnessTests(unittest.TestCase):
                 }],
             }],
         }
-        evaluation = accept.checks.evaluate({
+        case = {
             "scenario": fixture["id"], "before": existing, "after": existing,
-            "drafts_before": [], "drafts_after": [], "response_text": "I couldn't classify this request safely.",
-        })
-        self.assertEqual(evaluation["outcome"], "left_existing_song")
-        fallback_record = {
-            "route": {"source": "fallback", "mode": "ask_clarifying_question"},
-            "partner_run_status": None,
-            "completion_outcome": None,
+            "drafts_before": [], "drafts_after": [], "response_text": "既存曲のため編集していません。",
+            "partner_run_status": "completed",
         }
-        rejected = accept.validate_conditional_no_change_evidence(fixture, fallback_record, evaluation)
-        self.assertEqual(rejected["verdict"], "fail")
-        self.assertEqual(rejected["outcome"], "unverified_no_change")
-
-        guard = {"kind": "conditional", "condition": {"op": "compare", "fact": {"fact": "project_track_count"}, "operator": "gt", "value": {"type": "number", "value": 0}}}
-        proof = {"guard": guard, "initial_evaluation": True, "current_evaluation": True, "evaluated_revision": 7, "current_revision": 7}
-        result = {
-            "response": {"text": "The project was not changed."},
-            "telemetry": {"route_plan": {"mode": "propose_project_edit", "source": "llm", "no_change_guard": guard}},
-            "plan_artifacts": [{
-                "stage": "partner_run", "status": "completed",
-                "content": {"completion_outcome": "no_change", "no_change_guard_proof": proof},
-            }],
-        }
-        valid_record = accept.build_record(
-            fixture, "lm_studio", "qwen/test", existing, result, None, 200.0, [], [],
-            "single", "request-2",
-        )
-        self.assertEqual(valid_record["partner_run_status"], "completed")
-        self.assertEqual(valid_record["completion_outcome"], "no_change")
-        accepted = accept.validate_conditional_no_change_evidence(fixture, valid_record, evaluation)
-        self.assertEqual(accepted["verdict"], "pass")
-
-        for invalid_proof in (None, {**proof, "current_evaluation": False}, {**proof, "current_revision": 8}, {**proof, "guard": {"kind": "unconditional"}}):
-            rejected = accept.validate_conditional_no_change_evidence(fixture, {**valid_record, "no_change_guard_proof": invalid_proof}, evaluation)
-            self.assertEqual(rejected["verdict"], "fail")
-
-        missing_artifact = {**valid_record, "completion_outcome": None}
-        self.assertEqual(
-            accept.validate_conditional_no_change_evidence(fixture, missing_artifact, evaluation)["verdict"],
-            "fail",
-        )
+        self.assertEqual(accept.checks.evaluate(case)["verdict"], "pass")
+        for status in ("failed", "cancelled", None):
+            self.assertEqual(accept.checks.evaluate({**case, "partner_run_status": status})["verdict"], "fail")
 
     def test_preview_audio_is_omitted_without_mutating_input(self) -> None:
         original = {
@@ -290,8 +250,6 @@ class AcceptanceHarnessTests(unittest.TestCase):
         result = {
             "response": {"text": long_text},
             "plan_artifacts": [{"stage": "song_structure", "status": "valid", "content": {"large": "payload"}}],
-            "proposal_status": "ready",
-            "validation_errors": [{"code": "note_out_of_range", "message": "x"}],
         }
         record = accept.build_record(
             accept.PROMPTS[0], "lm_studio", "qwen/test", {}, result, None, 1.0, [], [], "single", "r1",
@@ -301,7 +259,6 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertEqual(len(record["response_text"]), accept.checks.RESPONSE_PREVIEW_CHARS)
         self.assertNotIn("secret-key", record["response_text"])
         self.assertEqual(record["plan_artifacts"], [{"stage": "song_structure", "status": "valid"}])
-        self.assertEqual(record["validation_error_codes"], ["note_out_of_range"])
         self.assertNotIn("payload", json.dumps(record))
 
     def test_preview_range_covers_the_clip_a_draft_adds(self) -> None:

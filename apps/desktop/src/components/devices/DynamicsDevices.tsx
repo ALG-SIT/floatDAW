@@ -43,7 +43,7 @@ const tcDbFromY = (py: number) => TC_MIN + ((TC - TC_PAD.bottom - py) / (TC - TC
 const TC_SPAN = TC - TC_PAD.left - TC_PAD.right;
 
 export function CompressorDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const threshold = ctl.value("threshold_db", -18);
   const ratio = ctl.value("ratio", 4);
   const makeup = ctl.value("makeup_gain_db");
@@ -79,7 +79,7 @@ export function CompressorDevice({ ctl, meters }: { ctl: DeviceController; meter
   return (
     <div className="device-layout device-dynamics">
       <div className="device-stage">
-        <DeviceScreen label={t("device.comp.display")} hint={th("device.comp.hint")} className="square" idleText={t("device.idle")} live={meters.live}>
+        <DeviceScreen label={t("device.comp.display")} className="square" live={meters.live}>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${TC} ${TC}`} className="device-svg" data-testid="comp-display" {...drag}>
             <rect x={TC_PAD.left} y={TC_PAD.top} width={TC_SPAN} height={TC - TC_PAD.top - TC_PAD.bottom} className="device-plot-bg" />
             {[-48, -36, -24, -12, 0].map((db) => (
@@ -167,7 +167,7 @@ const lY = (db: number) => LP.top + (1 - linPosition(db, L_MIN, L_MAX)) * (LH - 
 const L_SPAN_Y = LH - LP.top - LP.bottom;
 
 export function LimiterDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const ceiling = ctl.value("ceiling_db", -1);
   const drag = useSvgDrag<{ start: number }>(ctl, {
     start: () => ({ start: ceiling }),
@@ -184,7 +184,7 @@ export function LimiterDevice({ ctl, meters }: { ctl: DeviceController; meters: 
   return (
     <div className="device-layout device-dynamics">
       <div className="device-stage">
-        <DeviceScreen label={t("device.limiter.display")} hint={th("device.limiter.hint")} idleText={t("device.idle")} live={meters.live}>
+        <DeviceScreen label={t("device.limiter.display")} live={meters.live}>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${LW} ${LH}`} className="device-svg" data-testid="limiter-display" {...drag}>
             <rect x={LP.left} y={LP.top} width={plotW} height={L_SPAN_Y} className="device-plot-bg" />
             {[-30, -24, -18, -12, -6, 0].map((db) => (
@@ -249,7 +249,7 @@ const ENVELOPE_LIMITS = { attack_ms: 100, hold_ms: 1000, release_ms: 2000 } as c
 type EnvelopeParam = keyof typeof ENVELOPE_LIMITS;
 
 export function GateDevice({ ctl, meters }: { ctl: DeviceController; meters: DeviceMeters }) {
-  const { t, th } = useI18n();
+  const { t } = useI18n();
   const threshold = ctl.value("threshold_db", -45);
   const attack = ctl.value("attack_ms", 2);
   const hold = ctl.value("hold_ms", 50);
@@ -300,7 +300,7 @@ export function GateDevice({ ctl, meters }: { ctl: DeviceController; meters: Dev
   return (
     <div className="device-layout device-dynamics">
       <div className="device-stage">
-        <DeviceScreen label={t("device.gate.display")} hint={th("device.gate.hint")} idleText={t("device.idle")} live={meters.live}>
+        <DeviceScreen label={t("device.gate.display")} live={meters.live}>
           <svg preserveAspectRatio="none" viewBox={`0 0 ${GW} ${GH}`} className="device-svg" data-testid="gate-display" {...levelDrag}>
             <rect x={GP.left} y={GP.top} width={plotW} height={G_SPAN_Y} className="device-plot-bg" />
             {[-72, -60, -48, -36, -24, -12].map((db) => (

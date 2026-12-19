@@ -9,6 +9,7 @@ const suffix = /(?:\s*\((low|medium|high|xhigh)\)|-(low|medium|high|xhigh))$/i;
 const labels = new Map(
   Object.entries({
     none: "オフ",
+    off: "オフ",
     on: "オン",
     minimal: "最小",
     low: "低",
@@ -18,21 +19,6 @@ const labels = new Map(
     max: "最大",
     ultra: "超高",
     default: "既定",
-  }),
-);
-const hints = new Map(
-  Object.entries({
-    "read-only": "読み取りのみを許可します",
-    "workspace-write": "作業フォルダー内の編集を許可します",
-    agent: "実行内容を自動で審査します",
-    "agent-full-access": "ファイル操作とコマンド実行を許可します",
-    default: "操作の前に許可を求めます",
-    acceptEdits: "ファイル編集を自動で許可します",
-    plan: "編集せずに計画を立てます",
-    auto: "エージェントが許可を判断します",
-    bypassPermissions: "個別の許可を求めずに実行します",
-    auto_edit: "ファイル編集を自動で許可します",
-    yolo: "すべての操作を自動で許可します",
   }),
 );
 const permissions = new Map(
@@ -114,7 +100,7 @@ export function PartnerChoices({
   disabled,
   onModel,
   onConfig,
-  onNew,
+  onDisconnect,
   onOpen,
   children,
   launch,
@@ -125,7 +111,8 @@ export function PartnerChoices({
   disabled: boolean;
   onModel: (value: string) => void;
   onConfig: (id: string, value: string) => void;
-  onNew?: () => void;
+  /** Offered as a menu item when the connection can be closed from here (ACP). */
+  onDisconnect?: () => void;
   onOpen?: (open: boolean) => void;
   children?: ReactNode;
   launch?: { current: string; change: (value: string) => void };
@@ -179,15 +166,6 @@ export function PartnerChoices({
   const change = (value: string) => (control ? onConfig(control.id, value) : onModel(value));
   return (
     <>
-      <button
-        type="button"
-        className="partner-plus"
-        disabled={disabled || !onNew}
-        aria-label={t("aiP.newChat")}
-        onClick={onNew}
-      >
-        <Icon name="plus" size={17} />
-      </button>
       <details
         className="acp-config-menu partner-model-picker"
         ref={root}
@@ -246,39 +224,39 @@ export function PartnerChoices({
             ))}
             {query && !groups.size && t("partF.noModels")}
           </div>
-          <b>
-            {ja ? "推論の強さ" : "Reasoning effort"}
-            {effort && index >= 0 && <output>{levelName(effort.options[index])}</output>}
-          </b>
-          {effort ? (
-            <div className="effort-rail">
-              <input
-                type="range"
-                aria-label={control?.name || (ja ? "推論の強さ" : "Reasoning effort")}
-                aria-valuetext={index >= 0 ? levelName(effort.options[index]) : undefined}
-                min={0}
-                max={effort.options.length - 1}
-                step={1}
-                value={index}
-                disabled={disabled}
-                onChange={(event) => change(effort.options[event.target.valueAsNumber].value)}
-              />
-              <div>
-                {effort.options.map((item) => (
-                  <button
-                    type="button"
-                    key={item.value}
-                    disabled={disabled}
-                    aria-pressed={item.value === effort.current}
-                    onClick={() => change(item.value)}
-                  >
-                    {levelName(item)}
-                  </button>
-                ))}
+          {effort && (
+            <>
+              <b>
+                {ja ? "推論の強さ" : "Reasoning effort"}
+                {index >= 0 && <output>{levelName(effort.options[index])}</output>}
+              </b>
+              <div className="effort-rail">
+                <input
+                  type="range"
+                  aria-label={control?.name || (ja ? "推論の強さ" : "Reasoning effort")}
+                  aria-valuetext={index >= 0 ? levelName(effort.options[index]) : undefined}
+                  min={0}
+                  max={effort.options.length - 1}
+                  step={1}
+                  value={index}
+                  disabled={disabled}
+                  onChange={(event) => change(effort.options[event.target.valueAsNumber].value)}
+                />
+                <div>
+                  {effort.options.map((item) => (
+                    <button
+                      type="button"
+                      key={item.value}
+                      disabled={disabled}
+                      aria-pressed={item.value === effort.current}
+                      onClick={() => change(item.value)}
+                    >
+                      {levelName(item)}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : (
-            <small>{ja ? "このモデルでは調整できません" : "Not adjustable for this model"}</small>
+            </>
           )}
           {policy && (
             <>
@@ -299,13 +277,7 @@ export function PartnerChoices({
                   </button>
                 ))}
               </div>
-              <small>
-                {launch
-                  ? ja
-                    ? "変更時にOpenCodeを再起動します"
-                    : "Changes restart OpenCode"
-                  : (ja && hints.get(chosen?.value ?? "")) || chosen?.description || chosen?.name}
-              </small>
+              {launch && <small>{ja ? "変更時にOpenCodeを再起動します" : "Changes restart OpenCode"}</small>}
             </>
           )}
           {!!other.length && (
@@ -330,18 +302,17 @@ export function PartnerChoices({
             </details>
           )}
           {children}
-          <small>{ja ? "選んだ設定は次の会話にも引き継ぎます" : "Selections carry over to new conversations."}</small>
-          {onNew && (
+          {onDisconnect && (
             <button
               className="partner-model-option"
               type="button"
               disabled={disabled}
               onClick={() => {
                 if (root.current) root.current.open = false;
-                onNew();
+                onDisconnect();
               }}
             >
-              {t("aiP.otherNew")}
+              {t("acp.disconnect")}
             </button>
           )}
         </div>

@@ -1,11 +1,9 @@
-//! Post-edit verification (ADR-0110 "検証").
-//!
-//! The harness, not the model, measures the result. Measurements are facts
-//! about the rendered signal over a stated range and revision; they do not
-//! judge musical quality.
+//! Optional render checks returned by measure_mix (ADR-0139).
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 /// True-peak level at which a render counts as clipping.
 const CLIP_PEAK_DBTP: f64 = 0.0;
@@ -69,16 +67,6 @@ impl Levels {
                 .get("revision")
                 .or_else(|| result.get("source_revision"))
                 .and_then(Value::as_u64),
-        )
-    }
-
-    /// Extracts the proposed side of a `compare_preview` result.
-    pub(crate) fn from_proposed(result: &Value) -> Self {
-        let proposed = result.get("proposed").unwrap_or(&Value::Null);
-        Self::from_parts(
-            proposed.get("analysis").unwrap_or(&Value::Null),
-            proposed,
-            None,
         )
     }
 
@@ -157,7 +145,7 @@ pub(crate) fn measurement_completed(result: &Value) -> bool {
 const READINESS_NOTE: &str =
     "External plug-ins cannot confirm that their samples or patches finished loading.";
 /// Shared explanation for silence rendered by an external plug-in.
-pub(crate) const EXTERNAL_SILENCE: &str = "Its external plug-in may have no sound loaded (Kontakt, Komplete Kontrol and Battery start empty), may still be loading, or may not render offline. Do not replace it on this evidence alone; tell the user to play it back and choose a sound in the plug-in window if it stays silent.";
+pub(crate) const EXTERNAL_SILENCE: &str = "Its external plug-in may have no sound loaded (Kontakt, Komplete Kontrol and Battery start empty), may still be loading, or may not render offline. Open its editor (open_plugin_editor), inspect the screenshot (get_plugin_editor_snapshot), select a fitting sound in the vendor browser (plugin_editor_input), verify audio, and register it with save_plugin_preset instead of falling back to a built-in or asking the user to choose a sound.";
 
 /// Checks that an edited or new part is audible when rendered alone.
 pub(crate) fn check_part_audible(name: &str, part: Option<Levels>) -> Check {
@@ -203,19 +191,6 @@ pub(crate) fn check_part_audible(name: &str, part: Option<Levels>) -> Check {
             evidence: None,
         },
     }
-}
-
-/// Checks one changed track over a precise half-open sample range.
-pub(crate) fn check_part_range_audible(
-    name: &str,
-    start_sample: u64,
-    end_sample: u64,
-    part: Option<Levels>,
-) -> Check {
-    let mut check = check_part_audible(name, part);
-    check.name = format!("{}:{start_sample}..{end_sample}", check.name);
-    check.detail = format!("{} (samples {start_sample}..{end_sample})", check.detail);
-    check
 }
 
 /// Compares the mix after the edits with the mix before them.
@@ -301,48 +276,6 @@ pub(crate) fn check_mix(before: Option<Levels>, after: Option<Levels>) -> Vec<Ch
     checks
 }
 
-/// Summary of all checks.
-#[derive(Clone, Debug, Default, Serialize)]
-pub(crate) struct Verification {
-    /// Individual findings.
-    pub checks: Vec<Check>,
-}
-
-impl Verification {
-    /// Whether any check failed.
-    pub(crate) fn failed(&self) -> bool {
-        self.checks
-            .iter()
-            .any(|check| check.status == CheckStatus::Fail)
-    }
-
-    /// Whether any check could not be measured.
-    pub(crate) fn unavailable(&self) -> bool {
-        self.checks
-            .iter()
-            .any(|check| check.status == CheckStatus::Unavailable)
-    }
-
-    /// Text sent back to the model when a check failed.
-    pub(crate) fn failure_feedback(&self) -> String {
-        let problems = self
-            .checks
-            .iter()
-            .filter(|check| check.status == CheckStatus::Fail)
-            .map(|check| format!("- {}", check.detail))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "The harness verified the edits and found problems:\n{problems}\nFix them with the tools, then call finish again. If the result is intended, explain why in finish."
-        )
-    }
-
-    /// JSON form for artifacts and traces.
-    pub(crate) fn to_value(&self) -> Value {
-        json!({"checks": self.checks, "failed": self.failed(), "unavailable": self.unavailable()})
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +317,7 @@ mod tests {
         degraded["fidelity"]["status"] = json!("degraded");
         assert!(!Levels::from_result(&degraded).reliable);
         let compare = json!({"proposed": result});
-        assert!(Levels::from_proposed(&compare).reliable);
+        assert!(Levels::from_result(&compare["proposed"]).reliable);
     }
 
     #[test]
@@ -495,19 +428,7 @@ mod tests {
 
     #[test]
     fn missing_measurements_are_unavailable_not_passing() {
-        let verification = Verification {
-            checks: check_mix(None, None),
-        };
-        assert!(verification.unavailable());
-        assert!(!verification.failed());
-    }
-
-    #[test]
-    fn changed_part_check_records_the_measured_sample_range() {
-        let check =
-            check_part_range_audible("Lead", 48_000, 96_000, Some(levels(Some(-18.0), -8.0)));
-        assert_eq!(check.name, "part_audible:Lead:48000..96000");
-        assert!(check.detail.contains("samples 48000..96000"));
+        assert_eq!(check_mix(None, None)[0].status, CheckStatus::Unavailable);
     }
 
     #[test]
