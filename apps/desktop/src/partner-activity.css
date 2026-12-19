@@ -1,32 +1,33 @@
-/* Partner activity timeline: an append-only record of what the Partner said and did. */
+/* Partner reply: the answer text plus, while work is in motion, one line naming the current step. */
 .partner-activity { min-width: 0; margin: 0 0 8px; }
+/* Step list shared with the refine progress inside a draft card. */
 .partner-activity-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .partner-activity-list > li { min-width: 0; font-size: var(--font-sm); line-height: 1.5; color: var(--text-primary); }
 
 .partner-activity-step { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px; align-items: center; color: var(--text-secondary); font-size: var(--font-xs); }
 .partner-activity-step.is-running { color: var(--text-primary); }
 .partner-activity-step.is-ok .partner-activity-mark { color: var(--success); }
-.partner-activity-step.is-failed { color: var(--warning); }
-.partner-activity-step.is-failed .partner-activity-mark { color: var(--warning); font-weight: 700; }
 .partner-activity-mark { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; }
 .partner-activity-spinner { width: 10px; height: 10px; box-sizing: border-box; border: 2px solid var(--line); border-top-color: var(--draft-accent); border-radius: 50%; animation: partner-activity-spin 0.9s linear infinite; }
 
+.partner-activity-narration { min-width: 0; overflow-wrap: anywhere; }
+.partner-activity-narration + .partner-activity-narration { margin-top: 8px; }
 .partner-activity-narration > :first-child { margin-top: 0; }
 .partner-activity-narration > :last-child { margin-bottom: 0; }
 .partner-activity-narration.is-streaming p:last-of-type::after { content: ""; display: inline-block; width: 2px; height: 1em; margin-left: 2px; vertical-align: text-bottom; background: var(--draft-accent); animation: partner-activity-caret 1s steps(2, start) infinite; }
 
-.partner-activity-thinking { border-left: 2px solid var(--line-soft); padding-left: 8px; }
-.partner-activity-thinking-toggle { display: inline-flex; align-items: center; gap: 4px; border: 0; padding: 0; background: none; color: var(--text-secondary); font: inherit; font-size: var(--font-xs); cursor: pointer; }
-.partner-activity-thinking-toggle:focus-visible { outline: 2px solid var(--draft-accent); outline-offset: 2px; }
-.partner-activity-thinking.is-live .partner-activity-thinking-toggle { color: var(--text-primary); }
-.partner-activity-chevron { width: 10px; text-align: center; }
-.partner-activity-thinking-body { max-height: 140px; margin-top: 4px; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text-secondary); font-size: var(--font-xs); line-height: 1.5; overscroll-behavior: contain; }
+.partner-activity-live, .partner-activity-failure { display: flex; min-width: 0; align-items: center; gap: 8px; margin: 0; padding: 4px 0; color: var(--text-secondary); font-size: var(--font-sm); line-height: 1.5; }
+.partner-activity-narration + .partner-activity-live, .partner-activity-narration + .partner-activity-failure { margin-top: 6px; }
+.partner-activity-live > span, .partner-activity-failure > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.partner-activity-live > .ui-icon { flex: 0 0 auto; color: var(--draft-accent); animation: partner-activity-spin 1.4s linear infinite; }
+.partner-activity-failure > .ui-icon { flex: 0 0 auto; color: var(--danger, #d45649); }
 
 @keyframes partner-activity-spin { to { transform: rotate(360deg); } }
 @keyframes partner-activity-caret { to { visibility: hidden; } }
 
 @media (prefers-reduced-motion: reduce) {
   .partner-activity-spinner { animation: none; border-top-color: var(--line); border-right-color: var(--draft-accent); }
+  .partner-activity-live > .ui-icon { animation: none; }
   .partner-activity-narration.is-streaming p:last-of-type::after { animation: none; }
 }
 
@@ -51,16 +52,6 @@
   box-shadow: none;
   padding: 2px 0;
 }
-
-/* The decision summary is part of the same running text: no card behind it. */
-.chat-messages-list .chat-message.role-model .partner-decision-summary {
-  border-left: 0;
-  background: none;
-  padding: 0;
-  margin: 4px 0 8px;
-}
-.chat-messages-list .chat-message.role-model .partner-live-plan + .partner-activity,
-.chat-messages-list .chat-message.role-model .partner-decision-summary + .partner-activity { margin-top: 4px; }
 
 /* Unified Partner chat surface: Built-in Partner matches the ACP Partner layout and composer. */
 .song-map-shell .partner-panel {
@@ -148,14 +139,7 @@
   border-bottom: 0;
 }
 
-/* Activity steps and live plan inside a model response */
-.chat-messages-list .partner-live-plan {
-  margin: 4px 0 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--line-soft);
-  border-radius: var(--radius-md);
-  background: var(--surface-2);
-}
+/* Reply inside a model response */
 .chat-messages-list .partner-activity {
   margin: 4px 0 8px;
   padding: 6px 8px;
@@ -215,18 +199,6 @@
   background: var(--surface-2);
   font-size: 0.88em;
 }
-.Partner-run-summary,
-.partner-run-summary {
-  margin-top: 6px;
-  padding: 5px 8px;
-  border: 0;
-  border-left: 2px solid var(--line-strong);
-  border-radius: 0 4px 4px 0;
-  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
-  color: var(--text-secondary);
-  font-size: var(--font-xs);
-}
-
 /* Empty state suggestion cards */
 .partner-panel .chat-empty-note {
   padding: 18px 8px 12px;
@@ -290,14 +262,7 @@
   gap: 6px;
   border-top: 1px solid var(--line-soft);
 }
-.partner-panel .work-heading {display:flex;align-items:center;gap:6px;padding:4px 0;color:var(--text-secondary);background:transparent;border:0;font-size:12px;opacity:1}
-.work-heading small {margin-left:auto}
-.partner-activity[data-history=false] .partner-activity-list > li:not(.is-answer),.partner-activity[data-live=true] .partner-activity-step:not(.is-running) {display:none}
-.partner-activity [data-icon=triangle] {color:var(--danger,#d45649)}
-.partner-activity .partner-step-detail time {margin-left:auto;white-space:nowrap;font-size:11px;color:var(--text-secondary)}
-.partner-activity-list .partner-activity-step.is-running {background:var(--surface-2);border-radius:10px;padding:8px 10px;font-size:12px}
-.work-stream {grid-column:2;white-space:pre-wrap;overflow-wrap:anywhere;max-height:6em;overflow:auto;margin:0;font-size:11px;mask-image:linear-gradient(transparent,#000 28%)}
 @media(prefers-reduced-motion:no-preference){
-  .partner-activity-step.is-running summary span {background:linear-gradient(100deg,var(--text-secondary) 25%,var(--text-primary) 50%,var(--text-secondary) 75%);background-size:200% 100%;background-clip:text;color:transparent;animation:work-light 2s infinite linear}
+  .partner-activity-live > span {background:linear-gradient(100deg,var(--text-secondary) 25%,var(--text-primary) 50%,var(--text-secondary) 75%);background-size:200% 100%;background-clip:text;-webkit-background-clip:text;color:transparent;animation:work-light 2s infinite linear}
   @keyframes work-light {from{background-position:200% 0}to{background-position:0 0}}
 }

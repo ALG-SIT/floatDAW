@@ -135,7 +135,7 @@ function CompatibleForm({ editing, onClose, onSave, onDelete }: { editing: Named
       <h3>{t(editing ? "aiP.change" : "aiP.addCompatible")}</h3>
       <div className="aiP-format"><button type="button" className="secondary" aria-pressed={!anthropic} disabled={busy} onClick={() => { setAnthropic(false); reset(); }}>{t("aiP.openCompat")}</button><button type="button" className="secondary" aria-pressed={anthropic} disabled={busy} onClick={() => { setAnthropic(true); reset(); }}>{t("aiP.anthCompat")}</button></div>
       <label>{t("aiP.name")}<input autoFocus disabled={busy} value={name} onChange={event => setName(event.target.value)} /></label>
-      <label>{t("aiP.baseUrl")}<input type="url" disabled={busy} value={endpoint} placeholder={anthropic ? "http://127.0.0.1:8080/v1" : "http://127.0.0.1:8000/v1"} onChange={event => { setEndpoint(event.target.value); reset(); }} /><small>{t("aiP.baseHelp", { path: anthropic ? "/messages" : "/chat/completions" })}</small></label>
+      <label>{t("aiP.baseUrl")}<input type="url" disabled={busy} value={endpoint} placeholder={anthropic ? "http://127.0.0.1:8080/v1" : "http://127.0.0.1:8000/v1"} onChange={event => { setEndpoint(event.target.value); reset(); }} /></label>
       <label>{t("aiP.optionalKey")}<input type="password" autoComplete="off" disabled={busy} value={secret} onChange={event => { setSecret(event.target.value); reset(); }} /></label>
       {cleanupFailed && editing && <small role="alert">{t("settings.applyFailed", { message: `${t("aiSettings.deleteSecret")} · ${editing.name}` })}</small>}
       <div className="aiP-actions">

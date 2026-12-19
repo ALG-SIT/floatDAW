@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 // Real production React components with deterministic display data, not a live AI response.
 for (const width of [320, 760]) {
-  test(`shared Partner response stays connected at ${width}px`, async ({ page }, testInfo) => {
+  test(`shared Partner response shows one live line at ${width}px`, async ({ page }, testInfo) => {
     page.on("pageerror", error => { throw error; });
     await page.setViewportSize({ width: width + 80, height: 900 });
     await page.route("**/partner-response-harness", route => route.fulfill({ contentType: "text/html", body: `<!doctype html><html><head><meta charset="utf-8"><style>body { min-width: 0 !important; }</style></head><body><div id="root"></div><script type="module">
@@ -32,47 +32,21 @@ for (const width of [320, 760]) {
       window.draw(true);
     </script></body></html>` }));
     await page.goto("/partner-response-harness");
-    const list = page.locator(".partner-activity-list");
-    await expect(list.locator(":scope > li")).toHaveCount(4);
-    const toggle = page.locator(".partner-activity-thinking-toggle");
-    await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await expect(toggle.locator('svg[data-icon="chevronDown"]')).toHaveCount(1);
-    // Each working segment owns a line to the next one; the closing answer leaves the rail and starts at the message edge.
-    const lines = await list.locator(":scope > li").evaluateAll(nodes => nodes.map(node => {
-      const line = getComputedStyle(node, "::before");
-      return { content: line.content, border: parseFloat(line.borderLeftWidth), bottom: parseFloat(line.bottom),
-        top: parseFloat(line.top), y: node.getBoundingClientRect().y, height: node.getBoundingClientRect().height, overflow: node.scrollWidth > node.clientWidth };
-    }));
-    for (const line of lines.slice(0, -2)) {
-      expect(line.content).not.toBe("none");
-      expect(line.border).toBe(1);
-      expect(line.bottom).toBeLessThanOrEqual(0);
-    }
-    expect(lines.at(-2)!.content).toBe("none");
-    const edges = await list.evaluate(node => ({ list: node.getBoundingClientRect().x, answer: parseFloat(getComputedStyle(node.lastElementChild!).paddingLeft) }));
-    expect(edges.answer).toBe(0);
-    for (let index = 0; index < lines.length - 2; index++) {
-      const line = lines[index];
-      const next = lines[index + 1];
-      expect(line.y + line.height - line.bottom).toBeCloseTo(next.y + next.top, 1);
-    }
-    expect(lines.some(line => line.overflow)).toBe(false);
+    // While work is in motion: the prose, plus exactly one line naming the current step.
+    const live = page.locator(".partner-activity-live");
+    await expect(live).toHaveCount(1);
+    await expect(live).toHaveText("プロジェクトを確認中…");
+    await expect(page.locator(".partner-activity-list, .partner-activity-thinking-toggle, [data-testid=partner-thinking]")).toHaveCount(0);
+    await expect(page.locator(".partner-activity")).not.toContainText("構成と音源を確認します");
+    const overflow = () => page.locator(".partner-activity > *").evaluateAll(nodes => nodes.some(node => node.scrollWidth > node.clientWidth));
+    expect(await overflow()).toBe(false);
     await page.screenshot({ path: testInfo.outputPath('streaming-' + width + '.png'), fullPage: true });
+    // Once nothing runs the line is gone and only the reply remains.
     await page.evaluate(() => (window as unknown as { draw: (streaming: boolean) => void }).draw(false));
-    await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    await expect(page.locator('[data-testid="partner-thinking"]')).toHaveCount(0);
-    const rotation = () => toggle.locator(".partner-activity-chevron").evaluate(el => getComputedStyle(el).transform);
-    // aria-expanded updates before the 120ms transform transition settles.
-    await expect.poll(rotation).toBe("matrix(0, -1, 1, 0, 0, 0)");
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await expect(page.locator('[data-testid="partner-thinking"]')).toBeVisible();
-    await expect.poll(rotation).toBe("matrix(1, 0, 0, 1, 0, 0)");
-    await page.screenshot({ path: testInfo.outputPath('settled-open-' + width + '.png'), fullPage: true });
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    await expect(page.locator('[data-testid="partner-thinking"]')).toHaveCount(0);
-    await expect.poll(rotation).toBe("matrix(0, -1, 1, 0, 0, 0)");
-    await page.screenshot({ path: testInfo.outputPath('settled-closed-' + width + '.png'), fullPage: true });
+    await expect(live).toHaveCount(0);
+    await expect(page.locator(".partner-activity-narration")).toHaveCount(2);
+    await expect(page.locator(".partner-activity")).toContainText("変更は行っていません。");
+    expect(await overflow()).toBe(false);
+    await page.screenshot({ path: testInfo.outputPath('settled-' + width + '.png'), fullPage: true });
   });
 }

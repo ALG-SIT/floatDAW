@@ -64,7 +64,7 @@ for (const width of [330, 430]) {
       ).toBe(true);
       await capture("menu");
       const geometry = await panel.evaluate((el) =>
-        [".partner-plus", ".partner-model-trigger", ".acp-send", ".partner-model-popover"].map((selector) => {
+        [".partner-model-trigger", ".acp-send", ".partner-model-popover"].map((selector) => {
           const node = el.querySelector(selector)!;
           const box = node.getBoundingClientRect();
           return [box.x, box.width, box.y + box.height / 2, node.scrollWidth - node.clientWidth];
@@ -72,8 +72,7 @@ for (const width of [330, 430]) {
       );
       console.log(width, theme, JSON.stringify(geometry));
       expect(geometry[0][2]).toBeCloseTo(geometry[1][2]);
-      expect(geometry[1][2]).toBeCloseTo(geometry[2][2]);
-      expect(geometry[3][3]).toBeLessThanOrEqual(1);
+      expect(geometry[2][3]).toBeLessThanOrEqual(1);
       await page.keyboard.press("Escape");
     }
     await panel.getByRole("button", { name: "今回だけ許可" }).click();
