@@ -12,7 +12,7 @@ A *case* is a dict:
     drafts_after    `list_drafts` result after the request (Draft edits land here)
     response_text   the model's reply text ("" when there was none)
     error           transport/model error string or None
-    route           route reported by the runtime (dict with "mode", a string, or None)
+    partner_run_status  partner_run artifact status (required for P08 with an existing song)
     scope_track_id  optional track id the request was scoped to (P03)
     refine          optional `refine_ai_draft` outcome (P09), {"status": "error"|..., ...}
     cancel          optional, P10 only: {"before","after","drafts_before","drafts_after","error"}
@@ -452,13 +452,6 @@ def _text_of(case: dict[str, Any]) -> str:
     return text.strip() if isinstance(text, str) else ""
 
 
-def route_mode(route: Any) -> str | None:
-    if isinstance(route, dict):
-        mode = route.get("mode")
-        return mode if isinstance(mode, str) else None
-    return route if isinstance(route, str) else None
-
-
 def _common_failure(case: dict[str, Any]) -> dict[str, Any] | None:
     error = case.get("error")
     if error:
@@ -503,7 +496,7 @@ def _find_melody_tracks(norm: dict[str, Any]) -> list[dict[str, Any]]:
 # scenario checks
 # ---------------------------------------------------------------------------
 
-def _answer_checks(case: dict[str, Any], obs: dict[str, Any], expected_route: str | None) -> dict[str, Any] | None:
+def _answer_checks(case: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any] | None:
     failure = _common_failure(case)
     if failure:
         return failure
@@ -512,15 +505,12 @@ def _answer_checks(case: dict[str, Any], obs: dict[str, Any], expected_route: st
         return result(FAIL, reason, "unexpected_edit", undo_entries=obs["undo_entries"])
     if not _text_of(case):
         return result(FAIL, "回答本文が空", "empty_response")
-    mode = route_mode(case.get("route"))
-    if expected_route and mode is not None and mode != expected_route:
-        return result(FAIL, f"routeが期待と異なる: expected={expected_route} actual={mode}", "route_mismatch")
     return None
 
 
 def check_p01(case: dict[str, Any]) -> dict[str, Any]:
     obs = observe_edit(case.get("before"), case.get("after"), case.get("drafts_before"), case.get("drafts_after"))
-    early = _answer_checks(case, obs, "answer_only")
+    early = _answer_checks(case, obs)
     if early:
         return early
     text = _text(_text_of(case))
@@ -531,7 +521,7 @@ def check_p01(case: dict[str, Any]) -> dict[str, Any]:
 
 def check_p02(case: dict[str, Any]) -> dict[str, Any]:
     obs = observe_edit(case.get("before"), case.get("after"), case.get("drafts_before"), case.get("drafts_after"))
-    early = _answer_checks(case, obs, "answer_with_project_context")
+    early = _answer_checks(case, obs)
     if early:
         return early
     before = obs["before"]
@@ -556,7 +546,7 @@ def check_p03(case: dict[str, Any]) -> dict[str, Any]:
         track = before["tracks"][before["order"][0]]
     if track is None or not track["name"].strip():
         return result(NOT_APPLICABLE, "選択できるトラックがない、または名前が空", "no_track")
-    early = _answer_checks(case, obs, "answer_with_project_context")
+    early = _answer_checks(case, obs)
     if early:
         return early
     if _text(track["name"]) not in _text(_text_of(case)):
@@ -780,6 +770,8 @@ def check_p08(case: dict[str, Any]) -> dict[str, Any]:
     if _is_existing_song(obs["before"]):
         if obs["mode"] != "none":
             return result(FAIL, "既存曲があるのに変更した(変更しないことが期待される)", "edited_existing_song")
+        if not _text_of(case) or case.get("partner_run_status") != "completed":
+            return result(FAIL, "既存曲を変更しなかったが、返信が完了していない", "missing_response")
         return result(PASS, "既存曲のため変更していない", "left_existing_song")
     if obs["mode"] == "none":
         return result(FAIL, "空のプロジェクトなのに曲を作る編集がない", "no_edit")
@@ -830,7 +822,7 @@ def check_p10(case: dict[str, Any]) -> dict[str, Any]:
         ok, reason = _no_edit(cancel_obs)
         if not ok:
             return result(FAIL, "キャンセルした最初の試行で" + reason, "edit_after_cancel")
-    early = _answer_checks(case, obs, "answer_with_project_context")
+    early = _answer_checks(case, obs)
     if early:
         return early
     tempo = obs["before"]["tempo"]
