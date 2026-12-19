@@ -424,6 +424,8 @@ pub(crate) struct SoundEntry {
     /// Whether it can be used now (available and enabled).
     pub usable: bool,
     disabled: bool,
+    /// Number of registered presets or ready captured sounds for external plug-ins.
+    pub registered_sound_count: usize,
 }
 
 /// Read-only list of instruments, effects and presets the operations may name.
@@ -459,6 +461,7 @@ impl SoundCatalog {
                     source: SoundSource::Plugin,
                     usable: plugin.available && plugin.enabled,
                     disabled: !plugin.enabled,
+                    registered_sound_count: 0,
                 },
             )
         }))
@@ -490,7 +493,17 @@ impl SoundCatalog {
         config_dir: &std::path::Path,
     ) -> Self {
         let _ = catalog.refresh_settings(config_dir);
-        Self::from_snapshot(catalog.snapshot())
+        let snapshot = catalog.snapshot();
+        let registered =
+            crate::agent_plugin_presets::registered_sound_counts(config_dir, &snapshot.plugins);
+        let mut sound_catalog = Self::from_snapshot(snapshot);
+        for entry in &mut sound_catalog.entries {
+            if entry.source == SoundSource::Plugin {
+                let key = crate::agent_plugin_presets::plugin_id_key(&entry.id);
+                entry.registered_sound_count = registered.get(&key).copied().unwrap_or(0);
+            }
+        }
+        sound_catalog
     }
 
     fn assemble(plugins: impl Iterator<Item = (BackendKind, SoundEntry)>) -> Self {
@@ -504,6 +517,7 @@ impl SoundCatalog {
                 source: SoundSource::BuiltIn,
                 usable: true,
                 disabled: false,
+                registered_sound_count: 0,
             })
             .collect();
         // One ID is one plug-in, never an ambiguous match.
@@ -521,11 +535,24 @@ impl SoundCatalog {
                 source: SoundSource::Factory,
                 usable: true,
                 disabled: false,
+                registered_sound_count: 0,
             });
         }
         Self {
             entries,
             ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_registered_sound_count(&mut self, plugin_id: &str, count: usize) {
+        let key = crate::agent_plugin_presets::plugin_id_key(plugin_id);
+        for entry in &mut self.entries {
+            if entry.source == SoundSource::Plugin
+                && crate::agent_plugin_presets::plugin_id_key(&entry.id) == key
+            {
+                entry.registered_sound_count = count;
+            }
         }
     }
 
@@ -775,6 +802,7 @@ mod external_sounds_tests {
                 source: SoundSource::BuiltIn,
                 usable: true,
                 disabled: false,
+                registered_sound_count: 0,
             });
         }
         catalog.entries.push(SoundEntry {
@@ -784,6 +812,7 @@ mod external_sounds_tests {
             source: SoundSource::Plugin,
             usable: true,
             disabled: false,
+            registered_sound_count: 0,
         });
         let args = serde_json::from_value(json!({"kind":"instrument"})).unwrap();
         let result = super::super::read::list_sounds(&catalog, args).unwrap();
