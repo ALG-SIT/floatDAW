@@ -111,7 +111,11 @@ pub struct CpalOutputStream {
 
 /// Open CPAL input stream with preallocated sample-format conversion.
 pub struct CpalInputStream {
+    #[cfg(not(target_os = "linux"))]
     stream: cpal::Stream,
+    // Control thread only. Some ALSA PCMs cannot pause; stopping them is terminal.
+    #[cfg(target_os = "linux")]
+    stream: std::sync::Mutex<Option<cpal::Stream>>,
     error_code: Arc<AtomicU8>,
 }
 
@@ -122,12 +126,51 @@ impl CpalOutputStream {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl CpalInputStream {
+    fn input_handle(&self) -> Result<std::sync::MutexGuard<'_, Option<cpal::Stream>>, AudioError> {
+        self.stream
+            .lock()
+            .map_err(|_| AudioError::new(AudioErrorKind::Backend, "input control lock poisoned"))
+    }
+}
+
 impl AudioInputStream for CpalInputStream {
     fn start(&self) -> Result<(), AudioError> {
+        #[cfg(target_os = "linux")]
+        return self
+            .input_handle()?
+            .as_ref()
+            .ok_or_else(|| {
+                AudioError::new(
+                    AudioErrorKind::StreamInvalidated,
+                    "input closed; reopen for a new take",
+                )
+            })?
+            .play()
+            .map_err(map_cpal_error);
+        #[cfg(not(target_os = "linux"))]
         self.stream.play().map_err(map_cpal_error)
     }
 
     fn stop(&self) -> Result<(), AudioError> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut handle = self.input_handle()?;
+            let Some(stream) = handle.as_ref() else {
+                return Ok(());
+            };
+            match stream.pause() {
+                Err(error) if error.kind() == cpal::ErrorKind::UnsupportedOperation => {
+                    // CPAL ALSA Drop wakes and joins the input worker. Never report
+                    // a successful stop while the producer can still feed the writer.
+                    drop(handle.take());
+                    Ok(())
+                }
+                result => result.map_err(map_cpal_error),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         self.stream.pause().map_err(map_cpal_error)
     }
 
@@ -367,7 +410,13 @@ impl AudioInputAdapter for CpalBackend {
                 "DSD input is unsupported",
             )),
         }?;
-        Ok(CpalInputStream { stream, error_code })
+        Ok(CpalInputStream {
+            #[cfg(not(target_os = "linux"))]
+            stream,
+            #[cfg(target_os = "linux")]
+            stream: std::sync::Mutex::new(Some(stream)),
+            error_code,
+        })
     }
 }
 
@@ -1116,5 +1165,46 @@ mod buffer_negotiation_tests {
         assert!(
             supported_block_size(512, cpal::SupportedBufferSize::Range { min: 0, max: 0 }).is_err()
         );
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux_capture_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires isolated ALSA default routed to a non-pausable PulseAudio monitor"]
+    fn stop_nonpausable_input() {
+        assert_eq!(
+            std::env::var("FLOAT_TEST_VIRTUAL_INPUT").as_deref(),
+            Ok("1")
+        );
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&frames);
+        let stream = CpalBackend::new()
+            .open_input(
+                InputStreamRequest {
+                    device_id: Some("alsa:default".into()),
+                    sample_rate: 48000,
+                    channels: 2,
+                    block_size: 256,
+                },
+                Box::new(move |samples| {
+                    seen.fetch_add(samples.len() / 2, Ordering::Relaxed);
+                }),
+            )
+            .unwrap();
+        stream.start().unwrap();
+        let start = std::time::Instant::now();
+        while frames.load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stream.stop().unwrap();
+        assert_eq!(
+            Arc::strong_count(&frames),
+            1,
+            "callback must have been dropped"
+        );
+        stream.stop().unwrap();
+        assert!(stream.start().is_err());
     }
 }
