@@ -168,6 +168,11 @@ target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗�
 
 `plugin_health[].underruns` は測定区間の前後差で評価し、`capture` の dropped/xrun とは区別する。
 
+`export_audio` はジョブ開始のみを応答する。終端を1回のRPCで待つには `"wait": true` を付け、
+必要に応じて `timeout_ms` を指定する。応答は終端進捗イベント（`done`、`error`、`artifact`）で、
+`artifact.files[].blake3` と実ファイル、`artifact` の範囲・レートとWAVヘッダを照合する。
+待たずに `shutdown` した場合、進行中の書き出しは警告なく捨てられる。
+
 トラックのsoloなどの編集で `audio graph activation is busy` が返った場合は、処理中のcallback／helperが完了してから再試行する。
 `audio graph activation requires plug-in recovery` は別の状態であり、待機だけで解消するとは限らない。
 起動中にhelperが入力区間を取りこぼすと、healthが `available` でも最終レシートに `InputGap` が残り、安全なgraph切替を拒否する。
@@ -290,11 +295,13 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node scripts/ui-screens.mjs --out /tmp
 ```sh
 python3 scripts/verify_installed_headless.py --install-root '/Applications/Float DAW.app' --output tmp/installed-acceptance
 # Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
+# Linux (.deb/.rpm): python3 scripts/verify_installed_headless.py --install-root /usr/bin --output tmp/installed-acceptance
 ```
 
 この検証スクリプトはPythonを使う。headless操作とEmbeddingGemma 2による音色検索には、Pythonは不要である。
 インストール済みの5バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
-MIDI作成、preview、RT capture、save/restart、FLAC・MP3・M4Aの書き出しと読み戻しを検証する。`--plugin-id`で実音源も指定できる。
+MIDI作成、preview、Undo／Redo、RT capture、save/restart、WAV・FLAC・MP3・M4Aの書き出しと読み戻し、
+同梱デモの読み込みと再生を検証する。Linuxでは`/usr/bin`の隣の`lib/Float DAW`をリソースとして読む。`--plugin-id`で実音源も指定できる。
 保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの
 実インストール後に同じ検証を実行する。
 

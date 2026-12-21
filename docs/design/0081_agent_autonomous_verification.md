@@ -54,6 +54,10 @@ Float DAW のすべての機能を、人間の目・耳・手を介さずにコ�
   `capture_start {path, sample_rate?}` / `capture_stop` → `OutputCaptureReport`, `capture_status`,
   `runtime_metrics`（xrun, callback timing, graph swaps）, `wait_revision {min_revision, timeout_ms}`,
   `wait_transport {playing: bool, timeout_ms}`。
+* `export_audio` は既定でジョブ開始のみを応答する。`"wait": true`（任意）を付けた場合のみ、
+  ジョブ開始前にイベント購読を始め、このジョブの終端 `float://export-progress`（`done`、`error`、`artifact`）
+  まで応答を保留する。`timeout_ms`（任意、`wait` と共に指定）で待ち上限を設け、
+  超過時はジョブを残したままエラーを返す。
 * HTTP: 同一ディスパッチを `POST http://127.0.0.1:<port>/invoke/<method>`（body=params JSON、
   ヘッダ `Authorization: Bearer <token>`）と `GET /events`（SSE）でも提供する。これは層 3 の
   ブラウザ UI が `__TAURI_INTERNALS__` shim から呼ぶための経路。CORS は `http://127.0.0.1:*` のみ許可。

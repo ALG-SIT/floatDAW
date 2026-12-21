@@ -18,9 +18,25 @@ import threading
 import time
 import urllib.request
 import uuid
+import wave
 
 
 LAME_SOURCE_SHA256 = 'ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e'
+
+
+def installed_layout(install):
+    """Returns (binary_dir, resource_dir) for macOS, Windows, and Linux installs.
+
+    macOS keeps both inside the .app. Windows installs resources next to the exe.
+    Linux .deb/.rpm installs binaries in <prefix>/bin and Tauri resources in
+    <prefix>/lib/<productName>; a portable directory keeps them side by side.
+    """
+    if install.suffix == '.app':
+        return install / 'Contents/MacOS', install / 'Contents/Resources'
+    linux_resources = install.parent / 'lib' / 'Float DAW'
+    if not (install / 'third-party').is_dir() and linux_resources.is_dir():
+        return install, linux_resources
+    return install, install
 
 
 def verify_lame_resources(resource_dir):
@@ -146,6 +162,17 @@ def inspect_encoded_audio(path, extension):
             raise RuntimeError('M4A export is not Apple Lossless (ALAC)')
         result['audio_payload_bytes'] = payload
         result['codec'] = 'alac'
+    elif extension == 'wav':
+        if data[:4] != b'RIFF' or data[8:12] != b'WAVE':
+            raise RuntimeError('WAV export has invalid RIFF/WAVE magic')
+        try:
+            with wave.open(str(path), 'rb') as reader:
+                result.update(channels=reader.getnchannels(), sample_rate=reader.getframerate(),
+                              bits_per_sample=reader.getsampwidth() * 8, samples=reader.getnframes())
+        except wave.Error as error:
+            raise RuntimeError(f'WAV export is not readable PCM: {error}') from error
+        if result['samples'] <= 0 or result['channels'] < 1:
+            raise RuntimeError('WAV export does not contain audio frames')
     else:
         raise RuntimeError(f'unsupported acceptance format: {extension}')
     return result
@@ -187,8 +214,7 @@ def main():
     parser.add_argument('--plugin-id', default='builtin:float.synth')
     args = parser.parse_args()
     install = args.install_root.resolve()
-    binaries = install / 'Contents/MacOS' if install.suffix == '.app' else install
-    resources = install / 'Contents/Resources' if install.suffix == '.app' else install
+    binaries, resources = installed_layout(install)
     suffix = '.exe' if os.name == 'nt' else ''
     cli = binaries / ('floatctl' + suffix)
     out = args.output.resolve()
@@ -399,6 +425,16 @@ def main():
                     for i, note in enumerate([60, 64, 67, 72])], 'events': [], 'local_start': 0, 'local_len': 3840000}}}}
         ]}})
         report['before'] = preview()
+        # The edit must change the rendered sound, and Undo/Redo must restore it.
+        call('undo')
+        undone = call('render_preview', {'range': {'start_sample': 0, 'end_sample': 48000}})
+        undone_peak = max(map(abs, undone['audio']), default=0)
+        if undone_peak >= report['before']['peak'] * 0.01:
+            raise RuntimeError('undo did not remove the edited instrument track from the rendered audio')
+        call('redo')
+        report['undo_redo'] = {'undone_peak': undone_peak, 'redone': preview()}
+        if report['undo_redo']['redone']['peak'] != report['before']['peak']:
+            raise RuntimeError('redo did not restore the edited render')
         call('play')
         try:
             capture = json.loads(invoke(['--project', str(project), 'capture', str(out / 'capture.wav'), '--seconds', '1']))
@@ -430,7 +466,7 @@ def main():
         if any(h['status'] != 'available' for h in report['plugin_health']):
             raise RuntimeError('installed plugin degraded after restart')
 
-        formats = ('flac', 'mp3', 'm4a')
+        formats = ('wav', 'flac', 'mp3', 'm4a')
         report['audio_exports'] = {}
         export_dir = out / 'audio-exports'
         export_dir.mkdir()
@@ -477,6 +513,22 @@ def main():
                 raise RuntimeError(f'{extension} export decoded to silent audio')
             report['decoded_audio_exports'][extension] = decoded
             shutdown()
+
+        # A bundled demo must be found in the installed factory resources and play
+        # through the installed runtime, not a source checkout.
+        project = out / 'demo-host.floatproj'
+        launch(True)
+        demo_project = out / 'demo.floatproj'
+        call('create_project_from_template', {'template_id': 'factory:kaleido', 'path': str(demo_project)})
+        shutdown()
+        project = demo_project
+        launch()
+        demo_state = call('state')
+        if not demo_state['tracks']:
+            raise RuntimeError('installed factory demo opened without tracks')
+        report['demo'] = {'template_id': 'factory:kaleido', 'tracks': len(demo_state['tracks']),
+                          'preview': preview(960000)}
+        shutdown()
         report['passed'] = True
     except Exception as error:
         report['error'] = str(error)

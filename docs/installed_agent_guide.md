@@ -21,6 +21,13 @@ $ctl = Join-Path $installation.InstallLocation.Trim('"') 'floatctl.exe'
 
 全ユーザー向けの場合は同じキーを`HKLM:`から読む。NSISの`both`モードはMultiUser初期化を使うため、`/D=...`だけで最終インストール先を決めない。ユーザー単位の既定は`$env:LOCALAPPDATA\Programs\Float DAW`である。
 
+Linuxの`.deb`／`.rpm`では、`floatctl`とruntimeが`/usr/bin`に、同梱音源やデモなどのリソースが`/usr/lib/Float DAW`に入る。画面と音声機器がなくても`--no-audio`で起動できるが、runtimeはGTK 3、WebKitGTK 4.1、ALSAの共有ライブラリを読み込むため、パッケージの依存関係を入れておく。
+
+```sh
+CTL=/usr/bin/floatctl
+"$CTL" guide
+```
+
 CLIは同じフォルダのruntimeを探す。CLIを別の場所へコピーした場合は`FLOAT_DESKTOP_BIN`でruntimeを指定する。PATHへの追加は任意である。
 
 ## 起動と操作の取得
@@ -69,7 +76,7 @@ MIDIトラックには利用可能な`instrument`、処理には`effect`を選�
 
 peakとRMSが有限でゼロでないこと、dropped samples、xrunの増分、`tracks[].plugin_health`とunderrunの増分を確認する。`render_preview`と`export_audio`はファイルへレンダリングし、`analyze_project`は全体のラウドネス、スペクトル、クリッピング、ステレオ指標を返す。引数は`describe`で取得する。
 
-プレビューの`fidelity`と書き出し進捗の`warnings`を確認する。書き出し要求はジョブを開始するため、終端の進捗イベントを待ってから出力音声を検査する。
+プレビューの`fidelity`と書き出し進捗の`warnings`を確認する。書き出し要求はジョブを開始するため、終端の進捗イベントを待ってから出力音声を検査する。`export_audio`に`"wait": true`を付けると、この終端待ちをRPC呼び出し側で完結できる。応答はジョブの終端進捗イベント（`done`、`error`、成果物の`artifact`）で、`artifact.files[].blake3`と実際のファイルの照合、`artifact`の範囲・レートとWAVヘッダの照合まで1回の操作で検証できる。`timeout_ms`で待ち上限を指定できる。待ちを付けないまま`shutdown`すると書き出しは警告なく捨てられるため、一操作で終えるスクリプトでは`"wait": true`を使う。
 
 ## 保存と再起動
 
