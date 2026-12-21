@@ -86,3 +86,4 @@
 | [ADR-0138: Jevと好みの記憶を廃止する](0138-retire-jev-and-partner-memory.md) | `0138-retire-jev-and-partner-memory.md` |
 | [ADR-0139: 内蔵Partnerの自律編集](0139-partner-autonomy.md) | `0139-partner-autonomy.md` |
 | [ADR-0140: プラグイン形式の対応レベルと「実験的」の意味](0140-plugin-support-levels.md) | `0140-plugin-support-levels.md` |
+| [ADR-0142: 外部CLAPの検出](0142-external-clap-discovery.md) | `0142-external-clap-discovery.md` |

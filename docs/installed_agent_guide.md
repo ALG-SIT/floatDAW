@@ -64,7 +64,7 @@ MIDIトラックには利用可能な`instrument`、処理には`effect`を選�
 
 `get_plugin_editor_state`からパラメータIDと範囲を取得し、`set_plugin_editor_parameters`へ`instance_id`、`parameters`、`base_revision`を渡す。ネイティブエディタはGUIで使う。
 
-サンプル音源は、起動していてもprogramが空なら音を出さない。ホストのパラメータで扱えないvendor presetは、状態を保存したプロジェクトから復元する。`.nki`と`.nksf`は汎用のplugin stateではない。プラグインのライセンス、ライブラリ、CPU architectureをインストール先と一致させる。対応形式はVST3、macOSのAU、CLAPである。VST2の`.vst`とCPU architectureをまたぐbridgeは対象外である。
+サンプル音源は、起動していてもprogramが空なら音を出さない。ホストのパラメータで扱えないvendor presetは、状態を保存したプロジェクトから復元する。`.nki`と`.nksf`は汎用のplugin stateではない。プラグインのライセンス、ライブラリ、CPU architectureをインストール先と一致させる。対応形式はVST3、macOSのAU、CLAPである。CLAPは`.clap`をCLAP仕様の場所（macOSは`/Library/Audio/Plug-Ins/CLAP`と`~/Library/Audio/Plug-Ins/CLAP`、Windowsは`%COMMONPROGRAMFILES%\CLAP`と`%LOCALAPPDATA%\Programs\Common\CLAP`、Linuxは`~/.clap`と`/usr/lib/clap`）と、環境変数`CLAP_PATH`（Unixは`:`、Windowsは`;`区切り）のディレクトリから探す。検出した外部CLAPはカタログに`experimental`で表示するが、音声処理にはまだ対応しておらず（#128）、`available: false`でチェーンに挿入できない。VST2の`.vst`とCPU architectureをまたぐbridgeは対象外である。
 
 ```sh
 "$CTL" --project P play
