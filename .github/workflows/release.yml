@@ -1,10 +1,11 @@
 name: Release
 
-# Windows インストーラー専用。CI 時間を抑えるため、
+# Windows インストーラーと Linux 配布物（deb と展開版）のビルド。CI 時間を抑えるため、
 # PR やブランチ push では回さず、タグ push か手動実行のときだけ起動する。
 #
 # macOS の .app / .dmg はこの workflow では作らない。同じものを
 # 手元の Mac の `bun run bundle` で生成できるため（docs/windows_build.md）。
+# Linux の rpm と AppImage は受け入れ試験が未整備のため扱わない。
 on:
   push:
     tags: ["v*"]
@@ -150,5 +151,124 @@ jobs:
           done < <(find . -type f \( -name '*.exe' -o -name '*.msi' -o -name 'float-daw-lame-source.tar.gz' \))
           if [ "$uploaded" -eq 0 ]; then
             echo "no installer produced" >&2
+            exit 1
+          fi
+
+  linux-portable:
+    # deb をビルドし、展開版とチェックサムの生成、展開後の受け入れ試験までを
+    # 1 つのジョブで行う。手順は scripts/release-linux.sh に共通化してあり、
+    # ローカルでも同じものを実行できる（docs/linux_portable.md）。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      # 既定の GITHUB_TOKEN は読み取り専用になり得る。draft リリースへの
+      # アップロードに書き込みが要る。
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Release executables must contain the real VST3 bridge. Pin the SDK
+      # and its submodules; a source-only checkout would silently build stubs.
+      - name: Checkout VST3 SDK
+        uses: actions/checkout@v7
+        with:
+          repository: steinbergmedia/vst3sdk
+          ref: 58f8da7936800732561402d7936584ca4505de07
+          path: external/vst3sdk
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-release
+          key: linux-x86_64
+          # main の手動ビルドで保存し、タグは default branch のキャッシュを再利用する。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
+
+      - name: Install Linux build and runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libasound2-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+
+      - run: bun install --frozen-lockfile
+        working-directory: apps/desktop
+
+      # 展開版は deb から作るため、bundle の対象は deb だけにする。
+      # `e2e` feature はテスト専用なので既定 feature のまま。
+      - name: Build deb
+        run: bun run bundle --bundles deb
+        working-directory: apps/desktop
+
+      # 成果物の glibc 下限はビルド環境に従う。docs/linux_portable.md の
+      # 必要環境と突き合わせられるよう、弱いシンボルを除いて記録する。
+      # ubuntu-24.04 に固定しているのは、ビルド環境の差し替えで互換性の
+      # 下限が暗黙に変わらないようにするため。
+      - name: Record glibc floor of shipped binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          dpkg-deb -x "$deb" "$work/pkg"
+          for bin in float-desktop floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
+            floor=$(objdump -T "$work/pkg/usr/bin/$bin" | awk '$2!="w"' \
+              | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 || true)
+            echo "$bin glibc floor: ${floor:-none}"
+          done
+
+      - name: Package portable archive, checksums, and acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          if [ -z "$deb" ]; then
+            echo 'deb missing from bundle output' >&2
+            exit 1
+          fi
+          bash scripts/release-linux.sh "$deb" "$RUNNER_TEMP/linux-release"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: float-daw-linux-x86_64
+          path: |
+            ${{ runner.temp }}/linux-release/**
+            apps/desktop/src-tauri/binaries/sidecars.manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload to draft release
+        if: github.ref_type == 'tag' || inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/linux-release"
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --draft --title "$TAG" --notes "Automated build from ${{ github.sha }}."
+          uploaded=0
+          while IFS= read -r file; do
+            gh release upload "$TAG" --clobber "$file"
+            uploaded=$((uploaded + 1))
+          done < <(find . -type f \( -name '*.deb' -o -name '*.tar.gz' -o -name '*.sha256' \))
+          if [ "$uploaded" -eq 0 ]; then
+            echo "no linux artifact produced" >&2
             exit 1
           fi
