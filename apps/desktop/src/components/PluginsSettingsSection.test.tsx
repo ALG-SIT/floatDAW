@@ -129,7 +129,8 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).toContain("Diva");
     expect(container.textContent).toContain("Float Synth");
     expect(container.textContent).toContain("VST3");
-    expect(container.textContent).toContain("CLAP");
+    expect(container.textContent).toContain("CLAP (Experimental)");
+    expect(container.textContent).not.toContain("VST3 (Experimental)");
     expect(container.textContent).toContain("Component failed AU validation");
     expect(container.textContent).toContain("Unconfirmed");
     expect(container.textContent).toContain("Changes apply on next project launch");

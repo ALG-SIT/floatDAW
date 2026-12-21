@@ -1952,7 +1952,7 @@ impl ClapHostInstance {
     }
 }
 
-/// Backend exposing the same DSP through Float's minimal CLAP wrapper.
+/// CLAP backend. It lists no plug-ins until external discovery lands (ADR-0140).
 #[derive(Default)]
 pub struct ClapBackend;
 

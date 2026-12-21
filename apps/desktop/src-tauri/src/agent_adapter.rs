@@ -643,7 +643,7 @@ impl SharedAgentAdapter for DesktopAgentAdapter {
         let mut descriptions = vec![
             description::<PluginCatalogArgs>(
                 "get_plugin_catalog",
-                "Read installed plug-ins and scan status. Filter by query, role, or usable_only; results are paged (default 50, use next_offset for more).",
+                "Read installed plug-ins and scan status. Filter by query, role, or usable_only; results are paged (default 50, use next_offset for more). `support` is a confidence label: experimental plug-ins work the same as stable ones.",
             ),
             description::<EmptyArgs>("get_plugin_scan_status", "Read plug-in discovery progress."),
             description::<OpenPluginEditorArgs>(
@@ -1641,6 +1641,9 @@ mod plugin_catalog_page_tests {
     #[test]
     fn page_tells_partners_the_adr_0140_support_level() {
         let mut snapshot = large_catalog();
+        // Built-in is stable on every OS; VST3 is experimental on Linux.
+        snapshot.plugins[0].backend = float_plugin::BackendKind::BuiltIn;
+        snapshot.plugins[0].support = float_plugin::PluginSupportLevel::Stable;
         snapshot.plugins[1].backend = float_plugin::BackendKind::Clap;
         snapshot.plugins[1].support = float_plugin::PluginSupportLevel::Experimental;
         let page = plugin_catalog_page(snapshot, &PluginCatalogArgs::default());

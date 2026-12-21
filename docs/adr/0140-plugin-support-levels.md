@@ -25,7 +25,7 @@ v0.5.1では、LinuxでVST3とCLAP、macOSとWindowsでCLAPを扱えるように
 
 対応レベルは`float_plugin::BackendKind::support_level_on`だけが決める。プラグインカタログの各項目は実行中のOSのレベルを`support`として持つ。キャッシュから読んだカタログでも読み込み時に計算し直すため、別のビルドで書いた値は残らない。UIは形式の見出しと各プラグインの状態に「実験的」と表示する。AIパートナーのカタログ応答にも同じ`support`を含める。
 
-旧カタログの`clap:float.eq`と`clap:float.comp`は廃止する。プロジェクトの読み込み時に、チェーンとオートメーションの対象にあるこの2つのIDを`builtin:float.eq`と`builtin:float.comp`に書き換える。パラメータ名は内蔵版と同じなので、値とオートメーションはそのまま引き継がれる。
+旧カタログの`clap:float.eq`と`clap:float.comp`は廃止する。プロジェクトの読み込み時に、チェーンとオートメーションの対象にあるこの2つのIDを`builtin:float.eq`と`builtin:float.comp`に書き換える。パラメータ名は内蔵版と同じなので、値とオートメーションはそのまま引き継がれる。文書の構造は変わらず、書き換えた結果は以前の版のアプリでも内蔵プラグインとして読めるため、`schema_version`は上げない。旧版が書いたカタログのキャッシュにこの2つが残っていても、読み込み時に取り除く。
 
 `float-self-clap`が作る`FloatDSP.clap`（`dev.floatdaw.self-eq`、`dev.floatdaw.self-comp`）は、CLAPホスト経路の試験用プラグインとして残す。カタログには載せず、テストとCIで外部CLAPの読み込みを確かめるために使う。書き換えの対象にも含めない。
 

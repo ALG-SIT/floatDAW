@@ -703,6 +703,8 @@ fn read_catalog(path: &Path) -> Option<Vec<PluginCatalogEntry>> {
         return None;
     }
     let mut entries: Vec<PluginCatalogEntry> = serde_json::from_slice(&bounded).ok()?;
+    // ADR-0140: a cache written by an earlier build may still list the retired stand-ins.
+    entries.retain(|entry| !matches!(entry.id.as_str(), "clap:float.eq" | "clap:float.comp"));
     for entry in &mut entries {
         entry.support = entry.backend.support_level();
     }
@@ -1611,6 +1613,51 @@ mod tests {
         assert!(matches!(restored.status.phase, PluginScanPhase::Ready));
         manager.apply_disabled(&[]).unwrap();
         assert!(manager.snapshot().plugins[0].enabled);
+    }
+
+    #[test]
+    fn cached_catalog_recomputes_support_and_drops_retired_clap_stand_ins() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("plugin-catalog.json");
+        let entry = |id: &str, backend: BackendKind, support: Option<&str>| {
+            let mut entry = serde_json::to_value(PluginCatalogEntry {
+                id: id.to_owned(),
+                backend,
+                support: float_plugin::PluginSupportLevel::Unsupported,
+                name: id.to_owned(),
+                role: PluginCapability::Effect,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            })
+            .unwrap();
+            match support {
+                Some(support) => entry["support"] = support.into(),
+                None => drop(entry.as_object_mut().unwrap().remove("support")),
+            }
+            entry
+        };
+        // A label written by another build, an entry from before the field
+        // existed, and the stand-ins an earlier build advertised.
+        let cached = serde_json::json!([
+            entry(
+                "builtin:float.eq",
+                BackendKind::BuiltIn,
+                Some("experimental")
+            ),
+            entry("clap:vendor.reverb", BackendKind::Clap, None),
+            entry("clap:float.eq", BackendKind::Clap, Some("stable")),
+            entry("clap:float.comp", BackendKind::Clap, None),
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&cached).unwrap()).unwrap();
+
+        let entries = read_catalog(&path).unwrap();
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["builtin:float.eq", "clap:vendor.reverb"]);
+        for entry in &entries {
+            assert_eq!(entry.support, entry.backend.support_level(), "{}", entry.id);
+        }
     }
 
     #[test]
