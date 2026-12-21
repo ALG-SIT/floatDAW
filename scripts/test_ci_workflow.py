@@ -54,11 +54,11 @@ class WorkflowWiringTests(unittest.TestCase):
                 with self.subTest(job=job, command=command):
                     self.assertIn('run: |\n          sudo prlimit --pid $$ --memlock=268435456:268435456\n          ' + command, body)
 
-    def test_release_vst3_inherits_bounded_memlock_in_same_shell(self):
+    def test_release_vst3_uses_runner_memlock_limit(self):
         release = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
         body = re.search(r'(?ms)^  linux-portable:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', release).group(1)
-        self.assertIn('run: |\n          sudo prlimit --pid $$ --memlock=268435456:268435456\n'
-                      '          bash scripts/verify-linux-vst3.sh /usr/bin', body)
+        self.assertIn('run: bash scripts/verify-linux-vst3.sh /usr/bin', body)
+        self.assertNotRegex(body, r'--memlock|ulimit\s+-[SH]?l')
 
     def test_rust_tests_build_and_select_same_worktree_plugin_host(self):
         body = re.search(r'(?ms)^  rust-test:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', WORKFLOW).group(1)

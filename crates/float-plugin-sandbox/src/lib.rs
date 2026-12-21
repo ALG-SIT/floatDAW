@@ -339,6 +339,9 @@ const V2_AUDIO_SLOT_BYTES: usize = MAX_AUDIO_BUSES * V2_BUS_AUDIO_BYTES * 2;
 // Dedicated cache-line-aligned doorbell region; no legacy offsets change.
 const DOORBELL_BASE: usize = (V2_AUDIO_BASE + SANDBOX_RING_BLOCKS * V2_AUDIO_SLOT_BYTES + 63) & !63;
 const WAITER_OFFSET: usize = DOORBELL_BASE + 4;
+// Reserved doorbell word, initially zero. Either primary mapping can report failure.
+#[cfg(target_os = "linux")]
+const UNLOCKED_OFFSET: usize = DOORBELL_BASE + 40;
 const MAPPED_LEN: usize = DOORBELL_BASE + 64;
 
 fn v2_header_offset(block: usize) -> usize {
@@ -5312,6 +5315,15 @@ impl SandboxGainChain {
     /// Marks the instance as deliberately closed before engine-owned teardown.
     pub fn mark_intentionally_closed(&self) {
         self.set_health(PluginHealth::IntentionallyClosed);
+    }
+
+    /// Whether both primary transport mappings were successfully pinned at startup.
+    #[cfg(target_os = "linux")]
+    pub fn transport_locked(&self) -> bool {
+        self.transport
+            .atomic_u32(UNLOCKED_OFFSET)
+            .load(Ordering::Acquire)
+            == 0
     }
 
     /// Returns the current coarse health state.
@@ -11558,13 +11570,7 @@ impl Drop for EpochPublicationGuard<'_> {
 
 impl SandboxTransport {
     fn create(latency_samples: u32) -> Result<Self, SandboxError> {
-        let path = unique_transport_path();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.set_len(MAPPED_LEN as u64)?;
+        let (path, file) = create_transport_file(false)?;
         let mmap = Arc::new(map_file_mut(&file)?);
         let mut transport = Self {
             wake_target: None,
@@ -11597,14 +11603,7 @@ impl SandboxTransport {
     }
 
     fn anonymous(latency_samples: u32) -> Result<Self, SandboxError> {
-        let path = unique_transport_path();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        file.set_len(MAPPED_LEN as u64)?;
+        let (path, file) = create_transport_file(true)?;
         let mmap = Arc::new(map_file_mut(&file)?);
         let transport = Self {
             wake_target: None,
@@ -11677,6 +11676,10 @@ impl SandboxTransport {
                     .to_owned(),
             ));
         }
+        // Linux charges mlock per mapping even for the same physical pages.
+        #[cfg(target_os = "linux")]
+        let mmap = Arc::new(map_unlocked(&file)?);
+        #[cfg(not(target_os = "linux"))]
         let mmap = Arc::new(map_file_mut(&file)?);
         Ok(Self {
             wake_target: None,
@@ -13963,20 +13966,85 @@ impl Drop for SandboxTransport {
     }
 }
 
+fn create_transport_file(anonymous: bool) -> std::io::Result<(PathBuf, File)> {
+    let path = unique_transport_path();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let shm = Path::new("/dev/shm").join(path.file_name().unwrap());
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&shm)
+        {
+            // A sparse tmpfs file can SIGBUS on first touch. Reserve before mapping.
+            // SAFETY: file owns a live writable fd; the range is the complete transport.
+            if unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, MAPPED_LEN as libc::off_t) } == 0
+            {
+                return Ok((shm, file));
+            }
+            let _ = std::fs::remove_file(shm);
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(!anonymous)
+        .create(anonymous)
+        .truncate(anonymous)
+        .open(&path)?;
+    file.set_len(MAPPED_LEN as u64)?;
+    Ok((path, file))
+}
+
+#[cfg(target_os = "linux")]
+fn raise_memlock_limit() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls use live stack storage; preserve the kernel's hard limit.
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } == 0
+            && limit.rlim_cur < limit.rlim_max
+        {
+            limit.rlim_cur = limit.rlim_max;
+            unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
+        }
+    });
+}
+
 fn map_file_mut(file: &File) -> Result<MmapMut, SandboxError> {
-    // SAFETY: the file is resized to MAPPED_LEN before mapping and held open for
-    // the mapping lifetime. All access is mediated by fixed atomic offsets.
-    let mmap = unsafe { MmapOptions::new().len(MAPPED_LEN).map_mut(file) }
-        .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let mmap = map_unlocked(file)?;
+    #[cfg(target_os = "linux")]
+    {
+        raise_memlock_limit();
+        if lock_mapping(&mmap).is_err() {
+            SandboxTransport::mapping_atomic_u32(&mmap, UNLOCKED_OFFSET)
+                .store(1, Ordering::Release);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     lock_mapping(&mmap)?;
     Ok(mmap)
+}
+
+fn map_unlocked(file: &File) -> Result<MmapMut, SandboxError> {
+    // SAFETY: the file is resized to MAPPED_LEN before mapping and held open for
+    // the mapping lifetime. All access is mediated by fixed atomic offsets.
+    unsafe { MmapOptions::new().len(MAPPED_LEN).map_mut(file) }
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))
 }
 
 #[cfg(unix)]
 fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
     // SAFETY: the pointer and length come from a live mapping owned by `mmap`.
-    // This is called only during non-RT setup to remove major-fault/writeback
-    // risk from the later audio callback path.
+    // Called only during non-RT setup to reduce page faults during playback.
     let result = unsafe { libc::mlock(mmap.as_ptr().cast(), mmap.len()) };
     if result == 0 {
         Ok(())

@@ -8,9 +8,9 @@
 
 `~/.vst3`、`/usr/local/lib/vst3`、`/usr/lib/vst3` または `FLOAT_VST3_SEARCH_PATHS` で追加した場所にバンドルごと置く。スキャナと音声処理の子プロセスは `Name.vst3/Contents/<arch>-linux/Name.so` を開く。`<arch>` は Float の実行ファイルに対応する `x86_64` または `aarch64` など。単体ファイルの `.vst3` も引き続き読み込める。`./float-vst3-scanner --capabilities` が `vst3_sdk_bridge: false` を返す開発ビルドでは読み込めない。専用画面はこの検証の対象外（#129）。
 
-スキャンで見つかった VST3 を挿入しても原音のままで、`float-plugin-host` が `sandbox shared memory failed: Cannot allocate memory` と出力した場合は、Bash で `ulimit -Sl`（現在の上限）と `ulimit -Hl`（引き上げ可能な上限）を確認する。単位は KiB。8192（8 MiB）ではホストが共有メモリをロックできない。
+Linux では共有メモリの固定上限が 8 MiB でも 0 でも、設定を変えずに VST3 を使える。Float はサンドボックスの起動時に `RLIMIT_MEMLOCK` のソフト上限をハード上限まで引き上げ、固定できない場合も処理を続ける。`plugin_health` の `transport_locked` が `false` なら、親または子で固定できなかったことを示す。
 
-配布版の検証では 262144（256 MiB）に設定している。これは必要最小値ではない。現在の上限が低く、262144 まで引き上げられる場合は、`ulimit -Sl 262144` を実行して同じシェルから Float を起動する。引き上げられない場合は管理者に `memlock` の設定変更を依頼し、再ログインして上限を確認する。
+固定なしでは、メモリが逼迫するとページの読み込みで音が途切れることがある。上限は Bash の `ulimit -Sl`（現在値）と `ulimit -Hl`（ハード上限）で確認できる（単位は KiB）。共有メモリは `/dev/shm` に確保し、作成や容量の確保に失敗した場合は一時ディレクトリを使う。
 
 開発時は [ADR-0029](adr/0029-vst3-sdk-cmake-example-build.md) の SDK とサブモジュール、CMake、C++ コンパイラ、Python 3 を用意し、リポジトリのルートで次を実行する。検証スクリプトは一時ディレクトリに ADelay をビルドし、画面・音声機器なしでスキャン、Agent API による挿入と遅延時間の変更、Undo、保存・再読込、WAV 出力を確かめる。
 

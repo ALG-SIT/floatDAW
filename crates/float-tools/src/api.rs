@@ -4050,6 +4050,10 @@ pub struct PluginHealthView {
     /// The raw (unclamped) latency reported by the plugin.
     #[serde(default)]
     pub raw_latency: u32,
+    /// Whether both Linux sandbox mappings are locked, if a transport exists.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_locked: Option<bool>,
     /// Lifetime sandbox output misses. Compare deltas across the measured interval.
     #[serde(default)]
     pub underruns: u64,
@@ -5020,6 +5024,8 @@ fn plugin_health_views(health: &[float_engine::PluginHealthSnapshot]) -> Vec<Plu
             reason: entry.reason.clone(),
             latency_clamped: entry.latency_clamped,
             raw_latency: entry.raw_latency,
+            #[cfg(target_os = "linux")]
+            transport_locked: entry.transport_locked,
             underruns: entry.underruns,
         })
         .collect()
@@ -7206,6 +7212,8 @@ mod tests {
                 reason: None,
                 latency_clamped: true,
                 raw_latency: 5000,
+                #[cfg(target_os = "linux")]
+                transport_locked: Some(false),
                 underruns: 42,
                 latency_replan_required: false,
             },
@@ -7215,6 +7223,8 @@ mod tests {
                 reason: Some("plugin_child_exited_or_hung".to_owned()),
                 latency_clamped: false,
                 raw_latency: 0,
+                #[cfg(target_os = "linux")]
+                transport_locked: None,
                 underruns: 0,
                 latency_replan_required: false,
             },
@@ -7226,6 +7236,8 @@ mod tests {
         assert_eq!(views[0].status, PluginHealthStatus::Available);
         assert!(views[0].latency_clamped);
         assert_eq!(views[0].raw_latency, 5000);
+        #[cfg(target_os = "linux")]
+        assert_eq!(views[0].transport_locked, Some(false));
         assert_eq!(views[0].underruns, 42);
         assert_eq!(views[1].underruns, 0);
 
@@ -7358,6 +7370,8 @@ mod tests {
             reason: None,
             latency_clamped: true,
             raw_latency: 5000,
+            #[cfg(target_os = "linux")]
+            transport_locked: None,
             underruns: 0,
             latency_replan_required: false,
         }];

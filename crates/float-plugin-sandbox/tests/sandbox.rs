@@ -15,6 +15,27 @@ fn host_binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_float-plugin-host"))
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn denied_memlock_keeps_child_available() {
+    // Isolate the irreversible hard limit change from the parallel test runner.
+    if std::env::var_os("FLOAT_TEST_ZERO_MEMLOCK").is_none() {
+        let status = std::process::Command::new("prlimit")
+            .arg("--memlock=0:0")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "denied_memlock_keeps_child_available"])
+            .env("FLOAT_TEST_ZERO_MEMLOCK", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    assert!(chain.is_cross_process());
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(!chain.transport_locked());
+}
+
 #[test]
 fn editor_identity_uses_the_spawned_host_and_never_guesses_a_local_owner() {
     assert!(

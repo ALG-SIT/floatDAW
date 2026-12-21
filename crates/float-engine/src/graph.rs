@@ -1379,6 +1379,9 @@ pub struct PluginHealthSnapshot {
     pub latency_clamped: bool,
     /// The raw (unclamped) latency reported by the plugin.
     pub raw_latency: u32,
+    /// Whether both Linux sandbox mappings are locked, if a transport exists.
+    #[cfg(target_os = "linux")]
+    pub transport_locked: Option<bool>,
     /// Lifetime count of missed sandbox output blocks; separate from device xruns.
     pub underruns: u64,
     /// The plug-in's current latency differs from the latency this graph was
@@ -6357,6 +6360,8 @@ impl CompiledGraph {
                 health.push(PluginHealthSnapshot {
                     instance_id: warning.instance_id,
                     health: PluginHealth::Unavailable,
+                    #[cfg(target_os = "linux")]
+                    transport_locked: None,
                     reason: Some(warning.code.to_owned()),
                     latency_clamped: false,
                     raw_latency: 0,
@@ -6388,6 +6393,8 @@ impl CompiledGraph {
                         },
                         latency_clamped: is_clamped,
                         raw_latency: raw_lat,
+                        #[cfg(target_os = "linux")]
+                        transport_locked: Some(chain.transport_locked()),
                         underruns: chain.underrun_count(),
                         latency_replan_required: false,
                     });
