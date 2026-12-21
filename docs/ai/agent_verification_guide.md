@@ -168,6 +168,11 @@ target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗�
 
 `plugin_health[].underruns` は測定区間の前後差で評価し、`capture` の dropped/xrun とは区別する。
 
+`export_audio` はジョブ開始のみを応答する。終端を1回のRPCで待つには `"wait": true` を付け、
+必要に応じて `timeout_ms` を指定する。応答は終端進捗イベント（`done`、`error`、`artifact`）で、
+`artifact.files[].blake3` と実ファイル、`artifact` の範囲・レートとWAVヘッダを照合する。
+待たずに `shutdown` した場合、進行中の書き出しは警告なく捨てられる。
+
 トラックのsoloなどの編集で `audio graph activation is busy` が返った場合は、処理中のcallback／helperが完了してから再試行する。
 `audio graph activation requires plug-in recovery` は別の状態であり、待機だけで解消するとは限らない。
 起動中にhelperが入力区間を取りこぼすと、healthが `available` でも最終レシートに `InputGap` が残り、安全なgraph切替を拒否する。
