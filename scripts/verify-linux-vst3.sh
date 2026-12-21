@@ -15,7 +15,8 @@ cmake --build "$work/build" --target adelay -j 4
 mkdir "$FLOAT_VST3_SEARCH_PATHS"
 cp -R "$work/build/VST3/Release/adelay.vst3" "$FLOAT_VST3_SEARCH_PATHS/"
 python3 -u - "$bin" "$work" <<'PY'
-import json, math, os, subprocess, sys, time, uuid, wave
+import fcntl, json, math, os, resource, subprocess, sys, time, uuid, wave
+from contextlib import contextmanager
 from pathlib import Path
 
 bin_dir, root = map(Path, sys.argv[1:])
@@ -40,8 +41,42 @@ def run(*args):
 def call(op, **params):
     return run('--project', project, op, json.dumps(params))
 
-def launch(*args):
-    return run('launch', '--project', project, '--no-audio', '--http-port', '0', *args)
+def children(pid):
+    for f in Path(f'/proc/{pid}/task').glob('*/children'):
+        try:
+            for child in f.read_text().split():
+                # Under emulation /proc/.../exe can refer to the interpreter.
+                yield child, Path(f'/proc/{child}/cmdline').read_bytes().split(b'\0')
+        except FileNotFoundError:
+            continue  # a short-lived thread or child exited
+
+def diagnose(pid):
+    print('RLIMIT_MEMLOCK (bytes)', resource.getrlimit(resource.RLIMIT_MEMLOCK))
+    for log in root.glob('floatctl-runtime-*.log'):
+        print('runtime stderr', log, log.read_text(errors='replace').splitlines()[-40:])
+    if pid is None:
+        return
+    print('runtime children', [(child, argv[:2]) for child, argv in children(pid)])
+    print('sandbox mapping sizes (bytes)', [p.stat().st_size for p in root.glob(f'float-sandbox-{pid}-*.shm')])
+    state = call('state')
+    print('warnings', state.get('warnings', []))
+    print('track state', next((t for t in state['tracks'] if t['track_id'] == track), None))
+
+@contextmanager
+def runtime(*args):
+    pid = None
+    try:
+        pid = run('launch', '--project', project, '--no-audio', '--http-port', '0', *args)['pid']
+        yield pid
+    except Exception:
+        try:
+            diagnose(pid)
+        except Exception as error:
+            print('diagnostics failed:', error)
+        raise
+    finally:
+        if pid is not None:
+            call('shutdown')
 
 def command(kind, **payload):
     return {'kind': kind, 'payload': payload}
@@ -65,12 +100,13 @@ def render(label):
     print(label, 'revision', call('state')['revision'], 'peak', peak, 'rms', rms, 'onset', onset(audio))
     return audio
 
-pid = launch('--new-project')['pid']
-try:
+# Keep floatctl's runtime stderr logs inside this isolated test directory.
+os.environ['TMPDIR'] = str(root)
+track, instance, clip, effect = (str(uuid.uuid4()) for _ in range(4))
+with runtime('--new-project') as pid:
     catalog = run('--project', project, 'scan-plugins', '--seconds', '60')
     plugin = next(p for p in catalog['plugins'] if p['id'] == 'vst3:' + delay['id'])
     assert plugin['available'] and plugin['enabled'] and plugin['role'] == 'effect'
-    track, instance, clip, effect = (str(uuid.uuid4()) for _ in range(4))
     call('apply_batch', batch={'label': 'ADelay input', 'commands': [
         {'kind': 'add_track', 'payload': {'id': track, 'kind': 'midi', 'name': 'Installed acceptance'}},
         {'kind': 'insert_effect', 'payload': {'track': track, 'instance': instance, 'plugin_id': 'builtin:float.synth', 'at': 0}},
@@ -90,17 +126,8 @@ try:
     print(health)
     assert health['status'] == 'available'
     assert onset(initial) - onset(wet) == 42000 and onset(wet) > onset(dry)
-    children = Path(f'/proc/{pid}/task').glob('*/children')
-    hosts = []
-    for f in children:
-        try:
-            for child in f.read_text().split():
-                # Under emulation /proc/.../exe can refer to the interpreter.
-                argv = Path(f'/proc/{child}/cmdline').read_bytes().split(b'\0')
-                if os.fsencode(bin_dir / 'float-plugin-host') in argv and os.fsencode(bundle) in argv:
-                    hosts.append(child)
-        except FileNotFoundError:
-            continue  # a short-lived thread or child exited
+    hosts = [child for child, argv in children(pid)
+             if os.fsencode(bin_dir / 'float-plugin-host') in argv and os.fsencode(bundle) in argv]
     print('float-plugin-host', hosts)
     assert hosts
     call('undo')
@@ -115,15 +142,18 @@ try:
     blob = project / 'blobs/plugin_state' / saved['state_ref']['hash']
     print('state blob bytes', blob.stat().st_size)
     assert blob.stat().st_size > 0
-finally:
-    call('shutdown')
 
-for _ in range(100):
-    if not (project / '.floatdaw/automation.json').exists():
-        break
-    time.sleep(0.05)
-launch()
-try:
+# Discovery disappears before the old runtime releases the project lock.
+with (project / 'recovery/session.lock').open('rb') as lock:
+    for _ in range(100):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.05)
+    else:
+        raise RuntimeError('runtime did not release the session lock')
+with runtime():
     restored = current_track()['effects'][1]
     assert restored['id'] == effect and restored['plugin_id']['id'] == delay['id']
     assert restored['params']['vst3:100'] == 0.125 and restored['state_ref'] == saved['state_ref']
@@ -137,6 +167,4 @@ try:
         peak = max(map(abs, samples)) / 32768
         print('export_audio wait=true', wav.getnframes(), 'frames, peak', peak)
         assert peak > 0.001
-finally:
-    call('shutdown')
 PY
