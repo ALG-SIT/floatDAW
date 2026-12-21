@@ -109,6 +109,8 @@ jobs:
       # 導入済みのインストーラーで確かめる。手順は scripts/verify_windows_file_association.ps1
       # に共通化してあり、導入済みの Windows でもそのまま実行できる。
       - name: Verify .floatproj file association
+        # 直前の受け入れ試験が別の理由で失敗しても、関連付けの結果は独立に得る。
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW'
