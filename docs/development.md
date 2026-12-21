@@ -77,6 +77,10 @@ VST3を使う配布ビルドにはSDKが必要である。`prepare-sidecars.mjs`
 
 Windows版は`v*`タグのpushまたは手動実行で`.github/workflows/release.yml`からビルドする。macOS版はローカルで梱包する。インストーラーの設定と署名は[Windowsビルドガイド](windows_build.md)を参照する。
 
+### Linuxのリリース
+
+Linux版は同じRelease workflowの`linux-portable` jobが`v*`タグのpushまたは手動実行でビルドする。debをビルドし、展開版とチェックサムを生成して、展開後の受け入れ試験までを実行する。手順の詳細は[Linux展開版ガイド](linux_portable.md)を参照する。rpmとAppImageは受け入れ試験が未整備のため扱わない。
+
 macOS版の署名付きアプリ内更新は、[アプリ内更新の配布手順](macos_app_updates.md)に従う。通常の配布ビルドでは無効となる。
 
 ## テスト
