@@ -21,6 +21,13 @@ $ctl = Join-Path $installation.InstallLocation.Trim('"') 'floatctl.exe'
 
 全ユーザー向けの場合は同じキーを`HKLM:`から読む。NSISの`both`モードはMultiUser初期化を使うため、`/D=...`だけで最終インストール先を決めない。ユーザー単位の既定は`$env:LOCALAPPDATA\Programs\Float DAW`である。
 
+Linuxの`.deb`／`.rpm`では、`floatctl`とruntimeが`/usr/bin`に、同梱音源やデモなどのリソースが`/usr/lib/Float DAW`に入る。画面と音声機器がなくても`--no-audio`で起動できるが、runtimeはGTK 3、WebKitGTK 4.1、ALSAの共有ライブラリを読み込むため、パッケージの依存関係を入れておく。
+
+```sh
+CTL=/usr/bin/floatctl
+"$CTL" guide
+```
+
 CLIは同じフォルダのruntimeを探す。CLIを別の場所へコピーした場合は`FLOAT_DESKTOP_BIN`でruntimeを指定する。PATHへの追加は任意である。
 
 ## 起動と操作の取得

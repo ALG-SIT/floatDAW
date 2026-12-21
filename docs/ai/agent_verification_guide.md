@@ -290,11 +290,13 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node scripts/ui-screens.mjs --out /tmp
 ```sh
 python3 scripts/verify_installed_headless.py --install-root '/Applications/Float DAW.app' --output tmp/installed-acceptance
 # Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
+# Linux (.deb/.rpm): python3 scripts/verify_installed_headless.py --install-root /usr/bin --output tmp/installed-acceptance
 ```
 
 この検証スクリプトはPythonを使う。headless操作とEmbeddingGemma 2による音色検索には、Pythonは不要である。
 インストール済みの5バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
-MIDI作成、preview、RT capture、save/restart、FLAC・MP3・M4Aの書き出しと読み戻しを検証する。`--plugin-id`で実音源も指定できる。
+MIDI作成、preview、Undo／Redo、RT capture、save/restart、WAV・FLAC・MP3・M4Aの書き出しと読み戻し、
+同梱デモの読み込みと再生を検証する。Linuxでは`/usr/bin`の隣の`lib/Float DAW`をリソースとして読む。`--plugin-id`で実音源も指定できる。
 保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの
 実インストール後に同じ検証を実行する。
 
