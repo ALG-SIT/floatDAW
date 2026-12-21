@@ -188,6 +188,35 @@ describe("PluginCatalogBrowser", () => {
     expect(container.textContent).not.toContain("Experimental");
   });
 
+  it("marks experimental plug-ins in the mixer picker's search results (ADR-0140)", async () => {
+    const search = async (catalog: PluginCatalogEntry[]) => {
+      await act(async () => {
+        root.render(
+          <div>
+            <button type="button">Add effect</button>
+            <PluginCatalogBrowser ariaLabel="Effect browser" builtinEntries={builtins} catalog={catalog}
+              roles={["effect", "midi_effect"]} onInsert={vi.fn()} overlay />
+          </div>,
+        );
+      });
+      const input = document.body.querySelector<HTMLInputElement>(".plugin-ux-picker .plugin-browser-search")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "ozone");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      // The format heading is not shown while searching, so each row carries the level itself.
+      return [...document.body.querySelectorAll<HTMLButtonElement>(".plugin-ux-picker .catalog-pane button")]
+        .map(button => ({ label: button.textContent, title: button.title }));
+    };
+    const experimental = vst3Catalog.map(plugin => ({ ...plugin, support: "experimental" as const }));
+    expect(await search(experimental)).toContainEqual({
+      label: "iZotope Ozone 11 Equalizer · VST3 (Experimental)", title: "iZotope Ozone 11 Equalizer (Experimental)",
+    });
+    expect(await search(vst3Catalog)).toContainEqual({
+      label: "iZotope Ozone 11 Equalizer · VST3", title: "iZotope Ozone 11 Equalizer",
+    });
+  });
+
   it("makes a catalog instrument discoverable from the main Browser query", async () => {
     const onInsert = vi.fn();
     await act(async () => {

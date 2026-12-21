@@ -245,10 +245,12 @@ export function PluginCatalogBrowser({
     const choice = (plugin: PluginCatalogEntry, group: string): CatalogChoice => {
       const available = plugin.available && plugin.enabled;
       const checked = replacement?.id === plugin.id;
+      // Search results hide the format heading, so the row itself carries the ADR-0140 level.
+      const level = plugin.support === "experimental" ? ` (${t("plugins.experimental")})` : "";
       return {
-        key: plugin.id, label: searching ? `${plugin.name} · ${group}` : plugin.backend === "au" ? splitPluginVendor(plugin.name).product : plugin.name,
+        key: plugin.id, label: searching ? `${plugin.name} · ${group}${level}` : plugin.backend === "au" ? splitPluginVendor(plugin.name).product : plugin.name,
         disabled: disabled || !available, checked,
-        title: available ? plugin.name : `${plugin.name} · ${pluginStatus(plugin, t)}`,
+        title: available ? `${plugin.name}${level}` : `${plugin.name} · ${pluginStatus(plugin, t)}`,
         children: available ? [{ key: plugin.id, checked, disabled,
           label: plugin.backend === "builtin" ? t("send.stereo") : t("mixer.defaultOutput"),
           choose: () => onInsert(plugin) }] : undefined,
