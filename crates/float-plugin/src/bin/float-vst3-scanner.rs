@@ -102,11 +102,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let extension = if clap { "clap" } else { "vst3" };
     let mut plugins = Vec::new();
     let mut failures = Vec::new();
-    for path in request
-        .paths
-        .into_iter()
-        .filter(|path| path.extension().is_some_and(|ext| ext == extension))
-    {
+    for path in request.paths.into_iter().filter(|path| {
+        path.extension().is_some_and(|ext| {
+            // The parent's CLAP search is case-insensitive (`X.CLAP`), so the child
+            // must accept what it was handed; the VST3 comparison is unchanged.
+            if clap {
+                ext.eq_ignore_ascii_case(extension)
+            } else {
+                ext == extension
+            }
+        })
+    }) {
         if clap {
             scan_one_clap(&path, &mut plugins, &mut failures);
             continue;

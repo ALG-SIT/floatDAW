@@ -184,6 +184,10 @@ pub struct PluginCatalogManager {
     >,
     #[cfg(test)]
     test_backend_wait: Option<Arc<dyn Fn(BackendKind) + Send + Sync + std::panic::RefUnwindSafe>>,
+    #[cfg(test)]
+    test_clap_scan: Option<
+        Arc<dyn Fn() -> float_plugin::ClapCatalogReport + Send + Sync + std::panic::RefUnwindSafe>,
+    >,
 }
 
 impl std::fmt::Debug for PluginCatalogManager {
@@ -414,12 +418,34 @@ impl PluginCatalogManager {
                     if let Some(wait) = &manager.test_backend_wait {
                         wait(BackendKind::Clap);
                     }
-                    let mut clap_failures = Vec::new();
-                    if !mocked {
-                        let report = ClapBackend.scan_catalog(&clap_paths, CLAP_SCAN_BUDGET);
-                        descriptors.extend(report.plugins);
-                        clap_failures = report.failures;
+                    // Mocked scans see no installed CLAP; a complete, empty report.
+                    let mut clap_report = float_plugin::ClapCatalogReport {
+                        discovery_complete: true,
+                        ..Default::default()
+                    };
+                    #[cfg(test)]
+                    if let Some(scan) = &manager.test_clap_scan {
+                        clap_report = scan();
+                    } else if !mocked {
+                        clap_report = ClapBackend.scan_catalog(&clap_paths, CLAP_SCAN_BUDGET);
                     }
+                    #[cfg(not(test))]
+                    if !mocked {
+                        clap_report = ClapBackend.scan_catalog(&clap_paths, CLAP_SCAN_BUDGET);
+                    }
+                    // A CLAP pass that ran out of budget is partial, like a VST3 one; the
+                    // CLAP scan is not continued, so it is reported when the scan ends.
+                    let clap_partial = clap_report.timed_out
+                        || !clap_report.discovery_complete
+                        || clap_report.uninspected > 0;
+                    let clap_discovery_complete = clap_report.discovery_complete;
+                    let clap_remaining = if clap_discovery_complete {
+                        clap_report.uninspected
+                    } else {
+                        0
+                    };
+                    descriptors.extend(clap_report.plugins);
+                    let clap_failures = clap_report.failures;
                     #[cfg(test)]
                     if let Some(wait) = &manager.test_backend_wait {
                         wait(BackendKind::Au);
@@ -458,6 +484,7 @@ impl PluginCatalogManager {
                         #[cfg(not(test))]
                         let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
                         let remaining = report.discovery_complete.then_some(report.uninspected);
+                        let shown_remaining = remaining.map(|left| left + clap_remaining);
                         let stop = if remaining.is_none() {
                             Some(PluginScanStopReason::DiscoveryTimeout)
                         } else if report.uninspected > 0
@@ -485,10 +512,16 @@ impl PluginCatalogManager {
                         append_clap_failures(&mut plugins, &clap_failures);
                         replace_catalog(&mut state, plugins);
                         state.status.discovered = state.plugins.len();
-                        state.status.remaining_bundles = remaining;
-                        state.status.stop_reason = stop.clone();
+                        state.status.remaining_bundles = shown_remaining;
+                        let clap_stop =
+                            (!continuing && clap_partial).then_some(if clap_discovery_complete {
+                                PluginScanStopReason::NoProgress
+                            } else {
+                                PluginScanStopReason::DiscoveryTimeout
+                            });
+                        state.status.stop_reason = stop.clone().or(clap_stop.clone());
                         if !continuing {
-                            state.status.phase = if stop.is_some() {
+                            state.status.phase = if stop.is_some() || clap_stop.is_some() {
                                 PluginScanPhase::TimedOut
                             } else if report.failures.is_empty()
                                 && clap_failures.is_empty()
@@ -498,9 +531,7 @@ impl PluginCatalogManager {
                             } else {
                                 PluginScanPhase::Failed
                             };
-                            state.status.error = if stop
-                                == Some(PluginScanStopReason::DiscoveryTimeout)
-                            {
+                            let error = if stop == Some(PluginScanStopReason::DiscoveryTimeout) {
                                 Some(
                                     "plugin bundle discovery exceeded the scan deadline".to_owned(),
                                 )
@@ -511,6 +542,12 @@ impl PluginCatalogManager {
                                     report.failures.len() + clap_failures.len(),
                                     au_error.clone(),
                                 )
+                            };
+                            let clap_note =
+                                clap_partial_message(clap_discovery_complete, clap_remaining);
+                            state.status.error = match (error, clap_note) {
+                                (Some(error), Some(note)) => Some(format!("{error}; {note}")),
+                                (error, note) => error.or(note),
                             };
                             state.status.stage = None;
                             state.started = None;
@@ -928,6 +965,19 @@ fn append_clap_failures(plugins: &mut Vec<PluginCatalogEntry>, failures: &[Plugi
             bundle_path: Some(failure.bundle.clone()),
         });
     }
+}
+
+/// The CLAP counterpart of the VST3 partial-catalog message, if the CLAP pass was cut short.
+fn clap_partial_message(discovery_complete: bool, uninspected: usize) -> Option<String> {
+    if !discovery_complete {
+        return Some("CLAP bundle discovery exceeded the scan deadline".to_owned());
+    }
+    (uninspected > 0).then(|| {
+        format!(
+            "partial plugin catalog: {uninspected} CLAP candidate{} not inspected before the scan deadline",
+            if uninspected == 1 { " was" } else { "s were" }
+        )
+    })
 }
 
 fn scan_error_message(
@@ -2155,6 +2205,63 @@ mod tests {
         assert_eq!(
             status.stop_reason,
             Some(PluginScanStopReason::DiscoveryTimeout)
+        );
+    }
+
+    #[test]
+    fn a_clap_scan_cut_short_by_its_budget_leaves_the_catalog_timed_out_not_ready() {
+        let run = |clap: float_plugin::ClapCatalogReport| {
+            let manager = PluginCatalogManager {
+                test_scan: Some(Arc::new(|| float_plugin::Vst3CatalogReport {
+                    discovery_complete: true,
+                    ..Default::default()
+                })),
+                test_clap_scan: Some(Arc::new(move || clap.clone())),
+                ..Default::default()
+            };
+            manager
+                .start_scan(&crate::settings::PluginSettings::default())
+                .unwrap();
+            wait_for_scan(&manager)
+        };
+        // A complete CLAP pass still ends Ready.
+        let complete = run(float_plugin::ClapCatalogReport {
+            discovery_complete: true,
+            ..Default::default()
+        });
+        assert_eq!(complete.phase, PluginScanPhase::Ready);
+        assert_eq!(complete.error, None);
+        // Candidates left uninspected: the phase, message and remaining count say so.
+        let partial = run(float_plugin::ClapCatalogReport {
+            timed_out: true,
+            uninspected: 3,
+            discovery_complete: true,
+            ..Default::default()
+        });
+        assert_eq!(partial.phase, PluginScanPhase::TimedOut);
+        assert_eq!(partial.remaining_bundles, Some(3));
+        assert_eq!(partial.stop_reason, Some(PluginScanStopReason::NoProgress));
+        assert_eq!(
+            partial.error.as_deref(),
+            Some(
+                "partial plugin catalog: 3 CLAP candidates were not inspected before the scan deadline"
+            )
+        );
+        // The search itself ran out of time: the count means nothing, as for VST3.
+        let incomplete = run(float_plugin::ClapCatalogReport {
+            timed_out: true,
+            uninspected: 1,
+            discovery_complete: false,
+            ..Default::default()
+        });
+        assert_eq!(incomplete.phase, PluginScanPhase::TimedOut);
+        assert_eq!(
+            incomplete.stop_reason,
+            Some(PluginScanStopReason::DiscoveryTimeout)
+        );
+        assert_eq!(
+            incomplete.error.as_deref(),
+            Some("CLAP bundle discovery exceeded the scan deadline")
         );
     }
 

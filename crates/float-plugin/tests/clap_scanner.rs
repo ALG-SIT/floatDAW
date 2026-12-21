@@ -482,3 +482,41 @@ fn descriptors_with_unusable_ids_fail_individually_while_the_others_are_returned
         );
     }
 }
+
+#[test]
+fn an_upper_case_extension_is_read_by_the_child_as_well_as_found_by_the_parent() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("plugins");
+    std::fs::create_dir_all(&directory).unwrap();
+    let upper = directory.join("a.CLAP");
+    std::fs::copy(self_clap_binary(), &upper).unwrap();
+    // The child itself: a path the parent has already accepted must not be dropped silently.
+    let mut child = std::process::Command::new(scanner())
+        .arg("--clap")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({ "paths": [&upper] })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let response = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    assert_eq!(response["plugins"].as_array().unwrap().len(), 2);
+    // And the whole path: parent search, child read, result (not an empty cached success).
+    let report = scan(&[directory], root.path());
+    assert_eq!(
+        ids(&report),
+        ["dev.floatdaw.self-comp", "dev.floatdaw.self-eq"]
+    );
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
