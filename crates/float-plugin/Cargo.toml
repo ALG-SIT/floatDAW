@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 float-au = { path = "../float-au" }
+# Only the isolated float-vst3-scanner child calls into it (ADR-0142); this crate stays unsafe-free.
+float-clap-host-adapter = { path = "../float-clap-host-adapter" }
 float-dsp = { path = "../float-dsp" }
 float-vst3 = { path = "../float-vst3" }
 float-plugin-sandbox = { path = "../float-plugin-sandbox" }

@@ -1,8 +1,8 @@
 //! Projectless plug-in catalog and isolated, non-RT discovery lifecycle.
 
 use float_plugin::{
-    AuBackend, BackendKind, BuiltInBackend, ClapBackend, PluginBackend, PluginCapability,
-    PluginDescriptor, PluginScanFailure, Vst3Backend,
+    AuBackend, BackendKind, BuiltInBackend, CLAP_SCAN_BUDGET, ClapBackend, PluginBackend,
+    PluginCapability, PluginDescriptor, PluginScanFailure, Vst3Backend,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -414,8 +414,11 @@ impl PluginCatalogManager {
                     if let Some(wait) = &manager.test_backend_wait {
                         wait(BackendKind::Clap);
                     }
+                    let mut clap_failures = Vec::new();
                     if !mocked {
-                        descriptors.extend(ClapBackend.scan(&clap_paths));
+                        let report = ClapBackend.scan_catalog(&clap_paths, CLAP_SCAN_BUDGET);
+                        descriptors.extend(report.plugins);
+                        clap_failures = report.failures;
                     }
                     #[cfg(test)]
                     if let Some(wait) = &manager.test_backend_wait {
@@ -436,6 +439,7 @@ impl PluginCatalogManager {
                         let mut state = manager.lock_state();
                         let mut plugins = catalog_entries(descriptors.clone(), &state.disabled);
                         merge_previous_partial_vst3(&mut plugins, &previous, &[], &state.disabled);
+                        append_clap_failures(&mut plugins, &clap_failures);
                         replace_catalog(&mut state, plugins);
                         state.status.discovered = state.plugins.len();
                         state.status.stage = Some(PluginScanStage::Validating);
@@ -478,6 +482,7 @@ impl PluginCatalogManager {
                             );
                         }
                         append_scan_failures(&mut plugins, &report.failures, &state.disabled);
+                        append_clap_failures(&mut plugins, &clap_failures);
                         replace_catalog(&mut state, plugins);
                         state.status.discovered = state.plugins.len();
                         state.status.remaining_bundles = remaining;
@@ -485,7 +490,10 @@ impl PluginCatalogManager {
                         if !continuing {
                             state.status.phase = if stop.is_some() {
                                 PluginScanPhase::TimedOut
-                            } else if report.failures.is_empty() && au_error.is_none() {
+                            } else if report.failures.is_empty()
+                                && clap_failures.is_empty()
+                                && au_error.is_none()
+                            {
                                 PluginScanPhase::Ready
                             } else {
                                 PluginScanPhase::Failed
@@ -500,7 +508,7 @@ impl PluginCatalogManager {
                                 scan_error_message(
                                     stop.is_some(),
                                     report.uninspected,
-                                    report.failures.len(),
+                                    report.failures.len() + clap_failures.len(),
                                     au_error.clone(),
                                 )
                             };
@@ -704,10 +712,10 @@ fn read_catalog(path: &Path) -> Option<Vec<PluginCatalogEntry>> {
     }
     let mut entries: Vec<PluginCatalogEntry> = serde_json::from_slice(&bounded).ok()?;
     // ADR-0140: a cache written by an earlier build may still list the retired stand-ins.
-    entries.retain(|entry| !matches!(entry.id.as_str(), "clap:float.eq" | "clap:float.comp"));
     for entry in &mut entries {
         entry.support = entry.backend.support_level();
     }
+    apply_clap_catalog_policy(&mut entries);
     Some(entries)
 }
 
@@ -794,7 +802,38 @@ fn catalog_entries(
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left.id.cmp(&right.id));
     entries.dedup_by(|left, right| left.id == right.id);
+    apply_clap_catalog_policy(&mut entries);
     entries
+}
+
+/// Why a listed external CLAP cannot be used yet. Remove together with
+/// `refuse_unhosted_clap_insertion` in the engine when #128 hosts external CLAPs.
+const EXTERNAL_CLAP_UNAVAILABLE_REASON: &str =
+    "External CLAP audio processing is not supported yet";
+
+/// CLAP descriptor ids the product never lists (ADR-0140, ADR-0142): the test-only
+/// self-CLAP fixture and the retired stand-ins for built-in DSP.
+const RESERVED_CLAP_IDS: [&str; 4] = [
+    "clap:dev.floatdaw.self-eq",
+    "clap:dev.floatdaw.self-comp",
+    "clap:float.eq",
+    "clap:float.comp",
+];
+
+/// The product-catalog rules for CLAP entries, applied to fresh scans and to a
+/// restored cache alike so both give the same list.
+///
+/// Reserved ids are dropped. Every other external CLAP is marked unavailable until
+/// #128; `enabled` is the user's preference and is left alone.
+fn apply_clap_catalog_policy(entries: &mut Vec<PluginCatalogEntry>) {
+    entries.retain(|entry| !RESERVED_CLAP_IDS.contains(&entry.id.as_str()));
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.backend == BackendKind::Clap && entry.available)
+    {
+        entry.available = false;
+        entry.availability_reason = Some(EXTERNAL_CLAP_UNAVAILABLE_REASON.to_owned());
+    }
 }
 
 fn plugin_key(backend: BackendKind, id: &str) -> String {
@@ -854,6 +893,29 @@ fn append_scan_failures(
             id,
             backend: BackendKind::Vst3,
             support: BackendKind::Vst3.support_level(),
+            name: failure
+                .bundle
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            role: PluginCapability::Effect,
+            available: false,
+            availability_reason: Some(failure.reason.clone()),
+            bundle_path: Some(failure.bundle.clone()),
+        });
+    }
+}
+
+/// Shows each CLAP file that could not be inspected as a disabled, unavailable entry.
+/// CLAP discovery is a single pass, so nothing here is carried over from an earlier scan.
+fn append_clap_failures(plugins: &mut Vec<PluginCatalogEntry>, failures: &[PluginScanFailure]) {
+    for failure in failures {
+        plugins.push(PluginCatalogEntry {
+            enabled: false,
+            id: format!("clap:{}", failure.bundle.display()),
+            backend: BackendKind::Clap,
+            support: BackendKind::Clap.support_level(),
             name: failure
                 .bundle
                 .file_stem()
@@ -1658,6 +1720,77 @@ mod tests {
         for entry in &entries {
             assert_eq!(entry.support, entry.backend.support_level(), "{}", entry.id);
         }
+    }
+
+    fn clap_descriptor(id: &str, path: &str) -> PluginDescriptor {
+        PluginDescriptor {
+            plugin_id: float_plugin::PluginId {
+                backend: BackendKind::Clap,
+                id: id.to_owned(),
+            },
+            name: id.to_owned(),
+            stereo_audio_effect: true,
+            capability: PluginCapability::Effect,
+            bundle_path: Some(PathBuf::from(path)),
+        }
+    }
+
+    #[test]
+    fn scanned_external_claps_are_listed_experimental_and_unavailable_but_reserved_ids_are_not_listed()
+     {
+        let scanned = vec![
+            clap_descriptor("com.vendor.reverb", "/clap/Reverb.clap"),
+            clap_descriptor("dev.floatdaw.self-eq", "/clap/FloatDSP.clap"),
+            clap_descriptor("dev.floatdaw.self-comp", "/clap/FloatDSP.clap"),
+            clap_descriptor("float.eq", "/clap/Legacy.clap"),
+            clap_descriptor("float.comp", "/clap/Legacy.clap"),
+        ];
+        let entries = catalog_entries(scanned, &[]);
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["clap:com.vendor.reverb"]);
+        let entry = &entries[0];
+        assert_eq!(
+            entry.support,
+            float_plugin::PluginSupportLevel::Experimental
+        );
+        assert!(!entry.available);
+        assert_eq!(
+            entry.availability_reason.as_deref(),
+            Some(EXTERNAL_CLAP_UNAVAILABLE_REASON)
+        );
+        assert!(
+            entry.enabled,
+            "the user's preference is not used to express availability"
+        );
+    }
+
+    #[test]
+    fn restored_cache_applies_the_same_clap_rules_as_a_fresh_scan() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("plugin-catalog.json");
+        let fresh = catalog_entries(
+            vec![
+                clap_descriptor("com.vendor.reverb", "/clap/Reverb.clap"),
+                clap_descriptor("dev.floatdaw.self-eq", "/clap/FloatDSP.clap"),
+            ],
+            &[],
+        );
+        // An older cache holds the same plug-in as available, plus the reserved ids.
+        let mut cached = fresh.clone();
+        cached[0].available = true;
+        cached[0].availability_reason = None;
+        for id in [
+            "clap:dev.floatdaw.self-eq",
+            "clap:dev.floatdaw.self-comp",
+            "clap:float.eq",
+            "clap:float.comp",
+        ] {
+            let mut reserved = cached[0].clone();
+            reserved.id = id.to_owned();
+            cached.push(reserved);
+        }
+        std::fs::write(&path, serde_json::to_vec(&cached).unwrap()).unwrap();
+        assert_eq!(read_catalog(&path).unwrap(), fresh);
     }
 
     #[test]
