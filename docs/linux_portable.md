@@ -60,3 +60,20 @@ bash scripts/release-linux.sh "$DEB" "$OUT"
 ```
 
 GitHub では `.github/workflows/release.yml` の `linux-portable` job が同じ手順を `v*` タグのpushか手動実行で行う。deb をビルドし、展開版とチェックサムを作り、受け入れ試験を通した成果物をworkflow artifactへ置く。`publish` 入力またはタグでのみ draft release へアップロードし、公開はこの自動化の範囲外で個別に判断する。
+
+## `.floatproj` のダブルクリック（deb）
+
+deb は Desktop Entry（`Exec=float-desktop %f`）と、`*.floatproj` を `application/x-floatdaw-project` に結ぶ MIME 定義（`/usr/share/mime/packages/float-daw-project.xml`）を入れる。導入時に dpkg の trigger が MIME データベースと `mimeinfo.cache` を更新するため、ファイルマネージャーのダブルクリックは `float-desktop <path>.floatproj` で起動する。ファイルを複数選ぶと、ファイルごとに別プロセスが起動する（起動中のウィンドウへの切り替えは未対応）。展開版（tar.gz）は関連付けを登録しない。
+
+テンプレートは `apps/desktop/src-tauri/linux/` にあり、`tauri.conf.json` の `bundle.linux.deb` と `bundle.linux.rpm` が `desktopTemplate` と `files` で参照する。rpm も同じ設定だが、受け入れ試験は未整備。
+
+導入した Ubuntu で関連付けを確かめる（`sudo` 権限か root、xdg-utils・desktop-file-utils・shared-mime-info・libglib2.0-bin が要る）。
+
+```sh
+bash scripts/verify-linux-file-association.sh --install-deb "$DEB"   # 導入して検査
+bash scripts/verify-linux-file-association.sh --system               # 導入済みを検査
+bash scripts/verify-linux-file-association.sh --root "$EXTRACTED"    # 展開した木を使い捨ての XDG 領域で検査（root 不要）
+xvfb-run -a bash scripts/verify-document-launch.sh --bin-dir /usr/bin --gui
+```
+
+最初の3つは MIME 型、既定アプリ、`Exec` のファイル引数、`desktop-file-validate` を検査する。最後は文書パスだけを渡した起動（headless）と、`gio open` による Desktop Entry 経由の GUI 起動で、同じプロジェクトが開くことを `floatctl state` で確かめる。Release workflow の `linux-portable` job が同じスクリプトを実行する。

@@ -105,6 +105,16 @@ jobs:
           python scripts/verify_installed_headless.py --install-root "$installDir" --output "$env:RUNNER_TEMP/float-installed-acceptance"
           if ($LASTEXITCODE -ne 0) { throw 'Installed headless acceptance failed' }
 
+      # .floatproj の関連付け（レジストリ）と、文書パスを位置引数で渡したときの起動を、
+      # 導入済みのインストーラーで確かめる。手順は scripts/verify_windows_file_association.ps1
+      # に共通化してあり、導入済みの Windows でもそのまま実行できる。
+      - name: Verify .floatproj file association
+        shell: pwsh
+        run: |
+          $registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW'
+          $installDir = $registration.InstallLocation.Trim('"')
+          ./scripts/verify_windows_file_association.ps1 -InstallDir $installDir -Shell
+
       - name: Upload installed headless evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -202,7 +212,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libasound2-dev libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev
+            libayatana-appindicator3-dev librsvg2-dev \
+            xvfb xdg-utils desktop-file-utils shared-mime-info libglib2.0-bin python3-gi gir1.2-glib-2.0
 
       - run: bun install --frozen-lockfile
         working-directory: apps/desktop
@@ -242,6 +253,28 @@ jobs:
             exit 1
           fi
           bash scripts/release-linux.sh "$deb" "$RUNNER_TEMP/linux-release"
+
+      # deb を実際に導入し、.floatproj の関連付け（MIME 型、既定アプリ、Exec のファイル引数、
+      # desktop-file-validate）と、ファイルマネージャーと同じ経路（gio open）での起動を確かめる。
+      # 手順は scripts/ のシェルスクリプトに共通化してあり、Ubuntu 実機でもそのまま実行できる。
+      - name: Install deb and verify .floatproj file association
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb"
+          bash scripts/verify-linux-file-association.sh --install-deb "$deb"
+
+      - name: Verify the installed app opens a document passed on the command line
+        shell: bash
+        timeout-minutes: 10
+        env:
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          GDK_BACKEND: x11
+        run: |
+          set -euo pipefail
+          xvfb-run -a bash scripts/verify-document-launch.sh --bin-dir /usr/bin --gui
 
       - uses: actions/upload-artifact@v4
         with:
