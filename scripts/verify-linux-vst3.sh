@@ -86,13 +86,21 @@ try:
     agent('set_effect_param', instance=effect, param_id='vst3:100', value=0.125)
     wet = render('delay')
     # The sandbox adds a fixed block; the change from 1 s to 125 ms removes 42000 frames.
-    assert onset(initial) - onset(wet) == 42000 and onset(wet) > onset(dry)
     health = next(h for h in current_track()['plugin_health'] if h['instance_id'] == effect)
     print(health)
     assert health['status'] == 'available'
+    assert onset(initial) - onset(wet) == 42000 and onset(wet) > onset(dry)
     children = Path(f'/proc/{pid}/task').glob('*/children')
-    hosts = [child for f in children for child in f.read_text().split()
-             if Path(f'/proc/{child}/exe').resolve().name == 'float-plugin-host']
+    hosts = []
+    for f in children:
+        try:
+            for child in f.read_text().split():
+                # Under emulation /proc/.../exe can refer to the interpreter.
+                argv = Path(f'/proc/{child}/cmdline').read_bytes().split(b'\0')
+                if os.fsencode(bin_dir / 'float-plugin-host') in argv and os.fsencode(bundle) in argv:
+                    hosts.append(child)
+        except FileNotFoundError:
+            continue  # a short-lived thread or child exited
     print('float-plugin-host', hosts)
     assert hosts
     call('undo')
