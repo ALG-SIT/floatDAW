@@ -66,10 +66,18 @@
     },
     "linux": {
       "deb": {
-        "depends": ["libasound2"]
+        "depends": ["libasound2"],
+        "desktopTemplate": "linux/float-daw.desktop",
+        "files": {
+          "/usr/share/mime/packages/float-daw-project.xml": "linux/float-daw-project.xml"
+        }
       },
       "rpm": {
-        "depends": ["alsa-lib"]
+        "depends": ["alsa-lib"],
+        "desktopTemplate": "linux/float-daw.desktop",
+        "files": {
+          "/usr/share/mime/packages/float-daw-project.xml": "linux/float-daw-project.xml"
+        }
       }
     },
     "windows": {

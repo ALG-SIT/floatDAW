@@ -236,7 +236,8 @@ def main():
 
     def invoke(arguments, timeout=60):
         result = subprocess.run([str(cli), *arguments], cwd=out, env=env,
-                                capture_output=True, text=True, timeout=timeout)
+                                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                timeout=timeout)
         if result.returncode:
             raise RuntimeError(f'{arguments[0]}: {result.stderr.strip()}')
         return result.stdout
@@ -386,7 +387,7 @@ def main():
         if 'get_command_schema' not in guide:
             raise RuntimeError('installed CLI has no bundled production guide')
         capabilities = json.loads(subprocess.check_output(
-            [str(binaries / ('float-vst3-scanner' + suffix)), '--capabilities'], cwd=out, env=env, text=True))
+            [str(binaries / ('float-vst3-scanner' + suffix)), '--capabilities'], cwd=out, env=env, text=True, encoding='utf-8'))
         report['scanner_capabilities'] = capabilities
         if not capabilities.get('vst3_sdk_bridge'):
             raise RuntimeError('installed VST3 scanner is an SDK-less stub')

@@ -162,6 +162,11 @@ ad-hoc署名はnotarizationやGatekeeperの一般配布確認を代替しない�
   戻れなくなるため。
 - **ファイル関連付け**: `.floatproj`。MSI は WiX 既定の en-US のみ
   （日本語化には追加の `.wxl` が要るため、翻訳するのは NSIS 側だけ）。
+  NSIS は `shell\open\command` を `<導入先>\float-desktop.exe "%1"` として登録し、アプリは
+  位置引数の `.floatproj` をプロジェクトとして開く。導入後の確認は
+  `scripts/verify_windows_file_association.ps1 -InstallDir <導入先> -Shell`
+  （レジストリ、位置引数での起動、シェル経由の起動）。Release workflow の
+  `windows-installer` job が同じスクリプトを実行する。
 
 ### コード署名
 
