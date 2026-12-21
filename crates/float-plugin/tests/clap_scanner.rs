@@ -116,9 +116,8 @@ pub static clap_entry: Entry = Entry {
 };
 "#;
 
-/// A well-formed plug-in factory whose descriptors are: a valid id, an id that is not
-/// UTF-8, a blank id, and a second valid id.
-const BAD_IDS_FIXTURE: &str = r#"
+/// Metadata-only factory with test-specific descriptor ids; no audio instance.
+const DESCRIPTOR_FIXTURE: &str = r#"
 use std::ffi::{c_char, c_void};
 #[repr(C)]
 pub struct Version { major: u32, minor: u32, revision: u32 }
@@ -142,12 +141,7 @@ const fn descriptor(id: &'static [u8]) -> Descriptor {
         features: FEATURES.0.as_ptr(),
     }
 }
-static DESCRIPTORS: [Descriptor; 4] = [
-    descriptor(b"com.example.ok\0"),
-    descriptor(b"bad.\xff\xfe\0"),
-    descriptor(b"   \0"),
-    descriptor(b"com.example.second\0"),
-];
+DESCRIPTORS_PLACEHOLDER
 #[repr(C)]
 pub struct Factory {
     get_plugin_count: extern "C" fn(*const Factory) -> u32,
@@ -155,7 +149,7 @@ pub struct Factory {
     create_plugin: extern "C" fn(*const Factory, *const c_void, *const c_char) -> *const c_void,
 }
 unsafe impl Sync for Factory {}
-extern "C" fn count(_: *const Factory) -> u32 { 4 }
+extern "C" fn count(_: *const Factory) -> u32 { DESCRIPTORS.len() as u32 }
 extern "C" fn at(_: *const Factory, index: u32) -> *const Descriptor {
     DESCRIPTORS.get(index as usize).map_or(std::ptr::null(), |d| d as *const Descriptor)
 }
@@ -188,12 +182,37 @@ pub static clap_entry: Entry = Entry {
 };
 "#;
 
-/// Compiles a library that misbehaves in `mode`; `no_entry` omits `clap_entry`.
+/// Compiles a test library for `mode`; `no_entry` omits `clap_entry`.
 fn build_fixture(directory: &Path, mode: &str) -> PathBuf {
     let source = if mode == "no_entry" {
         "pub fn unrelated() {}".to_owned()
-    } else if mode == "bad_ids" {
-        BAD_IDS_FIXTURE.to_owned()
+    } else if matches!(mode, "bad_ids" | "external" | "reserved") {
+        let ids: &[&str] = match mode {
+            "external" => &["com.example.Gain:1", "com.example.second"],
+            "reserved" => &[
+                "float.eq",
+                "float.comp",
+                "dev.floatdaw.self-eq",
+                "dev.floatdaw.self-comp",
+            ],
+            _ => &[
+                "com.example.ok",
+                r"bad.\xff\xfe",
+                "   ",
+                "com.example.second",
+            ],
+        };
+        let rows = ids
+            .iter()
+            .map(|id| format!(r#"descriptor(b"{id}\0"),"#))
+            .collect::<String>();
+        DESCRIPTOR_FIXTURE.replace(
+            "DESCRIPTORS_PLACEHOLDER",
+            &format!(
+                "static DESCRIPTORS: [Descriptor; {}] = [{rows}];",
+                ids.len()
+            ),
+        )
     } else {
         FIXTURE.replace("MODE_PLACEHOLDER", mode)
     };
@@ -219,6 +238,49 @@ fn build_fixture(directory: &Path, mode: &str) -> PathBuf {
             .expect("rustc is required to build the broken-plug-in fixtures");
     assert!(status.success(), "fixture {mode} did not compile");
     output
+}
+
+#[test]
+fn external_target_uses_search_order_across_cache_reload_and_file_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = [root.path().join("z"), root.path().join("a")];
+    let first = build_fixture(&dirs[0], "external");
+    std::fs::create_dir(&dirs[1]).unwrap();
+    let second = dirs[1].join("external.clap");
+    std::fs::copy(&first, &second).unwrap();
+    let cache = cache_dir(root.path());
+    let (fresh, restored) = fresh_and_restored(&dirs, &cache);
+    assert_eq!(fresh, restored);
+    assert_eq!(fresh.len(), 2);
+    assert!(fresh.iter().all(|(_, path)| path == &first));
+
+    // No scanner is available after restart: only verified cache entries can win.
+    let resolve = |id| float_plugin::resolve_clap_target_in(id, &dirs, &cache);
+    for id in ["com.example.Gain:1", "com.example.second"] {
+        let target = resolve(id).unwrap();
+        assert_eq!(target.bundle_path, first);
+        assert_eq!(target.id, id);
+    }
+    assert!(resolve("com.example.gain:1").is_none());
+    assert!(resolve("external").is_none());
+    assert!(resolve(first.to_str().unwrap()).is_none());
+    std::fs::remove_file(&second).unwrap();
+    std::fs::write(&first, b"replacement").unwrap();
+    assert!(resolve("com.example.second").is_none());
+    std::fs::remove_file(first).unwrap();
+    assert!(resolve("com.example.Gain:1").is_none());
+}
+
+#[test]
+fn external_target_excludes_reserved_ids_even_in_verified_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let dirs = [root.path().join("plugins")];
+    build_fixture(&dirs[0], "reserved");
+    let report = scan(&dirs, root.path());
+    assert_eq!(report.plugins.len(), 4);
+    for id in ids(&report) {
+        assert!(float_plugin::resolve_clap_target_in(id, &dirs, &cache_dir(root.path())).is_none());
+    }
 }
 
 #[test]

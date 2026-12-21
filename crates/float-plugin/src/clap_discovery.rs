@@ -313,6 +313,78 @@ pub fn select_clap_descriptors(
     candidates
 }
 
+/// A local external CLAP load target. Never persist the path in a project.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClapTarget {
+    /// Bundle root or shared library from local discovery.
+    pub bundle_path: PathBuf,
+    /// Exact factory descriptor id, without the catalog prefix.
+    pub id: String,
+}
+
+/// Test processors and retired built-in aliases are not external CLAP targets.
+pub fn is_reserved_clap_id(id: &str) -> bool {
+    matches!(
+        id,
+        "float.eq" | "float.comp" | "dev.floatdaw.self-eq" | "dev.floatdaw.self-comp"
+    )
+}
+
+fn search_directories(additional_paths: &[PathBuf]) -> Vec<PathBuf> {
+    clap_search_directories(
+        PluginHostOs::current(),
+        &ClapSearchEnvironment::from_process(),
+        additional_paths,
+    )
+}
+
+/// Resolve a raw id from the local scan cache, off the audio thread. Retry after
+/// discovery if the selected file has changed or has not been scanned yet.
+pub fn resolve_clap_target(id: &str, additional_paths: &[PathBuf]) -> Option<ClapTarget> {
+    resolve_clap_target_in(id, &search_directories(additional_paths), &clap_cache_dir())
+}
+
+/// Like [`resolve_clap_target`], with explicit search roots and CLAP cache.
+/// Only local candidates supply paths; neither the id nor a cached path can add one.
+pub fn resolve_clap_target_in(
+    id: &str,
+    directories: &[PathBuf],
+    cache_directory: &Path,
+) -> Option<ClapTarget> {
+    if is_reserved_clap_id(id) || id.trim().is_empty() {
+        return None;
+    }
+    let files = collect_clap_files(directories, None)?;
+    let mut cache = load_cache(cache_directory);
+    let mut candidates = Vec::new();
+    for file in &files {
+        let Some(entry) = cache.entries.get_mut(file.to_string_lossy().as_ref()) else {
+            continue;
+        };
+        if let Some(candidate) = entry
+            .descriptors
+            .iter()
+            .find(|d| {
+                d.plugin_id.backend == BackendKind::Clap
+                    && d.plugin_id.id == id
+                    && d.bundle_path.as_ref() == Some(file)
+            })
+            .cloned()
+            && let Some(fingerprint) = super::file_mtime_and_hash(file)
+            && entry.matches_and_migrate(&fingerprint)
+        {
+            candidates.push(candidate);
+        }
+    }
+    let selected = select_clap_descriptors(candidates, &files)
+        .into_iter()
+        .next()?;
+    Some(ClapTarget {
+        bundle_path: selected.bundle_path?,
+        id: selected.plugin_id.id,
+    })
+}
+
 impl ClapBackend {
     /// Discovers installed CLAP plug-ins: `additional_paths`, `CLAP_PATH`, then the
     /// standard directories. One entry per descriptor id; failures are returned
@@ -322,11 +394,7 @@ impl ClapBackend {
         additional_paths: &[PathBuf],
         budget: Duration,
     ) -> ClapCatalogReport {
-        let directories = clap_search_directories(
-            PluginHostOs::current(),
-            &ClapSearchEnvironment::from_process(),
-            additional_paths,
-        );
+        let directories = search_directories(additional_paths);
         self.scan_directories(
             &directories,
             &discover_scanner_binary(),
