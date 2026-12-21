@@ -22,6 +22,12 @@ mkdir -p "$WORK"
 CTL="$BIN_DIR/floatctl"
 LAB="$BIN_DIR/float-audio-lab"
 export FLOAT_CONFIG_DIR="$WORK/config"
+FIXTURES="$(cd "$(dirname "$0")" && pwd)/fixtures"
+# The engine refuses to insert an external CLAP until it can host one (ADR-0142, #128), so the
+# CLAP rows open a project that already contains one (the probe is the only effect, on the
+# content track or on Master). Regenerate the fixtures by saving such a project with the app and
+# rewriting the plug-in id; project.json's blake3 goes in manifests/current.json.
+CLAP_INSTANCE="00000000-0000-4000-8000-0000000000c1"
 
 cleanup() {
   pkill -f "float-desktop --headless --project $WORK" >/dev/null 2>&1 || true
@@ -72,40 +78,35 @@ for CASE in none clap vst3 au all all:master; do
     esac
     PROJ="$WORK/p-$DISABLED-$TARGET-$BACKEND.floatproj"
     if [ "$DISABLED" = none ]; then unset FLOAT_DISABLED_PLUGIN_BACKENDS; else export FLOAT_DISABLED_PLUGIN_BACKENDS="$DISABLED"; fi
-    "$CTL" launch --project "$PROJ" --new-project --no-audio >/dev/null
-    C="$CTL --project $PROJ"
-    $C import_media_new_track "{\"path\":\"$SRC\",\"start_sample\":0,\"job_id\":\"j\"}" >/dev/null
-    $C wait_revision '{"min_revision":1,"timeout_ms":15000}' >/dev/null
-    TRACK=$($C state | track_of_kind "$TARGET")
-    if [ -z "$TRACK" ]; then
-      $C shutdown >/dev/null
-      if [ "$TARGET" = master ]; then # Legacy projects have no explicit Master track.
-        echo "SKIP disabled=$DISABLED target=master effect=$BACKEND: no Master track"
-      else
-        echo "FAIL disabled=$DISABLED target=$TARGET effect=$BACKEND: no $TARGET track in state" >&2
-        FAIL=1
-      fi
-      continue
-    fi
-    INSTANCE=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')
     if [ "$BACKEND" = clap ]; then
-      # ADR-0142: until external CLAPs are hosted (#128) the engine refuses to insert one,
-      # because it would play as passthrough. The refusal must be structured and must
-      # leave the dry signal untouched. Remove this branch when #128 lands.
-      if REFUSAL=$($C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" 2>&1); then
-        echo "FAIL disabled=$DISABLED target=$TARGET effect=clap: unhosted CLAP insertion was accepted" >&2
-        FAIL=1
-      elif printf '%s' "$REFUSAL" | grep -q "cannot be inserted yet"; then
-        echo "PASS disabled=$DISABLED target=$TARGET effect=clap: insertion refused (external CLAP not hosted yet)"
-      else
-        echo "FAIL disabled=$DISABLED target=$TARGET effect=clap: unexpected refusal: ${REFUSAL:0:200}" >&2
-        FAIL=1
+      cp -R "$FIXTURES/plugin_degrade_clap_$TARGET.floatproj" "$PROJ"
+      "$CTL" launch --project "$PROJ" --no-audio >/dev/null
+      C="$CTL --project $PROJ"
+      TRACK=$($C state | track_of_kind content)
+      REV=$($C state | python3 -c 'import json, sys; print(json.load(sys.stdin)["revision"])')
+      $C import_media_to_track "{\"path\":\"$SRC\",\"track_id\":\"$TRACK\",\"start_sample\":0,\"job_id\":\"j\"}" >/dev/null
+      $C wait_revision "{\"min_revision\":$((REV + 1)),\"timeout_ms\":15000}" >/dev/null
+      INSTANCE="$CLAP_INSTANCE"
+    else
+      "$CTL" launch --project "$PROJ" --new-project --no-audio >/dev/null
+      C="$CTL --project $PROJ"
+      $C import_media_new_track "{\"path\":\"$SRC\",\"start_sample\":0,\"job_id\":\"j\"}" >/dev/null
+      $C wait_revision '{"min_revision":1,"timeout_ms":15000}' >/dev/null
+      TRACK=$($C state | track_of_kind "$TARGET")
+      if [ -z "$TRACK" ]; then
+        $C shutdown >/dev/null
+        if [ "$TARGET" = master ]; then # Legacy projects have no explicit Master track.
+          echo "SKIP disabled=$DISABLED target=master effect=$BACKEND: no Master track"
+        else
+          echo "FAIL disabled=$DISABLED target=$TARGET effect=$BACKEND: no $TARGET track in state" >&2
+          FAIL=1
+        fi
+        continue
       fi
-      $C shutdown >/dev/null
-      continue
+      INSTANCE=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')
+      # Inserting a foreign effect never fails the batch: availability is a graph-compile concern.
+      $C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" >/dev/null
     fi
-    # Inserting a foreign effect never fails the batch: availability is a graph-compile concern.
-    $C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" >/dev/null
     $C seek 0 >/dev/null; $C play >/dev/null
     REPORT=$($C capture "$WORK/cap-$DISABLED-$TARGET-$BACKEND.wav" --seconds 0.5)
     $C stop >/dev/null
@@ -131,5 +132,31 @@ for CASE in none clap vst3 au all all:master; do
     fi
   done
 done
+
+# Until #128 hosts external CLAPs, inserting one is refused with a structured error and commits
+# nothing (it would otherwise play as passthrough). Remove this case when #128 lands.
+unset FLOAT_DISABLED_PLUGIN_BACKENDS
+PROJ="$WORK/p-clap-refusal.floatproj"
+"$CTL" launch --project "$PROJ" --new-project --no-audio >/dev/null
+C="$CTL --project $PROJ"
+$C import_media_new_track "{\"path\":\"$SRC\",\"start_sample\":0,\"job_id\":\"j\"}" >/dev/null
+$C wait_revision '{"min_revision":1,"timeout_ms":15000}' >/dev/null
+TRACK=$($C state | track_of_kind content)
+REVISION_BEFORE=$($C state | python3 -c 'import json, sys; print(json.load(sys.stdin)["revision"])')
+INSTANCE=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')
+if REFUSAL=$($C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"clap:org.floatdaw.degrade-probe\",\"at\":0}}]}}" 2>&1); then
+  echo "FAIL clap insertion refusal: an unhosted external CLAP was accepted" >&2
+  FAIL=1
+elif ! printf '%s' "$REFUSAL" | grep -q "cannot be inserted yet"; then
+  echo "FAIL clap insertion refusal: unexpected error: ${REFUSAL:0:200}" >&2
+  FAIL=1
+elif [ "$($C state | python3 -c 'import json, sys; print(json.load(sys.stdin)["revision"])')" != "$REVISION_BEFORE" ]; then
+  echo "FAIL clap insertion refusal: the refused batch changed the project revision" >&2
+  FAIL=1
+else
+  echo "PASS clap insertion refused with a structured error, project revision unchanged ($REVISION_BEFORE)"
+fi
+$C shutdown >/dev/null
+
 [ "$FAIL" = 0 ] && echo "plugin degrade matrix: all combinations passed"
 exit $FAIL

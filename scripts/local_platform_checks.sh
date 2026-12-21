@@ -66,6 +66,8 @@ WINDOWS_COMMANDS=(
   'DESKTOP cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1'
   'cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1'
   'cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1'
+  'cargo build -p float-self-clap'
+  'cargo test -p float-plugin --test clap_scanner -- --test-threads=1'
   'VST3_DEGRADE cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact'
 )
 

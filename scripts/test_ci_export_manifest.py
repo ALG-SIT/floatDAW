@@ -61,6 +61,9 @@ class LocalPlatformChecksTests(unittest.TestCase):
             "cargo test -p float-desktop --lib acp::executable::tests::"
             "windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1",
             "cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1",
+            # External CLAP discovery loads a real library in a child process (ADR-0142).
+            "cargo build -p float-self-clap",
+            "cargo test -p float-plugin --test clap_scanner -- --test-threads=1",
         ):
             with self.subTest(command=command):
                 self.assertIn("{ " + command + " }", out)
