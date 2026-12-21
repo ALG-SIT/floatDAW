@@ -4,6 +4,22 @@
 
 配布元を確認し、同じディレクトリで `sha256sum -c <アーカイブ名>.sha256` を実行してから、実行可能な場所に `tar -xzf <アーカイブ名>` で展開する。展開先のファイルは別々に移動しない。コマンドの一覧と操作の手順は `floatctl guide` でも読める。
 
+## VST3（実験的）
+
+`~/.vst3`、`/usr/local/lib/vst3`、`/usr/lib/vst3` または `FLOAT_VST3_SEARCH_PATHS` で追加した場所にバンドルごと置く。スキャナと音声処理の子プロセスは `Name.vst3/Contents/<arch>-linux/Name.so` を開く。`<arch>` は Float の実行ファイルに対応する `x86_64` または `aarch64` など。単体ファイルの `.vst3` も引き続き読み込める。`./float-vst3-scanner --capabilities` が `vst3_sdk_bridge: false` を返す開発ビルドでは読み込めない。専用画面はこの検証の対象外（#129）。
+
+スキャンで見つかった VST3 を挿入しても原音のままで、`float-plugin-host` が `sandbox shared memory failed: Cannot allocate memory` と出力した場合は、Bash で `ulimit -Sl`（現在の上限）と `ulimit -Hl`（引き上げ可能な上限）を確認する。単位は KiB。8192（8 MiB）ではホストが共有メモリをロックできない。
+
+配布版の検証では 262144（256 MiB）に設定している。これは必要最小値ではない。現在の上限が低く、262144 まで引き上げられる場合は、`ulimit -Sl 262144` を実行して同じシェルから Float を起動する。引き上げられない場合は管理者に `memlock` の設定変更を依頼し、再ログインして上限を確認する。
+
+開発時は [ADR-0029](adr/0029-vst3-sdk-cmake-example-build.md) の SDK とサブモジュール、CMake、C++ コンパイラ、Python 3 を用意し、リポジトリのルートで次を実行する。検証スクリプトは一時ディレクトリに ADelay をビルドし、画面・音声機器なしでスキャン、Agent API による挿入と遅延時間の変更、Undo、保存・再読込、WAV 出力を確かめる。
+
+```sh
+export STEINBERG_VST3_SDK_DIR="$PWD/external/vst3sdk"
+cargo build --locked --bin float-desktop --bin floatctl --bin float-vst3-scanner --bin float-plugin-host
+bash scripts/verify-linux-vst3.sh "${CARGO_TARGET_DIR:-target}/debug"
+```
+
 ## 起動
 
 画面（`DISPLAY` / `WAYLAND_DISPLAY`）と音声機器、外部通信がなくても起動できる。
