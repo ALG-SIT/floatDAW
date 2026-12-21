@@ -54,7 +54,9 @@ VST3のスキャンキャッシュとクラッシュのブラックリストを�
 
 エンジンは外部CLAPをまだ処理できない。そのためカタログに載せても、チェーンに入れると素通りになる。これを防ぐため、`InsertEffect`と`ReplacePluginChain`が自己CLAP以外の`clap:`IDを含むBatchは、`EngineServiceError::ClapPluginNotHosted`で拒否する。何もコミットしない。カタログの`available: false`だけでは生のCommandを防げないため、両方を置く。既存のプロジェクトに外部CLAPが入っている場合の読み込みは従来どおりで、`plugin_instantiate_failed`の警告を付けて素通りする。この変更では変えない。
 
-#128で外部CLAPをエンジンが処理するようになったときに外すのは、次の2か所だけである。
+`scripts/plugin_degrade_matrix.sh`のCLAPの行は、素通りの確認ではなく、この拒否が構造化エラーで返ることの確認に変えた。VST3とAUの行は変えていない。
+
+#128で外部CLAPをエンジンが処理するようになったときに外すのは、次の2か所だけである（行列のCLAPの行は元の確認に戻す）。
 
 1. `plugin_catalog.rs`の`EXTERNAL_CLAP_UNAVAILABLE_REASON`による`available: false`の設定。
 2. `float-engine`の`refuse_unhosted_clap_insertion`。

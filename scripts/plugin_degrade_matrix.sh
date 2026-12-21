@@ -88,6 +88,22 @@ for CASE in none clap vst3 au all all:master; do
       continue
     fi
     INSTANCE=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')
+    if [ "$BACKEND" = clap ]; then
+      # ADR-0142: until external CLAPs are hosted (#128) the engine refuses to insert one,
+      # because it would play as passthrough. The refusal must be structured and must
+      # leave the dry signal untouched. Remove this branch when #128 lands.
+      if REFUSAL=$($C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" 2>&1); then
+        echo "FAIL disabled=$DISABLED target=$TARGET effect=clap: unhosted CLAP insertion was accepted" >&2
+        FAIL=1
+      elif printf '%s' "$REFUSAL" | grep -q "cannot be inserted yet"; then
+        echo "PASS disabled=$DISABLED target=$TARGET effect=clap: insertion refused (external CLAP not hosted yet)"
+      else
+        echo "FAIL disabled=$DISABLED target=$TARGET effect=clap: unexpected refusal: ${REFUSAL:0:200}" >&2
+        FAIL=1
+      fi
+      $C shutdown >/dev/null
+      continue
+    fi
     # Inserting a foreign effect never fails the batch: availability is a graph-compile concern.
     $C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" >/dev/null
     $C seek 0 >/dev/null; $C play >/dev/null
