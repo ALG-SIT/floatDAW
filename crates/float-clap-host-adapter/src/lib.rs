@@ -17,6 +17,9 @@ use clack_host::utils::Cookie;
 use clap_sys::events::{clap_event_midi, clap_event_note, clap_event_param_value};
 use thiserror::Error;
 
+mod scan;
+pub use scan::{ClapDescriptorInfo, ClapScanFailure, scan_clap_binary};
+
 /// Failure while loading or processing one CLAP binary.
 #[derive(Debug, Error, PartialEq)]
 pub enum ClapAdapterError {

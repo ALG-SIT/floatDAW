@@ -251,6 +251,10 @@ pub enum Vst3ScanError {
     /// Scanner returned malformed IPC data.
     #[error("VST3 scanner returned malformed JSON: {0}")]
     Protocol(#[from] serde_json::Error),
+    /// The CLAP scan loaded the file but it is not a usable CLAP plug-in; the text
+    /// is a fixed, user-safe reason.
+    #[error("CLAP file could not be inspected: {0}")]
+    Clap(&'static str),
 }
 
 /// Runs bundle discovery in a separate scanner process using JSON stdin/stdout IPC.
@@ -272,6 +276,51 @@ pub fn scan_vst3_isolated_with_timeout(
     paths: &[PathBuf],
     timeout: std::time::Duration,
 ) -> Result<Vec<PluginDescriptor>, Vst3ScanError> {
+    let response = run_isolated_scanner(scanner_executable, &[], paths, timeout)?;
+    if !response.failures.is_empty() {
+        return Err(Vst3ScanError::Rejected);
+    }
+    Ok(response
+        .plugins
+        .into_iter()
+        .map(|plugin| PluginDescriptor {
+            plugin_id: PluginId {
+                backend: BackendKind::Vst3,
+                id: plugin.id,
+            },
+            name: plugin.name,
+            stereo_audio_effect: plugin.capability != PluginCapability::MidiEffect,
+            capability: plugin.capability,
+            bundle_path: plugin.bundle_path,
+        })
+        .collect())
+}
+
+/// One plug-in the scanner child reported.
+pub(crate) struct ScannerPlugin {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) capability: PluginCapability,
+    pub(crate) bundle_path: Option<PathBuf>,
+}
+
+/// The scanner child's parsed response.
+pub(crate) struct ScannerResponse {
+    pub(crate) plugins: Vec<ScannerPlugin>,
+    pub(crate) failures: Vec<String>,
+}
+
+/// Runs `float-vst3-scanner` with `args` and returns its response.
+///
+/// Loading plug-in code is the reason this is a child process: a crash, hang or
+/// oversized output ends only the child, as one [`Vst3ScanError`]. The same
+/// child serves VST3 (no args) and CLAP (`--clap`).
+pub(crate) fn run_isolated_scanner(
+    scanner_executable: &std::path::Path,
+    args: &[&str],
+    paths: &[PathBuf],
+    timeout: std::time::Duration,
+) -> Result<ScannerResponse, Vst3ScanError> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -308,12 +357,12 @@ pub fn scan_vst3_isolated_with_timeout(
     }
     #[derive(Deserialize)]
     struct Response {
-        plugins: Vec<ScannerPlugin>,
+        plugins: Vec<WirePlugin>,
         #[serde(default)]
         failures: Vec<String>,
     }
     #[derive(Deserialize)]
-    struct ScannerPlugin {
+    struct WirePlugin {
         id: String,
         name: String,
         #[serde(default)]
@@ -328,6 +377,7 @@ pub fn scan_vst3_isolated_with_timeout(
     }
     let mut command = Command::new(scanner_executable);
     command
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -471,23 +521,19 @@ pub fn scan_vst3_isolated_with_timeout(
         Err(_) if !status.success() => return Err(Vst3ScanError::Crashed),
         Err(error) => return Err(error.into()),
     };
-    if !response.failures.is_empty() {
-        return Err(Vst3ScanError::Rejected);
-    }
-    Ok(response
-        .plugins
-        .into_iter()
-        .map(|plugin| PluginDescriptor {
-            plugin_id: PluginId {
-                backend: BackendKind::Vst3,
+    Ok(ScannerResponse {
+        plugins: response
+            .plugins
+            .into_iter()
+            .map(|plugin| ScannerPlugin {
                 id: plugin.id,
-            },
-            name: plugin.name,
-            stereo_audio_effect: plugin.capability != PluginCapability::MidiEffect,
-            capability: plugin.capability,
-            bundle_path: plugin.bundle_path,
-        })
-        .collect())
+                name: plugin.name,
+                capability: plugin.capability,
+                bundle_path: plugin.bundle_path,
+            })
+            .collect(),
+        failures: response.failures,
+    })
 }
 
 /// Backend factory and scanner abstraction.
@@ -1952,7 +1998,15 @@ impl ClapHostInstance {
     }
 }
 
-/// CLAP backend. It lists no plug-ins until external discovery lands (ADR-0140).
+mod clap_discovery;
+pub use clap_discovery::{
+    CLAP_PATH_ENV, CLAP_SCAN_BUDGET, ClapCatalogReport, ClapFileScan, ClapSearchEnvironment,
+    clap_cache_dir, clap_capability, clap_search_directories, clap_standard_directories,
+    collect_clap_files, scan_clap_isolated, select_clap_descriptors,
+};
+
+/// CLAP backend. Discovery lives in [`clap_discovery`]; hosting an external plug-in
+/// is not implemented yet (ADR-0140, ADR-0142).
 #[derive(Default)]
 pub struct ClapBackend;
 
@@ -1961,14 +2015,13 @@ impl PluginBackend for ClapBackend {
         BackendKind::Clap
     }
 
-    /// Lists no plug-ins until external CLAP discovery lands (ADR-0140).
-    ///
-    /// Earlier builds advertised `clap:float.eq` and `clap:float.comp` here.
-    /// Those were built-in DSP under a CLAP label that the engine never hosted,
-    /// so a chain using them played as passthrough. Project load now rewrites
-    /// them to their `builtin:` equivalents.
-    fn scan(&self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        Vec::new()
+    /// Lists installed external CLAP plug-ins (ADR-0142); `paths` are extra search
+    /// directories. Built-in DSP is never listed here: earlier builds advertised
+    /// `clap:float.eq` and `clap:float.comp`, which the engine never hosted, so a
+    /// chain using them played as passthrough. Project load rewrites them to their
+    /// `builtin:` equivalents.
+    fn scan(&self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
+        self.scan_catalog(paths, CLAP_SCAN_BUDGET).plugins
     }
 
     fn instantiate(
@@ -4033,6 +4086,7 @@ fn scan_catalog_candidates(
                         }
                         Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
                         Vst3ScanError::OutputTooLarge => "plugin scanner response was too large",
+                        Vst3ScanError::Clap(reason) => reason,
                         _ => "plugin scanner could not inspect this bundle",
                     }
                     .to_owned(),
@@ -4384,10 +4438,14 @@ mod qualified_id_tests {
 
     #[test]
     fn clap_backend_no_longer_advertises_builtin_stand_ins() {
-        assert!(
-            ClapBackend
-                .scan(&[PathBuf::from("/any/clap/dir")])
-                .is_empty()
+        // Hermetic: only an empty directory is searched, never the machine's installs.
+        let directory = tempfile::tempdir().unwrap();
+        let report = ClapBackend.scan_directories(
+            &[directory.path().to_path_buf()],
+            Path::new("no-such-scanner"),
+            &directory.path().join("cache"),
+            std::time::Duration::from_secs(5),
         );
+        assert!(report.plugins.is_empty() && report.failures.is_empty());
     }
 }

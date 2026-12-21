@@ -1921,6 +1921,7 @@ dependencies = [
  "blake3",
  "crossbeam-utils",
  "float-au",
+ "float-clap-host-adapter",
  "float-dsp",
  "float-plugin-sandbox",
  "float-vst3",

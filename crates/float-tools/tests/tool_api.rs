@@ -1063,6 +1063,29 @@ fn fx_proposal_context_returns_measurement_metadata_intents_and_few_shot() {
 }
 
 #[test]
+fn proposing_an_external_clap_is_refused_as_not_available_not_internal() {
+    let (track, api) = audio_project_and_api(PermissionLevel::ExecuteSafe, "session-clap-dry-run");
+    let error = api
+        .propose_commands(
+            Batch::new(
+                "insert external CLAP",
+                vec![Command::InsertEffect(InsertEffect {
+                    track,
+                    instance: InstanceId::from_uuid(id(87)),
+                    plugin_id: "clap:com.example.reverb".to_owned(),
+                    at: 0,
+                })],
+            ),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ToolErrorCode::NotAvailable);
+    assert_eq!(error.details()["reason"], "clap_plugin_not_hosted");
+    assert_eq!(error.details()["plugin_id"], "com.example.reverb");
+    assert!(api.list_drafts().unwrap().is_empty());
+}
+
+#[test]
 fn fx_chain_proposal_is_drafted_and_compared_with_numeric_delta() {
     let (track, api) = audio_project_and_api(PermissionLevel::ProposeOnly, "session-fx-propose");
     let instance = InstanceId::from_uuid(id(86));

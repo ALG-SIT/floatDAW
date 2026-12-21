@@ -1689,6 +1689,15 @@ pub enum EngineServiceError {
     /// The explicit approval endpoint cannot apply an unrelated safe batch.
     #[error("the batch does not contain an edit eligible for destructive confirmation")]
     NoConfirmationTarget,
+    /// An external CLAP plug-in cannot be inserted: the engine does not host it yet, so
+    /// it would play as passthrough. Nothing was committed.
+    #[error(
+        "CLAP plug-in {plugin_id} cannot be inserted yet: the engine does not host external CLAP plug-ins"
+    )]
+    ClapPluginNotHosted {
+        /// Descriptor id of the first refused plug-in, without the `clap:` prefix.
+        plugin_id: String,
+    },
     /// A device block-size candidate could not safely adopt the live helpers.
     #[error("plug-in block size {frames} cannot be admitted; the previous graph remains active")]
     PluginBlockSizeNotAdmissible {
@@ -2854,6 +2863,30 @@ fn open_history_writer(project_dir: &Path) -> Option<float_persist::HistoryLogWr
     }
 }
 
+/// Refuses to put an external CLAP plug-in into a chain while the engine cannot host
+/// it (#128). Without this the plug-in would be listed, accepted, and then play as
+/// passthrough. Projects that already contain one still load; they report
+/// `plugin_instantiate_failed` at compile time.
+fn refuse_unhosted_clap_insertion(batch: &Batch) -> Result<(), EngineServiceError> {
+    for command in &batch.commands {
+        let ids: &[String] = match command {
+            Command::InsertEffect(insert) => std::slice::from_ref(&insert.plugin_id),
+            Command::ReplacePluginChain(replace) => &replace.plugin_ids,
+            _ => continue,
+        };
+        for id in ids {
+            if let Some(descriptor_id) = id.strip_prefix("clap:")
+                && !crate::graph::clap_plugin_is_hosted(descriptor_id)
+            {
+                return Err(EngineServiceError::ClapPluginNotHosted {
+                    plugin_id: descriptor_id.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl EngineService {
     fn register_catalog_instruments(bus: &mut CommandBus, batch: Option<&Batch>) {
         let mut plugins = bus
@@ -3805,6 +3838,10 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        // The self-CLAP profile already refuses foreign processors with its own error.
+        if !self.compiler.is_semantic_self_clap_profile() {
+            refuse_unhosted_clap_insertion(&batch)?;
+        }
         let force_rebuild = self.runtime.pdc_failure().is_some();
         let mut staged_bus = self.bus.clone();
         if batch.commands.iter().any(|command| {
@@ -4743,6 +4780,10 @@ impl EngineService {
     ) -> Result<Draft, EngineServiceError> {
         if context.mode() != ApplyMode::Propose {
             return Err(EngineServiceError::ExecuteContextRequired);
+        }
+        // Same condition as `apply_batch_inner`: a dry run must not pass what execution refuses.
+        if !self.compiler.is_semantic_self_clap_profile() {
+            refuse_unhosted_clap_insertion(&batch)?;
         }
         Self::register_catalog_instruments(&mut self.bus, Some(&batch));
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {

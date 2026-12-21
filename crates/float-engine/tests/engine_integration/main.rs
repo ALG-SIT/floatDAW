@@ -2,6 +2,7 @@
 
 mod audio_v2_capacity_publication;
 mod audio_v2_render_contract;
+mod external_clap_not_hosted_0142;
 mod golden_render_0082;
 mod injection_0082;
 mod legacy_clap_stand_ins_0140;

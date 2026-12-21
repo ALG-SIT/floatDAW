@@ -6108,6 +6108,14 @@ fn map_service_error(error: EngineServiceError) -> ToolError {
         .with_hint(
             "Inspect this instance's health; test real-time capture or bypass it before retrying.",
         ),
+        // A refusal the caller can act on, not a Service fault (ADR-0142, until #128).
+        EngineServiceError::ClapPluginNotHosted { plugin_id } => ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "External CLAP plug-ins cannot be inserted yet: the engine does not host them.",
+        )
+        .with_detail("plugin_id", json!(plugin_id))
+        .with_detail("reason", "clap_plugin_not_hosted")
+        .with_hint("Use a built-in effect, or a VST3 or AU plug-in, until external CLAP hosting is available."),
         error => ToolError::new(
             ToolErrorCode::Internal,
             "The Float DAW Service could not complete the operation.",
@@ -6329,6 +6337,18 @@ mod tests {
             assert_eq!(error.details()["reason"], reason);
             assert!(error.hint().is_some());
         }
+    }
+
+    #[test]
+    fn an_unhosted_external_clap_is_a_structured_refusal_not_an_internal_error() {
+        let error = map_service_error(EngineServiceError::ClapPluginNotHosted {
+            plugin_id: "com.example.reverb".to_owned(),
+        });
+        assert_eq!(error.code(), ToolErrorCode::NotAvailable);
+        assert_eq!(error.details()["plugin_id"], "com.example.reverb");
+        assert_eq!(error.details()["reason"], "clap_plugin_not_hosted");
+        assert!(error.hint().is_some());
+        assert!(!error.to_string().contains("could not complete"));
     }
 
     fn test_empty_project() -> Project {

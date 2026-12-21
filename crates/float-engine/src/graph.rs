@@ -15028,6 +15028,15 @@ fn apply_gain(sample: f32, gain: f32) -> f32 {
     if gain == 1.0 { sample } else { sample * gain }
 }
 
+/// Whether the engine can process the CLAP plug-in `descriptor_id` (the id after `clap:`).
+///
+/// Only the self-CLAP test fixture is hosted today. Any other CLAP, including one
+/// the catalog lists, compiles to a bypassed processor with a
+/// `plugin_instantiate_failed` warning until external hosting lands (#128, ADR-0142).
+pub(crate) fn clap_plugin_is_hosted(descriptor_id: &str) -> bool {
+    HostedProcessorKind::from_plugin_id(descriptor_id).is_some()
+}
+
 pub(crate) fn self_clap_binary_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("FLOAT_SELF_CLAP_PATH").map(PathBuf::from)
         && path.is_file()

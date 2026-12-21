@@ -1,9 +1,9 @@
-//! Isolated VST3 bundle metadata scanner.
+//! Isolated plug-in metadata scanner for VST3 bundles and, with `--clap`, CLAP files.
 //!
 //! Scanning loads plug-in code, so it runs here and never in the engine or UI
 //! process. Without the SDK bridge the scanner still answers, reporting each
 //! candidate bundle by file name so the rest of the system degrades instead of
-//! failing.
+//! failing. One CLAP file per request keeps a crash attributable to that file.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -27,6 +27,31 @@ struct Plugin {
     name: String,
     capability: &'static str,
     bundle_path: PathBuf,
+}
+
+/// Reads every descriptor of one CLAP file. The failure is a fixed category
+/// code, so no path or vendor text crosses the pipe.
+fn scan_one_clap(path: &PathBuf, plugins: &mut Vec<Plugin>, failures: &mut Vec<String>) {
+    match float_clap_host_adapter::scan_clap_binary(path) {
+        Ok(scan) => {
+            plugins.extend(scan.descriptors.into_iter().map(|descriptor| Plugin {
+                capability: match float_plugin::clap_capability(&descriptor.features) {
+                    float_plugin::PluginCapability::Effect => "effect",
+                    float_plugin::PluginCapability::Instrument => "instrument",
+                    float_plugin::PluginCapability::MidiEffect => "midi_effect",
+                },
+                id: descriptor.id,
+                name: descriptor.name,
+                bundle_path: path.clone(),
+            }));
+            failures.extend(
+                scan.rejected
+                    .into_iter()
+                    .map(|failure| failure.code().to_owned()),
+            );
+        }
+        Err(failure) => failures.push(failure.code().to_owned()),
+    }
 }
 
 fn capability_name(capability: float_vst3::Vst3Capability) -> &'static str {
@@ -73,13 +98,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
     let request: Request = serde_json::from_slice(&input)?;
+    let clap = std::env::args().any(|argument| argument == "--clap");
+    let extension = if clap { "clap" } else { "vst3" };
     let mut plugins = Vec::new();
     let mut failures = Vec::new();
-    for path in request
-        .paths
-        .into_iter()
-        .filter(|path| path.extension().is_some_and(|ext| ext == "vst3"))
-    {
+    for path in request.paths.into_iter().filter(|path| {
+        path.extension().is_some_and(|ext| {
+            // The parent's CLAP search is case-insensitive (`X.CLAP`), so the child
+            // must accept what it was handed; the VST3 comparison is unchanged.
+            if clap {
+                ext.eq_ignore_ascii_case(extension)
+            } else {
+                ext == extension
+            }
+        })
+    }) {
+        if clap {
+            scan_one_clap(&path, &mut plugins, &mut failures);
+            continue;
+        }
         match scan_one(&path) {
             Ok(found) => plugins.extend(found),
             Err(error) => failures.push(error),
