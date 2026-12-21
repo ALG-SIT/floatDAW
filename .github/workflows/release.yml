@@ -267,6 +267,11 @@ jobs:
           test -n "$deb"
           bash scripts/verify-linux-file-association.sh --install-deb "$deb"
 
+      - name: Verify installed Linux VST3 scanning and offline processing
+        shell: bash
+        timeout-minutes: 5
+        run: bash scripts/verify-linux-vst3.sh /usr/bin
+
       - name: Verify the installed app opens a document passed on the command line
         shell: bash
         timeout-minutes: 10

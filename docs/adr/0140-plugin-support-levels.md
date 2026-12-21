@@ -29,6 +29,10 @@ v0.5.1では、LinuxでVST3とCLAP、macOSとWindowsでCLAPを扱えるように
 
 `float-self-clap`が作る`FloatDSP.clap`（`dev.floatdaw.self-eq`、`dev.floatdaw.self-comp`）は、CLAPホスト経路の試験用プラグインとして残す。カタログには載せず、テストとCIで外部CLAPの読み込みを確かめるために使う。書き換えの対象にも含めない。
 
+## Linux VST3 の検証範囲（#126）
+
+SDK 付きのスキャナと音声処理の子プロセスは同じ規則でバンドル内の共有ライブラリを選ぶ。[Linux 展開版の検証手順](../linux_portable.md)では SDK 付属の ADelay を使う。単一のエフェクトでの確認であり、専用画面（#129）や他製品の互換性を保証するものではない。対応レベルは `experimental` のままとする。
+
 ## 影響
 
 - 旧プロジェクトで素通りしていたEQとコンプレッサーが、読み込み後は実際に効くようになる。音が変わるのは意図した修正である。

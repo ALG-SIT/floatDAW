@@ -1275,6 +1275,27 @@ pub const fn sdk_bridge_available() -> bool {
     cfg!(float_vst3_sdk_bridge)
 }
 
+#[cfg(all(target_os = "linux", any(test, float_vst3_sdk_bridge)))]
+fn linux_module_path(path: &Path) -> PathBuf {
+    if !path.is_dir()
+        || path
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("vst3"))
+    {
+        return path.to_owned();
+    }
+    // Use the process target, not the kernel architecture on a multiarch host.
+    let arch = match std::env::consts::ARCH {
+        "x86" => "i386",
+        arch => arch,
+    };
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(".so");
+    path.join("Contents")
+        .join(format!("{arch}-linux"))
+        .join(name)
+}
+
 /// Reads every Audio Module Class a bundle exports, without activating any of them.
 ///
 /// This loads plug-in code, so callers must run it in the scanner or sandbox
@@ -2420,14 +2441,23 @@ mod ffi {
         pub fn float_vst3_view_set_frame(view: *mut c_void, frame: *mut c_void) -> c_int;
     }
 
+    fn module_path(path: &Path) -> Result<CString, Vst3Error> {
+        #[cfg(target_os = "linux")]
+        let bytes = super::linux_module_path(path)
+            .into_os_string()
+            .into_encoded_bytes();
+        #[cfg(not(target_os = "linux"))]
+        let bytes = path.to_string_lossy().into_owned().into_bytes();
+        CString::new(bytes).map_err(|_| Vst3Error::Runtime {
+            reason: "bundle path contained NUL".to_owned(),
+        })
+    }
+
     /// Upper bound on classes read from one bundle in a single scan call.
     const MAX_SCANNED_CLASSES: usize = 64;
 
     pub fn scan_bundle(path: &Path) -> Result<Vec<super::Vst3ClassInfo>, Vst3Error> {
-        let c_path =
-            CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
-                reason: "bundle path contained NUL".to_owned(),
-            })?;
+        let c_path = module_path(path)?;
         let mut entries = vec![
             FloatVst3ClassInfo {
                 cid: [0; 33],
@@ -2437,7 +2467,7 @@ mod ffi {
             };
             MAX_SCANNED_CLASSES
         ];
-        let mut error = vec![0_i8; 1024];
+        let mut error = vec![c_char::default(); 1024];
         // SAFETY: entries is a live array of `capacity` records and error is a live buffer.
         let found = unsafe {
             float_vst3_scan_bundle(
@@ -2592,10 +2622,7 @@ mod ffi {
         restart_flags: *mut u32,
         process_mode: Vst3ProcessMode,
     ) -> Result<*mut FloatVst3Handle, Vst3Error> {
-        let path =
-            CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
-                reason: "bundle path contained NUL".to_owned(),
-            })?;
+        let path = module_path(path)?;
         let class_id = class_id
             .map(|id| {
                 CString::new(id).map_err(|_| Vst3Error::Runtime {
@@ -2603,7 +2630,7 @@ mod ffi {
                 })
             })
             .transpose()?;
-        let mut error = vec![0_i8; 1024];
+        let mut error = vec![c_char::default(); 1024];
         // SAFETY: C ABI receives NUL-terminated strings and a valid error buffer.
         let raw = unsafe {
             float_vst3_create_class(
@@ -3679,6 +3706,41 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_module_path_selects_native_bundle_and_preserves_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("My.Delay.vst3");
+        std::fs::create_dir(&bundle).unwrap();
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x86_64-linux",
+            "aarch64" => "aarch64-linux",
+            "x86" => "i386-linux",
+            _ => return,
+        };
+        assert_eq!(
+            linux_module_path(&bundle),
+            bundle.join("Contents").join(arch).join("My.Delay.so")
+        );
+        for name in ["Legacy.vst3", "Delay.so"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, []).unwrap();
+            assert_eq!(linux_module_path(&file), file);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_module_scans_and_creates_adelay() {
+        let Some(bundle) = sdk_bundle_or_skip("ADelay", discover_adelay_bundle()) else {
+            return;
+        };
+        let classes = scan_bundle(&bundle).unwrap();
+        let delay = classes.iter().find(|c| c.name == "ADelay").unwrap();
+        assert_eq!(delay.capability(), Vst3Capability::Effect);
+        Vst3Processor::load(&bundle, 48_000.0, 128, std::ptr::null_mut()).unwrap();
+    }
 
     #[cfg(float_vst3_sdk_bridge)]
     fn connection_proxy_contract(scenario: i32) {
