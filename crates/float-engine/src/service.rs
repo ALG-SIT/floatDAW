@@ -4781,6 +4781,10 @@ impl EngineService {
         if context.mode() != ApplyMode::Propose {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        // Same condition as `apply_batch_inner`: a dry run must not pass what execution refuses.
+        if !self.compiler.is_semantic_self_clap_profile() {
+            refuse_unhosted_clap_insertion(&batch)?;
+        }
         Self::register_catalog_instruments(&mut self.bus, Some(&batch));
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {
             unreachable!("propose context must return a draft");

@@ -86,6 +86,32 @@ fn inserting_an_external_clap_is_refused_and_commits_nothing() {
 }
 
 #[test]
+fn a_dry_run_refuses_what_execution_refuses() {
+    let mut service = service();
+    let propose = ApplyContext::propose(
+        Actor::User,
+        Timestamp::new(1),
+        CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16),
+    );
+    let result = service.propose_batch(
+        Batch::new(
+            "dry-run external CLAP",
+            vec![insert(&format!("clap:{EXTERNAL}"), 6)],
+        ),
+        propose.clone(),
+    );
+    assert!(
+        matches!(result, Err(EngineServiceError::ClapPluginNotHosted { ref plugin_id }) if plugin_id == EXTERNAL),
+        "{result:?}"
+    );
+    let ok = service.propose_batch(
+        Batch::new("dry-run built-in", vec![insert("builtin:float.eq", 7)]),
+        propose,
+    );
+    assert!(ok.is_ok(), "built-in effects stay proposable: {ok:?}");
+}
+
+#[test]
 fn a_refused_clap_rolls_back_the_whole_batch() {
     let mut service = service();
     let new_track = TrackId::from_uuid(Uuid::from_u128(142_002));
