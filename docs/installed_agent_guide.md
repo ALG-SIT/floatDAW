@@ -69,7 +69,7 @@ MIDIトラックには利用可能な`instrument`、処理には`effect`を選�
 
 peakとRMSが有限でゼロでないこと、dropped samples、xrunの増分、`tracks[].plugin_health`とunderrunの増分を確認する。`render_preview`と`export_audio`はファイルへレンダリングし、`analyze_project`は全体のラウドネス、スペクトル、クリッピング、ステレオ指標を返す。引数は`describe`で取得する。
 
-プレビューの`fidelity`と書き出し進捗の`warnings`を確認する。書き出し要求はジョブを開始するため、終端の進捗イベントを待ってから出力音声を検査する。
+プレビューの`fidelity`と書き出し進捗の`warnings`を確認する。書き出し要求はジョブを開始するため、終端の進捗イベントを待ってから出力音声を検査する。`export_audio`に`"wait": true`を付けると、この終端待ちをRPC呼び出し側で完結できる。応答はジョブの終端進捗イベント（`done`、`error`、成果物の`artifact`）で、`artifact.files[].blake3`と実際のファイルの照合、`artifact`の範囲・レートとWAVヘッダの照合まで1回の操作で検証できる。`timeout_ms`で待ち上限を指定できる。待ちを付けないまま`shutdown`すると書き出しは警告なく捨てられるため、一操作で終えるスクリプトでは`"wait": true`を使う。
 
 ## 保存と再起動
 

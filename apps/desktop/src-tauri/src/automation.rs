@@ -510,6 +510,37 @@ fn ok<T: Serialize>(value: T) -> RpcResult {
     serde_json::to_value(value).map_err(RpcError::from)
 }
 
+/// A private, one-shot completion path for a single export callback. Unlike the
+/// shared broadcast queue, it cannot overflow or match another job reusing a path.
+#[derive(Clone)]
+struct ExportCompletion(std::sync::mpsc::Sender<Value>);
+
+impl EventSink for ExportCompletion {
+    fn emit_json(&self, name: &str, payload: Value) {
+        if name == "float://export-progress" && payload["done"] == true {
+            let _ = self.0.send(payload);
+        }
+    }
+}
+
+fn wait_for_export_done(
+    receiver: std::sync::mpsc::Receiver<Value>,
+    timeout_ms: Option<u64>,
+) -> RpcResult {
+    let disconnected = || RpcError::new("event stream disconnected before the export finished");
+    let payload = match timeout_ms {
+        None => receiver.recv().map_err(|_| disconnected())?,
+        Some(ms) => receiver.recv_timeout(Duration::from_millis(ms)).map_err(|err| match err {
+            std::sync::mpsc::RecvTimeoutError::Timeout => RpcError::new(format!("audio export did not finish within {ms} ms; the job continues in the background")),
+            std::sync::mpsc::RecvTimeoutError::Disconnected => disconnected(),
+        })?,
+    };
+    if let Some(error) = payload["error"].as_str() {
+        return Err(RpcError::new(format!("audio export failed: {error}")));
+    }
+    ok(payload)
+}
+
 fn method_params() -> Value {
     // Kept deliberately compact: the Tauri command signatures remain the type authority.
     let mut params = json!({
@@ -518,7 +549,7 @@ fn method_params() -> Value {
         "transport_control":["action"], "capture_start":["path","sample_rate?"],
         "wait_revision":["min_revision","timeout_ms?"], "wait_transport":["playing","timeout_ms?"],
         "import_media":["path"], "import_media_to_track":["path","track_id","start_sample","job_id","stretch_factor?","base_revision?"],
-        "import_media_new_track":["path","start_sample","job_id","stretch_factor?","base_revision?"], "export_audio":["config"], "cancel_export":[],
+        "import_media_new_track":["path","start_sample","job_id","stretch_factor?","base_revision?"], "export_audio":["config","wait?","timeout_ms?"], "cancel_export":[],
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
         "inject_midi":["events"],
@@ -1180,8 +1211,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(Value::Null)
         }
         "export_audio" => {
-            facade.export_audio(ctx.progress_sink(), param(params, "config")?)?;
-            ok(Value::Null)
+            // Waiting is opt-in so the legacy fire-and-forget contract is unchanged.
+            let wait: bool = param_opt(params, "wait")?.unwrap_or(false);
+            let timeout_ms: Option<u64> = param_opt(params, "timeout_ms")?;
+            if timeout_ms.is_some() && !wait {
+                return Err(RpcError::new("\"timeout_ms\" requires \"wait\": true"));
+            }
+            let config: float_engine::ExportConfig = param(params, "config")?;
+            if !wait {
+                facade.export_audio(ctx.progress_sink(), config)?;
+                return ok(Value::Null);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sink = FanOutSink::new(ctx.progress_sink(), Some(Arc::new(ExportCompletion(tx))));
+            facade.export_audio(sink, config)?;
+            wait_for_export_done(rx, timeout_ms)
         }
         "export_midi" => {
             let args = float_media::MidiExportArgs {
@@ -2325,6 +2369,15 @@ mod method_params_tests {
     }
 
     #[test]
+    fn describe_marks_export_audio_waiting_as_optional_params() {
+        assert!(METHODS.contains(&"export_audio"));
+        assert_eq!(
+            method_params()["export_audio"],
+            json!(["config", "wait?", "timeout_ms?"])
+        );
+    }
+
+    #[test]
     fn describe_publishes_loop_library_parameter_contracts() {
         let params = method_params();
         let expected = [
@@ -2344,6 +2397,27 @@ mod method_params_tests {
             assert!(METHODS.contains(&method), "{method} must be discoverable");
             assert_eq!(params[method], contract, "incorrect params for {method}");
         }
+    }
+}
+
+#[cfg(test)]
+mod export_wait_tests {
+    use super::*;
+    #[test]
+    fn only_the_owning_callback_can_complete_a_wait() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = ExportCompletion(tx);
+        let (other, _rx) = std::sync::mpsc::channel();
+        ExportCompletion(other).emit_json("float://export-progress", json!({"done":true,"id":2}));
+        sink.emit_json("float://export-progress", json!({"done":false}));
+        sink.emit_json("float://export-progress", json!({"done":true,"id":1}));
+        assert_eq!(wait_for_export_done(rx, Some(100)).unwrap()["id"], 1);
+    }
+    #[test]
+    fn disconnected_callback_fails_the_wait() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        assert!(wait_for_export_done(rx, None).is_err());
     }
 }
 
