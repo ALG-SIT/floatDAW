@@ -133,6 +133,14 @@ pub fn boot_runtime<P: StartupPrompter>(
     options: &BootOptions,
     prompter: &P,
 ) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
+    boot_with_bridge_policy(options, prompter, false)
+}
+
+pub(crate) fn boot_with_bridge_policy<P: StartupPrompter>(
+    options: &BootOptions,
+    prompter: &P,
+    allow_denied_bridge: bool,
+) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
     // Reject configuration before resolving/extracting a project or acquiring its lease.
     let engine = crate::engine_policy::resolve_engine(
         std::env::var_os("FLOAT_MUSIC_MAKING_ENGINE").as_deref(),
@@ -141,7 +149,7 @@ pub fn boot_runtime<P: StartupPrompter>(
         release_reserved_container(&options.project_dir, options.force_new);
         std::io::Error::other(error)
     })?;
-    boot_runtime_with_resolved_engine(options, prompter, engine)
+    boot_runtime_with_resolved_engine(options, prompter, engine, allow_denied_bridge)
 }
 
 // Unsupported plug-in fixtures must select Legacy locally, never by mutating
@@ -155,6 +163,7 @@ pub(crate) fn boot_legacy_fixture<P: StartupPrompter>(
         options,
         prompter,
         crate::engine_policy::ApplicationEngine::DiagnosticLegacy,
+        false,
     )
 }
 
@@ -162,6 +171,7 @@ fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
     options: &BootOptions,
     prompter: &P,
     engine: crate::engine_policy::ApplicationEngine,
+    allow_denied_bridge: bool,
 ) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
     let music_making = engine == crate::engine_policy::ApplicationEngine::Music;
     let settings = crate::settings::load_settings(&options.config_dir.join("settings.json"))
@@ -331,7 +341,7 @@ fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
         ));
         let adapter_trait: Arc<dyn float_tools::SharedAgentAdapter> = adapter.clone();
         drafts.install_agent_adapter(&adapter_trait);
-        let bridge = BridgeServer::start(
+        let bridge = match BridgeServer::start(
             project_dir.clone(),
             Arc::clone(&service),
             drafts.clone(),
@@ -339,12 +349,27 @@ fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
                 project_dir,
                 &options.app_version,
             )),
-        )?;
+        ) {
+            Ok(server) => Some(server),
+            // The resident MCP bridge is separate from headless Automation RPC.
+            Err(float_tools::BridgeError::Io {
+                operation: "bind Unix bridge socket",
+                source,
+                ..
+            }) if cfg!(unix)
+                && allow_denied_bridge
+                && source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                eprintln!("float-desktop: Unix socket denied; resident MCP bridge unavailable");
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(BootedRuntime {
             runtime: DesktopRuntime {
                 acp: crate::acp::AcpHost::default(),
                 audio: Mutex::new(Some(audio)),
-                bridge: Mutex::new(Some(bridge)),
+                bridge: Mutex::new(bridge),
                 http: Mutex::new(Some(http)),
                 facade: facade.clone(),
                 session: Mutex::new(session_guard.take()),

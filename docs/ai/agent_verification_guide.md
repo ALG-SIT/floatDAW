@@ -81,6 +81,8 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 `{"method":"…","params":{…}}` をファイルへ書き、`floatctl --project P script FILE` を使う。
 メソッドとパラメータは `describe` と `src-tauri/src/automation.rs` を正とする。
 
+Unix ではソケットの `bind` が権限エラー（`EPERM` / `EACCES`）のときだけ、`floatctl` は自動で `127.0.0.1` の HTTP に切り替わる。`automation.json` の `socket_path` が空で `http_url` があれば HTTP のみ。両方あれば Unix ソケットを使う。モード `0600` のソケットと異なり、HTTP には同じマシンの他ユーザーも接続できるが、起動ごとのトークンがなければ操作もイベント購読もできない。常駐 MCP ブリッジのソケットも権限で拒否された場合、ヘッドレス起動ではブリッジを利用できない。
+
 `play` → `capture out.wav --seconds 1` → `stop` で、RT コールバックのマスター出力を保存する。
 `float-audio-lab analyze --wav out.wav --kind full --report-json analysis.json` で数値化する。
 `--no-audio` は実時間ペースの NullBackend。実デバイス確認ではこのフラグを外し、

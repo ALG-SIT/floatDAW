@@ -294,6 +294,20 @@ jobs:
         working-directory: apps/desktop
       - run: cargo build -p float-desktop -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
+      - name: Verify floatctl HTTP fallback without Unix sockets
+        run: |
+          python3 scripts/deny_unix_sockets.py python3 - <<'PY'
+          import errno, socket
+          try:
+              socket.socket(socket.AF_UNIX)
+          except PermissionError as error:
+              if error.errno != errno.EPERM:
+                  raise
+              print('socket(AF_UNIX): PermissionError (EPERM)')
+          else:
+              raise SystemExit('AF_UNIX was not denied')
+          PY
+          python3 scripts/deny_unix_sockets.py python3 scripts/verify_http_fallback.py
       - run: python3 scripts/shared_production_accept.py --work "$RUNNER_TEMP/float-shared-production" --keep
       - run: |
           sudo prlimit --pid $$ --memlock=268435456:268435456

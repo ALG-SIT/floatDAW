@@ -34,6 +34,7 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn('bun run playwright install --with-deps chromium', backend)
         self.assertIn('bun run playwright install-deps chromium', backend)
         self.assertIn('scripts/ui_layout_check.sh', backend)
+        self.assertIn('python3 scripts/deny_unix_sockets.py python3 scripts/verify_http_fallback.py', backend)
         self.assertIn('actions/cache/save@v4', backend)
         self.assertIn("github.ref == 'refs/heads/main'", backend)
 

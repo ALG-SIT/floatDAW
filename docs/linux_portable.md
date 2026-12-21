@@ -35,6 +35,8 @@ P="$HOME/example.floatproj"
 
 `launch` はRPCの確立を待って戻る。プロジェクトの`.floatdaw/`には起動ごとのtokenを含む`automation.json`が作られるため、レポートやGitへコピーしない。再起動するときは`launch --project "$P" --no-audio`とし、`--new-project`を付けない。
 
+Unix ではソケットの `bind` が権限エラー（`EPERM` / `EACCES`）のときだけ、`floatctl` は自動で `127.0.0.1` の HTTP に切り替わる。`automation.json` の `socket_path` が空で `http_url` があれば HTTP のみ。両方あれば Unix ソケットを使う。モード `0600` のソケットと異なり、HTTP には同じマシンの他ユーザーも接続できるが、起動ごとのトークンがなければ操作もイベント購読もできない。常駐 MCP ブリッジのソケットも権限で拒否された場合、ヘッドレス起動ではブリッジを利用できない。
+
 ## 編集
 
 `describe` と `get_command_schema` で利用可能なコマンドと引数を取得する。長いJSONはJSON-linesのファイルにして `script` で実行する。一括反映は1つの `apply_batch` にまとめる。

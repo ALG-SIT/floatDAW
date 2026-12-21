@@ -47,6 +47,41 @@ fn headless_rpc_with_config(
         &std::path::Path,
     ),
 ) {
+    with_server(|facade, server, config| test(facade, &server.context(), config));
+}
+
+#[cfg(unix)]
+#[test]
+fn http_fallback_floatctl_invokes_with_empty_socket_path() {
+    with_server(|_, server, dir| {
+        let mut info = server.discovery().clone();
+        info.socket_path.clear();
+        let path = dir.join("http.json");
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&info).unwrap()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_floatctl"))
+            .arg("--discovery")
+            .arg(path)
+            .arg("ping")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["pong"], true);
+    });
+}
+
+fn with_server(
+    test: impl FnOnce(
+        &float_desktop::DesktopFacade,
+        &float_desktop::automation::AutomationServer,
+        &std::path::Path,
+    ),
+) {
     use float_desktop::automation::{AutomationConfig, AutomationServer};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     let directory = tempfile::tempdir().unwrap();
@@ -79,7 +114,7 @@ fn headless_rpc_with_config(
         },
     )
     .unwrap();
-    test(&booted.facade, &server.context(), &config_dir);
+    test(&booted.facade, &server, &config_dir);
     drop(server);
     runtime.shutdown().unwrap();
 }

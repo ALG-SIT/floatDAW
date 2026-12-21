@@ -69,7 +69,6 @@ struct Discovery {
     socket_path: PathBuf,
     token: String,
     #[serde(default)]
-    #[cfg(windows)]
     http_url: Option<String>,
 }
 
@@ -125,7 +124,6 @@ fn discovery(args: &mut Vec<String>) -> Discovery {
             Discovery {
                 socket_path,
                 token,
-                #[cfg(windows)]
                 http_url: None,
             }
         }
@@ -133,45 +131,61 @@ fn discovery(args: &mut Vec<String>) -> Discovery {
     }
 }
 
-struct Connection {
+enum Connection {
     #[cfg(unix)]
-    stream: UnixStream,
-    #[cfg(unix)]
-    reader: BufReader<UnixStream>,
-    #[cfg(windows)]
-    http_url: String,
-    token: String,
+    Unix(UnixConnection),
+    Http(HttpConnection),
 }
 
 impl Connection {
-    #[cfg(unix)]
     fn open(discovery: &Discovery) -> Self {
-        let stream = UnixStream::connect(&discovery.socket_path).unwrap_or_else(|error| {
-            fail(format!(
-                "connect {}: {error}",
-                discovery.socket_path.display()
-            ))
-        });
-        let reader = BufReader::new(stream.try_clone().unwrap_or_else(|error| fail(error)));
-        Self {
-            stream,
-            reader,
-            token: discovery.token.clone(),
+        #[cfg(unix)]
+        if !discovery.socket_path.as_os_str().is_empty() {
+            let stream = UnixStream::connect(&discovery.socket_path).unwrap_or_else(|error| {
+                fail(format!(
+                    "connect {}: {error}",
+                    discovery.socket_path.display()
+                ))
+            });
+            let reader = BufReader::new(stream.try_clone().unwrap_or_else(|error| fail(error)));
+            return Self::Unix(UnixConnection {
+                stream,
+                reader,
+                token: discovery.token.clone(),
+            });
         }
-    }
-
-    #[cfg(windows)]
-    fn open(discovery: &Discovery) -> Self {
-        Self {
+        Self::Http(HttpConnection {
             http_url: discovery
                 .http_url
                 .clone()
-                .unwrap_or_else(|| fail("discovery does not contain a Windows HTTP endpoint")),
+                .unwrap_or_else(|| fail("discovery lacks HTTP endpoint")),
             token: discovery.token.clone(),
+        })
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(client) => client.call(method, params),
+            Self::Http(client) => client.call(method, params),
         }
     }
 
-    #[cfg(unix)]
+    fn must(&mut self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+            .unwrap_or_else(|error| fail(format!("{method}: {error}")))
+    }
+}
+
+#[cfg(unix)]
+struct UnixConnection {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    token: String,
+}
+
+#[cfg(unix)]
+impl UnixConnection {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = Uuid::new_v4().to_string();
         let request = json!({"id": id, "token": self.token, "method": method, "params": params});
@@ -208,14 +222,23 @@ impl Connection {
             return Ok(response.get("result").cloned().unwrap_or(Value::Null));
         }
     }
+}
 
-    #[cfg(windows)]
+struct HttpConnection {
+    http_url: String,
+    token: String,
+}
+
+impl HttpConnection {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
         let url = format!("{}/invoke/{method}", self.http_url.trim_end_matches('/'));
         let token = self.token.clone();
         runtime.block_on(async move {
-            let response = reqwest::Client::new()
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|error| error.to_string())?
                 .post(url)
                 .bearer_auth(token)
                 .json(&params)
@@ -240,16 +263,17 @@ impl Connection {
 
     /// Prints runtime events from the HTTP shim's SSE stream as JSON lines.
     ///
-    /// Windows has no Unix socket, so this is the `events` subcommand's only
-    /// transport there; each `data:` frame is one `{"event","payload"}` object.
-    #[cfg(windows)]
+    /// Each `data:` frame is one `{"event","payload"}` object.
     fn stream_events(&self, count: Option<usize>, duration: Option<Duration>) {
         let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|error| fail(error));
         let url = format!("{}/events", self.http_url.trim_end_matches('/'));
         let token = self.token.clone();
         let deadline = duration.map(|duration| tokio::time::Instant::now() + duration);
         let result: Result<(), String> = runtime.block_on(async move {
-            let mut response = reqwest::Client::new()
+            let mut response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|error| error.to_string())?
                 .get(url)
                 .bearer_auth(token)
                 .send()
@@ -295,11 +319,6 @@ impl Connection {
         if let Err(error) = result {
             fail(format!("events: {error}"));
         }
-    }
-
-    fn must(&mut self, method: &str, params: Value) -> Value {
-        self.call(method, params)
-            .unwrap_or_else(|error| fail(format!("{method}: {error}")))
     }
 }
 
@@ -732,52 +751,52 @@ fn main() {
             connection.must("capture_stop", json!({}))
         }
         "events" => {
-            #[cfg(windows)]
-            {
-                let count: Option<usize> = flag_value(&args, "--count");
-                let seconds: Option<f64> = flag_value(&args, "--seconds");
-                connection.stream_events(count, seconds.map(Duration::from_secs_f64));
-                return;
-            }
-            #[cfg(unix)]
-            {
-                let count: Option<usize> = flag_value(&args, "--count");
-                let seconds: Option<f64> = flag_value(&args, "--seconds");
-                connection.must("subscribe", json!({}));
-                let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
-                let mut seen = 0usize;
-                loop {
-                    if count.is_some_and(|max| seen >= max)
-                        || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        break;
-                    }
-                    if let Some(deadline) = deadline {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let _ = connection
-                            .stream
-                            .set_read_timeout(Some(remaining.max(Duration::from_millis(10))));
-                    }
-                    let mut line = String::new();
-                    match connection.reader.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            if line.contains("\"event\"") {
-                                print!("{line}");
-                                seen += 1;
-                            }
-                        }
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                || error.kind() == std::io::ErrorKind::TimedOut =>
+            let count: Option<usize> = flag_value(&args, "--count");
+            let seconds: Option<f64> = flag_value(&args, "--seconds");
+            match connection {
+                Connection::Http(client) => {
+                    client.stream_events(count, seconds.map(Duration::from_secs_f64))
+                }
+                #[cfg(unix)]
+                Connection::Unix(mut connection) => {
+                    connection
+                        .call("subscribe", json!({}))
+                        .unwrap_or_else(|error| fail(format!("subscribe: {error}")));
+                    let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
+                    let mut seen = 0usize;
+                    loop {
+                        if count.is_some_and(|max| seen >= max)
+                            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
                         {
                             break;
                         }
-                        Err(error) => fail(format!("events: {error}")),
+                        if let Some(deadline) = deadline {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            let _ = connection
+                                .stream
+                                .set_read_timeout(Some(remaining.max(Duration::from_millis(10))));
+                        }
+                        let mut line = String::new();
+                        match connection.reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if line.contains("\"event\"") {
+                                    print!("{line}");
+                                    seen += 1;
+                                }
+                            }
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    || error.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                break;
+                            }
+                            Err(error) => fail(format!("events: {error}")),
+                        }
                     }
                 }
-                return;
             }
+            return;
         }
         "script" => {
             let file = args.first().unwrap_or_else(|| usage());
@@ -1169,6 +1188,7 @@ mod idle_reconnect_tests {
 
         let discovery = Discovery {
             socket_path,
+            http_url: None,
             token: "test-token".to_owned(),
         };
         let mut connection = Connection::open(&discovery);
