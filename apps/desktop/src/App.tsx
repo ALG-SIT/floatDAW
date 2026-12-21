@@ -738,6 +738,7 @@ function builtinEffectBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[
     plugin: {
       id: `builtin:${item.id}`,
       backend: "builtin",
+      support: "stable" as const,
       name: t(`effect.${item.key}.name`),
       role: "effect",
       available: true,
@@ -753,6 +754,7 @@ export function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBr
     plugin: {
       id: `builtin:${item.id}`,
       backend: "builtin",
+      support: "stable" as const,
       name: t(BUILTIN_INSTRUMENT_TITLES[item.id]),
       role: "instrument",
       available: true,

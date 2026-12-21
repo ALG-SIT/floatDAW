@@ -33,6 +33,12 @@ pub struct PluginCatalogEntry {
     pub id: String,
     /// Backend discriminator.
     pub backend: BackendKind,
+    /// ADR-0140 confidence label for this backend on the running OS.
+    ///
+    /// Recomputed whenever a cached catalog is read, so a catalog written by
+    /// another build or before this field existed never carries a stale label.
+    #[serde(default)]
+    pub support: float_plugin::PluginSupportLevel,
     /// Display name.
     pub name: String,
     /// Effect, instrument, or MIDI role.
@@ -696,7 +702,11 @@ fn read_catalog(path: &Path) -> Option<Vec<PluginCatalogEntry>> {
     if bounded.len() as u64 > MAX_CACHE_BYTES {
         return None;
     }
-    serde_json::from_slice(&bounded).ok()
+    let mut entries: Vec<PluginCatalogEntry> = serde_json::from_slice(&bounded).ok()?;
+    for entry in &mut entries {
+        entry.support = entry.backend.support_level();
+    }
+    Some(entries)
 }
 
 fn latest_scan_catalog(
@@ -771,6 +781,7 @@ fn catalog_entries(
                 enabled: !disabled.iter().any(|candidate| candidate == &id),
                 id,
                 backend: descriptor.plugin_id.backend,
+                support: descriptor.plugin_id.backend.support_level(),
                 name: descriptor.name,
                 role: descriptor.capability,
                 available: unavailable_reason.is_none(),
@@ -840,6 +851,7 @@ fn append_scan_failures(
             enabled: false,
             id,
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: failure
                 .bundle
                 .file_stem()
@@ -1765,6 +1777,7 @@ mod tests {
         PluginCatalogEntry {
             id: format!("vst3:{id}"),
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: id.to_owned(),
             role: PluginCapability::Effect,
             available: true,
@@ -1829,6 +1842,7 @@ mod tests {
             manager.publish_test_catalog(vec![PluginCatalogEntry {
                 id: "vst3:fixture".into(),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: format!("Fixture {index}"),
                 role: PluginCapability::Instrument,
                 available: true,
@@ -1970,6 +1984,7 @@ mod tests {
         let entry = |id: &str| PluginCatalogEntry {
             id: id.into(),
             backend: BackendKind::BuiltIn,
+            support: BackendKind::BuiltIn.support_level(),
             name: id.into(),
             role: PluginCapability::Effect,
             available: true,
@@ -2056,6 +2071,7 @@ mod tests {
             PluginCatalogEntry {
                 id: "vst3:retained".into(),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: "Retained".into(),
                 role: PluginCapability::Effect,
                 available: true,
@@ -2066,6 +2082,7 @@ mod tests {
             PluginCatalogEntry {
                 id: "vst3:rejected".into(),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: "Rejected".into(),
                 role: PluginCapability::Effect,
                 available: true,
@@ -2125,6 +2142,7 @@ mod tests {
             .map(|class| PluginCatalogEntry {
                 id: format!("vst3:{class}"),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: format!("MultiClass {class}"),
                 role: PluginCapability::Effect,
                 available: true,
@@ -2188,6 +2206,7 @@ mod tests {
         let previous = PluginCatalogEntry {
             id: "vst3:plugin".into(),
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: "Plugin".into(),
             role: PluginCapability::Effect,
             available: true,

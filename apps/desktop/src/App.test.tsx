@@ -627,7 +627,7 @@ describe("instrument and destructive batch helpers", () => {
       id: "kontakt", stable_slot_id: "kontakt", plugin_id: { backend: "vst3", id: "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3" },
       params: {}, enabled: true, state_ref: null, latency_samples: 0,
     };
-    const catalog: Parameters<typeof isEffectRoleKnown>[1] = [{ id: "vst3:5653544E694B386B6F6E74616B742038", backend: "vst3", name: "Kontakt 8", role: "instrument", available: true, enabled: true, bundle_path: effect.plugin_id.id }];
+    const catalog: Parameters<typeof isEffectRoleKnown>[1] = [{ id: "vst3:5653544E694B386B6F6E74616B742038", backend: "vst3", support: "stable" as const, name: "Kontakt 8", role: "instrument", available: true, enabled: true, bundle_path: effect.plugin_id.id }];
     expect(isEffectRoleKnown(effect, catalog)).toBe(true);
     expect(isInstrumentEffect(effect, catalog)).toBe(true);
   });
@@ -635,7 +635,7 @@ describe("instrument and destructive batch helpers", () => {
   it("does not classify a unique unavailable VST3 bundle descriptor", () => {
     const path = "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3";
     const effect: EffectInstance = { id: "kontakt", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
-    const catalog = [{ id: "vst3:instrument-class", backend: "vst3" as const, name: "Kontakt", role: "instrument" as const, available: false, enabled: true, bundle_path: path }];
+    const catalog = [{ id: "vst3:instrument-class", backend: "vst3" as const, support: "stable" as const, name: "Kontakt", role: "instrument" as const, available: false, enabled: true, bundle_path: path }];
     expect(isEffectRoleKnown(effect, catalog)).toBe(false);
     expect(isInstrumentEffect(effect, catalog)).toBe(false);
   });
@@ -643,7 +643,7 @@ describe("instrument and destructive batch helpers", () => {
   it("refuses instrument replacement for a unique unavailable VST3 bundle descriptor", () => {
     const path = "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3";
     const effect: EffectInstance = { id: "kontakt", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
-    const catalog = [{ id: "vst3:instrument-class", backend: "vst3" as const, name: "Kontakt", role: "instrument" as const, available: false, enabled: true, bundle_path: path }];
+    const catalog = [{ id: "vst3:instrument-class", backend: "vst3" as const, support: "stable" as const, name: "Kontakt", role: "instrument" as const, available: false, enabled: true, bundle_path: path }];
     const track = { track_id: "track", kind: "midi", name: "Drums", effects: [effect], gain_db: 0, pan: 0, mute: false, solo: false, plugin_health: [], automation: [], clips: [] } as TrackDetail;
     expect(() => makeInsertOrReplaceInstrumentCommand(track, "builtin:float.synth", "new", "Synth", catalog)).toThrow("unconfirmed");
   });
@@ -652,8 +652,8 @@ describe("instrument and destructive batch helpers", () => {
     const path = "/Library/Audio/Plug-Ins/VST3/Multi.vst3";
     const effect: EffectInstance = { id: "multi", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
     const catalog = [
-      { id: "vst3:instrument-class", backend: "vst3" as const, name: "Instrument", role: "instrument" as const, available: true, enabled: true, bundle_path: path },
-      { id: "vst3:effect-class", backend: "vst3" as const, name: "Effect", role: "effect" as const, available: true, enabled: true, bundle_path: path },
+      { id: "vst3:instrument-class", backend: "vst3" as const, support: "stable" as const, name: "Instrument", role: "instrument" as const, available: true, enabled: true, bundle_path: path },
+      { id: "vst3:effect-class", backend: "vst3" as const, support: "stable" as const, name: "Effect", role: "effect" as const, available: true, enabled: true, bundle_path: path },
     ];
     expect(isEffectRoleKnown(effect, catalog)).toBe(false);
     expect(isInstrumentEffect(effect, catalog)).toBe(false);
@@ -663,8 +663,8 @@ describe("instrument and destructive batch helpers", () => {
     const path = "/Library/Audio/Plug-Ins/VST3/Multi.vst3";
     const effect: EffectInstance = { id: "multi", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "instrument-class" }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
     const catalog = [
-      { id: "vst3:instrument-class", backend: "vst3" as const, name: "Instrument", role: "instrument" as const, available: true, enabled: true, bundle_path: path },
-      { id: "vst3:effect-class", backend: "vst3" as const, name: "Effect", role: "effect" as const, available: true, enabled: true, bundle_path: path },
+      { id: "vst3:instrument-class", backend: "vst3" as const, support: "stable" as const, name: "Instrument", role: "instrument" as const, available: true, enabled: true, bundle_path: path },
+      { id: "vst3:effect-class", backend: "vst3" as const, support: "stable" as const, name: "Effect", role: "effect" as const, available: true, enabled: true, bundle_path: path },
     ];
     expect(isEffectRoleKnown(effect, catalog)).toBe(true);
     expect(isInstrumentEffect(effect, catalog)).toBe(true);
@@ -673,7 +673,7 @@ describe("instrument and destructive batch helpers", () => {
   it("does not trust the synthetic effect role of a failed VST3 scan", () => {
     const path = "/Library/Audio/Plug-Ins/VST3/Kontakt 8.vst3";
     const effect: EffectInstance = { id: "kontakt", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: path }, params: {}, enabled: true, state_ref: null, latency_samples: 0 };
-    const placeholder = { id: `vst3:${path}`, backend: "vst3" as const, name: "Kontakt 8", role: "effect" as const, available: false, enabled: false, bundle_path: path, availability_reason: "plugin scanner could not inspect this bundle" };
+    const placeholder = { id: `vst3:${path}`, backend: "vst3" as const, support: "stable" as const, name: "Kontakt 8", role: "effect" as const, available: false, enabled: false, bundle_path: path, availability_reason: "plugin scanner could not inspect this bundle" };
     const track = { track_id: "track", kind: "midi", name: "Drums", effects: [effect], gain_db: 0, pan: 0, mute: false, solo: false, plugin_health: [], automation: [], clips: [] } as TrackDetail;
     expect(isEffectRoleKnown(effect, [placeholder])).toBe(false);
     expect(() => makeInsertOrReplaceInstrumentCommand(track, "builtin:float.synth", "new", "Synth", [placeholder])).toThrow("unconfirmed");
@@ -687,7 +687,7 @@ describe("instrument and destructive batch helpers", () => {
     expect(isEffectRoleKnown(effect)).toBe(false);
     expect(() => makeInsertOrReplaceInstrumentCommand({ track_id: "unknown-track", kind: "midi", name: "Unknown", effects: [effect], gain_db: 0, pan: 0, mute: false, solo: false, plugin_health: [], automation: [], clips: [] },
       "builtin:float.synth", "new-instance", "Synth", [])).toThrow("unconfirmed");
-    expect(isEffectRoleKnown(effect, [{ id: "vst3:synth", backend: "vst3", name: "Synth", role: "instrument", available: false, enabled: true, bundle_path: null }])).toBe(true);
+    expect(isEffectRoleKnown(effect, [{ id: "vst3:synth", backend: "vst3", support: "stable" as const, name: "Synth", role: "instrument", available: false, enabled: true, bundle_path: null }])).toBe(true);
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "float.eq" } })).toBe(true);
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "float.synth" } })).toBe(true);
     expect(isEffectRoleKnown({ ...effect, plugin_id: { backend: "built_in", id: "unknown" } })).toBe(false);
@@ -721,6 +721,7 @@ describe("instrument and destructive batch helpers", () => {
     const catalog: PluginCatalogEntry[] = [{
       id: "vst3:KONTAKT8CLASSID",
       backend: "vst3",
+      support: "stable" as const,
       name: "Kontakt 8",
       role: "instrument",
       available: true,

@@ -4658,6 +4658,7 @@ mod loaded_sound_capture_tests {
         catalog.publish_test_catalog(vec![crate::plugin_catalog::PluginCatalogEntry {
             id: plugin_id.into(),
             backend: float_plugin::BackendKind::Vst3,
+            support: float_plugin::BackendKind::Vst3.support_level(),
             name: "Unavailable fixture instrument".into(),
             role: float_plugin::PluginCapability::Instrument,
             available: true,
@@ -4920,6 +4921,7 @@ mod loaded_sound_capture_tests {
         catalog.publish_test_catalog(vec![crate::plugin_catalog::PluginCatalogEntry {
             id: plugin_id.into(),
             backend: float_plugin::BackendKind::Vst3,
+            support: float_plugin::BackendKind::Vst3.support_level(),
             name: "Unavailable fixture instrument".into(),
             role: float_plugin::PluginCapability::Instrument,
             available: true,

@@ -61,6 +61,20 @@ function backendLabel(backend: PluginBackendKind, builtinLabel: string): string 
   return backend.toUpperCase();
 }
 
+/** Format menu heading; ADR-0140 experimental formats carry the label. */
+function formatMenuLabel(
+  format: PluginBackendKind,
+  groups: readonly (readonly [string, PluginCatalogEntry[]])[],
+  builtinLabel: string,
+  experimentalLabel: string,
+  long = false,
+): string {
+  const label = long && format === "au" ? "Audio Units" : backendLabel(format, builtinLabel);
+  const experimental = groups.some(([, entries]) =>
+    entries[0].backend === format && entries.some(entry => entry.support === "experimental"));
+  return experimental ? `${label} (${experimentalLabel})` : label;
+}
+
 /** AU は表示名の「メーカー: 製品」で、他は scanner が渡すベンダーフォルダで分け、無ければ形式ごとにまとめる。 */
 export function pluginCatalogGroup(
   plugin: PluginCatalogEntry,
@@ -91,7 +105,8 @@ function pluginStatus(
 ): string {
   if (!plugin.available) return plugin.availability_reason || t("plugins.unavailable");
   if (!plugin.enabled) return t("plugins.disabled");
-  return `${roleLabel(plugin.role, t)} · ${backendLabel(plugin.backend, t("plugins.backendBuiltin"))}`;
+  const status = `${roleLabel(plugin.role, t)} · ${backendLabel(plugin.backend, t("plugins.backendBuiltin"))}`;
+  return plugin.support === "experimental" ? `${status} · ${t("plugins.experimental")}` : status;
 }
 
 function builtinCategory(plugin: PluginCatalogEntry, t: ReturnType<typeof useI18n>["t"]) {
@@ -273,7 +288,8 @@ export function PluginCatalogBrowser({
         else if (group === backend) children.push(...rows);
         else children.push({ key: group, label: group.slice(0, -backend.length - 3), children: rows });
       }
-      if (!searching) items.push({ key: format, label: format === "au" ? "Audio Units" : backend,
+      if (!searching) items.push({ key: format,
+        label: formatMenuLabel(format, groupedExternal, builtinLabel, t("plugins.experimental"), true),
         separator: items.length > 0 && format === [...formats][0], children });
     }
     return <>
@@ -316,7 +332,7 @@ export function PluginCatalogBrowser({
       )}
       {[...formats].map(format => <section className="plugin-browser-group" key={format}>
         <details open={query.trim() ? true : undefined}>
-          <summary>{backendLabel(format, builtinLabel)}</summary>
+          <summary>{formatMenuLabel(format, groupedExternal, builtinLabel, t("plugins.experimental"))}</summary>
           {groupedExternal.filter(([, items]) => items[0].backend === format).map(([group, plugins]) =>
             group === backendLabel(format, builtinLabel) ? plugins.map(plugin => product(plugin)) :
               <details key={group} open={query.trim() ? true : undefined}>

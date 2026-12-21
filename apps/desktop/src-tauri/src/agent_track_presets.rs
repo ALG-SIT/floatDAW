@@ -2032,6 +2032,7 @@ mod tests {
             PluginCatalogEntry {
                 id: format!("builtin:{id}"),
                 backend: BackendKind::BuiltIn,
+                support: BackendKind::BuiltIn.support_level(),
                 name: id.to_owned(),
                 role,
                 available: true,

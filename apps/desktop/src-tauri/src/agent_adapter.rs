@@ -175,6 +175,8 @@ fn plugin_catalog_page(
             json!({
                 "id": plugin.id,
                 "backend": plugin.backend,
+                // ADR-0140: a confidence label, not a reduced feature set.
+                "support": plugin.support,
                 "name": plugin.name,
                 "role": plugin.role,
                 "available": plugin.available,
@@ -1582,6 +1584,7 @@ mod plugin_catalog_page_tests {
             .map(|index| PluginCatalogEntry {
                 id: format!("vst3:vendor.plugin.{index}"),
                 backend: float_plugin::BackendKind::Vst3,
+                support: float_plugin::BackendKind::Vst3.support_level(),
                 name: if index % 40 == 0 {
                     format!("Grand Piano {index}")
                 } else {
@@ -1633,6 +1636,16 @@ mod plugin_catalog_page_tests {
             "{} vs {full_bytes}",
             text.len()
         );
+    }
+
+    #[test]
+    fn page_tells_partners_the_adr_0140_support_level() {
+        let mut snapshot = large_catalog();
+        snapshot.plugins[1].backend = float_plugin::BackendKind::Clap;
+        snapshot.plugins[1].support = float_plugin::PluginSupportLevel::Experimental;
+        let page = plugin_catalog_page(snapshot, &PluginCatalogArgs::default());
+        assert_eq!(page["plugins"][0]["support"], json!("stable"));
+        assert_eq!(page["plugins"][1]["support"], json!("experimental"));
     }
 
     #[test]

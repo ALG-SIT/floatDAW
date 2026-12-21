@@ -75,6 +75,7 @@ describe("ChannelStripInserts", () => {
   const catalogEffect = {
     id: "builtin:float.reverb",
     backend: "builtin" as const,
+    support: "stable" as const,
     name: "Float Reverb",
     role: "effect" as const,
     available: true,

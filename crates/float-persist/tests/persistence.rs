@@ -7,9 +7,10 @@ use float_core::{
     ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId,
     CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve, InstanceId, IntentScope,
     IntentStatement, LoopRegion, MediaAsset, MediaId, MediaStorageMode, MeterChangeId,
-    MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, Pan, PreferenceAction,
-    PreferenceEvent, Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, SendRoute,
-    StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, Pan, PluginBackendKind,
+    PreferenceAction, PreferenceEvent, Project, ProjectId, ProjectMeta, ProjectRevision,
+    SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind,
+    TrackMixState,
 };
 use float_persist::{
     BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
@@ -730,6 +731,65 @@ fn schema_four_automation_without_kind_or_curve_migrates_to_plugin_linear() {
         } if *instance_id == instance && param_id == "mid_gain_db"
     ));
     assert_eq!(lane.points()[0].curve, CurveShape::Linear);
+}
+
+#[test]
+fn retired_clap_stand_ins_load_as_builtin_processors() {
+    let project = simple_project("legacy clap stand-ins");
+    let bytes = serialize_project_json(&project, ProjectRevision::new(68), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    let eq = InstanceId::from_uuid(Uuid::from_u128(0x68_01));
+    let comp = InstanceId::from_uuid(Uuid::from_u128(0x68_02));
+    let self_clap = InstanceId::from_uuid(Uuid::from_u128(0x68_03));
+    let slot = |id: InstanceId, backend: &str, plugin: &str| {
+        serde_json::json!({
+            "id": id,
+            "plugin_id": { "backend": backend, "id": plugin },
+            "stable_slot_id": format!("slot-{plugin}"),
+            "params": { "mid_gain_db": -2.5 },
+            "enabled": true
+        })
+    };
+    json["tracks"][0]["chain"] = serde_json::json!([
+        slot(eq, "clap", "float.eq"),
+        slot(comp, "clap", "float.comp"),
+        slot(self_clap, "clap", "dev.floatdaw.self-comp"),
+    ]);
+    json["tracks"][0]["automation"] = serde_json::json!([{
+        "id": AutomationLaneId::from_uuid(Uuid::from_u128(0x68_10)),
+        "target": {
+            "kind": "plugin",
+            "instance_id": eq,
+            "stable_slot_id": "slot-float.eq",
+            "plugin_id": { "backend": "clap", "id": "float.eq" },
+            "param_id": "mid_gain_db"
+        },
+        "timebase": "absolute_sample",
+        "state": { "state": "active" },
+        "points": [{ "at": { "type": "absolute", "start": 0 }, "value": -2.5 }]
+    }]);
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let track = &loaded.project().tracks()[0];
+    let ids: Vec<_> = track
+        .chain()
+        .iter()
+        .map(|effect| (effect.plugin_id().backend, effect.plugin_id().id.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            (PluginBackendKind::BuiltIn, "float.eq"),
+            (PluginBackendKind::BuiltIn, "float.comp"),
+            (PluginBackendKind::Clap, "dev.floatdaw.self-comp"),
+        ]
+    );
+    assert_eq!(track.chain()[0].params().get("mid_gain_db"), Some(&-2.5));
+    assert!(matches!(
+        track.automation()[0].target(),
+        AutomationTarget::Plugin { instance_id, plugin_id, .. }
+            if *instance_id == eq && plugin_id.backend == PluginBackendKind::BuiltIn
+    ));
 }
 
 fn project_dir(temp: &TempDir) -> std::path::PathBuf {

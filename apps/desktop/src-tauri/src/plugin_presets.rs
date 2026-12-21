@@ -912,6 +912,7 @@ mod tests {
         PluginCatalogEntry {
             id: id.into(),
             backend: float_plugin::BackendKind::Vst3,
+            support: float_plugin::BackendKind::Vst3.support_level(),
             name: name.into(),
             role: float_plugin::PluginCapability::Instrument,
             available: true,
