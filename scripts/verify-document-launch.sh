@@ -53,9 +53,25 @@ ok() { echo "ok: $*"; }
 
 work=$(mktemp -d)
 cleanup() {
-  # 失敗時にランタイムを残さない。
-  if [[ -n ${project:-} && -d ${project:-} ]]; then
+  # 失敗時にランタイムを残さない。project は単一ファイルなので -e で判定する。
+  local discovery pid='' deadline=$((SECONDS + 60))
+  discovery=$(find "${FLOAT_WORK_DIR:-$work/working}" -path '*/.floatdaw/automation.json' 2>/dev/null | head -n 1)
+  if [[ -n $discovery ]]; then
+    pid=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' "$discovery" 2>/dev/null || true)
+  fi
+  if [[ -n ${project:-} && -e ${project:-} ]]; then
     "$ctl" --project "$project" shutdown >/dev/null 2>&1 || true
+  fi
+  # 終了してセッションロックを手放すまで待ってから作業ディレクトリを消す。
+  if [[ -n $pid ]]; then
+    while kill -0 "$pid" 2>/dev/null; do
+      if ((SECONDS >= deadline)); then
+        echo "runtime (pid $pid) did not exit after shutdown; killing it" >&2
+        kill -9 "$pid" 2>/dev/null || true
+        break
+      fi
+      sleep 0.5
+    done
   fi
   rm -rf "$work"
 }

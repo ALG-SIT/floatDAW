@@ -66,9 +66,14 @@ Write-Host "ok: open command is $($command.Value) ($($command.Hive))"
 # 2. Opening a document by path.
 $work = Join-Path ([IO.Path]::GetTempPath()) ("float-assoc-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path "$work\config", "$work\working", "$work\docs" | Out-Null
+# Restore the caller's values (including "unset") in finally; they are process-wide.
+$savedConfigDir = [Environment]::GetEnvironmentVariable('FLOAT_CONFIG_DIR', 'Process')
+$savedWorkDir = [Environment]::GetEnvironmentVariable('FLOAT_WORK_DIR', 'Process')
 $env:FLOAT_CONFIG_DIR = "$work\config"
 # Documents open from a working copy; keep it inside the scratch directory.
 $env:FLOAT_WORK_DIR = "$work\working"
+# PIDs of processes this script started; only these are stopped on exit.
+$startedPids = [System.Collections.Generic.HashSet[int]]::new()
 # Documents are often double-clicked from paths with spaces.
 $project = Join-Path "$work\docs" 'Example Song.floatproj'
 $marker = 'Opened from document argument'
@@ -80,16 +85,25 @@ function Invoke-Ctl {
     return $output
 }
 
-function Stop-Runtime {
-    $discovery = Get-ChildItem -LiteralPath $env:FLOAT_WORK_DIR -Recurse -Force -Filter 'automation.json' |
+# PID of the runtime this script launched, from its discovery file in the scratch work dir.
+function Get-RuntimePid {
+    $discovery = Get-ChildItem -LiteralPath "$work\working" -Recurse -Force -Filter 'automation.json' -ErrorAction SilentlyContinue |
         Where-Object { $_.Directory.Name -eq '.floatdaw' } | Select-Object -First 1
-    if (-not $discovery) { throw "automation.json not found under $env:FLOAT_WORK_DIR" }
-    $runtimePid = [int](Get-Content -LiteralPath $discovery.FullName -Raw | ConvertFrom-Json).pid
+    if (-not $discovery) { return $null }
+    return [int](Get-Content -LiteralPath $discovery.FullName -Raw | ConvertFrom-Json).pid
+}
+
+function Stop-Runtime {
+    $runtimePid = Get-RuntimePid
+    if (-not $runtimePid) { throw "automation.json not found under $work\working" }
+    [void]$startedPids.Add($runtimePid)
     Invoke-Ctl @('--project', $project, 'shutdown') | Out-Null
     $process = Get-Process -Id $runtimePid -ErrorAction SilentlyContinue
     if ($process -and -not $process.WaitForExit(60000)) {
         throw "runtime (pid $runtimePid) did not exit within 60s after shutdown"
     }
+    # Exited cleanly: nothing left to stop (avoids touching a reused PID later).
+    [void]$startedPids.Remove($runtimePid)
 }
 
 function Wait-ForProject {
@@ -146,6 +160,7 @@ try {
         if (-not $found) {
             throw "opening $project through the shell did not start $desktop with the document path"
         }
+        [void]$startedPids.Add([int]$found.ProcessId)
         Write-Host "ok: shell open started pid $($found.ProcessId): $($found.CommandLine)"
         Start-Sleep -Seconds 10
         $alive = Get-Process -Id $found.ProcessId -ErrorAction SilentlyContinue
@@ -156,7 +171,18 @@ try {
     Write-Host 'file association verified'
 }
 finally {
-    Get-Process -Name 'float-desktop' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $desktop } | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Stop only what this script started; never other Float DAW instances of the user.
+    try {
+        $runtimePid = Get-RuntimePid
+        if ($runtimePid) { [void]$startedPids.Add($runtimePid) }
+    } catch { Write-Verbose "could not read the runtime pid: $_" }
+    foreach ($startedPid in $startedPids) {
+        Stop-Process -Id $startedPid -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($startedPid in $startedPids) {
+        Get-Process -Id $startedPid -ErrorAction SilentlyContinue | ForEach-Object { [void]$_.WaitForExit(30000) }
+    }
+    [Environment]::SetEnvironmentVariable('FLOAT_CONFIG_DIR', $savedConfigDir, 'Process')
+    [Environment]::SetEnvironmentVariable('FLOAT_WORK_DIR', $savedWorkDir, 'Process')
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
