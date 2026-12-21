@@ -1078,6 +1078,7 @@ export const zhHant: Record<MessageKey, string> = {
   "plugins.unavailable": "無法使用",
   "plugins.roleUnconfirmed": "未確認",
   "plugins.backendBuiltin": "內建",
+  "plugins.experimental": "實驗性",
   "fbIcons.vendorOther": "其他",
   "plugins.disabledNotice": "變更會在下次啟動專案時套用。執行中的外掛程式不會中斷。",
   "plugins.enabled": "已啟用",

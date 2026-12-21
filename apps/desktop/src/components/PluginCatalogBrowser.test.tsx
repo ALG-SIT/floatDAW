@@ -18,6 +18,7 @@ const vst3Catalog: PluginCatalogEntry[] = [
   {
     id: "vst3:5653544F7A6F6E65657175616C697A",
     backend: "vst3",
+    support: "stable" as const,
     name: "iZotope Ozone 11 Equalizer",
     role: "effect",
     available: true,
@@ -27,6 +28,7 @@ const vst3Catalog: PluginCatalogEntry[] = [
   {
     id: "vst3:5653544D617373697665582D4E4921",
     backend: "vst3",
+    support: "stable" as const,
     name: "Massive X",
     role: "instrument",
     available: true,
@@ -36,6 +38,7 @@ const vst3Catalog: PluginCatalogEntry[] = [
   {
     id: "vst3:554E415641494C41424C4521000000",
     backend: "vst3",
+    support: "stable" as const,
     name: "Unavailable Yamaha Effect",
     role: "effect",
     available: false,
@@ -46,6 +49,7 @@ const vst3Catalog: PluginCatalogEntry[] = [
   {
     id: "vst3:44495341424C454400000000000000",
     backend: "vst3",
+    support: "stable" as const,
     name: "Disabled Effect",
     role: "effect",
     available: true,
@@ -58,6 +62,7 @@ const builtins: BuiltinPluginBrowserEntry[] = [{
   plugin: {
     id: "builtin:float.eq",
     backend: "builtin",
+    support: "stable" as const,
     name: "EQ",
     role: "effect",
     available: true,
@@ -160,6 +165,58 @@ describe("PluginCatalogBrowser", () => {
     expect(container.textContent).not.toContain("Ozone 11 Equalizer");
   });
 
+  it("marks experimental formats in the format menu and the Browser status (ADR-0140)", async () => {
+    const experimental = vst3Catalog.map(plugin => ({ ...plugin, support: "experimental" as const }));
+    await act(async () => {
+      root.render(
+        <PluginCatalogBrowser ariaLabel="Effect browser" builtinEntries={builtins} catalog={experimental}
+          roles={["effect", "midi_effect"]} onInsert={vi.fn()} />,
+      );
+    });
+    const labels = [...container.querySelectorAll("summary")].map(el => el.textContent);
+    expect(labels).toContain("VST3 (Experimental)");
+    expect(labels).toContain("iZotope · VST3");
+    expect(labels).not.toContain("VST3");
+
+    await act(async () => {
+      root.render(<BrowserPluginResults catalog={experimental} query="massive" canInsert={() => true} onInsert={vi.fn()} />);
+    });
+    expect(container.textContent).toContain("Experimental");
+    await act(async () => {
+      root.render(<BrowserPluginResults catalog={vst3Catalog} query="massive" canInsert={() => true} onInsert={vi.fn()} />);
+    });
+    expect(container.textContent).not.toContain("Experimental");
+  });
+
+  it("marks experimental plug-ins in the mixer picker's search results (ADR-0140)", async () => {
+    const search = async (catalog: PluginCatalogEntry[]) => {
+      await act(async () => {
+        root.render(
+          <div>
+            <button type="button">Add effect</button>
+            <PluginCatalogBrowser ariaLabel="Effect browser" builtinEntries={builtins} catalog={catalog}
+              roles={["effect", "midi_effect"]} onInsert={vi.fn()} overlay />
+          </div>,
+        );
+      });
+      const input = document.body.querySelector<HTMLInputElement>(".plugin-ux-picker .plugin-browser-search")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "ozone");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      // The format heading is not shown while searching, so each row carries the level itself.
+      return [...document.body.querySelectorAll<HTMLButtonElement>(".plugin-ux-picker .catalog-pane button")]
+        .map(button => ({ label: button.textContent, title: button.title }));
+    };
+    const experimental = vst3Catalog.map(plugin => ({ ...plugin, support: "experimental" as const }));
+    expect(await search(experimental)).toContainEqual({
+      label: "iZotope Ozone 11 Equalizer · VST3 (Experimental)", title: "iZotope Ozone 11 Equalizer (Experimental)",
+    });
+    expect(await search(vst3Catalog)).toContainEqual({
+      label: "iZotope Ozone 11 Equalizer · VST3", title: "iZotope Ozone 11 Equalizer",
+    });
+  });
+
   it("makes a catalog instrument discoverable from the main Browser query", async () => {
     const onInsert = vi.fn();
     await act(async () => {
@@ -237,7 +294,7 @@ describe("PluginCatalogBrowser", () => {
 
   it("AUは表示名の「メーカー: 製品」でメーカー別に分け、区切りなしはその他、検索はメーカー名にも掛かる", async () => {
     const au = (id: string, name: string): PluginCatalogEntry => ({
-      id, backend: "au", name, role: "effect", available: true, enabled: true, bundle_path: null,
+      id, backend: "au", support: "stable" as const, name, role: "effect", available: true, enabled: true, bundle_path: null,
     });
     const catalog = [au("au:1", "Apple: AUDelay"), au("au:2", "Apple: AUReverb"), au("au:3", "Soundtoys: Decapitator"), au("au:4", "Loner")];
     expect(pluginCatalogGroup(catalog[0], "Built-in", "Other")).toBe("Apple · AU");

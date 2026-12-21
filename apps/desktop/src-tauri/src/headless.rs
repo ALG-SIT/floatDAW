@@ -274,6 +274,7 @@ mod catalog_selection_tests {
                 id: id.into(),
                 name: "Cached instrument".into(),
                 backend: float_plugin::BackendKind::Vst3,
+                support: float_plugin::BackendKind::Vst3.support_level(),
                 role: float_plugin::PluginCapability::Instrument,
                 available: true,
                 availability_reason: None,

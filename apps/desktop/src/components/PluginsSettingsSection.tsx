@@ -445,6 +445,7 @@ export function PluginsSettingsSection({
                         {plugin.backend === "builtin"
                           ? t("plugins.backendBuiltin")
                           : plugin.backend.toUpperCase()}
+                        {plugin.support === "experimental" ? ` (${t("plugins.experimental")})` : ""}
                       </span>
                       {plugin.available ? (
                         <span className={`plugin-badge role-${plugin.role}`}>

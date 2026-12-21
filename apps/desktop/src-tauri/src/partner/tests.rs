@@ -1488,6 +1488,7 @@ fn external_sounds_direct_edit_resolves_id_past_catalog_limit() {
         .map(|i| PluginCatalogEntry {
             id: format!("vst3:{i:032X}"),
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: format!("Disabled plugin {i}"),
             role: PluginCapability::Instrument,
             available: true,
@@ -1503,6 +1504,7 @@ fn external_sounds_direct_edit_resolves_id_past_catalog_limit() {
     entries.push(PluginCatalogEntry {
         id: instrument.into(),
         backend: BackendKind::Vst3,
+        support: BackendKind::Vst3.support_level(),
         name: "External Lead".into(),
         role: PluginCapability::Instrument,
         available: true,
@@ -2070,6 +2072,7 @@ fn external_sounds_comparison_guidance_reaches_the_scripted_provider() {
             .map(|i| crate::plugin_catalog::PluginCatalogEntry {
                 id: format!("vst3:instrument-{i}"),
                 backend: float_plugin::BackendKind::Vst3,
+                support: float_plugin::BackendKind::Vst3.support_level(),
                 name: format!("External instrument {i}"),
                 role: float_plugin::PluginCapability::Instrument,
                 available: true,

@@ -1414,6 +1414,7 @@ export const ja: Record<MessageKey, string> = {
   "plugins.unavailable": "利用不可",
   "plugins.roleUnconfirmed": "未確認",
   "plugins.backendBuiltin": "内蔵",
+  "plugins.experimental": "実験的",
   "fbIcons.vendorOther": "その他",
   "plugins.disabledNotice": "無効化設定は次回プロジェクト起動時に適用されます。実行中のプラグインは停止されません。",
   "plugins.enabled": "有効",

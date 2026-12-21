@@ -59,6 +59,69 @@ impl BackendKind {
     }
 }
 
+/// Operating system a support level is evaluated for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginHostOs {
+    /// macOS.
+    Macos,
+    /// Windows.
+    Windows,
+    /// Linux and other desktop Unix systems.
+    Linux,
+}
+
+impl PluginHostOs {
+    /// The operating system this build targets.
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// How confident Float is that a plug-in format works on an operating system.
+///
+/// ADR-0140: `Experimental` is a confidence label, not a reduced feature set.
+/// Experimental formats get the same editor, parameters, persistence, Undo,
+/// Partner operations, and offline rendering as stable ones; they have simply
+/// been verified on fewer real plug-ins and machines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSupportLevel {
+    /// Verified across the supported plug-in and machine matrix.
+    #[default]
+    Stable,
+    /// Fully implemented, verified less thoroughly.
+    Experimental,
+    /// The format does not exist or is not hosted on this operating system.
+    Unsupported,
+}
+
+impl BackendKind {
+    /// Support level of this backend on `os` (ADR-0140 matrix).
+    pub const fn support_level_on(self, os: PluginHostOs) -> PluginSupportLevel {
+        match (self, os) {
+            (Self::BuiltIn, _) => PluginSupportLevel::Stable,
+            (Self::Vst3, PluginHostOs::Macos | PluginHostOs::Windows) => PluginSupportLevel::Stable,
+            (Self::Vst3, PluginHostOs::Linux) | (Self::Clap, _) => PluginSupportLevel::Experimental,
+            (Self::Au, PluginHostOs::Macos) => PluginSupportLevel::Stable,
+            (Self::Au, PluginHostOs::Windows | PluginHostOs::Linux) => {
+                PluginSupportLevel::Unsupported
+            }
+        }
+    }
+
+    /// Support level of this backend on the operating system of this build.
+    pub const fn support_level(self) -> PluginSupportLevel {
+        self.support_level_on(PluginHostOs::current())
+    }
+}
+
 impl PluginId {
     /// Renders the identifier in the backend-qualified `<backend>:<id>` form
     /// that command payloads carry.
@@ -1889,7 +1952,7 @@ impl ClapHostInstance {
     }
 }
 
-/// Backend exposing the same DSP through Float's minimal CLAP wrapper.
+/// CLAP backend. It lists no plug-ins until external discovery lands (ADR-0140).
 #[derive(Default)]
 pub struct ClapBackend;
 
@@ -1898,29 +1961,14 @@ impl PluginBackend for ClapBackend {
         BackendKind::Clap
     }
 
-    fn scan(&self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        if paths.is_empty() {
-            return Vec::new();
-        }
-        ["float.eq", "float.comp"]
-            .into_iter()
-            .map(|id| {
-                PluginDescriptor::effect(
-                    PluginId {
-                        backend: BackendKind::Clap,
-                        id: id.to_owned(),
-                    },
-                    format!(
-                        "{} CLAP",
-                        if id == "float.eq" {
-                            "Float EQ"
-                        } else {
-                            "Float Compressor"
-                        }
-                    ),
-                )
-            })
-            .collect()
+    /// Lists no plug-ins until external CLAP discovery lands (ADR-0140).
+    ///
+    /// Earlier builds advertised `clap:float.eq` and `clap:float.comp` here.
+    /// Those were built-in DSP under a CLAP label that the engine never hosted,
+    /// so a chain using them played as passthrough. Project load now rewrites
+    /// them to their `builtin:` equivalents.
+    fn scan(&self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
+        Vec::new()
     }
 
     fn instantiate(
@@ -4312,5 +4360,34 @@ mod qualified_id_tests {
         assert_eq!(BackendKind::Clap.wire_prefix(), "clap");
         assert_eq!(BackendKind::Vst3.wire_prefix(), "vst3");
         assert_eq!(BackendKind::Au.wire_prefix(), "au");
+    }
+
+    #[test]
+    fn support_matrix_matches_adr_0140() {
+        use PluginHostOs::{Linux, Macos, Windows};
+        use PluginSupportLevel::{Experimental, Stable, Unsupported};
+        let expected = [
+            (BackendKind::BuiltIn, [Stable, Stable, Stable]),
+            (BackendKind::Vst3, [Stable, Stable, Experimental]),
+            (
+                BackendKind::Clap,
+                [Experimental, Experimental, Experimental],
+            ),
+            (BackendKind::Au, [Stable, Unsupported, Unsupported]),
+        ];
+        for (backend, levels) in expected {
+            for (os, level) in [Macos, Windows, Linux].into_iter().zip(levels) {
+                assert_eq!(backend.support_level_on(os), level, "{backend:?} on {os:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clap_backend_no_longer_advertises_builtin_stand_ins() {
+        assert!(
+            ClapBackend
+                .scan(&[PathBuf::from("/any/clap/dir")])
+                .is_empty()
+        );
     }
 }

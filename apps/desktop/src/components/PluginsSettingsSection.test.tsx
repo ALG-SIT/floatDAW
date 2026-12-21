@@ -33,6 +33,7 @@ describe("PluginsSettingsSection", () => {
       {
         id: "vst3:FabFilter Pro-Q 3",
         backend: "vst3",
+        support: "stable" as const,
         name: "Pro-Q 3",
         role: "effect",
         available: true,
@@ -42,6 +43,7 @@ describe("PluginsSettingsSection", () => {
       {
         id: "clap:u-he Diva",
         backend: "clap",
+        support: "experimental" as const,
         name: "Diva",
         role: "instrument",
         available: true,
@@ -51,6 +53,7 @@ describe("PluginsSettingsSection", () => {
       {
         id: "builtin:float.synth",
         backend: "builtin",
+        support: "stable" as const,
         name: "Float Synth",
         role: "instrument",
         available: true,
@@ -60,6 +63,7 @@ describe("PluginsSettingsSection", () => {
       {
         id: "au:BrokenSynth",
         backend: "au",
+        support: "stable" as const,
         name: "Broken Synth",
         role: "instrument",
         available: false,
@@ -125,7 +129,8 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).toContain("Diva");
     expect(container.textContent).toContain("Float Synth");
     expect(container.textContent).toContain("VST3");
-    expect(container.textContent).toContain("CLAP");
+    expect(container.textContent).toContain("CLAP (Experimental)");
+    expect(container.textContent).not.toContain("VST3 (Experimental)");
     expect(container.textContent).toContain("Component failed AU validation");
     expect(container.textContent).toContain("Unconfirmed");
     expect(container.textContent).toContain("Changes apply on next project launch");
@@ -189,6 +194,7 @@ describe("PluginsSettingsSection", () => {
     const midiEffect: PluginCatalogEntry = {
       id: "vst3:0123456789ABCDEF0123456789ABCDEF",
       backend: "vst3",
+      support: "stable" as const,
       name: "Real-shaped MIDI Transform",
       role: "midi_effect",
       available: true,

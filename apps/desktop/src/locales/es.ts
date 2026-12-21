@@ -1052,6 +1052,7 @@ export const es: Record<MessageKey, string> = {
   "plugins.unavailable": "No disponible",
   "plugins.roleUnconfirmed": "Sin confirmar",
   "plugins.backendBuiltin": "Integrado",
+  "plugins.experimental": "Experimental",
   "fbIcons.vendorOther": "Otros",
   "plugins.disabledNotice": "Los cambios se aplicarán la próxima vez que se abra el proyecto. Los plugins en uso no se interrumpen.",
   "plugins.enabled": "Activado",

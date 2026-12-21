@@ -1081,6 +1081,7 @@ fn external_sounds_source_pages_after_filtering() {
             .map(|i| crate::plugin_catalog::PluginCatalogEntry {
                 id: format!("vst3:piano{i}"),
                 backend: float_plugin::BackendKind::Vst3,
+                support: float_plugin::BackendKind::Vst3.support_level(),
                 name: format!("Piano {i}"),
                 role: float_plugin::PluginCapability::Instrument,
                 available: true,
@@ -1115,6 +1116,7 @@ fn external_sounds_odd_pages_reproduce_order_without_gaps_or_duplicates() {
         .map(|i| crate::plugin_catalog::PluginCatalogEntry {
             id: format!("vst3:piano{i}"),
             backend: float_plugin::BackendKind::Vst3,
+            support: float_plugin::BackendKind::Vst3.support_level(),
             name: format!("Piano {i}"),
             role: float_plugin::PluginCapability::Instrument,
             available: true,
@@ -1176,6 +1178,7 @@ fn external_sounds_prioritize_registered_then_unregistered_then_builtin() {
         crate::plugin_catalog::PluginCatalogEntry {
             id: "vst3:unregistered".into(),
             backend: float_plugin::BackendKind::Vst3,
+            support: float_plugin::BackendKind::Vst3.support_level(),
             name: "Unregistered Synth".into(),
             role: float_plugin::PluginCapability::Instrument,
             available: true,
@@ -1186,6 +1189,7 @@ fn external_sounds_prioritize_registered_then_unregistered_then_builtin() {
         crate::plugin_catalog::PluginCatalogEntry {
             id: "au:registered".into(),
             backend: float_plugin::BackendKind::Au,
+            support: float_plugin::BackendKind::Au.support_level(),
             name: "Registered Keys".into(),
             role: float_plugin::PluginCapability::Instrument,
             available: true,
@@ -1536,6 +1540,7 @@ fn overlapping_catalog_pages_do_not_make_a_full_id_ambiguous() {
     let entry = crate::plugin_catalog::PluginCatalogEntry {
         id: "au:aufx:ZNDZ:iZtp".into(),
         backend: float_plugin::BackendKind::Au,
+        support: float_plugin::BackendKind::Au.support_level(),
         name: "Neutron 4 Compressor".into(),
         role: float_plugin::PluginCapability::Effect,
         available: true,

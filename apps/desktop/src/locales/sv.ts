@@ -1081,6 +1081,7 @@ export const sv: Record<MessageKey, string> = {
   "plugins.unavailable": "Inte tillgänglig",
   "plugins.roleUnconfirmed": "Obekräftad",
   "plugins.backendBuiltin": "Inbyggd",
+  "plugins.experimental": "Experimentell",
   "fbIcons.vendorOther": "Övrigt",
   "plugins.disabledNotice": "Ändringarna tillämpas nästa gång projektet startas. Plugins som körs avbryts inte.",
   "plugins.enabled": "Aktiverad",

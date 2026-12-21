@@ -33,6 +33,12 @@ pub struct PluginCatalogEntry {
     pub id: String,
     /// Backend discriminator.
     pub backend: BackendKind,
+    /// ADR-0140 confidence label for this backend on the running OS.
+    ///
+    /// Recomputed whenever a cached catalog is read, so a catalog written by
+    /// another build or before this field existed never carries a stale label.
+    #[serde(default)]
+    pub support: float_plugin::PluginSupportLevel,
     /// Display name.
     pub name: String,
     /// Effect, instrument, or MIDI role.
@@ -696,7 +702,13 @@ fn read_catalog(path: &Path) -> Option<Vec<PluginCatalogEntry>> {
     if bounded.len() as u64 > MAX_CACHE_BYTES {
         return None;
     }
-    serde_json::from_slice(&bounded).ok()
+    let mut entries: Vec<PluginCatalogEntry> = serde_json::from_slice(&bounded).ok()?;
+    // ADR-0140: a cache written by an earlier build may still list the retired stand-ins.
+    entries.retain(|entry| !matches!(entry.id.as_str(), "clap:float.eq" | "clap:float.comp"));
+    for entry in &mut entries {
+        entry.support = entry.backend.support_level();
+    }
+    Some(entries)
 }
 
 fn latest_scan_catalog(
@@ -771,6 +783,7 @@ fn catalog_entries(
                 enabled: !disabled.iter().any(|candidate| candidate == &id),
                 id,
                 backend: descriptor.plugin_id.backend,
+                support: descriptor.plugin_id.backend.support_level(),
                 name: descriptor.name,
                 role: descriptor.capability,
                 available: unavailable_reason.is_none(),
@@ -840,6 +853,7 @@ fn append_scan_failures(
             enabled: false,
             id,
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: failure
                 .bundle
                 .file_stem()
@@ -1602,6 +1616,51 @@ mod tests {
     }
 
     #[test]
+    fn cached_catalog_recomputes_support_and_drops_retired_clap_stand_ins() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("plugin-catalog.json");
+        let entry = |id: &str, backend: BackendKind, support: Option<&str>| {
+            let mut entry = serde_json::to_value(PluginCatalogEntry {
+                id: id.to_owned(),
+                backend,
+                support: float_plugin::PluginSupportLevel::Unsupported,
+                name: id.to_owned(),
+                role: PluginCapability::Effect,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            })
+            .unwrap();
+            match support {
+                Some(support) => entry["support"] = support.into(),
+                None => drop(entry.as_object_mut().unwrap().remove("support")),
+            }
+            entry
+        };
+        // A label written by another build, an entry from before the field
+        // existed, and the stand-ins an earlier build advertised.
+        let cached = serde_json::json!([
+            entry(
+                "builtin:float.eq",
+                BackendKind::BuiltIn,
+                Some("experimental")
+            ),
+            entry("clap:vendor.reverb", BackendKind::Clap, None),
+            entry("clap:float.eq", BackendKind::Clap, Some("stable")),
+            entry("clap:float.comp", BackendKind::Clap, None),
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&cached).unwrap()).unwrap();
+
+        let entries = read_catalog(&path).unwrap();
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["builtin:float.eq", "clap:vendor.reverb"]);
+        for entry in &entries {
+            assert_eq!(entry.support, entry.backend.support_level(), "{}", entry.id);
+        }
+    }
+
+    #[test]
     fn private_catalog_seeds_real_builtins_without_external_scan() {
         let manager = PluginCatalogManager::default();
         manager.seed_builtin_only(&["builtin:float.eq".into()]);
@@ -1765,6 +1824,7 @@ mod tests {
         PluginCatalogEntry {
             id: format!("vst3:{id}"),
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: id.to_owned(),
             role: PluginCapability::Effect,
             available: true,
@@ -1829,6 +1889,7 @@ mod tests {
             manager.publish_test_catalog(vec![PluginCatalogEntry {
                 id: "vst3:fixture".into(),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: format!("Fixture {index}"),
                 role: PluginCapability::Instrument,
                 available: true,
@@ -1970,6 +2031,7 @@ mod tests {
         let entry = |id: &str| PluginCatalogEntry {
             id: id.into(),
             backend: BackendKind::BuiltIn,
+            support: BackendKind::BuiltIn.support_level(),
             name: id.into(),
             role: PluginCapability::Effect,
             available: true,
@@ -2056,6 +2118,7 @@ mod tests {
             PluginCatalogEntry {
                 id: "vst3:retained".into(),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: "Retained".into(),
                 role: PluginCapability::Effect,
                 available: true,
@@ -2066,6 +2129,7 @@ mod tests {
             PluginCatalogEntry {
                 id: "vst3:rejected".into(),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: "Rejected".into(),
                 role: PluginCapability::Effect,
                 available: true,
@@ -2125,6 +2189,7 @@ mod tests {
             .map(|class| PluginCatalogEntry {
                 id: format!("vst3:{class}"),
                 backend: BackendKind::Vst3,
+                support: BackendKind::Vst3.support_level(),
                 name: format!("MultiClass {class}"),
                 role: PluginCapability::Effect,
                 available: true,
@@ -2188,6 +2253,7 @@ mod tests {
         let previous = PluginCatalogEntry {
             id: "vst3:plugin".into(),
             backend: BackendKind::Vst3,
+            support: BackendKind::Vst3.support_level(),
             name: "Plugin".into(),
             role: PluginCapability::Effect,
             available: true,

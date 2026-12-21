@@ -12,6 +12,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const instruments: PluginCatalogEntry[] = [{
   id: "vst3:massive-x",
   backend: "vst3",
+  support: "stable" as const,
   name: "Massive X",
   role: "instrument",
   available: true,

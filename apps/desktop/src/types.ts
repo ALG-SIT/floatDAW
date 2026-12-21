@@ -1182,6 +1182,8 @@ export interface PluginSettings {
 }
 
 export type PluginBackendKind = "builtin" | "clap" | "vst3" | "au";
+/** ADR-0140: "experimental" is a confidence label; the feature set is identical. */
+export type PluginSupportLevel = "stable" | "experimental" | "unsupported";
 export type PluginRole = "effect" | "instrument" | "midi_effect";
 
 export interface PluginCatalogEntry {
@@ -1189,6 +1191,8 @@ export interface PluginCatalogEntry {
   id: string;
   /** Backend discriminator */
   backend: PluginBackendKind;
+  /** ADR-0140 confidence label for this backend on the running OS */
+  support: PluginSupportLevel;
   /** Display name */
   name: string;
   /** Role / capability */

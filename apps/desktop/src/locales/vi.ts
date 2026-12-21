@@ -1059,6 +1059,7 @@ export const vi: Record<MessageKey, string> = {
   "plugins.unavailable": "Không khả dụng",
   "plugins.roleUnconfirmed": "Chưa xác nhận",
   "plugins.backendBuiltin": "Tích hợp",
+  "plugins.experimental": "Thử nghiệm",
   "fbIcons.vendorOther": "Khác",
   "plugins.disabledNotice": "Thay đổi sẽ áp dụng vào lần mở dự án tiếp theo. Plugin đang chạy không bị gián đoạn.",
   "plugins.enabled": "Đã bật",

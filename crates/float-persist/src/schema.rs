@@ -381,5 +381,36 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<LoadedProject, SchemaError> {
             MeterMap::constant(signature).map_err(serde_json::Error::custom)?,
         )?;
     }
+    migrate_legacy_clap_stand_ins(&mut value);
     serde_json::from_value::<ProjectEnvelope>(value)?.into_loaded()
+}
+
+/// ADR-0140: rewrites the retired `clap:float.eq` / `clap:float.comp` ids.
+///
+/// Older catalogs advertised Float's built-in EQ and compressor under a CLAP
+/// label. The engine never hosted those ids, so such slots played as
+/// passthrough. They now load as the built-in processors they named. The walk
+/// covers every backend-qualified id in the document (chain slots and
+/// automation targets alike), so a lane keeps matching its slot. The real
+/// self-CLAP test ids (`dev.floatdaw.self-*`) are left untouched.
+fn migrate_legacy_clap_stand_ins(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let is_stand_in = map.get("backend").and_then(serde_json::Value::as_str)
+                == Some("clap")
+                && matches!(
+                    map.get("id").and_then(serde_json::Value::as_str),
+                    Some("float.eq" | "float.comp")
+                );
+            if is_stand_in {
+                map.insert("backend".to_owned(), "built_in".into());
+                return;
+            }
+            map.values_mut().for_each(migrate_legacy_clap_stand_ins);
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(migrate_legacy_clap_stand_ins);
+        }
+        _ => {}
+    }
 }

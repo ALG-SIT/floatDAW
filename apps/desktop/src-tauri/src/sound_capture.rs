@@ -1656,6 +1656,7 @@ mod tests {
         crate::plugin_catalog::PluginCatalogEntry {
             id: "vst3:5653544E694B386B6F6E74616B742038".into(),
             backend: float_plugin::BackendKind::Vst3,
+            support: float_plugin::BackendKind::Vst3.support_level(),
             name: "Kontakt 8".into(),
             role: float_plugin::PluginCapability::Instrument,
             available: true,
