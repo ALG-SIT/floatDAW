@@ -64,6 +64,14 @@
       "signingIdentity": "-",
       "entitlements": "../scripts/main-app.entitlements.plist"
     },
+    "linux": {
+      "deb": {
+        "depends": ["libasound2"]
+      },
+      "rpm": {
+        "depends": ["alsa-lib"]
+      }
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper",
