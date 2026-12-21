@@ -267,7 +267,7 @@ fn external_target_uses_search_order_across_cache_reload_and_file_changes() {
     std::fs::remove_file(&second).unwrap();
     std::fs::write(&first, b"replacement").unwrap();
     assert!(resolve("com.example.second").is_none());
-    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(&first).unwrap();
     assert!(resolve("com.example.Gain:1").is_none());
 }
 
