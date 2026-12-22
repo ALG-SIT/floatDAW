@@ -269,13 +269,23 @@ mod active {
             .and_then(|rest| rest.split(' ').next())
             .unwrap_or_else(|| panic!("no child PID in {stdout}"))
             .to_owned();
+        // Where nothing reaps orphans (some containers), an exited helper
+        // stays a zombie and still answers signal 0.
+        let exited = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|state| state.trim_start().starts_with('Z'))
+            })
+        };
         let alive = || {
-            std::process::Command::new("kill")
-                .args(["-0", &pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+            !exited()
+                && std::process::Command::new("kill")
+                    .args(["-0", &pid])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
         };
         let now = Instant::now();
         while alive() {
