@@ -57,7 +57,8 @@ def diagnose(pid):
     if pid is None:
         return
     print('runtime children', [(child, argv[:2]) for child, argv in children(pid)])
-    print('sandbox mapping sizes (bytes)', [p.stat().st_size for p in root.glob(f'float-sandbox-{pid}-*.shm')])
+    print('sandbox mapping sizes (bytes)', [p.stat().st_size for d in (Path('/dev/shm'), root)
+                                             for p in d.glob(f'float-sandbox-{pid}-*.shm')])
     state = call('state')
     print('warnings', state.get('warnings', []))
     print('track state', next((t for t in state['tracks'] if t['track_id'] == track), None))

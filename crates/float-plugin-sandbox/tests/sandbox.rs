@@ -15,6 +15,38 @@ fn host_binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_float-plugin-host"))
 }
 
+/// Precondition: runs without `CAP_IPC_LOCK` (not as root), otherwise the zero
+/// limit is not enforced and the mapping stays locked.
+#[cfg(target_os = "linux")]
+#[test]
+fn denied_memlock_keeps_child_available() {
+    // Isolate the irreversible hard limit change from the parallel test runner.
+    if std::env::var_os("FLOAT_TEST_ZERO_MEMLOCK").is_none() {
+        let status = std::process::Command::new("prlimit")
+            .arg("--memlock=0:0")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "denied_memlock_keeps_child_available"])
+            .env("FLOAT_TEST_ZERO_MEMLOCK", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    assert!(chain.is_cross_process());
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(!chain.transport_locked());
+}
+
+/// Precondition: `/dev/shm` and `TMPDIR` are both on filesystems smaller than one
+/// transport, e.g. `docker run --shm-size=1m --tmpfs /small:size=1m -e TMPDIR=/small`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs /dev/shm and TMPDIR on filesystems smaller than one transport"]
+fn full_transport_dirs_fail_spawn_instead_of_sigbus() {
+    assert!(SandboxGainChain::spawn(host_binary(), 0).is_err());
+}
+
 #[test]
 fn editor_identity_uses_the_spawned_host_and_never_guesses_a_local_owner() {
     assert!(
