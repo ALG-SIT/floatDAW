@@ -347,6 +347,38 @@ fn with_server_and_editor_windows(
 }
 
 #[test]
+fn shared_rpc_preserves_storage_template_and_preview_results() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|facade, ctx| {
+        let storage = dispatch(ctx, "get_project_storage", &json!({})).unwrap();
+        assert_eq!(
+            storage,
+            json!({"form":"directory", "path":facade.document_path()})
+        );
+        let template = dispatch(ctx, "save_project_template", &json!({"name":"Snapshot"})).unwrap();
+        assert_eq!(template["name"], "Snapshot");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.wav");
+        std::fs::write(&path, b"RIFF").unwrap();
+        assert_eq!(
+            dispatch(ctx, "read_audio_preview", &json!({"path":path})).unwrap(),
+            json!(b"RIFF")
+        );
+    });
+}
+
+#[test]
+fn automated_refine_rejects_empty_feedback_before_contacting_provider() {
+    let params = serde_json::json!({"parent_draft_id": uuid::Uuid::nil(), "routing":"adjust", "feedback":" "});
+    headless_rpc(|_, ctx| {
+        let error =
+            float_desktop::automation::dispatch(ctx, "refine_ai_draft", &params).unwrap_err();
+        assert_eq!(error.message, "Refine feedback must not be empty");
+    });
+}
+
+#[test]
 fn automated_chat_validates_cloud_models_without_saved_consent() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
@@ -1177,6 +1209,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
 
     // These async helpers are called from Tauri commands and Automation RPC alike. Keep their
     // synchronous Facade waits off the async executor while leaving provider futures cancellable.
+    let source = include_str!("../src/command_core.rs");
     for name in ["refine_ai_draft_core", "chat_ai_core"] {
         let body = async_function_body(source, name);
         assert_async_facade_calls_are_offloaded(name, &body);

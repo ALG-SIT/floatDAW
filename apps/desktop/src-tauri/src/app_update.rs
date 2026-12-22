@@ -232,14 +232,6 @@ async fn fetch(url: Url, limit: usize, timeout: Duration) -> Result<Vec<u8>, ()>
 #[derive(Default)]
 pub(crate) struct AppUpdater(tokio::sync::Mutex<Option<Offer>>);
 
-pub(crate) fn headless_status() -> UpdateStatus {
-    UpdateStatus {
-        current_version: env!("CARGO_PKG_VERSION").to_owned(),
-        unavailable: Some(UpdateError::DesktopOnly),
-        offer: None,
-    }
-}
-
 fn view(
     version: &Version,
     unavailable: Option<UpdateError>,

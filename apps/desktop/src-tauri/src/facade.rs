@@ -1142,7 +1142,7 @@ pub struct DesktopFacade {
     transport_toggles: Arc<Mutex<crate::transport_toggle::ToggleLedger<TransportStateView>>>,
     /// Unacknowledged native Space presses per editor instance; dies with this project session.
     native_toggle_queues:
-        Arc<Mutex<HashMap<InstanceId, crate::native_plugin_editors::NativeToggleQueue>>>,
+        Arc<Mutex<HashMap<InstanceId, crate::transport_toggle::NativeToggleQueue>>>,
 }
 
 /// One instrument's atomic zone replacement, fenced to the revision it was planned against.
@@ -3985,7 +3985,7 @@ impl DesktopFacade {
                 let Ok(ticket) = self.transport_register(source) else {
                     return;
                 };
-                entry.insert(crate::native_plugin_editors::NativeToggleQueue::new(ticket))
+                entry.insert(crate::transport_toggle::NativeToggleQueue::new(ticket))
             }
         };
         queue.tick(take, &|id| self.transport_toggle(source, id).is_ok());
@@ -6453,10 +6453,10 @@ mod recording_input_selection_tests {
 #[cfg(test)]
 mod async_agent_import_revision_tests {
     use super::*;
-    use serde_json::Value;
+    use crate::events::BroadcastEvent;
+    use serde_json::{Value, json};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use tauri::Listener;
     use tempfile::TempDir;
 
     fn fixture(name: &str) -> (TempDir, DesktopFacade, Arc<EngineServiceThread>, TrackId) {
@@ -6514,27 +6514,40 @@ mod async_agent_import_revision_tests {
         writer.finalize().unwrap();
     }
 
-    fn listen(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> mpsc::Receiver<Value> {
-        let (sender, receiver) = mpsc::channel();
-        app.listen("float://import-progress", move |event| {
-            if let Ok(payload) = serde_json::from_str(event.payload()) {
-                let _ = sender.send(payload);
-            }
-        });
-        receiver
+    #[derive(Clone)]
+    struct ImportEventRecorder(mpsc::Sender<BroadcastEvent>);
+
+    impl EventSink for ImportEventRecorder {
+        fn emit_json(&self, name: &str, payload: Value) {
+            let _ = self.0.send(BroadcastEvent {
+                event: name.to_owned(),
+                payload,
+            });
+        }
     }
 
-    fn wait_for_stage(receiver: &mpsc::Receiver<Value>, stage: &str, timeout: Duration) -> Value {
+    fn record_progress() -> (ImportEventRecorder, mpsc::Receiver<BroadcastEvent>) {
+        // The long decode test temporarily stops draining to commit a concurrent edit.
+        // Keep all progress, as the original listener did, rather than disconnecting it.
+        let (sender, receiver) = mpsc::channel();
+        (ImportEventRecorder(sender), receiver)
+    }
+
+    fn wait_for_stage(
+        receiver: &mpsc::Receiver<BroadcastEvent>,
+        stage: &str,
+        timeout: Duration,
+    ) -> Value {
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if let Ok(payload) = receiver.recv_timeout(remaining.min(Duration::from_millis(100)))
-                && payload["stage"] == stage
-            {
-                return payload;
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("waiting for import stage {stage}: {error}"));
+            assert_eq!(event.event, "float://import-progress");
+            if event.payload["stage"] == stage {
+                return event.payload;
             }
         }
-        panic!("timed out waiting for import stage {stage}");
     }
 
     fn agent_context() -> ApplyContext {
@@ -6546,8 +6559,7 @@ mod async_agent_import_revision_tests {
         let (temp, facade, service, track) = fixture("stale-stretch-import");
         let wav = temp.path().join("loop.wav");
         write_wav(&wav, 1);
-        let app = tauri::test::mock_app();
-        let events = listen(app.handle());
+        let (sink, events) = record_progress();
         let measured = service.snapshot().unwrap().revision().get();
         // The tempo (or anything else) changes after the drop computed its stretch.
         let concurrent = facade
@@ -6562,7 +6574,7 @@ mod async_agent_import_revision_tests {
             .unwrap();
         facade
             .import_media_at(
-                app.handle().clone(),
+                sink,
                 &wav,
                 Some(track),
                 0,
@@ -6590,13 +6602,12 @@ mod async_agent_import_revision_tests {
             let (temp, facade, service, track) = fixture("stretch-import");
             let wav = temp.path().join("loop.wav");
             write_wav(&wav, 1);
-            let app = tauri::test::mock_app();
-            let events = listen(app.handle());
+            let (sink, events) = record_progress();
             let initial = service.snapshot().unwrap();
             let sample_rate = i64::from(initial.project().meta().sample_rate());
             facade
                 .import_media_at(
-                    app.handle().clone(),
+                    sink,
                     &wav,
                     on_existing_track.then_some(track),
                     24_000,
@@ -6678,8 +6689,7 @@ mod async_agent_import_revision_tests {
         let (temp, facade, service, track) = fixture("stale-agent-import");
         let wav = temp.path().join("long.wav");
         write_wav(&wav, 240);
-        let app = tauri::test::mock_app();
-        let events = listen(app.handle());
+        let (sink, events) = record_progress();
         let initial_snapshot = service.snapshot().unwrap();
         let start_revision = initial_snapshot.revision();
         let sample_rate = initial_snapshot.project().meta().sample_rate();
@@ -6695,7 +6705,7 @@ mod async_agent_import_revision_tests {
         std::fs::write(&proxy_path, preexisting_proxy).unwrap();
         facade
             .import_media_to_track_with_context(
-                app.handle().clone(),
+                sink,
                 &wav,
                 track,
                 0,
@@ -6750,12 +6760,11 @@ mod async_agent_import_revision_tests {
         let (temp, facade, service, track) = fixture("current-agent-import");
         let wav = temp.path().join("short.wav");
         write_wav(&wav, 1);
-        let app = tauri::test::mock_app();
-        let events = listen(app.handle());
+        let (sink, events) = record_progress();
         let expected_revision = service.snapshot().unwrap().revision();
         facade
             .import_media_to_track_with_context(
-                app.handle().clone(),
+                sink,
                 &wav,
                 track,
                 0,
@@ -6767,7 +6776,25 @@ mod async_agent_import_revision_tests {
             )
             .unwrap();
 
+        let validate = events.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(validate.event, "float://import-progress");
+        assert_eq!(
+            validate.payload,
+            json!({
+                "job_id": "agent-current-import", "file_name": "short.wav",
+                "stage": "validate", "progress": 0.0, "error": null, "completion": null,
+            })
+        );
+        wait_for_stage(&events, "publish", Duration::from_secs(30));
         let completion = wait_for_stage(&events, "done", Duration::from_secs(30));
+        assert_eq!(completion["job_id"], "agent-current-import");
+        assert_eq!(completion["progress"], 1.0);
+        facade.shutdown_imports();
+        assert_eq!(
+            events.try_iter().count(),
+            0,
+            "done is the sole terminal event"
+        );
         assert_eq!(
             completion["completion"]["before_revision"],
             expected_revision.get()
@@ -6780,10 +6807,10 @@ mod async_agent_import_revision_tests {
 }
 
 #[cfg(test)]
-mod transport_lifecycle_tests {
+pub(crate) mod transport_lifecycle_tests {
     use super::*;
 
-    fn boot(directory: &tempfile::TempDir) -> crate::boot::BootedRuntime {
+    pub(crate) fn boot(directory: &tempfile::TempDir) -> crate::boot::BootedRuntime {
         let config_dir = directory.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         crate::boot::boot_runtime(
@@ -6804,7 +6831,7 @@ mod transport_lifecycle_tests {
         .unwrap()
     }
 
-    fn live(facade: &DesktopFacade) -> usize {
+    pub(crate) fn live(facade: &DesktopFacade) -> usize {
         facade.transport_toggles.lock().unwrap().live()
     }
 
@@ -6834,92 +6861,6 @@ mod transport_lifecycle_tests {
                 ),
                 Err(DesktopError::UnknownTransportClient)
             ));
-        }
-        booted.runtime.close_session().unwrap();
-    }
-
-    #[test]
-    fn a_command_that_captured_a_window_generation_cannot_register_after_destroyed() {
-        use crate::commands::{
-            transport_register_blocking, transport_release_blocking, transport_toggle_blocking,
-        };
-        use crate::plugin_editors::{transport_window_generation, window_destroyed, window_opened};
-        let directory = tempfile::tempdir().unwrap();
-        let booted = boot(&directory);
-        let facade = &booted.facade;
-        let label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
-        assert_eq!(label.len(), 50, "the real InstanceId label");
-        let other_label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
-        let other_generation = window_opened(&other_label).unwrap();
-        let other = transport_register_blocking(facade, &other_label, other_generation).unwrap();
-        for cycle in 0..100 {
-            let generation = window_opened(&label).unwrap();
-            // The async command read the generation, then its blocking closure was delayed.
-            let captured = transport_window_generation(&label).unwrap();
-            assert_eq!(captured, generation);
-            let ticket = transport_register_blocking(facade, &label, captured).unwrap();
-            window_destroyed(facade, &label, generation);
-            assert_eq!(live(facade), 1, "cycle {cycle}: only the other window");
-            // Late closures of the dead generation: register, release and toggle are all refused.
-            assert!(transport_register_blocking(facade, &label, captured).is_err());
-            assert!(transport_release_blocking(facade, &label, captured, &ticket).is_err());
-            assert!(
-                transport_toggle_blocking(facade, &label, captured, &format!("{ticket}:1"))
-                    .is_err()
-            );
-            assert_eq!(live(facade), 1, "cycle {cycle}: no leaked ticket");
-            // A newer window with the same label is not admitted for the old generation either.
-            let newer = window_opened(&label).unwrap();
-            assert!(transport_register_blocking(facade, &label, captured).is_err());
-            assert_eq!(live(facade), 1);
-            let fresh = transport_register_blocking(facade, &label, newer).unwrap();
-            assert_eq!(live(facade), 2);
-            window_destroyed(facade, &label, newer);
-            assert!(
-                transport_toggle_blocking(facade, &label, newer, &format!("{fresh}:1")).is_err()
-            );
-        }
-        assert_eq!(live(facade), 1);
-        assert!(
-            transport_toggle_blocking(
-                facade,
-                &other_label,
-                other_generation,
-                &format!("{other}:1")
-            )
-            .is_ok(),
-            "another window keeps its ticket"
-        );
-        window_destroyed(facade, &other_label, other_generation);
-        // The main window is generation 0 and needs no registry entry.
-        let main = transport_register_blocking(facade, "main", 0).unwrap();
-        assert!(transport_toggle_blocking(facade, "main", 0, &format!("{main}:1")).is_ok());
-        assert!(transport_register_blocking(facade, "plugin-editor-unknown", 1).is_err());
-        booted.runtime.close_session().unwrap();
-    }
-
-    #[test]
-    fn destroyed_racing_late_registrations_leaves_no_live_ticket() {
-        use crate::commands::transport_register_blocking;
-        use crate::plugin_editors::{window_destroyed, window_opened};
-        let directory = tempfile::tempdir().unwrap();
-        let booted = boot(&directory);
-        let facade = &booted.facade;
-        let label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
-        for cycle in 0..100 {
-            let generation = window_opened(&label).unwrap();
-            let barrier = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    barrier.wait();
-                    // May win or lose; either way Destroyed must leave nothing behind.
-                    let _ = transport_register_blocking(facade, &label, generation);
-                });
-                barrier.wait();
-                window_destroyed(facade, &label, generation);
-            });
-            assert!(transport_register_blocking(facade, &label, generation).is_err());
-            assert_eq!(live(facade), 0, "cycle {cycle}");
         }
         booted.runtime.close_session().unwrap();
     }

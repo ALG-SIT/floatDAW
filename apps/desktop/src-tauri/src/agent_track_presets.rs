@@ -1997,7 +1997,7 @@ mod tests {
         assert_eq!(target.facade.project_snapshot().unwrap(), after);
         let path = source.facade.project_dir().to_path_buf();
         let template_count = float_tools::list_project_templates(&config).unwrap().len();
-        let template = crate::commands::save_template_snapshot(
+        let template = crate::command_core::save_template_snapshot(
             &source.runtime,
             &config,
             "Supported Music",

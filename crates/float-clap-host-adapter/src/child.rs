@@ -18,6 +18,16 @@ use std::{
     },
 };
 
+impl Notes {
+    /// Whether this port accepts native CLAP notes.
+    pub fn accepts_clap(&self) -> bool {
+        self.dialects.contains(NoteDialects::CLAP)
+    }
+    /// Whether this port accepts MIDI 1 messages.
+    pub fn accepts_midi(&self) -> bool {
+        self.dialects.contains(NoteDialects::MIDI)
+    }
+}
 const RESTART: u32 = 1 << 0;
 const PROCESS: u32 = 1 << 1;
 const CALLBACK: u32 = 1 << 2;

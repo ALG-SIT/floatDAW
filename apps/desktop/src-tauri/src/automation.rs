@@ -45,10 +45,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::DesktopRuntime;
 use crate::events::{BroadcastEvent, DynEventSink, EventBroadcaster, EventSink, FanOutSink};
 use crate::facade::{DesktopFacade, MediaResolutionAction, TransportAction};
 use crate::launch::LaunchArgs;
+use crate::session::DesktopRuntime;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
@@ -715,8 +715,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "wait_until_ready" => ok(Value::Null),
         // A runtime-scoped RPC is already past the projectless hub handshake.
         // Only the native shell's startup query may acknowledge a visible hub.
-        "get_startup_state" => ok(crate::StartupState {
-            phase: crate::StartupPhase::Ready,
+        "get_startup_state" => ok(crate::session::StartupState {
+            phase: crate::session::StartupPhase::Ready,
             non_interactive: true,
             error: None,
         }),
@@ -852,13 +852,13 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             )?;
             ok(json!({"path": path}))
         }
-        "save_project_template" => ok(crate::commands::save_template_snapshot(
+        "save_project_template" => ok(crate::command_core::save_template_snapshot(
             &ctx.runtime,
             &ctx.config_dir,
             &param::<String>(params, "name")?,
             &param_opt::<String>(params, "description")?.unwrap_or_default(),
         )?),
-        "get_project_storage" => ok(crate::commands::project_storage_json(facade)),
+        "get_project_storage" => ok(crate::command_core::project_storage_json(facade)),
         "convert_project_to_single_file" => {
             let path: PathBuf = param(params, "path")?;
             facade.convert_to_single_file(&path)?;
@@ -1032,7 +1032,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(facade.transport_toggle(&source, &request_id)?)
         }
         "save_project" => ok(facade.save_project()?),
-        "app_update_status" => ok(crate::app_update::headless_status()),
+        "app_update_status" => ok(crate::command_core::headless_status()),
         "check_app_update" | "download_app_update" | "apply_app_update" => {
             Err(RpcError::new("application updates require the interactive desktop"))
         }
@@ -1298,7 +1298,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "read_audio_preview" => {
             let path: String = param(params, "path")?;
-            ok(crate::commands::read_audio_preview_bytes(std::path::Path::new(&path))
+            ok(crate::command_core::read_audio_preview_bytes(std::path::Path::new(&path))
                 .map_err(RpcError::new)?)
         }
         "search_loop_library" => {
@@ -1428,7 +1428,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(Value::Null)
         }
         "open_chatgpt_usage" => {
-            ok(ctx.block_on_ai(crate::commands::open_chatgpt_usage())??)
+            ok(ctx.block_on_ai(crate::command_core::open_chatgpt_usage())??)
         }
         "list_ai_models" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
@@ -1537,7 +1537,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             );
             let result = ctx.block_on_ai(async move {
                 let (generation, cancellation_token) = registry.register(request_id.clone());
-                let _guard = crate::commands::UnregisterGuard {
+                let _guard = crate::ai_planning::UnregisterGuard {
                     registry: &registry,
                     request_id: &request_id,
                     generation,
@@ -1552,7 +1552,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     generation,
                     callback_cancellation_token,
                 );
-                crate::commands::chat_ai_core(
+                crate::command_core::chat_ai_core(
                     &facade,
                     &*boundary,
                     raw_secret,
@@ -1611,12 +1611,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             );
             let result = ctx.block_on_ai(async move {
                 let (generation, cancellation_token) = registry.register(request_id.clone());
-                let _guard = crate::commands::UnregisterGuard {
+                let _guard = crate::ai_planning::UnregisterGuard {
                     registry: &registry,
                     request_id: &request_id,
                     generation,
                 };
-                crate::commands::refine_ai_draft_core(
+                crate::command_core::refine_ai_draft_core(
                     &facade,
                     &*boundary,
                     secret,
@@ -1655,7 +1655,7 @@ fn automation_ai_progress_callback(
     registry: crate::ai_provider::AiRequestRegistry,
     generation: u64,
     cancellation_token: tokio_util::sync::CancellationToken,
-) -> crate::commands::AiProgressCallback {
+) -> crate::command_core::AiProgressCallback {
     Arc::new(move |update| {
         if cancellation_token.is_cancelled() {
             return;
@@ -1688,9 +1688,9 @@ mod ai_progress_tests {
             generation,
             tokio_util::sync::CancellationToken::new(),
         );
-        progress(crate::commands::AiProgressUpdate {
+        progress(crate::command_core::AiProgressUpdate {
             stage: "partner_plan_updated".into(),
-            plan: Some(vec![crate::commands::AiProgressPlanStep {
+            plan: Some(vec![crate::command_core::AiProgressPlanStep {
                 text: "Mix kick and bass".into(),
                 status: "in_progress".into(),
             }]),
@@ -1726,7 +1726,7 @@ mod ai_progress_tests {
 
         let (new_generation, new_token) = registry.register("reused-id".into());
         assert!(old_token_observer.is_cancelled());
-        old_progress(crate::commands::AiProgressUpdate {
+        old_progress(crate::command_core::AiProgressUpdate {
             stage: "stale".into(),
             plan: None,
             summary: None,
@@ -1741,7 +1741,7 @@ mod ai_progress_tests {
             new_generation,
             new_token,
         );
-        new_progress(crate::commands::AiProgressUpdate {
+        new_progress(crate::command_core::AiProgressUpdate {
             stage: "current".into(),
             plan: None,
             summary: None,

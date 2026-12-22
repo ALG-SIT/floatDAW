@@ -567,3 +567,93 @@ mod tests {
         assert!(authorize("untrusted", a).is_err());
     }
 }
+
+#[cfg(test)]
+mod transport_window_tests {
+    use super::{transport_window_generation, window_destroyed, window_opened};
+    use crate::facade::transport_lifecycle_tests::{boot, live};
+
+    #[test]
+    fn a_command_that_captured_a_window_generation_cannot_register_after_destroyed() {
+        use crate::commands::{
+            transport_register_blocking, transport_release_blocking, transport_toggle_blocking,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        let label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
+        assert_eq!(label.len(), 50, "the real InstanceId label");
+        let other_label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
+        let other_generation = window_opened(&other_label).unwrap();
+        let other = transport_register_blocking(facade, &other_label, other_generation).unwrap();
+        for cycle in 0..100 {
+            let generation = window_opened(&label).unwrap();
+            // The async command read the generation, then its blocking closure was delayed.
+            let captured = transport_window_generation(&label).unwrap();
+            assert_eq!(captured, generation);
+            let ticket = transport_register_blocking(facade, &label, captured).unwrap();
+            window_destroyed(facade, &label, generation);
+            assert_eq!(live(facade), 1, "cycle {cycle}: only the other window");
+            // Late closures of the dead generation: register, release and toggle are all refused.
+            assert!(transport_register_blocking(facade, &label, captured).is_err());
+            assert!(transport_release_blocking(facade, &label, captured, &ticket).is_err());
+            assert!(
+                transport_toggle_blocking(facade, &label, captured, &format!("{ticket}:1"))
+                    .is_err()
+            );
+            assert_eq!(live(facade), 1, "cycle {cycle}: no leaked ticket");
+            // A newer window with the same label is not admitted for the old generation either.
+            let newer = window_opened(&label).unwrap();
+            assert!(transport_register_blocking(facade, &label, captured).is_err());
+            assert_eq!(live(facade), 1);
+            let fresh = transport_register_blocking(facade, &label, newer).unwrap();
+            assert_eq!(live(facade), 2);
+            window_destroyed(facade, &label, newer);
+            assert!(
+                transport_toggle_blocking(facade, &label, newer, &format!("{fresh}:1")).is_err()
+            );
+        }
+        assert_eq!(live(facade), 1);
+        assert!(
+            transport_toggle_blocking(
+                facade,
+                &other_label,
+                other_generation,
+                &format!("{other}:1")
+            )
+            .is_ok(),
+            "another window keeps its ticket"
+        );
+        window_destroyed(facade, &other_label, other_generation);
+        // The main window is generation 0 and needs no registry entry.
+        let main = transport_register_blocking(facade, "main", 0).unwrap();
+        assert!(transport_toggle_blocking(facade, "main", 0, &format!("{main}:1")).is_ok());
+        assert!(transport_register_blocking(facade, "plugin-editor-unknown", 1).is_err());
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
+    fn destroyed_racing_late_registrations_leaves_no_live_ticket() {
+        use crate::commands::transport_register_blocking;
+        let directory = tempfile::tempdir().unwrap();
+        let booted = boot(&directory);
+        let facade = &booted.facade;
+        let label = format!("plugin-editor-{}", uuid::Uuid::new_v4());
+        for cycle in 0..100 {
+            let generation = window_opened(&label).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    // May win or lose; either way Destroyed must leave nothing behind.
+                    let _ = transport_register_blocking(facade, &label, generation);
+                });
+                barrier.wait();
+                window_destroyed(facade, &label, generation);
+            });
+            assert!(transport_register_blocking(facade, &label, generation).is_err());
+            assert_eq!(live(facade), 0, "cycle {cycle}");
+        }
+        booted.runtime.close_session().unwrap();
+    }
+}

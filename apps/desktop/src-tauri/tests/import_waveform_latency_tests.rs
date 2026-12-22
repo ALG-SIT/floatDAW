@@ -7,7 +7,7 @@
 //! events and on-disk/project state rather than on the shape of the source.
 
 use float_core::{PermissionLevel, TrackId};
-use float_desktop::{BackendStatusView, DesktopFacade};
+use float_desktop::{BackendStatusView, DesktopFacade, TauriSink};
 use float_tools::open_project_service;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -268,7 +268,13 @@ fn client_supplied_job_id_lets_a_fast_import_be_observed() {
     let first = "job-cold".to_owned();
     let returned = harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, first.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            first.clone(),
+        )
         .unwrap();
     assert_eq!(
         returned, first,
@@ -284,7 +290,13 @@ fn client_supplied_job_id_lets_a_fast_import_be_observed() {
     let second = "job-warm".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, second.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            second.clone(),
+        )
         .unwrap();
     assert_eq!(
         log.await_terminal(&second, Duration::from_secs(30))
@@ -323,7 +335,7 @@ fn mid_decode_cancellation_is_prompt_and_leaves_the_project_untouched() {
     let gate = DecodeGate::attach(app.handle(), &job, 0.05);
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, job.clone())
+        .import_media_to_track(TauriSink(app.handle().clone()), &wav, track, 0, job.clone())
         .unwrap();
 
     // Wait until decode has actually started producing progress. Cancelling before any work
@@ -433,7 +445,13 @@ fn cancelling_a_repeat_import_preserves_the_shared_cached_artifacts() {
     let first = "job-first".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, first.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            first.clone(),
+        )
         .unwrap();
     assert_eq!(
         log.await_terminal(&first, Duration::from_secs(60))
@@ -454,7 +472,13 @@ fn cancelling_a_repeat_import_preserves_the_shared_cached_artifacts() {
     let second = "job-second".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, second.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            second.clone(),
+        )
         .unwrap();
     harness.facade.cancel_import(&second);
     let terminal = log.await_terminal(&second, Duration::from_secs(30));
@@ -502,11 +526,23 @@ fn concurrent_imports_of_identical_content_are_safe() {
     let jobs = ["job-a".to_owned(), "job-b".to_owned()];
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track_a, 0, jobs[0].clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track_a,
+            0,
+            jobs[0].clone(),
+        )
         .unwrap();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track_b, 0, jobs[1].clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track_b,
+            0,
+            jobs[1].clone(),
+        )
         .unwrap();
 
     for job in &jobs {
@@ -556,7 +592,13 @@ fn a_truncated_proxy_is_rebuilt_instead_of_being_trusted() {
     let first = "job-cold".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, first.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            first.clone(),
+        )
         .unwrap();
     assert_eq!(
         log.await_terminal(&first, Duration::from_secs(60))
@@ -573,7 +615,13 @@ fn a_truncated_proxy_is_rebuilt_instead_of_being_trusted() {
     let second = "job-rebuild".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, second.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            second.clone(),
+        )
         .unwrap();
     assert_eq!(
         log.await_terminal(&second, Duration::from_secs(60))
@@ -603,7 +651,13 @@ fn a_failed_commit_reports_failure_and_skips_peak_installation() {
     let job = "job-fail".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, missing_track, 0, job.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            missing_track,
+            0,
+            job.clone(),
+        )
         .unwrap();
 
     assert_eq!(
@@ -640,7 +694,7 @@ fn shutdown_cancels_and_joins_all_import_work() {
     let job = "job-shutdown".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, job.clone())
+        .import_media_to_track(TauriSink(app.handle().clone()), &wav, track, 0, job.clone())
         .unwrap();
     assert!(
         log.await_matching(
@@ -672,7 +726,7 @@ fn shutdown_cancels_and_joins_all_import_work() {
 
     // No new work may start after shutdown.
     let rejected = harness.facade.import_media_to_track(
-        app.handle().clone(),
+        TauriSink(app.handle().clone()),
         &wav,
         track,
         0,
@@ -731,7 +785,7 @@ fn peaks_for_undone_media_are_rejected() {
     let job = "job-undo".to_owned();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, job.clone())
+        .import_media_to_track(TauriSink(app.handle().clone()), &wav, track, 0, job.clone())
         .unwrap();
     assert_eq!(
         log.await_terminal(&job, Duration::from_secs(60)).as_deref(),
@@ -862,7 +916,13 @@ fn benchmark_import_latency_30s_and_cache_hit() {
     let started = Instant::now();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, cold.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            cold.clone(),
+        )
         .unwrap();
     let publish_at = log
         .await_matching(
@@ -882,7 +942,13 @@ fn benchmark_import_latency_30s_and_cache_hit() {
     let warm_started = Instant::now();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, warm.clone())
+        .import_media_to_track(
+            TauriSink(app.handle().clone()),
+            &wav,
+            track,
+            0,
+            warm.clone(),
+        )
         .unwrap();
     assert_eq!(
         log.await_terminal(&warm, Duration::from_secs(60))
@@ -922,7 +988,7 @@ fn bench_5m_import_with_resample() {
     let started = Instant::now();
     harness
         .facade
-        .import_media_to_track(app.handle().clone(), &wav, track, 0, job.clone())
+        .import_media_to_track(TauriSink(app.handle().clone()), &wav, track, 0, job.clone())
         .unwrap();
     assert_eq!(
         log.await_terminal(&job, Duration::from_secs(600))

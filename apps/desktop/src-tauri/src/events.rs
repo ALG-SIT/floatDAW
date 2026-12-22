@@ -10,6 +10,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use serde::Serialize;
 
 const SUBSCRIBER_QUEUE_CAPACITY: usize = 256;
+const EVENT_NAME: &str = "float://event";
+
+/// Event channel for project and transport updates.
+pub const fn event_name() -> &'static str {
+    EVENT_NAME
+}
 
 /// Destination for named JSON events (`float://event`, `float://import-progress`, ...).
 pub trait EventSink: Clone + Send + Sync + 'static {
@@ -21,12 +27,6 @@ pub trait EventSink: Clone + Send + Sync + 'static {
         if let Ok(value) = serde_json::to_value(payload) {
             self.emit_json(name, value);
         }
-    }
-}
-
-impl<R: tauri::Runtime> EventSink for tauri::AppHandle<R> {
-    fn emit_json(&self, name: &str, payload: serde_json::Value) {
-        let _ = tauri::Emitter::emit(self, name, payload);
     }
 }
 

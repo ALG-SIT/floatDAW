@@ -21,46 +21,6 @@ const MIN_CALLBACK_CAPACITY_FRAMES: usize = 8_192;
 // CompiledGraph preallocates its per-track scratch for blocks up to this size.
 const MAX_PROCESS_BLOCK_FRAMES: usize = 4_096;
 
-impl crate::DesktopRuntime {
-    /// Applies live output and metronome settings outside the audio callback.
-    pub(crate) fn apply_audio_settings(
-        &self,
-        audio: &crate::settings::AudioSettings,
-        input_period_changed: bool,
-    ) -> Result<(), String> {
-        // Keep the host handle locked through the reconfigure round trip.
-        if let Some(host) = self
-            .audio
-            .lock()
-            .map_err(|_| "audio host lock poisoned")?
-            .as_ref()
-        {
-            // Match startup: an unset rate request preserves the project rate.
-            let snapshot = self
-                .service()
-                .snapshot()
-                .map_err(|error| error.to_string())?;
-            // An unapplied metronome change is not a period-only edit either.
-            let skip_if_unchanged = input_period_changed
-                && audio.metronome_volume == self.service().transport().metronome_volume();
-            host.reconfigure(
-                OutputRequest {
-                    device_id: audio.output_device.clone(),
-                    master_output: audio.master_output,
-                    sample_rate: audio
-                        .sample_rate_for_project(snapshot.project().meta().sample_rate()),
-                    buffer_size: audio.buffer_size.unwrap_or(256),
-                },
-                skip_if_unchanged,
-            )?;
-        }
-        let enabled = self.service().transport().is_metronome_enabled();
-        self.facade
-            .set_metronome(enabled, audio.metronome_volume)
-            .map_err(|error| error.to_string())
-    }
-}
-
 /// Desktop-owned Tokio runtime and resident Streamable HTTP server handle.
 pub struct ResidentHttpServer {
     runtime: tokio::runtime::Runtime,
@@ -201,6 +161,25 @@ impl AudioHost {
             })
             .ok();
         Self { sender, thread }
+    }
+
+    /// Applies the output part of the audio settings. An unset rate request
+    /// preserves `project_rate`, as at startup.
+    pub(crate) fn apply_settings(
+        &self,
+        audio: &crate::settings::AudioSettings,
+        project_rate: u32,
+        skip_if_unchanged: bool,
+    ) -> Result<(), String> {
+        self.reconfigure(
+            OutputRequest {
+                device_id: audio.output_device.clone(),
+                master_output: audio.master_output,
+                sample_rate: audio.sample_rate_for_project(project_rate),
+                buffer_size: audio.buffer_size.unwrap_or(256),
+            },
+            skip_if_unchanged,
+        )
     }
 
     fn reconfigure(&self, output: OutputRequest, skip_if_unchanged: bool) -> Result<(), String> {

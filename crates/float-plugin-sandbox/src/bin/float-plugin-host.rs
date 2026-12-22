@@ -1,8 +1,5 @@
 //! Minimal child process used by the Phase 4 sandbox supervisor tests.
 
-#[cfg(not(feature = "vst3-child"))]
-compile_error!("vst3-child feature is NOT enabled in float-plugin-host binary!");
-
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
@@ -44,6 +41,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 2 || args[0] != "--tenant" {
         std::process::exit(2);
+    }
+    if args[1] == "clap"
+        || args
+            .get(4)
+            .is_some_and(|v| v == "--clap-bundle" || v == "--clap-id")
+    {
+        #[cfg(not(feature = "clap-child"))]
+        {
+            println!("error clap-child disabled");
+            return Err("clap-child disabled".into());
+        }
+        #[cfg(feature = "clap-child")]
+        {
+            if args.len() < 8
+                || args[2] != "--audio-shm"
+                || args[4] != "--clap-bundle"
+                || args[6] != "--clap-id"
+            {
+                return Err("invalid CLAP arguments".into());
+            }
+            let options = preparation_options(&args[8..])?;
+            float_plugin_sandbox::validate_ipc_v2_startup(
+                option_value(&args[8..], "--ipc-v2-handshake"),
+                options.max_block_frames,
+            )?;
+            float_plugin_sandbox::exit_plugin_child(
+                float_plugin_sandbox::run_clap_audio_child_with_options(
+                    &args[3], &args[5], &args[7], options,
+                ),
+            );
+        }
     }
     #[cfg(feature = "vst3-child")]
     if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {

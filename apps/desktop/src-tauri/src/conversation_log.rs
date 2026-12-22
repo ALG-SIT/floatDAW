@@ -12,7 +12,7 @@
 
 use crate::ai_planning::ChatAiResult;
 use crate::ai_provider::{AiChatRole, AiProviderKind};
-use crate::commands::RefineAiResult;
+use crate::command_core::RefineAiResult;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};

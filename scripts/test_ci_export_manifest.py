@@ -65,6 +65,7 @@ class LocalPlatformChecksTests(unittest.TestCase):
             "cargo build -p float-self-clap",
             "cargo test -p float-plugin --test clap_scanner -- --test-threads=1",
             "cargo test -p float-clap-host-adapter -- --test-threads=1",
+            "cargo test -p float-plugin-sandbox --test clap_child -- --test-threads=1",
         ):
             with self.subTest(command=command):
                 self.assertIn("{ " + command + " }", out)
