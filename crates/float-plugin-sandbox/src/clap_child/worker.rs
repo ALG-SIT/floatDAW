@@ -94,18 +94,14 @@ pub fn run_clap_audio_child_with_options(
         let mut previous: Option<ReadyMessage> = None;
         let mut last = 0;
         let mut restarting_activation = false;
-        let mut pending_load: Option<Vec<(u32, Option<f64>)>> = None;
+        let mut pending_load = false;
         loop {
             let stopped = instance
                 .activate(options.sample_rate, frames as u32, V2_EVENT_CAPACITY)
                 .map_err(error)?;
-            let initial = instance.take_requests();
             // Do not acknowledge READY or a pending load with an already obsolete
             // manifest. The processor is still stopped, so no worker handshake yet.
-            if initial.callback() {
-                instance.callback();
-            }
-            if initial.restart() {
+            if restart_requested(&mut instance) {
                 instance.deactivate(stopped).map_err(error)?;
                 if restarting_activation {
                     return Err(error("CLAP repeatedly requested restart during activation"));
@@ -130,9 +126,7 @@ pub fn run_clap_audio_child_with_options(
                 return Err(e);
             }
             admit_vst3_ready_latency(&transport, contract.latency);
-            if let Some(before) = pending_load.as_deref()
-                && let Err(e) = refresh(&mut instance, contract, &transport, before)
-            {
+            if pending_load && let Err(e) = refresh(&mut instance, &transport) {
                 instance.deactivate(stopped).map_err(error)?;
                 return Err(e);
             }
@@ -166,18 +160,14 @@ pub fn run_clap_audio_child_with_options(
                     writeln!(out, "ready {json}")?;
                     out.flush()?;
                     announced = true;
-                } else if pending_load.take().is_some() {
+                } else if std::mem::take(&mut pending_load) {
                     writeln!(out, "ok")?;
                     out.flush()?;
                 }
 
                 while !worker.is_finished() {
                     pump(&mut parent);
-                    let requests = instance.take_requests();
-                    if requests.callback() {
-                        instance.callback();
-                    }
-                    if requests.restart() {
+                    if restart_requested(&mut instance) {
                         return Ok(true);
                     }
                     if let Ok(line) = commands.try_recv() {
@@ -187,23 +177,18 @@ pub fn run_clap_audio_child_with_options(
                                 signal(&gate, RESET, RUN, &mut parent, &worker)?;
                                 Ok("ok".into())
                             }
-                            "save" | "load" | "param" => {
+                            // A value is readable on main at any time. Parking the
+                            // worker for it would drop audio on every read.
+                            "param" => control(&mut instance, contract, cmd, arg),
+                            "save" | "load" => {
                                 signal(&gate, PAUSE, PARKED, &mut parent, &worker)?;
-                                let before =
-                                    (cmd == "load").then(|| values(&mut instance, contract));
-                                let reply = parked_command(&mut instance, contract, cmd, arg);
-                                if let Some(before) = before
-                                    && reply.is_ok()
-                                {
-                                    let req = instance.take_requests();
-                                    if req.callback() {
-                                        instance.callback();
-                                    }
-                                    if req.restart() {
-                                        pending_load = Some(before);
+                                let reply = control(&mut instance, contract, cmd, arg);
+                                if cmd == "load" && reply.is_ok() {
+                                    if restart_requested(&mut instance) {
+                                        pending_load = true;
                                         return Ok(true);
                                     }
-                                    refresh(&mut instance, contract, &transport, &before)?;
+                                    refresh(&mut instance, &transport)?;
                                 }
                                 gate.store(RUN, Ordering::Release);
                                 reply
@@ -245,6 +230,9 @@ pub fn run_clap_audio_child_with_options(
             if !result? {
                 return Ok(());
             }
+            // This restart serves every request made so far. One made while
+            // stopping must not count as a second request during activation.
+            restart_requested(&mut instance);
             previous = Some(ready.ready);
             last = sequence;
         }
@@ -255,8 +243,24 @@ pub fn run_clap_audio_child_with_options(
     }
     result
 }
-// Called exclusively on main after the worker acknowledged the block boundary.
-fn parked_command(
+/// Runs pending main-thread callbacks and reports whether a restart was requested.
+fn restart_requested(instance: &mut ChildClapInstance) -> bool {
+    let mut restart = false;
+    // A callback may request a restart or another callback. Bounded, so a
+    // plugin that asks again every time cannot hold main.
+    for _ in 0..8 {
+        let requests = instance.take_requests();
+        restart |= requests.restart();
+        if !requests.callback() {
+            break;
+        }
+        instance.callback();
+    }
+    restart
+}
+// Called exclusively on main. `save` and `load` run after the worker
+// acknowledged the block boundary.
+fn control(
     instance: &mut ChildClapInstance,
     contract: &ReadyMessage,
     cmd: &str,
@@ -281,29 +285,15 @@ fn parked_command(
         _ => Err("unsupported command"),
     }
 }
-fn values(instance: &mut ChildClapInstance, ready: &ReadyMessage) -> Vec<(u32, Option<f64>)> {
-    ready
-        .parameters
-        .iter()
-        .map(|p| (p.id, instance.value(p.id)))
-        .collect()
-}
-fn refresh(
-    instance: &mut ChildClapInstance,
-    ready: &ReadyMessage,
-    t: &SandboxTransport,
-    before: &[(u32, Option<f64>)],
-) -> Result<(), SandboxError> {
+/// Republishes the latency after a load. The successful reply is the parent's
+/// cue to read values again, as for VST3 and AU. A host load is not a vendor
+/// edit, so no editor event is published.
+fn refresh(instance: &mut ChildClapInstance, t: &SandboxTransport) -> Result<(), SandboxError> {
     let latency = instance.latency();
     if latency > MAX_SANDBOX_LATENCY_SAMPLES as u32 {
         return Err(error("invalid CLAP latency after load"));
     }
     admit_vst3_ready_latency(t, latency);
-    // One invalidation per restore, not thousands of synthetic gestures.
-    // The parent pulls current plain values by ID via param.
-    if values(instance, ready) != before {
-        t.publish_editor_event(SandboxEditorEventKind::ExternalState as u32, 0, 0., 0);
-    }
     Ok(())
 }
 fn pump(parent: &mut ParentWatch) {
@@ -437,6 +427,11 @@ impl Buffers {
                     let _ =
                         gate.compare_exchange(PAUSE, PARKED, Ordering::AcqRel, Ordering::Acquire);
                     while gate.load(Ordering::Acquire) == PARKED {
+                        if parent.parent_is_gone() {
+                            // Main may be stuck in vendor code, such as a
+                            // modal dialog opened by a rejected state.
+                            native_editor::NativeEditor::fast_exit(1);
+                        }
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     transport

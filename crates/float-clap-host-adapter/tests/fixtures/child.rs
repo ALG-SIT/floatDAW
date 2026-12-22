@@ -31,7 +31,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
-static IDS: [clap_plugin_descriptor; 23] = [
+static IDS: [clap_plugin_descriptor; 25] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
     descriptor(c"test.synth"),
@@ -55,6 +55,8 @@ static IDS: [clap_plugin_descriptor; 23] = [
     descriptor(c"test.renderabort"),
     descriptor(c"test.renderhang"),
     descriptor(c"test.reject"),
+    descriptor(c"test.savehang"),
+    descriptor(c"test.busy"),
 ];
 /// Set by work that `test.mainq` posts from the audio thread to the main queue.
 static MAIN_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -80,17 +82,26 @@ struct Data {
     offline: bool,
     starts: u32,
     stops: u32,
-    db: f64,
+    /// f64 bits. Main reads the value while audio writes it.
+    db: std::sync::atomic::AtomicU64,
     voice: f32,
     delay: usize,
     pending: u8,
     ring: [[f32; 64]; 2],
     pos: usize,
 }
-// SAFETY: create installs exactly one Data per plugin. No concurrent access
-// by main and audio in this fixture; destroy reclaims both allocations once.
+// SAFETY: create installs exactly one Data per plugin. Main and audio do not
+// call this at the same time; destroy reclaims both allocations once.
 unsafe fn data<'a>(p: *const clap_plugin) -> &'a mut Data {
     &mut *(*p).plugin_data.cast::<Data>()
+}
+// SAFETY: as above. Only the atomic field is borrowed, so main may read the
+// gain while audio holds the rest of Data.
+unsafe fn db<'a>(p: *const clap_plugin) -> &'a std::sync::atomic::AtomicU64 {
+    &*addr_of!((*(*p).plugin_data.cast::<Data>()).db)
+}
+unsafe fn gain(p: *const clap_plugin) -> f64 {
+    f64::from_bits(db(p).load(std::sync::atomic::Ordering::Relaxed))
 }
 unsafe fn id(p: *const clap_plugin) -> &'static CStr {
     CStr::from_ptr((*(*p).desc).id)
@@ -112,7 +123,7 @@ unsafe extern "C" fn create(
         offline: false,
         starts: 0,
         stops: 0,
-        db: 0.,
+        db: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
         voice: 0.,
         delay: 0,
         pending: 37,
@@ -177,11 +188,16 @@ unsafe extern "C" fn latency(p: *const clap_plugin) -> u32 {
     data(p).delay as u32
 }
 unsafe extern "C" fn save(p: *const clap_plugin, s: *const clap_ostream) -> bool {
+    if id(p) == c"test.savehang" {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
     if id(p) == c"test.park" && !quiet() {
         return false;
     }
     if id(p) == c"test.gain" {
-        let bytes = data(p).db.to_le_bytes();
+        let bytes = gain(p).to_le_bytes();
         return (*s).write.unwrap()(s, bytes.as_ptr().cast(), 8) == 8;
     }
     (*s).write.unwrap()(s, addr_of!(data(p).pending).cast(), 1) == 1
@@ -199,7 +215,7 @@ unsafe extern "C" fn load(p: *const clap_plugin, s: *const clap_istream) -> bool
         if !(-24.0..=24.0).contains(&db) {
             return false;
         }
-        data(p).db = db;
+        self::db(p).store(db.to_bits(), std::sync::atomic::Ordering::Relaxed);
         return true;
     }
     let mut n = 0u8;
@@ -306,7 +322,7 @@ unsafe extern "C" fn extension(p: *const clap_plugin, name: *const c_char) -> *c
         (b"clap.note-ports", b"test.synth" | b"test.midi" | b"test.flood" | b"test.gain") => {
             addr_of!(NOTES).cast()
         }
-        (b"clap.params", b"test.gain") => addr_of!(PARAMS).cast(),
+        (b"clap.params", b"test.gain" | b"test.busy") => addr_of!(PARAMS).cast(),
         (b"clap.latency", b"test.delay" | b"test.restart" | b"test.initial") => {
             addr_of!(LATENCY).cast()
         }
@@ -314,7 +330,9 @@ unsafe extern "C" fn extension(p: *const clap_plugin, name: *const c_char) -> *c
             b"clap.render",
             b"test.slow" | b"test.renderabort" | b"test.renderhang" | b"test.reject",
         ) => addr_of!(RENDER).cast(),
-        (b"clap.state", b"test.delay" | b"test.gain" | b"test.park") => addr_of!(STATE).cast(),
+        (b"clap.state", b"test.delay" | b"test.gain" | b"test.park" | b"test.savehang") => {
+            addr_of!(STATE).cast()
+        }
         _ => null(),
     }
 }
@@ -327,9 +345,17 @@ fn quiet() -> bool {
     CALLS.load(SeqCst) == before
 }
 unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bool {
-    // SAFETY: main queries with audio parked and supplies one writable f64.
+    if id(p) == c"test.busy" && key == 8 {
+        // How many blocks audio processed while main was inside this call.
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = CALLS.load(SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        out.write(f64::from(CALLS.load(SeqCst) - before));
+        return true;
+    }
+    // SAFETY: the host supplies one writable f64. Audio may be running.
     out.write(match key {
-        7 | 9 => data(p).db,
+        7 | 9 => gain(p),
         8 => 1.,
         _ => return false,
     });
@@ -436,7 +462,7 @@ unsafe extern "C" fn process(
         }
     }
     let d = data(p);
-    if kind == b"test.park" {
+    if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     if matches!(kind, b"test.restart" | b"test.badports") && d.pending == 37 {
@@ -456,7 +482,10 @@ unsafe extern "C" fn process(
             }
             index += 1;
             match (*event).type_ {
-                CLAP_EVENT_PARAM_VALUE => d.db = (*event.cast::<clap_event_param_value>()).value,
+                CLAP_EVENT_PARAM_VALUE => d.db.store(
+                    (*event.cast::<clap_event_param_value>()).value.to_bits(),
+                    std::sync::atomic::Ordering::Relaxed,
+                ),
                 CLAP_EVENT_NOTE_ON => d.voice = 0.5,
                 CLAP_EVENT_NOTE_OFF => d.voice = 0.,
                 _ => (),
@@ -478,7 +507,10 @@ unsafe extern "C" fn process(
             let y = match kind {
                 b"test.slow" => x + d.offline as u8 as f32,
                 b"test.restart" | b"test.initial" => (10 * d.starts + d.stops) as f32,
-                b"test.gain" => x * 10f32.powf(d.db as f32 / 20.),
+                b"test.gain" => {
+                    let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
+                    x * 10f32.powf(db as f32 / 20.)
+                }
                 b"test.delay" => std::mem::replace(&mut d.ring[ch][d.pos], x),
                 b"test.aux" => x + *(*(*b.audio_inputs.add(1)).data32).add(frame),
                 b"test.clock" => b.steady_time as f32,

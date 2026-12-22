@@ -86,9 +86,9 @@ mod active {
         set(&c, 6.);
         for child in [&c, &start("test.gain")] {
             child.load_state(&data).unwrap();
-            let batch = child.drain_editor_events(2);
-            assert_eq!(batch.events.len(), 1);
-            assert_eq!(batch.events[0].kind, SandboxEditorEventKind::ExternalState);
+            // A host load is not a vendor edit. The reply is the cue to read again.
+            assert!(child.drain_editor_events(2).events.is_empty());
+            assert!(!child.may_have_vendor_edits());
             assert_eq!(child.read_parameter(7).unwrap(), -20.);
             block(child, 64, &[1.; 64]);
             let (b, x) = block(child, 64, &[1.; 64]);
@@ -109,6 +109,22 @@ mod active {
         ] {
             assert!(err.to_string().contains("state unavailable"));
         }
+    }
+    /// Reading a value must not park the worker, or every read drops audio.
+    #[test]
+    fn value_read_keeps_audio_running() {
+        let c = start("test.busy");
+        block(&c, 64, &[1.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        std::thread::scope(|scope| {
+            // The fixture counts the blocks processed during this one read.
+            let read = scope.spawn(|| c.read_parameter(8).unwrap());
+            while !read.is_finished() {
+                block(&c, 64, &[1.; 64]);
+            }
+            assert!(read.join().unwrap() > 0., "audio stopped during the read");
+        });
+        assert_eq!(c.poll_health(), PluginHealth::Available);
     }
     #[test]
     fn state_parks_worker() {
@@ -471,20 +487,21 @@ mod active {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    /// A worker stuck in vendor code must not keep the helper alive once the
-    /// parent is gone.
+    /// Starts `id` in a copy of this test process, lets `stall` leave the helper
+    /// stuck in vendor code, kills that parent and waits for the helper to exit.
     #[cfg(unix)]
-    #[test]
-    fn hung_child_exits_after_parent_dies() {
+    fn exits_after_parent_dies(test: &str, id: &str, stall: fn(&SandboxGainChain)) {
         if std::env::var_os("FLOAT_TEST_CLAP_ORPHAN").is_some() {
-            let c = start("test.hang");
-            submit(&c);
-            std::thread::sleep(Duration::from_millis(40));
-            println!("child {} ", c.editor_process().unwrap().0);
-            std::process::abort();
+            let c = start(id);
+            std::thread::scope(|scope| {
+                scope.spawn(|| stall(&c));
+                std::thread::sleep(Duration::from_millis(200));
+                println!("child {} ", c.editor_process().unwrap().0);
+                std::process::abort();
+            });
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "active::hung_child_exits_after_parent_dies"])
+            .args(["--exact", &format!("active::{test}")])
             .arg("--nocapture")
             .env("FLOAT_TEST_CLAP_ORPHAN", "1")
             // The helper inherits stderr. A surviving helper would hold a pipe
@@ -528,6 +545,26 @@ mod active {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+    /// A worker stuck in vendor code must not keep the helper alive once the
+    /// parent is gone.
+    #[cfg(unix)]
+    #[test]
+    fn hung_child_exits_after_parent_dies() {
+        exits_after_parent_dies("hung_child_exits_after_parent_dies", "test.hang", submit);
+    }
+    /// Nor may main stuck in vendor code, such as a modal dialog opened while
+    /// saving or loading a state.
+    #[cfg(unix)]
+    #[test]
+    fn child_stuck_in_save_exits_after_parent_dies() {
+        exits_after_parent_dies(
+            "child_stuck_in_save_exits_after_parent_dies",
+            "test.savehang",
+            |c| {
+                let _ = c.save_state();
+            },
+        );
     }
     #[test]
     fn process_failure_discards_output() {
