@@ -672,6 +672,29 @@ fn method_params() -> Value {
     params
 }
 
+fn stdio_executable(exe: PathBuf) -> Option<PathBuf> {
+    if exe.file_stem()? != "float-headless" {
+        return Some(exe);
+    }
+    let desktop = exe.with_file_name(format!("float-desktop{}", std::env::consts::EXE_SUFFIX));
+    desktop.is_file().then_some(desktop)
+}
+
+#[test]
+fn stdio_never_advertises_headless() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = |name: &str| {
+        dir.path()
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    let headless = bin("float-headless");
+    let desktop = bin("float-desktop");
+    assert_eq!(stdio_executable(headless.clone()), None);
+    std::fs::File::create(&desktop).unwrap();
+    assert_eq!(stdio_executable(headless), Some(desktop.clone()));
+    assert_eq!(stdio_executable(desktop.clone()), Some(desktop));
+}
+
 /// Routes one method call. Pure with respect to transport: used by the socket loop, the
 /// HTTP shim, and tests.
 pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcResult {
@@ -1264,7 +1287,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(facade.inject_midi(param::<Vec<InjectedMidiEvent>>(params, "events")?)?)
         }
         "mcp_endpoint_info" => Ok(
-            json!({"url": ctx.runtime.http.lock().ok().and_then(|h| h.as_ref().and_then(|s| s.address())).map(|a| format!("http://{a}/mcp")), "executable_path": std::env::current_exe().ok(), "project_path": facade.project_dir()}),
+            json!({"url": ctx.runtime.http.lock().ok().and_then(|h| h.as_ref().and_then(|s| s.address())).map(|a| format!("http://{a}/mcp")), "executable_path": std::env::current_exe().ok().and_then(stdio_executable), "project_path": facade.project_dir()}),
         ),
         "approve_http_grant" => {
             let label: String = param(params, "label")?;

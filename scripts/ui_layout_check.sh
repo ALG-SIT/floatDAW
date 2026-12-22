@@ -70,7 +70,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-[[ -x "$FLOATCTL" ]] || fail "missing $FLOATCTL (build float-desktop first)"
+[[ -x "$FLOATCTL" ]] || fail "missing $FLOATCTL (cargo build -p float-desktop -p float-runtime --bins)"
 
 cd "$ROOT_DIR"
 mkdir -p "$CONFIG"

@@ -12,7 +12,7 @@
 
 ```powershell
 # リポジトリルート
-cargo build -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins
+cargo build -p float-desktop -p float-runtime -p float-tools -p float-plugin-sandbox -p float-plugin --bins
 cd apps/desktop
 bun install --frozen-lockfile
 bun run build
@@ -46,10 +46,15 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
 それまではスタートメニューのショートカットから実パスを特定するか、
 `$FLOAT_DESKTOP_BIN` に `float-desktop.exe` の絶対パスを渡して確定させる。
 
-- どの `float-desktop --headless` を起動するかは `floatctl launch` が解決する。順序は
+- `floatctl launch` は各ディレクトリで `float-headless` → `float-desktop` の順に探す。探索順は
   `$FLOAT_DESKTOP_BIN` → floatctl と同ディレクトリ → enclosing `.app` の `Contents/MacOS`
   → Windows の Program Files / LocalAppData 配下（存在するものだけ）
-  → PATH の `float-desktop`。`$FLOAT_DESKTOP_BIN` に絶対パスを渡せば確定できる。
+  → PATH。隣に `float-desktop` しかなければ別の版の `float-headless` より優先する。
+  `$FLOAT_DESKTOP_BIN` は指定したものだけを使う。PATH では `float-headless` の起動が
+  `NotFound` のときだけ `float-desktop` を試す。起動後に失敗しても切り替えない。
+  開発ツリーでは `target/debug/float-headless` が先に選ばれる。`-p float-desktop` だけのビルドは
+  これを更新しないので、`-p float-runtime` も一緒にビルドする（古い `float-headless` が残っていると、
+  直したコードではなくそちらが起動する）。
 - GUI シェルを経由せず headless ランタイムだけ使う場合も、プラグイン sidecar の解決は
   実行ファイル隣接が優先される。配布物のVST3能力は、同梱scannerの
   `--capabilities` が返す `vst3_sdk_bridge` で確認する。macOSでは
@@ -69,7 +74,22 @@ GUI 依存のない入口を単独で検証する場合は、`cargo build --lock
 `target/debug/float-headless --project P --new-project --no-audio --automation-http-port 0` を直接起動する。
 標準出力の最初の行には接続用の認証情報が含まれる。ログには残さず、別の端末から `floatctl --project P state` で確認し、
 `floatctl --project P shutdown` で終了する。既存のプロジェクトを開くときは `--new-project` を外す。
-`floatctl launch` の探索順はまだ変わらない。
+起動した実体は発見情報の PID から Linux では `readlink /proc/<PID>/exe`、macOS では
+`ps -o comm= -p <PID>`、Windows では `(Get-Process -Id <PID>).Path` で確認する。
+`float-headless` でも診断の接頭辞は `float-desktop:` なので、接頭辞では判別できない。
+
+Linux 配布と同じ Ubuntu 24.04 でビルドした 2 本を、Docker で検証する。出力には新しいディレクトリを使う。
+
+```sh
+scripts/verify-linux-headless.sh target/debug tmp/no-gtk
+# 対象を絞る場合は末尾に debian:13-slim または ubuntu:26.04 を指定する。
+```
+
+既定では両イメージで GUI ライブラリの不在とリンク先を確認し、ネットワークを切って MIDI 編集、保存、
+再起動、WAV 書き出しを実行する。イメージごとに `cache.txt`、`ldd.txt`、`sha256.txt`、`report.json` が残る。
+GTK があるホストで旧入口を確認する場合は `floatctl` と `float-desktop` だけを同じディレクトリにコピーし、
+`python3 scripts/verify_installed_headless.py --install-root DIR --output OUT --headless-smoke --expect-runtime float-desktop`
+を実行する。`--expect-runtime` は選択を強制せず、初回と再起動時の実体を照合する。
 
 `FLOAT_CONFIG_DIR` を検証専用ディレクトリへ設定する。PowerShell では、例えば
 `$env:FLOAT_CONFIG_DIR = "$PWD\tmp\agent-check\config"` と指定する。

@@ -103,7 +103,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。`cargo test --workspace`にはONNX fixtureを生成するテストがあるため、`training/requirements.txt`の導入も必須です。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。macOSとWindowsはCIで検証しないため、`scripts/local_platform_checks.sh --windows`の結果がマージ前の唯一の確認になります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
+GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。headless backend acceptance（`backend`）だけは、配布物をビルドする`release.yml`の`linux-portable`と同じ`ubuntu-24.04`に固定しています。ここでビルドした`floatctl`と`float-headless`を、GTKを入れていないDebian 13とUbuntu 26.04のコンテナで動かすためで、新しいランナーでビルドすると古いglibcの環境で起動できません。2つの`runs-on`は一緒に上げます（`scripts/test_ci_workflow.py`が検査します）。`cargo test --workspace`にはONNX fixtureを生成するテストがあるため、`training/requirements.txt`の導入も必須です。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。macOSとWindowsはCIで検証しないため、`scripts/local_platform_checks.sh --windows`の結果がマージ前の唯一の確認になります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
 
 ### 変更範囲別の追加チェック
 

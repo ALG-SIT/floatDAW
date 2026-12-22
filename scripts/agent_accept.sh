@@ -5,11 +5,13 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BIN_DIR="target/debug"
 WORK_DIR=""
 KEEP=0
+EXPECT_HEADLESS=0
 
 while (($#)); do
   case "$1" in
     --bin-dir) BIN_DIR=${2:?--bin-dir requires DIR}; shift 2 ;;
     --work) WORK_DIR=${2:?--work requires DIR}; shift 2 ;;
+    --expect-headless) EXPECT_HEADLESS=1; shift ;;
     --keep) KEEP=1; shift ;;
     *) echo "agent_accept.sh: unknown option: $1" >&2; exit 2 ;;
   esac
@@ -66,7 +68,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-[[ -x "$FLOATCTL" ]] || fail "missing $FLOATCTL (build float-desktop first)"
+[[ -x "$FLOATCTL" ]] || fail "missing $FLOATCTL (cargo build -p float-desktop -p float-runtime -p float-tools --bins)"
 [[ -x "$AUDIO_LAB" ]] || fail "missing $AUDIO_LAB (build float-tools first)"
 
 cd "$ROOT_DIR"
@@ -76,12 +78,21 @@ cd "$ROOT_DIR"
 LAUNCHED=1
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" launch --project "$PROJECT" --new-project --no-audio --http-port 0 >"$LAUNCH_OUT"
 LAUNCH_JSON=$(<"$LAUNCH_OUT")
+rm -f "$LAUNCH_OUT"
+if ((EXPECT_HEADLESS)); then
+  python3 -c '
+import json, sys
+from pathlib import Path
+from scripts.verify_installed_headless import verify_runtime
+print("runtime:", verify_runtime(json.load(sys.stdin)["pid"], Path(sys.argv[1])))
+' "$BIN_DIR/float-headless" <<<"$LAUNCH_JSON"
+fi
 mkdir -p "$CONFIG"
 for _ in {1..50}; do [[ -f "$DISCOVERY" ]] && break; sleep 0.1; done
 [[ -f "$DISCOVERY" ]] || fail "headless runtime did not publish discovery"
 TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$LAUNCH_JSON" | head -n 1)
 HTTP_URL=$(sed -n 's/.*"http_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$LAUNCH_JSON" | head -n 1)
-[[ -n "$TOKEN" && -n "$HTTP_URL" ]] || fail "launch discovery lacks token/http_url: $LAUNCH_JSON"
+[[ -n "$TOKEN" && -n "$HTTP_URL" ]] || fail "launch discovery lacks token/http_url"
 
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" add-track "Acceptance track" >/dev/null
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" import_media_new_track \

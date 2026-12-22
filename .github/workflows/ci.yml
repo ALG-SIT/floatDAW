@@ -267,7 +267,8 @@ jobs:
     name: Headless backend acceptance
     needs: [selector, evidence-lookup, rust-clippy]
     if: ${{ !cancelled() && needs.selector.result == 'success' && needs.rust-clippy.result == 'success' && needs.selector.outputs.mode == 'full' && needs.selector.outputs.backend == 'true' && (github.event_name != 'push' || needs.evidence-lookup.result != 'success' || needs.evidence-lookup.outputs.reuse != 'true') }}
-    runs-on: ubuntu-latest
+    # 配布物と同じ glibc 基底でビルドする。release.yml の linux-portable と一緒に更新する。
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -278,7 +279,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-agent-acceptance
+          prefix-key: v2-agent-acceptance-ubuntu-24.04
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
@@ -293,7 +294,15 @@ jobs:
       - run: bun install --frozen-lockfile
         working-directory: apps/desktop
       - run: cargo build -p float-desktop -p float-runtime -p float-tools --bins
-      - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
+      - name: Verify headless editing on Debian 13 and Ubuntu 26.04 without GTK
+        run: scripts/verify-linux-headless.sh target/debug "$RUNNER_TEMP/no-gtk"
+      - name: Verify the desktop-only installation on the GTK host
+        run: |
+          mkdir "$RUNNER_TEMP/desktop-only"
+          cp target/debug/{floatctl,float-desktop} "$RUNNER_TEMP/desktop-only/"
+          python3 scripts/verify_installed_headless.py --headless-smoke --expect-runtime float-desktop \
+            --install-root "$RUNNER_TEMP/desktop-only" --output "$RUNNER_TEMP/desktop-smoke"
+      - run: scripts/agent_accept.sh --expect-headless --work "$RUNNER_TEMP/float-agent-accept" --keep
       - name: Verify floatctl HTTP fallback without Unix sockets
         run: |
           python3 scripts/deny_unix_sockets.py python3 - <<'PY'
@@ -345,6 +354,8 @@ jobs:
             ${{ runner.temp }}/float-agent-accept/analyze.json
             ${{ runner.temp }}/float-shared-production/shared-production-report.json
             ${{ runner.temp }}/float-ui-layout/*.png
+            ${{ runner.temp }}/no-gtk/
+            ${{ runner.temp }}/desktop-smoke/report.json
           retention-days: 7
 
   miri:
