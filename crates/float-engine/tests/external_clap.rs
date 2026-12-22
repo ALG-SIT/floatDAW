@@ -597,7 +597,7 @@ fn external_pending_graph_keeps_quiesce_receipt_on_param_edit() {
     for _ in 0..8 {
         process(&mut rt, 128);
     }
-    apply(&mut s, vec![insert(WET, 801, "builtin:float.eq", 0)]);
+    apply(&mut s, vec![insert(WET, 803, "builtin:float.eq", 0)]);
     let pending = s.activation_status();
     assert_ne!(
         pending.callback_active_generation,
@@ -638,7 +638,8 @@ fn external_vst3_peer_keeps_pcm_and_health_across_clap_edit() {
     let mut s = rig.service(existing("test.gain"), 128);
     apply(
         &mut s,
-        vec![insert(DRY, 801, "vst3:dev.floatdaw.sandbox-gain-test", 0)],
+        // Keep the trace IDs 801 and 802 exclusive to mixed_stage_order.
+        vec![insert(DRY, 804, "vst3:dev.floatdaw.sandbox-gain-test", 0)],
     );
     let mut rt = start(&mut s);
     for v in [-6., 5.] {
@@ -650,7 +651,7 @@ fn external_vst3_peer_keeps_pcm_and_health_across_clap_edit() {
         }
         let position = s.transport().position() as usize;
         let out = process(&mut rt, 128);
-        assert_eq!(health(&s, 801), PluginHealth::Available);
+        assert_eq!(health(&s, 804), PluginHealth::Available);
         let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
         assert_eq!(left, signal()[position - 128..position]);
         assert_eq!(read(&s), v);
