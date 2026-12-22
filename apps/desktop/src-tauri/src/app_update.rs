@@ -11,6 +11,7 @@ use tauri::{Manager, Runtime};
 /// Release feed of this product. Derived products must point to their own releases.
 const ENDPOINT: &str = "https://github.com/ALG-SIT/floatDAW/releases/latest/download/latest.json";
 /// Public half of the release signing key (`tauri signer generate`).
+#[cfg_attr(float_update_test_feed, allow(dead_code))]
 const PUBLIC_KEY: &str = include_str!("../updater.pub");
 const METADATA_LIMIT: usize = 256 * 1024;
 const PACKAGE_LIMIT: usize = 256 * 1024 * 1024;
