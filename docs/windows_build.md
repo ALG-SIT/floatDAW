@@ -115,7 +115,7 @@ scripts/local_platform_checks.sh --windows --dry-run   # 実行せず PowerShell
 ```powershell
 cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
 cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1
-cargo test -p float-desktop --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
+cargo test -p float-runtime --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
 cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1
 $env:STEINBERG_VST3_SDK_DIR = 'missing-vst3-sdk-for-degrade-test'
 cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact
