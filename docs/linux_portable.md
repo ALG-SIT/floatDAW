@@ -1,6 +1,11 @@
 # Float DAW Linux 展開版
 
-アプリのインストールは不要。OS の共有ライブラリは同梱しない。Debian 13 / Ubuntu 26.04 の amd64 では GTK 3、WebKitGTK 4.1、ALSA、D-Bus、libstdc++ が必要。Debian 13 でビルドした版には glibc 2.38 以上が必要。`--no-audio` でも起動時にこれらを読み込む。`ldd ./float-desktop` で不足を確認する。
+展開版（tar.gz）はインストール不要。OS の共有ライブラリは同梱しない。配布する版は Ubuntu 24.04 でビルドするので、glibc 2.39 以上の環境を前提にする（実際の下限は Release workflow の「Record glibc floor of shipped binaries」に実行ファイルごとに記録される）。Debian 13 と Ubuntu 26.04 では使い方に合わせて次を用意する。
+
+- **GTK なしで編集・書き出し**：展開先の `floatctl launch` は、`--no-audio` の有無によらず隣の `float-headless` を使う。`--no-audio` を付ければ音声機器も不要だが、ALSA と D-Bus の共有ライブラリは起動時に必要。最小環境では `apt-get install --no-install-recommends libasound2t64 libdbus-1-3 libstdc++6` を実行し、`ldd ./float-headless` で不足を確認する。GUI に依存する外部プラグインの動作は別途確認が必要。
+- **GUI**：`float-desktop` には上記に加え GTK 3 と WebKitGTK 4.1 が必要。`ldd ./float-desktop` で確認する。deb は GUI 用のパッケージなので、ヘッドレス操作だけに使う場合も GTK の依存関係をインストールする。GTK を導入できない環境では展開版を使う。
+
+展開版には `floatctl`、`float-headless`、`float-desktop`、`float-plugin-host`、`float-vst3-scanner`、`float-mp3-encoder` と `factory/`、`third-party/`、ライセンス等が入る。`float-headless` のない旧い展開版では `float-desktop --headless` を使うため、ヘッドレスでも GTK が必要。
 
 配布元を確認し、同じディレクトリで `sha256sum -c <アーカイブ名>.sha256` を実行してから、実行可能な場所に `tar -xzf <アーカイブ名>` で展開する。展開先のファイルは別々に移動しない。コマンドの一覧と操作の手順は `floatctl guide` でも読める。
 
@@ -16,7 +21,7 @@ Linux では共有メモリの固定上限が 8 MiB でも 0 でも、設定を�
 
 ```sh
 export STEINBERG_VST3_SDK_DIR="$PWD/external/vst3sdk"
-cargo build --locked --bin float-desktop --bin floatctl --bin float-vst3-scanner --bin float-plugin-host
+cargo build --locked --bin float-desktop --bin float-headless --bin floatctl --bin float-vst3-scanner --bin float-plugin-host
 bash scripts/verify-linux-vst3.sh "${CARGO_TARGET_DIR:-target}/debug"
 ```
 
@@ -29,7 +34,10 @@ bash scripts/verify-linux-vst3.sh "${CARGO_TARGET_DIR:-target}/debug"
 CTL="$PWD/floatctl"
 P="$HOME/example.floatproj"
 "$CTL" guide
-"$CTL" launch --project "$P" --new-project --no-audio --http-port 0
+"$CTL" launch --project "$P" --new-project --no-audio --http-port 0 >/dev/null
+# 発見情報のうち PID だけを使い、起動した実行ファイルを確認する（Python 3）。
+pid=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' "$P/.floatdaw/automation.json")
+readlink "/proc/$pid/exe"  # 展開先の float-headless
 "$CTL" --project "$P" state
 ```
 
@@ -81,11 +89,21 @@ deb と展開版のチェックサム、`sha256sum -c` による検証、受け�
 bash scripts/release-linux.sh "$DEB" "$OUT"
 ```
 
+出荷する tar.gz を空のディレクトリに展開し、補助プログラムや音源を含むディレクトリ全体を読み取り専用で Docker に渡す。`--portable` なしは開発用の 2 本だけの検証になる。
+
+```sh
+PORTABLE=$(mktemp -d)
+tar -xzf "$ARCHIVE" -C "$PORTABLE" --strip-components=1
+scripts/verify-linux-headless.sh --portable "$PORTABLE" "$REPORT_DIR" debian:13-slim ubuntu:26.04
+```
+
+各環境の `cache.txt`、`ldd.txt`、`sha256.txt` と `report.json` で、GUI ライブラリの不在、実行ファイル、再起動前後の編集結果と WAV を確認する。
+
 GitHub では `.github/workflows/release.yml` の `linux-portable` job が同じ手順を `v*` タグのpushか手動実行で行う。deb をビルドし、展開版とチェックサムを作り、受け入れ試験を通した成果物をworkflow artifactへ置く。`publish` 入力またはタグでのみ draft release へアップロードし、公開はこの自動化の範囲外で個別に判断する。
 
 ### 音声・ミキサー検証（画面・音声機器不要）
 
-導入済みの展開版または `.deb`（`/usr/bin`）に対し、画面（`DISPLAY` / `WAYLAND_DISPLAY`）と音声機器なしで音声レンダリング・ミキサー・WAV 書き出しを検証するには、Python 標準ライブラリと導入済み `floatctl` のみを使う `scripts/verify_linux_audio.py` を実行する。`export_audio` の `"wait": true` を用いて、`fidelity=full` と `degraded=false`、反復一致（`render_preview` と 48 kHz WAV）、-6 dB ゲイン比、左右パン、ミュート、solo、Undo 復元（音声と `query_state` の状態・revision）、44.1 / 48 / 96 kHz WAV の実フレーム数・非有限値・peak/RMS を判定し、JSON 結果を出力する。`--output` には未使用のディレクトリパスを渡し（既存ディレクトリは拒否する）、`report.json` のみを書き出す。`--report` でレポートのパスを個別に指定でき、`--bits-per-sample`（16/24/32、既定 24）で WAV のビット深度を変える。プロジェクトや `automation.json` を含む作業領域は一時ディレクトリに隔離し、`TMPDIR` と `FLOAT_WORK_DIR` もその配下へ向けるため、`floatctl` のログなどが共有の `/tmp` に残らない。異常時・タイムアウト・中断時も `cancel_export`・`shutdown` と作業領域の後始末を行う（異常時は非 0 で終了）。`launch` がタイムアウトして `automation.json` ができる前に `float-desktop` が残った場合は、実行ユーザー自身の、この検証プロジェクトのパスを引数に持つ `float-desktop` だけを終了する（他のプロセスには触れない）。
+導入済みの展開版または `.deb`（`/usr/bin`）に対し、画面（`DISPLAY` / `WAYLAND_DISPLAY`）と音声機器なしで音声レンダリング・ミキサー・WAV 書き出しを検証するには、Python 標準ライブラリと導入済み `floatctl` のみを使う `scripts/verify_linux_audio.py` を実行する。`export_audio` の `"wait": true` を用いて、`fidelity=full` と `degraded=false`、反復一致（`render_preview` と 48 kHz WAV）、-6 dB ゲイン比、左右パン、ミュート、solo、Undo 復元（音声と `query_state` の状態・revision）、44.1 / 48 / 96 kHz WAV の実フレーム数・非有限値・peak/RMS を判定し、JSON 結果を出力する。`--output` には未使用のディレクトリパスを渡し（既存ディレクトリは拒否する）、`report.json` のみを書き出す。`--report` でレポートのパスを個別に指定でき、`--bits-per-sample`（16/24/32、既定 24）で WAV のビット深度を変える。プロジェクトや `automation.json` を含む作業領域は一時ディレクトリに隔離し、`TMPDIR` と `FLOAT_WORK_DIR` もその配下へ向けるため、`floatctl` のログなどが共有の `/tmp` に残らない。異常時・タイムアウト・中断時も `cancel_export`・`shutdown` と作業領域の後始末を行う（異常時は非 0 で終了）。`launch` がタイムアウトして `automation.json` ができる前に `float-headless` または `float-desktop` が残った場合は、実行ユーザー自身の、この検証プロジェクトのパスを引数に持つこれらのランタイムだけを終了する（他のプロセスには触れない）。
 
 時間の指定は次のとおり。
 

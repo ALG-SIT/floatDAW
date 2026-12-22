@@ -18,6 +18,10 @@ for file in LICENSE NOTICE README.md factory/demos/kaleido/demo.json third-party
     exit 1
   }
 done
+[[ -x "$app/float-headless" ]] || {
+  echo 'missing or non-executable float-headless' >&2
+  exit 1
+}
 unset DISPLAY WAYLAND_DISPLAY
 "$app/floatctl" guide >/dev/null
-python3 "$scripts/verify_installed_headless.py" --install-root "$app" --output "${2:?expected new absolute report directory}"
+python3 "$scripts/verify_installed_headless.py" --install-root "$app" --expect-runtime float-headless --output "${2:?expected new absolute report directory}"

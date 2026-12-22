@@ -363,8 +363,8 @@ def inspect_wav(
     return info
 
 
-def _is_expected_float_desktop(pid: int, project: Path) -> bool:
-    """Verify via /proc/<pid>/cmdline that pid is our float-desktop process for this project."""
+def _is_expected_runtime(pid: int, project: Path) -> bool:
+    """Verify via /proc/<pid>/cmdline that pid is our runtime process for this project."""
     if pid <= 0:
         return False
     cmdline_path = Path(f"/proc/{pid}/cmdline")
@@ -378,24 +378,24 @@ def _is_expected_float_desktop(pid: int, project: Path) -> bool:
     if not args:
         return False
     exe_name = Path(args[0]).name
-    if exe_name != "float-desktop":
+    if exe_name not in ("float-desktop", "float-headless"):
         return False
     return str(project) in args
 
 
 def _wait_pid_exit(pid: int, project: Path, timeout_seconds: float) -> bool:
-    """Wait until pid exits or is no longer our float-desktop process. Returns True if gone."""
+    """Wait until pid exits or is no longer our runtime process. Returns True if gone."""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        if not _is_expected_float_desktop(pid, project):
+        if not _is_expected_runtime(pid, project):
             return True
         time.sleep(0.05)
-    return not _is_expected_float_desktop(pid, project)
+    return not _is_expected_runtime(pid, project)
 
 
 def _terminate_pid(pid: int, project: Path, grace_seconds: float = 5.0) -> None:
-    """Safely terminate our float-desktop process after verifying /proc/<pid>/cmdline."""
-    if not _is_expected_float_desktop(pid, project):
+    """Safely terminate our runtime process after verifying /proc/<pid>/cmdline."""
+    if not _is_expected_runtime(pid, project):
         return
     try:
         os.kill(pid, signal.SIGTERM)
@@ -403,7 +403,7 @@ def _terminate_pid(pid: int, project: Path, grace_seconds: float = 5.0) -> None:
         return
     if _wait_pid_exit(pid, project, grace_seconds):
         return
-    if not _is_expected_float_desktop(pid, project):
+    if not _is_expected_runtime(pid, project):
         return
     try:
         os.kill(pid, signal.SIGKILL)
@@ -412,10 +412,10 @@ def _terminate_pid(pid: int, project: Path, grace_seconds: float = 5.0) -> None:
     _wait_pid_exit(pid, project, 5.0)
 
 
-def _find_project_float_desktops(project: Path) -> list[int]:
-    """Return pids of float-desktop processes owned by us that were opened on project.
+def _find_project_runtimes(project: Path) -> list[int]:
+    """Return pids of runtime processes owned by us that were opened on project.
 
-    Matches only processes with our uid whose argv[0] is float-desktop and whose
+    Matches only processes with our uid whose argv[0] names a Float runtime and whose
     argv contains the exact (unique, mkdtemp-based) project path, so unrelated
     processes are never selected.
     """
@@ -437,7 +437,7 @@ def _find_project_float_desktops(project: Path) -> list[int]:
                 continue
         except OSError:
             continue
-        if _is_expected_float_desktop(pid, project):
+        if _is_expected_runtime(pid, project):
             pids.append(pid)
     return pids
 
@@ -808,16 +808,16 @@ def run_verification(args: argparse.Namespace) -> tuple[dict, int]:
                     candidate_pid = -1
                 active_pid = (
                     candidate_pid
-                    if _is_expected_float_desktop(candidate_pid, project)
+                    if _is_expected_runtime(candidate_pid, project)
                     else None
                 )
             else:
                 active_pid = None
             raise
         candidate_pid = int(discovery["pid"])
-        if not _is_expected_float_desktop(candidate_pid, project):
+        if not _is_expected_runtime(candidate_pid, project):
             raise RuntimeError(
-                f"launched pid {candidate_pid} is not float-desktop for {project}"
+                f"launched pid {candidate_pid} is not a Float runtime for {project}"
             )
         active_pid = candidate_pid
         return active_pid
@@ -841,14 +841,14 @@ def run_verification(args: argparse.Namespace) -> tuple[dict, int]:
                     )
             except (RuntimeError, TimeoutError, OSError, ValueError, TypeError) as exc:
                 shutdown_err = exc
-        elif _is_expected_float_desktop(pid, project):
+        elif _is_expected_runtime(pid, project):
             shutdown_err = RuntimeError(
-                "automation.json missing while float-desktop is still running"
+                "automation.json missing while runtime is still running"
             )
 
         if shutdown_err is None and not _wait_pid_exit(pid, project, 10.0):
             shutdown_err = RuntimeError(
-                f"float-desktop (pid {pid}) did not exit after shutdown"
+                f"runtime (pid {pid}) did not exit after shutdown"
             )
 
         if shutdown_err is not None:
@@ -1307,9 +1307,9 @@ def run_verification(args: argparse.Namespace) -> tuple[dict, int]:
                         exit_code = 1
             if project is not None:
                 # A launch that timed out before automation.json appeared leaves a
-                # detached float-desktop that active_pid never tracked. Reap only our
-                # own float-desktop processes opened on this unique project path.
-                orphans = _find_project_float_desktops(project)
+                # detached runtime that active_pid never tracked. Reap only our
+                # own runtime processes opened on this unique project path.
+                orphans = _find_project_runtimes(project)
                 for orphan_pid in orphans:
                     _terminate_pid(orphan_pid, project)
                 if orphans:

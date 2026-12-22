@@ -17,9 +17,12 @@ trap 'rm -rf "$work"' EXIT
 dpkg-deb -x "$deb" "$work/pkg"
 app="$work/$name"
 mkdir "$app"
-for bin in float-desktop floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
+for bin in float-desktop float-headless floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
   src="$work/pkg/usr/bin/$bin"
-  test -x "$src"
+  [[ -x $src ]] || {
+    echo "missing or non-executable in deb: usr/bin/$bin" >&2
+    exit 1
+  }
   mv "$src" "$app/"
 done
 mv "$work/pkg/usr/lib/Float DAW/"{factory,third-party} "$app/"

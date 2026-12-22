@@ -258,10 +258,26 @@ def parse_args(argv=None):
     parser.add_argument('--headless-smoke', action='store_true', help='test editing and WAV with only the CLI and runtime')
     parser.add_argument('--expect-runtime', choices=('float-headless', 'float-desktop'))
     args = parser.parse_args(argv)
-    if args.expect_runtime and not args.headless_smoke:
-        parser.error('--expect-runtime requires --headless-smoke')
-    args.expect_runtime = args.expect_runtime or 'float-headless'
+    if not args.headless_smoke and args.expect_runtime == 'float-desktop':
+        parser.error('explicit float-desktop is only supported with --headless-smoke')
+    if args.headless_smoke and not args.expect_runtime:
+        args.expect_runtime = 'float-headless'
     return args
+
+
+def expected_runtime(args, binaries):
+    if args.expect_runtime:
+        return args.expect_runtime
+    if sys.platform == 'linux' and (binaries / 'float-headless').is_file():
+        return 'float-headless'
+    return 'float-desktop'
+
+
+def package_binaries(args, binaries):
+    names = ['floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner', 'float-mp3-encoder']
+    if expected_runtime(args, binaries) == 'float-headless':
+        names.append('float-headless')
+    return names
 
 
 def main():
@@ -273,7 +289,7 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     project = out / ('p' if args.headless_smoke else 'installed-verification.floatproj')
-    expected = binaries / (args.expect_runtime + suffix)
+    expected = binaries / (expected_runtime(args, binaries) + suffix)
     isolated_path = out / 'empty-system-path'
     isolated_path.mkdir()
     env = dict(os.environ)
@@ -384,7 +400,7 @@ def main():
             close_events()
             reader.join(timeout=1)
 
-    def launch(new=False):
+    def start(new):
         nonlocal active_pid
         arguments = ['launch', '--project', str(project), '--no-audio', '--http-port', '0']
         if new:
@@ -401,6 +417,22 @@ def main():
         active_pid = discovery['pid']
         # Only the pid is retained; discovery includes a bearer credential.
         return active_pid
+
+    def launch(new=False, *, retry=False):
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                pid = start(new)
+                break
+            except RuntimeError:
+                if not retry or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        # A wrong child is not a transient session-lock error. Check every launch,
+        # including the four decoder projects and both demo launches.
+        executable = verify_runtime(pid, expected)
+        report.setdefault('launches', []).append({'pid': pid, 'executable': executable})
+        return pid
 
     def shutdown():
         nonlocal active_pid
@@ -426,8 +458,9 @@ def main():
         return rendered
 
     def check_package():
+        names = package_binaries(args, binaries)
         report['installed_binary_presence'] = {name: (binaries / (name + suffix)).is_file()
-                                               for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner', 'float-mp3-encoder')}
+                                               for name in names}
         missing = [name for name, present in report['installed_binary_presence'].items() if not present]
         if missing:
             raise RuntimeError('installed binaries missing: ' + ', '.join(missing))
@@ -440,7 +473,7 @@ def main():
                 raise RuntimeError(f'installed ALAC encoder license is missing: {name}')
         report['alac_license_dir'] = str(alac_licenses)
         report['binary_sha256'] = {name: hashlib.sha256((binaries / (name + suffix)).read_bytes()).hexdigest()
-                                   for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner', 'float-mp3-encoder')}
+                                   for name in names}
         guide = invoke(['guide'])
         if 'get_command_schema' not in guide:
             raise RuntimeError('installed CLI has no bundled production guide')
@@ -568,8 +601,8 @@ def main():
         if not args.headless_smoke:
             check_package()
         report['first_pid'] = launch(True)
+        report['first_runtime'] = report['launches'][-1]['executable']
         if args.headless_smoke:
-            report['first_runtime'] = verify_runtime(active_pid, expected)
             initial = call('state')
             report.update(initial_revision=initial['revision'], initial_tracks=len(initial['tracks']))
         else:
@@ -583,19 +616,12 @@ def main():
         if saved['has_unsaved_changes'] or saved['plugin_state_capture_incomplete']:
             raise RuntimeError('installed project/plugin state was not fully saved')
         shutdown()
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                report['second_pid'] = launch()
-                break
-            except RuntimeError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
-        if args.headless_smoke:
-            report['second_runtime'] = verify_runtime(active_pid, expected)
+        report['second_pid'] = launch(retry=True)
+        report['second_runtime'] = report['launches'][-1]['executable']
         restored = call('state')
         report['revision'] = restored['revision']
+        report.update(saved_revision=saved['revision'], saved_tracks=len(saved['tracks']),
+                      tracks=len(restored['tracks']))
         if not any(t['track_id'] == track and any(e['id'] == instance for e in t['effects']) for t in restored['tracks']):
             raise RuntimeError('installed saved track/plugin did not survive restart')
         report['after'] = preview()
@@ -606,8 +632,6 @@ def main():
         if args.headless_smoke:
             if identity(saved) != identity(restored):
                 raise RuntimeError('track or effect IDs changed after restart')
-            report.update(saved_revision=saved['revision'], saved_tracks=len(saved['tracks']),
-                          tracks=len(restored['tracks']))
             output = out / 'acceptance.wav'
             call('export_audio', {'wait': True, 'config': {
                 'output_path': str(output), 'target_hz': report['sample_rate'], 'bits_per_sample': 24,
