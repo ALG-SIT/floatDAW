@@ -13,6 +13,12 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("atomic replacement path has no parent"))?;
+    // A bare file name has an empty parent, which means the working directory.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     std::fs::File::open(parent)?.sync_all()
 }
 
@@ -94,5 +100,15 @@ mod windows_tests {
         let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
         assert_ne!(flags & MOVEFILE_REPLACE_EXISTING, 0);
         assert_ne!(flags & MOVEFILE_WRITE_THROUGH, 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn syncs_the_working_directory_for_a_bare_file_name() {
+        sync_parent(Path::new("song.floatproj")).unwrap();
     }
 }
