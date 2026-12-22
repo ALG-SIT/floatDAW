@@ -153,18 +153,16 @@ jobs:
         run: |
           set -euo pipefail
           cd target/release/bundle
-          gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --draft --title "$TAG" --notes "Automated build from ${{ github.sha }}."
           # インストーラー名は productName 由来で空白を含む（"Float DAW_0.1.0_x64-setup.exe"）。
-          uploaded=0
+          files=()
           while IFS= read -r file; do
-            gh release upload "$TAG" --clobber "$file"
-            uploaded=$((uploaded + 1))
+            files+=("$file")
           done < <(find . -type f \( -name '*.exe' -o -name '*.msi' -o -name 'float-daw-lame-source.tar.gz' \))
-          if [ "$uploaded" -eq 0 ]; then
+          if [ "${#files[@]}" -eq 0 ]; then
             echo "no installer produced" >&2
             exit 1
           fi
+          bash "$GITHUB_WORKSPACE/scripts/upload-release-assets.sh" "${files[@]}"
 
   linux-portable:
     # deb をビルドし、展開版とチェックサムの生成、展開後の受け入れ試験までを
@@ -315,14 +313,12 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/linux-release"
-          gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --draft --title "$TAG" --notes "Automated build from ${{ github.sha }}."
-          uploaded=0
+          files=()
           while IFS= read -r file; do
-            gh release upload "$TAG" --clobber "$file"
-            uploaded=$((uploaded + 1))
+            files+=("$file")
           done < <(find . -type f \( -name '*.deb' -o -name '*.tar.gz' -o -name '*.sha256' \))
-          if [ "$uploaded" -eq 0 ]; then
+          if [ "${#files[@]}" -eq 0 ]; then
             echo "no linux artifact produced" >&2
             exit 1
           fi
+          bash "$GITHUB_WORKSPACE/scripts/upload-release-assets.sh" "${files[@]}"

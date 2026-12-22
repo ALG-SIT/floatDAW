@@ -22,6 +22,7 @@ export const physicalJa = {
   "appUpdate.downloadFailed": "ダウンロードに失敗しました。もう一度お試しください。",
   "appUpdate.signatureFailed": "更新の署名または署名済みバージョンを確認できませんでした。",
   "appUpdate.projectBusy": "録音・書き出し・プロジェクトの切り替えを終えてから再試行してください。",
+  "appUpdate.otherInstances": "ほかに開いている Float DAW をすべて閉じてから再試行してください。",
   "appUpdate.saveFailed": "プロジェクトを完全に保存できなかったため、更新しませんでした。",
   "appUpdate.installFailed": "アプリを置き換えられませんでした。現在のインストールは変更されていません。",
   "physical.parameter.model": "モデル",

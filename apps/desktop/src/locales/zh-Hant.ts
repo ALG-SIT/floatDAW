@@ -22,6 +22,7 @@ export const zhHant: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "無法下載更新，請再試一次。",
   "appUpdate.signatureFailed": "無法驗證更新簽章或已簽署的版本。",
   "appUpdate.projectBusy": "請完成錄音、匯出或專案切換後再試一次。",
+  "appUpdate.otherInstances": "請關閉所有其他 Float DAW 視窗後再試一次。",
   "appUpdate.saveFailed": "無法完整儲存專案，未更新應用程式。",
   "appUpdate.installFailed": "無法取代應用程式，目前的安裝未變更。",
   "chatgptPlan.continue": "使用 ChatGPT 繼續",

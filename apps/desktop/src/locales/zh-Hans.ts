@@ -22,6 +22,7 @@ export const zhHans: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "无法下载更新，请重试。",
   "appUpdate.signatureFailed": "无法验证更新签名或已签名的版本。",
   "appUpdate.projectBusy": "请完成录音、导出或项目切换后重试。",
+  "appUpdate.otherInstances": "请关闭所有其他 Float DAW 窗口后重试。",
   "appUpdate.saveFailed": "无法完整保存项目，应用未更新。",
   "appUpdate.installFailed": "无法替换应用，当前安装未更改。",
   "chatgptPlan.continue": "使用 ChatGPT 继续",

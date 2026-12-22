@@ -56,7 +56,7 @@ export function AppUpdateSettings({ disabled, onClose }: { disabled?: boolean; o
         try { setStatus(await invoke<UpdateStatus>("app_update_status")); }
         catch { setStatus(undefined); }
       }
-      setError(failure === "signature_failed" || failure === "project_busy" || failure === "save_failed"
+      setError(failure === "signature_failed" || failure === "project_busy" || failure === "other_instances" || failure === "save_failed"
         ? failure : next);
     }
     invoked.current = false;
@@ -71,6 +71,7 @@ export function AppUpdateSettings({ disabled, onClose }: { disabled?: boolean; o
     : checked && !error ? t("appUpdate.current") : t("appUpdate.checkTitle");
   const errorMessage = error === "signature_failed" ? t("appUpdate.signatureFailed")
     : error === "project_busy" ? t("appUpdate.projectBusy")
+    : error === "other_instances" ? t("appUpdate.otherInstances")
     : error === "save_failed" ? t("appUpdate.saveFailed")
     : error === "check" ? t("appUpdate.checkFailed")
     : error === "download" ? t("appUpdate.downloadFailed")

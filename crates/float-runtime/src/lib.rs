@@ -35,6 +35,8 @@ pub mod factory_instruments;
 pub mod factory_kit;
 /// Headless (no window, no Tauri) entry point.
 pub mod headless;
+/// Running-process registration that protects other processes from an app update.
+pub mod instances;
 /// Launch argument parsing.
 pub mod launch;
 pub mod loop_search;

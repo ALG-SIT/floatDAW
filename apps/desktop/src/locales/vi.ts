@@ -22,6 +22,7 @@ export const vi: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "Không thể tải bản cập nhật. Hãy thử lại.",
   "appUpdate.signatureFailed": "Không thể xác minh chữ ký hoặc phiên bản đã ký.",
   "appUpdate.projectBusy": "Hãy hoàn tất việc ghi âm, xuất tệp hoặc chuyển dự án rồi thử lại.",
+  "appUpdate.otherInstances": "Hãy đóng tất cả cửa sổ Float DAW khác rồi thử lại.",
   "appUpdate.saveFailed": "Không thể lưu toàn bộ dự án. Ứng dụng chưa được cập nhật.",
   "appUpdate.installFailed": "Không thể thay thế ứng dụng. Bản cài đặt hiện tại không thay đổi.",
   "chatgptPlan.continue": "Tiếp tục với ChatGPT",

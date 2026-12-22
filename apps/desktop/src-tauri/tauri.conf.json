@@ -91,6 +91,7 @@
         "languages": ["English", "Japanese"],
         "displayLanguageSelector": true,
         "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/installer-hooks.nsh",
         "startMenuFolder": "Float DAW"
       }
     }

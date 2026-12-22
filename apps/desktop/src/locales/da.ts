@@ -22,6 +22,7 @@ export const da: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "Kunne ikke downloade opdateringen. Prøv igen.",
   "appUpdate.signatureFailed": "Opdateringens signatur eller den signerede version kunne ikke verificeres.",
   "appUpdate.projectBusy": "Afslut optagelse, eksport eller projektskift, og prøv igen.",
+  "appUpdate.otherInstances": "Luk alle andre Float DAW-vinduer, og prøv igen.",
   "appUpdate.saveFailed": "Projektet kunne ikke gemmes helt. Appen blev ikke opdateret.",
   "appUpdate.installFailed": "Appen kunne ikke erstattes. Installationen er uændret.",
   "chatgptPlan.continue": "Fortsæt med ChatGPT",

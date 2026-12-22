@@ -39,7 +39,17 @@ impl Drop for ChildGate {
 
 impl ChildGate {
     pub(crate) fn from_env() -> Option<Self> {
-        std::env::var_os(HANDOFF_ENV).map(|path| Self::new(PathBuf::from(path)))
+        let dir = PathBuf::from(std::env::var_os(HANDOFF_ENV)?);
+        Self::pending(dir)
+    }
+
+    /// The directory is removed once the handoff is over. An app restart (in-app update)
+    /// inherits the variable of a finished handoff, which must not gate the new process.
+    fn pending(dir: PathBuf) -> Option<Self> {
+        match fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            _ => Some(Self::new(dir)),
+        }
     }
 
     pub(crate) fn new(dir: PathBuf) -> Self {
@@ -256,6 +266,16 @@ mod tests {
         assert_eq!(fs::read(dir.join(COMMITTED)).unwrap(), b"unrelated");
         fs::remove_file(dir.join(COMMITTED)).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_after_a_finished_handoff_is_a_normal_launch() {
+        let dir = create_directory().unwrap();
+        let mut gate = ChildGate::pending(dir.0.clone()).unwrap();
+        assert!(!gate.selection_allowed().unwrap());
+        commit(&dir.0).unwrap();
+        assert!(gate.selection_allowed().unwrap());
+        assert!(ChildGate::pending(dir.0.clone()).is_none());
     }
 
     #[test]
