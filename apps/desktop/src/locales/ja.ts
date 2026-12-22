@@ -378,6 +378,8 @@ export const ja: Record<MessageKey, string> = {
   "settings.projectSampleRate": "プロジェクトのサンプルレート",
   "settings.bufferSize": "バッファサイズ",
   "settings.defaultInput": "デフォルト録音入力",
+  "settings.inputPeriod": "入力周期（フレーム）",
+  "settings.inputPeriodHelp": "Linux のみ。設定の保存後、次の録音から適用されます。大きくすると遅延は増えますが、入力の欠落を減らせる場合があります。",
   "settings.metronomeVolume": "メトロノーム音量の既定値",
   "settings.requested": "要求値",
   "settings.actual": "実効値: {sampleRate} Hz / {bufferSize} フレーム",

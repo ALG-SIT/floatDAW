@@ -150,6 +150,41 @@ describe("SettingsModal", () => {
     localStorage.clear();
   });
 
+  it("selects a Linux input period independently of output and explains when it applies", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const onChangeAudio = vi.fn();
+    try {
+      const renderAudio = async (current: AppSettings) => act(async () => root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal settings={current} outputDevices={outputDevices} inputDevices={inputDevices}
+            initialTab="audio" onChangeLanguage={() => undefined} onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined} onChangeAudio={onChangeAudio} onApplyAudio={() => undefined}
+            onChangeAi={async () => true} onClose={() => undefined} />
+        </I18nProvider>,
+      ));
+      await renderAudio(settings);
+      const select = container.querySelector<HTMLSelectElement>("#settings-input-period")!;
+      expect(select).not.toBeNull();
+      expect(select.value).toBe("256");
+      expect(Array.from(select.options, option => option.value)).toEqual(["256", "512", "1024"]);
+      expect(container.textContent).toContain("next recording");
+      await act(async () => {
+        select.value = "512";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onChangeAudio).toHaveBeenLastCalledWith({ ...settings.audio, input_period_frames: 512 });
+      await renderAudio({ ...settings, audio: { ...settings.audio, input_period_frames: 1024 } });
+      expect(select.value).toBe("1024");
+      for (const other of ["MacIntel", "Win32"]) {
+        platform.mockReturnValue(other);
+        await renderAudio(settings);
+        expect(container.querySelector("#settings-input-period")).toBeNull();
+      }
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("renders English labels with en language", () => {
     const html = renderServerString("en");
     expect(html).toContain("Settings");

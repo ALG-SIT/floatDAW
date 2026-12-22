@@ -370,6 +370,8 @@ export const en = {
   "settings.projectSampleRate": "Project sample rate",
   "settings.bufferSize": "Buffer Size",
   "settings.defaultInput": "Default Recording Input",
+  "settings.inputPeriod": "Recording Input Period (frames)",
+  "settings.inputPeriodHelp": "Linux only. Applies from the next recording after saving. Larger values increase latency but may reduce input dropouts.",
   "settings.metronomeVolume": "Default Metronome Volume",
   "settings.requested": "Requested",
   "settings.actual": "Actual: {sampleRate} Hz / {bufferSize} frames",

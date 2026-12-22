@@ -1280,33 +1280,16 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "set_app_settings" => {
             let settings: crate::settings::AppSettings = param(params, "settings")?;
             let apply_audio: bool = param_opt(params, "apply_audio")?.unwrap_or(false);
-            crate::settings::validate_audio_settings(&settings.audio)?;
-            if apply_audio {
-                if let Some(audio_host) = ctx
-                    .runtime
-                    .audio
-                    .lock()
-                    .map_err(|_| RpcError::new("audio host lock poisoned"))?
-                    .as_ref()
-                {
-                    audio_host.reconfigure(
-                        settings.audio.output_device.clone(),
-                        settings.audio.master_output,
-                        settings.audio.sample_rate_for_project(
-                            ctx.runtime
-                                .service()
-                                .snapshot()?
-                                .project()
-                                .meta()
-                                .sample_rate(),
-                        ),
-                        settings.audio.buffer_size.unwrap_or(256),
-                    )?;
-                }
-                let metronome_enabled = ctx.runtime.service().transport().is_metronome_enabled();
-                facade.set_metronome(metronome_enabled, settings.audio.metronome_volume)?;
-            }
-            crate::settings::update_panel_settings(&ctx.settings_path(), &settings)?;
+            crate::settings::update_panel_settings_with_audio(
+                &ctx.settings_path(),
+                &settings,
+                |input_period_changed| {
+                    if apply_audio {
+                        ctx.runtime.apply_audio_settings(&settings.audio, input_period_changed)?;
+                    }
+                    Ok(())
+                },
+            )?;
             ok(Value::Null)
         }
         "list_loop_library" => {
