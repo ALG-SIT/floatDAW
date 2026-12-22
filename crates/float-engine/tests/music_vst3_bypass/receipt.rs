@@ -146,6 +146,7 @@ fn buffer_growth() {
 
 #[test]
 fn crashed_child_does_not_block_another_track() {
+    let _serial = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let gate = SandboxQuiescenceTestGate::new().unwrap();
     SandboxGainChain::set_quiescence_test_gate_path_for_test(Some(gate.path()));
     let (mut s, mut rt) = playing("vst3:dev.floatdaw.sandbox-quiescence-test");

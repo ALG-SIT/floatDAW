@@ -4270,7 +4270,8 @@ impl EngineService {
             }
         }
         // Publishing an identical graph would tie a pure control edit to adoption:
-        // an immediate seek/stop freezes that adoption on a different transport.
+        // the callback waits for every shared helper, and an immediate seek/stop
+        // makes that adoption drop the staged audio.
         // Keep the candidate for validation and admission, not publication.
         let retained_clap_only = !force_rebuild
             && capture.is_none()

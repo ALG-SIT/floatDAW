@@ -1,4 +1,8 @@
 //! Actual worker-watermark activation regression.
+//!
+//! These tests publish with the raw `PlaybackRuntime::publish` / `try_publish`, whose
+//! caller must recreate the shared helpers after a transport change. The Service
+//! uses a publication that admits the change once every helper is idle.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -453,6 +457,8 @@ fn activation_waits_for_a_child_holding_the_shared_audio_request() {
     runtime.shutdown().unwrap();
 }
 
+/// Raw `try_publish` contract. A Service publication adopts here instead:
+/// see `music_vst3_bypass/transport_change.rs`.
 #[test]
 fn seek_before_first_callback_requires_shared_sandbox_recreation() {
     let _serial = SANDBOX_TEST_LOCK
@@ -487,6 +493,8 @@ fn seek_before_first_callback_requires_shared_sandbox_recreation() {
     runtime.shutdown().unwrap();
 }
 
+/// Raw `try_publish` contract. A Service publication adopts here instead:
+/// see `music_vst3_bypass/transport_change.rs`.
 #[test]
 fn loop_change_before_first_callback_requires_shared_sandbox_recreation() {
     let _serial = SANDBOX_TEST_LOCK
@@ -618,6 +626,8 @@ fn staggered_shared_helpers_activate_once_after_both_frozen_sequences_complete()
     runtime.shutdown().unwrap();
 }
 
+/// Raw `try_publish` contract. A Service publication adopts here instead:
+/// see `music_vst3_bypass/transport_change.rs`.
 #[test]
 fn activation_defers_after_seek_while_child_is_frozen() {
     let _serial = SANDBOX_TEST_LOCK
@@ -768,6 +778,8 @@ fn activation_rejects_completed_stale_stream_receipt_and_accepts_recreated_helpe
     runtime.shutdown().unwrap();
 }
 
+/// Raw `try_publish` contract. A Service publication adopts here instead:
+/// see `music_vst3_bypass/transport_change.rs`.
 #[test]
 fn activation_defers_after_loop_change_while_child_is_frozen() {
     let _serial = SANDBOX_TEST_LOCK
@@ -856,6 +868,8 @@ mod struct_scope_release {
     }
 }
 
+/// Raw `try_publish` contract. A Service publication adopts here instead:
+/// see `music_vst3_bypass/transport_change.rs`.
 #[test]
 fn completed_child_state_before_first_candidate_observation_rejects_seek_and_loop() {
     let _serial = SANDBOX_TEST_LOCK
@@ -947,6 +961,8 @@ fn completed_child_state_before_first_candidate_observation_rejects_seek_and_loo
     }
 }
 
+/// Raw `try_publish` contract. A Service publication adopts here instead:
+/// see `music_vst3_bypass/transport_change.rs`.
 #[test]
 fn post_render_transport_seek_invalidates_stopped_and_playing_retained_state() {
     let _serial = SANDBOX_TEST_LOCK

@@ -2,10 +2,12 @@
 //!
 //! The test thread is the only callback driver, so call order alone fixes the
 //! interleaving. `FLOAT_TEST_TRANSPORT_PLUGIN` runs the same assertions with
-//! another zero-latency gain-1 plug-in (AU protocol child, installed VST3).
+//! another zero-latency gain-1 plug-in (AU protocol child, installed VST3),
+//! except where a test names a stricter requirement.
 use super::*;
 use float_core::SetLoopRegion;
-use float_engine::RtProcessor;
+use float_engine::{ActivationDeferredReason, RtProcessor};
+use float_plugin_sandbox::{SandboxGainChain, SandboxQuiescenceTestGate};
 
 const FRAMES: usize = BLOCK as usize;
 /// Source samples before the split are positive, later ones negative.
@@ -75,7 +77,11 @@ fn callback_frames(rt: &mut RtProcessor, frames: usize) -> Vec<f32> {
 }
 
 fn stopped() -> (EngineService, RtProcessor) {
-    let mut service = service((0..65_536).map(sample).collect());
+    stopped_with((0..65_536).map(sample).collect())
+}
+
+fn stopped_with(source: Vec<f32>) -> (EngineService, RtProcessor) {
+    let mut service = service(source);
     service.set_plugin_block_frames(FRAMES).unwrap();
     apply(&mut service, vec![insert(WET, FIXTURE_INSTANCE, &plugin())]);
     let rt = service.take_rt_processor().unwrap();
@@ -144,6 +150,158 @@ fn assert_adopted(
 /// `true` when any sample came from before the split.
 fn plays_old_position(rendered: &[f32]) -> bool {
     rendered.iter().any(|x| *x > 1e-6)
+}
+
+/// The first graph with a transport change still waits for a busy child.
+///
+/// `reinstantiate_plugin` publishes without waiting for the other children, so
+/// the retained child can hold an unfinished request at adoption. Always uses the
+/// deterministic gated child, so it needs the regular `float-plugin-host`.
+#[test]
+fn transport_change_waits_for_a_child_holding_a_request() {
+    let _serial = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    for change in ["seek", "stop+play", "loop"] {
+        let gate = SandboxQuiescenceTestGate::new().unwrap();
+        SandboxGainChain::set_quiescence_test_gate_path_for_test(Some(gate.path()));
+        let mut service = service((0..65_536).map(sample).collect());
+        service.set_plugin_block_frames(FRAMES).unwrap();
+        apply(
+            &mut service,
+            vec![
+                insert(
+                    WET,
+                    FIXTURE_INSTANCE,
+                    "vst3:dev.floatdaw.sandbox-quiescence-test",
+                ),
+                insert(DRY, 900, "vst3:dev.floatdaw.sandbox-gain-test"),
+            ],
+        );
+        SandboxGainChain::set_quiescence_test_gate_path_for_test(None);
+        assert!(service.transport().play());
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut block = vec![0.0; FRAMES * 2];
+        rt.process(&mut block);
+        let start = std::time::Instant::now();
+        while !gate.entered() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{change}");
+            std::thread::yield_now();
+        }
+        let old = service.activation_status().callback_active_generation;
+        service
+            .reinstantiate_plugin(Some(InstanceId::from_uuid(uid(900))))
+            .unwrap();
+        match change {
+            "seek" => assert!(service.transport().seek(TARGET)),
+            "stop+play" => {
+                service.transport().stop();
+                assert!(service.transport().play());
+            }
+            _ => {
+                service.transport().set_loop(true, 0, 60_000);
+            }
+        }
+        for _ in 0..4 {
+            block.fill(1.0);
+            assert_no_alloc::reset_violation_count();
+            assert_no_alloc::assert_no_alloc(|| rt.process(&mut block));
+            assert_eq!(assert_no_alloc::violation_count(), 0);
+            let status = service.activation_status();
+            assert_eq!(status.callback_active_generation, old, "{change}");
+            assert_ne!(Some(status.published_generation), old, "{change}");
+            assert_eq!(
+                status.deferred_reason,
+                Some(ActivationDeferredReason::Busy),
+                "{change}"
+            );
+            assert!(block.iter().all(|x| *x == 0.0), "{change}");
+        }
+        assert_eq!(
+            rt.sandbox_submission_completed_for_test(id()),
+            Some(false),
+            "{change}"
+        );
+        gate.release();
+        let start = std::time::Instant::now();
+        while rt.sandbox_submission_completed_for_test(id()) != Some(true) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{change}");
+            std::thread::yield_now();
+        }
+        // The first callback may only collect the receipt.
+        let mut rendered = callback(&mut rt);
+        rendered.extend(callback(&mut rt));
+        let status = service.activation_status();
+        assert_eq!(
+            status.callback_active_generation,
+            Some(status.published_generation),
+            "{change}"
+        );
+        assert_eq!(status.deferred_reason, None, "{change}");
+        for _ in 0..4 {
+            rendered.extend(callback(&mut rt));
+        }
+        assert!(rendered.iter().any(|x| x.abs() > 1e-3), "{change}: silent");
+        if change == "seek" {
+            assert!(!plays_old_position(&rendered), "old position audio");
+        }
+    }
+}
+
+/// Without a seek or stop, the retained FIFO keeps the audio that is still due.
+/// A constant source makes a missing sample visible as a level change.
+#[test]
+fn retained_stream_edit_keeps_pending_audio_after_short_callback() {
+    const LEVEL: f32 = 0.25;
+    for frames in [FRAMES / 2, FRAMES / 4] {
+        let (mut service, mut rt) = stopped_with(vec![LEVEL; 65_536]);
+        assert!(service.transport().play());
+        for _ in 0..16 {
+            callback(&mut rt);
+        }
+        callback_frames(&mut rt, frames);
+        apply(&mut service, vec![insert(DRY, 777, "builtin:float.eq")]);
+        for n in 0..4 {
+            let block = callback(&mut rt);
+            let status = service.activation_status();
+            assert_eq!(
+                status.callback_active_generation,
+                Some(status.published_generation)
+            );
+            // Right is the track with the retained child.
+            for (offset, frame) in block.chunks_exact(2).enumerate() {
+                assert!(
+                    (frame[1] - LEVEL).abs() < 1e-6,
+                    "short={frames} callback={n} offset={offset} {}",
+                    frame[1]
+                );
+            }
+        }
+    }
+}
+
+/// A stopped transport stays silent: the adopted graph drops the audio its
+/// retained stream still held from before the stop.
+#[test]
+fn stop_after_retained_stream_edit_is_silent() {
+    for short in [None, Some(FRAMES / 2)] {
+        let (mut service, mut rt) = playing();
+        if let Some(frames) = short {
+            callback_frames(&mut rt, frames);
+        }
+        apply(&mut service, vec![insert(DRY, 777, "builtin:float.eq")]);
+        service.transport().stop();
+        for n in 0..4 {
+            let block = callback(&mut rt);
+            let status = service.activation_status();
+            assert_eq!(
+                status.callback_active_generation,
+                Some(status.published_generation)
+            );
+            assert!(
+                block.iter().all(|x| *x == 0.0),
+                "short={short:?} callback={n}"
+            );
+        }
+    }
 }
 
 fn seek_after_edit(name: &str, edit: impl FnOnce(&mut EngineService)) {
