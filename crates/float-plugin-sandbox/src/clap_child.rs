@@ -18,12 +18,21 @@ struct ClapReady {
     ready: ReadyMessage,
 }
 impl ClapReady {
+    /// Child only. The child is the single writer of the shared domain table: it
+    /// publishes before READY and again after each restart. The parent must not
+    /// republish the startup manifest over a table the child already replaced.
     fn validate(
         &self,
         id: &str,
         frames: usize,
         transport: &SandboxTransport,
     ) -> Result<(), SandboxError> {
+        let writable = self.check(id, frames)?;
+        transport.initialize_plain_parameter_domains(&writable)
+    }
+    /// Checks the READY contract without touching shared memory and returns the
+    /// parameters a host may write. The parent uses this alone.
+    fn check(&self, id: &str, frames: usize) -> Result<Vec<SandboxParameterInfo>, SandboxError> {
         let r = &self.ready;
         validate_ready_ipc_v2(r, frames)?;
         if self.backend != "clap" || self.clap_id != id {
@@ -68,7 +77,7 @@ impl ClapReady {
         }) {
             return Err(error("invalid CLAP plain parameter"));
         }
-        // Check every range and ID, then publish only what a host may write.
+        // Check every range and ID, then return only what a host may write.
         // A read-only ID is unknown to `push_parameter_event`.
         // Never temporarily expose read-only IDs during a restart.
         let mut ids = std::collections::HashSet::new();
@@ -81,22 +90,14 @@ impl ClapReady {
         {
             return Err(error("invalid CLAP parameter manifest"));
         }
-        let writable: Vec<_> = r
-            .parameters
+        Ok(r.parameters
             .iter()
             .filter(|p| !p.read_only)
             .cloned()
-            .collect();
-        transport.initialize_plain_parameter_domains(&writable)
+            .collect())
     }
 }
-fn parse(
-    line: &str,
-    id: &str,
-    frames: usize,
-    t: &SandboxTransport,
-    offline: bool,
-) -> Result<ReadyMessage, SandboxError> {
+fn parse(line: &str, id: &str, frames: usize, offline: bool) -> Result<ReadyMessage, SandboxError> {
     if let Some(reason) = line.trim().strip_prefix("error ") {
         return Err(error(reason));
     }
@@ -115,7 +116,7 @@ fn parse(
     if msg.ready.offline_rendering_enabled.is_some() != offline {
         return Err(error("invalid CLAP offline acknowledgement"));
     }
-    msg.validate(id, frames, t)?;
+    msg.check(id, frames)?;
     Ok(msg.ready)
 }
 impl SandboxGainChain {
@@ -202,7 +203,6 @@ impl SandboxGainChain {
             &line,
             id,
             options.max_block_frames,
-            &transport,
             options.offline_rendering,
         ) {
             Ok(r) if !stop_requested(cancelled.as_deref()) => r,
@@ -215,7 +215,9 @@ impl SandboxGainChain {
                 return Err(e);
             }
         };
-        admit_vst3_ready_latency(&transport, ready.latency);
+        // The child already published its latency and writable ranges before READY,
+        // and republishes both after a restart. Writing the startup values here could
+        // put stale ones back over a restart that finished first.
         let mut chain = Self::from_transport(
             transport,
             ready,

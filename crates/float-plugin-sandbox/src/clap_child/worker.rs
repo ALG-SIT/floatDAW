@@ -681,15 +681,15 @@ mod tests {
         let t = SandboxTransport::create(0).unwrap();
         let mut msg = manifest(stopped.layout(), "test.gain", 64);
         let line = format!("ready {}", serde_json::to_string(&msg).unwrap());
-        assert!(parse(&line, "test.gain", 64, &t, false).is_ok());
-        assert!(parse(&line, "wrong", 64, &t, false).is_err());
-        assert!(parse("ready", "test.gain", 64, &t, false).is_err());
-        assert!(parse(&line, "test.gain", 32, &t, false).is_err());
-        assert!(parse(&line, "test.gain", 64, &t, true).is_err());
+        assert!(parse(&line, "test.gain", 64, false).is_ok());
+        assert!(parse(&line, "wrong", 64, false).is_err());
+        assert!(parse("ready", "test.gain", 64, false).is_err());
+        assert!(parse(&line, "test.gain", 32, false).is_err());
+        assert!(parse(&line, "test.gain", 64, true).is_err());
         msg.ready.offline_rendering_enabled = Some(true);
         let unexpected = format!("ready {}", serde_json::to_string(&msg).unwrap());
-        assert!(parse(&unexpected, "test.gain", 64, &t, false).is_err());
-        assert!(parse(&unexpected, "test.gain", 64, &t, true).is_ok());
+        assert!(parse(&unexpected, "test.gain", 64, false).is_err());
+        assert!(parse(&unexpected, "test.gain", 64, true).is_ok());
         msg.ready.latency = 4097;
         assert!(msg.validate("test.gain", 64, &t).is_err());
         msg.ready.latency = 0;
@@ -699,6 +699,33 @@ mod tests {
         msg.ready.parameters[1].id = 8;
         msg.ready.parameters[0].max_plain = f64::INFINITY;
         assert!(msg.validate("test.gain", 64, &t).is_err());
+        instance.deactivate(stopped).unwrap();
+    }
+    #[test]
+    fn parent_ready_check_keeps_the_table_the_child_published() {
+        let mut instance = ChildClapInstance::open(fixture(), "test.gain").unwrap();
+        let stopped = instance.activate(48000., 64, V2_EVENT_CAPACITY).unwrap();
+        let t = SandboxTransport::create(0).unwrap();
+        let startup = manifest(stopped.layout(), "test.gain", 64);
+        let line = format!("ready {}", serde_json::to_string(&startup).unwrap());
+        // A plug-in may restart right after its first start. The child then
+        // publishes the new ranges before the parent reads the startup READY.
+        let mut restarted = manifest(stopped.layout(), "test.gain", 64);
+        let parameter = restarted
+            .ready
+            .parameters
+            .iter_mut()
+            .find(|p| !p.read_only)
+            .unwrap();
+        let (id, old_min, old_max) = (parameter.id, parameter.min_plain, parameter.max_plain);
+        parameter.min_plain = old_max + 10.0;
+        parameter.max_plain = old_max + 11.0;
+        parameter.default_plain = old_max + 10.0;
+        parameter.default_value = old_max + 10.0;
+        restarted.validate("test.gain", 64, &t).unwrap();
+        assert!(parse(&line, "test.gain", 64, false).is_ok());
+        assert!(t.parameter_value_is_valid(id, old_max + 10.5));
+        assert!(!t.parameter_value_is_valid(id, old_min));
         instance.deactivate(stopped).unwrap();
     }
 }
