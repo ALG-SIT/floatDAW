@@ -14,6 +14,7 @@ from pathlib import Path
 import queue
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -222,19 +223,57 @@ def apply_midi_fixture(call, plugin_id):
     return track, instance
 
 
-def main():
+def process_executable(pid):
+    if sys.platform == 'linux':
+        return Path(f'/proc/{pid}/exe')
+    if os.name == 'nt':
+        command = ['powershell.exe', '-NoProfile', '-Command',
+                   f'(Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue).Path']
+    else:
+        command = ['ps', '-o', 'comm=', '-p', str(pid)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    return Path(result.stdout.strip()) if result.stdout.strip() else None
+
+
+def verify_runtime(pid, expected):
+    actual = process_executable(pid)
+    if not actual or not actual.exists():
+        raise RuntimeError(f'runtime unverified: pid {pid}')
+    if not expected.is_file() or not os.path.samefile(actual, expected):
+        raise RuntimeError(f'runtime mismatch: expected {expected.name}, got {actual.resolve().name}')
+    return str(actual.resolve())
+
+
+def runtime_alive(pid):
+    if sys.platform == 'linux':
+        return Path(f'/proc/{pid}').exists()
+    return process_executable(pid) is not None
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install-root', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--plugin-id', default='builtin:float.synth')
-    args = parser.parse_args()
+    parser.add_argument('--headless-smoke', action='store_true', help='test editing and WAV with only the CLI and runtime')
+    parser.add_argument('--expect-runtime', choices=('float-headless', 'float-desktop'))
+    args = parser.parse_args(argv)
+    if args.expect_runtime and not args.headless_smoke:
+        parser.error('--expect-runtime requires --headless-smoke')
+    args.expect_runtime = args.expect_runtime or 'float-headless'
+    return args
+
+
+def main():
+    args = parse_args()
     install = args.install_root.resolve()
     binaries, resources = installed_layout(install)
     suffix = '.exe' if os.name == 'nt' else ''
     cli = binaries / ('floatctl' + suffix)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    project = out / 'installed-verification.floatproj'
+    project = out / ('p' if args.headless_smoke else 'installed-verification.floatproj')
+    expected = binaries / (args.expect_runtime + suffix)
     isolated_path = out / 'empty-system-path'
     isolated_path.mkdir()
     env = dict(os.environ)
@@ -254,6 +293,9 @@ def main():
                                 capture_output=True, text=True, encoding='utf-8', errors='replace',
                                 timeout=timeout)
         if result.returncode:
+            if args.headless_smoke:
+                method = arguments[2] if arguments[0] == '--project' else arguments[0]
+                raise RuntimeError(f'{method} exited {result.returncode}')
             raise RuntimeError(f'{arguments[0]}: {result.stderr.strip()}')
         return result.stdout
 
@@ -366,9 +408,10 @@ def main():
         # Discovery removal also lets this test work on Windows, where kill(0)
         # has different behavior. Relaunch retries until the session lock is released.
         deadline = time.monotonic() + 20
-        while (project / '.floatdaw/automation.json').exists():
+        while ((project / '.floatdaw/automation.json').exists()
+               or (args.headless_smoke and active_pid > 0 and runtime_alive(active_pid))):
             if time.monotonic() >= deadline:
-                raise RuntimeError('installed runtime did not remove discovery on shutdown')
+                raise RuntimeError('installed runtime or discovery remained after shutdown')
             time.sleep(0.05)
         active_pid = None
 
@@ -382,7 +425,7 @@ def main():
             raise RuntimeError('installed instrument produced non-finite or silent audio')
         return rendered
 
-    try:
+    def check_package():
         report['installed_binary_presence'] = {name: (binaries / (name + suffix)).is_file()
                                                for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner', 'float-mp3-encoder')}
         missing = [name for name, present in report['installed_binary_presence'].items() if not present]
@@ -406,7 +449,8 @@ def main():
         report['scanner_capabilities'] = capabilities
         if not capabilities.get('vst3_sdk_bridge'):
             raise RuntimeError('installed VST3 scanner is an SDK-less stub')
-        report['first_pid'] = launch(True)
+
+    def check_schema_and_catalog():
         description = call('describe')
         if description.get('command_schema_method') != 'get_command_schema':
             raise RuntimeError('installed runtime cannot publish its editing schema')
@@ -430,8 +474,8 @@ def main():
             if plugin is None or not plugin['available'] or not plugin['enabled']:
                 raise RuntimeError('requested installed plugin is unavailable')
             report['catalog_plugin'] = plugin['name']
-        track, instance = apply_midi_fixture(call, args.plugin_id)
-        report['before'] = preview()
+
+    def check_undo_and_capture():
         # The edit must change the rendered sound, and Undo/Redo must restore it.
         call('undo')
         undone = call('render_preview', {'range': {'start_sample': 0, 'end_sample': 48000}})
@@ -450,29 +494,9 @@ def main():
         report['capture'] = capture
         if capture['non_finite'] or capture['dropped_samples'] or capture['peak'] <= 0:
             raise RuntimeError('installed realtime capture failed')
-        call('save_project')
-        saved = call('state')
-        if saved['has_unsaved_changes'] or saved['plugin_state_capture_incomplete']:
-            raise RuntimeError('installed project/plugin state was not fully saved')
-        shutdown()
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                report['second_pid'] = launch()
-                break
-            except RuntimeError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
-        restored = call('state')
-        report['revision'] = restored['revision']
-        if not any(t['track_id'] == track and any(e['id'] == instance for e in t['effects']) for t in restored['tracks']):
-            raise RuntimeError('installed saved track/plugin did not survive restart')
-        report['after'] = preview()
-        report['plugin_health'] = [h for t in restored['tracks'] for h in t['plugin_health']]
-        if any(h['status'] != 'available' for h in report['plugin_health']):
-            raise RuntimeError('installed plugin degraded after restart')
 
+    def verify_exports_and_demo():
+        nonlocal project
         formats = ('wav', 'flac', 'mp3', 'm4a')
         report['audio_exports'] = {}
         export_dir = out / 'audio-exports'
@@ -536,6 +560,63 @@ def main():
         report['demo'] = {'template_id': 'factory:kaleido', 'tracks': len(demo_state['tracks']),
                           'preview': preview(960000)}
         shutdown()
+
+    def identity(state):
+        return [(t['track_id'], [effect['id'] for effect in t['effects']]) for t in state['tracks']]
+
+    try:
+        if not args.headless_smoke:
+            check_package()
+        report['first_pid'] = launch(True)
+        if args.headless_smoke:
+            report['first_runtime'] = verify_runtime(active_pid, expected)
+            initial = call('state')
+            report.update(initial_revision=initial['revision'], initial_tracks=len(initial['tracks']))
+        else:
+            check_schema_and_catalog()
+        track, instance = apply_midi_fixture(call, args.plugin_id)
+        report['before'] = preview()
+        if not args.headless_smoke:
+            check_undo_and_capture()
+        call('save_project')
+        saved = call('state')
+        if saved['has_unsaved_changes'] or saved['plugin_state_capture_incomplete']:
+            raise RuntimeError('installed project/plugin state was not fully saved')
+        shutdown()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                report['second_pid'] = launch()
+                break
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        if args.headless_smoke:
+            report['second_runtime'] = verify_runtime(active_pid, expected)
+        restored = call('state')
+        report['revision'] = restored['revision']
+        if not any(t['track_id'] == track and any(e['id'] == instance for e in t['effects']) for t in restored['tracks']):
+            raise RuntimeError('installed saved track/plugin did not survive restart')
+        report['after'] = preview()
+        report['plugin_health'] = [h for t in restored['tracks'] for h in t['plugin_health']]
+        if any(h['status'] != 'available' for h in report['plugin_health']):
+            raise RuntimeError('installed plugin degraded after restart')
+
+        if args.headless_smoke:
+            if identity(saved) != identity(restored):
+                raise RuntimeError('track or effect IDs changed after restart')
+            report.update(saved_revision=saved['revision'], saved_tracks=len(saved['tracks']),
+                          tracks=len(restored['tracks']))
+            output = out / 'acceptance.wav'
+            call('export_audio', {'wait': True, 'config': {
+                'output_path': str(output), 'target_hz': report['sample_rate'], 'bits_per_sample': 24,
+                'range_kind': 'all', 'is_stem': False, 'tail_seconds': 0.5}})
+            report['wav'] = inspect_encoded_audio(output, 'wav')
+            report['wav']['sha256'] = hashlib.sha256(output.read_bytes()).hexdigest()
+            shutdown()
+        else:
+            verify_exports_and_demo()
         report['passed'] = True
     except Exception as error:
         report['error'] = str(error)

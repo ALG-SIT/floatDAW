@@ -29,9 +29,23 @@ macOS の `float-headless` は WebKit.framework をリンクする。macOS と W
 `--bin` ではパッケージの依存やビルドスクリプトを切り替えられない。feature で分けても、GUI と同時にビルドすると
 Cargo が feature を統合するため、共通部に GUI 依存が戻ったことを見落としやすい。独立したパッケージなら依存木と単独ビルドで確認できる。
 
+## ランタイムの選択と Linux の検証
+
+`floatctl launch` は全 OS で `FLOAT_DESKTOP_BIN` を最優先する。指定がなければ、隣、`.app` の
+`Contents/MacOS`、Windows のインストール先の順に探し、各ディレクトリ内で `float-headless` を
+`float-desktop` より先に選ぶ。別の版を混ぜないため、隣に旧入口だけがあればそれを使う。
+どこにもなければ PATH の `float-headless` を起動し、spawn が `NotFound` を返したときだけ
+PATH の `float-desktop` を試す。起動後の失敗では切り替えない。`mcp_endpoint_info` は stdio 用に
+新入口自身ではなく隣の `float-desktop` を返し、なければ `null` とする。
+
+`backend` のビルド基底は配布用 `release.yml` の `linux-portable` と同じ `ubuntu-24.04` に固定する。
+Ubuntu 26.04 でビルドした `float-headless` は Debian 13 の glibc 2.41 にない `log10f@GLIBC_2.43` を要求した。
+基底を更新するときは両ジョブを一緒に更新し、GTK のない Debian 13 と Ubuntu 26.04 で再確認する。
+旧入口は GTK があるホストで、隣に新入口を置かずに検証する。
+
 ## 残る PR
 
-6 本目で Linux の `floatctl` の探索順、検証スクリプト、CI を扱う。7 本目で配布物に新しい入口を含める。
+7 本目で Linux 配布物に新しい入口を含める。
 
 現状の `apps/desktop/src-tauri/factory/` はデスクトップが丸ごと同梱し、デモが同じ木のドラムと楽器を相対パスで参照する。
 木を分割せず、共通クレートはビルド時にその場所から音源を埋め込む。配布時の `float-headless` がデモを探す場所と
