@@ -1,0 +1,124 @@
+//! Standalone, non-shipping CLAP test plug-in; no raw ABI access.
+use clack_extensions::{audio_ports::*, params::*};
+use clack_plugin::{events::spaces::CoreEventSpace, prelude::*, utils::Cookie};
+use std::{
+    ffi::CStr,
+    sync::atomic::{AtomicU64, Ordering},
+};
+struct Fixture;
+#[derive(Default)]
+struct Shared {
+    value: AtomicU64,
+    writes: AtomicU64,
+}
+struct Main<'a>(&'a Shared);
+struct AudioSide<'a>(&'a Shared);
+impl Plugin for Fixture {
+    type AudioProcessor<'a> = AudioSide<'a>;
+    type Shared<'a> = Shared;
+    type MainThread<'a> = Main<'a>;
+    fn declare_extensions(b: &mut PluginExtensions<Self>, _: Option<&Shared>) {
+        b.register::<PluginAudioPorts>().register::<PluginParams>();
+    }
+}
+impl DefaultPluginFactory for Fixture {
+    fn get_descriptor() -> PluginDescriptor {
+        PluginDescriptor::new("test.flush", "Flush")
+            .with_features([clack_plugin::plugin::features::AUDIO_EFFECT])
+    }
+    fn new_shared(_: HostSharedHandle<'_>) -> Result<Shared, PluginError> {
+        Ok(Shared::default())
+    }
+    fn new_main_thread<'a>(
+        _: HostMainThreadHandle<'a>,
+        s: &'a Shared,
+    ) -> Result<Main<'a>, PluginError> {
+        Ok(Main(s))
+    }
+}
+impl PluginShared<'_> for Shared {}
+impl<'a> PluginMainThread<'a, Shared> for Main<'a> {}
+impl PluginAudioPortsImpl for Main<'_> {
+    fn count(&mut self, _: bool) -> u32 {
+        1
+    }
+    fn get(&mut self, _: u32, _: bool, w: &mut AudioPortInfoWriter) {
+        w.set(&AudioPortInfo {
+            id: ClapId::new(0),
+            name: b"Main",
+            channel_count: 2,
+            flags: AudioPortFlags::IS_MAIN,
+            port_type: Some(AudioPortType::STEREO),
+            in_place_pair: None,
+        });
+    }
+}
+impl PluginMainThreadParams for Main<'_> {
+    fn count(&mut self) -> u32 {
+        3
+    }
+    fn get_info(&mut self, i: u32, w: &mut ParamInfoWriter) {
+        w.set(&ParamInfo {
+            id: ClapId::new(i + 7),
+            flags: match i {
+                1 => ParamInfoFlags::IS_READONLY,
+                2 => ParamInfoFlags::IS_STEPPED,
+                _ => ParamInfoFlags::IS_AUTOMATABLE,
+            },
+            cookie: Cookie::empty(),
+            name: [b"Value".as_slice(), b"Writes", b"Step"][i as usize],
+            module: b"",
+            min_value: 0.,
+            max_value: 100.,
+            default_value: 0.,
+        });
+    }
+    fn get_value(&mut self, id: ClapId) -> Option<f64> {
+        Some(if id.get() == 8 {
+            self.0.writes.load(Ordering::Acquire) as f64
+        } else {
+            f64::from_bits(self.0.value.load(Ordering::Acquire))
+        })
+    }
+    fn value_to_text(&mut self, _: ClapId, _: f64, _: &mut ParamDisplayWriter) -> std::fmt::Result {
+        Ok(())
+    }
+    fn text_to_value(&mut self, _: ClapId, _: &CStr) -> Option<f64> {
+        None
+    }
+    fn flush(&mut self, _: &InputEvents, _: &mut OutputEvents) {
+        panic!("unexpected main flush")
+    }
+}
+impl AudioSide<'_> {
+    fn apply(&self, input: &InputEvents) {
+        for e in input {
+            if let Some(CoreEventSpace::ParamValue(v)) = e.as_core_event() {
+                self.0
+                    .value
+                    .store(f64::from(v.value() as f32).to_bits(), Ordering::Release);
+                self.0.writes.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+}
+impl PluginAudioProcessorParams for AudioSide<'_> {
+    fn flush(&mut self, input: &InputEvents, _: &mut OutputEvents) {
+        self.apply(input);
+    }
+}
+impl<'a> PluginAudioProcessor<'a, Shared, Main<'a>> for AudioSide<'a> {
+    fn activate(
+        _: HostAudioProcessorHandle<'a>,
+        _: &mut Main<'a>,
+        s: &'a Shared,
+        _: PluginAudioConfiguration,
+    ) -> Result<Self, PluginError> {
+        Ok(Self(s))
+    }
+    fn process(&mut self, _: Process, _: Audio, e: Events) -> Result<ProcessStatus, PluginError> {
+        self.apply(e.input);
+        Ok(ProcessStatus::Continue)
+    }
+}
+clack_export_entry!(SinglePluginEntry<Fixture>);

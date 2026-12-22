@@ -181,8 +181,6 @@ pub fn run_clap_audio_child_with_options(
                                 signal(&gate, RESET, RUN, &mut parent, &worker)?;
                                 Ok("ok".into())
                             }
-                            // A value is readable on main at any time. Parking the
-                            // worker for it would drop audio on every read.
                             "flush" => {
                                 let pair = arg
                                     .split_once(' ')
@@ -193,16 +191,23 @@ pub fn run_clap_audio_child_with_options(
                                     gate.id.store(id, Ordering::Relaxed);
                                     gate.value.store(value.to_bits(), Ordering::Relaxed);
                                     signal(&gate, FLUSH, RUN, &mut parent, &worker)?;
-                                    Ok(if instance.value(id) == Some(value) {
-                                        "ok"
+                                    let expected =
+                                        f64::from_bits(gate.value.load(Ordering::Relaxed));
+                                    if !expected.is_finite() {
+                                        Err("invalid parameter")
+                                    } else if instance.value(id).is_some_and(|v| {
+                                        v == expected || v == f64::from(expected as f32)
+                                    }) {
+                                        Ok("ok".into())
                                     } else {
-                                        "ok pending"
+                                        Ok("ok pending".into())
                                     }
-                                    .into())
                                 } else {
                                     Err("invalid parameter")
                                 }
                             }
+                            // A value is readable on main at any time. Parking the
+                            // worker for it would drop audio on every read.
                             "param" => control(&mut instance, contract, cmd, arg),
                             "save" | "load" => {
                                 signal(&gate, PAUSE, PARKED, &mut parent, &worker)?;
@@ -463,10 +468,17 @@ impl Buffers {
                     continue;
                 }
                 FLUSH => {
-                    processor.flush_parameter(
-                        gate.id.load(Ordering::Relaxed),
-                        f64::from_bits(gate.value.load(Ordering::Relaxed)),
-                    )?;
+                    let id = gate.id.load(Ordering::Relaxed);
+                    let value =
+                        self.plain_value(id, f64::from_bits(gate.value.load(Ordering::Relaxed)));
+                    // Reply through the same gate before releasing RUN. NaN cannot
+                    // be a valid parameter and reports rejection without losing the worker.
+                    let applied = if processor.flush_parameter(id, value).is_ok() {
+                        value
+                    } else {
+                        f64::NAN
+                    };
+                    gate.value.store(applied.to_bits(), Ordering::Relaxed);
                     let _ = gate.compare_exchange(FLUSH, RUN, Ordering::AcqRel, Ordering::Acquire);
                     continue;
                 }
@@ -626,6 +638,14 @@ impl Buffers {
         Ok(())
     }
 
+    // Both interpolated lanes and manual edits may be fractional.
+    fn plain_value(&self, id: u32, value: f64) -> f64 {
+        match self.stepped.binary_search_by_key(&id, |p| p.0) {
+            Ok(i) => value.round().clamp(self.stepped[i].1, self.stepped[i].2),
+            Err(_) => value,
+        }
+    }
+
     fn prepare_events(&mut self, span: protocol_v2::SubspanRecord) -> AudioResult {
         self.ordered.clear();
         self.span_events.clear();
@@ -633,12 +653,7 @@ impl Buffers {
         for e in self.events.parameter_events() {
             if let Some(offset) = rebased_subspan_event_offset(e.sample_offset as usize, span) {
                 let time = offset as u32;
-                // The parent admits any value in range, such as an interpolated
-                // lane. A stepped parameter takes the nearest step.
-                let value = match self.stepped.binary_search_by_key(&e.parameter_id, |p| p.0) {
-                    Ok(i) => e.value.round().clamp(self.stepped[i].1, self.stepped[i].2),
-                    Err(_) => e.value,
-                };
+                let value = self.plain_value(e.parameter_id, e.value);
                 self.ordered.push((
                     time,
                     self.ordered.len(),

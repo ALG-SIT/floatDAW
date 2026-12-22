@@ -455,6 +455,88 @@ fn external_plain_batch() {
         assert_eq!(read(&s), v);
     }
 }
+
+// Build only in the test temp directory. Reuse the workspace lock resolution
+// and cached self-CLAP dependencies, without loading vendor code in the engine.
+fn flush_rig() -> Rig {
+    static LIB: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let bytes = LIB.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("flush.rs"),
+            include_str!("../../float-clap-host-adapter/tests/fixtures/flush.rs"),
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), include_str!("../../../Cargo.lock")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+[package]
+name="flush_fixture"
+version="0.0.0"
+edition="2024"
+[lib]
+crate-type=["cdylib"]
+path="flush.rs"
+[dependencies]
+clack-plugin="=0.1.0"
+clack-extensions={version="=0.1.0",features=["clack-plugin","audio-ports","params"]}
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new(env!("CARGO"))
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .args(["build", "--offline"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(root.join("target/debug").join(format!(
+            "{}flush_fixture{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        )))
+        .unwrap()
+    });
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("flush.clap"), bytes).unwrap();
+    rig.scan();
+    rig
+}
+fn flush_once(id: &str, v: f64, expected: f64) {
+    let rig = flush_rig();
+    let mut s = rig.service(existing("test.flush"), 128);
+    let value = |s: &EngineService, key| s.external_clap_value(iid(FIXTURE_INSTANCE), key);
+    assert_eq!(value(&s, 8), Some(0.));
+    apply(&mut s, vec![set(id, v)]);
+    eprintln!(
+        "flush {id} {v} {:?} {:?}",
+        value(&s, id.parse().unwrap()),
+        s.snapshot().plugin_health()
+    );
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    assert_eq!(value(&s, id.parse().unwrap()), Some(expected));
+    assert_eq!(value(&s, 8), Some(1.));
+    let mut rt = start(&mut s);
+    for _ in 0..3 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(value(&s, id.parse().unwrap()), Some(expected));
+    assert_eq!(value(&s, 8), Some(1.));
+}
+#[test]
+fn review_stepped() {
+    flush_once("9", 1.5, 2.);
+}
+#[test]
+fn review_float() {
+    flush_once("7", 0.1, f64::from(0.1f32));
+}
+#[test]
+fn review_once() {
+    flush_once("7", 0.5, 0.5);
+}
 #[test]
 fn external_busy_read() {
     let rig = Rig::new();
