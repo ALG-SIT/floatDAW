@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 /// Root container for all application-level settings.
@@ -163,10 +164,30 @@ pub struct AudioSettings {
     pub sample_rate: Option<u32>,
     /// Block size in frames (64 to 2048).
     pub buffer_size: Option<u32>,
+    /// Requested Linux capture period. An absent value uses 256 frames.
+    #[serde(default)]
+    input_period_frames: Option<InputPeriodFrames>,
     /// Default transient recording input source.
     pub default_input_device: Option<String>,
     /// Global default volume for the metronome click.
     pub metronome_volume: f32,
+}
+
+const DEFAULT_INPUT_PERIOD_FRAMES: u32 = 256;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "u32")]
+struct InputPeriodFrames(u32);
+
+impl TryFrom<u32> for InputPeriodFrames {
+    type Error = &'static str;
+
+    fn try_from(frames: u32) -> Result<Self, Self::Error> {
+        match frames {
+            DEFAULT_INPUT_PERIOD_FRAMES | 512 | 1024 => Ok(Self(frames)),
+            _ => Err("input_period_frames must be 256, 512, or 1024"),
+        }
+    }
 }
 
 /// Reject invalid hardware channel assignments before changing the audio host.
@@ -235,6 +256,7 @@ impl Default for AppSettings {
                 master_output: float_engine::MasterOutputMapping::default(),
                 sample_rate: None,
                 buffer_size: None,
+                input_period_frames: None,
                 default_input_device: None,
                 metronome_volume: 1.0,
             },
@@ -355,13 +377,82 @@ fn stable_path_hash(bytes: &[u8]) -> u64 {
     value
 }
 
-/// Loads app settings from a JSON file, fallbacking to Default if not present.
+/// Loads app settings, defaulting a missing file or just an invalid on-disk input period.
+/// Does not write anything back. IPC continues to deserialize the strict `AppSettings` type.
 pub fn load_settings(path: &Path) -> Result<AppSettings, String> {
-    if !path.exists() {
-        return Ok(AppSettings::default());
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(AppSettings::default()),
+        Err(error) => return Err(error.to_string()),
+    };
+    match serde_json::from_str(&content) {
+        Ok(settings) => Ok(settings),
+        Err(strict_error) => {
+            let settings =
+                recover_disk_input_period(&content).ok_or_else(|| strict_error.to_string())?;
+            warn_input_period_fallback("invalid input_period_frames in settings");
+            Ok(settings)
+        }
     }
-    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&content).map_err(|e| e.to_string())
+}
+
+fn recover_disk_input_period(content: &str) -> Option<AppSettings> {
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    struct DiskSettings<'a> {
+        #[serde(borrow)]
+        audio: DiskAudio<'a>,
+    }
+    #[derive(Deserialize)]
+    struct DiskAudio<'a> {
+        #[serde(borrow)]
+        input_period_frames: Option<&'a RawValue>,
+    }
+    let disk: DiskSettings<'_> = serde_json::from_str(content).ok()?;
+    let period = disk.audio.input_period_frames?.get();
+    if serde_json::from_str::<InputPeriodFrames>(period).is_ok() {
+        return None;
+    }
+    // Borrowed RawValue points into the original JSON. Replace only its byte span,
+    // then revalidate everything (including duplicate fields) with the strict schema.
+    let start = period
+        .as_ptr()
+        .addr()
+        .checked_sub(content.as_ptr().addr())?;
+    let end = start.checked_add(period.len())?;
+    let prefix = content.get(..start)?;
+    let suffix = content.get(end..)?;
+    serde_json::from_str(&format!("{prefix}null{suffix}")).ok()
+}
+
+fn warn_input_period_fallback(reason: &'static str) {
+    // Only static reasons; filesystem paths and deserializer error text may contain private data.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "float-desktop: warning: {reason}; using {DEFAULT_INPUT_PERIOD_FRAMES} frames for recording"
+    );
+}
+
+/// Reads the effective period before opening each new device stream, never from RT.
+pub(crate) fn recording_input_period(
+    settings_path: Option<&Path>,
+    input_source: Option<&str>,
+) -> u32 {
+    if cfg!(target_os = "linux")
+        && !input_source.is_some_and(|source| source.starts_with("file:"))
+        && let Some(path) = settings_path
+    {
+        match load_settings(path) {
+            Ok(settings) => {
+                if let Some(period) = settings.audio.input_period_frames {
+                    return period.0;
+                }
+            }
+            Err(_) => warn_input_period_fallback("could not read recording settings"),
+        }
+    }
+    DEFAULT_INPUT_PERIOD_FRAMES
 }
 
 static PATH_LOCKS: std::sync::OnceLock<
@@ -457,7 +548,6 @@ fn atomic_save_settings_locked(path: &Path, settings: &AppSettings) -> Result<()
         .tempfile_in(parent)
         .map_err(|e| format!("failed to create temporary settings file: {e}"))?;
 
-    use std::io::Write;
     temp_file
         .write_all(content.as_bytes())
         .map_err(|e| format!("failed to write temporary settings file: {e}"))?;
@@ -527,11 +617,27 @@ pub fn add_loop_folder(path: &Path, folder: std::path::PathBuf) -> Result<bool, 
     })
 }
 
-/// Updates only the sections owned by the settings panel, preserving independently
-/// edited library folders, plug-in preferences and recent projects from disk.
+/// Saves settings panel edits without reconfiguring the live audio host.
 pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(), String> {
+    update_panel_settings_with_audio(path, requested, || Ok(()))
+}
+
+/// Updates the sections owned by the settings panel. A change confined to the input
+/// period does not need the output-apply callback, even if invoked via Apply Audio.
+pub(crate) fn update_panel_settings_with_audio(
+    path: &Path,
+    requested: &AppSettings,
+    apply_audio: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     validate_audio_settings(&requested.audio)?;
+    // Hold the settings lock across comparison, live apply and save so GUI/automation
+    // writers cannot interleave an output apply with a different persisted baseline.
     update_settings(path, |current| {
+        let mut audio_with_new_period = current.audio.clone();
+        audio_with_new_period.input_period_frames = requested.audio.input_period_frames;
+        if current.audio == audio_with_new_period || audio_with_new_period != requested.audio {
+            apply_audio()?;
+        }
         current.general = requested.general.clone();
         current.audio = requested.audio.clone();
         current.ai = requested.ai.clone();
@@ -543,6 +649,167 @@ pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(),
 mod tests {
     use super::*;
     use std::process::{Child, Command};
+
+    #[test]
+    fn input_period_roundtrips_through_panel_settings_without_changing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut payload = serde_json::to_value(AppSettings::default()).unwrap();
+        payload["audio"]["buffer_size"] = serde_json::json!(128);
+        for period in [256, 512, 1024] {
+            payload["audio"]["input_period_frames"] = serde_json::json!(period);
+            let requested = serde_json::from_value(payload.clone()).unwrap();
+            update_panel_settings(&path, &requested).unwrap();
+            let saved = serde_json::to_value(load_settings(&path).unwrap()).unwrap();
+            assert_eq!(saved["audio"]["input_period_frames"], period);
+            assert_eq!(saved["audio"]["buffer_size"], 128);
+        }
+    }
+
+    #[test]
+    fn input_period_rejects_invalid_wire_values_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut payload = serde_json::to_value(AppSettings::default()).unwrap();
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(2048),
+            serde_json::json!(-256),
+            serde_json::json!(256.5),
+            serde_json::json!("512"),
+        ] {
+            payload["audio"]["input_period_frames"] = invalid.clone();
+            let result = serde_json::from_value(payload.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|requested| update_panel_settings(&path, &requested));
+            assert!(result.is_err(), "accepted {invalid}");
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn input_period_is_optional_in_legacy_settings() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy["audio"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input_period_frames");
+        let omitted: AppSettings = serde_json::from_value(legacy.clone()).unwrap();
+        legacy["audio"]["input_period_frames"] = serde_json::Value::Null;
+        let null: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(omitted.audio, null.audio);
+        assert_eq!(omitted.audio, AppSettings::default().audio);
+    }
+
+    #[test]
+    fn input_period_invalid_disk_value_falls_back_without_discarding_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut expected = AppSettings::default();
+        expected.general.language = "ja".into();
+        expected.audio.buffer_size = Some(128);
+        let mut payload = serde_json::to_value(&expected).unwrap();
+        for invalid in [
+            serde_json::json!(999),
+            serde_json::json!("512"),
+            serde_json::json!({}),
+        ] {
+            payload["audio"]["input_period_frames"] = invalid;
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(load_settings(&path).unwrap(), expected);
+            assert_eq!(recording_input_period(Some(&path), None), 256);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        payload["audio"]["buffer_size"] = serde_json::json!("also invalid");
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert!(load_settings(&path).is_err());
+    }
+
+    #[test]
+    fn input_period_disk_recovery_validates_the_rest_of_the_original_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let expected = AppSettings::default();
+        let original = serde_json::to_string(&expected).unwrap();
+        let unusual_period = original.replace(
+            "\"input_period_frames\":null",
+            "\"input_period_frames\":1e400",
+        );
+        fs::write(&path, &unusual_period).unwrap();
+        assert_eq!(load_settings(&path).unwrap(), expected);
+
+        let duplicate_output = unusual_period.replace(
+            "\"buffer_size\":null",
+            "\"buffer_size\":128,\"buffer_size\":null",
+        );
+        fs::write(&path, &duplicate_output).unwrap();
+        assert!(load_settings(&path).is_err());
+        assert_eq!(recording_input_period(Some(&path), None), 256);
+        assert_eq!(fs::read_to_string(&path).unwrap(), duplicate_output);
+    }
+
+    #[test]
+    fn input_period_broken_settings_do_not_prevent_recording_or_rewrite_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bytes = b"{not valid JSON";
+        fs::write(&path, bytes).unwrap();
+        assert!(load_settings(&path).is_err());
+        assert_eq!(recording_input_period(Some(&path), None), 256);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn input_period_is_snapshotted_at_each_device_take_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings::default();
+        let input = Some("alsa:default");
+        let read_period = || recording_input_period(Some(&path), input);
+        assert_eq!(read_period(), 256);
+
+        settings.audio.input_period_frames = Some(InputPeriodFrames(512));
+        save_settings(&path, &settings).unwrap();
+        let active_take_period = read_period();
+        settings.audio.input_period_frames = Some(InputPeriodFrames(1024));
+        save_settings(&path, &settings).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(active_take_period, 512);
+            assert_eq!(read_period(), 1024);
+            assert_eq!(recording_input_period(Some(&path), None), 1024);
+        } else {
+            assert_eq!(active_take_period, 256);
+            assert_eq!(read_period(), 256);
+        }
+        assert_eq!(
+            recording_input_period(Some(&path), Some("file:fixture.wav")),
+            256
+        );
+    }
+
+    #[test]
+    fn input_period_only_update_does_not_apply_output_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings::default();
+        save_settings(&path, &settings).unwrap();
+        settings.audio.input_period_frames = Some(InputPeriodFrames(512));
+        update_panel_settings_with_audio(&path, &settings, || panic!("output must not restart"))
+            .unwrap();
+        assert_eq!(load_settings(&path).unwrap().audio, settings.audio);
+
+        settings.audio.input_period_frames = Some(InputPeriodFrames(1024));
+        settings.audio.buffer_size = Some(128);
+        let rejected = update_panel_settings_with_audio(&path, &settings, || {
+            Err("output unavailable".to_owned())
+        });
+        assert_eq!(rejected.unwrap_err(), "output unavailable");
+        assert_eq!(
+            load_settings(&path).unwrap().audio.input_period_frames,
+            Some(InputPeriodFrames(512))
+        );
+    }
 
     #[test]
     fn master_output_roundtrips_and_rejects_invalid_channels() {

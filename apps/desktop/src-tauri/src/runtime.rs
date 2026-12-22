@@ -21,6 +21,38 @@ const MIN_CALLBACK_CAPACITY_FRAMES: usize = 8_192;
 // CompiledGraph preallocates its per-track scratch for blocks up to this size.
 const MAX_PROCESS_BLOCK_FRAMES: usize = 4_096;
 
+impl crate::DesktopRuntime {
+    /// Applies live output and metronome settings outside the audio callback.
+    pub(crate) fn apply_audio_settings(
+        &self,
+        audio: &crate::settings::AudioSettings,
+    ) -> Result<(), String> {
+        // Keep the host handle locked through the reconfigure round trip.
+        if let Some(host) = self
+            .audio
+            .lock()
+            .map_err(|_| "audio host lock poisoned")?
+            .as_ref()
+        {
+            // Match startup: an unset rate request preserves the project rate.
+            let snapshot = self
+                .service()
+                .snapshot()
+                .map_err(|error| error.to_string())?;
+            host.reconfigure(
+                audio.output_device.clone(),
+                audio.master_output,
+                audio.sample_rate_for_project(snapshot.project().meta().sample_rate()),
+                audio.buffer_size.unwrap_or(256),
+            )?;
+        }
+        let enabled = self.service().transport().is_metronome_enabled();
+        self.facade
+            .set_metronome(enabled, audio.metronome_volume)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Desktop-owned Tokio runtime and resident Streamable HTTP server handle.
 pub struct ResidentHttpServer {
     runtime: tokio::runtime::Runtime,

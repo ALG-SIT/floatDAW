@@ -333,6 +333,7 @@ fn boot_runtime_with_resolved_engine<P: StartupPrompter>(
             backend,
         )
         .with_container(location.container.clone())
+        .with_recording_settings_path(options.config_dir.join("settings.json"))
         .with_sound_library(options.config_dir.clone(), catalog.clone());
         let adapter = Arc::new(crate::agent_adapter::DesktopAgentAdapter::new(
             facade.clone(),

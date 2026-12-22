@@ -2118,46 +2118,12 @@ pub async fn set_app_settings(
     // both run on the blocking pool so the async executor is never parked on them.
     let saved = run_service_call("set_app_settings", move || {
         let path = config_dir.join("settings.json");
-        crate::settings::validate_audio_settings(&settings.audio)?;
-
-        let persist = || crate::settings::update_panel_settings(&path, &settings);
-        if !apply_audio {
-            return persist();
-        }
-
-        if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
-            // The audio mutex only guards the host handle; it must stay held while the
-            // reconfigure round trip runs because that is the sole way to reach the host.
-            if let Some(audio_host) = runtime.audio.lock().map_err(|e| e.to_string())?.as_ref() {
-                // Match startup: an unset request retains the project rate. Applying
-                // a device/buffer change must not silently resample a 48 kHz project.
-                let project_rate = runtime
-                    .service()
-                    .snapshot()
-                    .map_err(|error| error.to_string())?
-                    .project()
-                    .meta()
-                    .sample_rate();
-                let sample_rate = settings.audio.sample_rate_for_project(project_rate);
-                let buffer_size = settings.audio.buffer_size.unwrap_or(256);
-                let device_id = settings.audio.output_device.clone();
-                audio_host.reconfigure(
-                    device_id,
-                    settings.audio.master_output,
-                    sample_rate,
-                    buffer_size,
-                )?;
+        crate::settings::update_panel_settings_with_audio(&path, &settings, || {
+            if apply_audio && let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
+                runtime.apply_audio_settings(&settings.audio)?;
             }
-            // Read the metronome flag straight from the shared transport atomics instead of
-            // building a full project state snapshot through the Service thread.
-            let metronome_enabled = runtime.service().transport().is_metronome_enabled();
-            runtime
-                .facade
-                .set_metronome(metronome_enabled, settings.audio.metronome_volume)
-                .map_err(|e| e.to_string())?;
-        }
-
-        persist()
+            Ok(())
+        })
     })
     .await;
     if saved.is_ok() {

@@ -20,6 +20,8 @@ import type { LoopLibraryIndexStatus } from "./LoopLibrary";
 
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
+const INPUT_PERIODS = [256, 512, 1024] as const;
+const INPUT_PERIOD_SEARCH = ["settings.inputPeriod", "settings.inputPeriodHelp"] as const;
 const NAV = [
   { title: "hubS.app", tabs: ["general", "audio", "update"] },
   { title: "hubS.assets", tabs: ["plugins", "library"] },
@@ -111,10 +113,12 @@ export default function SettingsModal({
   const { t, setTerminologyMode } = useI18n();
   const [selectedTab, setTab] = useState<SettingsTab>(initialTab === "acp" ? "ai" : initialTab ?? "general");
   const [query, setQuery] = useState("");
+  const linux = typeof navigator !== "undefined" && navigator.platform.startsWith("Linux");
   const shownTabs = NAV.flatMap(group => group.tabs).filter(id => {
     const page = PAGES[id];
     return matchesSettings(query, t(page.label), page.lead ? t(page.lead) : undefined)
-      || page.rows.some(row => matchesSettings(query, ...row.map(key => t(key))));
+      || page.rows.some(row => matchesSettings(query, ...row.map(key => t(key))))
+      || (id === "audio" && linux && matchesSettings(query, ...INPUT_PERIOD_SEARCH.map(key => t(key))));
   });
   const tab = shownTabs.find(id => id === selectedTab) ?? shownTabs.at(0);
   const page = tab ? PAGES[tab] : null;
@@ -371,6 +375,16 @@ export default function SettingsModal({
                 ))}
               </select>
             </SettingsRow>
+            {linux && (
+              <SettingsRow label={t("settings.inputPeriod")} htmlFor="settings-input-period" description={t("settings.inputPeriodHelp")}>
+                <select id="settings-input-period" value={audio.input_period_frames ?? 256} disabled={busy} onChange={(event) => {
+                  const period = INPUT_PERIODS.find(value => String(value) === event.target.value);
+                  if (period !== undefined) onChangeAudio({ ...audio, input_period_frames: period });
+                }}>
+                  {INPUT_PERIODS.map(period => <option key={period} value={period}>{period}</option>)}
+                </select>
+              </SettingsRow>
+            )}
             </SettingsGroup>
             <SettingsGroup title={t("hubS.processing")}>
             <SettingsRow label={`${t("settings.sampleRate")} (${t("settings.requested")})`} htmlFor="settings-sample-rate">
