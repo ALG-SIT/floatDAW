@@ -113,7 +113,7 @@ scripts/local_platform_checks.sh --windows --dry-run   # 実行せず PowerShell
 3. 以前の `platform-build (windows-latest)` と同じコマンドを順に実行し、最初の失敗で止める。
 
 ```powershell
-cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
+cargo check -p float-desktop -p float-runtime -p float-tools -p float-plugin -p float-plugin-sandbox --bins
 cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1
 cargo test -p float-runtime --lib acp::executable::tests::windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1
 cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1

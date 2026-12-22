@@ -60,7 +60,7 @@ repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
 # Keep these lists in sync with scripts/test_ci_export_manifest.py.
-MACOS_CHECK='cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins'
+MACOS_CHECK='cargo check -p float-desktop -p float-runtime -p float-tools -p float-plugin -p float-plugin-sandbox --bins'
 WINDOWS_COMMANDS=(
   "$MACOS_CHECK"
   'DESKTOP cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1'

@@ -58,7 +58,6 @@ serde.workspace = true
 blake3.workspace = true
 base64 = "0.22"
 serde_json = { workspace = true, features = ["raw_value"] }
-serde_path_to_error = "0.1.20"
 minisign-verify = "0.2.5"
 semver = "1"
 plist = "1.9"

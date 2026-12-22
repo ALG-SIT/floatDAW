@@ -57,7 +57,7 @@ class LocalPlatformChecksTests(unittest.TestCase):
         self.assertIn(f"$sha = '{sha}'", out)
         self.assertNotIn("==> macOS", out)
         for command in (
-            "cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins",
+            "cargo check -p float-desktop -p float-runtime -p float-tools -p float-plugin -p float-plugin-sandbox --bins",
             "cargo test -p float-runtime --lib acp::executable::tests::"
             "windows_npm_can_start_in_a_login_terminal -- --exact --ignored --test-threads=1",
             "cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1",
@@ -93,7 +93,7 @@ class LocalPlatformChecksTests(unittest.TestCase):
     @unittest.skipUnless(platform.system() == "Darwin", "macOS-only runner path")
     def test_macos_runs_desktop_transport_check(self):
         out = self.dry_run()
-        self.assertIn("==> macOS: cargo check -p float-desktop -p float-tools -p float-plugin "
+        self.assertIn("==> macOS: cargo check -p float-desktop -p float-runtime -p float-tools -p float-plugin "
                       "-p float-plugin-sandbox --bins", out)
         self.assertNotIn("windows", out)
 

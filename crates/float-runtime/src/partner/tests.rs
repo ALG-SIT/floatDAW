@@ -1014,7 +1014,7 @@ fn argument_errors_name_the_rejected_field_without_echoing_values() {
 }
 
 /// Live check against a local LM Studio model: reads state and finishes
-/// without editing. Run with `cargo test -p float-desktop --lib live_lm_studio -- --ignored`.
+/// without editing. Run with `cargo test -p float-runtime --lib live_lm_studio -- --ignored`.
 #[test]
 #[ignore = "requires a locally running LM Studio with a tool-capable model loaded"]
 fn live_lm_studio_partner_reads_and_finishes_without_editing() {

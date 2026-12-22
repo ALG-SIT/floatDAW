@@ -6,7 +6,7 @@
  * offers are worth asking the user about. `App.tsx` runs the resulting plan.
  */
 
-/** Matches `ImportFileKind` in `src-tauri/src/facade/file_import.rs`. */
+/** Matches `ImportFileKind` in `crates/float-runtime/src/facade/file_import.rs`. */
 export type ImportFileKind = "audio" | "midi" | "unsupported";
 
 /** Matches `ImportTempoSource`. */
