@@ -1,11 +1,11 @@
 # Float DAW Linux 展開版
 
-展開版（tar.gz）はインストール不要。OS の共有ライブラリは同梱しない。Debian 13 と Ubuntu 26.04 では使い方に合わせて次を用意する。
+展開版（tar.gz）はインストール不要。OS の共有ライブラリは同梱しない。配布する版は Ubuntu 24.04 でビルドするので、glibc 2.39 以上の環境を前提にする（実際の下限は Release workflow の「Record glibc floor of shipped binaries」に実行ファイルごとに記録される）。Debian 13 と Ubuntu 26.04 では使い方に合わせて次を用意する。
 
-- **GTK なしで編集・書き出し**：展開先の `floatctl launch --no-audio` は隣の `float-headless` を使う。音声機器は不要だが ALSA と D-Bus の共有ライブラリは起動時に必要。最小環境では `apt-get install --no-install-recommends libasound2t64 libdbus-1-3 libstdc++6` を実行し、`ldd ./float-headless` で不足を確認する。GUI に依存する外部プラグインの動作は別途確認が必要。
+- **GTK なしで編集・書き出し**：展開先の `floatctl launch` は、`--no-audio` の有無によらず隣の `float-headless` を使う。`--no-audio` を付ければ音声機器も不要だが、ALSA と D-Bus の共有ライブラリは起動時に必要。最小環境では `apt-get install --no-install-recommends libasound2t64 libdbus-1-3 libstdc++6` を実行し、`ldd ./float-headless` で不足を確認する。GUI に依存する外部プラグインの動作は別途確認が必要。
 - **GUI**：`float-desktop` には上記に加え GTK 3 と WebKitGTK 4.1 が必要。`ldd ./float-desktop` で確認する。deb は GUI 用のパッケージなので、ヘッドレス操作だけに使う場合も GTK の依存関係をインストールする。GTK を導入できない環境では展開版を使う。
 
-展開版には `floatctl`、`float-headless`、`float-desktop`、`float-plugin-host`、`float-vst3-scanner`、`float-mp3-encoder` と `factory/`、`third-party/`、ライセンス等が入る。`float-headless` のない旧い展開版では `float-desktop --headless` を使うため `--no-audio` でも GTK が必要。
+展開版には `floatctl`、`float-headless`、`float-desktop`、`float-plugin-host`、`float-vst3-scanner`、`float-mp3-encoder` と `factory/`、`third-party/`、ライセンス等が入る。`float-headless` のない旧い展開版では `float-desktop --headless` を使うため、ヘッドレスでも GTK が必要。
 
 配布元を確認し、同じディレクトリで `sha256sum -c <アーカイブ名>.sha256` を実行してから、実行可能な場所に `tar -xzf <アーカイブ名>` で展開する。展開先のファイルは別々に移動しない。コマンドの一覧と操作の手順は `floatctl guide` でも読める。
 
@@ -88,8 +88,6 @@ deb と展開版のチェックサム、`sha256sum -c` による検証、受け�
 ```sh
 bash scripts/release-linux.sh "$DEB" "$OUT"
 ```
-
-macOS の Docker Desktop で外付け APFS を bind mount すると、同梱するファイルの読み取り権限が失われ、deb の作成が `Permission denied` で止まることがある。検証時は `CARGO_TARGET_DIR` だけでなく、`git archive HEAD` で取り出したソースも Docker の名前付き volume に置き、そこで `bun install --frozen-lockfile` と `bun run bundle --bundles deb` を実行した。
 
 出荷する tar.gz を空のディレクトリに展開し、補助プログラムや音源を含むディレクトリ全体を読み取り専用で Docker に渡す。`--portable` なしは開発用の 2 本だけの検証になる。
 

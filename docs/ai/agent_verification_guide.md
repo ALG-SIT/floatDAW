@@ -91,6 +91,12 @@ GTK があるホストで旧入口を確認する場合は `floatctl` と `float
 `python3 scripts/verify_installed_headless.py --install-root DIR --output OUT --headless-smoke --expect-runtime float-desktop`
 を実行する。`--expect-runtime` は選択を強制せず、初回と再起動時の実体を照合する。
 
+出荷する tar.gz の検証は `--portable` を付けて展開先のディレクトリ全体を渡す（`docs/linux_portable.md`）。
+macOS の Docker Desktop で外付け APFS を bind mount すると、同梱するファイルの読み取り権限が失われ、
+deb の作成が `Permission denied` で止まることがある。そのときは `CARGO_TARGET_DIR` だけでなく、
+`git archive HEAD` で取り出したソースも Docker の名前付き volume に置き、そこで
+`bun install --frozen-lockfile` と `bun run bundle --bundles deb` を実行する。
+
 `FLOAT_CONFIG_DIR` を検証専用ディレクトリへ設定する。PowerShell では、例えば
 `$env:FLOAT_CONFIG_DIR = "$PWD\tmp\agent-check\config"` と指定する。
 
@@ -323,13 +329,13 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node scripts/ui-screens.mjs --out /tmp
 ```sh
 python3 scripts/verify_installed_headless.py --install-root '/Applications/Float DAW.app' --output tmp/installed-acceptance
 # Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
-# Linux (.deb/.rpm): python3 scripts/verify_installed_headless.py --install-root /usr/bin --output tmp/installed-acceptance
+# Linux (.deb/.rpm): python3 scripts/verify_installed_headless.py --install-root /usr/bin --expect-runtime float-headless --output tmp/installed-acceptance
 ```
 
 この検証スクリプトはPythonを使う。headless操作とEmbeddingGemma 2による音色検索には、Pythonは不要である。
-インストール済みの5バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
+インストール済みのバイナリ（Linuxは`float-headless`を含む6本、macOSとWindowsは5本）のみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
 MIDI作成、preview、Undo／Redo、RT capture、save/restart、WAV・FLAC・MP3・M4Aの書き出しと読み戻し、
-同梱デモの読み込みと再生を検証する。Linuxでは`/usr/bin`の隣の`lib/Float DAW`をリソースとして読む。`--plugin-id`で実音源も指定できる。
+同梱デモの読み込みと再生を検証する。Linuxで`--expect-runtime float-headless`を付けると、`float-headless`の欠落と、起動した実行ファイルの食い違いを失敗にする（付けないと、`float-headless`のない旧い配布物として`float-desktop`で通る）。Linuxでは`/usr/bin`の隣の`lib/Float DAW`をリソースとして読む。`--plugin-id`で実音源も指定できる。
 保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの
 実インストール後に同じ検証を実行する。
 
