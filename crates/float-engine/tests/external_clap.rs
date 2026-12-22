@@ -590,6 +590,38 @@ fn invalid_slot(mut commands: Vec<Command>) {
     assert!(out.chunks_exact(2).all(|x| x[0] == x[1]));
 }
 #[test]
+fn review_seek() {
+    discontinuity(false);
+}
+#[test]
+fn review_stop() {
+    discontinuity(true);
+}
+fn discontinuity(stop: bool) {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 5.)]);
+    if stop {
+        s.transport().stop()
+    } else {
+        assert!(s.transport().seek(2048));
+    }
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    eprintln!(
+        "stop={stop} model={:?} value={} health={:?}",
+        s.project().tracks()[2].chain()[0].params(),
+        read(&s),
+        s.snapshot().plugin_health()
+    );
+    assert_eq!(read(&s), 5.);
+}
+#[test]
 fn external_busy_read() {
     let rig = Rig::new();
     let s = rig.service(existing("test.busy"), 128);

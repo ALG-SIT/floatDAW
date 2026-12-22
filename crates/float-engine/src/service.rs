@@ -4269,6 +4269,26 @@ impl EngineService {
                 }
             }
         }
+        // Publishing an identical graph would tie a pure control edit to adoption:
+        // an immediate seek/stop freezes that adoption on a different transport.
+        // Keep the candidate for validation and admission, not publication.
+        let retained_clap_only = !force_rebuild
+            && capture.is_none()
+            && !clap_updates.is_empty()
+            && effect_updates.as_ref().is_some_and(|updates| {
+                updates.iter().all(|(id, _, _)| {
+                    graph
+                        .as_ref()
+                        .and_then(|g| g.native_plugin_editor(*id))
+                        .is_some_and(|editor| {
+                            editor.chain.is_clap_child()
+                                && self
+                                    .runtime
+                                    .native_plugin_editor(*id)
+                                    .is_some_and(|old| editor.same_processor(&old))
+                        })
+                })
+            });
         let result = staged_bus.commit_draft(draft, context)?;
         // Do not commit a generation that the callback can only defer forever.
         // Validate retained helper receipts while the old graph is still authoritative;
@@ -4289,8 +4309,13 @@ impl EngineService {
         self.bus = staged_bus;
         if let Some(graph) = graph {
             let publication = publication.expect("every compiled graph has a reservation");
-            self.runtime.publish_reserved(publication, graph);
-            self.next_generation = self.next_generation.saturating_add(1);
+            if retained_clap_only {
+                self.runtime.abort_graph_activation(&graph);
+                drop(publication);
+            } else {
+                self.runtime.publish_reserved(publication, graph);
+                self.next_generation = self.next_generation.saturating_add(1);
+            }
         }
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs

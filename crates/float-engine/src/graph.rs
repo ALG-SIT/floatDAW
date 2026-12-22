@@ -11728,6 +11728,9 @@ impl CompiledTrack {
             for p in &self.processors[staged.first_foreign..] {
                 if let CompiledProcessorKind::SandboxGain(chain) = &p.processor
                     && chain.is_clap_child()
+                    && chain.automation_epoch_is_ready(
+                        self.native_automation_epoch.load(Ordering::Acquire),
+                    )
                 {
                     chain.drain_clap_parameters();
                 }
