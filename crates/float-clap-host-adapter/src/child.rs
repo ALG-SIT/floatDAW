@@ -9,6 +9,7 @@ use clack_host::{
     prelude::*,
     utils::Cookie,
 };
+use clap_sys::events::{CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI2};
 use std::{
     path::Path,
     sync::{
@@ -264,7 +265,9 @@ impl ChildClapInstance {
                 return Err("only mono/stereo buses supported");
             }
             let main = p.flags.contains(AudioPortFlags::IS_MAIN);
-            if main != (i == 0) || ports.iter().any(|v: &Port| v.id == p.id.get()) {
+            // CLAP allows a direction without a main port (a synth with only a
+            // sidechain input). When one exists it must be the first.
+            if (main && i != 0) || ports.iter().any(|v: &Port| v.id == p.id.get()) {
                 return Err("invalid main bus or duplicate port");
             }
             ports.push(Port {
@@ -418,16 +421,23 @@ struct Out {
     buffer: EventBuffer,
     capacity: usize,
     failed: bool,
+    dropped: u32,
 }
 impl OutputEventBuffer for Out {
     fn try_push(&mut self, event: &UnknownEvent) -> std::result::Result<(), TryPushError> {
         // EventBuffer reserves room for transport-sized records. Never retain a
         // foreign SysEx payload pointer or copy an unbounded extension record.
-        if self.buffer.len() as usize >= self.capacity
-            || event.as_bytes().len() > size_of::<TransportEvent>()
-            || event.as_core_event().is_none()
-            || event.header().type_id() == clap_sys::events::CLAP_EVENT_MIDI_SYSEX
-        {
+        // Match the raw type: clack 0.1.0 does not classify parameter gestures.
+        let header = event.header().as_raw();
+        let supported = header.space_id == CLAP_CORE_EVENT_SPACE_ID
+            && (header.type_ <= CLAP_EVENT_MIDI || header.type_ == CLAP_EVENT_MIDI2)
+            && event.as_bytes().len() <= size_of::<TransportEvent>();
+        if !supported {
+            // Refuse the record but keep the block: its audio is still valid.
+            self.dropped = self.dropped.saturating_add(1);
+            return Err(TryPushError::new());
+        }
+        if self.buffer.len() as usize >= self.capacity {
             self.failed = true;
             return Err(TryPushError::new());
         }
@@ -477,6 +487,7 @@ impl Stopped {
             buffer: EventBuffer::with_capacity(capacity),
             capacity,
             failed: false,
+            dropped: 0,
         };
         match processor.start_processing() {
             Ok(processor) => Ok(ChildClapProcessor {
@@ -519,6 +530,11 @@ impl ChildClapProcessor {
     /// Bounded plugin events, valid until the next block.
     pub fn events(&self) -> &EventBuffer {
         &self.out.buffer
+    }
+    /// Plugin events refused in the last block: SysEx, foreign event spaces and
+    /// oversized records. They do not fail the block.
+    pub fn dropped(&self) -> u32 {
+        self.out.dropped
     }
     fn prepare(&mut self, frames: usize, events: &[Input]) -> Result<()> {
         if events.len() > self.out.capacity {
@@ -636,6 +652,7 @@ impl ChildClapProcessor {
             }));
         self.out.buffer.clear();
         self.out.failed = false;
+        self.out.dropped = 0;
         let status = self
             .processor
             .process(
@@ -649,7 +666,7 @@ impl ChildClapProcessor {
             .map_err(|_| "process failed")?;
         self.time = self.time.wrapping_add(frames as u64);
         if self.out.failed {
-            return Err("output event overflow or unsupported event");
+            return Err("output event overflow");
         }
         Ok(status)
     }

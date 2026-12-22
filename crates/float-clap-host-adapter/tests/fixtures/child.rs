@@ -31,7 +31,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
-static IDS: [clap_plugin_descriptor; 9] = [
+static IDS: [clap_plugin_descriptor; 12] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
     descriptor(c"test.synth"),
@@ -41,6 +41,9 @@ static IDS: [clap_plugin_descriptor; 9] = [
     descriptor(c"test.wide"),
     descriptor(c"test.aux"),
     descriptor(c"test.flood"),
+    descriptor(c"test.nomain"),
+    descriptor(c"test.latemain"),
+    descriptor(c"test.gesture"),
 ];
 struct Data {
     host: *const clap_host,
@@ -146,7 +149,7 @@ unsafe extern "C" fn audio_count(p: *const clap_plugin, input: bool) -> u32 {
     match id(p).to_bytes() {
         b"test.midi" => 0,
         b"test.synth" if input => 0,
-        b"test.aux" if input => 2,
+        b"test.aux" | b"test.latemain" if input => 2,
         _ => 1,
     }
 }
@@ -162,7 +165,13 @@ unsafe extern "C" fn audio_get(
     info.write(clap_audio_port_info {
         id: i,
         name: [0; 256],
-        flags: if i == 0 { CLAP_AUDIO_PORT_IS_MAIN } else { 0 },
+        flags: match (id(p).to_bytes(), input) {
+            (b"test.nomain", true) => 0,
+            (b"test.latemain", true) if i == 1 => CLAP_AUDIO_PORT_IS_MAIN,
+            (b"test.latemain", true) => 0,
+            _ if i == 0 => CLAP_AUDIO_PORT_IS_MAIN,
+            _ => 0,
+        },
         channel_count: if id(p) == c"test.wide" {
             6
         } else if i == 1 {
@@ -261,6 +270,41 @@ unsafe extern "C" fn process(
     if kind == b"test.abort" {
         eprintln!("fixture: abort in process");
         std::process::abort()
+    }
+    if kind == b"test.gesture" {
+        // Begin and end fill the test capacity of two. The SysEx between them
+        // must be refused without turning into an overflow.
+        let header = |type_, size: usize| clap_event_header {
+            size: size as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_,
+            flags: 0,
+        };
+        let gesture = |type_| clap_event_param_gesture {
+            header: header(type_, std::mem::size_of::<clap_event_param_gesture>()),
+            param_id: 7,
+        };
+        let begin = gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN);
+        let end = gesture(CLAP_EVENT_PARAM_GESTURE_END);
+        let sysex = clap_event_midi_sysex {
+            header: header(
+                CLAP_EVENT_MIDI_SYSEX,
+                std::mem::size_of::<clap_event_midi_sysex>(),
+            ),
+            port_index: 0,
+            buffer: null(),
+            size: 0,
+        };
+        let push = (*b.out_events).try_push.unwrap();
+        let accepted = [
+            push(b.out_events, &begin.header),
+            push(b.out_events, &sysex.header),
+            push(b.out_events, &end.header),
+        ];
+        if accepted != [true, false, true] {
+            return CLAP_PROCESS_ERROR;
+        }
     }
     let d = data(p);
     let events = &*b.in_events;

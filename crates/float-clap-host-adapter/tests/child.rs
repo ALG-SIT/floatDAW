@@ -104,7 +104,7 @@ fn exact_id() {
         assert_eq!(creates, ["fixture: create test.delay"]);
         return;
     }
-    assert_eq!(scan_clap_binary(fixture()).unwrap().descriptors.len(), 9);
+    assert_eq!(scan_clap_binary(fixture()).unwrap().descriptors.len(), 12);
     for (id, why) in [
         ("", "empty descriptor ID"),
         ("  ", "empty descriptor ID"),
@@ -272,9 +272,33 @@ fn reject_layout() {
     for (id, why) in [
         ("test.midi", "no audio output"),
         ("test.wide", "only mono/stereo buses supported"),
+        ("test.latemain", "invalid main bus or duplicate port"),
     ] {
         assert_eq!(open(id).activate(48000., 128, 2).err(), Some(why));
     }
+}
+#[test]
+fn main_bus_optional() {
+    let mut m = open("test.nomain");
+    let s = activate(&mut m);
+    assert!(!s.layout().inputs[0].main && s.layout().outputs[0].main);
+    let mut p = start(s);
+    p.process(128, &[&ONE, &ONE], &[]).unwrap();
+    assert_eq!(p.output(0, 0), ONE);
+    m.deactivate(p.stop()).unwrap();
+}
+#[test]
+fn gestures_kept_unsupported_dropped() {
+    let mut m = open("test.gesture");
+    let mut p = start(activate(&mut m));
+    for frames in [128, 1] {
+        p.process(frames, &[&ONE, &ONE], &[]).unwrap();
+        let types: Vec<u16> = p.events().iter().map(|e| e.header().type_id()).collect();
+        assert_eq!(types, [7, 8]);
+        assert_eq!(p.dropped(), 1);
+        assert_eq!(p.output(0, 0)[..frames], ONE[..frames]);
+    }
+    m.deactivate(p.stop()).unwrap();
 }
 #[test]
 fn bounded_process() {
@@ -296,10 +320,7 @@ fn bounded_process() {
         if id == "test.gain" {
             result.unwrap();
         } else {
-            assert_eq!(
-                result.err(),
-                Some("output event overflow or unsupported event")
-            );
+            assert_eq!(result.err(), Some("output event overflow"));
         }
         m.deactivate(p.stop()).unwrap();
     }
