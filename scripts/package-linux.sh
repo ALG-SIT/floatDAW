@@ -17,7 +17,7 @@ trap 'rm -rf "$work"' EXIT
 dpkg-deb -x "$deb" "$work/pkg"
 app="$work/$name"
 mkdir "$app"
-for bin in float-desktop floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
+for bin in float-desktop float-headless floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
   src="$work/pkg/usr/bin/$bin"
   test -x "$src"
   mv "$src" "$app/"

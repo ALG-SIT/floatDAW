@@ -29,3 +29,20 @@ class SmokeTests(unittest.TestCase):
                 expected.unlink()
                 with self.assertRaisesRegex(RuntimeError, 'runtime mismatch'):
                     verify.verify_runtime(123, expected)
+
+    def test_normal_mode_selects_installed_linux_runtime_and_requires_explicit_choice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = ['--install-root', tmp, '--output', 'out']
+            with patch.object(verify.sys, 'platform', 'linux'):
+                args = verify.parse_args(common)
+                self.assertEqual(verify.expected_runtime(args, root), 'float-desktop')
+                required = verify.parse_args(common + ['--expect-runtime', 'float-headless'])
+                self.assertIn('float-headless', verify.package_binaries(required, root))
+                (root / 'float-headless').touch()
+                self.assertEqual(verify.expected_runtime(args, root), 'float-headless')
+                self.assertIn('float-headless', verify.package_binaries(args, root))
+            for platform in ('win32', 'darwin'):
+                with patch.object(verify.sys, 'platform', platform):
+                    self.assertNotIn('float-headless', verify.package_binaries(args, root))
+                    self.assertEqual(verify.expected_runtime(args, root), 'float-desktop')
