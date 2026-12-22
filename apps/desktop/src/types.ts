@@ -380,6 +380,8 @@ export interface AppSettings {
     master_output?: { mode: "stereo" | "mono"; first_channel: number };
     sample_rate: number | null;
     buffer_size: number | null;
+    /** Linux capture period request. Absent or null uses 256 frames. */
+    input_period_frames?: 256 | 512 | 1024 | null;
     default_input_device: string | null;
     metronome_volume: number;
   };

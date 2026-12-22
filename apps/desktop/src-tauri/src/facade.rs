@@ -1131,6 +1131,7 @@ pub struct DesktopFacade {
     backend: Arc<Mutex<BackendStatusView>>,
     recording: Arc<Mutex<RecordingController>>,
     recording_operation: Arc<Mutex<()>>,
+    recording_settings_path: Option<PathBuf>,
     imports: Arc<ImportManager>,
     prior_history: Arc<Vec<PriorHistoryEntryView>>,
     prior_history_truncated: bool,
@@ -1185,6 +1186,12 @@ impl DesktopFacade {
     #[must_use]
     pub fn with_container(mut self, container: Option<PathBuf>) -> Self {
         self.container = container;
+        self
+    }
+
+    /// Shares the application settings file used by GUI and automation writes.
+    pub(crate) fn with_recording_settings_path(mut self, path: PathBuf) -> Self {
+        self.recording_settings_path = Some(path);
         self
     }
 
@@ -1316,6 +1323,7 @@ impl DesktopFacade {
             backend,
             recording: Arc::new(Mutex::new(RecordingController::default())),
             recording_operation: Arc::new(Mutex::new(())),
+            recording_settings_path: None,
             imports: Arc::new(ImportManager::new()),
             prior_history: Arc::new(prior_history),
             prior_history_truncated: audit.truncated,
@@ -1827,6 +1835,10 @@ impl DesktopFacade {
         match kind {
             TrackKind::Audio => {
                 let sample_rate = snapshot.project().meta().sample_rate();
+                let block_size = crate::settings::recording_input_period(
+                    self.recording_settings_path.as_deref(),
+                    controller.status.input_source.as_deref(),
+                );
                 let path = self
                     .project_dir
                     .join("media")
@@ -1861,7 +1873,7 @@ impl DesktopFacade {
                     device_id: audio_input_device_id(controller.status.input_source.as_deref()),
                     sample_rate,
                     channels: capture_channels,
-                    block_size: 256,
+                    block_size,
                 };
                 let capture_gate = AudioCaptureGate::new();
                 let callback =

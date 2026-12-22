@@ -102,14 +102,21 @@ impl DesktopRuntime {
         ));
     }
 
-    pub(crate) fn reconfigure_audio(
+    /// Applies live output and metronome settings outside the audio callback.
+    pub(crate) fn apply_audio_settings(
         &self,
-        settings: &crate::settings::AudioSettings,
+        audio: &crate::settings::AudioSettings,
+        input_period_changed: bool,
     ) -> Result<(), String> {
         // The audio mutex only guards the host handle; it must stay held while the
         // reconfigure round trip runs because that is the sole way to reach the host.
-        if let Some(audio_host) = self.audio.lock().map_err(|e| e.to_string())?.as_ref() {
-            // Match startup: an unset request retains the project rate. Applying
+        if let Some(host) = self
+            .audio
+            .lock()
+            .map_err(|_| "audio host lock poisoned")?
+            .as_ref()
+        {
+            // Match startup: an unset rate request preserves the project rate. Applying
             // a device/buffer change must not silently resample a 48 kHz project.
             let project_rate = self
                 .service()
@@ -118,12 +125,17 @@ impl DesktopRuntime {
                 .project()
                 .meta()
                 .sample_rate();
-            let sample_rate = settings.sample_rate_for_project(project_rate);
-            let buffer_size = settings.buffer_size.unwrap_or(256);
-            let device_id = settings.output_device.clone();
-            audio_host.reconfigure(device_id, settings.master_output, sample_rate, buffer_size)?;
+            // An unapplied metronome change is not a period-only edit either.
+            let skip_if_unchanged = input_period_changed
+                && audio.metronome_volume == self.service().transport().metronome_volume();
+            host.apply_settings(audio, project_rate, skip_if_unchanged)?;
         }
-        Ok(())
+        // Read the metronome flag straight from the shared transport atomics instead of
+        // building a full project state snapshot through the Service thread.
+        let enabled = self.service().transport().is_metronome_enabled();
+        self.facade
+            .set_metronome(enabled, audio.metronome_volume)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn mcp_url(&self) -> Result<Option<String>, String> {

@@ -50,6 +50,102 @@ fn headless_rpc_with_config(
     runtime.shutdown().unwrap();
 }
 
+fn wait_for_null_output(facade: &float_desktop::DesktopFacade) {
+    let status = facade.backend_status();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while status.lock().unwrap().actual_buffer_size.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "null output did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn input_period_apply_applies_previously_saved_output() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+
+    headless_rpc(|facade, ctx| {
+        wait_for_null_output(facade);
+        let status = facade.backend_status();
+        assert_eq!(status.lock().unwrap().actual_buffer_size, Some(256));
+        let mut settings = dispatch(ctx, "get_app_settings", &json!({})).unwrap();
+        settings["audio"]["buffer_size"] = json!(128);
+        dispatch(
+            ctx,
+            "set_app_settings",
+            &json!({"settings": settings, "apply_audio": false}),
+        )
+        .unwrap();
+        assert_eq!(status.lock().unwrap().actual_buffer_size, Some(256));
+
+        let mut saved = dispatch(ctx, "get_app_settings", &json!({})).unwrap();
+        assert_eq!(saved["audio"]["buffer_size"], 128);
+        saved["audio"]["input_period_frames"] = json!(512);
+        dispatch(
+            ctx,
+            "set_app_settings",
+            &json!({"settings": saved, "apply_audio": true}),
+        )
+        .unwrap();
+        assert_eq!(status.lock().unwrap().actual_buffer_size, Some(128));
+        assert_eq!(
+            dispatch(ctx, "get_app_settings", &json!({})).unwrap(),
+            saved
+        );
+    });
+}
+
+#[test]
+fn input_period_apply_leaves_matching_live_output_running() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+
+    headless_rpc(|facade, ctx| {
+        wait_for_null_output(facade);
+        let status = facade.backend_status();
+        // A null-host reconfiguration would replace the status detail.
+        let detail = "running without reinitialization";
+        status.lock().unwrap().detail = detail.to_owned();
+        let mut settings = dispatch(ctx, "get_app_settings", &json!({})).unwrap();
+        settings["audio"]["input_period_frames"] = json!(1024);
+        dispatch(
+            ctx,
+            "set_app_settings",
+            &json!({"settings": settings, "apply_audio": true}),
+        )
+        .unwrap();
+        assert_eq!(status.lock().unwrap().detail, detail);
+        assert_eq!(
+            dispatch(ctx, "get_app_settings", &json!({})).unwrap(),
+            settings
+        );
+    });
+}
+
+#[test]
+fn input_period_apply_explicitly_reapplies_output_if_period_is_unchanged() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+
+    headless_rpc(|facade, ctx| {
+        wait_for_null_output(facade);
+        let status = facade.backend_status();
+        let original_detail = status.lock().unwrap().detail.clone();
+        status.lock().unwrap().detail = "not reconfigured yet".to_owned();
+        let settings = dispatch(ctx, "get_app_settings", &json!({})).unwrap();
+        dispatch(
+            ctx,
+            "set_app_settings",
+            &json!({"settings": settings, "apply_audio": true}),
+        )
+        .unwrap();
+        assert_eq!(status.lock().unwrap().detail, original_detail);
+    });
+}
+
 // Music exposes its routing Master in the same track list as user tracks.
 fn initial_music_master(facade: &float_desktop::DesktopFacade) -> (float_core::TrackId, u64) {
     let state = facade.query_state().unwrap();
