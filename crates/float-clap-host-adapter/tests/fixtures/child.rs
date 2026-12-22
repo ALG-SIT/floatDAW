@@ -31,7 +31,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
-static IDS: [clap_plugin_descriptor; 12] = [
+static IDS: [clap_plugin_descriptor; 13] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
     descriptor(c"test.synth"),
@@ -44,6 +44,7 @@ static IDS: [clap_plugin_descriptor; 12] = [
     descriptor(c"test.nomain"),
     descriptor(c"test.latemain"),
     descriptor(c"test.gesture"),
+    descriptor(c"test.clock"),
 ];
 struct Data {
     host: *const clap_host,
@@ -340,11 +341,15 @@ unsafe extern "C" fn process(
                 b"test.gain" => x * 10f32.powf(d.db as f32 / 20.),
                 b"test.delay" => std::mem::replace(&mut d.ring[ch][d.pos], x),
                 b"test.aux" => x + *(*(*b.audio_inputs.add(1)).data32).add(frame),
+                b"test.clock" => b.steady_time as f32,
                 _ => x,
             };
             *(*(*b.audio_outputs).data32.add(ch)).add(frame) = y;
         }
         d.pos = (d.pos + 1) % d.delay;
+    }
+    if kind == b"test.clock" && b.frames_count == 3 {
+        return CLAP_PROCESS_ERROR;
     }
     CLAP_PROCESS_CONTINUE
 }

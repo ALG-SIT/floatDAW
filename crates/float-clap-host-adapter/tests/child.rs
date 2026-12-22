@@ -104,7 +104,7 @@ fn exact_id() {
         assert_eq!(creates, ["fixture: create test.delay"]);
         return;
     }
-    assert_eq!(scan_clap_binary(fixture()).unwrap().descriptors.len(), 12);
+    assert_eq!(scan_clap_binary(fixture()).unwrap().descriptors.len(), 13);
     for (id, why) in [
         ("", "empty descriptor ID"),
         ("  ", "empty descriptor ID"),
@@ -298,6 +298,24 @@ fn gestures_kept_unsupported_dropped() {
         assert_eq!(p.dropped(), 1);
         assert_eq!(p.output(0, 0)[..frames], ONE[..frames]);
     }
+    m.deactivate(p.stop()).unwrap();
+}
+#[test]
+fn steady_time_monotonic() {
+    let mut m = open("test.clock");
+    let mut p = start(activate(&mut m));
+    let clock = |p: &mut ChildClapProcessor, frames| {
+        p.process(frames, &[&ONE, &ONE], &[])
+            .map(|_| p.output(0, 0)[0])
+    };
+    assert_eq!(clock(&mut p, 8), Ok(0.));
+    let mut p = start(p.stop());
+    assert_eq!(clock(&mut p, 5), Ok(8.));
+    assert_eq!(clock(&mut p, 3), Err("process failed"));
+    assert_eq!(clock(&mut p, 1), Ok(16.));
+    m.deactivate(p.stop()).unwrap();
+    let mut p = start(activate(&mut m));
+    assert_eq!(clock(&mut p, 1), Ok(0.));
     m.deactivate(p.stop()).unwrap();
 }
 #[test]

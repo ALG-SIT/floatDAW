@@ -382,6 +382,7 @@ impl ChildClapInstance {
             layout,
             frames: frames as usize,
             capacity,
+            time: 0,
         })
     }
     /// Consume the stopped processor on its originating main thread.
@@ -399,6 +400,8 @@ pub struct Stopped {
     layout: Layout,
     frames: usize,
     capacity: usize,
+    /// Steady time of the next block. Stopping does not rewind it.
+    time: u64,
 }
 impl Stopped {
     /// Inspect the negotiated contract before transfer.
@@ -479,6 +482,7 @@ impl Stopped {
             layout,
             frames,
             capacity,
+            time,
         } = self;
         let inputs = Buses::new(&layout.inputs, frames);
         let outputs = Buses::new(&layout.outputs, frames);
@@ -498,13 +502,14 @@ impl Stopped {
                 outputs,
                 events,
                 out,
-                time: 0,
+                time,
             }),
             Err(err) => Err(Box::new(Self {
                 processor: err.into_stopped_processor(),
                 layout,
                 frames,
                 capacity,
+                time,
             })),
         }
     }
@@ -521,6 +526,7 @@ impl ChildClapProcessor {
             layout: self.layout,
             frames: self.frames,
             capacity: self.out.capacity,
+            time: self.time,
         }
     }
     /// Planar output from the last successful block. Read only the processed prefix.
@@ -653,18 +659,17 @@ impl ChildClapProcessor {
         self.out.buffer.clear();
         self.out.failed = false;
         self.out.dropped = 0;
-        let status = self
-            .processor
-            .process(
-                &input,
-                &mut output,
-                &InputEvents::from_buffer(&self.events),
-                &mut OutputEvents::from_buffer(&mut self.out),
-                Some(self.time),
-                None,
-            )
-            .map_err(|_| "process failed")?;
+        let status = self.processor.process(
+            &input,
+            &mut output,
+            &InputEvents::from_buffer(&self.events),
+            &mut OutputEvents::from_buffer(&mut self.out),
+            Some(self.time),
+            None,
+        );
+        // The plugin saw this block even when it reports an error.
         self.time = self.time.wrapping_add(frames as u64);
+        let status = status.map_err(|_| "process failed")?;
         if self.out.failed {
             return Err("output event overflow");
         }
