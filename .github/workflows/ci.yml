@@ -279,7 +279,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-agent-acceptance
+          prefix-key: v2-agent-acceptance-ubuntu-24.04
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
@@ -354,6 +354,8 @@ jobs:
             ${{ runner.temp }}/float-agent-accept/analyze.json
             ${{ runner.temp }}/float-shared-production/shared-production-report.json
             ${{ runner.temp }}/float-ui-layout/*.png
+            ${{ runner.temp }}/no-gtk/
+            ${{ runner.temp }}/desktop-smoke/report.json
           retention-days: 7
 
   miri:

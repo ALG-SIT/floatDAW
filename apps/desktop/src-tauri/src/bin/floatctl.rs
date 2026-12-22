@@ -59,7 +59,8 @@ RUNTIME
     5. PATH (`float-headless`, then `float-desktop` only on spawn NotFound)
   A started runtime is never replaced on failure.
 
-Exit codes: 0 ok, 1 RPC/transport error, 2 usage error.";
+Exit codes: 0 ok, 1 RPC/transport error, 2 usage error. `launch` returns the runtime's own
+exit code when the runtime fails before publishing discovery (1 if a signal killed it).";
 
 static ERROR_JSON: AtomicBool = AtomicBool::new(false);
 
@@ -523,6 +524,8 @@ fn launch(args: &[String]) {
             {
                 let _ = std::io::copy(&mut file, &mut std::io::stderr());
             }
+            // A signal has no exit code and may leave the log empty: always name the status.
+            eprintln!("floatctl: runtime exited before publishing discovery ({status})");
             std::process::exit(status.code().unwrap_or(1));
         }
         fail(format!(
@@ -1148,18 +1151,33 @@ mod resolve_runtime_tests {
         let root = fixture_root("floatctl_bundle");
         let macos = root.join("Contents").join("MacOS");
         let resources = root.join("Contents").join("Resources");
-        let exe = resources.join(if cfg!(windows) {
+        let name = if cfg!(windows) {
             "floatctl.exe"
         } else {
             "floatctl"
-        });
-        touch(&exe);
+        };
+        // Contents/Resources finds the bundle through the `Contents` directory name, the
+        // bundle root through its `Contents` child: two separate probes.
+        let exes = [resources.join(name), root.join(name)];
+        for exe in &exes {
+            touch(exe);
+        }
+        let desktop = macos.join(RUNTIME_EXE_NAMES[1]);
+        touch(&desktop);
+        for exe in &exes {
+            assert_eq!(
+                resolve_runtime_exe(&search(Some(exe), &[])).unwrap(),
+                desktop
+            );
+        }
         let runtime = macos.join(RUNTIME_EXE_NAMES[0]);
         touch(&runtime);
-        assert_eq!(
-            resolve_runtime_exe(&search(Some(&exe), &[])).unwrap(),
-            runtime
-        );
+        for exe in &exes {
+            assert_eq!(
+                resolve_runtime_exe(&search(Some(exe), &[])).unwrap(),
+                runtime
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1167,12 +1185,19 @@ mod resolve_runtime_tests {
     fn extra_install_dirs_cover_non_path_installs() {
         let root = fixture_root("floatctl_extradir");
         let install = root.join("Float DAW");
-        let runtime = install.join(RUNTIME_EXE_NAMES[0]);
-        touch(&runtime);
+        let desktop = install.join(RUNTIME_EXE_NAMES[1]);
+        touch(&desktop);
         let elsewhere = root.join("bin").join("floatctl");
         touch(&elsewhere);
+        let dirs = [install.clone()];
         assert_eq!(
-            resolve_runtime_exe(&search(Some(&elsewhere), &[install])).unwrap(),
+            resolve_runtime_exe(&search(Some(&elsewhere), &dirs)).unwrap(),
+            desktop
+        );
+        let runtime = install.join(RUNTIME_EXE_NAMES[0]);
+        touch(&runtime);
+        assert_eq!(
+            resolve_runtime_exe(&search(Some(&elsewhere), &dirs)).unwrap(),
             runtime
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1180,10 +1205,11 @@ mod resolve_runtime_tests {
 
     #[test]
     fn path_retries_only_spawn_not_found() {
-        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        use std::io::ErrorKind::{InvalidInput, NotFound, PermissionDenied};
         for (installed, error, expected) in [
             (None, NotFound, vec!["float-headless", "float-desktop"]),
             (None, PermissionDenied, vec!["float-headless"]),
+            (None, InvalidInput, vec!["float-headless"]),
             (
                 Some(Path::new("float-headless")),
                 NotFound,

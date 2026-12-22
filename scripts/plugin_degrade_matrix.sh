@@ -3,7 +3,9 @@
 # "unavailable", no crash) when each foreign plug-in backend is missing.
 #
 # Usage: scripts/plugin_degrade_matrix.sh [--bin-dir target/debug] [--work DIR] [--keep]
-# Requires: python3; float-desktop, floatctl, float-audio-lab built (cargo build -p float-desktop -p float-tools --bins).
+# Requires: python3; float-headless, float-desktop, floatctl, float-audio-lab built
+# (cargo build -p float-desktop -p float-runtime -p float-tools --bins). floatctl launch prefers the
+# float-headless next to it, so a stale one from an earlier build would be the binary under test.
 set -euo pipefail
 
 BIN_DIR="target/debug"
@@ -30,7 +32,7 @@ FIXTURES="$(cd "$(dirname "$0")" && pwd)/fixtures"
 CLAP_INSTANCE="00000000-0000-4000-8000-0000000000c1"
 
 cleanup() {
-  pkill -f "float-desktop --headless --project $WORK" >/dev/null 2>&1 || true
+  pkill -f "float-(headless|desktop) --headless --project $WORK" >/dev/null 2>&1 || true
   [ "$KEEP" = 1 ] || rm -rf "$WORK"
 }
 trap cleanup EXIT

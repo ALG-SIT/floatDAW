@@ -52,6 +52,9 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
   → PATH。隣に `float-desktop` しかなければ別の版の `float-headless` より優先する。
   `$FLOAT_DESKTOP_BIN` は指定したものだけを使う。PATH では `float-headless` の起動が
   `NotFound` のときだけ `float-desktop` を試す。起動後に失敗しても切り替えない。
+  開発ツリーでは `target/debug/float-headless` が先に選ばれる。`-p float-desktop` だけのビルドは
+  これを更新しないので、`-p float-runtime` も一緒にビルドする（古い `float-headless` が残っていると、
+  直したコードではなくそちらが起動する）。
 - GUI シェルを経由せず headless ランタイムだけ使う場合も、プラグイン sidecar の解決は
   実行ファイル隣接が優先される。配布物のVST3能力は、同梱scannerの
   `--capabilities` が返す `vst3_sdk_bridge` で確認する。macOSでは
