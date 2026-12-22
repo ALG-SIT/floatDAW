@@ -1,3 +1,5 @@
+//! Direct desktop-shell dependency checks for runtime modules.
+
 #[test]
 fn runtime_modules_do_not_reference_desktop_shell_directly() {
     let mut references = Vec::new();
