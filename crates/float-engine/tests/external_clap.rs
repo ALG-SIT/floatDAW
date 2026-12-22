@@ -331,6 +331,12 @@ fn gain_bypass_and_reconnect() {
 }
 
 fn existing(id: &str) -> (Project, PlaybackMedia) {
+    existing_with_lanes(id, vec![])
+}
+fn existing_with_lanes(
+    id: &str,
+    lanes: Vec<float_core::AutomationLane>,
+) -> (Project, PlaybackMedia) {
     let (p, m) = audio(signal());
     let old = &p.tracks()[2];
     let wet = Track::from_parts(
@@ -347,7 +353,7 @@ fn existing(id: &str) -> (Project, PlaybackMedia) {
             "old",
             0,
         )],
-        vec![],
+        lanes,
         TrackMixState {
             pan: Pan::new(1.).unwrap(),
             ..Default::default()
@@ -367,6 +373,590 @@ fn existing(id: &str) -> (Project, PlaybackMedia) {
         .unwrap(),
         m,
     )
+}
+fn automated(param: &str, value: f64) -> (Project, PlaybackMedia) {
+    use float_core::{
+        AutomationLane, AutomationLaneId, AutomationPoint, AutomationTarget, AutomationTimebase,
+        CurveShape,
+    };
+    let lane = AutomationLane::new(
+        AutomationLaneId::from_uuid(uid(0x4113_00aa)),
+        AutomationTarget::Plugin {
+            instance_id: iid(FIXTURE_INSTANCE),
+            stable_slot_id: "old".into(),
+            plugin_id: PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "test.gain".into(),
+            },
+            param_id: param.into(),
+        },
+        AutomationTimebase::AbsoluteSample,
+    );
+    let mut json = serde_json::to_value(lane).unwrap();
+    json["points"] =
+        serde_json::json!([(0, -12.), (2080, -12.), (2112, value), (4096, value)].map(
+            |(at, value)| AutomationPoint {
+                at: ClipPlacement::Absolute {
+                    start: SampleTime::new(at).unwrap()
+                },
+                value,
+                curve: CurveShape::Linear,
+            }
+        ));
+    existing_with_lanes("test.gain", vec![serde_json::from_value(json).unwrap()])
+}
+
+fn point(param: &str, value: f64) -> Command {
+    Command::AddAutomationPoint(float_core::AddAutomationPoint {
+        target: format!("{}:{param}", uid(FIXTURE_INSTANCE)),
+        at: ClipPlacement::Absolute {
+            start: SampleTime::new(0).unwrap(),
+        },
+        value,
+        curve: None,
+    })
+}
+fn set(key: &str, value: f64) -> Command {
+    Command::SetEffectParam(float_core::SetEffectParam {
+        instance: iid(FIXTURE_INSTANCE),
+        param_id: key.into(),
+        value,
+    })
+}
+fn read(s: &EngineService) -> f64 {
+    s.external_clap_value(iid(FIXTURE_INSTANCE), 7).unwrap()
+}
+#[test]
+fn external_plain_batch() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    for (k, v) in [
+        ("8", 1.),
+        ("10", 1.),
+        ("07", 1.),
+        ("+7", 1.),
+        ("au:7", 1.),
+        ("7", 25.),
+        ("7", -25.),
+        ("7", f64::NAN),
+        ("7", f64::INFINITY),
+    ] {
+        reject(&mut s, vec![set("7", 12.), set(k, v)]);
+        assert_eq!(read(&s), -6.);
+    }
+    apply(&mut s, vec![set("7", -24.)]);
+    assert_eq!(read(&s), -6.); // no flush implementation: pending until process
+    let mut rt = start(&mut s);
+    for v in [-24., 24., -3., 6.] {
+        if v != -24. {
+            apply(&mut s, vec![set("7", v)]);
+        }
+        process(&mut rt, 128);
+        assert_eq!(read(&s), v);
+    }
+}
+
+// Build only in the test temp directory. Reuse the workspace lock resolution
+// and cached self-CLAP dependencies, without loading vendor code in the engine.
+fn flush_rig() -> Rig {
+    let rig = Rig::new();
+    let bytes = {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("flush.rs"),
+            include_str!("../../float-clap-host-adapter/tests/fixtures/flush.rs"),
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), include_str!("../../../Cargo.lock")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+[package]
+name="flush_fixture"
+version="0.0.0"
+edition="2024"
+[lib]
+crate-type=["cdylib"]
+path="flush.rs"
+[dependencies]
+clack-plugin="=0.1.0"
+clack-extensions={version="=0.1.0",features=["clack-plugin","audio-ports","params"]}
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new(env!("CARGO"))
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("FLUSH_SIGNALS", rig.dir.path())
+            .args(["build", "--offline"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(root.join("target/debug").join(format!(
+            "{}flush_fixture{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        )))
+        .unwrap()
+    };
+    std::fs::write(rig.dir.path().join("flush.clap"), bytes).unwrap();
+    rig.scan();
+    rig
+}
+fn flush_once(id: &str, v: f64, expected: f64) {
+    let rig = flush_rig();
+    let mut s = rig.service(existing("test.flush"), 128);
+    let value = |s: &EngineService, key| s.external_clap_value(iid(FIXTURE_INSTANCE), key);
+    assert_eq!(value(&s, 8), Some(0.));
+    apply(&mut s, vec![set(id, v)]);
+    eprintln!(
+        "flush {id} {v} {:?} {:?}",
+        value(&s, id.parse().unwrap()),
+        s.snapshot().plugin_health()
+    );
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    assert_eq!(value(&s, id.parse().unwrap()), Some(expected));
+    assert_eq!(value(&s, 8), Some(1.));
+    let mut rt = start(&mut s);
+    for _ in 0..3 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(value(&s, id.parse().unwrap()), Some(expected));
+    assert_eq!(value(&s, 8), Some(1.));
+}
+#[test]
+fn external_stopped_stepped_param_rounds_without_crash() {
+    flush_once("9", 1.5, 2.);
+}
+#[test]
+fn external_stopped_float_param_is_not_replayed() {
+    flush_once("7", 0.1, f64::from(0.1f32));
+}
+#[test]
+fn external_stopped_flush_applies_exactly_once() {
+    flush_once("7", 0.5, 0.5);
+}
+#[test]
+fn external_saved_unknown_param_warns_and_bypasses_slot() {
+    invalid_slot(vec![set("999", 2.)]);
+}
+#[test]
+fn external_saved_out_of_range_param_warns_and_bypasses_slot() {
+    invalid_slot(vec![set("7", 25.)]);
+}
+#[test]
+fn external_saved_pending_overflow_warns_and_bypasses_slot() {
+    invalid_slot((10..267).map(|i| set(&i.to_string(), 1.)).collect());
+}
+fn invalid_slot(mut commands: Vec<Command>) {
+    let rig = Rig::new();
+    if commands.len() > 256 {
+        std::fs::write(rig.dir.path().join("many"), []).unwrap();
+    }
+    let (p, m) = existing("test.gain");
+    let mut bus = CommandBus::new(p);
+    let state = float_persist::store_plugin_state(rig.dir.path(), &(-9f64).to_le_bytes()).unwrap();
+    commands.insert(
+        0,
+        Command::LoadPluginPreset(float_core::LoadPluginPreset {
+            instance: iid(FIXTURE_INSTANCE),
+            preset_ref: state.hash.clone(),
+            clear_parameter_overrides: false,
+        }),
+    );
+    for batch in commands.chunks(12) {
+        bus.apply_batch(Batch::new("seed", batch.to_vec()), context(1))
+            .unwrap();
+    }
+    let old = bus.project().clone();
+    let mut s = rig.service((old.clone(), m), 128);
+    assert_eq!(
+        s.snapshot().plugin_health()[0].reason.as_deref(),
+        Some("plugin_parameter_invalid")
+    );
+    reject(&mut s, vec![set("7", 27.)]);
+    s.save_project(rig.dir.path(), "test").unwrap();
+    let loaded = float_persist::load_project(rig.dir.path())
+        .into_loaded()
+        .unwrap();
+    assert_eq!(
+        loaded.project().tracks()[2].chain(),
+        old.tracks()[2].chain()
+    );
+    let mut rt = start(&mut s);
+    let out = process(&mut rt, 128);
+    assert!(peak(&out) > 0.);
+    assert!(out.chunks_exact(2).all(|x| x[0] == x[1]));
+}
+#[test]
+fn external_pending_graph_keeps_quiesce_receipt_on_param_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![insert(WET, 803, "builtin:float.eq", 0)]);
+    let pending = s.activation_status();
+    assert_ne!(
+        pending.callback_active_generation,
+        Some(pending.published_generation)
+    );
+    apply(&mut s, vec![set("7", 5.)]);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    let status = s.activation_status();
+    let out = process(&mut rt, 128);
+    eprintln!("STATUS {status:?} peak={}", peak(&out));
+    assert_eq!(
+        status.callback_active_generation,
+        Some(status.published_generation)
+    );
+    assert!(peak(&out) > 0.);
+    assert_eq!(read(&s), 5.);
+    apply(&mut s, vec![set("7", 2.)]);
+}
+#[test]
+fn external_same_value_does_not_republish() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 5.)]);
+    process(&mut rt, 128);
+    let before = s.activation_status().published_generation;
+    apply(&mut s, vec![set("7", 5.)]);
+    assert_eq!(s.activation_status().published_generation, before);
+}
+#[test]
+fn external_vst3_peer_keeps_pcm_and_health_across_clap_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(
+        &mut s,
+        // Keep the trace IDs 801 and 802 exclusive to mixed_stage_order.
+        vec![insert(DRY, 804, "vst3:dev.floatdaw.sandbox-gain-test", 0)],
+    );
+    let mut rt = start(&mut s);
+    for v in [-6., 5.] {
+        if v == 5. {
+            apply(&mut s, vec![set("7", v)]);
+        }
+        for _ in 0..16 {
+            process(&mut rt, 128);
+        }
+        let position = s.transport().position() as usize;
+        let out = process(&mut rt, 128);
+        assert_eq!(health(&s, 804), PluginHealth::Available);
+        let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+        assert_eq!(left, signal()[position - 128..position]);
+        assert_eq!(read(&s), v);
+    }
+}
+#[test]
+fn external_corrected_saved_value_restores_slot() {
+    let rig = Rig::new();
+    let (p, m) = existing("test.gain");
+    let mut bus = CommandBus::new(p);
+    bus.apply_batch(Batch::new("seed", vec![set("7", 25.)]), context(1))
+        .unwrap();
+    let mut s = rig.service((bus.project().clone(), m), 128);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Unavailable);
+    apply(&mut s, vec![set("7", 3.)]);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    assert_eq!(read(&s), 3.);
+}
+#[test]
+fn external_playing_edit_survives_immediate_seek() {
+    discontinuity(false);
+}
+#[test]
+fn external_playing_edit_survives_immediate_stop() {
+    discontinuity(true);
+}
+fn discontinuity(stop: bool) {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 5.)]);
+    if stop {
+        s.transport().stop()
+    } else {
+        assert!(s.transport().seek(2048));
+    }
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    eprintln!(
+        "stop={stop} model={:?} value={} health={:?}",
+        s.project().tracks()[2].chain()[0].params(),
+        read(&s),
+        s.snapshot().plugin_health()
+    );
+    assert_eq!(read(&s), 5.);
+}
+#[test]
+fn external_stopped_flush_supersedes_pending_playing_edit() {
+    let rig = flush_rig();
+    let mut s = rig.service(existing("test.flush"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 1.)]);
+    s.transport().stop();
+    let hold = rig.dir.path().join("hold");
+    std::fs::write(&hold, []).unwrap();
+    std::thread::scope(|scope| {
+        let edit = scope.spawn(move || {
+            apply(&mut s, vec![set("7", 3.25)]);
+            s
+        });
+        wait_for(|| rig.dir.path().join("reading").exists());
+        // One epoch barrier, one delivery attempt and one follow-up block.
+        for _ in 0..3 {
+            process(&mut rt, 128);
+        }
+        std::fs::remove_file(hold).unwrap();
+        let s = edit.join().unwrap();
+        for _ in 0..5 {
+            process(&mut rt, 128);
+        }
+        assert_eq!(read(&s), 3.25);
+        assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 8), Some(1.));
+        assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    });
+}
+
+// Known limitation: an unconsumed block prevents graph activation during restart.
+#[test]
+fn external_restart_with_pending_audio_blocks_other_track_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.busy"), 128);
+    let mut rt = start(&mut s);
+    process(&mut rt, 17);
+    wait_for(|| rig.dir.path().join("restarting").exists());
+    process(&mut rt, 128);
+    let result = s.apply_batch(
+        Batch::new("other", vec![insert(DRY, 93, "builtin:float.eq", 0)]),
+        context(1),
+    );
+    std::fs::write(rig.dir.path().join("resume"), []).unwrap();
+    eprintln!("playing restart {result:?}");
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("audio graph activation is busy")
+    );
+}
+
+#[test]
+fn external_busy_read() {
+    let rig = Rig::new();
+    let s = rig.service(existing("test.busy"), 128);
+    s.transport().play();
+    let (svc, mut rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
+    let editor = svc
+        .native_plugin_editor(iid(FIXTURE_INSTANCE))
+        .unwrap()
+        .unwrap();
+    let before = editor.read_parameter(7).unwrap();
+    process(&mut rt, 17);
+    wait_for(|| rig.dir.path().join("restarting").exists());
+    std::thread::scope(|scope| {
+        let t = scope.spawn(|| editor.read_parameter(7));
+        wait_for(|| editor.waiting_for_clap_restart_for_test());
+        assert!(!t.is_finished());
+        let result = svc.apply_batch(
+            Batch::new("other", vec![insert(DRY, 92, "clap:test.gain", 0)]),
+            context(1),
+        );
+        eprintln!("busy edit={result:?} pending={}", !t.is_finished());
+        assert!(editor.waiting_for_clap_restart_for_test());
+        std::fs::write(rig.dir.path().join("resume"), []).unwrap();
+        assert!(result.is_ok());
+        assert_eq!(t.join().unwrap().unwrap(), before);
+    });
+}
+#[test]
+fn external_restart_lane() {
+    let rig = Rig::new();
+    let mut s = rig.service(automated("7", 6.), 128);
+    let mut rt = start(&mut s);
+    process(&mut rt, 23);
+    wait_for(|| {
+        s.snapshot()
+            .plugin_health()
+            .iter()
+            .any(|h| h.reason.as_deref() == Some("plugin_automation_unavailable"))
+    });
+    reject(&mut s, vec![point("7", 2.)]);
+    apply(&mut s, vec![set("7", 3.)]);
+    for _ in 0..3 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(read(&s), 3.);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+}
+#[test]
+fn external_lane_admission() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    for id in [
+        "8",
+        "9",
+        "10",
+        "+7",
+        "07",
+        "gain",
+        "au:7",
+        "vst3:7",
+        "4294967295",
+    ] {
+        reject(&mut s, vec![point(id, 0.)]);
+    }
+    for v in [-25., 25., f64::NAN, f64::INFINITY] {
+        reject(&mut s, vec![point("7", -24.), point("7", v)]);
+    }
+    apply(&mut s, vec![point("7", 24.)]);
+}
+#[test]
+fn external_lane_plain_pcm() {
+    let rig = Rig::new();
+    for n in [128, 64] {
+        let mut service = rig.service(automated("7", 6.), n);
+        let snapshot = service.snapshot();
+        let gain = &snapshot.plugin_parameters()[&iid(FIXTURE_INSTANCE)][0];
+        assert_eq!(
+            (
+                gain.id,
+                gain.name.as_str(),
+                gain.min_plain,
+                gain.max_plain,
+                gain.default_plain
+            ),
+            (7, "G", -24., 24., -6.)
+        );
+        let mut rt = start(&mut service);
+        let mut live = Vec::new();
+        for _ in 0..(2304 / n + 1) {
+            live.extend(process(&mut rt, n));
+        }
+        live.extend(process(&mut rt, 17));
+        eprintln!(
+            "live n={n} peak={} pos={} health={:?} at={:?}",
+            peak(&live),
+            service.transport().position(),
+            health(&service, FIXTURE_INSTANCE),
+            &live[2 * (2048 + n)..2 * (2048 + n) + 4]
+        );
+        let offline = service.render_current(0, (2321 + n) as u64).unwrap();
+        eprintln!(
+            "offline n={n} peak={} warnings={:?} at={:?}",
+            peak(&offline.samples),
+            offline.warnings,
+            &offline.samples[4096..4100]
+        );
+        assert_eq!(offline.samples.len(), (2321 + n) * 2);
+        let source = signal();
+        for pcm in [&live[n * 2..], &offline.samples[n * 2..]] {
+            for i in 2048..2321 {
+                let db = -12. + 18. * ((i as f32 - 2080.) / 32.).clamp(0., 1.);
+                let dry = pcm[2 * i];
+                let wet = pcm[2 * i + 1];
+                assert_eq!(dry, source[i]);
+                assert!(
+                    (wet - dry * 10f32.powf(db / 20.)).abs() < 1e-5,
+                    "n={n} i={i} dry={dry} wet={wet} db={db}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn disabled_save_preserves_external_slot_and_history() {
+    preserve_slot(false);
+}
+#[test]
+fn external_enabled_save_preserves_slot() {
+    preserve_slot(true);
+}
+fn preserve_slot(enabled: bool) {
+    let rig = Rig::new();
+    let dir = &rig.dir;
+    let state = float_persist::store_plugin_state(dir.path(), &(-9f64).to_le_bytes()).unwrap();
+    let (p, m) = existing("test.gain");
+    let mut bus = CommandBus::new(p);
+    let instance = iid(FIXTURE_INSTANCE);
+    bus.apply_batch(
+        Batch::new(
+            "seed",
+            vec![
+                Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                    instance,
+                    preset_ref: state.hash.clone(),
+                    clear_parameter_overrides: false,
+                }),
+                Command::SetEffectParam(float_core::SetEffectParam {
+                    instance,
+                    param_id: "7".into(),
+                    value: -6.,
+                }),
+            ],
+        ),
+        context(1),
+    )
+    .unwrap();
+    let old = bus.project().clone();
+    let effect = &old.tracks()[2].chain()[0];
+    assert_eq!(effect.state_ref(), Some(&state));
+    assert_eq!(effect.params().get("7"), Some(&-6.));
+    let mut service = if enabled {
+        rig.service((old.clone(), m), 128)
+    } else {
+        EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(old.clone()),
+            m,
+            128,
+            dir.path(),
+            vec![],
+        )
+        .unwrap()
+    };
+    let revision = service.revision();
+    service.save_project(dir.path(), "test").unwrap();
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    assert_eq!(
+        loaded.project().tracks()[2].chain(),
+        old.tracks()[2].chain()
+    );
+    assert_eq!(service.revision(), revision);
+    assert!(service.snapshot().history().is_empty());
+    assert!(service.snapshot().redo_history().is_empty());
+    if enabled {
+        apply(&mut service, vec![set("7", 4.)]);
+        service.save_project(dir.path(), "test").unwrap();
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let edited = &loaded.project().tracks()[2].chain()[0];
+        assert_eq!(edited.state_ref(), Some(&state));
+        assert_eq!(edited.params().get("7"), Some(&4.));
+    }
 }
 #[test]
 fn defaults_and_unresolved_project() {

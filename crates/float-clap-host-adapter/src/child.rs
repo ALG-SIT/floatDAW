@@ -551,6 +551,21 @@ impl Stopped {
     }
 }
 impl ChildClapProcessor {
+    /// Deliver a Plain value on the active audio thread without advancing time.
+    pub fn flush_parameter(&mut self, id: u32, value: f64) -> Result<()> {
+        self.prepare(1, &[Input::Param(0, id, value)])?;
+        let mut h = self.processor.plugin_handle();
+        let params = h.get_extension::<PluginParams>().ok_or("missing params")?;
+        self.out.buffer.clear();
+        self.out.failed = false;
+        self.out.dropped = 0;
+        params.flush_active(
+            &mut h,
+            &InputEvents::from_buffer(&self.events),
+            &mut OutputEvents::from_buffer(&mut self.out),
+        );
+        Ok(())
+    }
     /// Clear voices and plugin delay lines at a block boundary.
     pub fn reset(&mut self) {
         self.processor.reset();

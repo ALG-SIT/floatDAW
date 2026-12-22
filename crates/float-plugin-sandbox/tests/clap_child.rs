@@ -248,6 +248,87 @@ mod active {
         assert_eq!(pid, c.editor_process().unwrap().0);
         assert_eq!(c.save_state().unwrap(), [13]);
     }
+    fn live_restart(n: usize) -> SandboxGainChain {
+        let c = start("test.busy");
+        let buses = [SandboxBusBuffer::new(0, 2, 64)];
+        c.process_bus_buffers_rt_block(n, &buses, &[SandboxBusBuffer::new(0, 2, 64)]);
+        flush_audio_wakes();
+        c.rebase_offline_render_after_warmup().unwrap();
+        c
+    }
+    #[test]
+    fn offline_reset_waits_for_clap_restart() {
+        let c = live_restart(17);
+        c.reset_for_offline_render().unwrap();
+        assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    #[test]
+    fn capture_rearm_keeps_its_own_deadline() {
+        let c = start("test.busy");
+        block(&c, 64, &[0.; 64]);
+        // A skipped sample creates a real InputGap on the restart packet.
+        let mut context = c.prepare_block_context(17, 0, 0, 0).unwrap();
+        context.render_start += 1;
+        context.delivery_render_start += 1;
+        let buses = [SandboxBusBuffer::new(0, 2, 64)];
+        c.process_bus_buffers_rt_block_with_context(
+            17,
+            &buses,
+            &[SandboxBusBuffer::new(0, 2, 64)],
+            context,
+        );
+        flush_audio_wakes();
+        let start = Instant::now();
+        while !c.has_input_gap() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let result = c.rearm_input_gap_for_capture(|| {}, || true);
+        eprintln!("rearm {result:?} {:?}", start.elapsed());
+        assert!(result.is_err());
+        assert_eq!(c.poll_health(), PluginHealth::Crashed);
+    }
+    #[test]
+    fn control_wait_after_load() {
+        let c = start("test.busy");
+        block(&c, 64, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        c.load_state(&[61]).unwrap();
+        block(&c, 64, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        assert_eq!(c.read_parameter(7).unwrap(), -6.);
+        assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    #[test]
+    fn control_wait_pause_ends_before_normal_deadline() {
+        let c = live_restart(21);
+        assert_eq!(c.read_parameter(7).unwrap(), 0.);
+        assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    #[test]
+    fn control_wait_live_restart() {
+        let c = live_restart(17);
+        assert_eq!(c.read_parameter(7).unwrap(), 0.);
+        assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    #[test]
+    fn control_wait_stalled_main() {
+        let c = start("test.busy");
+        c.set_hang_deadline(Duration::from_secs(4));
+        let t = Instant::now();
+        assert!(matches!(c.read_parameter(9), Err(SandboxError::Unhealthy)));
+        assert!((Duration::from_millis(700)..Duration::from_secs(3)).contains(&t.elapsed()));
+        assert_eq!(c.poll_health(), PluginHealth::Crashed);
+    }
+    #[test]
+    fn control_wait_stalled_restart() {
+        let c = live_restart(19);
+        c.set_hang_deadline(Duration::from_millis(1500));
+        let t = Instant::now();
+        assert!(matches!(c.read_parameter(7), Err(SandboxError::Unhealthy)));
+        assert!((Duration::from_millis(1450)..Duration::from_secs(4)).contains(&t.elapsed()));
+        assert_eq!(c.poll_health(), PluginHealth::Crashed);
+    }
     #[test]
     fn restart_before_ready() {
         let c = start("test.initial");

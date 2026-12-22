@@ -226,6 +226,12 @@ impl NativePluginEditor {
         self.chain.read_parameter(id)
     }
 
+    /// Observes a pending control response during CLAP restart in integration tests.
+    #[doc(hidden)]
+    pub fn waiting_for_clap_restart_for_test(&self) -> bool {
+        self.chain.waiting_for_clap_restart_for_test()
+    }
+
     /// Whether both handles refer to the same live processor.
     pub fn same_processor(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.chain, &other.chain)

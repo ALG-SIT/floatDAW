@@ -2894,13 +2894,51 @@ fn refuse_unhosted_clap_insertion(
 }
 
 impl EngineService {
+    /// Read one live external CLAP Plain value on the control thread, not the READY default.
+    pub fn external_clap_value(&self, instance: InstanceId, id: u32) -> Option<f64> {
+        let editor = self.runtime.native_plugin_editor(instance)?;
+        if !editor.chain.is_clap_child() {
+            return None;
+        }
+        editor.chain.read_parameter(id).ok()
+    }
+
     fn validate_clap_insertions(
         &self,
         project: &Project,
         graph: &CompiledGraph,
+        commands: &[Command],
     ) -> Result<(), EngineServiceError> {
         if self.compiler.external_clap.is_none() {
             return Ok(());
+        }
+        // Validate even overwritten writes. No live processor is touched by a draft.
+        for command in commands {
+            let Command::SetEffectParam(update) = command else {
+                continue;
+            };
+            if !project.tracks().iter().flat_map(|t| t.chain()).any(|e| {
+                e.id() == update.instance
+                    && e.plugin_id().backend == PluginBackendKind::Clap
+                    && !crate::graph::is_retained_self_clap(e.plugin_id())
+            }) {
+                continue;
+            }
+            let parameter_id = crate::graph::external_clap_parameter_id(&update.param_id)
+                .ok_or_else(crate::graph::clap_edit_error)?;
+            let event = float_plugin_sandbox::SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id,
+                value: update.value,
+            };
+            if !graph
+                .native_plugin_editor(update.instance)
+                .is_some_and(|editor| {
+                    editor.chain.is_clap_child() && editor.chain.parameter_event_is_valid(event)
+                })
+            {
+                return Err(crate::graph::clap_edit_error().into());
+            }
         }
         let roles = graph.resolved_plugin_roles();
         for effect in project.tracks().iter().flat_map(|t| t.chain()) {
@@ -4176,15 +4214,86 @@ impl EngineService {
             if let Some(error) = graph.last_pdc_failure() {
                 return Err(EngineServiceError::Graph(error));
             }
-            self.validate_clap_insertions(draft.project(), graph)?;
+            self.validate_clap_insertions(draft.project(), graph, &gesture_epoch_commands)?;
             Self::register_graph_instruments(&mut staged_bus, draft.project(), graph);
             staged_bus.validate_draft_instruments(&draft)?;
         }
+        let mut clap_updates = Vec::new();
+        if self.compiler.external_clap.is_some()
+            && let Some(graph) = &graph
+        {
+            for effect in draft.project().tracks().iter().flat_map(|t| t.chain()) {
+                if effect.plugin_id().backend != PluginBackendKind::Clap {
+                    continue;
+                }
+                let Some(editor) = graph.native_plugin_editor(effect.id()) else {
+                    continue;
+                };
+                if !editor.chain.is_clap_child()
+                    || !self
+                        .runtime
+                        .native_plugin_editor(effect.id())
+                        .is_some_and(|old| editor.same_processor(&old))
+                {
+                    continue;
+                }
+                let Some(old) = staged_bus
+                    .project()
+                    .tracks()
+                    .iter()
+                    .flat_map(|t| t.chain())
+                    .find(|e| e.id() == effect.id())
+                else {
+                    continue;
+                };
+                let start = clap_updates.len();
+                for (key, &value) in effect.params() {
+                    if old.params().get(key) == Some(&value) {
+                        continue;
+                    }
+                    let parameter_id = crate::graph::external_clap_parameter_id(key)
+                        .ok_or_else(crate::graph::clap_edit_error)?;
+                    clap_updates.push((
+                        editor.chain.clone(),
+                        float_plugin_sandbox::SandboxParameterEvent {
+                            sample_offset: 0,
+                            parameter_id,
+                            value,
+                        },
+                    ));
+                }
+                if !editor.chain.can_queue_clap_parameters(
+                    clap_updates[start..].iter().map(|(_, e)| e.parameter_id),
+                ) {
+                    return Err(crate::graph::clap_edit_error().into());
+                }
+            }
+        }
+        // Publishing an identical graph would tie a pure control edit to adoption:
+        // an immediate seek/stop freezes that adoption on a different transport.
+        // Keep the candidate for validation and admission, not publication.
+        let retained_clap_only = !force_rebuild
+            && capture.is_none()
+            && effect_updates.as_ref().is_some_and(|updates| {
+                !updates.is_empty()
+                    && updates.iter().all(|(id, _, _)| {
+                        graph
+                            .as_ref()
+                            .and_then(|g| g.native_plugin_editor(*id))
+                            .is_some_and(|editor| {
+                                editor.chain.is_clap_child()
+                                    && self
+                                        .runtime
+                                        .native_plugin_editor(*id)
+                                        .is_some_and(|old| editor.same_processor(&old))
+                            })
+                    })
+            });
         let result = staged_bus.commit_draft(draft, context)?;
         // Do not commit a generation that the callback can only defer forever.
         // Validate retained helper receipts while the old graph is still authoritative;
         // failed admission reopens it, without changing project/history/transport.
-        let _activation_guard = graph
+        let activation_guard = graph
             .as_ref()
             .map(|graph| {
                 self.runtime
@@ -4200,12 +4309,28 @@ impl EngineService {
         self.bus = staged_bus;
         if let Some(graph) = graph {
             let publication = publication.expect("every compiled graph has a reservation");
-            self.runtime.publish_reserved(publication, graph);
-            self.next_generation = self.next_generation.saturating_add(1);
+            // The publication reservation keeps adoption stable. A pending graph
+            // still owns the quiesce receipt: reopening its gates here loses it.
+            if retained_clap_only && matches!(activation_guard, Some(Some(_))) && {
+                let status = self.runtime.activation_status();
+                status.callback_active_generation == Some(status.published_generation)
+            } {
+                self.runtime.abort_graph_activation(&graph);
+                drop(publication);
+            } else {
+                self.runtime.publish_reserved(publication, graph);
+                self.next_generation = self.next_generation.saturating_add(1);
+            }
         }
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
             .advance_commands(&gesture_epoch_commands);
+        for (chain, event) in clap_updates {
+            chain.deliver_clap_edit(
+                event,
+                self.transport().is_playing() || self.transport().is_recording(),
+            );
+        }
         if let Some(touched) = &mut self.capture_touched_instances {
             touched.extend(capture_edits);
         }
@@ -4874,7 +4999,8 @@ impl EngineService {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;
         }
         Self::register_catalog_instruments(&self.compiler, &mut self.bus, Some(&batch));
-        let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {
+        let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch.clone(), context)?
+        else {
             unreachable!("propose context must return a draft");
         };
         self.compiler
@@ -4882,14 +5008,15 @@ impl EngineService {
         let pool = self
             .runtime
             .builtin_processor_pool(self.bus.project())
-            .without_builtins();
+            .without_builtins()
+            .proposing_clap_updates();
         let graph = self.compiler.compile_reusing(
             draft.project(),
             &self.media,
             self.next_generation,
             &pool,
         )?;
-        self.validate_clap_insertions(draft.project(), &graph)?;
+        self.validate_clap_insertions(draft.project(), &graph, &batch.commands)?;
         Self::register_graph_instruments(&mut self.bus, draft.project(), &graph);
         self.bus.validate_draft_instruments(&draft)?;
         Ok(draft)
