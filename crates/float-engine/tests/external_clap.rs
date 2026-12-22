@@ -723,8 +723,8 @@ fn external_stopped_flush_supersedes_pending_playing_edit() {
             s
         });
         wait_for(|| rig.dir.path().join("reading").exists());
-        // Let RT try to consume the old value before the flush acknowledgement.
-        for _ in 0..6 {
+        // One epoch barrier, one delivery attempt and one follow-up block.
+        for _ in 0..3 {
             process(&mut rt, 128);
         }
         std::fs::remove_file(hold).unwrap();
@@ -771,19 +771,22 @@ fn external_busy_read() {
         .native_plugin_editor(iid(FIXTURE_INSTANCE))
         .unwrap()
         .unwrap();
+    let before = editor.read_parameter(7).unwrap();
     process(&mut rt, 17);
     wait_for(|| rig.dir.path().join("restarting").exists());
     std::thread::scope(|scope| {
-        let t = scope.spawn(move || editor.read_parameter(7));
+        let t = scope.spawn(|| editor.read_parameter(7));
+        wait_for(|| editor.waiting_for_clap_restart_for_test());
         assert!(!t.is_finished());
         let result = svc.apply_batch(
             Batch::new("other", vec![insert(DRY, 92, "clap:test.gain", 0)]),
             context(1),
         );
         eprintln!("busy edit={result:?} pending={}", !t.is_finished());
+        assert!(editor.waiting_for_clap_restart_for_test());
         std::fs::write(rig.dir.path().join("resume"), []).unwrap();
         assert!(result.is_ok());
-        assert!(t.join().unwrap().is_ok());
+        assert_eq!(t.join().unwrap().unwrap(), before);
     });
 }
 #[test]

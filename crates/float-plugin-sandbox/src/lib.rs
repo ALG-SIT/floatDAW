@@ -3079,6 +3079,23 @@ impl SandboxGainChain {
         )
     }
 
+    /// Non-RT test observation. send_control locks the receiver only after
+    /// enqueueing the command. No extra signalling is needed on the audio path.
+    #[doc(hidden)]
+    pub fn waiting_for_clap_restart_for_test(&self) -> bool {
+        self.clap_child
+            && matches!(
+                self.control_rx.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+            && self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0
+    }
+
     /// Returns the actual input sequence frozen by the recovery broker.
     #[doc(hidden)]
     pub fn recovery_watermark_for_test(&self) -> u64 {
