@@ -1786,6 +1786,9 @@ fn host_without_clap_child() {
     );
     assert!(rig.pids("test.gain").is_empty());
 }
+#[path = "external_clap/offline.rs"]
+mod offline;
+
 #[test]
 fn synth_notes_and_role() {
     let rig = Rig::new();

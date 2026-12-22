@@ -73,6 +73,7 @@ struct RetirementCapture {
 }
 
 enum CaptureProjection<'a> {
+    Export(&'a [InstanceId]),
     Live,
     Recovery,
     Retiring {
@@ -2460,6 +2461,22 @@ fn with_offline_graph<T>(
 struct OfflineGraphRenderContext<'a> {
     cancelled: &'a AtomicBool,
     master_sum_target: Option<TrackId>,
+}
+
+fn export_clap_instances(compiler: &GraphCompiler, project: &Project) -> Vec<InstanceId> {
+    if compiler.external_clap.is_none() {
+        return Vec::new();
+    }
+    project
+        .tracks()
+        .iter()
+        .flat_map(|t| t.chain())
+        .filter(|e| {
+            e.plugin_id().backend == PluginBackendKind::Clap
+                && !crate::graph::is_retained_self_clap(e.plugin_id())
+        })
+        .map(|e| e.id())
+        .collect()
 }
 
 fn with_offline_graph_cancellable<T>(
@@ -5364,21 +5381,31 @@ impl EngineService {
         progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
     ) -> Result<(), EngineServiceError> {
         self.runtime.transport().stop();
-        if self.has_external_export_state() {
+        let excluded = self.export_clap_instances();
+        if self
+            .runtime
+            .live_external_instances()
+            .iter()
+            .any(|id| !excluded.contains(id))
+        {
             let control_guard = self
                 .runtime
                 .begin_plugin_control_capture()
                 .ok_or(EngineServiceError::PluginCaptureBusy)?;
-            let captured = self
-                .runtime
-                .capture_external_plugin_states_guarded(self.bus.project(), Some(&control_guard));
+            let captured = self.runtime.capture_except_guarded(
+                self.bus.project(),
+                Some(&control_guard),
+                &excluded,
+            );
             self.adopt_export_capture(&captured)?;
         }
         self.export_audio_from_captured_snapshot(config, strict_override, progress_callback)
     }
 
-    fn has_external_export_state(&self) -> bool {
-        !self.runtime.live_external_instances().is_empty()
+    // Without a child editor or output parameter feedback the committed
+    // project is the entire export input for external CLAP (ADR-0143).
+    fn export_clap_instances(&self) -> Vec<InstanceId> {
+        export_clap_instances(&self.compiler, self.bus.project())
     }
 
     fn adopt_export_capture(
@@ -5395,8 +5422,12 @@ impl EngineService {
             .project_dir()
             .ok_or(EngineServiceError::PluginStateCaptureRequired)?
             .to_path_buf();
-        let failed =
-            self.persist_captured_live_plugin_states_with_context(&project_dir, captured, None)?;
+        let failed = self.persist_capture(
+            &project_dir,
+            captured,
+            None,
+            CaptureProjection::Export(&self.export_clap_instances()),
+        )?;
         if !failed.is_empty() {
             return Err(EngineServiceError::ExportPluginStateCaptureFailed(failed));
         }
@@ -6721,6 +6752,15 @@ impl EngineService {
         captured: &crate::graph::ExternalPluginStateCapture,
         context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
+        self.persist_capture(project_dir, captured, context, CaptureProjection::Live)
+    }
+    fn persist_capture(
+        &mut self,
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        context: Option<ApplyContext>,
+        projection: CaptureProjection<'_>,
+    ) -> Result<Vec<InstanceId>, EngineServiceError> {
         let mut stored = Vec::new();
         let semantic_captured_states = self.compiler.tracks_captured_state_locations();
         let before_effects = semantic_captured_states.then(|| {
@@ -6736,7 +6776,7 @@ impl EngineService {
             project_dir,
             captured,
             &mut self.bus,
-            CaptureProjection::Live,
+            projection,
             context,
             true,
             semantic_captured_states.then_some(&mut stored),
@@ -6826,6 +6866,7 @@ impl EngineService {
         mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let recovery_projection = matches!(projection, CaptureProjection::Recovery);
+        let expected = |id| !matches!(&projection,CaptureProjection::Export(excluded) if excluded.contains(&id));
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
             .states
@@ -6841,7 +6882,7 @@ impl EngineService {
             .flat_map(|track| track.chain())
             .filter(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
         {
-            if !successful_instances.contains(&effect.id()) {
+            if expected(effect.id()) && !successful_instances.contains(&effect.id()) {
                 failed_instances.push(effect.id());
             }
         }
@@ -6849,6 +6890,7 @@ impl EngineService {
             for track in bus.project().tracks() {
                 for effect in track.chain() {
                     if effect.plugin_id().backend != PluginBackendKind::BuiltIn
+                        && expected(effect.id())
                         && !successful_instances.contains(&effect.id())
                     {
                         let reason = if captured.failed_instances.contains(&effect.id()) {
@@ -13649,12 +13691,28 @@ fn dispatch_plugin_capture(
     pending: &mut Option<PendingPluginCapture>,
     intent: PendingSaveIntent,
 ) {
+    let export = matches!(intent, PendingSaveIntent::Export { .. });
+    let excluded = if export {
+        service.export_clap_instances()
+    } else {
+        Vec::new()
+    };
+    let targets = || {
+        let mut targets = service
+            .runtime
+            .sandbox_capture_targets(service.bus.project());
+        targets.retain(|target| !excluded.contains(&target.effect.id()));
+        targets
+    };
     if let Some(current) = pending.as_mut() {
-        let same_targets = current.origins.len()
-            == service
-                .runtime
-                .sandbox_capture_targets(service.bus.project())
-                .len()
+        let same_scope = export
+            == matches!(
+                current.intents.first(),
+                Some(PendingSaveIntent::Export { .. })
+            )
+            || service.export_clap_instances().is_empty();
+        let same_targets = same_scope
+            && current.origins.len() == targets().len()
             && current
                 .origins
                 .iter()
@@ -13666,9 +13724,7 @@ fn dispatch_plugin_capture(
         }
         return;
     }
-    let origins = service
-        .runtime
-        .sandbox_capture_targets(service.bus.project());
+    let origins = targets();
     if origins.is_empty()
         || service.runtime.transport().is_playing()
         || service.runtime.transport().is_recording()
@@ -13693,9 +13749,7 @@ fn dispatch_plugin_capture(
     // With the transport and callback gates held, a final RT sandbox block may
     // still be completing. Refresh only ready host-control targets after the
     // child has published its receipt; preserve the token's later rechecks.
-    let mut origins = service
-        .runtime
-        .sandbox_capture_targets(service.bus.project());
+    let mut origins = targets();
     for target in &mut origins {
         let controls_ready = service
             .runtime
@@ -13787,7 +13841,20 @@ fn finish_plugin_capture(
         .runtime
         .capture_hosted_plugin_states(service.bus.project(), pending.control_guard.as_ref());
     captured.states.extend(hosted.states);
-    captured.failed_instances.extend(hosted.failed_instances);
+    let excluded = if matches!(
+        pending.intents.first(),
+        Some(PendingSaveIntent::Export { .. })
+    ) {
+        service.export_clap_instances()
+    } else {
+        Vec::new()
+    };
+    captured.failed_instances.extend(
+        hosted
+            .failed_instances
+            .into_iter()
+            .filter(|id| !excluded.contains(id)),
+    );
     captured.failed_instances.retain(|instance| {
         service
             .bus

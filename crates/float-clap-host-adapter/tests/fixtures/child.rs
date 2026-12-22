@@ -243,6 +243,11 @@ unsafe extern "C" fn latency(p: *const clap_plugin) -> u32 {
     data(p).delay as u32
 }
 unsafe extern "C" fn save(p: *const clap_plugin, s: *const clap_ostream) -> bool {
+    if let Some(root)=LOG.map(std::path::Path::new) {
+        std::fs::write(root.join("saved"),std::process::id().to_string()).unwrap();
+        let until=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        while root.join("hold-save").exists() && std::time::Instant::now()<until { std::thread::sleep(std::time::Duration::from_millis(5)); }
+    }
     if id(p) == c"test.savehang" {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
