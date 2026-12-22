@@ -346,11 +346,18 @@ unsafe extern "C" fn note_get(
     });
     true
 }
+fn parameter_count() -> u32 {
+    if LOG.is_some_and(|dir| std::path::Path::new(dir).join("many").exists()) {
+        260
+    } else {
+        3
+    }
+}
 unsafe extern "C" fn param_count(_: *const clap_plugin) -> u32 {
-    3
+    parameter_count()
 }
 unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_param_info) -> bool {
-    if i > 2 {
+    if i >= parameter_count() {
         return false;
     }
     // SAFETY: all fields are C numbers, byte arrays or nullable cookie.
@@ -418,7 +425,7 @@ unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bo
     }
     // SAFETY: the host supplies one writable f64. Audio may be running.
     out.write(match key {
-        7 | 9 => gain(p),
+        7 | 9..=266 => gain(p),
         8 => 1.,
         _ => return false,
     });

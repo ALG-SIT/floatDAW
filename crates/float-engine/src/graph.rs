@@ -3124,16 +3124,22 @@ impl GraphCompiler {
                     };
                     validate_external_clap_chain(&chain, track.kind())?;
                     // Private candidate only. Never write an adopted tenant before commit.
-                    for (key, &value) in effect.params() {
-                        let parameter_id =
-                            external_clap_parameter_id(key).ok_or_else(clap_edit_error)?;
-                        chain
-                            .flush_clap_parameter(SandboxParameterEvent {
-                                sample_offset: 0,
-                                parameter_id,
-                                value,
-                            })
-                            .map_err(|_| clap_edit_error())?;
+                    if !effect.params().iter().all(|(key, &value)| {
+                        external_clap_parameter_id(key).is_some_and(|parameter_id| {
+                            chain
+                                .flush_clap_parameter(SandboxParameterEvent {
+                                    sample_offset: 0,
+                                    parameter_id,
+                                    value,
+                                })
+                                .is_ok()
+                        })
+                    }) {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_parameter_invalid",
+                            instance_id: effect.id(),
+                        });
+                        continue;
                     }
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
@@ -6561,7 +6567,9 @@ impl CompiledGraph {
             if matches!(
                 warning.code,
                 "plugin_unavailable" | "plugin_instantiate_failed" | "plugin_state_load_failed"
-            ) {
+            ) || (warning.code == "plugin_parameter_invalid"
+                && self.clap_binaries.contains_key(&warning.instance_id))
+            {
                 health.push(PluginHealthSnapshot {
                     instance_id: warning.instance_id,
                     health: PluginHealth::Unavailable,

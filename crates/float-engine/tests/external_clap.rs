@@ -538,6 +538,58 @@ fn review_once() {
     flush_once("7", 0.5, 0.5);
 }
 #[test]
+fn review_unknown() {
+    invalid_slot(vec![set("999", 2.)]);
+}
+#[test]
+fn review_range() {
+    invalid_slot(vec![set("7", 25.)]);
+}
+#[test]
+fn review_overflow() {
+    invalid_slot((10..267).map(|i| set(&i.to_string(), 1.)).collect());
+}
+fn invalid_slot(mut commands: Vec<Command>) {
+    let rig = Rig::new();
+    if commands.len() > 256 {
+        std::fs::write(rig.dir.path().join("many"), []).unwrap();
+    }
+    let (p, m) = existing("test.gain");
+    let mut bus = CommandBus::new(p);
+    let state = float_persist::store_plugin_state(rig.dir.path(), &(-9f64).to_le_bytes()).unwrap();
+    commands.insert(
+        0,
+        Command::LoadPluginPreset(float_core::LoadPluginPreset {
+            instance: iid(FIXTURE_INSTANCE),
+            preset_ref: state.hash.clone(),
+            clear_parameter_overrides: false,
+        }),
+    );
+    for batch in commands.chunks(12) {
+        bus.apply_batch(Batch::new("seed", batch.to_vec()), context(1))
+            .unwrap();
+    }
+    let old = bus.project().clone();
+    let mut s = rig.service((old.clone(), m), 128);
+    assert_eq!(
+        s.snapshot().plugin_health()[0].reason.as_deref(),
+        Some("plugin_parameter_invalid")
+    );
+    reject(&mut s, vec![set("7", 27.)]);
+    s.save_project(rig.dir.path(), "test").unwrap();
+    let loaded = float_persist::load_project(rig.dir.path())
+        .into_loaded()
+        .unwrap();
+    assert_eq!(
+        loaded.project().tracks()[2].chain(),
+        old.tracks()[2].chain()
+    );
+    let mut rt = start(&mut s);
+    let out = process(&mut rt, 128);
+    assert!(peak(&out) > 0.);
+    assert!(out.chunks_exact(2).all(|x| x[0] == x[1]));
+}
+#[test]
 fn external_busy_read() {
     let rig = Rig::new();
     let s = rig.service(existing("test.busy"), 128);
