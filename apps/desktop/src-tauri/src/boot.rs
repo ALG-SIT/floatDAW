@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use float_tools::{
-    DraftStore, HttpAuthRegistry, ProjectOpenPlan, ToolApi,
+    BridgeServer, DraftStore, HttpAuthRegistry, ProjectOpenPlan, ToolApi,
     open_project_service_with_plugin_exclusions, plan_project_open,
 };
 
 use crate::facade::{BackendStatusView, DesktopFacade};
 use crate::runtime::{AudioHost, AudioMode, ResidentHttpServer};
-use crate::{BridgeServer, DesktopRuntime};
+use crate::session::DesktopRuntime;
 
 /// What to do when the previous session did not close cleanly and a newer autosave exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -811,5 +811,58 @@ mod recovery_tests {
         propose_autosave_recovery(&prompter, dir.path()).unwrap();
 
         assert!(prompter.messages().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn headless_boot_restores_catalog_before_background_sound_learning() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let id = "vst3:00112233445566778899AABBCCDDEEFF";
+        std::fs::write(
+            config.join("plugin-catalog.json"),
+            serde_json::to_vec(&vec![crate::plugin_catalog::PluginCatalogEntry {
+                id: id.into(),
+                name: "Cached instrument".into(),
+                backend: float_plugin::BackendKind::Vst3,
+                support: float_plugin::BackendKind::Vst3.support_level(),
+                role: float_plugin::PluginCapability::Instrument,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: None,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let booted = crate::boot::boot_legacy_fixture(
+            &BootOptions {
+                project_dir: directory.path().join("catalog-boot"),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config,
+                work_root: directory.path().join("work"),
+                audio: AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        // No catalog/Agent request has run: saved-state learning must already
+        // have the installed identities it needs to select instrument states.
+        assert!(
+            booted
+                .runtime
+                .catalog
+                .snapshot()
+                .plugins
+                .iter()
+                .any(|p| p.id == id)
+        );
+        booted.runtime.shutdown().unwrap();
     }
 }
