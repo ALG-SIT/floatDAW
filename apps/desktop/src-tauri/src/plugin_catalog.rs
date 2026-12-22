@@ -848,22 +848,18 @@ fn catalog_entries(
 const EXTERNAL_CLAP_UNAVAILABLE_REASON: &str =
     "External CLAP audio processing is not supported yet";
 
-/// CLAP descriptor ids the product never lists (ADR-0140, ADR-0142): the test-only
-/// self-CLAP fixture and the retired stand-ins for built-in DSP.
-const RESERVED_CLAP_IDS: [&str; 4] = [
-    "clap:dev.floatdaw.self-eq",
-    "clap:dev.floatdaw.self-comp",
-    "clap:float.eq",
-    "clap:float.comp",
-];
-
 /// The product-catalog rules for CLAP entries, applied to fresh scans and to a
 /// restored cache alike so both give the same list.
 ///
 /// Reserved ids are dropped. Every other external CLAP is marked unavailable until
 /// #128; `enabled` is the user's preference and is left alone.
 fn apply_clap_catalog_policy(entries: &mut Vec<PluginCatalogEntry>) {
-    entries.retain(|entry| !RESERVED_CLAP_IDS.contains(&entry.id.as_str()));
+    entries.retain(|entry| {
+        !entry
+            .id
+            .strip_prefix("clap:")
+            .is_some_and(float_plugin::is_reserved_clap_id)
+    });
     for entry in entries
         .iter_mut()
         .filter(|entry| entry.backend == BackendKind::Clap && entry.available)
