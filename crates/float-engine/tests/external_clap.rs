@@ -805,6 +805,85 @@ fn published_edit_during_latency_replan(stop: bool) {
     assert_eq!(read(&s), 5.);
     assert!(level > 0.1);
 }
+/// The automatic latency re-plan meets a child that is resetting after a seek
+/// or stop: it waits for a later turn instead of silencing the song.
+#[test]
+fn external_latency_replan_after_seek_or_stop_keeps_sound() {
+    for (stop, gap) in [(false, 0), (false, 1), (false, 2), (true, 1)] {
+        let rig = Rig::new();
+        let mut s = rig.service(existing("test.gain"), 128);
+        apply(&mut s, vec![insert(DRY, 805, "clap:test.delay", 0)]);
+        let mut rt = start(&mut s);
+        for _ in 0..8 {
+            process(&mut rt, 128);
+        }
+        process(&mut rt, 17);
+        wait_for(|| {
+            s.snapshot()
+                .plugin_health()
+                .iter()
+                .any(|p| p.latency_replan_required)
+        });
+        process(&mut rt, 128);
+        let required = |s: &EngineService| {
+            s.snapshot()
+                .plugin_health()
+                .iter()
+                .any(|p| p.latency_replan_required)
+        };
+        assert!(required(&s));
+        if stop {
+            s.transport().stop();
+            assert!(s.transport().play());
+        } else {
+            assert!(s.transport().seek(2048));
+        }
+        for _ in 0..gap {
+            process(&mut rt, 128);
+        }
+        let started = Instant::now();
+        let first = s.replan_music_latency_if_needed().unwrap();
+        eprintln!(
+            "case stop={stop} gap={gap} first={first} {:?}",
+            started.elapsed()
+        );
+        assert_eq!(required(&s), !first);
+        for _ in 0..4 {
+            process(&mut rt, 128);
+        }
+        let check = |s: &EngineService, rt: &mut RtProcessor| {
+            let status = s.activation_status();
+            assert_eq!(
+                status.callback_active_generation,
+                Some(status.published_generation),
+                "stop={stop} gap={gap} {status:?}"
+            );
+            assert_eq!(status.deferred_reason, None);
+            assert!(peak(&process(rt, 128)) > 0.1);
+        };
+        check(&s, &mut rt);
+        if !first {
+            // Seeks may meet several turns in a row; the re-plan stays due.
+            for _ in 0..3 {
+                assert!(s.transport().seek(2048));
+                process(&mut rt, 128);
+                assert!(!s.replan_music_latency_if_needed().unwrap());
+                assert!(required(&s));
+            }
+            for _ in 0..4 {
+                process(&mut rt, 128);
+            }
+        }
+        // The next turn of the Service thread finds the child idle again.
+        assert_eq!(s.replan_music_latency_if_needed().unwrap(), !first);
+        assert!(!required(&s));
+        for _ in 0..4 {
+            process(&mut rt, 128);
+        }
+        check(&s, &mut rt);
+        assert_eq!(first, gap != 1, "stop={stop} gap={gap}");
+    }
+}
 #[test]
 fn external_stopped_flush_supersedes_pending_playing_edit() {
     let rig = flush_rig();

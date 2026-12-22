@@ -265,14 +265,26 @@ impl FrozenTransportIdentity {
 // nonRT capture transaction. A CAS, not an is_active sample,
 // closes the admission race. No callback waits or takes a lock.
 pub(crate) struct PluginControlCaptureGuard(Arc<RtMetricsProbe>);
+
+/// Longest wait of a project edit for its shared helpers.
+const EDIT_ACTIVATION_WAIT: Duration = Duration::from_millis(100);
+
+/// Longest wait of a publication that can simply be repeated later. Callbacks are
+/// silent while it lasts, so a helper that needs longer defers the publication.
+pub(crate) const RETRYABLE_ACTIVATION_WAIT: Duration = Duration::from_millis(5);
+
 impl PluginControlCaptureGuard {
     pub(crate) fn begin(metrics: &Arc<RtMetricsProbe>) -> Option<Self> {
+        Self::begin_within(metrics, EDIT_ACTIVATION_WAIT)
+    }
+
+    fn begin_within(metrics: &Arc<RtMetricsProbe>, wait: Duration) -> Option<Self> {
         let previous = metrics.capture_callback_gate.fetch_or(2, Ordering::AcqRel);
         if previous & 2 != 0 {
             return None;
         }
         let guard = Self(Arc::clone(metrics));
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + wait;
         while metrics.capture_callback_gate.load(Ordering::Acquire) & 1 != 0 {
             if Instant::now() >= deadline {
                 return None;
@@ -965,6 +977,16 @@ impl PlaybackRuntime {
         candidate: &CompiledGraph,
         existing_guard: Option<&PluginControlCaptureGuard>,
     ) -> Result<Option<PluginControlCaptureGuard>, ActivationDeferredReason> {
+        self.prepare_graph_activation_within(candidate, existing_guard, EDIT_ACTIVATION_WAIT)
+    }
+
+    /// [`Self::prepare_graph_activation`] with a caller-selected wait.
+    pub(crate) fn prepare_graph_activation_within(
+        &self,
+        candidate: &CompiledGraph,
+        existing_guard: Option<&PluginControlCaptureGuard>,
+        wait: Duration,
+    ) -> Result<Option<PluginControlCaptureGuard>, ActivationDeferredReason> {
         // No callback has been constructed, so no old audio publisher can race
         // adoption. Closing helpers here would also reject post-commit controls
         // until a callback that does not exist reopens them.
@@ -985,11 +1007,11 @@ impl PlaybackRuntime {
             None
         } else {
             Some(
-                PluginControlCaptureGuard::begin(&self.rt_metrics)
+                PluginControlCaptureGuard::begin_within(&self.rt_metrics, wait)
                     .ok_or(ActivationDeferredReason::Busy)?,
             )
         };
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + wait;
         while !source.state_is_quiescent() {
             if Instant::now() >= deadline {
                 return Err(ActivationDeferredReason::Busy);

@@ -6,7 +6,7 @@
 //! except where a test names a stricter requirement.
 use super::*;
 use float_core::SetLoopRegion;
-use float_engine::{ActivationDeferredReason, RtProcessor};
+use float_engine::RtProcessor;
 use float_plugin_sandbox::{SandboxGainChain, SandboxQuiescenceTestGate};
 
 const FRAMES: usize = BLOCK as usize;
@@ -152,97 +152,100 @@ fn plays_old_position(rendered: &[f32]) -> bool {
     rendered.iter().any(|x| *x > 1e-6)
 }
 
-/// The first graph with a transport change still waits for a busy child.
-///
-/// `reinstantiate_plugin` publishes without waiting for the other children, so
-/// the retained child can hold an unfinished request at adoption. Always uses the
-/// deterministic gated child, so it needs the regular `float-plugin-host`.
+/// Recreating a plug-in is refused while another child holds a request, and the
+/// old graph plays on. Always uses the deterministic gated child, so it needs the
+/// regular `float-plugin-host`. The callback's own wait for such a child is covered
+/// by `transport_change_waits_for_a_child_holding_a_request` in the crate.
 #[test]
-fn transport_change_waits_for_a_child_holding_a_request() {
+fn reinstantiate_is_refused_while_a_child_holds_a_request() {
     let _serial = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-    for change in ["seek", "stop+play", "loop"] {
-        let gate = SandboxQuiescenceTestGate::new().unwrap();
-        SandboxGainChain::set_quiescence_test_gate_path_for_test(Some(gate.path()));
-        let mut service = service((0..65_536).map(sample).collect());
-        service.set_plugin_block_frames(FRAMES).unwrap();
-        apply(
-            &mut service,
-            vec![
-                insert(
-                    WET,
-                    FIXTURE_INSTANCE,
-                    "vst3:dev.floatdaw.sandbox-quiescence-test",
-                ),
-                insert(DRY, 900, "vst3:dev.floatdaw.sandbox-gain-test"),
-            ],
-        );
-        SandboxGainChain::set_quiescence_test_gate_path_for_test(None);
-        assert!(service.transport().play());
-        let mut rt = service.take_rt_processor().unwrap();
-        let mut block = vec![0.0; FRAMES * 2];
-        rt.process(&mut block);
-        let start = std::time::Instant::now();
-        while !gate.entered() {
-            assert!(start.elapsed() < Duration::from_secs(5), "{change}");
-            std::thread::yield_now();
+    let other = Some(InstanceId::from_uuid(uid(900)));
+    let gate = SandboxQuiescenceTestGate::new().unwrap();
+    SandboxGainChain::set_quiescence_test_gate_path_for_test(Some(gate.path()));
+    let mut service = service((0..65_536).map(sample).collect());
+    service.set_plugin_block_frames(FRAMES).unwrap();
+    apply(
+        &mut service,
+        vec![
+            insert(
+                WET,
+                FIXTURE_INSTANCE,
+                "vst3:dev.floatdaw.sandbox-quiescence-test",
+            ),
+            insert(DRY, 900, "vst3:dev.floatdaw.sandbox-gain-test"),
+        ],
+    );
+    SandboxGainChain::set_quiescence_test_gate_path_for_test(None);
+    assert!(service.transport().play());
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut block = vec![0.0; FRAMES * 2];
+    rt.process(&mut block);
+    let start = std::time::Instant::now();
+    while !gate.entered() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let before = service.activation_status();
+    let revision = service.revision();
+    assert!(matches!(
+        service.reinstantiate_plugin(other).unwrap_err(),
+        float_engine::EngineServiceError::GraphActivationNotAdmissible
+    ));
+    assert_eq!(service.activation_status(), before);
+    assert_eq!(service.revision(), revision);
+    let mut rendered = Vec::new();
+    for _ in 0..4 {
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut block));
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        rendered.extend_from_slice(&block);
+    }
+    assert!(rendered.iter().any(|x| x.abs() > 1e-3), "silent");
+    assert_eq!(service.activation_status(), before);
+    gate.release();
+    for _ in 0..4 {
+        callback(&mut rt);
+    }
+    service.reinstantiate_plugin(other).unwrap();
+    callback(&mut rt);
+    let status = service.activation_status();
+    assert_ne!(status.published_generation, before.published_generation);
+    assert_eq!(
+        status.callback_active_generation,
+        Some(status.published_generation)
+    );
+}
+
+/// The second edit of one parameter also recreates its plug-in after the commit.
+/// The edit's own admission covers both publications, or refuses the edit.
+#[test]
+fn repeated_parameter_edit_after_seek_keeps_sound() {
+    let edit = |value| {
+        vec![Command::SetEffectParam(SetEffectParam {
+            instance: id(),
+            param_id: "vst3:0".into(),
+            value,
+        })]
+    };
+    for gap in 0..3 {
+        let (mut service, mut rt) = playing_pair();
+        // The second edit ends at unity, so the level check below stays valid.
+        apply(&mut service, edit(0.5));
+        callback(&mut rt);
+        let published = service.activation_status().published_generation;
+        assert!(service.transport().seek(TARGET));
+        for _ in 0..gap {
+            callback(&mut rt);
         }
-        let old = service.activation_status().callback_active_generation;
-        service
-            .reinstantiate_plugin(Some(InstanceId::from_uuid(uid(900))))
-            .unwrap();
-        match change {
-            "seek" => assert!(service.transport().seek(TARGET)),
-            "stop+play" => {
-                service.transport().stop();
-                assert!(service.transport().play());
-            }
-            _ => {
-                service.transport().set_loop(true, 0, 60_000);
-            }
-        }
-        for _ in 0..4 {
-            block.fill(1.0);
-            assert_no_alloc::reset_violation_count();
-            assert_no_alloc::assert_no_alloc(|| rt.process(&mut block));
-            assert_eq!(assert_no_alloc::violation_count(), 0);
-            let status = service.activation_status();
-            assert_eq!(status.callback_active_generation, old, "{change}");
-            assert_ne!(Some(status.published_generation), old, "{change}");
-            assert_eq!(
-                status.deferred_reason,
-                Some(ActivationDeferredReason::Busy),
-                "{change}"
-            );
-            assert!(block.iter().all(|x| *x == 0.0), "{change}");
-        }
-        assert_eq!(
-            rt.sandbox_submission_completed_for_test(id()),
-            Some(false),
-            "{change}"
-        );
-        gate.release();
-        let start = std::time::Instant::now();
-        while rt.sandbox_submission_completed_for_test(id()) != Some(true) {
-            assert!(start.elapsed() < Duration::from_secs(5), "{change}");
-            std::thread::yield_now();
-        }
-        // The first callback may only collect the receipt.
-        let mut rendered = callback(&mut rt);
-        rendered.extend(callback(&mut rt));
+        let result = service.apply_batch(Batch::new("edit", edit(1.0)), context(1));
         let status = service.activation_status();
-        assert_eq!(
-            status.callback_active_generation,
-            Some(status.published_generation),
-            "{change}"
-        );
-        assert_eq!(status.deferred_reason, None, "{change}");
-        for _ in 0..4 {
-            rendered.extend(callback(&mut rt));
+        eprintln!("case=param gap={gap} ok={} {status:?}", result.is_ok());
+        let publications = if result.is_ok() { 2 } else { 0 };
+        assert_eq!(status.published_generation, published + publications);
+        if result.is_err() {
+            continue;
         }
-        assert!(rendered.iter().any(|x| x.abs() > 1e-3), "{change}: silent");
-        if change == "seek" {
-            assert!(!plays_old_position(&rendered), "old position audio");
-        }
+        assert_sounding(&format!("param gap={gap}"), &service, &mut rt);
     }
 }
 
@@ -465,4 +468,91 @@ fn seek_after_parameter_edit() {
     assert_eq!(blocks[0], blocks[1]);
     // Left is the dry track, right the edited one.
     assert!((blocks[0][1] - blocks[0][0] * 0.5).abs() < 1e-4);
+}
+
+/// Both tracks carry the plug-in, so recreating the dry one shares the wet one.
+fn playing_pair() -> (EngineService, RtProcessor) {
+    let mut service = service((0..65_536).map(sample).collect());
+    service.set_plugin_block_frames(FRAMES).unwrap();
+    apply(
+        &mut service,
+        vec![
+            insert(WET, FIXTURE_INSTANCE, &plugin()),
+            insert(DRY, 900, &plugin()),
+        ],
+    );
+    assert!(service.transport().play());
+    let mut rt = service.take_rt_processor().unwrap();
+    for _ in 0..16 {
+        callback(&mut rt);
+    }
+    (service, rt)
+}
+
+/// Sixteen callbacks adopt whatever is published and play both tracks in place.
+fn assert_sounding(name: &str, service: &EngineService, rt: &mut RtProcessor) {
+    for _ in 0..16 {
+        callback(rt);
+    }
+    let status = service.activation_status();
+    assert_eq!(
+        status.callback_active_generation,
+        Some(status.published_generation),
+        "{name} {status:?}"
+    );
+    assert_eq!(status.deferred_reason, None, "{name}");
+    let at = service.transport().position() as usize;
+    for (offset, frame) in callback(rt).chunks_exact(2).enumerate() {
+        let expected = sample(at + offset - FRAMES);
+        for value in frame {
+            assert!(
+                (value - expected).abs() < 1e-4,
+                "{name} offset={offset} {value} != {expected}"
+            );
+        }
+    }
+}
+
+/// A child that is resetting, or whose last receipt is invalid, refuses the
+/// recreation of another plug-in instead of silencing every track.
+#[test]
+fn reinstantiate_after_seek_or_stop_keeps_sound() {
+    let native = std::env::var_os("FLOAT_TEST_TRANSPORT_PLUGIN").is_some();
+    let other = Some(InstanceId::from_uuid(uid(900)));
+    for change in ["seek", "stop+play"] {
+        for gap in 0..3 {
+            let name = format!("{change} gap={gap}");
+            let (mut service, mut rt) = playing_pair();
+            if change == "seek" {
+                assert!(service.transport().seek(TARGET));
+            } else {
+                service.transport().stop();
+                assert!(service.transport().play());
+            }
+            for _ in 0..gap {
+                callback(&mut rt);
+            }
+            let published = service.activation_status().published_generation;
+            let started = std::time::Instant::now();
+            let result = service.reinstantiate_plugin(other);
+            eprintln!("case={name} {result:?} {:?}", started.elapsed());
+            if let Err(error) = &result {
+                assert!(
+                    matches!(
+                        error,
+                        float_engine::EngineServiceError::GraphActivationNotAdmissible
+                            | float_engine::EngineServiceError::GraphActivationRecoveryRequired
+                    ),
+                    "{name} {error}"
+                );
+                assert_eq!(service.activation_status().published_generation, published);
+            }
+            assert_sounding(&name, &service, &mut rt);
+            assert_eq!(result.is_ok(), gap == 0 || (native && gap == 2), "{name}");
+            if native && result.is_err() {
+                service.reinstantiate_plugin(other).unwrap();
+                assert_sounding(&format!("{name} retry"), &service, &mut rt);
+            }
+        }
+    }
 }
