@@ -38,6 +38,8 @@ mod midi;
 mod paused;
 #[path = "music_vst3_bypass/prime.rs"]
 mod prime;
+#[path = "music_vst3_bypass/receipt.rs"]
+mod receipt;
 #[path = "music_vst3_bypass/topology.rs"]
 mod topology;
 
