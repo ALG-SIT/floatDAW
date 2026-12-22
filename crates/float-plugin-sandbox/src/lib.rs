@@ -2929,8 +2929,9 @@ impl SandboxGainChain {
         if self.transport.output_sequence().load(Ordering::Acquire) < watermark {
             // The CLAP worker deliberately retires the stop/seek packet instead
             // of rendering it. A retained stream needs no output for that packet.
-            // Wait for reset completion, and never certify missing manual controls
-            // or a new stream. This grants no capture token or synthetic receipt.
+            // Wait for reset completion and certain manual controls. Once set,
+            // quiesce_complete also serves later candidates on this closed gate,
+            // even without retention. It grants no capture token or output receipt.
             if self.clap_child
                 && preserve_output
                 && self
@@ -17934,6 +17935,31 @@ mod editor_event_tests {
         let started = Instant::now();
         assert!(chain.editor_capture_token_after_settlement().is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn clap_quiesce_requires_retirement_through_final_input() {
+        // Freeze the gap between publication and the worker claiming input.
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.clap_child = true;
+        chain.transport.input_sequence().store(2, Ordering::Release);
+        chain
+            .transport
+            .retired_input_sequence()
+            .store(1, Ordering::Release);
+        chain.begin_activation_quiesce();
+        assert_eq!(
+            chain.poll_activation_quiesce_preserving_output(),
+            SandboxActivationQuiesceStatus::Pending
+        );
+        chain
+            .transport
+            .retired_input_sequence()
+            .store(2, Ordering::Release);
+        assert_eq!(
+            chain.poll_activation_quiesce_preserving_output(),
+            SandboxActivationQuiesceStatus::Ready
+        );
     }
 
     #[test]

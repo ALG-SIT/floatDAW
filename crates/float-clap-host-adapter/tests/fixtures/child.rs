@@ -180,6 +180,15 @@ unsafe extern "C" fn ok(_: *const clap_plugin) -> bool {
 unsafe extern "C" fn noop(_: *const clap_plugin) {}
 unsafe extern "C" fn reset(p: *const clap_plugin) {
     let d = data(p);
+    if let Some(root) = LOG.map(std::path::Path::new) {
+        if root.join("hold-reset").exists() {
+            std::fs::write(root.join("reset-entered"), []).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while root.join("hold-reset").exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
     d.ring = [[0.; 64]; 2];
     d.pos = 0;
     d.voice = 0.;
@@ -538,6 +547,10 @@ unsafe extern "C" fn process(
     let d = data(p);
     if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if kind == b"test.busy" && d.pending == 42 {
+        d.db.store((-9f64).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        d.pending = 37;
     }
     // A loaded preset (61) or a short live block requests a slow restart.
     if ((kind == b"test.busy" && (d.pending == 61 || matches!(b.frames_count, 17 | 19 | 21)))

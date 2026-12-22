@@ -308,6 +308,47 @@ mod active {
         });
         assert_eq!(c.poll_health(), PluginHealth::Available);
     }
+    fn send_epoch(c: &SandboxGainChain, epoch: u64) {
+        c.push_transport_info(SandboxTransportInfo {
+            timeline_epoch: epoch,
+            ..Default::default()
+        });
+        let context = c.prepare_block_context(64, 1, 0, 0).unwrap();
+        c.process_bus_buffers_rt_block_with_context(
+            64,
+            &[SandboxBusBuffer::new(0, 2, 64)],
+            &[SandboxBusBuffer::new(0, 2, 64)],
+            context,
+        );
+        flush_audio_wakes();
+    }
+    #[test]
+    fn clap_quiesce_waits_for_epoch_reset() {
+        let dir = support::fixture().parent().unwrap().join("epoch-reset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hold = dir.join("hold-reset");
+        let _ = std::fs::remove_file(&hold);
+        let _ = std::fs::remove_file(dir.join("reset-entered"));
+        let plugin = support::build_fixture::build(&dir, true);
+        let c = SandboxGainChain::spawn_clap(HOST, plugin, "test.gain", options()).unwrap();
+        block(&c, 64, &[0.; 64]);
+        std::fs::write(&hold, []).unwrap();
+        send_epoch(&c, 1);
+        let start = Instant::now();
+        while !dir.join("reset-entered").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        c.begin_activation_quiesce();
+        let status = c.poll_activation_quiesce_preserving_output();
+        std::fs::remove_file(hold).unwrap();
+        assert_eq!(status, SandboxActivationQuiesceStatus::Pending);
+        while c.poll_activation_quiesce_preserving_output() != SandboxActivationQuiesceStatus::Ready
+        {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
     #[test]
     fn retired_manual_clap_value_blocks_capture_until_replacement() {
         let c = start("test.gain");
@@ -320,20 +361,7 @@ mod active {
             value: -12.,
             sample_offset: 0,
         }));
-        let send = || {
-            c.push_transport_info(SandboxTransportInfo {
-                timeline_epoch: 1,
-                ..Default::default()
-            });
-            let context = c.prepare_block_context(64, 1, 0, 0).unwrap();
-            c.process_bus_buffers_rt_block_with_context(
-                64,
-                &[SandboxBusBuffer::new(0, 2, 64)],
-                &[SandboxBusBuffer::new(0, 2, 64)],
-                context,
-            );
-            flush_audio_wakes();
-        };
+        let send = || send_epoch(&c, 1);
         send();
         let start_time = Instant::now();
         while !c.automation_epoch_is_ready(1) {
@@ -344,6 +372,12 @@ mod active {
             c.save_state(),
             Err(SandboxError::RetiredParameterControls { .. })
         ));
+        c.begin_activation_quiesce();
+        assert_eq!(
+            c.poll_activation_quiesce_preserving_output(),
+            SandboxActivationQuiesceStatus::Pending
+        );
+        c.resume_activation_quiesce();
         send();
         c.rebase_offline_render_after_warmup().unwrap();
         assert!(matches!(

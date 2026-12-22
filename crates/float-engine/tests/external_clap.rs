@@ -970,9 +970,10 @@ fn external_state_load_rejection_is_local() {
     assert!(peak(&process(&mut rt, 128)) > 0.);
 }
 #[test]
-fn external_state_restore_before_first_note() {
+fn external_state_first_process_commits_preset_before_readback() {
     let rig = Rig::new();
-    let s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+    // load leaves -6 dB; only the first process applies preset 42.
+    let s = rig.service(seed_blob(&rig, "test.busy", &[42]), 128);
     assert_eq!(read(&s), -9.);
 }
 #[test]
