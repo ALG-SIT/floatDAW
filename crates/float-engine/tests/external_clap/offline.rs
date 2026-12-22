@@ -13,11 +13,18 @@ fn config(rig: &Rig) -> ExportConfig {
     }
 }
 fn export(rig: &Rig, s: &mut EngineService) -> Result<Vec<f32>, String> {
+    range(rig, s, 0)
+}
+fn range(rig: &Rig, s: &mut EngineService, start: u64) -> Result<Vec<f32>, String> {
     s.set_export_manifest_dir(rig.dir.path().join("manifests"));
-    assert!(s.transport().set_loop(true, 0, 4097));
+    let mut config = config(rig);
+    let tail = if start == 0 { 0 } else { 127 };
+    config.tail_seconds = tail as f32 / 48000.;
+    assert!(s.transport().set_loop(true, start, start + 4097 - tail));
+    let path = config.output_path.clone();
     let (tx, rx) = mpsc::channel();
     s.export_audio(
-        config(rig),
+        config,
         Box::new(move |p| {
             if p.done {
                 tx.send(p.error).unwrap()
@@ -28,7 +35,7 @@ fn export(rig: &Rig, s: &mut EngineService) -> Result<Vec<f32>, String> {
     if let Some(err) = rx.recv_timeout(Duration::from_secs(60)).unwrap() {
         return Err(err);
     }
-    let mut reader = hound::WavReader::open(config(rig).output_path).unwrap();
+    let mut reader = hound::WavReader::open(path).unwrap();
     assert_eq!(reader.duration(), 4097);
     Ok(reader
         .samples::<i32>()
@@ -88,6 +95,25 @@ fn mixed_capture_only_saves_vst3() {
     };
     assert!(saved(805));
     assert!(!saved(FIXTURE_INSTANCE));
+    // The Service thread uses the asynchronous capture worker, unlike the
+    // direct API above. Neither path may ask the live CLAP child to save.
+    std::fs::remove_file(config(&rig).output_path).unwrap();
+    let (service, rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
+    let (tx, rx) = mpsc::channel();
+    service
+        .export_audio(
+            config(&rig),
+            Box::new(move |p| {
+                if p.done {
+                    tx.send(p.error).unwrap()
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(60)).unwrap(), None);
+    assert!(!rig.dir.path().join("saved").exists());
+    drop(rt);
+    service.shutdown().unwrap();
 }
 #[test]
 fn save_and_export_cannot_share_capture() {
@@ -106,7 +132,10 @@ fn save_and_export_cannot_share_capture() {
             .unwrap_err();
         eprintln!("export during save: {err:?} {:?}", at.elapsed());
         std::fs::remove_file(hold).unwrap();
-        assert!(format!("{err:?}").contains("PluginCaptureBusy"));
+        assert!(matches!(
+            err,
+            float_engine::EngineServiceThreadError::Service(EngineServiceError::PluginCaptureBusy)
+        ));
         assert!(
             !save
                 .join()
@@ -117,4 +146,260 @@ fn save_and_export_cannot_share_capture() {
     });
     drop(rt);
     service.shutdown().unwrap();
+}
+fn mark(rig: &Rig, names: &[&str]) {
+    for name in names {
+        std::fs::write(rig.dir.path().join(name), []).unwrap();
+    }
+}
+fn alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+}
+fn private_exited(rig: &Rig, id: &str, live: u32) {
+    let pids = rig.pids(id);
+    eprintln!("{id} {pids:?}");
+    assert!(alive(live));
+    assert!(pids.last().is_some_and(|id| *id != live));
+    for pid in pids.into_iter().filter(|&p| p != live) {
+        assert!(!alive(pid), "child {pid} still alive")
+    }
+}
+#[test]
+fn rejects_unrenderable_slots() {
+    for case in ["hard", "reject", "unknown", "blob", "param", "lose-lane"] {
+        let rig = Rig::new();
+        let input = match case {
+            "unknown" => existing("test.missing"),
+            "blob" => seed_blob(&rig, "test.gain", &[0]),
+            "param" => {
+                let (p, m) = existing("test.gain");
+                let mut b = CommandBus::new(p);
+                b.apply_batch(Batch::new("invalid", vec![set("999", 1.)]), context(1))
+                    .unwrap();
+                (b.project().clone(), m)
+            }
+            "lose-lane" => automated("7", 6.),
+            _ => existing("test.gain"),
+        };
+        let mut s = rig.service(input, 128);
+        mark(&rig, &["render", case]);
+        let preview = s.render_current(0, 4097).err();
+        let failed = export(&rig, &mut s).err();
+        eprintln!("{case} preview={preview:?} export={failed:?}");
+        assert!(
+            matches!(preview,Some(EngineServiceError::OfflinePluginProcessingFailed(id)) if id==iid(FIXTURE_INSTANCE))
+        );
+        assert!(failed.is_some_and(|reason| reason.contains("offline plug-in")));
+        assert!(!config(&rig).output_path.exists());
+    }
+}
+#[test]
+fn failures_do_not_publish_or_leak() {
+    for fault in ["crash", "hang", "cancel"] {
+        let rig = Rig::new();
+        let mut s = rig.service(existing("test.gain"), 128);
+        let live = *rig.pids("test.gain").last().unwrap();
+        mark(&rig, &["render", "fault", fault]);
+        let at = Instant::now();
+        let err = if fault == "cancel" {
+            s.set_export_manifest_dir(rig.dir.path().join("manifests"));
+            assert!(s.transport().set_loop(true, 0, 4097));
+            let (tx, rx) = mpsc::channel();
+            s.export_audio(
+                config(&rig),
+                Box::new(move |p| {
+                    if p.done {
+                        tx.send(p.error).unwrap()
+                    }
+                }),
+            )
+            .unwrap();
+            while !rig.dir.path().join("in-audio").exists() {
+                assert!(at.elapsed() < Duration::from_secs(45));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(s.cancel_export());
+            std::fs::remove_file(rig.dir.path().join("fault")).unwrap();
+            rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()
+        } else {
+            export(&rig, &mut s).unwrap_err()
+        };
+        eprintln!("{fault} {err} {:?}", at.elapsed());
+        if fault == "cancel" {
+            assert!(err.contains("cancel"));
+        } else {
+            assert!(err.contains("offline plug-in"), "{err}");
+        }
+        assert!(rig.dir.path().join("in-audio").exists());
+        assert!(!config(&rig).output_path.exists());
+        private_exited(&rig, "test.gain", live);
+        assert_eq!(read(&s), -6.);
+    }
+}
+fn compare(a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    let delta = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "peak={} vs {} null={} rms={}",
+        peak(a),
+        peak(b),
+        peak(&delta),
+        rms(&delta)
+    );
+    assert!(
+        peak(&delta) < 0.000001,
+        "first mismatch {:?}",
+        delta.iter().position(|x| *x >= 0.000001)
+    );
+}
+#[test]
+fn first_note_uses_committed_preset() {
+    aligned("preset")
+}
+#[test]
+fn partial_block_tail_and_pdc() {
+    aligned("delay")
+}
+#[test]
+fn lane_does_not_leak_to_next_preview() {
+    aligned("lane")
+}
+#[test]
+fn override_wins_and_live_is_unchanged() {
+    aligned("override")
+}
+fn aligned(case: &str) {
+    let rig = Rig::new();
+    let mut s = match case {
+        "lane" => rig.service(automated("7", 6.), 128),
+        "delay" => rig.service(existing("test.delay"), 128),
+        "preset" => {
+            mark(&rig, &["preset"]);
+            let mut bus = CommandBus::new(midi_project(audio(signal()).0));
+            let state = float_persist::store_plugin_state(rig.dir.path(), &[42]).unwrap();
+            bus.apply_batch(
+                Batch::new(
+                    "preset",
+                    vec![
+                        wet("clap:test.synth"),
+                        Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                            instance: iid(FIXTURE_INSTANCE),
+                            preset_ref: state.hash,
+                            clear_parameter_overrides: false,
+                        }),
+                    ],
+                ),
+                context(1),
+            )
+            .unwrap();
+            rig.service((bus.project().clone(), PlaybackMedia::new()), 128)
+        }
+        _ => {
+            let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+            apply(&mut s, vec![set("7", -3.)]);
+            s
+        }
+    };
+    let id = match case {
+        "preset" => "test.synth",
+        "delay" => "test.delay",
+        _ => "test.gain",
+    };
+    let offset = if case == "delay" { 137 } else { 0 };
+    let lag = plan(&s, FIXTURE_INSTANCE) as usize;
+    let live = *rig.pids(id).last().unwrap();
+    let mut rt = start(&mut s);
+    let play = |rt: &mut RtProcessor| (0..36).flat_map(|_| process(rt, 128)).collect::<Vec<_>>();
+    let pcm = play(&mut rt);
+    let i = (lag + offset as usize) * 2;
+    let mut expected = pcm[i..i + 8194].to_vec();
+    if case == "delay" {
+        expected[2 * 3970..].fill(0.);
+    }
+    let expected = &expected[..];
+    eprintln!("case={case} lag={lag}");
+    assert!(peak(expected) > 0.1);
+    if case == "preset" {
+        assert_eq!(expected[0], 0.25);
+        assert_eq!(peak(&expected[2000..]), 0.);
+    }
+    if case == "delay" {
+        assert_eq!(lag, 165);
+        assert!(expected.chunks_exact(2).all(|x| x[0] == x[1]));
+    }
+    if case == "override" {
+        assert_eq!(read(&s), -3.);
+        mark(&rig, &["render"]);
+    }
+    let before = s.project().clone();
+    let preview = s.render_current(0, 4608).unwrap();
+    compare(&pcm[i..i + 8194], &preview.samples[i..i + 8194]);
+    private_exited(&rig, id, live);
+    let first = range(&rig, &mut s, offset).unwrap();
+    private_exited(&rig, id, live);
+    compare(expected, &first);
+    std::fs::remove_file(config(&rig).output_path).unwrap();
+    let second = range(&rig, &mut s, offset).unwrap();
+    assert_eq!(first, second);
+    private_exited(&rig, id, live);
+    assert_eq!(s.project(), &before);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    if case == "override" {
+        assert!(rig.dir.path().join("offline").exists());
+        assert_eq!(read(&s), -3.);
+        assert!(s.transport().set_loop(false, 0, 4097));
+        assert!(s.transport().seek(0));
+        for _ in 0..5 {
+            process(&mut rt, 128);
+        }
+        s.transport().play();
+        let after = play(&mut rt);
+        compare(&expected[4096..], &after[i + 4096..i + 8194]);
+    }
+    if case == "lane" {
+        let without = s.render_project(&existing("test.gain").0, 0, 4097).unwrap();
+        let pair = &without.samples[5000..5002];
+        assert!((pair[1] - pair[0] * 10f32.powf(-6. / 20.)).abs() < 1e-6);
+    }
+}
+#[test]
+fn unresponsive_live_child_is_not_an_export_dependency() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    mark(&rig, &["live-hang", "render"]);
+    let mut rt = start(&mut s);
+    wait_for(|| {
+        process(&mut rt, 128);
+        health(&s, FIXTURE_INSTANCE) == PluginHealth::BypassedUnhealthy
+    });
+    let at = Instant::now();
+    let output = export(&rig, &mut s).unwrap();
+    eprintln!(
+        "live stalled {:?} {:?}",
+        at.elapsed(),
+        health(&s, FIXTURE_INSTANCE)
+    );
+    assert!(peak(&output) > 0.);
+    assert!(!rig.dir.path().join("saved").exists());
 }

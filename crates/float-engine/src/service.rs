@@ -2500,15 +2500,17 @@ fn with_offline_graph_cancellable<T>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let media_signature = playback_media_signature(media);
-    let matches = cache.as_ref().is_some_and(|entry| {
-        entry.project == *project
-            && entry.media_signature == media_signature
-            && entry.max_block_frames == compiler.max_block_frames()
-    });
+    let clap = export_clap_instances(&compiler, project);
+    let matches = clap.is_empty()
+        && cache.as_ref().is_some_and(|entry| {
+            entry.project == *project
+                && entry.media_signature == media_signature
+                && entry.max_block_frames == compiler.max_block_frames()
+        });
     if !matches {
         // This pool belongs only to the offline graph, never the playing graph.
-        // Adopt unchanged foreign children across edits/stems, but build mutable
-        // built-ins afresh so previous render state cannot leak into the next.
+        // Adopt unchanged VST3/AU children across edits/stems. Build mutable
+        // built-ins and external CLAP afresh for each render.
         let graph = if let Some(previous) = cache
             .as_ref()
             .filter(|entry| entry.max_block_frames == compiler.max_block_frames())
@@ -2516,7 +2518,8 @@ fn with_offline_graph_cancellable<T>(
             let pool = previous
                 .graph
                 .builtin_processor_pool(&previous.project)
-                .without_builtins();
+                .without_builtins()
+                .without_external_clap();
             compiler.compile_reusing(project, media, generation, &pool)?
         } else {
             compiler.compile(project, media, generation)?
@@ -2534,6 +2537,51 @@ fn with_offline_graph_cancellable<T>(
         });
     }
     let entry = cache.as_mut().expect("offline graph was populated");
+    // Keep the native cache, but never carry a CLAP voice, lane value or
+    // vendor state across requests. Scope the cleanup over all error paths.
+    struct RenderLease<'a> {
+        cache: &'a mut OfflineGraphCache,
+        close_clap: bool,
+    }
+    impl Drop for RenderLease<'_> {
+        fn drop(&mut self) {
+            if self.close_clap {
+                self.cache.graph.close_offline_clap();
+                self.cache.prepared.retain(|chain| !chain.is_clap_child());
+            }
+        }
+    }
+    let lease = RenderLease {
+        cache: entry,
+        close_clap: !clap.is_empty(),
+    };
+    let entry = &mut *lease.cache;
+    let check_clap = |graph: &CompiledGraph| -> Result<(), EngineServiceError> {
+        if clap.is_empty() {
+            return Ok(());
+        }
+        let health = graph.plugin_health();
+        for track in project.tracks().iter().filter(|track| {
+            crate::graph::track_reaches_output_target(project, track, master_sum_target)
+        }) {
+            for effect in track
+                .chain()
+                .iter()
+                .filter(|e| e.enabled() && clap.contains(&e.id()))
+            {
+                if !health.iter().any(|h| {
+                    h.instance_id == effect.id()
+                        && h.health == crate::PluginHealth::Available
+                        && h.reason.is_none()
+                }) {
+                    return Err(EngineServiceError::OfflinePluginProcessingFailed(
+                        effect.id(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -2566,6 +2614,7 @@ fn with_offline_graph_cancellable<T>(
         }
         thread::sleep(Duration::from_millis(50));
     }
+    check_clap(&entry.graph)?;
     // Rebuild per-render staging FIFOs while adopting the cached processors.
     // This resets graph-local latency and MIDI queues without respawning healthy
     // native children or retaining prior render output.
@@ -2590,7 +2639,15 @@ fn with_offline_graph_cancellable<T>(
         target_index,
     )?;
     entry.graph.add_offline_loading_warnings(&instances);
-    render(&mut entry.graph)
+    check_clap(&entry.graph)?;
+    let output = render(&mut entry.graph);
+    // Cancellation can interrupt a sandbox wait inside a block.
+    if !clap.is_empty() && cancelled.load(Ordering::Acquire) {
+        return Err(EngineServiceError::ExportCancelled);
+    }
+    let output = output?;
+    check_clap(&entry.graph)?;
+    Ok(output)
 }
 
 fn stem_render_project(project: &Project, track: &float_core::Track) -> (Project, Option<TrackId>) {

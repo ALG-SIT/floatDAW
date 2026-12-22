@@ -257,6 +257,9 @@ impl ChildClapInstance {
         let Some(ext) = h.get_extension::<PluginRender>() else {
             return Ok(false);
         };
+        if ext.has_realtime_requirement(&mut h) {
+            return Err("hard realtime required");
+        }
         ext.set(&mut h, RenderMode::Offline)
             .map_err(|_| "offline mode rejected")?;
         Ok(true)

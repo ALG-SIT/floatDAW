@@ -6334,6 +6334,18 @@ impl CompiledGraph {
         &self.warnings
     }
 
+    // Include bypassed and non-target children too: compilation can start
+    // them even though this stem will never process them.
+    pub(crate) fn close_offline_clap(&self) {
+        for processor in self.tracks.iter().flat_map(|t| &t.processors) {
+            if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                && chain.is_clap_child()
+            {
+                chain.shutdown_child();
+            }
+        }
+    }
+
     /// Isolated foreign processors for control-side offline preparation.
     pub(crate) fn offline_processors(
         &self,
@@ -12417,6 +12429,12 @@ impl BuiltinProcessorPool {
     pub fn without_builtins(mut self) -> Self {
         self.entries.clear();
         self.hosted.clear();
+        self
+    }
+
+    pub(crate) fn without_external_clap(mut self) -> Self {
+        self.foreign
+            .retain(|_, entry| !entry.processor.is_clap_child());
         self
     }
 
