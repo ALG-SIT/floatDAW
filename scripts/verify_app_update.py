@@ -131,7 +131,10 @@ def main():
         manifests[args.old]['platforms'][args.target]['signature']
     release_key = Path(__file__).resolve().parent.parent / 'apps/desktop/src-tauri/updater.pub'
 
-    work = Path(tempfile.mkdtemp(prefix='float-update-acceptance-')).resolve()
+    # Not mkdtemp: from an elevated shell on Windows it creates a directory that only
+    # administrators can read, but the installer starts the new version unelevated.
+    work = Path(tempfile.gettempdir()).resolve() / f'float-update-acceptance-{os.getpid()}'
+    work.mkdir()
     log = work / 'update.log'
     project = work / 'Example Song.floatproj'
     binaries = install(args.target, packages[args.old], work)
