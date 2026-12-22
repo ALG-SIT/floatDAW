@@ -175,9 +175,15 @@ pub(super) fn apply<R: Runtime>(
             super::install_and_exit(
                 app,
                 || {
+                    let cwd = std::env::current_dir();
                     archive::exchange(dir, &staged)?;
                     if !restore_user_entries(dir, &staged) {
                         let _ = staging.keep();
+                    }
+                    // A working directory inside the installation moved away with the old
+                    // copy. The restart resolves relative launch arguments against it.
+                    if let Ok(cwd) = cwd {
+                        let _ = std::env::set_current_dir(cwd);
                     }
                     Ok(())
                 },

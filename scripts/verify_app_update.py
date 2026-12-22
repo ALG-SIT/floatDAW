@@ -136,10 +136,12 @@ def main():
     work = Path(tempfile.gettempdir()).resolve() / f'float-update-acceptance-{os.getpid()}'
     work.mkdir()
     log = work / 'update.log'
-    project = work / 'Example Song.floatproj'
     binaries = install(args.target, packages[args.old], work)
     desktop, ctl = binaries / f'float-desktop{EXE}', binaries / f'floatctl{EXE}'
     portable = args.target == 'linux-x86_64-portable'
+    # The portable build is also started inside its directory, with a relative song path.
+    song_dir = binaries if portable else work
+    project = song_dir / 'Example Song.floatproj'
     if portable:
         (binaries / 'my notes.txt').write_text('keep', 'utf-8')
     env = dict(os.environ, FLOAT_UPDATE_TEST_LOG=str(log), FLOAT_CONFIG_DIR=str(work / 'config'),
@@ -170,9 +172,9 @@ def main():
     def launch(key):
         log.unlink(missing_ok=True)
         subprocess.Popen(
-            [str(desktop), str(project), '--automation', '--automation-http-port', '0', '--no-audio'],
+            [str(desktop), project.name if portable else str(project), '--automation', '--automation-http-port', '0', '--no-audio'],
             env=dict(env, FLOAT_UPDATE_TEST_ENDPOINT=feed.endpoint, FLOAT_UPDATE_TEST_KEY=key),
-            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cwd=song_dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for(tracks, 'project opened')
 
     project.write_bytes(b'')
