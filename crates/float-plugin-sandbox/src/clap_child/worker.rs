@@ -132,7 +132,7 @@ pub fn run_clap_audio_child_with_options(
             }
             let (started, rx) = std::sync::mpsc::sync_channel(1);
             let audio = transport.clone();
-            let gate = Arc::new(AtomicU32::new(RUN));
+            let gate = Arc::new(WorkerGate::default());
             let audio_gate = gate.clone();
             let worker = std::thread::spawn(move || {
                 run_clap_processor_worker(audio, stopped, started, audio_gate, last)
@@ -183,6 +183,26 @@ pub fn run_clap_audio_child_with_options(
                             }
                             // A value is readable on main at any time. Parking the
                             // worker for it would drop audio on every read.
+                            "flush" => {
+                                let pair = arg
+                                    .split_once(' ')
+                                    .and_then(|(i, v)| Some((i.parse().ok()?, v.parse().ok()?)));
+                                if let Some((id, value)) =
+                                    pair.filter(|&(i, v)| transport.parameter_value_is_valid(i, v))
+                                {
+                                    gate.id.store(id, Ordering::Relaxed);
+                                    gate.value.store(value.to_bits(), Ordering::Relaxed);
+                                    signal(&gate, FLUSH, RUN, &mut parent, &worker)?;
+                                    Ok(if instance.value(id) == Some(value) {
+                                        "ok"
+                                    } else {
+                                        "ok pending"
+                                    }
+                                    .into())
+                                } else {
+                                    Err("invalid parameter")
+                                }
+                            }
                             "param" => control(&mut instance, contract, cmd, arg),
                             "save" | "load" => {
                                 signal(&gate, PAUSE, PARKED, &mut parent, &worker)?;
@@ -312,6 +332,20 @@ const PARKED: u32 = 2;
 const RESET: u32 = 3;
 const STOP: u32 = 4;
 const REARM: u32 = 5;
+const FLUSH: u32 = 6;
+// Single writer; command and acknowledgement release/acquire publish the payload.
+#[derive(Default)]
+struct WorkerGate {
+    command: AtomicU32,
+    id: AtomicU32,
+    value: AtomicU64,
+}
+impl std::ops::Deref for WorkerGate {
+    type Target = AtomicU32;
+    fn deref(&self) -> &AtomicU32 {
+        &self.command
+    }
+}
 fn signal<T>(
     gate: &AtomicU32,
     request: u32,
@@ -336,7 +370,7 @@ fn run_clap_processor_worker(
     transport: Arc<SandboxTransport>,
     stopped: Stopped,
     tx: std::sync::mpsc::SyncSender<Result<(), SandboxError>>,
-    gate: Arc<AtomicU32>,
+    gate: Arc<WorkerGate>,
     mut last: u64,
 ) -> (Stopped, AudioResult, u64) {
     let mut buffers = Buffers::new(stopped.layout());
@@ -398,7 +432,7 @@ impl Buffers {
         &mut self,
         transport: &SandboxTransport,
         processor: &mut ChildClapProcessor,
-        gate: &AtomicU32,
+        gate: &WorkerGate,
         sequence_cursor: &mut u64,
     ) -> AudioResult {
         let mut last_sequence = *sequence_cursor;
@@ -426,6 +460,14 @@ impl Buffers {
                     })
                     .map_err(|_| "CLAP re-arm failed")?;
                     let _ = gate.compare_exchange(REARM, RUN, Ordering::AcqRel, Ordering::Acquire);
+                    continue;
+                }
+                FLUSH => {
+                    processor.flush_parameter(
+                        gate.id.load(Ordering::Relaxed),
+                        f64::from_bits(gate.value.load(Ordering::Relaxed)),
+                    )?;
+                    let _ = gate.compare_exchange(FLUSH, RUN, Ordering::AcqRel, Ordering::Acquire);
                     continue;
                 }
                 RESET => {

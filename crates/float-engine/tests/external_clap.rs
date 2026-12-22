@@ -331,6 +331,12 @@ fn gain_bypass_and_reconnect() {
 }
 
 fn existing(id: &str) -> (Project, PlaybackMedia) {
+    existing_with_lanes(id, vec![])
+}
+fn existing_with_lanes(
+    id: &str,
+    lanes: Vec<float_core::AutomationLane>,
+) -> (Project, PlaybackMedia) {
     let (p, m) = audio(signal());
     let old = &p.tracks()[2];
     let wet = Track::from_parts(
@@ -347,7 +353,7 @@ fn existing(id: &str) -> (Project, PlaybackMedia) {
             "old",
             0,
         )],
-        vec![],
+        lanes,
         TrackMixState {
             pan: Pan::new(1.).unwrap(),
             ..Default::default()
@@ -367,6 +373,279 @@ fn existing(id: &str) -> (Project, PlaybackMedia) {
         .unwrap(),
         m,
     )
+}
+fn automated(param: &str, value: f64) -> (Project, PlaybackMedia) {
+    use float_core::{
+        AutomationLane, AutomationLaneId, AutomationPoint, AutomationTarget, AutomationTimebase,
+        CurveShape,
+    };
+    let lane = AutomationLane::new(
+        AutomationLaneId::from_uuid(uid(0x4113_00aa)),
+        AutomationTarget::Plugin {
+            instance_id: iid(FIXTURE_INSTANCE),
+            stable_slot_id: "old".into(),
+            plugin_id: PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "test.gain".into(),
+            },
+            param_id: param.into(),
+        },
+        AutomationTimebase::AbsoluteSample,
+    );
+    let mut json = serde_json::to_value(lane).unwrap();
+    json["points"] =
+        serde_json::json!([(0, -12.), (2080, -12.), (2112, value), (4096, value)].map(
+            |(at, value)| AutomationPoint {
+                at: ClipPlacement::Absolute {
+                    start: SampleTime::new(at).unwrap()
+                },
+                value,
+                curve: CurveShape::Linear,
+            }
+        ));
+    existing_with_lanes("test.gain", vec![serde_json::from_value(json).unwrap()])
+}
+
+fn point(param: &str, value: f64) -> Command {
+    Command::AddAutomationPoint(float_core::AddAutomationPoint {
+        target: format!("{}:{param}", uid(FIXTURE_INSTANCE)),
+        at: ClipPlacement::Absolute {
+            start: SampleTime::new(0).unwrap(),
+        },
+        value,
+        curve: None,
+    })
+}
+fn set(key: &str, value: f64) -> Command {
+    Command::SetEffectParam(float_core::SetEffectParam {
+        instance: iid(FIXTURE_INSTANCE),
+        param_id: key.into(),
+        value,
+    })
+}
+fn read(s: &EngineService) -> f64 {
+    s.external_clap_value(iid(FIXTURE_INSTANCE), 7).unwrap()
+}
+#[test]
+fn external_plain_batch() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    for (k, v) in [
+        ("8", 1.),
+        ("10", 1.),
+        ("07", 1.),
+        ("+7", 1.),
+        ("au:7", 1.),
+        ("7", 25.),
+        ("7", -25.),
+        ("7", f64::NAN),
+        ("7", f64::INFINITY),
+    ] {
+        reject(&mut s, vec![set("7", 12.), set(k, v)]);
+        assert_eq!(read(&s), -6.);
+    }
+    apply(&mut s, vec![set("7", -24.)]);
+    assert_eq!(read(&s), -6.); // no flush implementation: pending until process
+    let mut rt = start(&mut s);
+    for v in [-24., 24., -3., 6.] {
+        if v != -24. {
+            apply(&mut s, vec![set("7", v)]);
+        }
+        process(&mut rt, 128);
+        assert_eq!(read(&s), v);
+    }
+}
+#[test]
+fn external_busy_read() {
+    let rig = Rig::new();
+    let s = rig.service(existing("test.busy"), 128);
+    s.transport().play();
+    let (svc, mut rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
+    let editor = svc
+        .native_plugin_editor(iid(FIXTURE_INSTANCE))
+        .unwrap()
+        .unwrap();
+    process(&mut rt, 17);
+    std::thread::scope(|scope| {
+        let t = scope.spawn(move || editor.read_parameter(7));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!t.is_finished());
+        let result = svc.apply_batch(
+            Batch::new("other", vec![insert(DRY, 92, "clap:test.gain", 0)]),
+            context(1),
+        );
+        eprintln!("busy edit={result:?} pending={}", !t.is_finished());
+        assert!(result.is_ok());
+        assert!(t.join().unwrap().is_ok());
+    });
+}
+#[test]
+fn external_restart_lane() {
+    let rig = Rig::new();
+    let mut s = rig.service(automated("7", 6.), 128);
+    let mut rt = start(&mut s);
+    process(&mut rt, 23);
+    wait_for(|| {
+        s.snapshot()
+            .plugin_health()
+            .iter()
+            .any(|h| h.reason.as_deref() == Some("plugin_automation_unavailable"))
+    });
+    reject(&mut s, vec![point("7", 2.)]);
+    apply(&mut s, vec![set("7", 3.)]);
+    for _ in 0..3 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(read(&s), 3.);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+}
+#[test]
+fn external_lane_admission() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    for id in [
+        "8",
+        "9",
+        "10",
+        "+7",
+        "07",
+        "gain",
+        "au:7",
+        "vst3:7",
+        "4294967295",
+    ] {
+        reject(&mut s, vec![point(id, 0.)]);
+    }
+    for v in [-25., 25., f64::NAN, f64::INFINITY] {
+        reject(&mut s, vec![point("7", -24.), point("7", v)]);
+    }
+    apply(&mut s, vec![point("7", 24.)]);
+}
+#[test]
+fn external_lane_plain_pcm() {
+    let rig = Rig::new();
+    for n in [128, 64] {
+        let mut service = rig.service(automated("7", 6.), n);
+        let snapshot = service.snapshot();
+        let gain = &snapshot.plugin_parameters()[&iid(FIXTURE_INSTANCE)][0];
+        assert_eq!(
+            (
+                gain.id,
+                gain.name.as_str(),
+                gain.min_plain,
+                gain.max_plain,
+                gain.default_plain
+            ),
+            (7, "G", -24., 24., -6.)
+        );
+        let mut rt = start(&mut service);
+        let mut live = Vec::new();
+        for _ in 0..(2304 / n + 1) {
+            live.extend(process(&mut rt, n));
+        }
+        live.extend(process(&mut rt, 17));
+        eprintln!(
+            "live n={n} peak={} pos={} health={:?} at={:?}",
+            peak(&live),
+            service.transport().position(),
+            health(&service, FIXTURE_INSTANCE),
+            &live[2 * (2048 + n)..2 * (2048 + n) + 4]
+        );
+        let offline = service.render_current(0, (2321 + n) as u64).unwrap();
+        eprintln!(
+            "offline n={n} peak={} warnings={:?} at={:?}",
+            peak(&offline.samples),
+            offline.warnings,
+            &offline.samples[4096..4100]
+        );
+        assert_eq!(offline.samples.len(), (2321 + n) * 2);
+        let source = signal();
+        for pcm in [&live[n * 2..], &offline.samples[n * 2..]] {
+            for i in 2048..2321 {
+                let db = -12. + 18. * ((i as f32 - 2080.) / 32.).clamp(0., 1.);
+                let dry = pcm[2 * i];
+                let wet = pcm[2 * i + 1];
+                assert_eq!(dry, source[i]);
+                assert!(
+                    (wet - dry * 10f32.powf(db / 20.)).abs() < 1e-5,
+                    "n={n} i={i} dry={dry} wet={wet} db={db}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn disabled_save_preserves_external_slot_and_history() {
+    preserve_slot(false);
+}
+#[test]
+fn external_enabled_save_preserves_slot() {
+    preserve_slot(true);
+}
+fn preserve_slot(enabled: bool) {
+    let rig = Rig::new();
+    let dir = &rig.dir;
+    let state = float_persist::store_plugin_state(dir.path(), &(-9f64).to_le_bytes()).unwrap();
+    let (p, m) = existing("test.gain");
+    let mut bus = CommandBus::new(p);
+    let instance = iid(FIXTURE_INSTANCE);
+    bus.apply_batch(
+        Batch::new(
+            "seed",
+            vec![
+                Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                    instance,
+                    preset_ref: state.hash.clone(),
+                    clear_parameter_overrides: false,
+                }),
+                Command::SetEffectParam(float_core::SetEffectParam {
+                    instance,
+                    param_id: "7".into(),
+                    value: -6.,
+                }),
+            ],
+        ),
+        context(1),
+    )
+    .unwrap();
+    let old = bus.project().clone();
+    let effect = &old.tracks()[2].chain()[0];
+    assert_eq!(effect.state_ref(), Some(&state));
+    assert_eq!(effect.params().get("7"), Some(&-6.));
+    let mut service = if enabled {
+        rig.service((old.clone(), m), 128)
+    } else {
+        EngineService::new_music_making_with_plugin_exclusions(
+            CommandBus::new(old.clone()),
+            m,
+            128,
+            dir.path(),
+            vec![],
+        )
+        .unwrap()
+    };
+    let revision = service.revision();
+    service.save_project(dir.path(), "test").unwrap();
+    let loaded = float_persist::load_project(dir.path())
+        .into_loaded()
+        .unwrap();
+    assert_eq!(
+        loaded.project().tracks()[2].chain(),
+        old.tracks()[2].chain()
+    );
+    assert_eq!(service.revision(), revision);
+    assert!(service.snapshot().history().is_empty());
+    assert!(service.snapshot().redo_history().is_empty());
+    if enabled {
+        apply(&mut service, vec![set("7", 4.)]);
+        service.save_project(dir.path(), "test").unwrap();
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let edited = &loaded.project().tracks()[2].chain()[0];
+        assert_eq!(edited.state_ref(), Some(&state));
+        assert_eq!(edited.params().get("7"), Some(&4.));
+    }
 }
 #[test]
 fn defaults_and_unresolved_project() {

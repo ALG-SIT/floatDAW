@@ -32,6 +32,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
     }
 }
 // Engine builds need a non-unity default without sending parameter edits.
+static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const LOG: Option<&str> = option_env!("FLOAT_TEST_CLAP_LOG");
 const DEFAULT_DB: f64 = if LOG.is_some() { -6.0 } else { 0.0 };
 const SYNTH_FEATURES: [*const c_char; 2] = [c"instrument".as_ptr(), null()];
@@ -192,6 +193,7 @@ unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> 
     reset(p);
     let d = data(p);
     d.starts += 1;
+
     if id(p) == c"test.busy" && d.starts > 1 {
         if d.pending == 19 {
             loop {
@@ -345,8 +347,10 @@ unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_pa
     x.min_value = -24.;
     x.max_value = 24.;
     x.flags = match i {
+        0 if RESTARTED.load(std::sync::atomic::Ordering::Acquire) => 0,
         0 => CLAP_PARAM_IS_AUTOMATABLE,
         1 => CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_STEPPED,
+        2 if LOG.is_some() => CLAP_PARAM_IS_STEPPED,
         _ => CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED,
     };
     x.name[0] = if i == 0 { 71 } else { 77 };
@@ -512,10 +516,13 @@ unsafe extern "C" fn process(
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     // A loaded preset (61) or a short live block requests a slow restart.
-    if kind == b"test.busy"
+    if ((kind == b"test.busy" && (d.pending == 61 || matches!(b.frames_count, 17 | 19)))
+        || (LOG.is_some() && kind == b"test.gain" && b.frames_count == 23))
         && d.starts == 1
-        && (d.pending == 61 || matches!(b.frames_count, 17 | 19))
     {
+        if kind == b"test.gain" {
+            RESTARTED.store(true, std::sync::atomic::Ordering::Release);
+        }
         d.pending = b.frames_count as u8;
         (*d.host).request_restart.unwrap()(d.host);
     }

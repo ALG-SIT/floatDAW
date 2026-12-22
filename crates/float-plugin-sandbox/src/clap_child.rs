@@ -28,7 +28,7 @@ impl ClapReady {
         transport: &SandboxTransport,
     ) -> Result<(), SandboxError> {
         let writable = self.check(id, frames)?;
-        transport.initialize_plain_parameter_domains(&writable)
+        transport.publish_domains(&writable, true)
     }
     /// Checks the READY contract without touching shared memory and returns the
     /// parameters a host may write. The parent uses this alone.
@@ -235,6 +235,9 @@ impl SandboxGainChain {
             false,
         );
         chain.clap_child = true;
+        chain.clap_pending = (0..MAX_BLOCK_PARAM_EVENTS)
+            .map(|_| (AtomicU64::new(u64::MAX), AtomicU64::new(0)))
+            .collect();
         chain.offline_cancelled = cancelled;
         Ok(chain.with_host_executable(executable.as_ref()))
     }
