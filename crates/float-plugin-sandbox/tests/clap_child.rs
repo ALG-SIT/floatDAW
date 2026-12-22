@@ -309,6 +309,50 @@ mod active {
         assert_eq!(c.poll_health(), PluginHealth::Available);
     }
     #[test]
+    fn retired_manual_clap_value_blocks_capture_until_replacement() {
+        let c = start("test.gain");
+        block(&c, 64, &[0.; 64]);
+        assert!(c.automation_epoch_is_ready(0));
+        // Bypass the engine's epoch check: this manual value is deliberately
+        // attached to the packet the worker must retire rather than render.
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            parameter_id: 7,
+            value: -12.,
+            sample_offset: 0,
+        }));
+        let send = || {
+            c.push_transport_info(SandboxTransportInfo {
+                timeline_epoch: 1,
+                ..Default::default()
+            });
+            let context = c.prepare_block_context(64, 1, 0, 0).unwrap();
+            c.process_bus_buffers_rt_block_with_context(
+                64,
+                &[SandboxBusBuffer::new(0, 2, 64)],
+                &[SandboxBusBuffer::new(0, 2, 64)],
+                context,
+            );
+            flush_audio_wakes();
+        };
+        send();
+        let start_time = Instant::now();
+        while !c.automation_epoch_is_ready(1) {
+            assert!(start_time.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            c.save_state(),
+            Err(SandboxError::RetiredParameterControls { .. })
+        ));
+        send();
+        c.rebase_offline_render_after_warmup().unwrap();
+        assert!(matches!(
+            c.save_state(),
+            Err(SandboxError::RetiredParameterControls { .. })
+        ));
+        assert!(start("test.gain").save_state().is_ok());
+    }
+    #[test]
     fn capture_rearm_keeps_its_own_deadline() {
         let c = start("test.busy");
         block(&c, 64, &[0.; 64]);
