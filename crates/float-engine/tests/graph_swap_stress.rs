@@ -84,8 +84,17 @@ fn thousand_graph_swaps_under_active_rt_are_all_reclaimed() {
     let processed_blocks = rt_thread.join().unwrap();
     assert!(processed_blocks > 0, "RT thread must have processed blocks");
 
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    let collected = service_thread.runtime_metrics().unwrap();
+    // The Service reclaims retired graphs on its own schedule. A fixed 150 ms
+    // sleep missed the last one in about 7% of runs on a loaded machine, so
+    // poll until it catches up; a graph that is never reclaimed still fails.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let collected = loop {
+        let metrics = service_thread.runtime_metrics().unwrap();
+        if metrics.graphs_retired == metrics.graph_swaps || std::time::Instant::now() >= deadline {
+            break metrics;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     assert_eq!(collected.graph_swaps, SWAPS + 1);
     // Every previously published graph has been reclaimed; the current graph
     // remains active until ordered shutdown below.
