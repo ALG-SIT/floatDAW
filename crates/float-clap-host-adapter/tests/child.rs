@@ -31,7 +31,7 @@ fn exact_id() {
         assert_eq!(creates, ["fixture: create test.delay"]);
         return;
     }
-    assert_eq!(scan_clap_binary(fixture()).unwrap().descriptors.len(), 16);
+    assert_eq!(scan_clap_binary(fixture()).unwrap().descriptors.len(), 23);
     for (id, why) in [
         ("", "empty descriptor ID"),
         ("  ", "empty descriptor ID"),
