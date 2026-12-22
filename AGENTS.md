@@ -38,7 +38,8 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 | `crates/float-dsp` | 内蔵DSP／音源 | 決定性、ステレオ／境界入力、無割り当て |
 | `crates/float-persist` | 保存、履歴、migration | roundtrip、atomic save、recovery、旧schema |
 | `crates/float-tools` | Tool API、MCP、提案 | capability schema、権限、注入境界、degrade |
-| `apps/desktop/src-tauri` | アプリ統合、IPC、OS境界 | command capability、起動、引き継ぎ、security |
+| `crates/float-runtime` | 表示に依存しないセッション、起動、自動化RPC、AIパートナー、`float-headless` | 依存にTauri・GTKを入れない（`tests/dependency_boundary.rs`）、headless受け入れ、非対話起動 |
+| `apps/desktop/src-tauri` | Tauriのコマンド、窓、ダイアログ、ハブの引き継ぎ、OS境界 | command capability、起動、引き継ぎ、security |
 | `apps/desktop/src` | React UI、状態投影、WebGL2 | Vitest、TypeScript、production build |
 | `training`, `apps/ml-worker` | 訓練とONNX推論 | pytest/smoke、I/O contract、worker不在時degrade |
 | plugin関連crate | CLAP/VST3/AUとsandbox | crash隔離、state roundtrip、PDC、SDK有無のdegrade |
@@ -129,11 +130,11 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
 人間の目・耳・手を介さずに検証する公式経路は `docs/ai/agent_verification_guide.md` にまとめている。要点:
 
 - ウィンドウもダイアログも出さずに全機能を操作する: `floatctl launch --project P --new-project --no-audio --http-port 0`
-  → `floatctl --project P <Tauriコマンド名> '<params JSON>'`。メソッドは `commands.rs` の Tauri コマンドと同名で、
+  → `floatctl --project P <Tauriコマンド名> '<params JSON>'`。メソッドは `apps/desktop/src-tauri/src/commands.rs` の Tauri コマンドと同名で、
   契約テスト `apps/desktop/src-tauri/tests/automation_contract.rs` が欠落を検出する。
-  **Tauri コマンドを追加・変更したら `automation.rs` の dispatch と `METHODS` も同じ PR で更新する。**
+  **Tauri コマンドを追加・変更したら `crates/float-runtime/src/automation.rs` の dispatch と `METHODS` も同じ PR で更新する。**
 - GUI を起動する必要がある場合も `--project P --non-interactive`（＋`--automation`）でダイアログを出さない。
-  `boot.rs` / `headless.rs` に `dialog()` や `tauri::` を持ち込まない（`tests/boot_non_interactive.rs` が検査する）。
+  `crates/float-runtime` の `boot.rs` / `headless.rs` に `dialog()` や `tauri::` を持ち込まない（`apps/desktop/src-tauri/tests/boot_non_interactive.rs` が検査する）。
 - 実際に出ている音は `floatctl … capture out.wav --seconds N`（RT コールバック末尾のマスター出力タップ、bit-exact）で保存し、
   `float-audio-lab analyze` / `compare` で数値化する。決定的な比較はオフラインレンダ（`render_preview` / `compare_preview`）。
 - UI の描画・操作は `apps/desktop` の `bun run floatui --project P open|snapshot|screenshot|click|dom|console` で、

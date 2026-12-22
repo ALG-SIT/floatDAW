@@ -15,6 +15,15 @@ Tauri のコマンド、ダイアログ、窓、ハブの引き継ぎはデス�
 内部状態を渡す代わりに必要な操作を公開する。GUI の試験からだけ使う観測と fixture は開発依存の `test-support` に限定する。
 WebDriver 用の `e2e` とは独立させ、どちらも製品では有効にしない。
 
+## 依存の境界
+
+`float-runtime` の通常依存とビルド依存に、Tauri（`tauri*`、`tao`）と GTK（`gtk*`、`gdk*`、`webkit2gtk*`、`javascriptcore*`、`soup*`）を入れない。
+Linux 向けの依存グラフには `wry` も入れない。`crates/float-runtime/tests/dependency_boundary.rs` が、どの OS で流しても Linux 向け（x86_64 と aarch64）のグラフとホストのグラフを検査する。
+
+macOS と Windows のグラフには、`float-plugin-sandbox` を通る `wry` が残る。VST3 と AU の子プロセスがプラグインの編集画面を載せるための依存で、このクレートより前からある。
+この ADR の目的は Linux で GTK なしに起動することなので、子プロセス側の依存の切り分けは対象にしない。同じ検査で、`wry` に直接依存するのが `float-plugin-sandbox` だけであることを確かめる。
+macOS の `float-headless` は WebKit.framework をリンクする。macOS と Windows には `float-headless` を配布しない。
+
 ## 却下した案 2：同じパッケージの `gui` feature で切り替える
 
 `--bin` ではパッケージの依存やビルドスクリプトを切り替えられない。feature で分けても、GUI と同時にビルドすると
