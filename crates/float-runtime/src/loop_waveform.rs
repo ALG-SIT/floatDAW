@@ -7,7 +7,8 @@ use std::time::SystemTime;
 type CacheKey = (PathBuf, u64, Option<SystemTime>, u32);
 static CACHE: OnceLock<Mutex<HashMap<CacheKey, Value>>> = OnceLock::new();
 
-pub(crate) fn waveform(
+/// Reads a waveform for a library entry within the approved folders.
+pub fn waveform(
     settings: &crate::settings::AppSettings,
     path: &Path,
     bins: Option<u32>,

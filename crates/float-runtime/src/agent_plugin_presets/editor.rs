@@ -141,7 +141,8 @@ pub(super) fn load_builtin(
     }))
 }
 
-pub(crate) fn execute(
+/// Applies an editor preset operation at the observed revision.
+pub fn execute(
     facade: &DesktopFacade,
     plugins: &[PluginCatalogEntry],
     dir: &Path,

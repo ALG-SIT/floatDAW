@@ -1014,7 +1014,7 @@ fn argument_errors_name_the_rejected_field_without_echoing_values() {
 }
 
 /// Live check against a local LM Studio model: reads state and finishes
-/// without editing. Run with `cargo test -p float-desktop --lib live_lm_studio -- --ignored`.
+/// without editing. Run with `cargo test -p float-runtime --lib live_lm_studio -- --ignored`.
 #[test]
 #[ignore = "requires a locally running LM Studio with a tool-capable model loaded"]
 fn live_lm_studio_partner_reads_and_finishes_without_editing() {
@@ -1989,7 +1989,7 @@ fn queued_import_exposes_specific_poll_instead_of_reimporting() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+        .join("../float-engine/tests/golden/dry_fader_pan.wav");
     let job = uuid::Uuid::new_v4().to_string();
     let provider = ScriptedProvider::new(vec![
         call("find_tools", json!({"query":"import_media_new_track"})),

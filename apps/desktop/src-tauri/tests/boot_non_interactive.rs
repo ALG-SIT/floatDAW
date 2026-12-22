@@ -217,19 +217,22 @@ fn launch_args_headless_path_never_reaches_dialog_code() {
     // the interactive project chooser, both unreachable when `dialogs_allowed()` is false.
     let lib =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
-    let boot =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/boot.rs")).unwrap();
-    let headless =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/headless.rs"))
-            .unwrap();
+    let boot = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/float-runtime/src/boot.rs"),
+    )
+    .unwrap();
+    let headless = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/float-runtime/src/headless.rs"),
+    )
+    .unwrap();
     assert!(!boot.contains("dialog()"), "boot.rs must stay dialog-free");
     assert!(
         !headless.contains("dialog()"),
         "headless.rs must stay dialog-free"
     );
     assert!(
-        !boot.contains("tauri::"),
-        "boot.rs must not depend on Tauri"
+        !boot.contains("tauri::") && !headless.contains("tauri::"),
+        "boot.rs and headless.rs must not depend on Tauri"
     );
     assert!(
         lib.contains("if !args.dialogs_allowed()"),

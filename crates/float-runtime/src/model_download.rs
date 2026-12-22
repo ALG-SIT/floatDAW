@@ -127,7 +127,7 @@ fn total_bytes(files: &[ModelFile]) -> u64 {
 }
 
 /// `installed`, or whether the app can download the model, and how far a download has got.
-pub(crate) fn status(config_dir: &Path) -> Value {
+pub fn status(config_dir: &Path) -> Value {
     let location = model_location(config_dir);
     let (model_id, revision) = default_model();
     let progress = progress();
@@ -144,7 +144,7 @@ pub(crate) fn status(config_dir: &Path) -> Value {
 }
 
 /// Starts the download in the background unless the model is present or already coming.
-pub(crate) fn start(config_dir: &Path) -> Result<Value, String> {
+pub fn start(config_dir: &Path) -> Result<Value, String> {
     let snapshot = match model_location(config_dir).map_err(|error| error.to_string())? {
         ModelLocation::Installed => return Ok(status(config_dir)),
         ModelLocation::Unmanaged => {

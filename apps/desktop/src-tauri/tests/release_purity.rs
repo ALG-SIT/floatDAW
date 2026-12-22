@@ -32,7 +32,7 @@ fn webdriver_plugin_is_feature_gated() {
         "wdio plugin dependency must be optional"
     );
     assert!(
-        cargo.contains("e2e = [\"dep:tauri-plugin-wdio-webdriver\"]"),
+        cargo.contains("e2e = [\"dep:tauri-plugin-wdio-webdriver\", \"float-runtime/e2e\"]"),
         "e2e feature must enable the wdio plugin"
     );
 }
@@ -106,4 +106,58 @@ fn production_capability_has_no_webdriver_grant() {
         !cap.contains("wdio-webdriver"),
         "production capability must not grant wdio-webdriver; use the test config"
     );
+}
+
+#[test]
+fn runtime_test_support_is_dev_only() {
+    let desktop: toml::Table = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+    let runtime: toml::Table =
+        toml::from_str(include_str!("../../../../crates/float-runtime/Cargo.toml")).unwrap();
+    assert!(
+        !desktop["dependencies"]["float-runtime"]
+            .to_string()
+            .contains("test-support")
+    );
+    assert!(
+        !runtime["features"]["default"]
+            .to_string()
+            .contains("test-support")
+    );
+    assert!(
+        desktop["dev-dependencies"]["float-runtime"]
+            .to_string()
+            .contains("test-support")
+    );
+    let tree = std::process::Command::new(env!("CARGO"))
+        .args([
+            "tree",
+            "--locked",
+            "-p",
+            "float-desktop",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+            "-f",
+            "{p} {f}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let packages = String::from_utf8(tree.stdout).unwrap();
+    let mut runtime = packages
+        .lines()
+        .filter(|line| line.starts_with("float-runtime "))
+        .peekable();
+    assert!(runtime.peek().is_some());
+    for line in runtime {
+        assert!(
+            !line.contains("test-support") && !line.contains("e2e"),
+            "{line}"
+        );
+    }
 }

@@ -1246,11 +1246,7 @@ async fn refine_ai_draft_request(
         .map(crate::secrets::RedactedSecret);
     let timeout = crate::ai_provider::NO_AI_TIME_LIMIT;
     let (generation, cancellation_token) = registry.register(request_id.clone());
-    let _guard = UnregisterGuard {
-        registry: &registry,
-        request_id: &request_id,
-        generation,
-    };
+    let _guard = UnregisterGuard::new(&registry, &request_id, generation);
     // The proposal card shows the refine stages, like the Partner panel does.
     let progress_app = app.clone();
     let progress_request_id = request_id.clone();
@@ -2007,7 +2003,7 @@ pub async fn search_loop_library(
     app: tauri::AppHandle,
     query: String,
     limit: Option<usize>,
-    filters: Option<crate::sample_musical::SampleFilters>,
+    filters: Option<float_runtime::SampleFilters>,
 ) -> Result<serde_json::Value, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
     run_service_call("search_loop_library", move || {
@@ -2451,11 +2447,7 @@ async fn chat_ai_request(
     // AI requests have no time limit; `timeout_seconds` from older clients is ignored.
     let _ = timeout_seconds;
     let (generation, cancellation_token) = registry.register(request_id.clone());
-    let _guard = UnregisterGuard {
-        registry: &registry,
-        request_id: &request_id,
-        generation,
-    };
+    let _guard = UnregisterGuard::new(&registry, &request_id, generation);
     let progress_app = app.clone();
     let progress_request_id = request_id.clone();
     let progress_cancellation_token = cancellation_token.clone();
@@ -2569,8 +2561,6 @@ pub async fn mcp_endpoint_info(app: tauri::AppHandle) -> Result<McpEndpointInfo,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use float_core::TrackKind;
-    use uuid::Uuid;
 
     #[test]
     fn audio_preview_reads_only_absolute_audio_files() {
@@ -2634,63 +2624,6 @@ mod tests {
             history_confirmation_message(&rejected(Vec::new()), 42, Some(&copy)),
             "この操作は完全には取り消せません。\n対象リビジョン: 42"
         );
-    }
-
-    #[test]
-    fn template_save_rejects_incomplete_vendor_state_and_keeps_current_project() {
-        let directory = tempfile::tempdir().unwrap();
-        let booted = crate::boot::boot_legacy_fixture(
-            &crate::boot::BootOptions {
-                project_dir: directory.path().join("template-source.floatproj"),
-                force_new: true,
-                app_version: "template-test".into(),
-                config_dir: directory.path().to_path_buf(),
-                work_root: directory.path().join("work"),
-                audio: crate::AudioMode::Null,
-                plugin_catalog: None,
-            },
-            &crate::boot::NonInteractivePrompter {
-                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
-                on_backup: crate::boot::BackupPolicy::Abort,
-            },
-        )
-        .unwrap();
-        let track = TrackId::from_uuid(Uuid::new_v4());
-        booted
-            .facade
-            .apply_batch(float_core::Batch::new(
-                "Missing vendor",
-                vec![
-                    float_core::Command::AddTrack(float_core::AddTrack {
-                        id: track,
-                        kind: TrackKind::Audio,
-                        name: "Source".into(),
-                    }),
-                    float_core::Command::InsertEffect(float_core::InsertEffect {
-                        track,
-                        instance: float_core::InstanceId::from_uuid(Uuid::new_v4()),
-                        plugin_id: "vst3:dev.floatdaw.missing-gui-audit-plugin".into(),
-                        at: 0,
-                    }),
-                ],
-            ))
-            .unwrap();
-        let before = booted.facade.query_state().unwrap();
-        let templates = float_tools::list_project_templates(directory.path()).unwrap();
-        assert!(
-            save_template_snapshot(&booted.runtime, directory.path(), "Incomplete", "").is_err()
-        );
-        assert_eq!(
-            float_tools::list_project_templates(directory.path())
-                .unwrap()
-                .len(),
-            templates.len()
-        );
-        let after = booted.facade.query_state().unwrap();
-        assert_eq!(after.project_path, before.project_path);
-        assert_eq!(after.tracks[0].track_id, track);
-        assert!(after.has_unsaved_changes);
-        booted.runtime.close_session().unwrap();
     }
 
     #[test]
@@ -3165,7 +3098,7 @@ pub async fn set_plugin_editor_parameters(
 #[tauri::command]
 pub async fn acp_request(
     state: State<'_, Arc<DesktopRuntime>>,
-    request: crate::acp::Request,
+    request: crate::session::AcpRequest,
 ) -> Result<serde_json::Value, String> {
     state.acp_request(request).await
 }

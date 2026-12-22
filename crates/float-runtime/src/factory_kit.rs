@@ -21,39 +21,39 @@ const FACTORY_DRUMS: &[FactorySample] = &[
     FactorySample {
         slot: 0,
         name: "kick",
-        bytes: include_bytes!("../factory/drums/kick.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/kick.flac"),
     },
     FactorySample {
         slot: 1,
         name: "snare",
-        bytes: include_bytes!("../factory/drums/snare.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/snare.flac"),
     },
     // Slot 2 is the clap: the CC0 library has none, so that pad keeps its
     // synthetic voice and the kit mixes samples with synthesis.
     FactorySample {
         slot: 3,
         name: "closed_hat",
-        bytes: include_bytes!("../factory/drums/closed_hat.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/closed_hat.flac"),
     },
     FactorySample {
         slot: 4,
         name: "open_hat",
-        bytes: include_bytes!("../factory/drums/open_hat.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/open_hat.flac"),
     },
     FactorySample {
         slot: 5,
         name: "low_tom",
-        bytes: include_bytes!("../factory/drums/low_tom.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/low_tom.flac"),
     },
     FactorySample {
         slot: 6,
         name: "mid_tom",
-        bytes: include_bytes!("../factory/drums/mid_tom.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/mid_tom.flac"),
     },
     FactorySample {
         slot: 7,
         name: "high_tom",
-        bytes: include_bytes!("../factory/drums/high_tom.flac"),
+        bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/drums/high_tom.flac"),
     },
 ];
 
@@ -61,7 +61,7 @@ const FACTORY_DRUMS: &[FactorySample] = &[
 ///
 /// The directory is removed when this is dropped: the importer has by then
 /// copied every file into the project package, so nothing needs to outlive it.
-pub(crate) struct StagedFactoryKit {
+pub struct StagedFactoryKit {
     /// Held only so its `Drop` removes the directory when staging goes out of scope.
     _directory: tempfile::TempDir,
     assignments: Vec<(u32, PathBuf)>,
@@ -69,13 +69,13 @@ pub(crate) struct StagedFactoryKit {
 
 impl StagedFactoryKit {
     /// Returns the slot-to-file assignments to hand to the import facade.
-    pub(crate) fn assignments(&self) -> &[(u32, PathBuf)] {
+    pub fn assignments(&self) -> &[(u32, PathBuf)] {
         &self.assignments
     }
 }
 
 /// Writes the bundled drum kit to a temporary directory.
-pub(crate) fn stage_drum_kit() -> std::io::Result<StagedFactoryKit> {
+pub fn stage_drum_kit() -> std::io::Result<StagedFactoryKit> {
     let directory = tempfile::tempdir()?;
     let mut assignments = Vec::with_capacity(FACTORY_DRUMS.len());
     for sample in FACTORY_DRUMS {

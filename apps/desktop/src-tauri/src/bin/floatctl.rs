@@ -104,7 +104,7 @@ fn discovery(args: &mut Vec<String>) -> Discovery {
             let project_dir = if project.is_file() {
                 float_persist::container::work_dir_for(
                     project,
-                    &float_desktop::headless::work_root(),
+                    &float_runtime::headless::work_root(),
                 )
             } else {
                 project.to_path_buf()

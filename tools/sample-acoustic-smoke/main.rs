@@ -15,13 +15,13 @@ mod ai_provider {
         Gemini,
     }
 }
-#[path = "../../apps/desktop/src-tauri/src/loop_search.rs"]
+#[path = "../../crates/float-runtime/src/loop_search.rs"]
 mod loop_search;
-#[path = "../../apps/desktop/src-tauri/src/sample_musical.rs"]
+#[path = "../../crates/float-runtime/src/sample_musical.rs"]
 mod sample_musical;
-#[path = "../../apps/desktop/src-tauri/src/settings.rs"]
+#[path = "../../crates/float-runtime/src/settings.rs"]
 mod settings;
-#[path = "../../apps/desktop/src-tauri/src/sound_embedding.rs"]
+#[path = "../../crates/float-runtime/src/sound_embedding.rs"]
 mod sound_embedding;
 use serde_json::{Value, json};
 

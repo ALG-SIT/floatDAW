@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PARTNER = ROOT / "apps/desktop/src-tauri/src/partner"
+PARTNER = ROOT / "crates/float-runtime/src/partner"
 SKILLS = ROOT / "crates/float-tools/skills"
 
 

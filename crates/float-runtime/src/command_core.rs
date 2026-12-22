@@ -26,7 +26,8 @@ async fn run_service_call<T: Send + 'static>(
         .map_err(|_| format!("{operation} worker failed"))?
 }
 
-pub(crate) fn save_template_snapshot(
+/// Saves a template without changing the open project.
+pub fn save_template_snapshot(
     runtime: &DesktopRuntime,
     config_dir: &std::path::Path,
     name: &str,
@@ -53,7 +54,8 @@ pub(crate) fn save_template_snapshot(
     .map_err(error_string)
 }
 
-pub(crate) fn project_storage_json(facade: &crate::facade::DesktopFacade) -> serde_json::Value {
+/// Reports storage used by the current project.
+pub fn project_storage_json(facade: &crate::facade::DesktopFacade) -> serde_json::Value {
     serde_json::json!({
         "form": if facade.is_directory_project() { "directory" } else { "single_file" },
         "path": facade.document_path(),
@@ -61,7 +63,8 @@ pub(crate) fn project_storage_json(facade: &crate::facade::DesktopFacade) -> ser
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn refine_ai_draft_core(
+/// Refines a proposed edit against its base revision.
+pub async fn refine_ai_draft_core(
     facade: &crate::facade::DesktopFacade,
     provider_boundary: &dyn crate::ai_provider::AiProvider,
     secret: Option<crate::secrets::RedactedSecret>,
@@ -220,7 +223,8 @@ pub(crate) async fn refine_ai_draft_core(
     Err(format!("AI refine failed: {last_error}"))
 }
 
-pub(crate) fn error_string(error: impl std::fmt::Display) -> String {
+/// Converts a displayable failure to the command error payload.
+pub fn error_string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
@@ -230,7 +234,7 @@ pub(crate) fn error_string(error: impl std::fmt::Display) -> String {
 /// batch reaches the UI as a bare "The command batch failed validation." The
 /// `reason` and `hint` fields are the only parts that say which command was
 /// wrong, so the proposal boundary expands them.
-pub(crate) fn proposal_error_string(error: &crate::facade::DesktopError) -> String {
+pub fn proposal_error_string(error: &crate::facade::DesktopError) -> String {
     let crate::facade::DesktopError::Tool(tool_error) = error else {
         return error.to_string();
     };
@@ -258,7 +262,8 @@ const PREVIEW_AUDIO_EXTENSIONS: &[&str] = &[
 ];
 const MAX_PREVIEW_AUDIO_BYTES: u64 = 256 * 1024 * 1024;
 
-pub(crate) fn read_audio_preview_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
+/// Reads preview audio after validating its path and size.
+pub fn read_audio_preview_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
     if !path.is_absolute() {
         return Err("Preview path must be absolute".to_owned());
     }
@@ -283,7 +288,8 @@ pub(crate) fn read_audio_preview_bytes(path: &std::path::Path) -> Result<Vec<u8>
     std::fs::read(&canonical).map_err(|error| error.to_string())
 }
 
-pub(crate) async fn open_chatgpt_usage() -> Result<(), String> {
+/// Opens the provider usage page in the system browser.
+pub async fn open_chatgpt_usage() -> Result<(), String> {
     const URL: &str = "https://chatgpt.com/settings/usage";
     #[cfg(target_os = "macos")]
     let mut command = tokio::process::Command::new("/usr/bin/open");
@@ -314,11 +320,15 @@ pub(crate) struct AiProgressPlanStep {
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
-pub(crate) struct AiProgressUpdate {
+/// Serializable progress emitted during an AI operation.
+pub struct AiProgressUpdate {
+    /// Current execution stage.
     pub stage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Vec<AiProgressPlanStep>>,
+    /// Current plan when supplied by the provider.
+    pub(crate) plan: Option<Vec<AiProgressPlanStep>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Short description of progress.
     pub summary: Option<String>,
     /// Stage-specific fields (turn, delta, step_id, tool, ok, keep_text),
     /// flattened into the event payload.
@@ -326,7 +336,8 @@ pub(crate) struct AiProgressUpdate {
     pub detail: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-pub(crate) type AiProgressCallback = Arc<dyn Fn(AiProgressUpdate) + Send + Sync>;
+/// Receives progress for one AI request.
+pub type AiProgressCallback = Arc<dyn Fn(AiProgressUpdate) + Send + Sync>;
 
 #[derive(Clone, Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -336,9 +347,13 @@ struct AiRefineStrengthPlan {
 }
 
 #[derive(serde::Serialize)]
+/// Updated draft returned by a refinement request.
 pub struct RefineAiResult {
+    /// Identifier of the refined draft.
     pub draft_id: Uuid,
+    /// Project revision on which the draft is based.
     pub base_revision: u64,
+    /// Proposed changes relative to that revision.
     pub diff: float_core::StructuredDiff,
     /// Provider explanation retained in the conversation lineage.
     pub text: String,
@@ -358,7 +373,8 @@ fn notify_ai_progress(callback: &Option<AiProgressCallback>, stage: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn chat_ai_core(
+/// Runs a Partner turn with the supplied provider and request lifetime.
+pub async fn chat_ai_core(
     facade: &crate::DesktopFacade,
     provider_boundary: &dyn crate::ai_provider::AiProvider,
     raw_secret: Option<String>,
@@ -391,4 +407,67 @@ pub(crate) async fn chat_ai_core(
         partner_environment,
     )
     .await
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::save_template_snapshot;
+    use float_core::{TrackId, TrackKind};
+    use uuid::Uuid;
+    #[test]
+    fn template_save_rejects_incomplete_vendor_state_and_keeps_current_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = crate::boot::boot_legacy_fixture(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("template-source.floatproj"),
+                force_new: true,
+                app_version: "template-test".into(),
+                config_dir: directory.path().to_path_buf(),
+                work_root: directory.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap();
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        booted
+            .facade
+            .apply_batch(float_core::Batch::new(
+                "Missing vendor",
+                vec![
+                    float_core::Command::AddTrack(float_core::AddTrack {
+                        id: track,
+                        kind: TrackKind::Audio,
+                        name: "Source".into(),
+                    }),
+                    float_core::Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: float_core::InstanceId::from_uuid(Uuid::new_v4()),
+                        plugin_id: "vst3:dev.floatdaw.missing-gui-audit-plugin".into(),
+                        at: 0,
+                    }),
+                ],
+            ))
+            .unwrap();
+        let before = booted.facade.query_state().unwrap();
+        let templates = float_tools::list_project_templates(directory.path()).unwrap();
+        assert!(
+            save_template_snapshot(&booted.runtime, directory.path(), "Incomplete", "").is_err()
+        );
+        assert_eq!(
+            float_tools::list_project_templates(directory.path())
+                .unwrap()
+                .len(),
+            templates.len()
+        );
+        let after = booted.facade.query_state().unwrap();
+        assert_eq!(after.project_path, before.project_path);
+        assert_eq!(after.tracks[0].track_id, track);
+        assert!(after.has_unsaved_changes);
+        booted.runtime.close_session().unwrap();
+    }
 }

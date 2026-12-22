@@ -146,9 +146,13 @@ mod midi_channel_event_tests {
 pub struct PeakQueryView {
     /// Number of channels available in the source media.
     pub channels: u16,
+    /// Waveform peak values.
     pub data: Vec<f32>,
+    /// First covered source frame.
     pub start_frame: u64,
+    /// End of the covered source range.
     pub end_frame: u64,
+    /// Whether the requested range was limited.
     pub clamped: bool,
 }
 
@@ -220,8 +224,11 @@ pub struct TransportView {
 /// Post-fader stereo peak for one track, in linear amplitude.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackMeterView {
+    /// Track supplying these levels.
     pub track_id: TrackId,
+    /// Left-channel peak.
     pub peak_l: f32,
+    /// Right-channel peak.
     pub peak_r: f32,
 }
 
@@ -259,7 +266,8 @@ pub struct PluginBusLayoutView {
     pub latency_samples: u32,
 }
 
-pub(crate) fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
+/// Returns the display name used in plug-in diagnostics.
+pub fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
     let identifier = plugin_id.id.as_str();
     if plugin_id.backend == float_core::PluginBackendKind::Vst3
         && let Some(descriptor) = float_plugin::cached_vst3_descriptor(identifier)
@@ -424,25 +432,35 @@ mod plugin_bus_layout_tests {
 /// Master loudness and true-peak values calculated outside the RT callback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MasterMeterView {
+    /// Momentary loudness in LUFS.
     pub lufs_m: f32,
+    /// Short-term loudness in LUFS.
     pub lufs_s: f32,
+    /// Integrated loudness in LUFS.
     pub lufs_i: f32,
+    /// True peak in decibels.
     pub true_peak_db: f32,
 }
 
 /// Peak gain reduction for one built-in dynamics effect instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GainReductionView {
+    /// Processor reporting the reduction.
     pub instance_id: float_core::InstanceId,
+    /// Gain reduction in decibels.
     pub gain_reduction_db: f32,
 }
 
 /// Fixed-bin FFT magnitude view of the latest master output.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MasterSpectrumView {
+    /// Analysis sample rate in hertz.
     pub sample_rate: u32,
+    /// Number of samples in the transform.
     pub fft_size: usize,
+    /// Frequency spacing between bins in hertz.
     pub bin_hz: f32,
+    /// Bin levels in decibels.
     pub magnitudes_db: Vec<f32>,
 }
 
@@ -810,7 +828,8 @@ pub struct EditConfirmationDetails {
 }
 
 impl DesktopError {
-    pub(crate) fn edit_confirmation(&self) -> Option<EditConfirmationDetails> {
+    /// Extracts structured confirmation details when an edit requires them.
+    pub fn edit_confirmation(&self) -> Option<EditConfirmationDetails> {
         if let Self::Service(EngineServiceThreadError::Service(
             float_engine::EngineServiceError::Command(
                 float_core::CommandError::ConfirmationRequired {
@@ -1163,7 +1182,7 @@ pub(crate) struct ImportCommitFence {
 
 impl DesktopFacade {
     /// Returns the live output tap used by GUI, headless, and shared agent capture.
-    pub(crate) fn output_tap(&self) -> float_engine::OutputTap {
+    pub fn output_tap(&self) -> float_engine::OutputTap {
         self.service.output_tap()
     }
 
@@ -1236,11 +1255,13 @@ impl DesktopFacade {
         self.imports.shutdown();
     }
 
-    pub(crate) fn pause_imports_for_handoff(&self) {
+    /// Stops admitting imports before transferring project ownership.
+    pub fn pause_imports_for_handoff(&self) {
         self.imports.pause_for_handoff();
     }
 
-    pub(crate) fn resume_imports_after_handoff(&self) -> bool {
+    /// Reopens import admission unless shutdown has started.
+    pub fn resume_imports_after_handoff(&self) -> bool {
         self.imports.resume()
     }
 
@@ -1511,7 +1532,7 @@ impl DesktopFacade {
     }
 
     /// Returns the narrow runtime plug-in health view used by the UI event pump.
-    pub(crate) fn query_ui_plugin_health(
+    pub fn query_ui_plugin_health(
         &self,
     ) -> Result<Vec<float_tools::PluginHealthView>, DesktopError> {
         let health = self.service.query_plugin_health()?;
@@ -2656,7 +2677,7 @@ impl DesktopFacade {
     }
 
     /// 再生または録音で、外部プラグインの完全状態取得が延期される状態か。
-    pub(crate) fn transport_active(&self) -> bool {
+    pub fn transport_active(&self) -> bool {
         let transport = self.service.transport();
         transport.is_playing() || transport.is_recording()
     }
@@ -2698,7 +2719,7 @@ impl DesktopFacade {
     }
 
     /// Returns the committed project and its revision from one atomic snapshot.
-    pub(crate) fn project_snapshot(&self) -> Result<(Project, ProjectRevision), DesktopError> {
+    pub fn project_snapshot(&self) -> Result<(Project, ProjectRevision), DesktopError> {
         let snapshot = self.service.snapshot()?;
         Ok((snapshot.project().clone(), snapshot.revision()))
     }
@@ -3817,7 +3838,8 @@ impl DesktopFacade {
         )
     }
 
-    pub(crate) fn learn_closed_plugin_sound(
+    /// Records the sound of a plug-in after its editor closes.
+    pub fn learn_closed_plugin_sound(
         &self,
         instance: InstanceId,
         editor: float_engine::NativePluginEditor,
@@ -3969,7 +3991,7 @@ impl DesktopFacade {
     /// One supervision tick of a native editor's Space queue. The queue is bound to a registration ticket
     /// issued to `source`; when no ticket can be issued (all live slots taken) nothing is taken from the
     /// shared counter, so the presses stay queued at the source and the refusal is observable by retry.
-    pub(crate) fn native_toggle_tick(
+    pub fn native_toggle_tick(
         &self,
         instance: InstanceId,
         source: &str,
@@ -3993,7 +4015,7 @@ impl DesktopFacade {
 
     /// Editor closed: deliver what is already queued (bounded attempts), then retire the ticket. Anything
     /// still undeliverable is cancelled with the ticket and can never execute later.
-    pub(crate) fn native_toggle_close(&self, instance: InstanceId, source: &str) {
+    pub fn native_toggle_close(&self, instance: InstanceId, source: &str) {
         let queue = self
             .native_toggle_queues
             .lock()
@@ -4011,7 +4033,7 @@ impl DesktopFacade {
     }
 
     /// Issues a ticket bound to `source` and the concrete window generation that owns it.
-    pub(crate) fn transport_register_in_window(
+    pub fn transport_register_in_window(
         &self,
         source: &str,
         window: u64,
@@ -4028,7 +4050,8 @@ impl DesktopFacade {
         self.transport_release_in_window(source, 0, ticket)
     }
 
-    pub(crate) fn transport_release_in_window(
+    /// Releases a transport ticket within its original window generation.
+    pub fn transport_release_in_window(
         &self,
         source: &str,
         window: u64,
@@ -4053,7 +4076,8 @@ impl DesktopFacade {
         self.transport_toggle_in_window(source, 0, request_id)
     }
 
-    pub(crate) fn transport_toggle_in_window(
+    /// Applies a deduplicated toggle from a live window generation.
+    pub fn transport_toggle_in_window(
         &self,
         source: &str,
         window: u64,
@@ -4075,7 +4099,7 @@ impl DesktopFacade {
     /// Ordered with every in-flight or queued toggle by the ledger mutex, so a request either committed
     /// before the retirement or is refused after it. Other windows, and a newer window with the same
     /// label, keep their tickets. Returns the number of retired tickets.
-    pub(crate) fn transport_retire_window(&self, source: &str, window: u64) -> usize {
+    pub fn transport_retire_window(&self, source: &str, window: u64) -> usize {
         self.transport_toggles
             .lock()
             .map(|mut ledger| ledger.retire_window(source, window))
@@ -6025,7 +6049,7 @@ impl DesktopFacade {
     }
 
     /// Identifies the owning track and one-based insert slot for an editor window.
-    pub(crate) fn plugin_editor_location(
+    pub fn plugin_editor_location(
         &self,
         instance: float_core::InstanceId,
     ) -> Result<(String, usize), String> {
@@ -6058,16 +6082,13 @@ impl DesktopFacade {
     }
 
     /// Checks editor lifetime without formatting every hosted parameter.
-    pub(crate) fn plugin_instance_exists(
-        &self,
-        instance: float_core::InstanceId,
-    ) -> Result<bool, String> {
+    pub fn plugin_instance_exists(&self, instance: float_core::InstanceId) -> Result<bool, String> {
         self.plugin_instance_revision(instance)
             .map(|state| state.exists)
     }
 
     /// Reads a cheap coherent revision/existence pair for editor polling.
-    pub(crate) fn plugin_instance_revision(
+    pub fn plugin_instance_revision(
         &self,
         instance: float_core::InstanceId,
     ) -> Result<float_engine::PluginInstanceRevision, String> {
@@ -6099,7 +6120,7 @@ impl DesktopFacade {
 
     /// Reads one instance from one immutable engine snapshot.
     /// Returns only explicit committed parameter overrides, never metadata defaults.
-    pub(crate) fn committed_plugin_parameter_overrides(
+    pub fn committed_plugin_parameter_overrides(
         &self,
         instance: float_core::InstanceId,
     ) -> Result<
@@ -6366,7 +6387,7 @@ impl DesktopFacade {
 }
 
 /// Enumerates input sources without constructing or requiring a project runtime.
-pub(crate) fn available_recording_inputs() -> Result<Vec<InputDeviceInfo>, DesktopError> {
+pub fn available_recording_inputs() -> Result<Vec<InputDeviceInfo>, DesktopError> {
     let mut devices = CpalBackend::new()
         .enumerate_input_devices()
         .unwrap_or_default();
@@ -6806,11 +6827,13 @@ mod async_agent_import_revision_tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod transport_lifecycle_tests {
+#[cfg(any(test, feature = "test-support"))]
+/// Shared native-window lifecycle fixtures.
+pub mod transport_lifecycle_tests {
     use super::*;
 
-    pub(crate) fn boot(directory: &tempfile::TempDir) -> crate::boot::BootedRuntime {
+    /// Boots an isolated project with null audio.
+    pub fn boot(directory: &tempfile::TempDir) -> crate::boot::BootedRuntime {
         let config_dir = directory.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         crate::boot::boot_runtime(
@@ -6831,10 +6854,16 @@ pub(crate) mod transport_lifecycle_tests {
         .unwrap()
     }
 
-    pub(crate) fn live(facade: &DesktopFacade) -> usize {
+    /// Returns the number of outstanding transport clients.
+    pub fn live(facade: &DesktopFacade) -> usize {
         facade.transport_toggles.lock().unwrap().live()
     }
+}
 
+#[cfg(test)]
+mod transport_lifecycle_regression {
+    use super::transport_lifecycle_tests::{boot, live};
+    use super::*;
     #[test]
     fn a_hundred_native_window_lifecycles_retire_every_ticket_without_a_webview_release() {
         let directory = tempfile::tempdir().unwrap();

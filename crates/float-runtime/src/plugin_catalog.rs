@@ -363,7 +363,7 @@ impl PluginCatalogManager {
         settings: &crate::settings::PluginSettings,
         lock_wait_timeout: Duration,
     ) -> Result<u64, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if intercept_admission() {
             return Ok(0);
         }
@@ -677,15 +677,15 @@ impl PluginCatalogManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ADMISSION_COUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct AdmissionGuard;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl AdmissionGuard {
     pub(crate) fn new() -> Self {
         ADMISSION_COUNT.with(|count| assert!(count.replace(Some(0)).is_none()));
@@ -697,14 +697,21 @@ impl AdmissionGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         ADMISSION_COUNT.with(|count| count.set(None));
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+/// Counts startup admissions on this thread until the returned probe is dropped.
+pub fn observe_admissions() -> impl Fn() -> usize {
+    let guard = AdmissionGuard::new();
+    move || guard.count()
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn intercept_admission() -> bool {
     ADMISSION_COUNT.with(|count| match count.get() {
         Some(value) => {

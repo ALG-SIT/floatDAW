@@ -314,7 +314,7 @@ impl<T: Clone> ToggleLedger<T> {
         Ok(result)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn live(&self) -> usize {
         self.clients.len()
     }

@@ -18,7 +18,7 @@ const PARTNER_MEMORY_FILE: &str = "partner_memory.json";
 /// Every step is attempted even if an earlier one fails. The marker is written
 /// only when all steps succeed, so a transient failure is retried at the next
 /// start. Returns the failures (without secret values) for the caller to log.
-pub(crate) fn retire_partner_memory_and_jev(
+pub fn retire_partner_memory_and_jev(
     config_dir: &Path,
     purge_jev_secret: impl FnOnce() -> Result<(), String>,
 ) -> Vec<String> {
