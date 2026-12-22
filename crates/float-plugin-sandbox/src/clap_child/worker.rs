@@ -72,63 +72,170 @@ pub fn run_clap_audio_child_with_options(
     let mut announced = false;
     let result = (|| {
         let options = options.validated()?;
-        if options.offline_rendering {
-            return Err(error("CLAP offline rendering unsupported"));
-        }
         let transport = Arc::new(SandboxTransport::open(path)?);
         let mut instance = ChildClapInstance::open(Path::new(bundle), id).map_err(error)?;
         let frames = options.max_block_frames;
-        let stopped = instance
-            .activate(options.sample_rate, frames as u32, V2_EVENT_CAPACITY)
+        let offline = options
+            .offline_rendering
+            .then(|| instance.enable_offline())
+            .transpose()
             .map_err(error)?;
-        // latency.changed during activate describes the initial latency, not a restart.
-        let initial = instance.take_requests();
-        let ready = manifest(stopped.layout(), id, frames);
-        if let Err(e) = ready.validate(id, frames, &transport) {
-            instance.deactivate(stopped).map_err(error)?;
-            return Err(e);
-        }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let audio = transport.clone();
-        let worker = std::thread::spawn(move || run_clap_processor_worker(audio, stopped, tx));
-        let startup = (|| {
-            rx.recv().map_err(|_| error("CLAP worker lost"))??;
-            let json = serde_json::to_string(&ready).map_err(|_| error("invalid CLAP manifest"))?;
-            writeln!(out, "ready {json}")?;
-            out.flush()?;
-            announced = true;
-            Ok::<_, SandboxError>(())
-        })();
-        if startup.is_err() {
-            mark_crashed_unless_intentionally_closed(transport.health());
-        }
-        if initial.callback() {
-            instance.callback();
-        }
+        let (tx, commands) = std::sync::mpsc::sync_channel(64);
+        std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            while let Ok(Some(line)) = read_bounded_line(&mut reader) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut parent = ParentWatch::new();
-        while !worker.is_finished() {
-            // Vendors post work to this thread's queue even with no editor open.
-            native_editor::NativeEditor::pump_main_run_loop();
-            if parent.parent_is_gone() {
-                // The worker may be stuck in vendor code. Do not wait for it.
-                native_editor::NativeEditor::fast_exit(1);
+        let mut previous: Option<ReadyMessage> = None;
+        let mut last = 0;
+        let mut restarting_activation = false;
+        let mut pending_load = false;
+        loop {
+            let stopped = instance
+                .activate(options.sample_rate, frames as u32, V2_EVENT_CAPACITY)
+                .map_err(error)?;
+            // Do not acknowledge READY or a pending load with an already obsolete
+            // manifest. The processor is still stopped, so no worker handshake yet.
+            if restart_requested(&mut instance) {
+                instance.deactivate(stopped).map_err(error)?;
+                if restarting_activation {
+                    return Err(error("CLAP repeatedly requested restart during activation"));
+                }
+                restarting_activation = true;
+                continue;
             }
-            let requests = instance.take_requests();
-            if requests.callback() {
-                instance.callback();
+            restarting_activation = false;
+            let mut ready = manifest(stopped.layout(), id, frames);
+            ready.ready.offline_rendering_enabled = offline;
+            let contract = &ready.ready;
+            if let Some(old) = &previous
+                && (old.bus_inputs != contract.bus_inputs
+                    || old.bus_outputs != contract.bus_outputs
+                    || old.accepts_midi != contract.accepts_midi)
+            {
+                instance.deactivate(stopped).map_err(error)?;
+                return Err(error("CLAP ports changed across restart"));
             }
-            if requests.restart() {
-                eprintln!("float-plugin-host: CLAP restart requested; restart is unsupported");
-                mark_crashed_unless_intentionally_closed(transport.health());
+            if let Err(e) = ready.validate(id, frames, &transport) {
+                instance.deactivate(stopped).map_err(error)?;
+                return Err(e);
             }
-            std::thread::sleep(Duration::from_millis(2));
+            admit_vst3_ready_latency(&transport, contract.latency);
+            if pending_load && let Err(e) = refresh(&mut instance, &transport) {
+                instance.deactivate(stopped).map_err(error)?;
+                return Err(e);
+            }
+            let (started, rx) = std::sync::mpsc::sync_channel(1);
+            let audio = transport.clone();
+            let gate = Arc::new(AtomicU32::new(RUN));
+            let audio_gate = gate.clone();
+            let worker = std::thread::spawn(move || {
+                run_clap_processor_worker(audio, stopped, started, audio_gate, last)
+            });
+            let result = (|| {
+                while !worker.is_finished() {
+                    pump(&mut parent);
+                    match rx.try_recv() {
+                        Ok(result) => {
+                            result?;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            return Err(error("CLAP worker lost"));
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+                if worker.is_finished() {
+                    return Err(error("CLAP start failed"));
+                }
+                if !announced {
+                    let json = serde_json::to_string(&ready)
+                        .map_err(|_| error("invalid CLAP manifest"))?;
+                    writeln!(out, "ready {json}")?;
+                    out.flush()?;
+                    announced = true;
+                } else if std::mem::take(&mut pending_load) {
+                    writeln!(out, "ok")?;
+                    out.flush()?;
+                }
+
+                while !worker.is_finished() {
+                    pump(&mut parent);
+                    if restart_requested(&mut instance) {
+                        return Ok(true);
+                    }
+                    if let Ok(line) = commands.try_recv() {
+                        let (cmd, arg) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+                        let reply = match cmd {
+                            "reset" => {
+                                signal(&gate, RESET, RUN, &mut parent, &worker)?;
+                                Ok("ok".into())
+                            }
+                            // A value is readable on main at any time. Parking the
+                            // worker for it would drop audio on every read.
+                            "param" => control(&mut instance, contract, cmd, arg),
+                            "save" | "load" => {
+                                signal(&gate, PAUSE, PARKED, &mut parent, &worker)?;
+                                let reply = control(&mut instance, contract, cmd, arg);
+                                if cmd == "load" && reply.is_ok() {
+                                    if restart_requested(&mut instance) {
+                                        pending_load = true;
+                                        return Ok(true);
+                                    }
+                                    refresh(&mut instance, &transport)?;
+                                }
+                                gate.store(RUN, Ordering::Release);
+                                reply
+                            }
+                            "quit" => {
+                                writeln!(out, "ok")?;
+                                out.flush()?;
+                                return Ok(false);
+                            }
+                            _ => Err("unsupported command"),
+                        };
+                        writeln!(
+                            out,
+                            "{}",
+                            reply.unwrap_or_else(|reason| format!("error {reason}"))
+                        )?;
+                        out.flush()?;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok::<bool, SandboxError>(false)
+            })();
+            // Join even after a failed control write: only main may deactivate.
+            gate.store(STOP, Ordering::Release);
+            while !worker.is_finished() {
+                pump(&mut parent);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (stopped, audio_result, sequence) = worker
+                .join()
+                .map_err(|_| error("CLAP stopped processor lost"))?;
+            if matches!(result, Ok(true)) {
+                transport
+                    .restart_component_flags()
+                    .fetch_or(RESTART_PAUSED, Ordering::AcqRel);
+            }
+            instance.deactivate(stopped).map_err(error)?;
+            audio_result.map_err(error)?;
+            if !result? {
+                return Ok(());
+            }
+            // This restart serves every request made so far. One made while
+            // stopping must not count as a second request during activation.
+            restart_requested(&mut instance);
+            previous = Some(ready.ready);
+            last = sequence;
         }
-        let (stopped, result) = worker
-            .join()
-            .map_err(|_| error("CLAP stopped processor lost"))?;
-        instance.deactivate(stopped).map_err(error)?;
-        startup?;
-        result.map_err(error)
     })();
     if !announced && let Err(e) = &result {
         writeln!(out, "error {e}")?;
@@ -136,28 +243,118 @@ pub fn run_clap_audio_child_with_options(
     }
     result
 }
+/// Runs pending main-thread callbacks and reports whether a restart was requested.
+fn restart_requested(instance: &mut ChildClapInstance) -> bool {
+    let mut restart = false;
+    // A callback may request a restart or another callback. Bounded, so a
+    // plugin that asks again every time cannot hold main.
+    for _ in 0..8 {
+        let requests = instance.take_requests();
+        restart |= requests.restart();
+        if !requests.callback() {
+            break;
+        }
+        instance.callback();
+    }
+    restart
+}
+// Called exclusively on main. `save` and `load` run after the worker
+// acknowledged the block boundary.
+fn control(
+    instance: &mut ChildClapInstance,
+    contract: &ReadyMessage,
+    cmd: &str,
+    arg: &str,
+) -> Result<String, &'static str> {
+    match cmd {
+        "param" => arg
+            .parse()
+            .ok()
+            .filter(|id| contract.parameters.iter().any(|p| p.id == *id))
+            .and_then(|id| instance.value(id))
+            .map(|v| format!("ok {v}"))
+            .ok_or("unknown parameter"),
+        "save" => instance
+            .save()
+            .and_then(|bytes| std::fs::write(arg, bytes).map_err(|_| "state write failed"))
+            .map(|_| "ok".into()),
+        "load" => std::fs::read(arg)
+            .map_err(|_| "state read failed")
+            .and_then(|data| instance.load(&data))
+            .map(|_| "ok".into()),
+        _ => Err("unsupported command"),
+    }
+}
+/// Republishes the latency after a load. The successful reply is the parent's
+/// cue to read values again, as for VST3 and AU. A host load is not a vendor
+/// edit, so no editor event is published.
+fn refresh(instance: &mut ChildClapInstance, t: &SandboxTransport) -> Result<(), SandboxError> {
+    let latency = instance.latency();
+    if latency > MAX_SANDBOX_LATENCY_SAMPLES as u32 {
+        return Err(error("invalid CLAP latency after load"));
+    }
+    admit_vst3_ready_latency(t, latency);
+    Ok(())
+}
+fn pump(parent: &mut ParentWatch) {
+    native_editor::NativeEditor::pump_main_run_loop();
+    if parent.parent_is_gone() {
+        native_editor::NativeEditor::fast_exit(1);
+    }
+}
+const RUN: u32 = 0;
+const PAUSE: u32 = 1;
+const PARKED: u32 = 2;
+const RESET: u32 = 3;
+const STOP: u32 = 4;
+fn signal<T>(
+    gate: &AtomicU32,
+    request: u32,
+    ack: u32,
+    parent: &mut ParentWatch,
+    worker: &std::thread::JoinHandle<T>,
+) -> Result<(), SandboxError> {
+    gate.store(request, Ordering::Release);
+    let until = Instant::now() + SANDBOX_HANG_DEADLINE;
+    while gate.load(Ordering::Acquire) != ack {
+        pump(parent);
+        if worker.is_finished() || Instant::now() >= until {
+            return Err(error("CLAP worker did not acknowledge control"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
 
 type AudioResult = Result<(), &'static str>;
 fn run_clap_processor_worker(
     transport: Arc<SandboxTransport>,
     stopped: Stopped,
     tx: std::sync::mpsc::SyncSender<Result<(), SandboxError>>,
-) -> (Stopped, AudioResult) {
+    gate: Arc<AtomicU32>,
+    mut last: u64,
+) -> (Stopped, AudioResult, u64) {
     let mut buffers = Buffers::new(stopped.layout());
     let mut processor = match stopped.start() {
         Ok(p) => p,
         Err(s) => {
             let _ = tx.send(Err(error("CLAP start failed")));
-            return (*s, Err("CLAP start failed"));
+            return (*s, Err("CLAP start failed"), last);
         }
     };
     let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
+    transport
+        .heartbeat_sequence()
+        .fetch_add(1, Ordering::AcqRel);
+    transport
+        .restart_component_flags()
+        .fetch_and(!RESTART_PAUSED, Ordering::AcqRel);
     let _ = tx.send(Ok(()));
-    let result = buffers.run(&transport, &mut processor);
+    let result = buffers.run(&transport, &mut processor, &gate, &mut last);
     if result.is_err() {
         mark_crashed_unless_intentionally_closed(transport.health());
     }
-    (processor.stop(), result)
+    (processor.stop(), result, last)
 }
 
 type Stereo = [[f32; MAX_SANDBOX_BLOCK_FRAMES]; 2];
@@ -196,8 +393,10 @@ impl Buffers {
         &mut self,
         transport: &SandboxTransport,
         processor: &mut ChildClapProcessor,
+        gate: &AtomicU32,
+        sequence_cursor: &mut u64,
     ) -> AudioResult {
-        let mut last_sequence = 0;
+        let mut last_sequence = *sequence_cursor;
         let mut last_heartbeat = Instant::now();
         let mut idle = ChildWait::new();
         let mut parent = ParentWatch::new();
@@ -211,26 +410,39 @@ impl Buffers {
                     .fetch_add(1, Ordering::AcqRel);
                 last_heartbeat = Instant::now();
             }
-            let flags = transport.restart_component_flags().load(Ordering::Acquire);
-            if flags & RESTART_PAUSE_REQUEST != 0 {
-                transport
-                    .restart_component_flags()
-                    .fetch_or(RESTART_PAUSED, Ordering::AcqRel);
-                while child_process_health_allows_work(transport.health().load(Ordering::Acquire))
-                    && transport.restart_component_flags().load(Ordering::Acquire)
-                        & RESTART_PAUSE_REQUEST
-                        != 0
-                {
-                    if parent.parent_is_gone() {
-                        transport.health().store(HEALTH_CRASHED, Ordering::Release);
-                        break;
-                    }
-                    std::thread::yield_now();
+            match gate.load(Ordering::Acquire) {
+                STOP => {
+                    *sequence_cursor = last_sequence;
+                    break;
                 }
-                transport
-                    .restart_component_flags()
-                    .fetch_and(!RESTART_PAUSED, Ordering::AcqRel);
-                continue;
+                RESET => {
+                    processor.reset();
+                    let _ = gate.compare_exchange(RESET, RUN, Ordering::AcqRel, Ordering::Acquire);
+                    continue;
+                }
+                PAUSE => {
+                    transport
+                        .restart_component_flags()
+                        .fetch_or(RESTART_PAUSED, Ordering::AcqRel);
+                    let _ =
+                        gate.compare_exchange(PAUSE, PARKED, Ordering::AcqRel, Ordering::Acquire);
+                    while gate.load(Ordering::Acquire) == PARKED {
+                        if parent.parent_is_gone() {
+                            // Main may be stuck in vendor code, such as a
+                            // modal dialog opened by a rejected state.
+                            native_editor::NativeEditor::fast_exit(1);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    transport
+                        .heartbeat_sequence()
+                        .fetch_add(1, Ordering::AcqRel);
+                    transport
+                        .restart_component_flags()
+                        .fetch_and(!RESTART_PAUSED, Ordering::AcqRel);
+                    continue;
+                }
+                _ => {}
             }
             let sequence = transport.next_pending_input_sequence(last_sequence);
             if sequence == last_sequence {
@@ -429,6 +641,11 @@ mod tests {
                 .store(value.to_bits(), Ordering::Relaxed);
         }
         t.param_event_count(1).store(3, Ordering::Release);
+        t.note_event_offset(1, 0).store(27, Ordering::Relaxed);
+        t.note_event_key(1, 0).store(60, Ordering::Relaxed);
+        t.note_event_flags(1, 0)
+            .store((0xb0 << 8) | 100, Ordering::Relaxed);
+        t.note_event_count(1).store(1, Ordering::Release);
         t.write_v2_input(1, 64, Some(&spans));
         assert!(t.input_owner_cas(
             1,
@@ -440,6 +657,12 @@ mod tests {
         buffers.render(&t, &mut processor, 0, 1).unwrap();
         t.publish_output_block(1);
         assert_eq!(COUNTS.with(|c| c.take()), Some((0, 0)));
+        assert!(
+            buffers
+                .span_events
+                .iter()
+                .any(|event| matches!(event, Input::Midi(3, 0, [0xb0, 60, 100])))
+        );
         assert!(t.begin_output_read(1));
         for i in 0..64 {
             let expected = if i == 24 { 0.1 } else { 1. };
@@ -458,10 +681,15 @@ mod tests {
         let t = SandboxTransport::create(0).unwrap();
         let mut msg = manifest(stopped.layout(), "test.gain", 64);
         let line = format!("ready {}", serde_json::to_string(&msg).unwrap());
-        assert!(parse(&line, "test.gain", 64, &t).is_ok());
-        assert!(parse(&line, "wrong", 64, &t).is_err());
-        assert!(parse("ready", "test.gain", 64, &t).is_err());
-        assert!(parse(&line, "test.gain", 32, &t).is_err());
+        assert!(parse(&line, "test.gain", 64, false).is_ok());
+        assert!(parse(&line, "wrong", 64, false).is_err());
+        assert!(parse("ready", "test.gain", 64, false).is_err());
+        assert!(parse(&line, "test.gain", 32, false).is_err());
+        assert!(parse(&line, "test.gain", 64, true).is_err());
+        msg.ready.offline_rendering_enabled = Some(true);
+        let unexpected = format!("ready {}", serde_json::to_string(&msg).unwrap());
+        assert!(parse(&unexpected, "test.gain", 64, false).is_err());
+        assert!(parse(&unexpected, "test.gain", 64, true).is_ok());
         msg.ready.latency = 4097;
         assert!(msg.validate("test.gain", 64, &t).is_err());
         msg.ready.latency = 0;
@@ -471,6 +699,33 @@ mod tests {
         msg.ready.parameters[1].id = 8;
         msg.ready.parameters[0].max_plain = f64::INFINITY;
         assert!(msg.validate("test.gain", 64, &t).is_err());
+        instance.deactivate(stopped).unwrap();
+    }
+    #[test]
+    fn parent_ready_check_keeps_the_table_the_child_published() {
+        let mut instance = ChildClapInstance::open(fixture(), "test.gain").unwrap();
+        let stopped = instance.activate(48000., 64, V2_EVENT_CAPACITY).unwrap();
+        let t = SandboxTransport::create(0).unwrap();
+        let startup = manifest(stopped.layout(), "test.gain", 64);
+        let line = format!("ready {}", serde_json::to_string(&startup).unwrap());
+        // A plug-in may restart right after its first start. The child then
+        // publishes the new ranges before the parent reads the startup READY.
+        let mut restarted = manifest(stopped.layout(), "test.gain", 64);
+        let parameter = restarted
+            .ready
+            .parameters
+            .iter_mut()
+            .find(|p| !p.read_only)
+            .unwrap();
+        let (id, old_min, old_max) = (parameter.id, parameter.min_plain, parameter.max_plain);
+        parameter.min_plain = old_max + 10.0;
+        parameter.max_plain = old_max + 11.0;
+        parameter.default_plain = old_max + 10.0;
+        parameter.default_value = old_max + 10.0;
+        restarted.validate("test.gain", 64, &t).unwrap();
+        assert!(parse(&line, "test.gain", 64, false).is_ok());
+        assert!(t.parameter_value_is_valid(id, old_max + 10.5));
+        assert!(!t.parameter_value_is_valid(id, old_min));
         instance.deactivate(stopped).unwrap();
     }
 }
