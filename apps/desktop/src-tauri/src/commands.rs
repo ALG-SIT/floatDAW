@@ -30,8 +30,6 @@ async fn run_service_call<T: Send + 'static>(
         .map_err(|_| format!("{operation} worker failed"))?
 }
 
-const EVENT_NAME: &str = "float://event";
-
 /// Invokes a shared production operation through the same API as external agents.
 #[tauri::command]
 pub async fn agent_call(
@@ -532,7 +530,7 @@ pub async fn reinstantiate_plugins(
 #[tauri::command]
 pub async fn subscribe_events() -> SubscriptionView {
     SubscriptionView {
-        event_name: EVENT_NAME,
+        event_name: crate::events::event_name(),
         transport_hz: 15,
     }
 }
@@ -673,7 +671,7 @@ pub async fn import_media_to_track(
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
-    let sink = state.sink_with(app);
+    let sink = state.sink_with(crate::TauriSink(app));
     run_service_call("import_media_to_track", move || {
         facade
             .import_media_at(
@@ -702,7 +700,7 @@ pub async fn import_media_new_track(
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     let facade = state.facade.clone();
-    let sink = state.sink_with(app);
+    let sink = state.sink_with(crate::TauriSink(app));
     run_service_call("import_media_new_track", move || {
         facade
             .import_media_at(
@@ -1973,7 +1971,7 @@ pub async fn export_audio(
     config: float_engine::ExportConfig,
 ) -> Result<(), String> {
     let facade = state.facade.clone();
-    let sink = state.sink_with(app);
+    let sink = state.sink_with(crate::TauriSink(app));
     run_service_call("export_audio", move || {
         facade.export_audio(sink, config).map_err(error_string)
     })
@@ -2088,10 +2086,6 @@ pub async fn inject_midi(
         facade.inject_midi(events).map_err(error_string)
     })
     .await
-}
-
-pub const fn event_name() -> &'static str {
-    EVENT_NAME
 }
 
 #[tauri::command]
