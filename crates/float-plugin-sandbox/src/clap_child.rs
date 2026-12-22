@@ -68,7 +68,16 @@ impl ClapReady {
         }) {
             return Err(error("invalid CLAP plain parameter"));
         }
-        transport.initialize_plain_parameter_domains(&r.parameters)
+        // Check every range and ID, then publish only what a host may write.
+        // A read-only ID is unknown to `push_parameter_event`.
+        transport.initialize_plain_parameter_domains(&r.parameters)?;
+        let writable: Vec<_> = r
+            .parameters
+            .iter()
+            .filter(|p| !p.read_only)
+            .cloned()
+            .collect();
+        transport.initialize_plain_parameter_domains(&writable)
     }
 }
 fn parse(

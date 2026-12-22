@@ -14,6 +14,15 @@ fn disabled_host_rejects_clap() {
     .unwrap();
     assert!(e.to_string().contains("clap-child disabled"), "{e}");
 }
+/// The shipped helper is built with default features. Dropping one of them
+/// would silently remove that format from the product.
+#[test]
+fn default_features_keep_every_child() {
+    assert!(
+        include_str!("../Cargo.toml")
+            .contains(r#"default = ["vst3-child", "au-child", "clap-child"]"#)
+    );
+}
 #[cfg(feature = "clap-child")]
 #[path = "../../float-clap-host-adapter/tests/fixtures/support.rs"]
 mod support;
@@ -63,14 +72,16 @@ mod active {
     #[test]
     fn gain_plain_short_tail() {
         let c = start("test.gain");
-        assert_eq!(c.plugin_parameters().len(), 2);
+        assert_eq!(c.plugin_parameters().len(), 3);
         let event = |parameter_id, value| SandboxParameterEvent {
             sample_offset: 5,
             parameter_id,
             value,
         };
         for bad in [
-            event(9, 0.),
+            event(10, 0.),
+            // Read-only, although the value is a step inside its range.
+            event(8, 1.),
             event(7, f64::NAN),
             event(7, f64::INFINITY),
             event(7, -25.),
@@ -89,6 +100,21 @@ mod active {
         assert!(b.ready);
         assert_eq!(b.output_frames, 7);
         assert!(x[..7].iter().all(|v| (v - 0.05).abs() < 1e-6));
+    }
+    #[test]
+    fn stepped_value_takes_nearest_step() {
+        let c = start("test.gain");
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 5,
+            parameter_id: 9,
+            value: -19.6,
+        }));
+        block(&c, 31, &[1.; 64]);
+        let (b, x) = block(&c, 31, &[1.; 64]);
+        assert!(b.ready, "{:?}", c.poll_health());
+        assert_eq!(&x[..5], &[1.; 5]);
+        assert!(x[5..31].iter().all(|v| (v - 0.1).abs() < 1e-6));
+        assert_eq!(c.poll_health(), PluginHealth::Available);
     }
     #[test]
     fn synth_offsets_and_order() {
@@ -194,6 +220,73 @@ mod active {
         std::thread::sleep(Duration::from_millis(40));
         submit(&c);
         await_health(&c, PluginHealth::BypassedUnhealthy);
+    }
+    /// Vendors post work from the audio thread to the main queue and expect it
+    /// to run with no editor open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_main_runs_posted_work() {
+        let c = start("test.mainq");
+        let now = Instant::now();
+        loop {
+            let (b, x) = block(&c, 64, &[0.; 64]);
+            if b.ready && x[0] == 1. {
+                break;
+            }
+            assert!(
+                now.elapsed() < Duration::from_secs(2),
+                "main queue never ran"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// A worker stuck in vendor code must not keep the helper alive once the
+    /// parent is gone.
+    #[cfg(unix)]
+    #[test]
+    fn hung_child_exits_after_parent_dies() {
+        if std::env::var_os("FLOAT_TEST_CLAP_ORPHAN").is_some() {
+            let c = start("test.hang");
+            submit(&c);
+            std::thread::sleep(Duration::from_millis(40));
+            println!("child {} ", c.editor_process().unwrap().0);
+            std::process::abort();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "active::hung_child_exits_after_parent_dies"])
+            .arg("--nocapture")
+            .env("FLOAT_TEST_CLAP_ORPHAN", "1")
+            // The helper inherits stderr. A surviving helper would hold a pipe
+            // open and turn this failure into a hang.
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pid = stdout
+            .split("child ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap_or_else(|| panic!("no child PID in {stdout}"))
+            .to_owned();
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let now = Instant::now();
+        while alive() {
+            if now.elapsed() >= Duration::from_secs(5) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid])
+                    .status();
+                panic!("child {pid} outlived its parent");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     #[test]
     fn process_failure_discards_output() {

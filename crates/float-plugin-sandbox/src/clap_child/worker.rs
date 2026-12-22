@@ -105,12 +105,20 @@ pub fn run_clap_audio_child_with_options(
         if initial.callback() {
             instance.callback();
         }
+        let mut parent = ParentWatch::new();
         while !worker.is_finished() {
+            // Vendors post work to this thread's queue even with no editor open.
+            native_editor::NativeEditor::pump_main_run_loop();
+            if parent.parent_is_gone() {
+                // The worker may be stuck in vendor code. Do not wait for it.
+                native_editor::NativeEditor::fast_exit(1);
+            }
             let requests = instance.take_requests();
             if requests.callback() {
                 instance.callback();
             }
             if requests.restart() {
+                eprintln!("float-plugin-host: CLAP restart requested; restart is unsupported");
                 mark_crashed_unless_intentionally_closed(transport.health());
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -160,6 +168,8 @@ struct Buffers {
     events: Box<InputEventCollector>,
     ordered: Vec<(u32, usize, Input)>,
     span_events: Vec<Input>,
+    /// Stepped parameters as (ID, minimum, maximum), sorted by ID.
+    stepped: Vec<(u32, f64, f64)>,
 }
 impl Buffers {
     fn new(layout: &Layout) -> Self {
@@ -170,6 +180,16 @@ impl Buffers {
             events: Box::new(InputEventCollector::new()),
             ordered: Vec::with_capacity(V2_EVENT_CAPACITY),
             span_events: Vec::with_capacity(V2_EVENT_CAPACITY),
+            stepped: {
+                let mut stepped: Vec<_> = layout
+                    .params
+                    .iter()
+                    .filter(|p| p.stepped)
+                    .map(|p| (p.id, p.min, p.max))
+                    .collect();
+                stepped.sort_unstable_by_key(|p| p.0);
+                stepped
+            },
         }
     }
     fn run(
@@ -316,10 +336,16 @@ impl Buffers {
         for e in self.events.parameter_events() {
             if let Some(offset) = rebased_subspan_event_offset(e.sample_offset as usize, span) {
                 let time = offset as u32;
+                // The parent admits any value in range, such as an interpolated
+                // lane. A stepped parameter takes the nearest step.
+                let value = match self.stepped.binary_search_by_key(&e.parameter_id, |p| p.0) {
+                    Ok(i) => e.value.round().clamp(self.stepped[i].1, self.stepped[i].2),
+                    Err(_) => e.value,
+                };
                 self.ordered.push((
                     time,
                     self.ordered.len(),
-                    Input::Param(time, e.parameter_id, e.value),
+                    Input::Param(time, e.parameter_id, value),
                 ));
             }
         }
@@ -439,6 +465,7 @@ mod tests {
         msg.ready.latency = 4097;
         assert!(msg.validate("test.gain", 64, &t).is_err());
         msg.ready.latency = 0;
+        // Duplicate IDs are refused even when one of them is read-only.
         msg.ready.parameters[1].id = 7;
         assert!(msg.validate("test.gain", 64, &t).is_err());
         msg.ready.parameters[1].id = 8;
