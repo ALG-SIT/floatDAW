@@ -31,6 +31,7 @@ pub mod boot;
 /// ChatGPT plan Responses contracts.
 pub(crate) mod chatgpt_auth;
 pub mod chatgpt_plan;
+mod command_core;
 mod commands;
 mod conversation_log;
 pub mod engine_policy;

@@ -804,7 +804,7 @@ pub async fn access_token() -> Result<RedactedSecret, String> {
     // A provider request can be dropped when the user stops generation. Once
     // renewal starts, finish the rotation and save it on the shared runtime,
     // independently of the request (including automation's short-lived runtimes).
-    tauri::async_runtime::spawn(async {
+    run_refresh(async {
         access_token_with(
             store(),
             &format!("{ISSUER}/api/accounts/oauth/token"),
@@ -813,7 +813,26 @@ pub async fn access_token() -> Result<RedactedSecret, String> {
         .await
     })
     .await
-    .map_err(|_| "ChatGPT session refresh was interrupted".to_owned())?
+}
+
+async fn run_refresh(
+    refresh: impl std::future::Future<Output = Result<RedactedSecret, String>> + Send + 'static,
+) -> Result<RedactedSecret, String> {
+    // Keep the worker alive across automation requests, independently of ACP.
+    static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+    let runtime = RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| "ChatGPT session refresh was interrupted".to_owned())?;
+    runtime
+        .spawn(refresh)
+        .await
+        .map_err(|_| "ChatGPT session refresh was interrupted".to_owned())?
 }
 
 async fn access_token_with(

@@ -644,7 +644,7 @@ fn run_scoped_with_progress(
     config_dir: Option<&std::path::Path>,
     cancellation: CancellationToken,
     scope_track: Option<String>,
-    on_progress: Option<crate::commands::AiProgressCallback>,
+    on_progress: Option<crate::command_core::AiProgressCallback>,
 ) -> ChatAiResult {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -765,7 +765,7 @@ fn update_plan_emits_a_bounded_public_progress_payload() {
     ]);
     let updates = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&updates);
-    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+    let on_progress: crate::command_core::AiProgressCallback = Arc::new(move |update| {
         captured.lock().unwrap().push(update);
     });
     let result = run_scoped_with_progress(
@@ -1305,7 +1305,7 @@ fn progress_tells_the_user_what_happens_before_and_after_each_step() {
     let provider = ScriptedProvider::new(vec![Ok(narrated), Ok(final_prose)]);
     let updates = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&updates);
-    let on_progress: crate::commands::AiProgressCallback = Arc::new(move |update| {
+    let on_progress: crate::command_core::AiProgressCallback = Arc::new(move |update| {
         let value = serde_json::to_value(update).unwrap();
         captured.lock().unwrap().push(value);
     });
