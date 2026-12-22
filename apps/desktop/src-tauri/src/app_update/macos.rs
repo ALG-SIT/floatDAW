@@ -145,11 +145,11 @@ pub(super) fn apply_worker<R: Runtime>(
             .map_err(|_| UpdateError::ProjectBusy)?;
         crate::validate_handoff_quiescent(&runtime).map_err(|_| UpdateError::ProjectBusy)?;
         runtime
-            .facade
+            .facade()
             .save_complete_project()
             .map_err(|_| UpdateError::SaveFailed)?;
         if runtime
-            .facade
+            .facade()
             .has_unsaved_changes()
             .map_err(|_| UpdateError::SaveFailed)?
         {

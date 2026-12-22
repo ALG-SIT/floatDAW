@@ -1,6 +1,6 @@
 //! GUI コマンドと自動化 RPC が共有する処理。
-use crate::DesktopRuntime;
 use crate::ai_planning::ChatAiResult;
+use crate::session::DesktopRuntime;
 use float_core::Batch;
 use std::sync::Arc;
 use std::time::Duration;

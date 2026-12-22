@@ -1,7 +1,7 @@
 //! Headless entry point: the full desktop runtime without a window or Tauri.
 //!
 //! `float-desktop --headless --project P [--new-project] [--no-audio]` boots exactly the
-//! same [`DesktopRuntime`](crate::DesktopRuntime) as the GUI shell, starts the automation
+//! same [`DesktopRuntime`](crate::session::DesktopRuntime) as the GUI shell, starts the automation
 //! RPC server, and blocks until `SIGINT`/`SIGTERM` or an RPC `shutdown` request. No dialog
 //! can ever be reached on this path: startup questions are answered by
 //! [`NonInteractivePrompter`](crate::boot::NonInteractivePrompter).
@@ -156,16 +156,8 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
     runtime
         .agent_adapter
         .set_event_sink(Arc::new(events.clone()));
-    runtime.register_background_thread(crate::spawn_event_pump_public(
-        events.clone(),
-        facade.clone(),
-        Arc::clone(&runtime.shutdown_requested),
-    ));
-    runtime.register_background_thread(crate::spawn_autosave_timer_public(
-        facade.clone(),
-        Arc::clone(&runtime.shutdown_requested),
-    ));
-
+    runtime.start_event_pump(events.clone(), facade.clone());
+    runtime.start_autosave(facade.clone());
     let server = match AutomationServer::start(
         Arc::clone(&runtime),
         events,
