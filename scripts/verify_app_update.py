@@ -179,7 +179,7 @@ def main():
             wait_for(lambda: any(line.startswith('error') for line in lines()), label)
             assert lines() == [f'started {args.old}', f'offer {args.new}', 'error SignatureFailed'], lines()
             assert digest() == old_digest, f'{label}: the installation changed'
-            assert tracks() == ['Saved', 'Unsaved'], f'{label}: {tracks()}'
+            assert tracks() == ['Master', 'Saved', 'Unsaved'], f'{label}: {tracks()}'
             shutdown()
             print(f'ok: refused: {label}', flush=True)
 
@@ -191,7 +191,7 @@ def main():
                  'replacement', 300)
         assert not any(line.startswith('error') for line in lines()), lines()
         reopened = wait_for(tracks, 'the new version reopens the project', 180)
-        assert reopened == ['Saved', 'Unsaved'], reopened
+        assert reopened == ['Master', 'Saved', 'Unsaved'], reopened
         wait_for(lambda: f'{args.new} is current' in lines(), 'the new version checks for updates')
         if portable:
             assert (binaries / 'my notes.txt').read_text('utf-8') == 'keep'

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tauri::Runtime;
+use tauri::{Manager, Runtime};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW";
