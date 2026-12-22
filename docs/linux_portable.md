@@ -89,6 +89,8 @@ deb と展開版のチェックサム、`sha256sum -c` による検証、受け�
 bash scripts/release-linux.sh "$DEB" "$OUT"
 ```
 
+macOS の Docker Desktop で外付け APFS を bind mount すると、同梱するファイルの読み取り権限が失われ、deb の作成が `Permission denied` で止まることがある。検証時は `CARGO_TARGET_DIR` だけでなく、`git archive HEAD` で取り出したソースも Docker の名前付き volume に置き、そこで `bun install --frozen-lockfile` と `bun run bundle --bundles deb` を実行した。
+
 出荷する tar.gz を空のディレクトリに展開し、補助プログラムや音源を含むディレクトリ全体を読み取り専用で Docker に渡す。`--portable` なしは開発用の 2 本だけの検証になる。
 
 ```sh
