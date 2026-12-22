@@ -293,6 +293,13 @@ jobs:
       - run: bun install --frozen-lockfile
         working-directory: apps/desktop
       - run: cargo build -p float-desktop -p float-runtime -p float-tools --bins
+      - name: Record glibc requirements before testing Linux runtimes
+        run: |
+          getconf GNU_LIBC_VERSION
+          for bin in target/debug/floatctl target/debug/float-headless; do
+            echo "$bin"
+            objdump -T "$bin" | awk '/\(GLIBC_[0-9]/ {print $(NF-1), $NF}' | sort -Vu | tail -30
+          done
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
       - name: Verify floatctl HTTP fallback without Unix sockets
         run: |
