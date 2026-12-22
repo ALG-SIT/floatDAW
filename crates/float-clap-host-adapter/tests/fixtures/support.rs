@@ -30,7 +30,7 @@ unsafe impl GlobalAlloc for Audit {
 #[global_allocator]
 static AUDIT: Audit = Audit;
 #[path = "build_fixture.rs"]
-mod build_fixture;
+pub(crate) mod build_fixture;
 pub(crate) fn fixture() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {

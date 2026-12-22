@@ -1030,10 +1030,27 @@ impl PlaybackRuntime {
             .unwrap_or(published)
     }
 
+    pub(crate) fn keeps_shared_streams(&self, candidate: &CompiledGraph) -> bool {
+        self.graph_activation_source()
+            .keeps_shared_streams(candidate)
+    }
+
     /// Reopens retained sandbox helpers if a late edit check cancels publication.
     pub(crate) fn abort_graph_activation(&self, candidate: &CompiledGraph) {
         self.graph_activation_source()
             .resume_sandbox_activation_quiesce(candidate);
+    }
+
+    // The old publication may still own a CLAP receipt consumed before the
+    // storage error. Its adoption, not the failed edit, must reopen that gate.
+    pub(crate) fn abort_retirement_activation(&self, candidate: &CompiledGraph) {
+        let status = self.activation_status();
+        let pending = status
+            .callback_active_generation
+            .filter(|g| *g != status.published_generation)
+            .map(|_| self.graph.current.get());
+        self.graph_activation_source()
+            .resume_except_pending_clap(candidate, pending.as_deref());
     }
 
     /// Publishes a graph compiled under `publication`, consuming the reservation.

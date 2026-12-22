@@ -2927,6 +2927,24 @@ impl SandboxGainChain {
             return SandboxActivationQuiesceStatus::Ready;
         }
         if self.transport.output_sequence().load(Ordering::Acquire) < watermark {
+            // The CLAP worker deliberately retires the stop/seek packet instead
+            // of rendering it. A retained stream needs no output for that packet.
+            // Wait for reset completion and certain manual controls. Once set,
+            // quiesce_complete also serves later candidates on this closed gate,
+            // even without retention. It grants no capture token or output receipt.
+            if self.clap_child
+                && preserve_output
+                && self
+                    .transport
+                    .retired_input_sequence()
+                    .load(Ordering::Acquire)
+                    == watermark
+                && self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER == 0
+                && self.transport.require_certain_parameter_controls().is_ok()
+            {
+                self.quiesce_complete.store(true, Ordering::Release);
+                return SandboxActivationQuiesceStatus::Ready;
+            }
             return SandboxActivationQuiesceStatus::Pending;
         }
         let block = watermark as usize % SANDBOX_RING_BLOCKS;
@@ -3079,6 +3097,18 @@ impl SandboxGainChain {
         )
     }
 
+    /// Observe the worker pause before sending a test control command.
+    #[doc(hidden)]
+    pub fn clap_restart_paused_for_test(&self) -> bool {
+        self.clap_child
+            && self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0
+    }
+
     /// Non-RT test observation. send_control locks the receiver only after
     /// enqueueing the command. No extra signalling is needed on the audio path.
     #[doc(hidden)]
@@ -3088,12 +3118,7 @@ impl SandboxGainChain {
                 self.control_rx.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             )
-            && self
-                .transport
-                .restart_component_flags()
-                .load(Ordering::Acquire)
-                & RESTART_PAUSED
-                != 0
+            && self.clap_restart_paused_for_test()
     }
 
     /// Returns the actual input sequence frozen by the recovery broker.
@@ -17910,6 +17935,31 @@ mod editor_event_tests {
         let started = Instant::now();
         assert!(chain.editor_capture_token_after_settlement().is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn clap_quiesce_requires_retirement_through_final_input() {
+        // Freeze the gap between publication and the worker claiming input.
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.clap_child = true;
+        chain.transport.input_sequence().store(2, Ordering::Release);
+        chain
+            .transport
+            .retired_input_sequence()
+            .store(1, Ordering::Release);
+        chain.begin_activation_quiesce();
+        assert_eq!(
+            chain.poll_activation_quiesce_preserving_output(),
+            SandboxActivationQuiesceStatus::Pending
+        );
+        chain
+            .transport
+            .retired_input_sequence()
+            .store(2, Ordering::Release);
+        assert_eq!(
+            chain.poll_activation_quiesce_preserving_output(),
+            SandboxActivationQuiesceStatus::Ready
+        );
     }
 
     #[test]

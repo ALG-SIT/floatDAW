@@ -294,6 +294,11 @@ fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
         })
 }
 
+type ClapUpdates = Vec<(
+    Arc<float_plugin_sandbox::SandboxGainChain>,
+    float_plugin_sandbox::SandboxParameterEvent,
+)>;
+
 fn committed_foreign_parameter_updates(
     before: &Project,
     after: &Project,
@@ -3949,6 +3954,73 @@ impl EngineService {
         self.apply_batch_inner(batch, context)
     }
 
+    fn plan_clap_updates(
+        &self,
+        before: &Project,
+        after: &Project,
+        graph: Option<&CompiledGraph>,
+    ) -> Result<ClapUpdates, EngineServiceError> {
+        let mut clap_updates = Vec::new();
+        if self.compiler.external_clap.is_some()
+            && let Some(graph) = graph
+        {
+            for effect in after.tracks().iter().flat_map(|t| t.chain()) {
+                if effect.plugin_id().backend != PluginBackendKind::Clap {
+                    continue;
+                }
+                let Some(editor) = graph.native_plugin_editor(effect.id()) else {
+                    continue;
+                };
+                if !editor.chain.is_clap_child()
+                    || !self
+                        .runtime
+                        .native_plugin_editor(effect.id())
+                        .is_some_and(|old| editor.same_processor(&old))
+                {
+                    continue;
+                }
+                let Some(old) = before
+                    .tracks()
+                    .iter()
+                    .flat_map(|t| t.chain())
+                    .find(|e| e.id() == effect.id())
+                else {
+                    continue;
+                };
+                let start = clap_updates.len();
+                for (key, &value) in effect.params() {
+                    if old.params().get(key) == Some(&value) {
+                        continue;
+                    }
+                    let parameter_id = crate::graph::external_clap_parameter_id(key)
+                        .ok_or_else(crate::graph::clap_edit_error)?;
+                    clap_updates.push((
+                        editor.chain.clone(),
+                        float_plugin_sandbox::SandboxParameterEvent {
+                            sample_offset: 0,
+                            parameter_id,
+                            value,
+                        },
+                    ));
+                }
+                if !editor.chain.can_queue_clap_parameters(
+                    clap_updates[start..].iter().map(|(_, e)| e.parameter_id),
+                ) {
+                    return Err(crate::graph::clap_edit_error().into());
+                }
+            }
+        }
+        Ok(clap_updates)
+    }
+    fn deliver_clap_updates(&self, clap_updates: ClapUpdates) {
+        for (chain, event) in clap_updates {
+            chain.deliver_clap_edit(
+                event,
+                self.transport().is_playing() || self.transport().is_recording(),
+            );
+        }
+    }
+
     fn apply_batch_inner(
         &mut self,
         batch: Batch,
@@ -4218,57 +4290,8 @@ impl EngineService {
             Self::register_graph_instruments(&mut staged_bus, draft.project(), graph);
             staged_bus.validate_draft_instruments(&draft)?;
         }
-        let mut clap_updates = Vec::new();
-        if self.compiler.external_clap.is_some()
-            && let Some(graph) = &graph
-        {
-            for effect in draft.project().tracks().iter().flat_map(|t| t.chain()) {
-                if effect.plugin_id().backend != PluginBackendKind::Clap {
-                    continue;
-                }
-                let Some(editor) = graph.native_plugin_editor(effect.id()) else {
-                    continue;
-                };
-                if !editor.chain.is_clap_child()
-                    || !self
-                        .runtime
-                        .native_plugin_editor(effect.id())
-                        .is_some_and(|old| editor.same_processor(&old))
-                {
-                    continue;
-                }
-                let Some(old) = staged_bus
-                    .project()
-                    .tracks()
-                    .iter()
-                    .flat_map(|t| t.chain())
-                    .find(|e| e.id() == effect.id())
-                else {
-                    continue;
-                };
-                let start = clap_updates.len();
-                for (key, &value) in effect.params() {
-                    if old.params().get(key) == Some(&value) {
-                        continue;
-                    }
-                    let parameter_id = crate::graph::external_clap_parameter_id(key)
-                        .ok_or_else(crate::graph::clap_edit_error)?;
-                    clap_updates.push((
-                        editor.chain.clone(),
-                        float_plugin_sandbox::SandboxParameterEvent {
-                            sample_offset: 0,
-                            parameter_id,
-                            value,
-                        },
-                    ));
-                }
-                if !editor.chain.can_queue_clap_parameters(
-                    clap_updates[start..].iter().map(|(_, e)| e.parameter_id),
-                ) {
-                    return Err(crate::graph::clap_edit_error().into());
-                }
-            }
-        }
+        let clap_updates =
+            self.plan_clap_updates(staged_bus.project(), draft.project(), graph.as_ref())?;
         // Publishing an identical graph would tie a pure control edit to adoption:
         // the callback waits for every shared helper, and an immediate seek/stop
         // makes that adoption drop the staged audio.
@@ -4312,10 +4335,14 @@ impl EngineService {
             let publication = publication.expect("every compiled graph has a reservation");
             // The publication reservation keeps adoption stable. A pending graph
             // still owns the quiesce receipt: reopening its gates here loses it.
-            if retained_clap_only && matches!(activation_guard, Some(Some(_))) && {
-                let status = self.runtime.activation_status();
-                status.callback_active_generation == Some(status.published_generation)
-            } {
+            if retained_clap_only
+                && matches!(activation_guard, Some(Some(_)))
+                && self.runtime.keeps_shared_streams(&graph)
+                && {
+                    let status = self.runtime.activation_status();
+                    status.callback_active_generation == Some(status.published_generation)
+                }
+            {
                 self.runtime.abort_graph_activation(&graph);
                 drop(publication);
             } else {
@@ -4326,12 +4353,7 @@ impl EngineService {
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
             .advance_commands(&gesture_epoch_commands);
-        for (chain, event) in clap_updates {
-            chain.deliver_clap_edit(
-                event,
-                self.transport().is_playing() || self.transport().is_recording(),
-            );
-        }
+        self.deliver_clap_updates(clap_updates);
         if let Some(touched) = &mut self.capture_touched_instances {
             touched.extend(capture_edits);
         }
@@ -4521,8 +4543,33 @@ impl EngineService {
         policy: &CommandPolicy,
         confirmed: bool,
     ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
-        let retiring =
+        let mut retiring =
             self.retiring_external_instances(candidate, &self.runtime.live_external_instances());
+        // Removing an override requires a fresh child: the old value may have
+        // come from an opaque preset, not the parameter's factory default.
+        // Capture the departing history endpoint before releasing its tenant.
+        if self.compiler.external_clap.is_some() {
+            for old in base.project().tracks().iter().flat_map(|t| t.chain()) {
+                if old.plugin_id().backend == PluginBackendKind::Clap
+                    && !retiring.contains(&old.id())
+                    && self
+                        .runtime
+                        .native_plugin_editor(old.id())
+                        .is_some_and(|e| e.chain.is_clap_child())
+                    && let Some(next) = candidate
+                        .tracks()
+                        .iter()
+                        .flat_map(|t| t.chain())
+                        .find(|e| e.id() == old.id())
+                    && old
+                        .params()
+                        .keys()
+                        .any(|key| !next.params().contains_key(key))
+                {
+                    retiring.push(old.id());
+                }
+            }
+        }
         let mut required = if rebuild_clap {
             self.live_clap_instances()
         } else {
@@ -4772,7 +4819,7 @@ impl EngineService {
         if result.is_err()
             && let Some(graph) = graph
         {
-            self.runtime.abort_graph_activation(graph);
+            self.runtime.abort_retirement_activation(graph);
         }
         result
     }
@@ -6176,6 +6223,11 @@ impl EngineService {
             )?;
             Some((publication, graph))
         };
+        let clap_updates = self.plan_clap_updates(
+            base.project(),
+            candidate.project(),
+            graph.as_ref().map(|(_, graph)| graph),
+        )?;
         let _activation_guard = graph
             .as_ref()
             .map(|(_, graph)| {
@@ -6195,6 +6247,7 @@ impl EngineService {
             self.next_generation = self.next_generation.saturating_add(1);
         }
         self.commit_edit_capture(capture.as_ref());
+        self.deliver_clap_updates(clap_updates);
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if graph_rebuilt {
@@ -6299,6 +6352,11 @@ impl EngineService {
             )?;
             Some((publication, graph))
         };
+        let clap_updates = self.plan_clap_updates(
+            base.project(),
+            candidate.project(),
+            graph.as_ref().map(|(_, graph)| graph),
+        )?;
         let _activation_guard = graph
             .as_ref()
             .map(|(_, graph)| {
@@ -6318,6 +6376,7 @@ impl EngineService {
             self.next_generation = self.next_generation.saturating_add(1);
         }
         self.commit_edit_capture(capture.as_ref());
+        self.deliver_clap_updates(clap_updates);
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if graph_rebuilt {
@@ -6890,6 +6949,9 @@ impl EngineService {
                         .as_ref()
                         .is_some_and(|reflected| *reflected != committed_hash)
                         || (matches!(reflected, Some(Some(_)))
+                            // A retiring CLAP has completed its restore packet and
+                            // can now differ from the preset (e.g. first-key Undo).
+                            && !(retiring && boundary.chain.is_clap_child())
                             && !boundary.chain.editor_was_opened())
                 })
             {
@@ -6914,7 +6976,10 @@ impl EngineService {
             }
             // A snapshot of the processor that is about to leave must restore the
             // captured state, not replay older overrides on top of that state.
-            let authoritative = authoritative || retiring;
+            // An external CLAP may still be waiting for its first process event.
+            // Its retiring blob alone does not supersede explicit host values.
+            let authoritative =
+                authoritative || (retiring && !boundary.is_some_and(|b| b.chain.is_clap_child()));
             let state_ref = if let CaptureProjection::Retiring { blobs, .. } = &mut projection {
                 let hash = blake3::hash(bytes).to_hex().to_string();
                 blobs.entry(hash.clone()).or_insert_with(|| bytes.clone());

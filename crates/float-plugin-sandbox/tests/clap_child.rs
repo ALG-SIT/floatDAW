@@ -258,34 +258,160 @@ mod active {
     }
     #[test]
     fn offline_reset_waits_for_clap_restart() {
-        let c = live_restart(17);
-        c.reset_for_offline_render().unwrap();
+        check_restart_control(false);
+    }
+    #[test]
+    fn post_load_override_read_waits_for_clap_restart() {
+        check_restart_control(true);
+    }
+    fn check_restart_control(read: bool) {
+        let dir = support::fixture()
+            .parent()
+            .unwrap()
+            .join(if read { "read" } else { "reset" });
+        std::fs::create_dir_all(&dir).unwrap();
+        let resume = dir.join("resume");
+        let _ = std::fs::remove_file(&resume);
+        let plugin = support::build_fixture::build(&dir, true);
+        let c = SandboxGainChain::spawn_clap(HOST, plugin, "test.busy", options()).unwrap();
+        c.load_state(&[13]).unwrap();
+        block(&c, 64, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            parameter_id: 7,
+            value: -3.,
+            sample_offset: 0
+        }));
+        block(&c, 17, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        let start = Instant::now();
+        while !c.clap_restart_paused_for_test() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        std::thread::scope(|scope| {
+            let response = scope.spawn(|| {
+                if read {
+                    assert_eq!(c.read_parameter(7).unwrap(), -3.);
+                } else {
+                    c.reset_for_offline_render().unwrap();
+                }
+            });
+            while !c.waiting_for_clap_restart_for_test() {
+                assert!(!response.is_finished() && start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            // Hold the acknowledged pause beyond the ordinary control deadline.
+            std::thread::sleep(Duration::from_secs(1));
+            std::fs::write(resume, []).unwrap();
+            response.join().unwrap();
+        });
         assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    fn send_epoch(c: &SandboxGainChain, epoch: u64) {
+        c.push_transport_info(SandboxTransportInfo {
+            timeline_epoch: epoch,
+            ..Default::default()
+        });
+        let context = c.prepare_block_context(64, 1, 0, 0).unwrap();
+        c.process_bus_buffers_rt_block_with_context(
+            64,
+            &[SandboxBusBuffer::new(0, 2, 64)],
+            &[SandboxBusBuffer::new(0, 2, 64)],
+            context,
+        );
+        flush_audio_wakes();
+    }
+    #[test]
+    fn clap_quiesce_waits_for_epoch_reset() {
+        let dir = support::fixture().parent().unwrap().join("epoch-reset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hold = dir.join("hold-reset");
+        let _ = std::fs::remove_file(&hold);
+        let _ = std::fs::remove_file(dir.join("reset-entered"));
+        let plugin = support::build_fixture::build(&dir, true);
+        let c = SandboxGainChain::spawn_clap(HOST, plugin, "test.gain", options()).unwrap();
+        block(&c, 64, &[0.; 64]);
+        std::fs::write(&hold, []).unwrap();
+        send_epoch(&c, 1);
+        let start = Instant::now();
+        while !dir.join("reset-entered").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        c.begin_activation_quiesce();
+        let status = c.poll_activation_quiesce_preserving_output();
+        std::fs::remove_file(hold).unwrap();
+        assert_eq!(status, SandboxActivationQuiesceStatus::Pending);
+        while c.poll_activation_quiesce_preserving_output() != SandboxActivationQuiesceStatus::Ready
+        {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn retired_manual_clap_value_blocks_capture_until_replacement() {
+        let c = start("test.gain");
+        block(&c, 64, &[0.; 64]);
+        assert!(c.automation_epoch_is_ready(0));
+        // Bypass the engine's epoch check: this manual value is deliberately
+        // attached to the packet the worker must retire rather than render.
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            parameter_id: 7,
+            value: -12.,
+            sample_offset: 0,
+        }));
+        let send = || send_epoch(&c, 1);
+        send();
+        let start_time = Instant::now();
+        while !c.automation_epoch_is_ready(1) {
+            assert!(start_time.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            c.save_state(),
+            Err(SandboxError::RetiredParameterControls { .. })
+        ));
+        c.begin_activation_quiesce();
+        assert_eq!(
+            c.poll_activation_quiesce_preserving_output(),
+            SandboxActivationQuiesceStatus::Pending
+        );
+        c.resume_activation_quiesce();
+        send();
+        c.rebase_offline_render_after_warmup().unwrap();
+        assert!(matches!(
+            c.save_state(),
+            Err(SandboxError::RetiredParameterControls { .. })
+        ));
+        assert!(start("test.gain").save_state().is_ok());
     }
     #[test]
     fn capture_rearm_keeps_its_own_deadline() {
         let c = start("test.busy");
         block(&c, 64, &[0.; 64]);
         // A skipped sample creates a real InputGap on the restart packet.
-        let mut context = c.prepare_block_context(17, 0, 0, 0).unwrap();
+        let mut context = c.prepare_block_context(19, 0, 0, 0).unwrap();
         context.render_start += 1;
         context.delivery_render_start += 1;
         let buses = [SandboxBusBuffer::new(0, 2, 64)];
         c.process_bus_buffers_rt_block_with_context(
-            17,
+            19,
             &buses,
             &[SandboxBusBuffer::new(0, 2, 64)],
             context,
         );
         flush_audio_wakes();
         let start = Instant::now();
-        while !c.has_input_gap() {
+        c.set_hang_deadline(Duration::from_secs(5));
+        while !c.has_input_gap() || !c.clap_restart_paused_for_test() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }
         let result = c.rearm_input_gap_for_capture(|| {}, || true);
         eprintln!("rearm {result:?} {:?}", start.elapsed());
         assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
         assert_eq!(c.poll_health(), PluginHealth::Crashed);
     }
     #[test]
