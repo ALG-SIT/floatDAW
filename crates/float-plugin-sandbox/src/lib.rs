@@ -12310,6 +12310,7 @@ impl SandboxTransport {
             .map(|p| (p.id, p.min_plain, p.max_plain))
             .collect();
         domains.sort_unstable_by_key(|p| p.0);
+        // Reject the whole manifest before touching the published table.
         for (index, &(id, min, max)) in domains.iter().enumerate() {
             if !min.is_finite()
                 || !max.is_finite()
@@ -12322,17 +12323,28 @@ impl SandboxTransport {
                     "invalid plain parameter domain manifest".to_owned(),
                 ));
             }
+        }
+        // A CLAP restart republishes the table while the parent keeps validating
+        // values. `PARAMETER_DOMAIN_KIND` doubles as a sequence: zero means the
+        // normalized domain, odd means a published table, and even means the single
+        // writer is replacing it. Readers reject when it is even or has moved.
+        let kind = self.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let mut writing = (kind.load(Ordering::SeqCst) | 1).wrapping_add(1);
+        if writing == 0 {
+            writing = 2;
+        }
+        kind.store(writing, Ordering::SeqCst);
+        for (index, &(id, min, max)) in domains.iter().enumerate() {
             let base = AU_PARAMETER_DOMAINS_BASE + index * 24;
-            self.atomic_u32(base).store(id, Ordering::Relaxed);
+            self.atomic_u32(base).store(id, Ordering::SeqCst);
             self.atomic_u64(base + 8)
-                .store(min.to_bits(), Ordering::Relaxed);
+                .store(min.to_bits(), Ordering::SeqCst);
             self.atomic_u64(base + 16)
-                .store(max.to_bits(), Ordering::Relaxed);
+                .store(max.to_bits(), Ordering::SeqCst);
         }
         self.atomic_u32(AU_PARAMETER_DOMAIN_COUNT)
-            .store(domains.len() as u32, Ordering::Release);
-        self.atomic_u32(PARAMETER_DOMAIN_KIND)
-            .store(1, Ordering::Release);
+            .store(domains.len() as u32, Ordering::SeqCst);
+        kind.store(writing | 1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -12340,36 +12352,38 @@ impl SandboxTransport {
         if !value.is_finite() {
             return false;
         }
-        if self
-            .atomic_u32(PARAMETER_DOMAIN_KIND)
-            .load(Ordering::Acquire)
-            == 1
-        {
-            if !(value as f32).is_finite() {
+        let kind = self.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let published = kind.load(Ordering::SeqCst);
+        if published != 0 {
+            // Even: the child is replacing the table. Reject instead of waiting.
+            if published & 1 == 0 || !(value as f32).is_finite() {
                 return false;
             }
             let mut low = 0;
             let mut high = self
                 .atomic_u32(AU_PARAMETER_DOMAIN_COUNT)
-                .load(Ordering::Acquire) as usize;
+                .load(Ordering::SeqCst) as usize;
             if high > AU_PARAMETER_DOMAIN_CAPACITY {
                 return false;
             }
+            let mut valid = false;
             while low < high {
                 let mid = low + (high - low) / 2;
                 let base = AU_PARAMETER_DOMAINS_BASE + mid * 24;
-                let id = self.atomic_u32(base).load(Ordering::Relaxed);
+                let id = self.atomic_u32(base).load(Ordering::SeqCst);
                 if id < parameter_id {
                     low = mid + 1;
                 } else if id > parameter_id {
                     high = mid;
                 } else {
-                    let min = f64::from_bits(self.atomic_u64(base + 8).load(Ordering::Relaxed));
-                    let max = f64::from_bits(self.atomic_u64(base + 16).load(Ordering::Relaxed));
-                    return min.is_finite() && max.is_finite() && min <= value && value <= max;
+                    let min = f64::from_bits(self.atomic_u64(base + 8).load(Ordering::SeqCst));
+                    let max = f64::from_bits(self.atomic_u64(base + 16).load(Ordering::SeqCst));
+                    valid = min.is_finite() && max.is_finite() && min <= value && value <= max;
+                    break;
                 }
             }
-            return false;
+            // A table replaced during the search may have mixed old and new rows.
+            return valid && kind.load(Ordering::SeqCst) == published;
         }
         (0.0..=1.0).contains(&value)
             || (parameter_id == MIDI_PROBE_STALL_PARAMETER && (0.0..=400.0).contains(&value))
@@ -20778,6 +20792,59 @@ mod parameter_domain_wire_regressions {
         ] {
             assert!(!transport.parameter_value_is_valid(id, value));
         }
+    }
+    #[test]
+    fn plain_domains_are_rejected_while_being_replaced() {
+        let transport = SandboxTransport::create(0).unwrap();
+        transport
+            .initialize_plain_parameter_domains(&[parameter(7, 0.0, 1.0)])
+            .unwrap();
+        let kind = transport.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let published = kind.load(Ordering::SeqCst);
+        assert_eq!(published & 1, 1);
+        assert!(transport.parameter_value_is_valid(7, 0.5));
+        kind.store(published + 1, Ordering::SeqCst);
+        assert!(!transport.parameter_value_is_valid(7, 0.5));
+        kind.store(published, Ordering::SeqCst);
+        transport
+            .initialize_plain_parameter_domains(&[parameter(7, 10.0, 11.0)])
+            .unwrap();
+        assert_ne!(kind.load(Ordering::SeqCst), published);
+        assert!(!transport.parameter_value_is_valid(7, 0.5));
+        assert!(transport.parameter_value_is_valid(7, 10.5));
+        // A rejected manifest leaves the published table in place.
+        assert!(
+            transport
+                .initialize_plain_parameter_domains(&[parameter(7, 1.0, 0.0)])
+                .is_err()
+        );
+        assert!(transport.parameter_value_is_valid(7, 10.5));
+    }
+    #[test]
+    fn replaced_plain_domains_are_never_read_as_a_mixture() {
+        let transport = SandboxTransport::create(0).unwrap();
+        let low: Vec<_> = (0..64).map(|id| parameter(id, 0.0, 1.0)).collect();
+        let high: Vec<_> = (0..64).map(|id| parameter(id, 10.0, 11.0)).collect();
+        transport.initialize_plain_parameter_domains(&low).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    transport.initialize_plain_parameter_domains(&high).unwrap();
+                    transport.initialize_plain_parameter_domains(&low).unwrap();
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            // 5.0 is in neither table. Only a row mixing the old minimum with the
+            // new maximum would admit it.
+            while !done.load(Ordering::SeqCst) {
+                for id in 0..64 {
+                    assert!(!transport.parameter_value_is_valid(id, 5.0));
+                }
+            }
+        });
+        assert!(transport.parameter_value_is_valid(63, 0.5));
+        assert!(!transport.parameter_value_is_valid(63, 10.5));
     }
     #[test]
     fn invalid_display_domain_metadata_is_rejected_before_ready() {
