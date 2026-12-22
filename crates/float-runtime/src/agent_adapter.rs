@@ -547,7 +547,7 @@ fn desktop_error(_error: impl std::fmt::Display) -> ToolError {
 }
 
 /// Runtime-bound adapter for operations that require the desktop facade or audio output tap.
-pub(crate) struct DesktopAgentAdapter {
+pub struct DesktopAgentAdapter {
     facade: DesktopFacade,
     catalog: PluginCatalogManager,
     config_dir: PathBuf,
@@ -580,28 +580,29 @@ impl DesktopAgentAdapter {
         }
     }
 
-    pub(crate) fn set_event_sink(&self, sink: Arc<dyn DynEventSink>) {
+    /// Mirrors agent progress to the active shell.
+    pub fn set_event_sink(&self, sink: Arc<dyn DynEventSink>) {
         if let Ok(mut current) = self.event_sink.lock() {
             *current = Some(sink);
         }
     }
 
-    pub(crate) fn set_editor_opener(&self, opener: Arc<PluginEditorOpener>) {
+    /// Installs the shell callback for opening native editors.
+    pub fn set_editor_opener(&self, opener: Arc<PluginEditorOpener>) {
         if let Ok(mut current) = self.editor_opener.lock() {
             *current = Some(opener);
         }
     }
 
-    pub(crate) fn set_editor_computer(
-        &self,
-        controller: Arc<crate::agent_plugin_computer::Controller>,
-    ) {
+    /// Routes editor observations and input through the owning shell.
+    pub fn set_editor_computer(&self, controller: Arc<crate::agent_plugin_computer::Controller>) {
         if let Ok(mut current) = self.editor_computer.lock() {
             *current = Some(controller);
         }
     }
 
-    pub(crate) fn set_handoff_active(&self, active: bool) -> ToolResult<()> {
+    /// Blocks new editor operations while project ownership changes.
+    pub fn set_handoff_active(&self, active: bool) -> ToolResult<()> {
         let _capture = self.capture.lock().map_err(desktop_error)?;
         self.handoff_active.store(active, Ordering::Release);
         Ok(())

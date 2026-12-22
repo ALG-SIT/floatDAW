@@ -2414,5 +2414,5 @@ mod export_wait_tests {
 }
 
 #[cfg(test)]
-#[path = "../tests/automation_remote/params.rs"]
+#[path = "../../../apps/desktop/src-tauri/tests/automation_remote/params.rs"]
 mod remote_param_contract_tests;

@@ -65,6 +65,12 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
 
 ## バックエンドと音声
 
+GUI 依存のない入口を単独で検証する場合は、`cargo build --locked -p float-runtime --bin float-headless` の後、
+`target/debug/float-headless --project P --new-project --no-audio --automation-http-port 0` を直接起動する。
+標準出力の最初の行には接続用の認証情報が含まれる。ログには残さず、別の端末から `floatctl --project P state` で確認し、
+`floatctl --project P shutdown` で終了する。既存のプロジェクトを開くときは `--new-project` を外す。
+`floatctl launch` の探索順はまだ変わらない。
+
 `FLOAT_CONFIG_DIR` を検証専用ディレクトリへ設定する。PowerShell では、例えば
 `$env:FLOAT_CONFIG_DIR = "$PWD\tmp\agent-check\config"` と指定する。
 
@@ -79,7 +85,7 @@ Windows の RPC は認証付き loopback HTTP、Unix は Unix socket を使用�
 `P/.floatdaw/automation.json`。Tauri コマンドと同名のメソッドを JSON params で呼び出せる。
 PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 `{"method":"…","params":{…}}` をファイルへ書き、`floatctl --project P script FILE` を使う。
-メソッドとパラメータは `describe` と `src-tauri/src/automation.rs` を正とする。
+メソッドとパラメータは `describe` と `crates/float-runtime/src/automation.rs` を正とする。
 
 Unix ではソケットの `bind` が権限エラー（`EPERM` / `EACCES`）のときだけ、本体が `127.0.0.1` の HTTP だけで待ち受ける。`floatctl` は `automation.json` を見て接続先を選ぶので、使い方は変わらない。`automation.json` の `socket_path` が空で `http_url` があれば HTTP のみ。両方あれば Unix ソケットを使う。モード `0600` のソケットと異なり、HTTP には同じマシンの他ユーザーも接続できるが、起動ごとのトークンがなければ操作もイベント購読もできない。常駐 MCP ブリッジのソケットも権限で拒否された場合、ヘッドレス起動は常駐ブリッジなしで続行する。`floatctl` からの操作は影響を受けない。
 

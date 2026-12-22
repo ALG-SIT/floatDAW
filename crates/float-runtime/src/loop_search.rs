@@ -98,15 +98,15 @@ struct LoopIndex {
     last_error: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ADMISSION_COUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct AdmissionGuard;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl AdmissionGuard {
     pub(crate) fn new() -> Self {
         ADMISSION_COUNT.with(|count| assert!(count.replace(Some(0)).is_none()));
@@ -118,14 +118,21 @@ impl AdmissionGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         ADMISSION_COUNT.with(|count| count.set(None));
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+/// Counts startup admissions on this thread until the returned probe is dropped.
+pub fn observe_admissions() -> impl Fn() -> usize {
+    let guard = AdmissionGuard::new();
+    move || guard.count()
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn intercept_admission() -> bool {
     ADMISSION_COUNT.with(|count| match count.get() {
         Some(value) => {
@@ -138,7 +145,7 @@ fn intercept_admission() -> bool {
 
 /// Starts a low-priority worker that incrementally refreshes the persistent index.
 pub(crate) fn start_background_indexer(config_dir: PathBuf) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if intercept_admission() {
         return;
     }
@@ -321,7 +328,7 @@ fn retry_tick_should_rearm(
 }
 
 /// Queues an index refresh and returns its current progress counters.
-pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
+pub fn request_refresh(config_dir: &Path, force: bool) -> Value {
     start_background_indexer(config_dir.to_path_buf());
     let unavailable_recently = LAST_UNAVAILABLE
         .get_or_init(|| Mutex::new(None))
@@ -388,13 +395,14 @@ pub(crate) fn request_refresh(config_dir: &Path, force: bool) -> Value {
     json!({"queued": queued, "indexing": INDEXING.load(Ordering::Acquire) || REFRESH_REQUESTED.load(Ordering::Acquire), "total": index.entries.len(), "embedded": index.entries.iter().filter(|item| item.embedding.is_some()).count(), "last_error": index.last_error})
 }
 
-pub(crate) fn request_reanalysis(config_dir: &Path) -> Value {
+/// Requests fresh analysis of the approved loop library.
+pub fn request_reanalysis(config_dir: &Path) -> Value {
     REANALYZE_REQUESTED.store(true, Ordering::Release);
     request_refresh(config_dir, true)
 }
 
 /// Queues a forced refresh only after a folder registration changed settings.
-pub(crate) fn refresh_after_folder_change(config_dir: &Path, changed: bool) {
+pub fn refresh_after_folder_change(config_dir: &Path, changed: bool) {
     if changed {
         let _ = request_refresh(config_dir, true);
     }
@@ -1240,7 +1248,7 @@ fn approved_loop_entries(entries: Vec<LoopEntry>, canonical_roots: &[PathBuf]) -
 ///
 /// The returned IDs and paths match semantic search results, so GUI, headless,
 /// and Agent callers can pass a listed item directly to inspection or import.
-pub(crate) fn list_approved_library(settings: &AppSettings) -> Vec<LoopEntry> {
+pub fn list_approved_library(settings: &AppSettings) -> Vec<LoopEntry> {
     let canonical_roots = settings
         .library
         .loop_folders
@@ -1303,7 +1311,7 @@ fn vectorization_progress(config_dir: &Path, summary: &CachedLoopIndexStatus) ->
 }
 
 /// Reads cached loop-index counters without requesting work or running text inference.
-pub(crate) fn get_loop_library_index_status(config_dir: &Path) -> Value {
+pub fn get_loop_library_index_status(config_dir: &Path) -> Value {
     let index_path = config_dir.join(INDEX_FILE);
     let status_path = index_status_path(&index_path);
     let index_stamp = metadata_stamp(&index_path);
@@ -1849,7 +1857,7 @@ pub(crate) fn search(config_dir: &Path, query: &str, limit: usize) -> Result<Val
 
 /// Structured constraints apply to candidates before the top-k selection.
 /// Empty text browses indexed metadata without invoking the embedding model.
-pub(crate) fn search_filtered(
+pub fn search_filtered(
     config_dir: &Path,
     query: &str,
     limit: usize,
@@ -2078,7 +2086,7 @@ pub(crate) fn search_by_embedding(
 }
 
 /// Returns a loop's analysis and source details without exposing its vector.
-pub(crate) fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
+pub fn inspect(config_dir: &Path, id: &str) -> Result<Value, String> {
     let index = read_index(&config_dir.join(INDEX_FILE));
     let item = index
         .entries

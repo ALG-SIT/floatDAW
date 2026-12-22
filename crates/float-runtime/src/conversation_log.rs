@@ -31,7 +31,7 @@ static APPEND: Mutex<()> = Mutex::new(());
 
 /// Where a request came from.
 #[derive(Clone, Copy)]
-pub(crate) enum Origin {
+pub enum Origin {
     /// The desktop chat panel.
     App,
     /// The automation RPC (floatctl, acceptance scripts).
@@ -40,7 +40,7 @@ pub(crate) enum Origin {
 
 /// One request being recorded. Created before routing so that routing
 /// failures and cancellations are recorded too.
-pub(crate) struct ConversationLog {
+pub struct ConversationLog {
     directory: PathBuf,
     record: Value,
     started: Instant,
@@ -49,7 +49,7 @@ pub(crate) struct ConversationLog {
 impl ConversationLog {
     /// A `chat_ai` request with the whole conversation sent to the provider.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn chat(
+    pub fn chat(
         config_dir: &Path,
         origin: Origin,
         request_id: &str,
@@ -87,7 +87,7 @@ impl ConversationLog {
 
     /// A `refine_ai_draft` request: the user's feedback on a Partner Draft.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn refine(
+    pub fn refine(
         config_dir: &Path,
         origin: Origin,
         request_id: &str,
@@ -119,7 +119,7 @@ impl ConversationLog {
     }
 
     /// Appends a chat request with its outcome.
-    pub(crate) fn finish(self, result: &Result<ChatAiResult, String>) {
+    pub fn finish(self, result: &Result<ChatAiResult, String>) {
         let reply = result.as_ref().ok().map(|result| {
             (
                 result.response.text.clone(),
@@ -131,7 +131,7 @@ impl ConversationLog {
     }
 
     /// Appends a Draft refinement with its outcome.
-    pub(crate) fn finish_refine(self, result: &Result<RefineAiResult, String>) {
+    pub fn finish_refine(self, result: &Result<RefineAiResult, String>) {
         let reply = result.as_ref().ok().map(|result| {
             (
                 result.text.clone(),

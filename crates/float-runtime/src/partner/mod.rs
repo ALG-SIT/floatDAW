@@ -28,11 +28,12 @@ const SETTLE_CANCEL_LIMIT: Duration = Duration::from_secs(15);
 
 /// Machine-local locations used by a run.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PartnerEnvironment {
+pub struct PartnerEnvironment {
     /// App configuration directory (traces).
     pub config_dir: Option<std::path::PathBuf>,
     /// Ask reasoning-capable models to think (`ai.partner_reasoning`).
     pub reasoning: bool,
+    /// Optional reasoning effort selected in Partner settings.
     pub effort: Option<crate::ai_tools::PartnerEffort>,
 }
 

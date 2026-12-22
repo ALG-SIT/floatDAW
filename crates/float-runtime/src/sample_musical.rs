@@ -425,21 +425,21 @@ pub(crate) mod acoustic;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SampleFilters {
-    pub sample_kind: Option<SampleKind>,
-    pub bpm_min: Option<f64>,
-    pub bpm_max: Option<f64>,
+    pub(crate) sample_kind: Option<SampleKind>,
+    pub(crate) bpm_min: Option<f64>,
+    pub(crate) bpm_max: Option<f64>,
     /// Pitch class C=0 .. B=11. Enharmonic spellings share a pitch class.
-    pub key_tonic: Option<u8>,
-    pub key_mode: Option<KeyMode>,
+    pub(crate) key_tonic: Option<u8>,
+    pub(crate) key_mode: Option<KeyMode>,
     /// Genre audio_embedding candidate: electronic/hip_hop/rock/jazz/classical/ambient.
     /// `unknown` selects unavailable/insufficient evidence, not a negative fact.
-    pub genre: Option<String>,
+    pub(crate) genre: Option<String>,
     /// Mood audio_embedding candidate: energetic/calm/dark/bright/melancholic/dreamy.
     /// Uncalibrated cosine ranking only; filename/path metadata is separate.
-    pub mood: Option<String>,
+    pub(crate) mood: Option<String>,
 }
 impl SampleFilters {
-    pub fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if [self.bpm_min, self.bpm_max]
             .into_iter()
             .flatten()
@@ -461,7 +461,7 @@ impl SampleFilters {
         }
         Ok(())
     }
-    pub fn matches(&self, metadata: Option<&MusicalMetadata>) -> bool {
+    pub(crate) fn matches(&self, metadata: Option<&MusicalMetadata>) -> bool {
         let kind = metadata.map_or(SampleKind::Unknown, |m| m.sample_kind.value);
         if self.sample_kind.is_some_and(|k| k != kind) {
             return false;

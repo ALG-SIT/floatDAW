@@ -11,6 +11,10 @@ import ci_changes
 
 
 class SelectionTests(unittest.TestCase):
+    def test_shared_runtime_keeps_all_desktop_lanes(self):
+        for path in ('crates/float-runtime/src/session.rs', 'crates/float-runtime/src/bin/float-headless.rs'):
+            self.assertEqual(ci_changes.select_lanes([path]), set(ci_changes.ALL_LANES))
+
     def test_lane_map_and_uncertain_paths(self):
         self.assertEqual(ci_changes.select_lanes(['apps/desktop/src/App.tsx']), {'frontend', 'browser'})
         self.assertEqual(ci_changes.select_lanes(['training/model.py']), {'training', 'rust'})

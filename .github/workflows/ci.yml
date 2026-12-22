@@ -292,7 +292,7 @@ jobs:
           key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.4-${{ hashFiles('apps/desktop/bun.lock') }}
       - run: bun install --frozen-lockfile
         working-directory: apps/desktop
-      - run: cargo build -p float-desktop -p float-tools --bins
+      - run: cargo build -p float-desktop -p float-runtime -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
       - name: Verify floatctl HTTP fallback without Unix sockets
         run: |

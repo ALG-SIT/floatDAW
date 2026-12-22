@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SnapshotArgs {
+/// Target for a native editor snapshot.
+pub struct SnapshotArgs {
+    /// Plug-in instance whose editor is open.
     pub instance_id: InstanceId,
 }
 
@@ -44,11 +46,23 @@ impl From<Input> for float_engine::PluginEditorInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct InputArgs {
+/// Input bound to an observed native editor and project revision.
+pub struct InputArgs {
+    /// Target plug-in instance.
     pub instance_id: InstanceId,
+    /// Observation authorizing this input.
     pub snapshot_id: uuid::Uuid,
+    /// Revision seen in the snapshot.
     pub expected_revision: u64,
-    pub input: Input,
+    /// Content-local action.
+    input: Input,
+}
+
+impl InputArgs {
+    /// Consumes the validated action without exposing protocol variants.
+    pub fn into_input(self) -> float_engine::PluginEditorInput {
+        self.input.into()
+    }
 }
 
 pub(crate) fn descriptions() -> Vec<AgentToolDescription> {

@@ -624,7 +624,7 @@ pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(),
 
 /// Updates the sections owned by the settings panel. The callback is told whether
 /// the input period changed; only the live host can tell whether output must reopen.
-pub(crate) fn update_panel_settings_with_audio(
+pub fn update_panel_settings_with_audio(
     path: &Path,
     requested: &AppSettings,
     apply_audio: impl FnOnce(bool) -> Result<(), String>,

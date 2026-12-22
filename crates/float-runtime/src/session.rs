@@ -66,8 +66,14 @@ pub struct DesktopRuntime {
     pub(crate) agent_adapter: Arc<crate::agent_adapter::DesktopAgentAdapter>,
 }
 
+/// A shell request decoded using the same ACP protocol as automation.
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+pub struct AcpRequest(crate::acp::Request);
+
 impl DesktopRuntime {
-    pub(crate) fn close_for_handoff(&self) -> Result<(), String> {
+    /// Stops imports and transport clients before releasing the session.
+    pub fn close_for_handoff(&self) -> Result<(), String> {
         // Stop and join every import worker before releasing the lock, so no background thread
         // is still writing into a project the successor process is about to take over.
         self.facade.pause_imports_for_handoff();
@@ -76,18 +82,21 @@ impl DesktopRuntime {
         self.close_session()
     }
 
-    pub(crate) fn restore_after_handoff(&self) -> Result<(), String> {
+    /// Restores the session lock before reopening transport admission.
+    pub fn restore_after_handoff(&self) -> Result<(), String> {
         // Admission reopens only once the session guard is back; a failed reacquire stays sealed.
         self.reacquire_session()?;
         self.facade.transport_reopen_after_handoff();
         Ok(())
     }
 
-    pub(crate) fn agent_adapter(&self) -> &Arc<crate::agent_adapter::DesktopAgentAdapter> {
+    /// Returns the session adapter used to install GUI callbacks.
+    pub fn agent_adapter(&self) -> &Arc<crate::agent_adapter::DesktopAgentAdapter> {
         &self.agent_adapter
     }
 
-    pub(crate) fn start_event_pump(&self, sink: impl EventSink, facade: DesktopFacade) {
+    /// Starts event delivery under the session shutdown barrier.
+    pub fn start_event_pump(&self, sink: impl EventSink, facade: DesktopFacade) {
         self.register_background_thread(spawn_event_pump(
             sink,
             facade,
@@ -95,7 +104,8 @@ impl DesktopRuntime {
         ));
     }
 
-    pub(crate) fn start_autosave(&self, facade: DesktopFacade) {
+    /// Registers periodic persistence with the session lifetime.
+    pub fn start_autosave(&self, facade: DesktopFacade) {
         self.register_background_thread(spawn_autosave_timer(
             facade,
             Arc::clone(&self.shutdown_requested),
@@ -103,7 +113,7 @@ impl DesktopRuntime {
     }
 
     /// Applies live output and metronome settings outside the audio callback.
-    pub(crate) fn apply_audio_settings(
+    pub fn apply_audio_settings(
         &self,
         audio: &crate::settings::AudioSettings,
         input_period_changed: bool,
@@ -138,7 +148,8 @@ impl DesktopRuntime {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn mcp_url(&self) -> Result<Option<String>, String> {
+    /// Returns the resident MCP endpoint when the service is running.
+    pub fn mcp_url(&self) -> Result<Option<String>, String> {
         let http = self.http.lock().map_err(|e| e.to_string())?;
         Ok(http
             .as_ref()
@@ -146,11 +157,9 @@ impl DesktopRuntime {
             .map(|addr| format!("http://{addr}/mcp")))
     }
 
-    pub(crate) async fn acp_request(
-        &self,
-        request: crate::acp::Request,
-    ) -> Result<serde_json::Value, String> {
-        self.acp.request(request, self.facade.clone()).await
+    /// Dispatches an ACP request against this session’s project.
+    pub async fn acp_request(&self, request: AcpRequest) -> Result<serde_json::Value, String> {
+        self.acp.request(request.0, self.facade.clone()).await
     }
 
     /// Installs a secondary sink that every shell-initiated progress event is mirrored to.
@@ -305,6 +314,25 @@ impl DesktopRuntime {
         shutdown_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    /// Observes the catalog actually selected during boot.
+    pub fn catalog_snapshot(&self) -> crate::plugin_catalog::PluginCatalogSnapshot {
+        self.catalog.snapshot()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    /// Reports entry into shutdown before background workers are joined.
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    /// Installs a controlled worker to exercise shutdown and handoff races.
+    pub fn register_test_worker(&self, worker: std::thread::JoinHandle<()>) {
+        self.register_background_thread(worker);
+    }
+
     pub(crate) fn register_background_thread(&self, worker: std::thread::JoinHandle<()>) {
         match self.background_threads.lock() {
             Ok(mut workers) => workers.push(worker),
@@ -357,7 +385,7 @@ pub(crate) enum DesktopEvent {
 /// the system temporary folder, which macOS empties on restart: every VST3
 /// plug-in in a project then failed to load until the next scan, while the
 /// plug-in catalog still listed it as available.
-pub(crate) fn use_persistent_vst3_scan_cache() {
+pub fn use_persistent_vst3_scan_cache() {
     let directory = headless::config_dir();
     if std::fs::create_dir_all(&directory).is_err() {
         return;
@@ -373,7 +401,8 @@ pub(crate) fn use_persistent_vst3_scan_cache() {
     float_plugin::use_vst3_cache_dir(directory);
 }
 
-pub(crate) fn discover_native_startup(
+/// Seeds the private catalog or starts discovery and loop indexing.
+pub fn discover_native_startup(
     config_dir: &Path,
     catalog: Option<&crate::plugin_catalog::PluginCatalogManager>,
     builtin_only: bool,

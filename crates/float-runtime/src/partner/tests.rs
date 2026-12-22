@@ -1989,7 +1989,7 @@ fn queued_import_exposes_specific_poll_instead_of_reimporting() {
     let directory = tempfile::tempdir().unwrap();
     let booted = boot_for_test(directory.path());
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../crates/float-engine/tests/golden/dry_fader_pan.wav");
+        .join("../float-engine/tests/golden/dry_fader_pan.wav");
     let job = uuid::Uuid::new_v4().to_string();
     let provider = ScriptedProvider::new(vec![
         call("find_tools", json!({"query":"import_media_new_track"})),

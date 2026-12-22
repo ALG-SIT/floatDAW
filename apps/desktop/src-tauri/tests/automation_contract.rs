@@ -170,7 +170,7 @@ fn plugin_editor_windows_dispatch_does_not_call_windows_without_id() {
 
 #[test]
 fn automation_does_not_reference_desktop_windows_directly() {
-    let source = include_str!("../src/automation.rs");
+    let source = include_str!("../../../../crates/float-runtime/src/automation.rs");
     let references: Vec<_> = source
         .lines()
         .enumerate()
@@ -1209,7 +1209,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
 
     // These async helpers are called from Tauri commands and Automation RPC alike. Keep their
     // synchronous Facade waits off the async executor while leaving provider futures cancellable.
-    let source = include_str!("../src/command_core.rs");
+    let source = include_str!("../../../../crates/float-runtime/src/command_core.rs");
     for name in ["refine_ai_draft_core", "chat_ai_core"] {
         let body = async_function_body(source, name);
         assert_async_facade_calls_are_offloaded(name, &body);

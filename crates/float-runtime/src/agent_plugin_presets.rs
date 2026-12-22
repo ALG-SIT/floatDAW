@@ -1,6 +1,6 @@
 //! Shared Agent operations for third-party plug-in sounds (ADR-0111).
 
-pub(crate) mod editor;
+pub mod editor;
 use crate::facade::{DesktopError, DesktopFacade};
 use crate::plugin_catalog::PluginCatalogEntry;
 use crate::plugin_presets::{self, PluginPreset, PresetHeader, PresetSource};

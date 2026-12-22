@@ -100,7 +100,8 @@ pub fn work_root() -> std::path::PathBuf {
     std::env::temp_dir().join(identifier).join("working")
 }
 
-pub(crate) fn builtin_only_catalog(no_audio: bool, music_engine: Option<&std::ffi::OsStr>) -> bool {
+/// Selects the private built-in catalog for device-free Music sessions.
+pub fn builtin_only_catalog(no_audio: bool, music_engine: Option<&std::ffi::OsStr>) -> bool {
     no_audio
         && matches!(
             crate::engine_policy::resolve_engine(music_engine),

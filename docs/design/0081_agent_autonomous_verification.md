@@ -35,7 +35,7 @@ Float DAW のすべての機能を、人間の目・耳・手を介さずにコ�
 
 ### 層 2: Automation RPC（ヘッドレス・GUI 共通）
 
-* 実装場所: `apps/desktop/src-tauri/src/automation.rs`（feature `automation`。`e2e` は `automation` を含意）。
+* 実装場所: `crates/float-runtime/src/automation.rs`（feature `automation`。`e2e` は `automation` を含意）。
   release_purity テストで製品ビルドに含まれないことを検証する。ヘッドレスバイナリは常に有効。
 * トランスポート: Unix ドメインソケット、改行区切り JSON。発見ファイル `<project>/.floatdaw/automation.json`
   （`{"socket_path","token","pid","http_url"}`、0600）。既存 `bridge.json` と同じ流儀。

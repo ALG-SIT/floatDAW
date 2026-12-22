@@ -65,17 +65,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         name: "Piano",
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/piano_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/piano_low.flac"
+                ),
                 root_note: 42.0,
                 tune: 0.15,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/piano_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/piano_mid.flac"
+                ),
                 root_note: 66.0,
                 tune: 0.01,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/piano_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/piano_high.flac"
+                ),
                 root_note: 90.0,
                 tune: 0.07,
             },
@@ -88,17 +94,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         name: "Nylon Guitar",
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/nylon_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/nylon_low.flac"
+                ),
                 root_note: 40.0,
                 tune: 0.01,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/nylon_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/nylon_mid.flac"
+                ),
                 root_note: 52.0,
                 tune: -0.04,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/nylon_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/nylon_high.flac"
+                ),
                 root_note: 64.0,
                 tune: 0.0,
             },
@@ -111,17 +123,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         name: "Electric Guitar",
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/eguitar_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/eguitar_low.flac"
+                ),
                 root_note: 45.0,
                 tune: -0.02,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/eguitar_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/eguitar_mid.flac"
+                ),
                 root_note: 52.0,
                 tune: -0.01,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/eguitar_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/eguitar_high.flac"
+                ),
                 root_note: 67.0,
                 tune: 0.02,
             },
@@ -134,17 +152,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         name: "Electric Bass",
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/bass_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/bass_low.flac"
+                ),
                 root_note: 28.0,
                 tune: -0.02,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/bass_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/bass_mid.flac"
+                ),
                 root_note: 33.0,
                 tune: -0.03,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/bass_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/bass_high.flac"
+                ),
                 root_note: 38.0,
                 tune: 0.04,
             },
@@ -157,17 +181,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         name: "Harp",
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/harp_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/harp_low.flac"
+                ),
                 root_note: 38.0,
                 tune: 0.02,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/harp_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/harp_mid.flac"
+                ),
                 root_note: 62.0,
                 tune: 0.13,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/harp_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/harp_high.flac"
+                ),
                 root_note: 86.0,
                 tune: 0.08,
             },
@@ -180,17 +210,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         name: "Clarinet",
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/clarinet_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/clarinet_low.flac"
+                ),
                 root_note: 50.0,
                 tune: -0.06,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/clarinet_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/clarinet_mid.flac"
+                ),
                 root_note: 62.0,
                 tune: -0.19,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/clarinet_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/clarinet_high.flac"
+                ),
                 root_note: 74.0,
                 tune: -0.1,
             },
@@ -205,17 +241,23 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         // roots are an octave above the note each file is named for.
         zones: &[
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/xylophone_low.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/xylophone_low.flac"
+                ),
                 root_note: 72.0,
                 tune: -0.14,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/xylophone_mid.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/xylophone_mid.flac"
+                ),
                 root_note: 84.0,
                 tune: -0.14,
             },
             FactoryZone {
-                bytes: include_bytes!("../factory/instruments/xylophone_high.flac"),
+                bytes: include_bytes!(
+                    "../../../apps/desktop/src-tauri/factory/instruments/xylophone_high.flac"
+                ),
                 root_note: 96.0,
                 tune: -0.16,
             },
@@ -227,7 +269,7 @@ pub(crate) const FACTORY_INSTRUMENTS: &[FactoryInstrument] = &[
         id: "drone",
         name: "Drone",
         zones: &[FactoryZone {
-            bytes: include_bytes!("../factory/instruments/drone.flac"),
+            bytes: include_bytes!("../../../apps/desktop/src-tauri/factory/instruments/drone.flac"),
             root_note: 48.0,
             tune: -0.16,
         }],
@@ -257,7 +299,7 @@ pub(crate) fn factory_instrument(id: &str) -> Option<&'static FactoryInstrument>
 ///
 /// The directory is removed when this is dropped: the importer has by then
 /// copied the file into the project package, so nothing needs to outlive it.
-pub(crate) struct StagedFactoryInstrument {
+pub struct StagedFactoryInstrument {
     /// Held only so its `Drop` removes the directory when staging goes out of scope.
     _directory: tempfile::TempDir,
     assignments: Vec<(u32, PathBuf)>,
@@ -268,22 +310,22 @@ pub(crate) struct StagedFactoryInstrument {
 
 impl StagedFactoryInstrument {
     /// Returns the slot-to-file assignments to hand to the import facade.
-    pub(crate) fn assignments(&self) -> &[(u32, PathBuf)] {
+    pub fn assignments(&self) -> &[(u32, PathBuf)] {
         &self.assignments
     }
 
     /// Returns the sampler parameters this instrument sets in the same batch.
-    pub(crate) fn parameters(&self) -> &[(String, f64)] {
+    pub fn parameters(&self) -> &[(String, f64)] {
         &self.parameters
     }
 
     /// Returns the zones this instrument does not use, which it empties.
-    pub(crate) fn clear_slots(&self) -> &[u32] {
+    pub fn clear_slots(&self) -> &[u32] {
         &self.clear_slots
     }
 
     /// Returns the undo label for the whole load.
-    pub(crate) fn label(&self) -> &str {
+    pub fn label(&self) -> &str {
         &self.label
     }
 }
@@ -294,7 +336,7 @@ impl StagedFactoryInstrument {
 /// notes, and every other zone is emptied, so loading a starter instrument
 /// never leaves half of a previous one behind. It is one batch, and therefore
 /// one undo step.
-pub(crate) fn stage_factory_instrument(id: &str) -> std::io::Result<StagedFactoryInstrument> {
+pub fn stage_factory_instrument(id: &str) -> std::io::Result<StagedFactoryInstrument> {
     let Some(instrument) = factory_instrument(id) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -447,7 +489,7 @@ mod tests {
     /// would leave a button that loads nothing.
     #[test]
     fn the_sampler_editor_offers_exactly_these_instruments() {
-        let editor = include_str!("../../src/components/devices/SamplerDevice.tsx");
+        let editor = include_str!("../../../apps/desktop/src/components/devices/SamplerDevice.tsx");
         let offered: Vec<&str> = editor
             .lines()
             .filter(|line| line.contains("label: \"sampler.instrument."))

@@ -5,73 +5,27 @@
 
 //! Tauri single-webview shell for Float DAW Phase 0.
 
-mod acp;
-mod agent_adapter;
-mod agent_music_operations;
-mod agent_plugin_computer;
-mod agent_plugin_presets;
-mod agent_runtime_operations;
-mod agent_sound_recording;
-mod agent_trace;
-mod agent_track_presets;
-mod agent_visual;
-mod ai_planning;
-/// AI provider clients and types.
-pub mod ai_provider;
-/// Reasoning levels per provider and model.
-pub mod ai_reasoning;
-mod ai_reply_style;
-pub mod ai_tools;
+use float_runtime::{
+    agent_adapter, agent_plugin_computer, agent_plugin_presets, ai_planning, chatgpt_auth,
+    command_core, conversation_log, facade, factory_instruments, factory_kit, loop_search,
+    loop_waveform, model_download, partner, retired_data, session,
+};
+pub use float_runtime::{
+    ai_provider, ai_reasoning, ai_tools, automation, boot, chatgpt_plan, engine_policy, events,
+    headless, launch, plugin_catalog, secrets, settings,
+};
 mod app_update;
 mod appearance;
-/// Automation RPC server (headless mode, or the GUI shell with `--automation`).
-pub mod automation;
-/// Shell-independent runtime construction and startup policies.
-pub mod boot;
-/// ChatGPT plan Responses contracts.
-pub(crate) mod chatgpt_auth;
-pub mod chatgpt_plan;
-mod command_core;
 mod commands;
-mod conversation_log;
-pub mod engine_policy;
-/// Backend event delivery abstraction.
-pub mod events;
-mod facade;
-mod factory_instruments;
-mod factory_kit;
-/// Headless (no window, no Tauri) entry point.
-pub mod headless;
 mod hub_handoff;
-/// Launch argument parsing.
-pub mod launch;
-mod loop_search;
-mod loop_waveform;
 #[cfg(target_os = "macos")]
 mod macos_terminate;
-mod model_download;
 mod musical_typing;
 mod native_plugin_editors;
-mod partner;
-/// Projectless plug-in catalog and discovery lifecycle.
-pub mod plugin_catalog;
 mod plugin_editors;
-mod plugin_presets;
-mod plugin_sound_library;
-pub(crate) mod retired_data;
-mod runtime;
-mod sample_musical;
-/// Secure storage for credentials and API keys.
-pub mod secrets;
-mod session;
 pub use session::{DesktopRuntime, StartupPhase, StartupState};
 use session::{discover_native_startup, use_persistent_vst3_scan_cache};
-/// Application settings management.
-pub mod settings;
-mod sound_capture;
-mod sound_embedding;
 mod tauri_events;
-mod transport_toggle;
 mod webview_tuning;
 /// Debounced single-worker persistence for the main-window geometry.
 mod window_geometry;
@@ -99,7 +53,7 @@ pub use facade::{
     PluginBusEndpointView, PluginBusLayoutView, TransportAction, TransportView,
 };
 
-pub use runtime::{AudioMode, ResidentHttpServer};
+pub use float_runtime::{AudioMode, ResidentHttpServer};
 
 /// Resolves the application settings directory, with an isolated test override.
 pub(crate) fn config_dir_for_app<R: tauri::Runtime>(
@@ -2263,7 +2217,7 @@ fn initialize_selected_runtime(
             }
             "plugin_editor_input" => {
                 let args: crate::agent_plugin_computer::InputArgs = float_tools::decode_operation_arguments(params, "Expected instance_id, snapshot_id, expected_revision and bounded input.")?;
-                editors.computer_input(&computer_facade, args.instance_id, args.snapshot_id, args.expected_revision, args.input.into())
+                editors.computer_input(&computer_facade, args.instance_id, args.snapshot_id, args.expected_revision, args.into_input())
             }
             _ => Err(float_tools::ToolError::new(float_tools::ToolErrorCode::NotAvailable, "Unknown plug-in computer operation.")),
         }
@@ -2695,8 +2649,8 @@ mod startup_tests {
             .unwrap(),
         )
         .unwrap();
-        let scan_guard = crate::plugin_catalog::AdmissionGuard::new();
-        let index_guard = crate::loop_search::AdmissionGuard::new();
+        let scan_guard = crate::plugin_catalog::observe_admissions();
+        let index_guard = crate::loop_search::observe_admissions();
         let music = Some(std::ffi::OsStr::new("1"));
         for (no_audio, engine) in [
             (true, Some(std::ffi::OsStr::new("0"))),
@@ -2704,12 +2658,12 @@ mod startup_tests {
             (false, music),
         ] {
             let catalog = crate::plugin_catalog::PluginCatalogManager::default();
-            let scan_before = scan_guard.count();
-            let index_before = index_guard.count();
+            let scan_before = scan_guard();
+            let index_before = index_guard();
             let builtin_only = crate::headless::builtin_only_catalog(no_audio, engine);
             discover_native_startup(&config, Some(&catalog), builtin_only);
-            assert_eq!(scan_guard.count() - scan_before, 1);
-            assert_eq!(index_guard.count() - index_before, 1);
+            assert_eq!(scan_guard() - scan_before, 1);
+            assert_eq!(index_guard() - index_before, 1);
             assert!(catalog.snapshot().plugins.iter().any(|p| p.id == id));
             let options = selected_boot_options(
                 SelectedProject {
@@ -2737,8 +2691,8 @@ mod startup_tests {
             Ok(crate::engine_policy::ApplicationEngine::Music)
         );
         let builtin_only = crate::headless::builtin_only_catalog(true, engine.as_deref());
-        let scan_before = scan_guard.count();
-        let index_before = index_guard.count();
+        let scan_before = scan_guard();
+        let index_before = index_guard();
         discover_native_startup(&config, Some(&catalog), builtin_only);
         let app_snapshot = catalog.snapshot();
         let app_has_builtin = app_snapshot
@@ -2760,8 +2714,8 @@ mod startup_tests {
         );
         assert_eq!(
             (
-                scan_guard.count() - scan_before,
-                index_guard.count() - index_before,
+                scan_guard() - scan_before,
+                index_guard() - index_before,
                 app_has_builtin,
                 app_has_foreign,
             ),
@@ -2769,13 +2723,13 @@ mod startup_tests {
         );
         assert!(matches!(options.audio, AudioMode::Null));
         assert!(options.plugin_catalog.is_none());
-        let scan_before = scan_guard.count();
-        let index_before = index_guard.count();
+        let scan_before = scan_guard();
+        let index_before = index_guard();
         let booted =
             boot_runtime(&options, &crate::boot::NonInteractivePrompter::default()).unwrap();
-        assert_eq!(scan_guard.count(), scan_before);
-        assert_eq!(index_guard.count(), index_before);
-        let snapshot = booted.runtime.catalog.snapshot();
+        assert_eq!(scan_guard(), scan_before);
+        assert_eq!(index_guard(), index_before);
+        let snapshot = booted.runtime.catalog_snapshot();
         assert!(
             snapshot
                 .plugins
@@ -2819,16 +2773,13 @@ mod startup_tests {
             release_on_drop: true,
         };
         let (release_worker, hold_worker) = std::sync::mpsc::channel();
-        runtime.register_background_thread(std::thread::spawn(move || {
+        runtime.register_test_worker(std::thread::spawn(move || {
             hold_worker.recv().unwrap();
         }));
         let shutdown_runtime = runtime.clone();
         let shutdown = std::thread::spawn(move || shutdown_runtime.shutdown());
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !runtime
-            .shutdown_requested
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        while !runtime.is_shutdown_requested() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "runtime never reached its background join"
@@ -2856,7 +2807,7 @@ mod startup_tests {
         impl HandoffEnv for FailedSpawn<'_> {
             type Error = String;
             fn close_session(&self) -> Result<(), String> {
-                self.0.facade.pause_imports_for_handoff();
+                self.0.facade().pause_imports_for_handoff();
                 self.0.close_session()
             }
             fn reacquire_session(&self) -> Result<(), String> {

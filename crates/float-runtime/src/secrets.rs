@@ -177,7 +177,8 @@ impl AiSecretManager {
     pub fn new() -> Self {
         #[cfg(debug_assertions)]
         {
-            let desktop_env = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.env");
+            let desktop_env =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/.env");
             let _ = dotenvy::from_path(desktop_env);
         }
         Self {
@@ -274,7 +275,7 @@ impl AiSecretManager {
     }
 
     /// Retry a declined Keychain read for an explicit connection action.
-    pub(crate) fn retry_provider_secret(
+    pub fn retry_provider_secret(
         &self,
         provider: &crate::ai_provider::AiProviderKind,
     ) -> Result<Option<String>, String> {
