@@ -895,6 +895,8 @@ pub fn run() {
             // The menu reads settings through the path resolver, which Tauri
             // only manages after the builder's menu hook has already run.
             app.set_menu(build_native_menu(&app_handle)?)?;
+            #[cfg(float_update_test_feed)]
+            app_update::test_feed::drive(&app_handle);
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(geom) = load_window_geometry(&app_handle)
                     && geom.width.is_finite()

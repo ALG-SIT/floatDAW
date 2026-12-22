@@ -5,9 +5,13 @@ use minisign_verify::{PublicKey, Signature};
 use reqwest::Url;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tauri::{Manager, Runtime};
 
+/// Release feed of this product. Derived products must point to their own releases.
+const ENDPOINT: &str = "https://github.com/ALG-SIT/floatDAW/releases/latest/download/latest.json";
+/// Public half of the release signing key (`tauri signer generate`).
+const PUBLIC_KEY: &str = include_str!("../updater.pub");
 const METADATA_LIMIT: usize = 256 * 1024;
 const PACKAGE_LIMIT: usize = 256 * 1024 * 1024;
 
@@ -22,9 +26,7 @@ pub(crate) enum UpdateError {
     DownloadFailed,
     SignatureFailed,
     NotReady,
-    #[cfg(target_os = "macos")]
     ProjectBusy,
-    #[cfg(target_os = "macos")]
     SaveFailed,
     InstallFailed,
 }
@@ -56,6 +58,18 @@ fn is_https_host(url: &Url, host: &str) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
+}
+
+/// The published asset for one install target. The name is part of the signed trusted
+/// comment, so it binds the signed bytes to a version and a platform.
+fn asset_name(target: &str, version: &Version) -> Option<String> {
+    Some(match target {
+        "darwin-aarch64" => format!("Float.DAW_{version}_aarch64.app.tar.gz"),
+        "windows-x86_64" => format!("Float.DAW_{version}_x64-setup.exe"),
+        "linux-x86_64-deb" => format!("Float.DAW_{version}_amd64.deb"),
+        "linux-x86_64-portable" => format!("float-daw-{version}-linux-amd64.tar.gz"),
+        _ => return None,
+    })
 }
 
 fn decode_envelope(value: &str) -> Option<String> {
@@ -91,41 +105,48 @@ impl Source {
     }
 
     fn configured() -> Result<Self, UpdateError> {
-        if !cfg!(target_os = "macos") || tauri::is_dev() || cfg!(feature = "e2e") {
+        if tauri::is_dev() || cfg!(feature = "e2e") {
             return Err(UpdateError::Unsupported);
         }
-        if !cfg!(float_update_signed_bundle) {
+        // Only `bun run bundle` sets this. A plain Cargo build is not an installation.
+        if !cfg!(float_release_bundle) {
             return Err(UpdateError::NotConfigured);
         }
-        Self::parse(
-            option_env!("FLOAT_UPDATE_ENDPOINT").unwrap_or_default(),
-            option_env!("FLOAT_UPDATE_PUBLIC_KEY").unwrap_or_default(),
-        )
-        .ok_or(UpdateError::NotConfigured)
+        #[cfg(float_update_test_feed)]
+        return test_feed::source().ok_or(UpdateError::NotConfigured);
+        #[cfg(not(float_update_test_feed))]
+        Self::parse(ENDPOINT, PUBLIC_KEY).ok_or(UpdateError::NotConfigured)
     }
 
-    fn release_asset(&self, url: &Url, version: &Version, extension: &str) -> bool {
-        is_https_host(url, "github.com")
+    fn release_asset(&self, url: &Url, version: &Version, name: &str) -> bool {
+        url.origin() == self.endpoint.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
             && url.query().is_none()
-            && url
-                .path()
-                .strip_prefix(&self.asset_prefix)
-                .is_some_and(|asset| {
-                    asset.split_once('/').is_some_and(|(tag, name)| {
-                        tag == format!("v{version}")
-                            && !name.contains('/')
-                            && name.ends_with(extension)
-                    })
-                })
+            && url.fragment().is_none()
+            && url.path() == format!("{}v{version}/{name}", self.asset_prefix)
     }
 
-    fn verify(&self, bytes: &[u8], signature: &str) -> Result<(), UpdateError> {
+    /// Verifies the bytes and that they were signed under exactly this asset name.
+    fn verify(&self, bytes: &[u8], signature: &str, name: &str) -> Result<(), UpdateError> {
         let signature = decode_envelope(signature)
             .and_then(|text| Signature::decode(&text).ok())
             .ok_or(UpdateError::SignatureFailed)?;
         self.key
             .verify(bytes, &signature, false)
-            .map_err(|_| UpdateError::SignatureFailed)
+            .map_err(|_| UpdateError::SignatureFailed)?;
+        // `verify` also covers the trusted comment. Without this comparison, unsigned
+        // release metadata could offer an older signed package as a new version.
+        if signature
+            .trusted_comment()
+            .split('\t')
+            .filter_map(|field| field.strip_prefix("file:"))
+            .eq([name])
+        {
+            Ok(())
+        } else {
+            Err(UpdateError::SignatureFailed)
+        }
     }
 }
 
@@ -146,6 +167,7 @@ struct Offer {
     version: Version,
     notes: Option<String>,
     asset: Asset,
+    asset_name: String,
     package: Option<VerifiedPackage>,
 }
 
@@ -175,8 +197,8 @@ fn select_offer(
         .platforms
         .get(target)
         .ok_or(UpdateError::CheckFailed)?;
-    if !source.release_asset(&asset.url, &version, ".app.tar.gz")
-        || asset.signature.trim().is_empty()
+    let asset_name = asset_name(target, &version).ok_or(UpdateError::CheckFailed)?;
+    if !source.release_asset(&asset.url, &version, &asset_name) || asset.signature.trim().is_empty()
     {
         return Err(UpdateError::CheckFailed);
     }
@@ -186,13 +208,22 @@ fn select_offer(
             .notes
             .map(|notes| notes.chars().take(4000).collect()),
         asset: asset.clone(),
+        asset_name,
         package: None,
     }))
 }
 
+fn allowed_transport(url: &Url, host: &str) -> bool {
+    #[cfg(float_update_test_feed)]
+    if test_feed::is_loopback(url) {
+        return true;
+    }
+    is_https_host(url, host)
+}
+
 async fn fetch(url: Url, limit: usize, timeout: Duration) -> Result<Vec<u8>, ()> {
     let client = reqwest::Client::builder()
-        .https_only(true)
+        .https_only(!cfg!(float_update_test_feed))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
@@ -204,7 +235,7 @@ async fn fetch(url: Url, limit: usize, timeout: Duration) -> Result<Vec<u8>, ()>
                 "objects.githubusercontent.com",
             ]
             .iter()
-            .any(|host| is_https_host(attempt.url(), host))
+            .any(|host| allowed_transport(attempt.url(), host))
             {
                 attempt.follow()
             } else {
@@ -248,7 +279,9 @@ fn view(
     }
 }
 
-fn source<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Source, UpdateError> {
+fn source<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<(Source, platform::Target), UpdateError> {
     let source = Source::configured()?;
     if !app
         .state::<std::sync::Arc<crate::LaunchDocument>>()
@@ -260,10 +293,9 @@ fn source<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Source, UpdateError> 
     if app.env().args_os.iter().any(|arg| arg == "--new-project") {
         return Err(UpdateError::Unsupported);
     }
-    // A Cargo binary and a mounted/translocated installer are not install targets.
+    // Cargo binaries, mounted disk images and unknown layouts are not install targets.
     tauri::process::current_binary(&app.env()).map_err(|_| UpdateError::Unsupported)?;
-    install_target()?;
-    Ok(source)
+    Ok((source, platform::install_target()?))
 }
 
 pub(crate) async fn status<R: Runtime>(
@@ -279,7 +311,7 @@ pub(crate) async fn status<R: Runtime>(
 pub(crate) async fn check<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<UpdateStatus, UpdateError> {
-    let source = source(&app)?;
+    let (source, target) = source(&app)?;
     let state = app.state::<AppUpdater>();
     let mut offer = state.0.try_lock().map_err(|_| UpdateError::Busy)?;
     *offer = None;
@@ -292,19 +324,14 @@ pub(crate) async fn check<R: Runtime>(
     .map_err(|_| UpdateError::CheckFailed)?;
     let manifest = serde_json::from_slice(&bytes).map_err(|_| UpdateError::CheckFailed)?;
     let current = &app.package_info().version;
-    *offer = select_offer(
-        manifest,
-        current,
-        &source,
-        &format!("darwin-{}", std::env::consts::ARCH),
-    )?;
+    *offer = select_offer(manifest, current, &source, target.key())?;
     Ok(view(current, None, offer.as_ref()))
 }
 
 pub(crate) async fn download<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<UpdateStatus, UpdateError> {
-    let source = source(&app)?;
+    let (source, _) = source(&app)?;
     let state = app.state::<AppUpdater>();
     let mut offer = state.0.try_lock().map_err(|_| UpdateError::Busy)?;
     let candidate = offer.as_mut().ok_or(UpdateError::NotReady)?;
@@ -316,7 +343,7 @@ pub(crate) async fn download<R: Runtime>(
         )
         .await
         .map_err(|_| UpdateError::DownloadFailed)?;
-        source.verify(&bytes, &candidate.asset.signature)?;
+        source.verify(&bytes, &candidate.asset.signature, &candidate.asset_name)?;
         candidate.package = Some(VerifiedPackage(bytes));
     }
     Ok(view(&app.package_info().version, None, offer.as_ref()))
@@ -326,8 +353,7 @@ pub(crate) async fn apply<R: Runtime>(
     app: tauri::AppHandle<R>,
     version: String,
 ) -> Result<(), UpdateError> {
-    source(&app)?;
-    let target = install_target()?;
+    let (_, target) = source(&app)?;
     let state = app.state::<AppUpdater>();
     let mut offer = state.0.try_lock().map_err(|_| UpdateError::Busy)?;
     let candidate = offer.as_mut().ok_or(UpdateError::NotReady)?;
@@ -345,32 +371,82 @@ pub(crate) async fn apply<R: Runtime>(
     let worker = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _close_guard = guard;
-        apply_worker(worker, &target, package, &version)
+        platform::apply(&worker, &target, package, &version)
     })
     .await
     .map_err(|_| UpdateError::InstallFailed)?
 }
 
-#[cfg(not(target_os = "macos"))]
-fn install_target() -> Result<std::path::PathBuf, UpdateError> {
-    Err(UpdateError::Unsupported)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn apply_worker<R: Runtime>(
-    _app: tauri::AppHandle<R>,
-    _target: &std::path::Path,
-    package: VerifiedPackage,
-    _version: &str,
+/// Saves and freezes the open project, runs `install`, then requests `finish`.
+///
+/// Everything that can be rejected without touching the installation belongs before this
+/// call. When `install` fails, dropping the lease reopens the project for editing.
+fn install_and_exit<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    install: impl FnOnce() -> Result<(), UpdateError>,
+    finish: impl FnOnce(&tauri::AppHandle<R>),
 ) -> Result<(), UpdateError> {
-    drop(package.0);
-    Err(UpdateError::Unsupported)
+    if let Some(runtime) = app.try_state::<Arc<crate::DesktopRuntime>>() {
+        let lease = crate::acquire_project_transition(app, &runtime)
+            .map_err(|_| UpdateError::ProjectBusy)?;
+        crate::validate_handoff_quiescent(&runtime).map_err(|_| UpdateError::ProjectBusy)?;
+        runtime
+            .facade
+            .save_complete_project()
+            .map_err(|_| UpdateError::SaveFailed)?;
+        if runtime
+            .facade
+            .has_unsaved_changes()
+            .map_err(|_| UpdateError::SaveFailed)?
+        {
+            return Err(UpdateError::SaveFailed);
+        }
+        lease.seal().map_err(|_| UpdateError::ProjectBusy)?;
+        install()?;
+        lease.keep_frozen_for_exit();
+    } else {
+        // The settings panel is also available before any project is open.
+        // Serialize the swap with choose/prepare_project's transition to Loading.
+        let document = app.state::<Arc<crate::LaunchDocument>>();
+        document
+            .ensure_hub_committed()
+            .map_err(|_| UpdateError::ProjectBusy)?;
+        let mut startup = document
+            .state
+            .lock()
+            .map_err(|_| UpdateError::ProjectBusy)?;
+        if !matches!(
+            startup.phase,
+            crate::StartupPhase::Hub | crate::StartupPhase::Error
+        ) {
+            return Err(UpdateError::ProjectBusy);
+        }
+        install()?;
+        // Keep project selection closed until the process exits.
+        startup.phase = crate::StartupPhase::Loading;
+    }
+    app.state::<Arc<crate::CloseInProgress>>()
+        .approved
+        .store(true, std::sync::atomic::Ordering::Release);
+    finish(app);
+    Ok(())
 }
 
+#[cfg(unix)]
+mod archive;
+
+#[cfg(target_os = "linux")]
+#[path = "app_update/linux.rs"]
+mod platform;
 #[cfg(target_os = "macos")]
-use macos::{apply_worker, install_target};
-#[cfg(target_os = "macos")]
-mod macos;
+#[path = "app_update/macos.rs"]
+mod platform;
+#[cfg(target_os = "windows")]
+#[path = "app_update/windows.rs"]
+mod platform;
+
+#[cfg(float_update_test_feed)]
+pub(crate) mod test_feed;
 
 #[cfg(test)]
 mod tests;
