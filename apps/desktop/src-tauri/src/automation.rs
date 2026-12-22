@@ -45,10 +45,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::DesktopRuntime;
 use crate::events::{BroadcastEvent, DynEventSink, EventBroadcaster, EventSink, FanOutSink};
 use crate::facade::{DesktopFacade, MediaResolutionAction, TransportAction};
 use crate::launch::LaunchArgs;
+use crate::session::DesktopRuntime;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
@@ -715,8 +715,8 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "wait_until_ready" => ok(Value::Null),
         // A runtime-scoped RPC is already past the projectless hub handshake.
         // Only the native shell's startup query may acknowledge a visible hub.
-        "get_startup_state" => ok(crate::StartupState {
-            phase: crate::StartupPhase::Ready,
+        "get_startup_state" => ok(crate::session::StartupState {
+            phase: crate::session::StartupPhase::Ready,
             non_interactive: true,
             error: None,
         }),

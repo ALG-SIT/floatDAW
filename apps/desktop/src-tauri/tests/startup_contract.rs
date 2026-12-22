@@ -96,7 +96,7 @@ fn lint_warm_open_handoff_runs_off_the_event_callback() {
 /// even though the real-time audio callback itself kept running.
 #[test]
 fn lint_transport_event_pump_never_rebuilds_full_project_state() {
-    let lib = read_manifest_file("src/lib.rs");
+    let lib = read_manifest_file("src/session.rs");
     let pump_start = lib
         .find("fn spawn_event_pump")
         .expect("the UI event pump should exist");

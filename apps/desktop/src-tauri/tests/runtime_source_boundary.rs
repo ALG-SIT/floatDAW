@@ -6,6 +6,11 @@ fn runtime_modules_do_not_reference_desktop_shell_directly() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![
         "automation.rs",
+        "boot.rs",
+        "headless.rs",
+        "launch.rs",
+        "runtime.rs",
+        "session.rs",
         "agent_track_presets.rs",
         "conversation_log.rs",
         "chatgpt_auth.rs",
@@ -28,6 +33,49 @@ fn runtime_modules_do_not_reference_desktop_shell_directly() {
             }
         }
     }
+    // Require explicit module paths, including in tests. Reject grouped root imports
+    // (`use crate::{...}`) so they cannot hide dependencies on lib.rs items.
+    // AudioMode and DesktopFacade are existing re-exports of runtime modules.
+    const RUNTIME_ROOTS: &[&str] = &[
+        "AudioMode",
+        "DesktopFacade",
+        "acp",
+        "agent_adapter",
+        "agent_music_operations",
+        "agent_plugin_presets",
+        "agent_trace",
+        "agent_visual",
+        "ai_planning",
+        "ai_provider",
+        "ai_reply_style",
+        "ai_tools",
+        "automation",
+        "boot",
+        "chatgpt_auth",
+        "command_core",
+        "conversation_log",
+        "engine_policy",
+        "events",
+        "facade",
+        "factory_instruments",
+        "factory_kit",
+        "headless",
+        "launch",
+        "loop_search",
+        "loop_waveform",
+        "model_download",
+        "partner",
+        "plugin_catalog",
+        "plugin_sound_library",
+        "runtime",
+        "sample_musical",
+        "secrets",
+        "session",
+        "settings",
+        "sound_capture",
+        "sound_embedding",
+        "transport_toggle",
+    ];
     for path in files {
         let name = path.strip_prefix(&root).unwrap().display();
         let Ok(source) = std::fs::read_to_string(&path) else {
@@ -42,6 +90,7 @@ fn runtime_modules_do_not_reference_desktop_shell_directly() {
                 .filter(|(_, line)| {
                     [
                         "tauri::",
+                        "crate::tauri_events::",
                         "crate::app_update::",
                         "crate::native_plugin_editors::",
                         "crate::commands::",
@@ -49,6 +98,14 @@ fn runtime_modules_do_not_reference_desktop_shell_directly() {
                     ]
                     .iter()
                     .any(|path| line.contains(path))
+                        || line.split("crate::").skip(1).any(|rest| {
+                            let item = rest
+                                .trim_start()
+                                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .next()
+                                .unwrap();
+                            !RUNTIME_ROOTS.contains(&item)
+                        })
                 })
                 .map(|(index, line)| format!("{name}:{}: {}", index + 1, line.trim())),
         );

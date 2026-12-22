@@ -41,7 +41,7 @@ pub async fn agent_call(
     method: String,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("agent_call", move || {
         facade.agent_call(method, params).map_err(error_string)
     })
@@ -53,7 +53,7 @@ pub async fn agent_call(
 pub async fn get_agent_tools(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<float_tools::AgentToolDescription>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("get_agent_tools", move || Ok(facade.get_agent_tools())).await
 }
 
@@ -329,7 +329,7 @@ pub async fn approve_http_grant(
     let state = app
         .try_state::<Arc<DesktopRuntime>>()
         .ok_or_else(|| MCP_NEEDS_PROJECT.to_owned())?;
-    let (grant, token) = state.http_auth.issue_named_connection_token(label);
+    let (grant, token) = state.http_auth().issue_named_connection_token(label);
     Ok(ApprovedHttpGrant { grant, token })
 }
 
@@ -338,7 +338,7 @@ pub async fn list_http_grants(app: tauri::AppHandle) -> Result<Vec<HttpGrant>, S
     // No project means no MCP server and therefore no grants yet.
     Ok(app
         .try_state::<Arc<DesktopRuntime>>()
-        .map(|state| state.http_auth.grants())
+        .map(|state| state.http_auth().grants())
         .unwrap_or_default())
 }
 
@@ -347,7 +347,7 @@ pub async fn revoke_http_grant(app: tauri::AppHandle, grant_id: String) -> Resul
     let state = app
         .try_state::<Arc<DesktopRuntime>>()
         .ok_or_else(|| MCP_NEEDS_PROJECT.to_owned())?;
-    Ok(state.http_auth.revoke_grant(&grant_id))
+    Ok(state.http_auth().revoke_grant(&grant_id))
 }
 
 /// Preserves string errors except when an edit requires explicit confirmation.
@@ -384,7 +384,7 @@ pub async fn apply_batch(
     action_id: Option<String>,
     base_revision: Option<u64>,
 ) -> Result<CommitView, EditIpcError> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("apply_batch", move || {
         Ok(facade
             .apply_batch_with_metadata(
@@ -407,7 +407,7 @@ pub async fn duplicate_tracks(
     base_revision: u64,
     include_clips: Option<bool>,
 ) -> Result<CommitView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("duplicate_tracks", move || {
         facade
             .duplicate_tracks(track_ids, base_revision, include_clips.unwrap_or(false))
@@ -421,7 +421,7 @@ pub async fn apply_internal_arrangement_batch(
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<CommitView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("apply_internal_arrangement_batch", move || {
         facade
             .apply_internal_arrangement_batch(batch)
@@ -438,7 +438,7 @@ pub async fn preview_automation_value(
     value: f64,
     end: bool,
 ) -> Result<(), String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("preview_automation_value", move || {
         facade
             .preview_automation_value(target, value, end)
@@ -454,7 +454,7 @@ pub async fn preview_track_param(
     track: TrackId,
     value: TrackParam,
 ) -> Result<(), String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("preview_track_param", move || {
         match facade
             .preview_track_param(track, value)
@@ -471,7 +471,7 @@ pub async fn preview_track_param(
 pub async fn query_state(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopStateView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("query_state", move || {
         facade.query_state().map_err(error_string)
     })
@@ -483,7 +483,7 @@ pub async fn query_state(
 pub async fn get_plugin_bus_layouts(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::PluginBusLayoutView>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     tauri::async_runtime::spawn_blocking(move || facade.query_plugin_bus_layouts())
         .await
         .map_err(|_| "plugin bus layout query worker failed".to_owned())?
@@ -495,7 +495,7 @@ pub async fn reinstantiate_plugins(
     state: State<'_, Arc<DesktopRuntime>>,
     instance_id: Option<InstanceId>,
 ) -> Result<u64, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("reinstantiate_plugins", move || {
         facade
             .reinstantiate_plugins(instance_id)
@@ -519,7 +519,7 @@ pub async fn import_media(
 ) -> Result<Option<CommitView>, String> {
     // The native picker blocks until the user answers, so it runs on the blocking pool together
     // with the import (never on the Tauri main thread; undo/redo already confirm the same way).
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("import_media", move || {
         let selected = app
             .dialog()
@@ -592,7 +592,7 @@ pub async fn inspect_import_files(
     anchor_sample: i64,
 ) -> Result<Vec<crate::facade::ImportFileInfo>, String> {
     let paths: Vec<_> = paths.into_iter().map(std::path::PathBuf::from).collect();
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("inspect_import_files", move || {
         facade
             .inspect_import_files(&paths, anchor_sample)
@@ -608,7 +608,7 @@ pub async fn apply_import_tempo(
     anchor_sample: i64,
 ) -> Result<crate::facade::ImportTempoApplied, String> {
     let path = std::path::PathBuf::from(path);
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("apply_import_tempo", move || {
         facade
             .apply_import_tempo(&path, anchor_sample)
@@ -625,7 +625,7 @@ pub async fn import_midi_file(
     start_sample: i64,
 ) -> Result<CommitView, String> {
     let path = std::path::PathBuf::from(path);
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("import_midi_file", move || {
         facade
             .import_midi_file(&path, track_id, start_sample)
@@ -647,7 +647,7 @@ pub async fn import_media_to_track(
     base_revision: Option<u64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let sink = state.sink_with(crate::TauriSink(app));
     run_service_call("import_media_to_track", move || {
         facade
@@ -676,7 +676,7 @@ pub async fn import_media_new_track(
     base_revision: Option<u64>,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let sink = state.sink_with(crate::TauriSink(app));
     run_service_call("import_media_new_track", move || {
         facade
@@ -699,7 +699,7 @@ pub async fn cancel_import(
     state: State<'_, Arc<DesktopRuntime>>,
     job_id: String,
 ) -> Result<(), String> {
-    state.facade.cancel_import(&job_id);
+    state.facade().cancel_import(&job_id);
     Ok(())
 }
 
@@ -711,7 +711,7 @@ pub async fn create_midi_clip(
     start_sample: i64,
     bars: u32,
 ) -> Result<CommitView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("create_midi_clip", move || {
         facade
             .create_midi_clip(track_id, clip_id, start_sample, bars)
@@ -728,7 +728,7 @@ pub async fn create_midi_clip(
 pub async fn get_project_storage(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    Ok(project_storage_json(&state.facade))
+    Ok(project_storage_json(state.facade()))
 }
 
 /// Suggests a name for the single-file copy of a directory project, next to it.
@@ -752,7 +752,7 @@ pub async fn convert_project_to_single_file(
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
     path: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     if !facade.is_directory_project() {
         return Err(crate::facade::DesktopError::AlreadySingleFile.to_string());
     }
@@ -839,7 +839,7 @@ pub async fn save_project(
     editors: State<'_, crate::native_plugin_editors::NativeEditors>,
 ) -> Result<u64, String> {
     let editors = editors.inner().clone();
-    let flush_facade = state.facade.clone();
+    let flush_facade = state.facade().clone();
     // 再生中にエディタの未確定入力が残っていても、確定済みのプロジェクトの保存は止めない。
     // 外部プラグイン状態の取得だけをエンジンが延期し、結果に `plugin_state_capture_deferred` が立つ。
     tauri::async_runtime::spawn_blocking(move || {
@@ -847,7 +847,7 @@ pub async fn save_project(
     })
     .await
     .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("save_project", move || {
         facade.save_project().map_err(error_string)
     })
@@ -861,7 +861,7 @@ pub async fn resolve_missing_media(
     media_id: MediaId,
     action: MediaResolutionAction,
 ) -> Result<CommitView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("resolve_missing_media", move || {
         facade
             .resolve_missing_media(media_id, action)
@@ -877,7 +877,7 @@ pub async fn relink_missing_media(
     state: State<'_, Arc<DesktopRuntime>>,
     media_id: MediaId,
 ) -> Result<Option<CommitView>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("relink_missing_media", move || {
         let selected = app
             .dialog()
@@ -911,7 +911,7 @@ pub async fn query_peaks(
     end_frame: u64,
     bins: u32,
 ) -> Result<tauri::ipc::Response, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let bytes = run_service_call("query_peaks", move || {
         facade
             .query_peaks(media_id, channel, start_frame, end_frame, bins)
@@ -930,7 +930,7 @@ pub async fn query_peaks_with_coverage(
     end_frame: u64,
     bins: u32,
 ) -> Result<crate::facade::PeakQueryView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("query_peaks_with_coverage", move || {
         facade
             .query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)
@@ -943,7 +943,7 @@ pub async fn query_peaks_with_coverage(
 pub async fn query_track_meters(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::TrackMeterView>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("query_track_meters", move || {
         facade.query_track_meters().map_err(error_string)
     })
@@ -954,7 +954,7 @@ pub async fn query_track_meters(
 pub async fn query_master_meter(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<crate::facade::MasterMeterView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("query_master_meter", move || {
         facade.query_master_meter().map_err(error_string)
     })
@@ -965,7 +965,7 @@ pub async fn query_master_meter(
 pub async fn query_gain_reduction_meters(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::GainReductionView>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("query_gain_reduction_meters", move || {
         facade.query_gain_reduction_meters().map_err(error_string)
     })
@@ -976,7 +976,7 @@ pub async fn query_gain_reduction_meters(
 pub async fn query_master_spectrum(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<crate::facade::MasterSpectrumView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("query_master_spectrum", move || {
         facade.query_master_spectrum().map_err(error_string)
     })
@@ -989,7 +989,7 @@ pub async fn transport_control(
     action: TransportAction,
 ) -> Result<TransportStateView, String> {
     let started = std::time::Instant::now();
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let result = run_service_call("transport_control", move || {
         facade.transport_control(action).map_err(error_string)
     })
@@ -1005,7 +1005,7 @@ pub async fn transport_control(
 
 #[tauri::command]
 pub async fn list_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<Vec<DraftView>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("list_drafts", move || {
         facade.list_drafts().map_err(error_string)
     })
@@ -1016,7 +1016,7 @@ pub async fn list_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<Vec<Dr
 pub async fn list_action_registry(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<float_core::ActionDefinition>, String> {
-    Ok(state.facade.action_registry())
+    Ok(state.facade().action_registry())
 }
 
 #[tauri::command]
@@ -1026,7 +1026,7 @@ pub async fn edit_draft_plan(
     enabled_command_indices: Vec<usize>,
     strength: f32,
 ) -> Result<ProposalResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("edit_draft_plan", move || {
         facade
             .edit_draft_plan(draft_id, enabled_command_indices, strength)
@@ -1040,7 +1040,7 @@ pub async fn propose_ai_batch(
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<ProposalResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("propose_ai_batch", move || {
         facade
             .propose_ai_batch(batch)
@@ -1054,7 +1054,7 @@ pub async fn retry_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<ProposalResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("retry_draft", move || {
         facade.retry_draft(draft_id).map_err(error_string)
     })
@@ -1066,7 +1066,7 @@ pub async fn cancel_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("cancel_draft", move || {
         facade.cancel_draft(draft_id).map_err(error_string)
     })
@@ -1077,7 +1077,7 @@ pub async fn cancel_draft(
 pub async fn semantic_summary(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopSemanticSummary, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("semantic_summary", move || {
         facade.semantic_summary().map_err(error_string)
     })
@@ -1089,7 +1089,7 @@ pub async fn render_preview(
     state: State<'_, Arc<DesktopRuntime>>,
     range: SampleRange,
 ) -> Result<PreviewResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("render_preview", move || {
         facade.render_preview(range).map_err(error_string)
     })
@@ -1102,7 +1102,7 @@ pub async fn analyze_project(
     state: State<'_, Arc<DesktopRuntime>>,
     range: Option<SampleRange>,
 ) -> Result<float_tools::ProjectAnalysisResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("analyze_project", move || {
         facade.analyze_project(range).map_err(error_string)
     })
@@ -1115,7 +1115,7 @@ pub async fn compare_preview(
     draft_id: Uuid,
     range: Option<SampleRange>,
 ) -> Result<ComparePreviewResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("compare_preview", move || {
         facade
             .compare_preview(draft_id, range)
@@ -1136,7 +1136,7 @@ pub async fn get_preview_audio(
         "proposed" => float_tools::PreviewAudioTarget::Proposed,
         other => return Err(format!("Invalid preview audio target: {other}")),
     };
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let bytes = run_service_call("get_preview_audio", move || {
         facade
             .get_preview_audio(draft_id, target, range)
@@ -1148,7 +1148,7 @@ pub async fn get_preview_audio(
 
 #[tauri::command]
 pub async fn clean_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<usize, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("clean_drafts", move || {
         facade.clean_drafts().map_err(error_string)
     })
@@ -1163,7 +1163,7 @@ pub async fn refine_draft(
     batch_delta: Batch,
     rationale_ref: Option<String>,
 ) -> Result<ProposalResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("refine_draft", move || {
         facade
             .refine_draft(parent_draft_id, routing, batch_delta, rationale_ref)
@@ -1270,7 +1270,7 @@ async fn refine_ai_draft_request(
     });
 
     refine_ai_draft_core(
-        &state.facade,
+        state.facade(),
         &**provider_boundary,
         secret,
         cancellation_token,
@@ -1290,7 +1290,7 @@ async fn refine_ai_draft_request(
 pub async fn get_parameter_metadata(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<ParameterMetadata>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("get_parameter_metadata", move || {
         facade.parameter_metadata().map_err(error_string)
     })
@@ -1306,7 +1306,7 @@ pub async fn adopt_draft(
     // The trusted UI's Adopt action accepts the edit. It approves losing plug-in state
     // only when the clicked card displayed that warning; a card rendered before the
     // warning appeared sends false and is refused again instead of losing state.
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("adopt_draft", move || {
         facade
             .adopt_draft(draft_id, acknowledged_warning)
@@ -1321,7 +1321,7 @@ pub async fn reject_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("reject_draft", move || {
         facade.reject_draft(draft_id).map_err(error_string)
     })
@@ -1341,7 +1341,7 @@ pub async fn undo(
     tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
         .await
         .map_err(|_| "undo editor gesture flush worker failed".to_owned())??;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("undo", move || {
         // A caller that reviewed the history passes the revision it saw, so a
         // concurrent edit is rejected instead of being undone in its place.
@@ -1386,7 +1386,7 @@ pub async fn redo(
     tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
         .await
         .map_err(|_| "redo editor gesture flush worker failed".to_owned())??;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("redo", move || {
         let expected_revision = match base_revision {
             Some(revision) => revision,
@@ -1426,7 +1426,7 @@ pub async fn confirm_destructive(
     base_revision: Option<u64>,
     confirmation_reason: Option<String>,
 ) -> Result<Option<CommitView>, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("confirm_destructive", move || {
         let Some(revision) =
             confirm_batch(&batch, base_revision, confirmation_reason, |message| {
@@ -1736,7 +1736,7 @@ pub async fn set_metronome(
     volume: f32,
 ) -> Result<(), String> {
     state
-        .facade
+        .facade()
         .set_metronome(enabled, volume)
         .map_err(error_string)
 }
@@ -1747,7 +1747,7 @@ pub async fn export_audio(
     state: State<'_, Arc<DesktopRuntime>>,
     config: float_engine::ExportConfig,
 ) -> Result<(), String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let sink = state.sink_with(crate::TauriSink(app));
     run_service_call("export_audio", move || {
         facade.export_audio(sink, config).map_err(error_string)
@@ -1764,7 +1764,7 @@ pub async fn export_midi(
     range_kind: Option<float_media::MidiExportRangeKind>,
     overwrite: Option<bool>,
 ) -> Result<float_media::MidiExportResult, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("export_midi", move || {
         let args = float_media::MidiExportArgs {
             output_path,
@@ -1781,7 +1781,7 @@ pub async fn export_midi(
 
 #[tauri::command]
 pub async fn cancel_export(state: State<'_, Arc<DesktopRuntime>>) -> Result<bool, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("cancel_export", move || {
         facade.cancel_export().map_err(error_string)
     })
@@ -1793,7 +1793,7 @@ pub async fn consolidate_clips(
     state: State<'_, Arc<DesktopRuntime>>,
     clip_ids: Vec<ClipId>,
 ) -> Result<CommitView, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("consolidate_clips", move || {
         facade.consolidate_clips(clip_ids).map_err(error_string)
     })
@@ -1816,7 +1816,7 @@ pub async fn arm_recording(
     count_in_bars: u8,
     capture_channels: Option<u16>,
 ) -> Result<float_engine::RecordingStatus, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("arm_recording", move || {
         facade
             .arm_recording_with_channels(
@@ -1834,7 +1834,7 @@ pub async fn arm_recording(
 pub async fn start_recording(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<float_engine::RecordingStatus, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("start_recording", move || {
         facade.start_recording().map_err(error_string)
     })
@@ -1845,7 +1845,7 @@ pub async fn start_recording(
 pub async fn stop_recording(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<float_engine::RecordingStatus, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("stop_recording", move || {
         facade.stop_recording().map_err(error_string)
     })
@@ -1858,7 +1858,7 @@ pub async fn inject_midi(
     state: State<'_, Arc<DesktopRuntime>>,
     events: Vec<float_engine::InjectedMidiEvent>,
 ) -> Result<usize, String> {
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("inject_midi", move || {
         facade.inject_midi(events).map_err(error_string)
     })
@@ -1897,33 +1897,12 @@ pub async fn set_app_settings(
         }
 
         if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
-            // The audio mutex only guards the host handle; it must stay held while the
-            // reconfigure round trip runs because that is the sole way to reach the host.
-            if let Some(audio_host) = runtime.audio.lock().map_err(|e| e.to_string())?.as_ref() {
-                // Match startup: an unset request retains the project rate. Applying
-                // a device/buffer change must not silently resample a 48 kHz project.
-                let project_rate = runtime
-                    .service()
-                    .snapshot()
-                    .map_err(|error| error.to_string())?
-                    .project()
-                    .meta()
-                    .sample_rate();
-                let sample_rate = settings.audio.sample_rate_for_project(project_rate);
-                let buffer_size = settings.audio.buffer_size.unwrap_or(256);
-                let device_id = settings.audio.output_device.clone();
-                audio_host.reconfigure(
-                    device_id,
-                    settings.audio.master_output,
-                    sample_rate,
-                    buffer_size,
-                )?;
-            }
+            runtime.reconfigure_audio(&settings.audio)?;
             // Read the metronome flag straight from the shared transport atomics instead of
             // building a full project state snapshot through the Service thread.
             let metronome_enabled = runtime.service().transport().is_metronome_enabled();
             runtime
-                .facade
+                .facade()
                 .set_metronome(metronome_enabled, settings.audio.metronome_volume)
                 .map_err(|e| e.to_string())?;
         }
@@ -2242,7 +2221,7 @@ pub async fn frontend_log(
     lines: Vec<String>,
 ) -> Result<(), String> {
     use std::io::Write;
-    let dir = state.facade.project_dir().join(".floatdaw");
+    let dir = state.facade().project_dir().join(".floatdaw");
     std::fs::create_dir_all(&dir).map_err(error_string)?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -2268,7 +2247,7 @@ pub async fn report_ui_health(
     state: State<'_, Arc<DesktopRuntime>>,
     health: String,
 ) -> Result<(), String> {
-    let dir = state.facade.project_dir().join(".floatdaw");
+    let dir = state.facade().project_dir().join(".floatdaw");
     std::fs::create_dir_all(&dir).map_err(error_string)?;
     let tmp = dir.join("ui-health.json.tmp");
     std::fs::write(&tmp, health.as_bytes()).map_err(error_string)?;
@@ -2503,7 +2482,7 @@ async fn chat_ai_request(
         });
     });
     chat_ai_core(
-        &state.facade,
+        state.facade(),
         &**provider_boundary,
         raw_secret,
         cancellation_token,
@@ -2585,11 +2564,9 @@ pub async fn mcp_endpoint_info(app: tauri::AppHandle) -> Result<McpEndpointInfo,
             project_path: None,
         });
     };
-    let http = state.http.lock().map_err(|e| e.to_string())?;
-    let address = http.as_ref().and_then(|h| h.address());
-    let url = address.map(|addr| format!("http://{}/mcp", addr));
+    let url = state.mcp_url()?;
 
-    let project_path = Some(state.facade.project_dir().to_string_lossy().to_string());
+    let project_path = Some(state.facade().project_dir().to_string_lossy().to_string());
 
     Ok(McpEndpointInfo {
         url,
@@ -2760,7 +2737,7 @@ pub async fn open_plugin_editor(
 ) -> Result<crate::plugin_editors::EditorOpened, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
     let prefer_native = window.label() != "main";
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::plugin_editors::open_for_ui(&app, &facade, instance_id, prefer_native)
     })
@@ -2876,7 +2853,7 @@ pub async fn transport_register(
     window: tauri::WebviewWindow,
 ) -> Result<String, String> {
     let generation = crate::plugin_editors::transport_window_generation(window.label())?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let source = window.label().to_owned();
     run_service_call("transport_register", move || {
         transport_register_blocking(&facade, &source, generation)
@@ -2892,7 +2869,7 @@ pub async fn transport_release(
     ticket: String,
 ) -> Result<(), String> {
     let generation = crate::plugin_editors::transport_window_generation(window.label())?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let source = window.label().to_owned();
     run_service_call("transport_release", move || {
         transport_release_blocking(&facade, &source, generation, &ticket)
@@ -2913,7 +2890,7 @@ pub async fn transport_toggle(
     request_id: String,
 ) -> Result<TransportStateView, String> {
     let generation = crate::plugin_editors::transport_window_generation(window.label())?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let source = window.label().to_owned();
     run_service_call("transport_toggle", move || {
         transport_toggle_blocking(&facade, &source, generation, &request_id)
@@ -2943,7 +2920,7 @@ pub async fn get_plugin_editor_state(
     known_generation: Option<u64>,
 ) -> Result<Option<crate::facade::PluginEditorState>, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("get_plugin_editor_state", move || {
         facade.plugin_editor_state_if_changed(instance_id, known_revision, known_generation)
     })
@@ -2958,7 +2935,7 @@ pub async fn get_plugin_editor_meters(
     instance_id: float_core::InstanceId,
 ) -> Result<crate::facade::PluginEditorMeters, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("get_plugin_editor_meters", move || {
         facade.plugin_editor_meters(instance_id)
     })
@@ -2974,7 +2951,7 @@ pub async fn focus_drum_midi_clip(
     clip_id: float_core::ClipId,
 ) -> Result<(), String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let app = window.app_handle().clone();
     run_service_call("focus_drum_midi_clip", move || {
         crate::plugin_editors::focus_drum_midi_clip(&app, &facade, instance_id, clip_id)
@@ -2992,7 +2969,7 @@ pub async fn preview_plugin_editor_parameter(
     value: f64,
 ) -> Result<bool, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("preview_plugin_editor_parameter", move || {
         facade.preview_plugin_editor_parameter(instance_id, param_id, value)
     })
@@ -3011,7 +2988,7 @@ pub async fn trigger_instrument_note(
     velocity: u8,
 ) -> Result<bool, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("trigger_instrument_note", move || {
         facade.trigger_instrument_note(instance_id, note, velocity)
     })
@@ -3031,7 +3008,7 @@ pub async fn load_instrument_sample(
     path: String,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("load_instrument_sample", move || {
         let assignments = [(slot, std::path::PathBuf::from(path))];
         facade
@@ -3050,7 +3027,7 @@ pub async fn clear_instrument_sample(
     slot: u32,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("clear_instrument_sample", move || {
         facade
             .clear_instrument_media(instance_id, slot, "Clear sample")
@@ -3067,7 +3044,7 @@ pub async fn load_factory_drum_kit(
     instance_id: float_core::InstanceId,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("load_factory_drum_kit", move || {
         let staged = crate::factory_kit::stage_drum_kit().map_err(error_string)?;
         let result =
@@ -3093,7 +3070,7 @@ pub async fn load_factory_instrument(
     instrument_id: String,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("load_factory_instrument", move || {
         let staged = crate::factory_instruments::stage_factory_instrument(&instrument_id)
             .map_err(error_string)?;
@@ -3123,7 +3100,7 @@ pub async fn set_plugin_editor_parameter(
     base_revision: u64,
 ) -> Result<crate::facade::PluginEditorState, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("set_plugin_editor_parameter", move || {
         facade.set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
     })
@@ -3141,7 +3118,7 @@ pub async fn plugin_editor_setting(
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     let dir = crate::config_dir_for_app(&app)?;
     run_service_call("plugin_editor_setting", move || {
         let catalog = app
@@ -3169,7 +3146,7 @@ pub async fn set_plugin_editor_enabled(
     base_revision: u64,
 ) -> Result<crate::facade::PluginEditorState, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("set_plugin_editor_enabled", move || {
         facade.set_plugin_editor_enabled(instance_id, enabled, base_revision)
     })
@@ -3186,7 +3163,7 @@ pub async fn set_plugin_editor_parameters(
     base_revision: u64,
 ) -> Result<crate::facade::PluginEditorState, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let facade = state.facade.clone();
+    let facade = state.facade().clone();
     run_service_call("set_plugin_editor_parameters", move || {
         facade.set_plugin_editor_parameters(instance_id, parameters, base_revision)
     })
@@ -3199,5 +3176,5 @@ pub async fn acp_request(
     state: State<'_, Arc<DesktopRuntime>>,
     request: crate::acp::Request,
 ) -> Result<serde_json::Value, String> {
-    state.acp.request(request, state.facade.clone()).await
+    state.acp_request(request).await
 }
