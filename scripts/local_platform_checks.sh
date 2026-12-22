@@ -68,6 +68,7 @@ WINDOWS_COMMANDS=(
   'cargo test -p float-engine --lib service::export_artifact_provenance_tests -- --test-threads=1'
   'cargo build -p float-self-clap'
   'cargo test -p float-plugin --test clap_scanner -- --test-threads=1'
+  'cargo test -p float-clap-host-adapter -- --test-threads=1'
   'VST3_DEGRADE cargo test -p float-vst3 --lib native_callback_degrade_tests::native_callbacks_reject_without_sdk_and_preserve_dimensions -- --exact'
 )
 
