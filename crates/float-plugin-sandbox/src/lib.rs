@@ -4000,43 +4000,51 @@ impl SandboxGainChain {
         deadline: Instant,
     ) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
-        let mut paused = false;
+        let mut normal = Some(Instant::now() + SANDBOX_CONTROL_TIMEOUT);
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || stop_requested(self.offline_cancelled.as_deref()) {
+            let now = Instant::now();
+            if now >= deadline || stop_requested(self.offline_cancelled.as_deref()) {
                 return Err(Timeout);
             }
-            let wait = if paused {
-                Duration::from_millis(10)
-            } else {
-                SANDBOX_CONTROL_TIMEOUT
-            };
-            match recv_offline_reply(rx, remaining.min(wait), self.offline_cancelled.as_deref()) {
-                Err(Timeout) => {
-                    let was_paused = paused;
-                    paused = self
-                        .transport
-                        .restart_component_flags()
-                        .load(Ordering::Acquire)
-                        & RESTART_PAUSED
-                        != 0;
-                    if !paused && !was_paused {
-                        return Err(Timeout);
-                    }
-                }
+            if self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0
+            {
+                normal = None;
+            } else if normal.is_none() {
+                normal = Some(now + SANDBOX_CONTROL_TIMEOUT);
+            }
+            let until = normal.unwrap_or(deadline).min(deadline);
+            if now >= until {
+                return rx.try_recv().map_err(|_| Timeout);
+            }
+            let wait = (until - now).min(Duration::from_millis(10));
+            match recv_offline_reply(rx, wait, self.offline_cancelled.as_deref()) {
+                Err(Timeout) => continue,
                 reply => return reply,
             }
         }
     }
 
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
-        self.send_command_and_wait_timeout(cmd, SANDBOX_CONTROL_TIMEOUT)
+        self.send_control(cmd, SANDBOX_CONTROL_TIMEOUT, self.clap_child)
     }
 
     fn send_command_and_wait_timeout(
         &self,
         cmd: &str,
         timeout: Duration,
+    ) -> Result<String, SandboxError> {
+        self.send_control(cmd, timeout, false)
+    }
+    fn send_control(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+        pause_for_restart: bool,
     ) -> Result<String, SandboxError> {
         if stop_requested(self.offline_cancelled.as_deref()) {
             return Err(SandboxError::Unhealthy);
@@ -4060,7 +4068,7 @@ impl SandboxGainChain {
             .as_ref()
             .cloned()
             .ok_or(SandboxError::Unhealthy)?;
-        let clap_deadline = if self.clap_child && timeout == SANDBOX_CONTROL_TIMEOUT {
+        let clap_deadline = if pause_for_restart {
             let limit = self
                 .monitor
                 .lock()

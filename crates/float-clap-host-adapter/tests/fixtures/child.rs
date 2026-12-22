@@ -32,6 +32,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
     }
 }
 // Engine builds need a non-unity default without sending parameter edits.
+static SHORT_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const LOG: Option<&str> = option_env!("FLOAT_TEST_CLAP_LOG");
 const DEFAULT_DB: f64 = if LOG.is_some() { -6.0 } else { 0.0 };
@@ -200,7 +201,19 @@ unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> 
                 std::thread::park();
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(1300));
+        if d.pending == 21 {
+            SHORT_RESTART.store(true, std::sync::atomic::Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(480));
+        } else if let Some(root) = LOG {
+            let root = std::path::Path::new(root);
+            std::fs::write(root.join("restarting"), []).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !root.join("resume").exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1300));
+        }
     }
     if id(p) == c"test.initial" && d.starts == 1 {
         d.pending = 13;
@@ -387,6 +400,9 @@ fn quiet() -> bool {
     CALLS.load(SeqCst) == before
 }
 unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bool {
+    if key == 7 && SHORT_RESTART.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(510));
+    }
     if id(p) == c"test.busy" && key == 9 {
         loop {
             std::thread::park();
@@ -516,7 +532,7 @@ unsafe extern "C" fn process(
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     // A loaded preset (61) or a short live block requests a slow restart.
-    if ((kind == b"test.busy" && (d.pending == 61 || matches!(b.frames_count, 17 | 19)))
+    if ((kind == b"test.busy" && (d.pending == 61 || matches!(b.frames_count, 17 | 19 | 21)))
         || (LOG.is_some() && kind == b"test.gain" && b.frames_count == 23))
         && d.starts == 1
     {

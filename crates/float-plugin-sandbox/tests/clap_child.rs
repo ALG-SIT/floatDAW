@@ -268,6 +268,12 @@ mod active {
         assert_eq!(c.poll_health(), PluginHealth::Available);
     }
     #[test]
+    fn control_wait_pause_ends_before_normal_deadline() {
+        let c = live_restart(21);
+        assert_eq!(c.read_parameter(7).unwrap(), 0.);
+        assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    #[test]
     fn control_wait_live_restart() {
         let c = live_restart(17);
         assert_eq!(c.read_parameter(7).unwrap(), 0.);

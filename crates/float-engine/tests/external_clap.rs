@@ -466,15 +466,16 @@ fn external_busy_read() {
         .unwrap()
         .unwrap();
     process(&mut rt, 17);
+    wait_for(|| rig.dir.path().join("restarting").exists());
     std::thread::scope(|scope| {
         let t = scope.spawn(move || editor.read_parameter(7));
-        std::thread::sleep(Duration::from_millis(100));
         assert!(!t.is_finished());
         let result = svc.apply_batch(
             Batch::new("other", vec![insert(DRY, 92, "clap:test.gain", 0)]),
             context(1),
         );
         eprintln!("busy edit={result:?} pending={}", !t.is_finished());
+        std::fs::write(rig.dir.path().join("resume"), []).unwrap();
         assert!(result.is_ok());
         assert!(t.join().unwrap().is_ok());
     });
