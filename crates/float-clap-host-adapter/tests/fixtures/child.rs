@@ -14,7 +14,7 @@ use clap_sys::{
     version::*,
 };
 use std::{
-    ffi::{c_char, c_void, CStr},
+    ffi::{CStr, c_char, c_void},
     ptr::{addr_of, null},
 };
 const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
@@ -31,10 +31,17 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
+// Engine builds need a non-unity default without sending parameter edits.
+const LOG: Option<&str> = option_env!("FLOAT_TEST_CLAP_LOG");
+const DEFAULT_DB: f64 = if LOG.is_some() { -6.0 } else { 0.0 };
+const SYNTH_FEATURES: [*const c_char; 2] = [c"instrument".as_ptr(), null()];
 static IDS: [clap_plugin_descriptor; 25] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
-    descriptor(c"test.synth"),
+    clap_plugin_descriptor {
+        features: SYNTH_FEATURES.as_ptr(),
+        ..descriptor(c"test.synth")
+    },
     descriptor(c"test.basic"),
     descriptor(c"test.abort"),
     descriptor(c"test.midi"),
@@ -78,6 +85,7 @@ mod main_queue {
     }
 }
 struct Data {
+    abort: bool,
     host: *const clap_host,
     offline: bool,
     starts: u32,
@@ -118,12 +126,27 @@ unsafe extern "C" fn create(
         return null();
     };
     eprintln!("fixture: create {}", CStr::from_ptr(name).to_string_lossy());
+    let mut abort = true;
+    if let Some(root) = LOG {
+        use std::io::Write;
+        let id = CStr::from_ptr(name).to_str().unwrap();
+        let log = std::path::Path::new(root).join(format!("{id}.pid"));
+        // Only the first incarnation crashes; explicit retry restores sound.
+        abort = !log.exists();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(log)
+            .unwrap();
+        writeln!(file, "{}", std::process::id()).unwrap();
+    }
     let d = Data {
+        abort,
         host,
         offline: false,
         starts: 0,
         stops: 0,
-        db: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
+        db: std::sync::atomic::AtomicU64::new(DEFAULT_DB.to_bits()),
         voice: 0.,
         delay: 0,
         pending: 37,
@@ -305,6 +328,7 @@ unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_pa
     // SAFETY: all fields are C numbers, byte arrays or nullable cookie.
     let mut x: clap_param_info = std::mem::zeroed();
     x.id = 7 + i;
+    x.default_value = DEFAULT_DB;
     x.min_value = -24.;
     x.max_value = 24.;
     x.flags = match i {
@@ -417,12 +441,15 @@ unsafe extern "C" fn process(
             main_queue::ran,
         );
     }
+    if LOG.is_some() && kind == b"test.basic" && b.frames_count == 127 {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
     if kind == b"test.hang" {
         loop {
             std::thread::park();
         }
     }
-    if kind == b"test.abort" {
+    if kind == b"test.abort" && data(p).abort {
         eprintln!("fixture: abort in process");
         std::process::abort()
     }
@@ -465,7 +492,11 @@ unsafe extern "C" fn process(
     if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    if matches!(kind, b"test.restart" | b"test.badports") && d.pending == 37 {
+    // A short control block triggers a real request_restart without state I/O.
+    if (matches!(kind, b"test.restart" | b"test.badports")
+        || (LOG.is_some() && kind == b"test.delay" && b.frames_count == 17))
+        && d.pending == 37
+    {
         d.pending = 13;
         (*d.host).request_restart.unwrap()(d.host);
     }
@@ -507,6 +538,7 @@ unsafe extern "C" fn process(
             let y = match kind {
                 b"test.slow" => x + d.offline as u8 as f32,
                 b"test.restart" | b"test.initial" => (10 * d.starts + d.stops) as f32,
+                b"test.abort" if LOG.is_some() => -x,
                 b"test.gain" => {
                     let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
                     x * 10f32.powf(db as f32 / 20.)
