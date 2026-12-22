@@ -66,6 +66,7 @@ pub mod secrets;
 pub mod settings;
 mod sound_capture;
 mod sound_embedding;
+mod tauri_events;
 mod transport_toggle;
 mod webview_tuning;
 /// Debounced single-worker persistence for the main-window geometry.
@@ -89,6 +90,8 @@ use crate::launch::LaunchArgs;
 use tauri_plugin_dialog::{
     DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
+
+pub use tauri_events::TauriSink;
 
 pub use facade::{
     BackendStatusView, DesktopError, DesktopFacade, DesktopStateView, HistoryMoveView,
@@ -2537,7 +2540,9 @@ fn initialize_selected_runtime(
         drafts,
     } = booted;
     let runtime = Arc::new(runtime);
-    runtime.agent_adapter.set_event_sink(Arc::new(app.clone()));
+    runtime
+        .agent_adapter
+        .set_event_sink(Arc::new(TauriSink(app.clone())));
     let editor_app = app.clone();
     let editor_facade = facade.clone();
     runtime
@@ -2587,7 +2592,7 @@ fn initialize_selected_runtime(
                 &facade,
                 options.config_dir.clone(),
             )
-            .with_mirror_sink(Arc::new(app.clone()))
+            .with_mirror_sink(Arc::new(TauriSink(app.clone())))
             .with_editor_windows(Arc::new(plugin_editors::DesktopEditorWindows(app.clone()))),
         ) {
             Ok(server) => server,
@@ -2624,7 +2629,7 @@ fn initialize_selected_runtime(
         Arc::clone(&runtime.shutdown_requested),
     ));
     runtime.register_background_thread(spawn_event_pump(
-        app.clone(),
+        TauriSink(app.clone()),
         facade,
         Arc::clone(&runtime.shutdown_requested),
     ));
@@ -2806,7 +2811,7 @@ fn spawn_event_pump<S: EventSink>(
                 }
                 while let Ok(revision) = revisions.try_recv() {
                     app.emit_event(
-                        commands::event_name(),
+                        events::event_name(),
                         DesktopEvent::Revision {
                             revision: revision.get(),
                             // The frontend fetches the authoritative state for this revision;
@@ -2828,17 +2833,14 @@ fn spawn_event_pump<S: EventSink>(
                     drafts_changed = true;
                 }
                 if drafts_changed && let Ok(drafts) = facade.list_drafts() {
-                    app.emit_event(
-                        commands::event_name(),
-                        DesktopEvent::DraftsChanged { drafts },
-                    );
+                    app.emit_event(events::event_name(), DesktopEvent::DraftsChanged { drafts });
                 }
                 let current_transport = facade.query_ui_transport(&projection);
                 if let Ok(current) = facade.query_ui_save_status(&projection)
                     && save_status.as_ref() != Some(&current)
                 {
                     app.emit_event(
-                        commands::event_name(),
+                        events::event_name(),
                         DesktopEvent::SaveStatus {
                             status: current.clone(),
                         },
@@ -2847,7 +2849,7 @@ fn spawn_event_pump<S: EventSink>(
                 }
                 if transport.as_ref() != Some(&current_transport) {
                     app.emit_event(
-                        commands::event_name(),
+                        events::event_name(),
                         DesktopEvent::Transport {
                             transport: current_transport.clone(),
                         },
@@ -2859,7 +2861,7 @@ fn spawn_event_pump<S: EventSink>(
                     && current_health != plugin_health
                 {
                     app.emit_event(
-                        commands::event_name(),
+                        events::event_name(),
                         DesktopEvent::PluginHealth {
                             plugin_health: current_health.clone(),
                         },
@@ -2874,7 +2876,7 @@ fn spawn_event_pump<S: EventSink>(
                 {
                     let current_backend = current_backend.expect("checked as some");
                     app.emit_event(
-                        commands::event_name(),
+                        events::event_name(),
                         DesktopEvent::Backend {
                             backend: current_backend.clone(),
                         },
