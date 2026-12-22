@@ -7558,6 +7558,10 @@ impl CompiledGraph {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
                     && candidate.shares_sandbox_chain(processor.instance_id, chain)
                 {
+                    // As in `sandbox_activation_quiescent`: a dead worker owes nothing.
+                    if chain.health() == PluginHealth::Crashed {
+                        return false;
+                    }
                     return (if self.retains_sandbox_stream(candidate, chain) {
                         chain.poll_activation_quiesce_preserving_output()
                     } else {
@@ -7974,6 +7978,23 @@ impl CompiledGraph {
                     && previous.shares_sandbox_chain(processor.instance_id, chain)
                 {
                     chain.resume_activation_quiesce();
+                }
+            }
+        }
+    }
+
+    /// Drops audio that retained stages still hold from before a seek or stop.
+    pub(crate) fn forget_staged_audio(&self) {
+        for staged in self.tracks.iter().filter_map(|track| track.staged.as_ref()) {
+            for segment in &staged.segments {
+                let StageSegment::Foreign(stage) = segment else {
+                    continue;
+                };
+                for fifo in stage.fifos.iter().flatten() {
+                    fifo.clear_samples();
+                }
+                for sample in stage.previous_left.iter().chain(&stage.previous_right) {
+                    sample.store(0, Ordering::Relaxed);
                 }
             }
         }

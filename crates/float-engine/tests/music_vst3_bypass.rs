@@ -42,6 +42,8 @@ mod prime;
 mod receipt;
 #[path = "music_vst3_bypass/topology.rs"]
 mod topology;
+#[path = "music_vst3_bypass/transport_change.rs"]
+mod transport_change;
 
 /// Manifest file read by the fixture child (`float-plugin-sandbox` feature
 /// `vst3-latency-fixture`); this crate does not enable that feature.
