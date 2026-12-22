@@ -275,6 +275,7 @@ fn one_callback_between_edit_and_transport_change() {
 }
 
 /// A parameter edit reaches the child although a seek follows at once.
+/// The level check needs a plug-in whose parameter 0 is its gain, as in the fixtures.
 #[test]
 fn seek_after_parameter_edit() {
     let blocks = [false, true].map(|adopt_first| {
