@@ -1,0 +1,319 @@
+//! CLAP admission and audio through the actual helper binary.
+use float_plugin_sandbox::*;
+const HOST: &str = env!("CARGO_BIN_EXE_float-plugin-host");
+#[cfg(not(feature = "clap-child"))]
+#[test]
+fn disabled_host_rejects_clap() {
+    let e = SandboxGainChain::spawn_clap(
+        HOST,
+        "unused.clap",
+        "test.gain",
+        SandboxPrepareOptions::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(e.to_string().contains("clap-child disabled"), "{e}");
+}
+/// The shipped helper is built with default features. Dropping one of them
+/// would silently remove that format from the product.
+#[test]
+fn default_features_keep_every_child() {
+    assert!(
+        include_str!("../Cargo.toml")
+            .contains(r#"default = ["vst3-child", "au-child", "clap-child"]"#)
+    );
+}
+#[cfg(feature = "clap-child")]
+#[path = "../../float-clap-host-adapter/tests/fixtures/support.rs"]
+mod support;
+#[cfg(feature = "clap-child")]
+mod active {
+    use super::*;
+    use std::time::{Duration, Instant};
+    fn options() -> SandboxPrepareOptions {
+        SandboxPrepareOptions {
+            max_block_frames: 64,
+            startup_timeout: Duration::from_secs(5),
+            ..Default::default()
+        }
+    }
+    fn start(id: &str) -> SandboxGainChain {
+        SandboxGainChain::spawn_clap(HOST, support::fixture(), id, options()).unwrap()
+    }
+    fn block(c: &SandboxGainChain, n: usize, x: &[f32; 64]) -> (SandboxBusBlock, [f32; 64]) {
+        let mut l = [0.; 64];
+        let mut r = [0.; 64];
+        let inputs = [SandboxInputBus {
+            index: 0,
+            channels: 2,
+            left: Some(x),
+            right: Some(x),
+        }];
+        let mut outputs = [SandboxOutputBus {
+            index: 0,
+            channels: 2,
+            left: &mut l,
+            right: &mut r,
+        }];
+        let b = c.process_buses_offline_block(
+            n,
+            &inputs[..c.input_bus_descriptors().len()],
+            &mut outputs,
+        );
+        assert_eq!(l, r);
+        (b, l)
+    }
+    fn note(c: &SandboxGainChain, time: u32, on: bool) {
+        assert!(c.push_midi_event(SandboxMidiEvent {
+            sample_offset: time,
+            data: [if on { 144 } else { 128 }, 60, 100]
+        }));
+    }
+    #[test]
+    fn gain_plain_short_tail() {
+        let c = start("test.gain");
+        assert_eq!(c.plugin_parameters().len(), 3);
+        let event = |parameter_id, value| SandboxParameterEvent {
+            sample_offset: 5,
+            parameter_id,
+            value,
+        };
+        for bad in [
+            event(10, 0.),
+            // Read-only, although the value is a step inside its range.
+            event(8, 1.),
+            event(7, f64::NAN),
+            event(7, f64::INFINITY),
+            event(7, -25.),
+            event(7, 25.),
+        ] {
+            assert!(!c.push_parameter_event(bad));
+        }
+        assert!(c.push_parameter_event(event(7, -20.)));
+        block(&c, 31, &[1.; 64]);
+        let (b, x) = block(&c, 7, &[0.5; 64]);
+        assert!(b.ready);
+        assert_eq!(b.output_frames, 31);
+        assert_eq!(&x[..5], &[1.; 5]);
+        assert!(x[5..31].iter().all(|v| (v - 0.1).abs() < 1e-6));
+        let (b, x) = block(&c, 64, &[0.; 64]);
+        assert!(b.ready);
+        assert_eq!(b.output_frames, 7);
+        assert!(x[..7].iter().all(|v| (v - 0.05).abs() < 1e-6));
+    }
+    #[test]
+    fn stepped_value_takes_nearest_step() {
+        let c = start("test.gain");
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 5,
+            parameter_id: 9,
+            value: -19.6,
+        }));
+        block(&c, 31, &[1.; 64]);
+        let (b, x) = block(&c, 31, &[1.; 64]);
+        assert!(b.ready, "{:?}", c.poll_health());
+        assert_eq!(&x[..5], &[1.; 5]);
+        assert!(x[5..31].iter().all(|v| (v - 0.1).abs() < 1e-6));
+        assert_eq!(c.poll_health(), PluginHealth::Available);
+    }
+    #[test]
+    fn synth_offsets_and_order() {
+        let c = start("test.synth");
+        assert!(c.accepts_midi() && c.is_instrument());
+        note(&c, 3, true);
+        note(&c, 3, false);
+        note(&c, 3, true);
+        note(&c, 9, false);
+        block(&c, 13, &[0.; 64]);
+        let (b, x) = block(&c, 5, &[0.; 64]);
+        assert!(b.ready);
+        assert_eq!(
+            x[..13],
+            [0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0., 0., 0., 0.]
+        );
+    }
+    #[test]
+    fn delay_plus_one_transfer() {
+        let c = start("test.delay");
+        assert_eq!(c.raw_latency_samples(), 37);
+        assert_eq!(c.dynamic_latency_samples(), 101);
+        let mut x = [0.; 64];
+        x[0] = 1.;
+        let (_, first) = block(&c, 64, &x);
+        let (b, second) = block(&c, 64, &[0.; 64]);
+        assert!(b.ready);
+        let hits: Vec<_> = first
+            .iter()
+            .chain(&second)
+            .enumerate()
+            .filter(|(_, v)| **v != 0.)
+            .collect();
+        assert_eq!(hits, [(101, &1.)]);
+    }
+    #[test]
+    fn rejects_invalid_or_late_ready() {
+        for (id, reason) in [
+            ("absent", "descriptor ID not found"),
+            ("", "empty descriptor ID"),
+            ("test.wide", "mono/stereo"),
+            ("test.midi", "no audio output"),
+            ("test.slow", "timed out"),
+        ] {
+            let mut o = options();
+            if id == "test.slow" {
+                o.startup_timeout = Duration::from_millis(200);
+            }
+            let e = SandboxGainChain::spawn_clap(HOST, support::fixture(), id, o)
+                .err()
+                .unwrap();
+            assert!(e.to_string().contains(reason), "{id}: {e}");
+        }
+    }
+    fn submit(c: &SandboxGainChain) {
+        let x = [0.; 64];
+        let mut l = [0.; 64];
+        let mut r = [0.; 64];
+        let now = Instant::now();
+        c.process_buses_rt(
+            64,
+            &[SandboxInputBus {
+                index: 0,
+                channels: 2,
+                left: Some(&x),
+                right: Some(&x),
+            }],
+            &mut [SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut l,
+                right: &mut r,
+            }],
+        );
+        flush_audio_wakes();
+        assert!(now.elapsed() < SANDBOX_HEARTBEAT_DEADLINE);
+    }
+    fn await_health(c: &SandboxGainChain, status: PluginHealth) {
+        let now = Instant::now();
+        while c.poll_health() != status {
+            assert!(now.elapsed() < Duration::from_secs(5), "{:?}", c.health());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn crash_is_isolated() {
+        let good = start("test.gain");
+        let pid = good.editor_process().unwrap().0;
+        block(&good, 64, &[0.25; 64]);
+        let before = block(&good, 64, &[0.25; 64]);
+        assert!(before.0.ready);
+        assert_eq!(before.1, [0.25; 64]);
+        let bad = start("test.abort");
+        submit(&bad);
+        await_health(&bad, PluginHealth::Crashed);
+        assert_eq!(good.editor_process().unwrap().0, pid);
+        assert_eq!(before, block(&good, 64, &[0.25; 64]));
+    }
+    #[test]
+    fn hang_bypasses_without_waiting() {
+        let c = start("test.hang");
+        submit(&c);
+        std::thread::sleep(Duration::from_millis(40));
+        submit(&c);
+        await_health(&c, PluginHealth::BypassedUnhealthy);
+    }
+    /// Vendors post work from the audio thread to the main queue and expect it
+    /// to run with no editor open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_main_runs_posted_work() {
+        let c = start("test.mainq");
+        let now = Instant::now();
+        loop {
+            let (b, x) = block(&c, 64, &[0.; 64]);
+            if b.ready && x[0] == 1. {
+                break;
+            }
+            assert!(
+                now.elapsed() < Duration::from_secs(2),
+                "main queue never ran"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// A worker stuck in vendor code must not keep the helper alive once the
+    /// parent is gone.
+    #[cfg(unix)]
+    #[test]
+    fn hung_child_exits_after_parent_dies() {
+        if std::env::var_os("FLOAT_TEST_CLAP_ORPHAN").is_some() {
+            let c = start("test.hang");
+            submit(&c);
+            std::thread::sleep(Duration::from_millis(40));
+            println!("child {} ", c.editor_process().unwrap().0);
+            std::process::abort();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "active::hung_child_exits_after_parent_dies"])
+            .arg("--nocapture")
+            .env("FLOAT_TEST_CLAP_ORPHAN", "1")
+            // The helper inherits stderr. A surviving helper would hold a pipe
+            // open and turn this failure into a hang.
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pid = stdout
+            .split("child ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap_or_else(|| panic!("no child PID in {stdout}"))
+            .to_owned();
+        // Where nothing reaps orphans (some containers), an exited helper
+        // stays a zombie and still answers signal 0.
+        let exited = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|state| state.trim_start().starts_with('Z'))
+            })
+        };
+        let alive = || {
+            !exited()
+                && std::process::Command::new("kill")
+                    .args(["-0", &pid])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+        };
+        let now = Instant::now();
+        while alive() {
+            if now.elapsed() >= Duration::from_secs(5) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid])
+                    .status();
+                panic!("child {pid} outlived its parent");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[test]
+    fn process_failure_discards_output() {
+        let c = start("test.clock");
+        block(&c, 3, &[0.; 64]);
+        await_health(&c, PluginHealth::Crashed);
+        let (b, x) = block(&c, 64, &[1.; 64]);
+        assert!(!b.ready);
+        assert_eq!(x, [0.; 64]);
+    }
+    #[test]
+    fn output_overflow_fails_block() {
+        let c = start("test.flood");
+        for _ in 0..180 {
+            note(&c, 0, true);
+        }
+        submit(&c);
+        await_health(&c, PluginHealth::Crashed);
+    }
+}

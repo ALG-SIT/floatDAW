@@ -1938,6 +1938,7 @@ version = "0.5.0"
 dependencies = [
  "cc",
  "float-au",
+ "float-clap-host-adapter",
  "float-vst3",
  "image",
  "libc",

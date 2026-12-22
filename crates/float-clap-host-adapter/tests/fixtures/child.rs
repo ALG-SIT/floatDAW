@@ -31,7 +31,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
-static IDS: [clap_plugin_descriptor; 13] = [
+static IDS: [clap_plugin_descriptor; 16] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
     descriptor(c"test.synth"),
@@ -45,7 +45,25 @@ static IDS: [clap_plugin_descriptor; 13] = [
     descriptor(c"test.latemain"),
     descriptor(c"test.gesture"),
     descriptor(c"test.clock"),
+    descriptor(c"test.hang"),
+    descriptor(c"test.slow"),
+    descriptor(c"test.mainq"),
 ];
+/// Set by work that `test.mainq` posts from the audio thread to the main queue.
+static MAIN_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+mod main_queue {
+    use std::{ffi::c_void, sync::atomic::Ordering};
+    #[repr(C)]
+    pub struct Queue([u8; 0]);
+    extern "C" {
+        pub static _dispatch_main_q: Queue;
+        pub fn dispatch_async_f(q: *const Queue, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+    pub extern "C" fn ran(_: *mut c_void) {
+        super::MAIN_RAN.store(true, Ordering::Release)
+    }
+}
 struct Data {
     host: *const clap_host,
     db: f64,
@@ -114,6 +132,9 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     d.voice = 0.;
 }
 unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
+    if id(p) == c"test.slow" {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
     reset(p);
     let d = data(p);
     d.delay = d.pending.into();
@@ -206,10 +227,10 @@ unsafe extern "C" fn note_get(
     true
 }
 unsafe extern "C" fn param_count(_: *const clap_plugin) -> u32 {
-    2
+    3
 }
 unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_param_info) -> bool {
-    if i > 1 {
+    if i > 2 {
         return false;
     }
     // SAFETY: all fields are C numbers, byte arrays or nullable cookie.
@@ -217,10 +238,10 @@ unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_pa
     x.id = 7 + i;
     x.min_value = -24.;
     x.max_value = 24.;
-    x.flags = if i == 0 {
-        CLAP_PARAM_IS_AUTOMATABLE
-    } else {
-        CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_STEPPED
+    x.flags = match i {
+        0 => CLAP_PARAM_IS_AUTOMATABLE,
+        1 => CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_STEPPED,
+        _ => CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED,
     };
     x.name[0] = if i == 0 { 71 } else { 77 };
     info.write(x);
@@ -267,6 +288,20 @@ unsafe extern "C" fn process(
     let b = &*block;
     if b.audio_inputs_count != audio_count(p, true) || b.audio_outputs_count != 1 {
         return CLAP_PROCESS_ERROR;
+    }
+    #[cfg(target_os = "macos")]
+    if kind == b"test.mainq" && b.steady_time == 0 {
+        // SAFETY: the main queue is a process-wide static and `ran` takes no context.
+        main_queue::dispatch_async_f(
+            addr_of!(main_queue::_dispatch_main_q),
+            std::ptr::null_mut(),
+            main_queue::ran,
+        );
+    }
+    if kind == b"test.hang" {
+        loop {
+            std::thread::park();
+        }
     }
     if kind == b"test.abort" {
         eprintln!("fixture: abort in process");
@@ -342,6 +377,7 @@ unsafe extern "C" fn process(
                 b"test.delay" => std::mem::replace(&mut d.ring[ch][d.pos], x),
                 b"test.aux" => x + *(*(*b.audio_inputs.add(1)).data32).add(frame),
                 b"test.clock" => b.steady_time as f32,
+                b"test.mainq" => MAIN_RAN.load(std::sync::atomic::Ordering::Acquire) as u8 as f32,
                 _ => x,
             };
             *(*(*b.audio_outputs).data32.add(ch)).add(frame) = y;
