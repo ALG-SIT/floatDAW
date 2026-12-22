@@ -459,8 +459,8 @@ fn external_plain_batch() {
 // Build only in the test temp directory. Reuse the workspace lock resolution
 // and cached self-CLAP dependencies, without loading vendor code in the engine.
 fn flush_rig() -> Rig {
-    static LIB: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let bytes = LIB.get_or_init(|| {
+    let rig = Rig::new();
+    let bytes = {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
@@ -488,6 +488,7 @@ clack-extensions={version="=0.1.0",features=["clack-plugin","audio-ports","param
         let status = std::process::Command::new(env!("CARGO"))
             .current_dir(root)
             .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("FLUSH_SIGNALS", rig.dir.path())
             .args(["build", "--offline"])
             .status()
             .unwrap();
@@ -498,8 +499,7 @@ clack-extensions={version="=0.1.0",features=["clack-plugin","audio-ports","param
             std::env::consts::DLL_SUFFIX
         )))
         .unwrap()
-    });
-    let rig = Rig::new();
+    };
     std::fs::write(rig.dir.path().join("flush.clap"), bytes).unwrap();
     rig.scan();
     rig
@@ -526,27 +526,27 @@ fn flush_once(id: &str, v: f64, expected: f64) {
     assert_eq!(value(&s, 8), Some(1.));
 }
 #[test]
-fn review_stepped() {
+fn external_stopped_stepped_param_rounds_without_crash() {
     flush_once("9", 1.5, 2.);
 }
 #[test]
-fn review_float() {
+fn external_stopped_float_param_is_not_replayed() {
     flush_once("7", 0.1, f64::from(0.1f32));
 }
 #[test]
-fn review_once() {
+fn external_stopped_flush_applies_exactly_once() {
     flush_once("7", 0.5, 0.5);
 }
 #[test]
-fn review_unknown() {
+fn external_saved_unknown_param_warns_and_bypasses_slot() {
     invalid_slot(vec![set("999", 2.)]);
 }
 #[test]
-fn review_range() {
+fn external_saved_out_of_range_param_warns_and_bypasses_slot() {
     invalid_slot(vec![set("7", 25.)]);
 }
 #[test]
-fn review_overflow() {
+fn external_saved_pending_overflow_warns_and_bypasses_slot() {
     invalid_slot((10..267).map(|i| set(&i.to_string(), 1.)).collect());
 }
 fn invalid_slot(mut commands: Vec<Command>) {
@@ -590,11 +590,11 @@ fn invalid_slot(mut commands: Vec<Command>) {
     assert!(out.chunks_exact(2).all(|x| x[0] == x[1]));
 }
 #[test]
-fn review_seek() {
+fn external_playing_edit_survives_immediate_seek() {
     discontinuity(false);
 }
 #[test]
-fn review_stop() {
+fn external_playing_edit_survives_immediate_stop() {
     discontinuity(true);
 }
 fn discontinuity(stop: bool) {
@@ -621,6 +621,62 @@ fn discontinuity(stop: bool) {
     );
     assert_eq!(read(&s), 5.);
 }
+#[test]
+fn external_stopped_flush_supersedes_pending_playing_edit() {
+    let rig = flush_rig();
+    let mut s = rig.service(existing("test.flush"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 1.)]);
+    s.transport().stop();
+    let hold = rig.dir.path().join("hold");
+    std::fs::write(&hold, []).unwrap();
+    std::thread::scope(|scope| {
+        let edit = scope.spawn(move || {
+            apply(&mut s, vec![set("7", 3.25)]);
+            s
+        });
+        wait_for(|| rig.dir.path().join("reading").exists());
+        // Let RT try to consume the old value before the flush acknowledgement.
+        for _ in 0..6 {
+            process(&mut rt, 128);
+        }
+        std::fs::remove_file(hold).unwrap();
+        let s = edit.join().unwrap();
+        for _ in 0..5 {
+            process(&mut rt, 128);
+        }
+        assert_eq!(read(&s), 3.25);
+        assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 8), Some(1.));
+        assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    });
+}
+
+// Known limitation: an unconsumed block prevents graph activation during restart.
+#[test]
+fn external_restart_with_pending_audio_blocks_other_track_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.busy"), 128);
+    let mut rt = start(&mut s);
+    process(&mut rt, 17);
+    wait_for(|| rig.dir.path().join("restarting").exists());
+    process(&mut rt, 128);
+    let result = s.apply_batch(
+        Batch::new("other", vec![insert(DRY, 93, "builtin:float.eq", 0)]),
+        context(1),
+    );
+    std::fs::write(rig.dir.path().join("resume"), []).unwrap();
+    eprintln!("playing restart {result:?}");
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("audio graph activation is busy")
+    );
+}
+
 #[test]
 fn external_busy_read() {
     let rig = Rig::new();

@@ -77,7 +77,20 @@ impl PluginMainThreadParams for Main<'_> {
         Some(if id.get() == 8 {
             self.0.writes.load(Ordering::Acquire) as f64
         } else {
-            f64::from_bits(self.0.value.load(Ordering::Acquire))
+            let observed = f64::from_bits(self.0.value.load(Ordering::Acquire));
+            // Hold the main-thread readback after taking the snapshot, not the audio worker.
+            let root = std::path::Path::new(env!("FLUSH_SIGNALS"));
+            if root.join("hold").exists() {
+                std::fs::write(root.join("reading"), []).unwrap();
+                let start = std::time::Instant::now();
+                while root.join("hold").exists() {
+                    if start.elapsed() > std::time::Duration::from_secs(5) {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            observed
         })
     }
     fn value_to_text(&mut self, _: ClapId, _: f64, _: &mut ParamDisplayWriter) -> std::fmt::Result {
