@@ -17,7 +17,13 @@ fn headless_rpc(
     use float_desktop::automation::{AutomationConfig, AutomationServer};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     let directory = tempfile::tempdir().unwrap();
-    let project = directory.path().join("rpc.floatproj");
+    // Export artifacts report canonical paths. Use the same spelling even when TMPDIR
+    // is a symlink, so recv_until_done still matches this exact project and output.
+    let project = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("rpc.floatproj");
     let config_dir = directory.path().join("config");
     let booted = boot_runtime(
         &BootOptions {

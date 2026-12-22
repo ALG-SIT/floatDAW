@@ -170,7 +170,8 @@ fn write_script(root: &Path, output: &Path, wait: bool) -> PathBuf {
 fn export_wait_lets_one_operation_scripts_publish_the_wav_before_shutdown() {
     let root = tempfile::tempdir().unwrap();
     let (mut runtime, project) = launch_headless(root.path());
-    let output = root.path().join("waited.wav");
+    // Artifact paths are canonical even if TMPDIR is a symlink.
+    let output = root.path().canonicalize().unwrap().join("waited.wav");
     let script = write_script(root.path(), &output, true);
     let results = run_floatctl_script(root.path(), &project, &script);
     let export = results
