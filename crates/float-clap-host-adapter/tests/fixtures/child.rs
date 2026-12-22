@@ -192,6 +192,14 @@ unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> 
     reset(p);
     let d = data(p);
     d.starts += 1;
+    if id(p) == c"test.busy" && d.starts > 1 {
+        if d.pending == 19 {
+            loop {
+                std::thread::park();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1300));
+    }
     if id(p) == c"test.initial" && d.starts == 1 {
         d.pending = 13;
         (*d.host).request_restart.unwrap()(d.host);
@@ -247,6 +255,11 @@ unsafe extern "C" fn load(p: *const clap_plugin, s: *const clap_istream) -> bool
     }
     let d = data(p);
     d.pending = n;
+    if id(p) == c"test.busy" {
+        // Apply the new preset on the first audio block, not inside load.
+        d.db.store((-6f64).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let h = d.host;
     (*h).request_restart.unwrap()(h);
     (*h).request_process.unwrap()(h);
@@ -354,9 +367,10 @@ unsafe extern "C" fn extension(p: *const clap_plugin, name: *const c_char) -> *c
             b"clap.render",
             b"test.slow" | b"test.renderabort" | b"test.renderhang" | b"test.reject",
         ) => addr_of!(RENDER).cast(),
-        (b"clap.state", b"test.delay" | b"test.gain" | b"test.park" | b"test.savehang") => {
-            addr_of!(STATE).cast()
-        }
+        (
+            b"clap.state",
+            b"test.delay" | b"test.gain" | b"test.park" | b"test.savehang" | b"test.busy",
+        ) => addr_of!(STATE).cast(),
         _ => null(),
     }
 }
@@ -369,6 +383,11 @@ fn quiet() -> bool {
     CALLS.load(SeqCst) == before
 }
 unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bool {
+    if id(p) == c"test.busy" && key == 9 {
+        loop {
+            std::thread::park();
+        }
+    }
     if id(p) == c"test.busy" && key == 8 {
         // How many blocks audio processed while main was inside this call.
         use std::sync::atomic::Ordering::SeqCst;
@@ -491,6 +510,14 @@ unsafe extern "C" fn process(
     let d = data(p);
     if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    // A loaded preset (61) or a short live block requests a slow restart.
+    if kind == b"test.busy"
+        && d.starts == 1
+        && (d.pending == 61 || matches!(b.frames_count, 17 | 19))
+    {
+        d.pending = b.frames_count as u8;
+        (*d.host).request_restart.unwrap()(d.host);
     }
     // A short control block triggers a real request_restart without state I/O.
     if (matches!(kind, b"test.restart" | b"test.badports")

@@ -3983,6 +3983,44 @@ impl SandboxGainChain {
         })
     }
 
+    // Only the caller observes the pause bit. The broker must not independently
+    // expire the same request while the child is restarting. Killing on caller
+    // timeout closes stdout, so no later request can consume a stale response.
+    fn recv_clap_control(
+        &self,
+        rx: &std::sync::mpsc::Receiver<String>,
+        deadline: Instant,
+    ) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let mut paused = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || stop_requested(self.offline_cancelled.as_deref()) {
+                return Err(Timeout);
+            }
+            let wait = if paused {
+                Duration::from_millis(10)
+            } else {
+                SANDBOX_CONTROL_TIMEOUT
+            };
+            match recv_offline_reply(rx, remaining.min(wait), self.offline_cancelled.as_deref()) {
+                Err(Timeout) => {
+                    let was_paused = paused;
+                    paused = self
+                        .transport
+                        .restart_component_flags()
+                        .load(Ordering::Acquire)
+                        & RESTART_PAUSED
+                        != 0;
+                    if !paused && !was_paused {
+                        return Err(Timeout);
+                    }
+                }
+                reply => return reply,
+            }
+        }
+    }
+
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
         self.send_command_and_wait_timeout(cmd, SANDBOX_CONTROL_TIMEOUT)
     }
@@ -4014,26 +4052,45 @@ impl SandboxGainChain {
             .as_ref()
             .cloned()
             .ok_or(SandboxError::Unhealthy)?;
-        tx.try_send((cmd.to_owned(), timeout))
+        let clap_deadline = if self.clap_child && timeout == SANDBOX_CONTROL_TIMEOUT {
+            let limit = self
+                .monitor
+                .lock()
+                .map_err(|_| SandboxError::Unhealthy)?
+                .hang_deadline
+                .min(SANDBOX_HANG_DEADLINE);
+            Some(Instant::now() + limit)
+        } else {
+            None
+        };
+        let broker_timeout = if clap_deadline.is_some() {
+            SANDBOX_HANG_DEADLINE
+        } else {
+            timeout
+        };
+        tx.try_send((cmd.to_owned(), broker_timeout))
             .map_err(|_| SandboxError::Unhealthy)?;
         let rx = self
             .control_rx
             .lock()
             .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?;
         let rx = rx.as_ref().ok_or(SandboxError::Unhealthy)?;
-        let response =
-            recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()).map_err(|_| {
-                self.transport
-                    .health()
-                    .store(HEALTH_CRASHED, Ordering::Release);
-                if let Ok(mut child) = self.child.lock()
-                    && let Some(child) = child.as_mut()
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                SandboxError::Unhealthy
-            })?;
+        let response = match clap_deadline {
+            Some(deadline) => self.recv_clap_control(rx, deadline),
+            None => recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()),
+        }
+        .map_err(|_| {
+            self.transport
+                .health()
+                .store(HEALTH_CRASHED, Ordering::Release);
+            if let Ok(mut child) = self.child.lock()
+                && let Some(child) = child.as_mut()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            SandboxError::Unhealthy
+        })?;
         Ok(response)
     }
 
