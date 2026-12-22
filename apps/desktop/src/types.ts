@@ -342,6 +342,10 @@ export interface RecordingStatus {
   monitor_forward_failures: number;
   dropped_samples: number;
   count_in_bars: number;
+  /** Last recording failure retained for the status surface. */
+  recording_error?: string | null;
+  /** Recoverable partial recording path, when finalization failed. */
+  partial_file?: string | null;
 }
 
 export interface SrModeView {

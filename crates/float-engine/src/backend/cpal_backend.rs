@@ -175,14 +175,7 @@ impl AudioInputStream for CpalInputStream {
     }
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
-        let code = self.error_code.swap(NO_STREAM_ERROR, Ordering::AcqRel);
-        (code != NO_STREAM_ERROR)
-            .then(|| BackendEvent::StreamError {
-                kind: decode_error_kind(code),
-                message: "CPAL input stream callback failed".to_owned(),
-            })
-            .into_iter()
-            .collect()
+        take_input_stream_events(&self.error_code)
     }
 }
 
@@ -940,6 +933,59 @@ mod callback_buffer_tests {
         let output_len = convert_input_channels_in_place(&mut samples, 2, 1);
         assert_eq!(&samples[..output_len], &[2.0, 0.0]);
     }
+
+    #[test]
+    fn input_stream_error_preserves_first_kind_and_never_fabricates_overrun_for_unknown_backend() {
+        let slot = AtomicU8::new(NO_STREAM_ERROR);
+        record_input_stream_error(&slot, cpal::ErrorKind::Xrun);
+        record_input_stream_error(&slot, cpal::ErrorKind::Other);
+        let events = take_input_stream_events(&slot);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            BackendEvent::StreamError { kind, message } => {
+                assert_eq!(*kind, AudioErrorKind::Xrun);
+                assert!(
+                    message.to_lowercase().contains("overrun"),
+                    "expected overrun detail for Xrun, got: {message}"
+                );
+            }
+            other => panic!("expected StreamError, got {other:?}"),
+        }
+        assert!(take_input_stream_events(&slot).is_empty());
+
+        record_input_stream_error(&slot, cpal::ErrorKind::Other);
+        let unknown = take_input_stream_events(&slot);
+        assert_eq!(unknown.len(), 1);
+        match &unknown[0] {
+            BackendEvent::StreamError { kind, message } => {
+                assert_eq!(*kind, AudioErrorKind::Backend);
+                let lower = message.to_lowercase();
+                assert!(
+                    !lower.contains("overrun") && !lower.contains("xrun"),
+                    "unknown CPAL backend error must not claim overrun: {message}"
+                );
+            }
+            other => panic!("expected StreamError, got {other:?}"),
+        }
+
+        record_input_stream_error(&slot, cpal::ErrorKind::DeviceNotAvailable);
+        assert!(matches!(
+            take_input_stream_events(&slot).as_slice(),
+            [BackendEvent::StreamError {
+                kind: AudioErrorKind::DeviceUnavailable,
+                ..
+            }]
+        ));
+
+        record_input_stream_error(&slot, cpal::ErrorKind::StreamInvalidated);
+        assert!(matches!(
+            take_input_stream_events(&slot).as_slice(),
+            [BackendEvent::StreamError {
+                kind: AudioErrorKind::StreamInvalidated,
+                ..
+            }]
+        ));
+    }
 }
 
 fn build_input_stream<T>(
@@ -983,10 +1029,51 @@ where
                 let timestamp_ns = u64::try_from(info.timestamp().capture.as_nanos()).ok();
                 callback(&samples[..output_len], frame_start, timestamp_ns);
             },
-            move |error| errors.store(encode_error_kind(error.kind()), Ordering::Release),
+            move |error| record_input_stream_error(&errors, error.kind()),
             None,
         )
         .map_err(map_cpal_error)
+}
+
+fn record_input_stream_error(slot: &AtomicU8, kind: cpal::ErrorKind) {
+    let _ = slot.compare_exchange(
+        NO_STREAM_ERROR,
+        encode_error_kind(kind),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+fn take_input_stream_events(slot: &AtomicU8) -> Vec<BackendEvent> {
+    let code = slot.swap(NO_STREAM_ERROR, Ordering::AcqRel);
+    (code != NO_STREAM_ERROR)
+        .then(|| {
+            let kind = decode_error_kind(code);
+            BackendEvent::StreamError {
+                kind,
+                message: input_stream_error_message(kind).to_owned(),
+            }
+        })
+        .into_iter()
+        .collect()
+}
+
+fn input_stream_error_message(kind: AudioErrorKind) -> &'static str {
+    match kind {
+        AudioErrorKind::Xrun => "audio input buffer overrun (xrun)",
+        AudioErrorKind::DeviceUnavailable => "audio input device became unavailable",
+        AudioErrorKind::PermissionDenied => "audio input permission denied",
+        AudioErrorKind::DeviceBusy => "audio input device is busy",
+        AudioErrorKind::UnsupportedConfiguration => {
+            "audio input stream configuration is unsupported"
+        }
+        AudioErrorKind::HostUnavailable => "audio host became unavailable",
+        AudioErrorKind::RealtimePriorityDenied => "realtime priority for audio input was denied",
+        AudioErrorKind::StreamInvalidated => "audio input stream was invalidated",
+        AudioErrorKind::NoInputDevice => "no audio input device is available",
+        AudioErrorKind::NoOutputDevice => "no audio output device is available",
+        AudioErrorKind::Backend => "audio input stream failed (unspecified backend error)",
+    }
 }
 
 fn input_config_channel_candidate(requested: u16, channels: u16) -> bool {

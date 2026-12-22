@@ -1,8 +1,8 @@
 //! Capture clock and owned recording behavior tests.
 
 use float_engine::{
-    AudioCaptureGate, AudioRecordingWriter, CaptureBlockMetadata, CaptureGapReason, ClockError,
-    ClockEstimator, ClockMapper, RecordingError, TimestampQuality,
+    AudioCaptureGate, AudioErrorKind, AudioRecordingWriter, CaptureBlockMetadata, CaptureGapReason,
+    ClockError, ClockEstimator, ClockMapper, RecordingError, TimestampQuality,
 };
 
 #[test]
@@ -568,4 +568,194 @@ fn null_backend_metadata_callback_feeds_owned_writer_with_capture_frames() {
         captured.metadata[0].timestamp_quality,
         TimestampQuality::Unavailable
     );
+}
+
+#[test]
+fn owned_capture_distinguishes_input_stream_xrun_from_metadata_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream-xrun.wav");
+    let mut metadata = CaptureBlockMetadata::legacy(0, 2, 1);
+    metadata.session_id = "stream-xrun".into();
+    let (mut sink, writer) = AudioRecordingWriter::create_owned(
+        &path,
+        48_000,
+        1,
+        16,
+        metadata.session_id.clone(),
+        &metadata,
+    )
+    .unwrap();
+    let monitor = sink.monitor();
+    sink.push_with_metadata(&[0.25, -0.25], &metadata).unwrap();
+    monitor.mark_stream_error(AudioErrorKind::Xrun);
+
+    let error = writer.finish_owned().unwrap_err();
+    match &error {
+        RecordingError::OwnedCaptureStreamError {
+            kind,
+            message,
+            path: partial_path,
+        } => {
+            assert_eq!(*kind, AudioErrorKind::Xrun);
+            assert!(message.contains("overrun"));
+            assert_eq!(partial_path, &path);
+        }
+        other => panic!("expected OwnedCaptureStreamError, got {other:?}"),
+    }
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("overrun") && rendered.contains("Xrun"),
+        "unexpected error message: {rendered}"
+    );
+    assert!(
+        !rendered.to_lowercase().contains("metadata fault"),
+        "stream error must not be reported as a metadata fault: {rendered}"
+    );
+
+    let mut wav = hound::WavReader::open(&path).unwrap();
+    let samples: Vec<f32> = wav.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(samples, vec![0.25, -0.25]);
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.with_extension("capture.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["recording_state"], "uncommittable_partial");
+    assert_eq!(sidecar["fault_kind"], "input_stream_error");
+    assert_eq!(sidecar["stream_error"]["kind"], "Xrun");
+}
+
+#[test]
+fn owned_capture_unknown_backend_stream_error_does_not_claim_overrun_or_metadata_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream-backend.wav");
+    let mut metadata = CaptureBlockMetadata::legacy(0, 2, 1);
+    metadata.session_id = "stream-backend".into();
+    let (mut sink, writer) = AudioRecordingWriter::create_owned(
+        &path,
+        48_000,
+        1,
+        16,
+        metadata.session_id.clone(),
+        &metadata,
+    )
+    .unwrap();
+    let monitor = sink.monitor();
+    sink.push_with_metadata(&[0.1, 0.2], &metadata).unwrap();
+    monitor.mark_stream_error(AudioErrorKind::Backend);
+
+    let error = writer.finish_owned().unwrap_err();
+    assert!(matches!(
+        error,
+        RecordingError::OwnedCaptureStreamError {
+            kind: AudioErrorKind::Backend,
+            ..
+        }
+    ));
+    let rendered = error.to_string().to_lowercase();
+    assert!(
+        !rendered.contains("overrun") && !rendered.contains("xrun"),
+        "unspecified backend error must not claim overrun: {rendered}"
+    );
+    assert!(
+        !rendered.contains("metadata fault"),
+        "stream error must not be reported as a metadata fault: {rendered}"
+    );
+    assert!(path.exists());
+    assert!(path.with_extension("capture.json").exists());
+}
+
+#[test]
+fn owned_capture_true_metadata_fault_stays_metadata_fault_even_with_stream_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("true-metadata-fault.wav");
+    let mut metadata = CaptureBlockMetadata::legacy(0, 1, 1);
+    metadata.session_id = "true-metadata-fault".into();
+    let (mut sink, writer) = AudioRecordingWriter::create_owned(
+        &path,
+        48_000,
+        1,
+        8,
+        metadata.session_id.clone(),
+        &metadata,
+    )
+    .unwrap();
+    let monitor = sink.monitor();
+    sink.push(&[0.1]);
+    monitor.mark_stream_error(AudioErrorKind::Xrun);
+
+    let error = writer.finish_owned().unwrap_err();
+    assert!(matches!(error, RecordingError::OwnedCaptureFault { .. }));
+    assert!(error.to_string().contains("metadata fault"));
+}
+
+#[test]
+fn owned_capture_every_stream_error_kind_is_uncommittable_and_first_kind_wins() {
+    use AudioErrorKind as K;
+    let kinds = [
+        K::NoInputDevice,
+        K::NoOutputDevice,
+        K::DeviceUnavailable,
+        K::PermissionDenied,
+        K::DeviceBusy,
+        K::UnsupportedConfiguration,
+        K::HostUnavailable,
+        K::RealtimePriorityDenied,
+        K::Xrun,
+        K::StreamInvalidated,
+        K::Backend,
+    ];
+    for kind in kinds {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kind.wav");
+        let mut metadata = CaptureBlockMetadata::legacy(0, 1, 1);
+        metadata.session_id = "kind".into();
+        let (sink, writer) = AudioRecordingWriter::create_owned(
+            &path,
+            48_000,
+            1,
+            8,
+            metadata.session_id.clone(),
+            &metadata,
+        )
+        .unwrap();
+        let monitor = sink.monitor();
+        monitor.mark_stream_error(kind);
+        monitor.mark_stream_error(K::Xrun);
+        match writer.finish_owned().unwrap_err() {
+            RecordingError::OwnedCaptureStreamError { kind: got, .. } => assert_eq!(got, kind),
+            other => panic!("expected OwnedCaptureStreamError for {kind:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn owned_capture_stream_error_survives_poisoned_unrelated_lock_on_monitor_clone() {
+    // The error slot is lock-free: marking from a panicking thread's aftermath
+    // and from clones must still make the take uncommittable.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("poison.wav");
+    let mut metadata = CaptureBlockMetadata::legacy(0, 1, 1);
+    metadata.session_id = "poison".into();
+    let (sink, writer) = AudioRecordingWriter::create_owned(
+        &path,
+        48_000,
+        1,
+        8,
+        metadata.session_id.clone(),
+        &metadata,
+    )
+    .unwrap();
+    let monitor = sink.monitor();
+    let clone = monitor.clone();
+    let _ = std::thread::spawn(move || {
+        clone.mark_stream_error(AudioErrorKind::DeviceBusy);
+        panic!("simulated panic after marking");
+    })
+    .join();
+    assert!(matches!(
+        writer.finish_owned().unwrap_err(),
+        RecordingError::OwnedCaptureStreamError {
+            kind: AudioErrorKind::DeviceBusy,
+            ..
+        }
+    ));
 }
