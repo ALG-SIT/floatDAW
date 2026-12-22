@@ -208,6 +208,8 @@ def main():
         wait_for(lambda: any(line.startswith('error') for line in lines()) or digest() != old_digest,
                  'replacement', 300)
         assert not any(line.startswith('error') for line in lines()), lines()
+        # Running floatctl earlier would lock it while the Windows installer replaces it.
+        wait_for(lambda: f'started {args.new}' in lines(), 'the new version starts', 180)
         reopened = wait_for(tracks, 'the new version reopens the project', 180)
         assert reopened == ['Master', 'Saved', 'Unsaved'], reopened
         wait_for(lambda: f'{args.new} is current' in lines(), 'the new version checks for updates')

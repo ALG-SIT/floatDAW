@@ -65,10 +65,9 @@ fn installer_arguments(scope: &str, launch_args: &[std::ffi::OsString]) -> Strin
         })
         .collect();
     if let Some(args) = args.filter(|args| !args.is_empty()) {
-        line.push_str(" /ARGS");
-        for arg in args {
-            line.push_str(&format!(" \"{arg}\""));
-        }
+        // NSIS removes one pair of quotes around the whole value, so add a pair for it.
+        // Otherwise a path with spaces reaches the new version split.
+        line.push_str(&format!(" /ARGS \"\"{}\"\"", args.join("\" \"")));
     }
     line
 }
@@ -145,7 +144,11 @@ mod tests {
         assert_eq!(line(&[]), base);
         assert_eq!(
             line(&[r"C:\My Songs\a.floatproj"]),
-            format!(r#"{base} /ARGS "C:\My Songs\a.floatproj""#)
+            format!(r#"{base} /ARGS ""C:\My Songs\a.floatproj"""#)
+        );
+        assert_eq!(
+            line(&[r"C:\My Songs\a.floatproj", "--no-audio"]),
+            format!(r#"{base} /ARGS ""C:\My Songs\a.floatproj" "--no-audio"""#)
         );
         assert_eq!(line(&["C:/a.floatproj"]), base);
         assert_eq!(line(&["a\" /D=x"]), base);
