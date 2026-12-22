@@ -46,7 +46,7 @@ P="$HOME/example.floatproj"
 
 ## 書き出し
 
-`export_audio` と `render_preview` はファイルへレンダリングする。`export_audio` への応答はジョブの開始を意味し、完了と失敗はautomationストリームの `float://export-progress` 終端イベントで判別する。出力ファイルは完了イベントを待ってから検査する。書き出しの完了を待たずに終了すると、exit 0でもWAVが残らないことがある。
+`export_audio` はファイルへレンダリングし、`render_preview` はファイルを書き出さずメモリ上の `PreviewResult` JSON（PCM 音声配列 `audio` と解析値 `analysis`）を返す。`export_audio` は既定ではジョブの開始のみを返し、完了と失敗はautomationストリームの `float://export-progress` 終端イベントで判別する。引数に `"wait": true`（必要なら `"timeout_ms"` も指定）を渡すと完了イベントを待ってから応答する。`"timeout_ms"` を超過してタイムアウト応答になってもバックグラウンドの書き出しジョブは自動キャンセルされず継続するため、停止するには `cancel_export` を呼ぶ。出力ファイルは完了を待ってから検査する。書き出しの完了を待たずに終了すると、exit 0でもWAVが残らないことがある。
 
 ## 終了
 
@@ -76,6 +76,25 @@ bash scripts/release-linux.sh "$DEB" "$OUT"
 ```
 
 GitHub では `.github/workflows/release.yml` の `linux-portable` job が同じ手順を `v*` タグのpushか手動実行で行う。deb をビルドし、展開版とチェックサムを作り、受け入れ試験を通した成果物をworkflow artifactへ置く。`publish` 入力またはタグでのみ draft release へアップロードし、公開はこの自動化の範囲外で個別に判断する。
+
+### 音声・ミキサー検証（画面・音声機器不要）
+
+導入済みの展開版または `.deb`（`/usr/bin`）に対し、画面（`DISPLAY` / `WAYLAND_DISPLAY`）と音声機器なしで音声レンダリング・ミキサー・WAV 書き出しを検証するには、Python 標準ライブラリと導入済み `floatctl` のみを使う `scripts/verify_linux_audio.py` を実行する。`export_audio` の `"wait": true` を用いて、`fidelity=full` と `degraded=false`、反復一致（`render_preview` と 48 kHz WAV）、-6 dB ゲイン比、左右パン、ミュート、solo、Undo 復元（音声と `query_state` の状態・revision）、44.1 / 48 / 96 kHz WAV の実フレーム数・非有限値・peak/RMS を判定し、JSON 結果を出力する。`--output` には未使用のディレクトリパスを渡し（既存ディレクトリは拒否する）、`report.json` のみを書き出す。`--report` でレポートのパスを個別に指定でき、`--bits-per-sample`（16/24/32、既定 24）で WAV のビット深度を変える。プロジェクトや `automation.json` を含む作業領域は一時ディレクトリに隔離し、`TMPDIR` と `FLOAT_WORK_DIR` もその配下へ向けるため、`floatctl` のログなどが共有の `/tmp` に残らない。異常時・タイムアウト・中断時も `cancel_export`・`shutdown` と作業領域の後始末を行う（異常時は非 0 で終了）。`launch` がタイムアウトして `automation.json` ができる前に `float-desktop` が残った場合は、実行ユーザー自身の、この検証プロジェクトのパスを引数に持つ `float-desktop` だけを終了する（他のプロセスには触れない）。
+
+時間の指定は次のとおり。
+
+- `--timeout`（既定 120 秒）: `floatctl` の 1 コマンドあたりの上限。
+- `--export-timeout`（既定 180 秒）: 1 回の書き出しの完了待ちの上限。
+- `--total-timeout`（既定 600 秒）: 検証本体の上限で、後始末は含まない。後始末（`cancel_export` 最大 10 秒、`shutdown` 最大 20 秒、`automation.json` の削除待ち最大 20 秒、プロセス終了待ち最大 10 秒、強制終了の猶予最大 10 秒）が最悪で約 70 秒かかるため、全体では最大で約 670 秒になる。外側のタイムアウトはこれを見込んで設定する。
+- `--keep-artifacts`: 作業領域（プロジェクト、書き出した WAV、`TMPDIR`）を残し、`report.json` の `work_dir` にパスを記す。`automation.json`（token を含む）は常に削除する。
+
+失敗時は `report.json` の `error` に例外の種類とメッセージを入れる。
+
+```sh
+python3 scripts/verify_linux_audio.py --install-root "$EXTRACTED_OR_USR_BIN" --output "$REPORT_DIR"
+```
+
+既存の `golden_render_0082`（`cargo test -p float-engine --test engine_integration golden_render_0082::`）は、開発ツリー内の `float-engine` に対して参照 WAV とのサンプル単位の差分で内蔵 DSP やグラフ処理の回帰を検出する単体・統合回帰テストである。一方、`scripts/verify_linux_audio.py` は導入済みの Linux 配布物そのものを `floatctl` 経由で外側から駆動し、同梱バイナリとランタイム構成のもとでミキサー操作・Undo 復元・多サンプルレート WAV 書き出しの整合性と反復一致を確かめる配布物受け入れ検証を担う。
 
 ## `.floatproj` のダブルクリック（deb）
 
