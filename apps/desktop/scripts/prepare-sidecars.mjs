@@ -117,9 +117,15 @@ export function findMsvcRedistDir({
   throw new Error("Visual C++ redist DLLs not found; run from a Developer PowerShell or install the VS C++ build tools");
 }
 
+export function stagedRuntimeNames(platform) {
+  const names = ["float-plugin-host", "float-vst3-scanner"];
+  if (platform === "linux") names.push("float-headless");
+  return names;
+}
+
 export function generateSidecarBundleConfig(platform = process.platform) {
   const bundle = {
-    externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
+    externalBin: [...stagedRuntimeNames(platform), MP3_ENCODER_NAME].map((name) => `binaries/${name}`),
     resources: {
       "factory/": "factory/",
       "binaries/lame-source/": "third-party/lame/",
@@ -226,6 +232,7 @@ export async function prepareSidecars({
     "-p", "float-plugin-sandbox", "--bin", "float-plugin-host",
     "-p", "float-plugin", "--bin", "float-vst3-scanner",
     "-p", "float-desktop", "--bin", "floatctl",
+    ...(platform === "linux" ? ["-p", "float-runtime", "--bin", "float-headless"] : []),
     "-p", MP3_ENCODER_NAME, "--bin", MP3_ENCODER_NAME,
   ], { cwd: workspace, stdio: "inherit" });
 
@@ -242,7 +249,7 @@ export async function prepareSidecars({
 
   writeSidecarBundleConfig({ destinationDir: destination, platform });
 
-  for (const name of ["float-plugin-host", "float-vst3-scanner"]) {
+  for (const name of stagedRuntimeNames(platform)) {
     copyFileSync(join(source, `${name}${extension}`), join(destination, `${name}-${triple}${extension}`));
     stagedFiles.push(`${name}-${triple}${extension}`);
   }
