@@ -28,6 +28,7 @@ pub(crate) enum UpdateError {
     SignatureFailed,
     NotReady,
     ProjectBusy,
+    OtherInstances,
     SaveFailed,
     InstallFailed,
 }
@@ -226,6 +227,7 @@ async fn fetch(url: Url, limit: usize, timeout: Duration) -> Result<Vec<u8>, ()>
     let client = reqwest::Client::builder()
         .https_only(!cfg!(float_update_test_feed))
         .timeout(timeout)
+        .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.error("too many update redirects");
@@ -340,7 +342,7 @@ pub(crate) async fn download<R: Runtime>(
         let bytes = fetch(
             candidate.asset.url.clone(),
             PACKAGE_LIMIT,
-            Duration::from_secs(300),
+            Duration::from_secs(30 * 60),
         )
         .await
         .map_err(|_| UpdateError::DownloadFailed)?;
@@ -378,6 +380,11 @@ pub(crate) async fn apply<R: Runtime>(
     .map_err(|_| UpdateError::InstallFailed)?
 }
 
+fn install_alone(install: impl FnOnce() -> Result<(), UpdateError>) -> Result<(), UpdateError> {
+    let _only = instances::only_instance()?;
+    install()
+}
+
 /// Saves and freezes the open project, runs `install`, then requests `finish`.
 ///
 /// Everything that can be rejected without touching the installation belongs before this
@@ -403,7 +410,7 @@ fn install_and_exit<R: Runtime>(
             return Err(UpdateError::SaveFailed);
         }
         lease.seal().map_err(|_| UpdateError::ProjectBusy)?;
-        install()?;
+        install_alone(install)?;
         lease.keep_frozen_for_exit();
     } else {
         // The settings panel is also available before any project is open.
@@ -422,7 +429,7 @@ fn install_and_exit<R: Runtime>(
         ) {
             return Err(UpdateError::ProjectBusy);
         }
-        install()?;
+        install_alone(install)?;
         // Keep project selection closed until the process exits.
         startup.phase = crate::StartupPhase::Loading;
     }
@@ -435,6 +442,7 @@ fn install_and_exit<R: Runtime>(
 
 #[cfg(unix)]
 mod archive;
+pub(crate) mod instances;
 
 #[cfg(target_os = "linux")]
 #[path = "app_update/linux.rs"]

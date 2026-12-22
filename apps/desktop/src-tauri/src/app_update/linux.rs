@@ -1,4 +1,5 @@
 use super::{UpdateError, VerifiedPackage, archive};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -9,6 +10,16 @@ use tauri::Runtime;
 const PACKAGE: &str = "float-daw";
 const PKEXEC: &str = "/usr/bin/pkexec";
 const APT_GET: &str = "/usr/bin/apt-get";
+/// Runs as root. The verified package lies where this user's processes can change it, so
+/// root checks a private copy and installs that. apt, unlike dpkg, also installs new
+/// dependencies.
+const INSTALL_DEB: &str = r#"set -e
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+chmod 755 "$dir"
+cp "$1" "$dir/float-daw.deb"
+echo "$2  $dir/float-daw.deb" | sha256sum -c --status
+apt-get install -y "$dir/float-daw.deb""#;
 
 pub(super) enum Target {
     /// Installed by dpkg into `/usr`. Replacing it needs the system's authorization prompt.
@@ -77,6 +88,10 @@ fn installed_version() -> Option<String> {
     status.strip_prefix("installed ").map(str::to_owned)
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn stage_deb(
     package: &VerifiedPackage,
     version: &str,
@@ -131,17 +146,18 @@ pub(super) fn apply<R: Runtime>(
     match target {
         Target::Deb => {
             let (_staging, deb) = stage_deb(&package, version)?;
+            let digest = hex(&Sha256::digest(&package.0));
             super::install_and_exit(
                 app,
                 || {
-                    // apt, unlike dpkg, also installs dependencies added by the new version.
-                    let done = Command::new(PKEXEC)
-                        .args([APT_GET, "install", "-y"])
+                    // apt also fails for unrelated broken packages, so ask dpkg for the result.
+                    let _ = Command::new(PKEXEC)
+                        .args(["/bin/sh", "-c", INSTALL_DEB, "float-daw-update"])
                         .arg(&deb)
+                        .arg(&digest)
                         .stdin(Stdio::null())
-                        .status()
-                        .is_ok_and(|status| status.success());
-                    if done && installed_version().as_deref() == Some(version) {
+                        .status();
+                    if installed_version().as_deref() == Some(version) {
                         Ok(())
                     } else {
                         Err(UpdateError::InstallFailed)

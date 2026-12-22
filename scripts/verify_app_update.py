@@ -205,8 +205,28 @@ def main():
             print(f'ok: refused: {label}', flush=True)
 
         feed.offer(good, names[args.new], package)
+        # Another window has its own unsaved work, which this update could not save.
+        other = work / 'Other Song.floatproj'
+        shutil.copyfile(project, other)
+        subprocess.Popen(
+            [str(desktop), str(other), '--automation', '--automation-http-port', '0', '--no-audio'],
+            env={k: v for k, v in env.items() if k != 'FLOAT_UPDATE_TEST_LOG'},
+            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: control('--project', str(other), 'state'), 'second window')
         launch(test_key)
         control('--project', str(project), 'add-track', 'Unsaved')
+        wait_for(lambda: any(line.startswith('error') for line in lines()), 'second window refusal')
+        assert lines()[-1] == 'error OtherInstances', lines()
+        assert digest() == old_digest, 'another window: the installation changed'
+        assert control('--project', str(other), 'state'), 'the other window was closed'
+        control('--project', str(other), 'shutdown')
+        shutdown()
+        print('ok: refused: another window is open', flush=True)
+
+        launch(test_key)
+        control('--project', str(project), 'add-track', 'Unsaved')
+        saved = tracks()
+        assert saved[-1] == 'Unsaved', saved
         wait_for(lambda: any(line.startswith('error') or line == 'verified' for line in lines()), 'download')
         wait_for(lambda: any(line.startswith('error') for line in lines()) or digest() != old_digest,
                  'replacement', 300)
@@ -214,7 +234,7 @@ def main():
         # Running floatctl earlier would lock it while the Windows installer replaces it.
         wait_for(lambda: f'started {args.new}' in lines(), 'the new version starts', 180)
         reopened = wait_for(tracks, 'the new version reopens the project', 180)
-        assert reopened == ['Master', 'Saved', 'Unsaved'], reopened
+        assert reopened == saved, reopened
         wait_for(lambda: f'{args.new} is current' in lines(), 'the new version checks for updates')
         if portable:
             assert (binaries / 'my notes.txt').read_text('utf-8') == 'keep'

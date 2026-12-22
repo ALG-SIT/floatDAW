@@ -522,6 +522,8 @@ pub fn run() {
         }
     };
 
+    app_update::instances::register();
+
     if args.mcp_stdio {
         let proj_path = args.project.clone().expect("validated by LaunchArgs");
         let rt = tokio::runtime::Builder::new_multi_thread()

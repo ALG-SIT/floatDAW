@@ -80,6 +80,7 @@ function sign(dir, version, { notesFile, test }) {
     if (result.status !== 0) throw new Error(`Signing failed: ${name}`);
     signatures[target] = readFileSync(`${file}.sig`, "utf8").trim();
     if (!verifySignature(readFileSync(file), signatures[target], key, name)) {
+      rmSync(`${file}.sig`);
       throw new Error(`The signature of ${name} does not match the public key embedded in the app.`);
     }
     console.log(`signed ${name}`);

@@ -22,6 +22,7 @@ export const nl: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "De update kon niet worden gedownload. Probeer opnieuw.",
   "appUpdate.signatureFailed": "De handtekening of de ondertekende versie kon niet worden geverifieerd.",
   "appUpdate.projectBusy": "Voltooi de opname, export of projectwisseling en probeer opnieuw.",
+  "appUpdate.otherInstances": "Sluit alle andere vensters van Float DAW en probeer opnieuw.",
   "appUpdate.saveFailed": "Het project kon niet volledig worden opgeslagen. De app is niet bijgewerkt.",
   "appUpdate.installFailed": "De app kon niet worden vervangen. De installatie is niet gewijzigd.",
   "chatgptPlan.continue": "Doorgaan met ChatGPT",

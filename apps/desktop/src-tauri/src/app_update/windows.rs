@@ -1,6 +1,8 @@
 use super::{UpdateError, VerifiedPackage};
 use std::{
-    os::windows::process::CommandExt,
+    fs::File,
+    io::Read,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -9,6 +11,7 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_SHARE_READ: u32 = 1;
 
 pub(super) struct Target {
     /// Selects the same installation in our `installMode: both` installer.
@@ -74,7 +77,10 @@ fn installer_arguments(scope: &str, launch_args: &[std::ffi::OsString]) -> Strin
 
 /// One fixed location, so an installer that could not be deleted while it was running is
 /// replaced by the next update instead of accumulating.
-fn stage_installer(package: &VerifiedPackage) -> Result<PathBuf, UpdateError> {
+///
+/// The returned handle denies writing and deleting. The installer may run elevated, so the
+/// verified bytes must stay in place while the elevation prompt is open.
+fn stage_installer(package: &VerifiedPackage) -> Result<(PathBuf, File), UpdateError> {
     let dir = std::env::temp_dir().join("float-daw-update");
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|_| UpdateError::InstallFailed)?;
@@ -82,12 +88,23 @@ fn stage_installer(package: &VerifiedPackage) -> Result<PathBuf, UpdateError> {
     std::fs::create_dir(&dir).map_err(|_| UpdateError::InstallFailed)?;
     let setup = dir.join("float-daw-setup.exe");
     std::fs::write(&setup, &package.0).map_err(|_| UpdateError::InstallFailed)?;
-    Ok(setup)
+    let mut held = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&setup)
+        .map_err(|_| UpdateError::InstallFailed)?;
+    let mut staged = Vec::with_capacity(package.0.len());
+    held.read_to_end(&mut staged)
+        .map_err(|_| UpdateError::InstallFailed)?;
+    if staged != package.0 {
+        return Err(UpdateError::SignatureFailed);
+    }
+    Ok((setup, held))
 }
 
 /// Starts the installer through the shell, which shows the elevation prompt when needed.
 /// CreateProcess cannot do that, and declining the prompt is reported as a failure here.
-fn start_installer(setup: &Path, arguments: &str) -> Result<(), UpdateError> {
+fn start_installer(setup: &Path, arguments: &str, elevate: bool) -> Result<(), UpdateError> {
     let system = std::env::var_os("SystemRoot").ok_or(UpdateError::InstallFailed)?;
     Command::new(Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .args([
@@ -95,10 +112,12 @@ fn start_installer(setup: &Path, arguments: &str) -> Result<(), UpdateError> {
             "-NonInteractive",
             "-Command",
             "$ErrorActionPreference='Stop'; \
-             Start-Process -FilePath $env:FLOAT_SETUP -ArgumentList $env:FLOAT_SETUP_ARGS",
+             $verb = @{}; if ($env:FLOAT_SETUP_ELEVATE -eq '1') { $verb.Verb = 'RunAs' }; \
+             Start-Process -FilePath $env:FLOAT_SETUP -ArgumentList $env:FLOAT_SETUP_ARGS @verb",
         ])
         .env("FLOAT_SETUP", setup)
         .env("FLOAT_SETUP_ARGS", arguments)
+        .env("FLOAT_SETUP_ELEVATE", if elevate { "1" } else { "0" })
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -116,12 +135,18 @@ pub(super) fn apply<R: Runtime>(
     _version: &str,
 ) -> Result<(), UpdateError> {
     // The signed asset name already binds these bytes to the offered version.
-    let setup = stage_installer(&package)?;
+    let (setup, held) = stage_installer(&package)?;
     let launch_args = app.env().args_os;
     let arguments = installer_arguments(target.scope, launch_args.get(1..).unwrap_or_default());
     super::install_and_exit(
         app,
-        || start_installer(&setup, &arguments),
+        || {
+            // The installer only asks administrators for elevation by itself.
+            start_installer(&setup, &arguments, target.scope == "/AllUsers")?;
+            // Keep the file unchanged until this process has exited.
+            std::mem::forget(held);
+            Ok(())
+        },
         // The installer waits for this process (windows/installer-hooks.nsh), replaces the
         // files and starts the new version.
         |app| app.exit(0),
