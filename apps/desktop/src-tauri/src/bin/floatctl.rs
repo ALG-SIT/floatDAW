@@ -24,7 +24,7 @@ USAGE
   floatctl guide
       Print the bundled headless production guide; no project or source checkout needed.
   floatctl launch --project P [--new-project] [--no-audio] [--http-port N] [--wait]
-      Start `float-desktop --headless` for project P. Prints the discovery JSON line and
+      Start a headless runtime for project P. Prints the discovery JSON line and
       detaches (use --wait to stay attached until the runtime exits).
 
   floatctl <target> <method> [json-params]
@@ -51,13 +51,13 @@ TARGET (one of)
   --socket PATH --token T
 
 RUNTIME
-  `launch` starts a `float-desktop --headless` runtime next to this floatctl
-  when it can find one, else falls back to PATH. Search order:
+  In each directory try `float-headless` before `float-desktop`. Search order:
     1. $FLOAT_DESKTOP_BIN (explicit installed-runtime override)
     2. next to this floatctl executable
     3. the enclosing .app bundle's Contents/MacOS (if copied within the bundle)
     4. platform install directories (Windows Program Files / LocalAppData)
-    5. PATH (`float-desktop`)
+    5. PATH (`float-headless`, then `float-desktop` only on spawn NotFound)
+  A started runtime is never replaced on failure.
 
 Exit codes: 0 ok, 1 RPC/transport error, 2 usage error.";
 
@@ -344,10 +344,10 @@ const RUNTIME_BIN_ENV: &str = "FLOAT_DESKTOP_BIN";
 /// `scripts/test_windows_subsystem.ps1` both name the main binary
 /// `float-desktop.exe` (cargo bin name, not the product display name).
 #[cfg(windows)]
-const RUNTIME_EXE_NAMES: &[&str] = &["float-desktop.exe"];
+const RUNTIME_EXE_NAMES: &[&str] = &["float-headless.exe", "float-desktop.exe"];
 /// Runtime executable names probed in each candidate directory, in order.
 #[cfg(not(windows))]
-const RUNTIME_EXE_NAMES: &[&str] = &["float-desktop"];
+const RUNTIME_EXE_NAMES: &[&str] = &["float-headless", "float-desktop"];
 
 /// Inputs for [`resolve_runtime_exe`], kept borrow-based so tests can point
 /// the search at fixture directories.
@@ -360,17 +360,15 @@ struct RuntimeSearch<'a> {
     extra_dirs: &'a [PathBuf],
     /// Executable file names probed per directory, in order.
     exe_names: &'a [&'a str],
-    /// PATH fallback when nothing on disk matches.
-    path_fallback: &'a str,
 }
 
-/// Resolves the `float-desktop --headless` runtime `launch` should start.
+/// Resolves the installed runtime `launch` should start.
 ///
 /// Prefers an existing file so an installed floatctl finds its installed
 /// runtime; when nothing matches, preserves the PATH fallback.
-fn resolve_runtime_exe(search: &RuntimeSearch) -> PathBuf {
+fn resolve_runtime_exe(search: &RuntimeSearch) -> Option<PathBuf> {
     if let Some(path) = search.env_override {
-        return path.to_path_buf();
+        return Some(path.to_path_buf());
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(exe) = search.current_exe_file
@@ -410,10 +408,23 @@ fn resolve_runtime_exe(search: &RuntimeSearch) -> PathBuf {
             candidates.push(dir.join(name));
         }
     }
-    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
-        return found;
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+// Only spawn errors are eligible: the child owns all subsequent failures.
+fn spawn_runtime<T>(
+    installed: Option<&Path>,
+    mut spawn: impl FnMut(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    if let Some(exe) = installed {
+        return spawn(exe);
     }
-    PathBuf::from(search.path_fallback)
+    match spawn(Path::new("float-headless")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            spawn(Path::new("float-desktop"))
+        }
+        result => result,
+    }
 }
 
 /// Tauri NSIS conventional install locations, including MultiUser's per-user
@@ -433,7 +444,7 @@ fn windows_install_dirs() -> Vec<PathBuf> {
 
 /// Builds the production search: explicit override, this executable's
 /// directory, platform install directories, then the PATH fallback.
-fn launch_runtime_exe() -> PathBuf {
+fn launch_runtime_exe() -> Option<PathBuf> {
     let current_exe = std::env::current_exe().ok();
     let env_override = std::env::var_os(RUNTIME_BIN_ENV).map(PathBuf::from);
     #[cfg(windows)]
@@ -445,64 +456,75 @@ fn launch_runtime_exe() -> PathBuf {
         current_exe_file: current_exe.as_deref(),
         extra_dirs: &extra_dirs,
         exe_names: RUNTIME_EXE_NAMES,
-        path_fallback: "float-desktop",
     })
 }
 
 fn launch(args: &[String]) {
     let wait = args.iter().any(|arg| arg == "--wait");
-    let exe = launch_runtime_exe();
-    let mut command = Command::new(exe);
-    command.arg("--headless");
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--wait" => {}
-            "--http-port" => {
-                let port = iter.next().unwrap_or_else(|| usage());
-                command.arg("--automation-http-port").arg(port);
-            }
-            other => {
-                command.arg(other);
-            }
-        }
-    }
-    command.stdin(Stdio::null()).stdout(Stdio::piped());
-    if wait {
-        command.stderr(Stdio::inherit());
-    } else {
-        // A detached runtime must not keep the caller's stderr open: a caller
-        // capturing floatctl's output (`subprocess.run(capture_output=True)`,
-        // `$(...)`, a pipe) would otherwise wait for EOF until the runtime exits.
-        let log = std::env::temp_dir().join(format!(
-            "floatctl-runtime-{}.log",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis())
-                .unwrap_or_default()
-        ));
-        match std::fs::File::create(&log) {
-            Ok(file) => {
-                eprintln!("floatctl: runtime stderr -> {}", log.display());
-                command.stderr(file);
-            }
-            Err(_) => {
-                command.stderr(Stdio::null());
+    let mut stderr_log = None;
+    let mut child = spawn_runtime(launch_runtime_exe().as_deref(), |exe| {
+        let mut command = Command::new(exe);
+        command.arg("--headless");
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--wait" => {}
+                "--http-port" => {
+                    let port = iter.next().unwrap_or_else(|| usage());
+                    command.arg("--automation-http-port").arg(port);
+                }
+                other => {
+                    command.arg(other);
+                }
             }
         }
-        #[cfg(windows)]
-        stop_inheriting_console_handles();
-    }
-    let mut child = command
-        .spawn()
-        .unwrap_or_else(|error| fail(format!("launch: {error}")));
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        if wait {
+            command.stderr(Stdio::inherit());
+        } else {
+            // A detached runtime must not keep the caller's stderr open: a caller
+            // capturing floatctl's output (`subprocess.run(capture_output=True)`,
+            // `$(...)`, a pipe) would otherwise wait for EOF until the runtime exits.
+            let log = std::env::temp_dir().join(format!(
+                "floatctl-runtime-{}.log",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis())
+                    .unwrap_or_default()
+            ));
+            match std::fs::File::create(&log) {
+                Ok(file) => {
+                    eprintln!("floatctl: runtime stderr -> {}", log.display());
+                    stderr_log = Some(log);
+                    command.stderr(file);
+                }
+                Err(_) => {
+                    command.stderr(Stdio::null());
+                }
+            }
+            #[cfg(windows)]
+            stop_inheriting_console_handles();
+        }
+        command.spawn()
+    })
+    .unwrap_or_else(|error| fail(format!("launch: {error}")));
     let stdout = child.stdout.take().expect("piped stdout");
     let mut line = String::new();
     let read = BufReader::new(stdout)
         .read_line(&mut line)
         .unwrap_or_else(|error| fail(format!("launch read: {error}")));
     if read == 0 {
-        let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
+        let status = child
+            .wait()
+            .unwrap_or_else(|error| fail(format!("launch wait: {error}")));
+        if !status.success() {
+            if let Some(log) = stderr_log
+                && let Ok(mut file) = std::fs::File::open(log)
+            {
+                let _ = std::io::copy(&mut file, &mut std::io::stderr());
+            }
+            std::process::exit(status.code().unwrap_or(1));
+        }
         fail(format!(
             "runtime exited before publishing discovery ({status})"
         ));
@@ -888,7 +910,6 @@ mod resolve_runtime_tests {
             current_exe_file,
             extra_dirs,
             exe_names: RUNTIME_EXE_NAMES,
-            path_fallback: "float-desktop",
         }
     }
 
@@ -1064,12 +1085,44 @@ mod resolve_runtime_tests {
             current_exe_file: None,
             extra_dirs: &[],
             exe_names: RUNTIME_EXE_NAMES,
-            path_fallback: "float-desktop",
         };
         assert_eq!(
-            resolve_runtime_exe(&search),
+            resolve_runtime_exe(&search).unwrap(),
             PathBuf::from("/installed/Float DAW/float-desktop")
         );
+    }
+
+    #[test]
+    fn sibling_pair_prefers_headless_unless_overridden() {
+        let root = fixture_root("floatctl_pair");
+        let exe = root.join("floatctl");
+        let headless = root.join(format!("float-headless{}", std::env::consts::EXE_SUFFIX));
+        let desktop = root.join(format!("float-desktop{}", std::env::consts::EXE_SUFFIX));
+        touch(&desktop);
+        let mut dirs = search(Some(&exe), &[]);
+        assert_eq!(resolve_runtime_exe(&dirs).unwrap(), desktop);
+        touch(&headless);
+        assert_eq!(resolve_runtime_exe(&dirs).unwrap(), headless);
+        for path in [&desktop, &headless] {
+            dirs.env_override = Some(path);
+            assert_eq!(resolve_runtime_exe(&dirs).unwrap(), *path);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sibling_desktop_beats_other_headless() {
+        let root = fixture_root("floatctl_versions");
+        let exe = root.join("floatctl");
+        let desktop = root.join(format!("float-desktop{}", std::env::consts::EXE_SUFFIX));
+        let other = root.join("other");
+        touch(&desktop);
+        touch(&other.join(format!("float-headless{}", std::env::consts::EXE_SUFFIX)));
+        assert_eq!(
+            resolve_runtime_exe(&search(Some(&exe), &[other])).unwrap(),
+            desktop
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1083,7 +1136,10 @@ mod resolve_runtime_tests {
         touch(&exe);
         let runtime = root.join(RUNTIME_EXE_NAMES[0]);
         touch(&runtime);
-        assert_eq!(resolve_runtime_exe(&search(Some(&exe), &[])), runtime);
+        assert_eq!(
+            resolve_runtime_exe(&search(Some(&exe), &[])).unwrap(),
+            runtime
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1100,7 +1156,10 @@ mod resolve_runtime_tests {
         touch(&exe);
         let runtime = macos.join(RUNTIME_EXE_NAMES[0]);
         touch(&runtime);
-        assert_eq!(resolve_runtime_exe(&search(Some(&exe), &[])), runtime);
+        assert_eq!(
+            resolve_runtime_exe(&search(Some(&exe), &[])).unwrap(),
+            runtime
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1113,10 +1172,47 @@ mod resolve_runtime_tests {
         let elsewhere = root.join("bin").join("floatctl");
         touch(&elsewhere);
         assert_eq!(
-            resolve_runtime_exe(&search(Some(&elsewhere), &[install])),
+            resolve_runtime_exe(&search(Some(&elsewhere), &[install])).unwrap(),
             runtime
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_retries_only_spawn_not_found() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        for (installed, error, expected) in [
+            (None, NotFound, vec!["float-headless", "float-desktop"]),
+            (None, PermissionDenied, vec!["float-headless"]),
+            (
+                Some(Path::new("float-headless")),
+                NotFound,
+                vec!["float-headless"],
+            ),
+        ] {
+            let mut attempts = Vec::new();
+            let result = spawn_runtime(installed, |exe| {
+                attempts.push(exe.to_owned());
+                Err::<(), _>(error.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), error);
+            assert_eq!(
+                attempts,
+                expected.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn started_child_failure_is_not_retried() {
+        let mut attempts = Vec::new();
+        let exit = spawn_runtime(None, |exe| {
+            attempts.push(exe.to_owned());
+            Ok(23)
+        })
+        .unwrap();
+        assert_eq!(exit, 23);
+        assert_eq!(attempts, [PathBuf::from("float-headless")]);
     }
 
     #[test]
@@ -1124,15 +1220,9 @@ mod resolve_runtime_tests {
         let root = fixture_root("floatctl_fallback");
         let exe = root.join("floatctl");
         // A CLI copied outside the app can still find a runtime on PATH.
-        assert_eq!(
-            resolve_runtime_exe(&search(Some(&exe), &[])),
-            PathBuf::from("float-desktop")
-        );
+        assert_eq!(resolve_runtime_exe(&search(Some(&exe), &[])), None);
         // With no current exe at all: PATH fallback.
-        assert_eq!(
-            resolve_runtime_exe(&search(None, &[])),
-            PathBuf::from("float-desktop")
-        );
+        assert_eq!(resolve_runtime_exe(&search(None, &[])), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
