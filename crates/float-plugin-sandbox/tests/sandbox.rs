@@ -15,6 +15,8 @@ fn host_binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_float-plugin-host"))
 }
 
+/// Precondition: runs without `CAP_IPC_LOCK` (not as root), otherwise the zero
+/// limit is not enforced and the mapping stays locked.
 #[cfg(target_os = "linux")]
 #[test]
 fn denied_memlock_keeps_child_available() {
@@ -34,6 +36,15 @@ fn denied_memlock_keeps_child_available() {
     assert!(chain.is_cross_process());
     assert_eq!(chain.poll_health(), PluginHealth::Available);
     assert!(!chain.transport_locked());
+}
+
+/// Precondition: `/dev/shm` and `TMPDIR` are both on filesystems smaller than one
+/// transport, e.g. `docker run --shm-size=1m --tmpfs /small:size=1m -e TMPDIR=/small`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs /dev/shm and TMPDIR on filesystems smaller than one transport"]
+fn full_transport_dirs_fail_spawn_instead_of_sigbus() {
+    assert!(SandboxGainChain::spawn(host_binary(), 0).is_err());
 }
 
 #[test]

@@ -13970,7 +13970,6 @@ fn create_transport_file(anonymous: bool) -> std::io::Result<(PathBuf, File)> {
     let path = unique_transport_path();
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
 
         let shm = Path::new("/dev/shm").join(path.file_name().unwrap());
@@ -13981,10 +13980,7 @@ fn create_transport_file(anonymous: bool) -> std::io::Result<(PathBuf, File)> {
             .mode(0o600)
             .open(&shm)
         {
-            // A sparse tmpfs file can SIGBUS on first touch. Reserve before mapping.
-            // SAFETY: file owns a live writable fd; the range is the complete transport.
-            if unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, MAPPED_LEN as libc::off_t) } == 0
-            {
+            if reserve_transport_file(&file).is_ok() {
                 return Ok((shm, file));
             }
             let _ = std::fs::remove_file(shm);
@@ -13997,8 +13993,27 @@ fn create_transport_file(anonymous: bool) -> std::io::Result<(PathBuf, File)> {
         .create(anonymous)
         .truncate(anonymous)
         .open(&path)?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = reserve_transport_file(&file) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    #[cfg(not(target_os = "linux"))]
     file.set_len(MAPPED_LEN as u64)?;
     Ok((path, file))
+}
+
+/// Allocates every transport page so a full filesystem fails here, not as a
+/// SIGBUS when the mapping is first touched.
+#[cfg(target_os = "linux")]
+fn reserve_transport_file(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: file owns a live writable fd; the range is the complete transport.
+    match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, MAPPED_LEN as libc::off_t) } {
+        0 => Ok(()),
+        code => Err(std::io::Error::from_raw_os_error(code)),
+    }
 }
 
 #[cfg(target_os = "linux")]
