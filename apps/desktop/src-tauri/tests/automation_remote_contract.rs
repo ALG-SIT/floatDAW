@@ -41,7 +41,7 @@ fn headless_rpc_with_config(
             project_dir: project,
             config_dir: config_dir.clone(),
             mirror_sink: None,
-            app_handle: None,
+            editor_windows: None,
         },
     )
     .unwrap();

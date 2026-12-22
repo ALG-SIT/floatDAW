@@ -50,6 +50,140 @@ fn headless_rpc_with_config(
     with_server(|facade, server, config| test(facade, &server.context(), config));
 }
 
+#[test]
+fn plugin_editor_windows_require_shell_before_parsing_params() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+
+    headless_rpc(|_, ctx| {
+        for method in ["open_plugin_editor", "close_plugin_editor"] {
+            let error = dispatch(ctx, method, &json!({})).unwrap_err();
+            assert_eq!(
+                error.message, "plugin editor windows require the desktop shell",
+                "{method}"
+            );
+        }
+    });
+}
+
+#[derive(Default)]
+struct RecordingEditorWindows {
+    calls: std::sync::Mutex<Vec<(&'static str, float_core::InstanceId)>>,
+    fail: bool,
+}
+
+impl float_desktop::automation::EditorWindows for RecordingEditorWindows {
+    fn open(
+        &self,
+        _facade: &float_desktop::DesktopFacade,
+        instance: float_core::InstanceId,
+    ) -> Result<serde_json::Value, String> {
+        self.calls.lock().unwrap().push(("open", instance));
+        if self.fail {
+            Err("editor open failed".into())
+        } else {
+            Ok(editor_open_response())
+        }
+    }
+
+    fn close(&self, instance: float_core::InstanceId) -> Result<(), String> {
+        self.calls.lock().unwrap().push(("close", instance));
+        if self.fail {
+            Err("editor close failed".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn editor_open_response() -> serde_json::Value {
+    serde_json::json!({"kind": "recording", "window_label": null, "extra": [1, "kept"]})
+}
+
+#[test]
+fn plugin_editor_windows_dispatch_preserves_ids_and_results() {
+    use float_desktop::automation::dispatch;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    let windows = Arc::new(RecordingEditorWindows::default());
+    let open_id = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    let close_id = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    with_server_and_editor_windows(Some(0), Some(windows.clone()), |_, server, _| {
+        let ctx = server.context();
+        let opened = dispatch(&ctx, "open_plugin_editor", &json!({"instance_id": open_id}));
+        assert_eq!(opened.unwrap(), editor_open_response());
+        let closed = dispatch(
+            &ctx,
+            "close_plugin_editor",
+            &json!({"instance_id": close_id}),
+        );
+        assert_eq!(closed.unwrap(), Value::Null);
+    });
+    assert_eq!(
+        *windows.calls.lock().unwrap(),
+        [("open", open_id), ("close", close_id)]
+    );
+}
+
+#[test]
+fn plugin_editor_windows_dispatch_preserves_errors() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let windows = Arc::new(RecordingEditorWindows {
+        fail: true,
+        ..Default::default()
+    });
+    let instance = float_core::InstanceId::from_uuid(uuid::Uuid::new_v4());
+    with_server_and_editor_windows(Some(0), Some(windows.clone()), |_, server, _| {
+        let ctx = server.context();
+        let params = json!({"instance_id": instance});
+        let open = dispatch(&ctx, "open_plugin_editor", &params).unwrap_err();
+        let close = dispatch(&ctx, "close_plugin_editor", &params).unwrap_err();
+        assert_eq!(open.message, "editor open failed");
+        assert_eq!(close.message, "editor close failed");
+    });
+    assert_eq!(
+        *windows.calls.lock().unwrap(),
+        [("open", instance), ("close", instance)]
+    );
+}
+
+#[test]
+fn plugin_editor_windows_dispatch_does_not_call_windows_without_id() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let windows = Arc::new(RecordingEditorWindows::default());
+    with_server_and_editor_windows(Some(0), Some(windows.clone()), |_, server, _| {
+        let ctx = server.context();
+        for method in ["open_plugin_editor", "close_plugin_editor"] {
+            let error = dispatch(&ctx, method, &json!({})).unwrap_err();
+            assert_eq!(error.message, "missing param \"instance_id\"", "{method}");
+        }
+    });
+    assert!(windows.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn automation_does_not_reference_desktop_windows_directly() {
+    let source = include_str!("../src/automation.rs");
+    let references: Vec<_> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("tauri::") || line.contains("crate::plugin_editors::"))
+        .map(|(index, line)| format!("{}: {}", index + 1, line.trim()))
+        .collect();
+    assert!(
+        references.is_empty(),
+        "automation.rs directly references the desktop shell:\n{}",
+        references.join("\n")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn http_fallback_floatctl_invokes_with_empty_socket_path() {
@@ -163,6 +297,18 @@ fn with_server_on(
         &std::path::Path,
     ),
 ) {
+    with_server_and_editor_windows(http_port, None, test);
+}
+
+fn with_server_and_editor_windows(
+    http_port: Option<u16>,
+    editor_windows: Option<std::sync::Arc<dyn float_desktop::automation::EditorWindows>>,
+    test: impl FnOnce(
+        &float_desktop::DesktopFacade,
+        &float_desktop::automation::AutomationServer,
+        &std::path::Path,
+    ),
+) {
     use float_desktop::automation::{AutomationConfig, AutomationServer};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     let directory = tempfile::tempdir().unwrap();
@@ -191,7 +337,7 @@ fn with_server_on(
             project_dir: project,
             config_dir: config_dir.clone(),
             mirror_sink: None,
-            app_handle: None,
+            editor_windows,
         },
     )
     .unwrap();
@@ -309,7 +455,7 @@ fn headless_single_file_rpc_with_master(
             project_dir: booted.facade.project_dir().to_path_buf(),
             config_dir: directory.path().join("config"),
             mirror_sink: None,
-            app_handle: None,
+            editor_windows: None,
         },
     )
     .unwrap();

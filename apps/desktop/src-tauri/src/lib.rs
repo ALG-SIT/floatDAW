@@ -2588,7 +2588,7 @@ fn initialize_selected_runtime(
                 options.config_dir.clone(),
             )
             .with_mirror_sink(Arc::new(app.clone()))
-            .with_app_handle(app.clone()),
+            .with_editor_windows(Arc::new(plugin_editors::DesktopEditorWindows(app.clone()))),
         ) {
             Ok(server) => server,
             Err(error) => {
