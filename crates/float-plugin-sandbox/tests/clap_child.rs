@@ -63,6 +63,213 @@ mod active {
         assert_eq!(l, r);
         (b, l)
     }
+    fn set(c: &SandboxGainChain, v: f64) {
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            parameter_id: 7,
+            value: v,
+            sample_offset: 0
+        }));
+        block(c, 64, &[1.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        assert_eq!(c.read_parameter(7).unwrap(), v);
+    }
+    #[test]
+    fn state_roundtrip() {
+        let c = start("test.gain");
+        set(&c, -20.);
+        let data = c.save_state().unwrap();
+        assert_eq!(
+            data,
+            c.save_state_for_edit(Instant::now() + Duration::from_secs(3))
+                .unwrap()
+        );
+        set(&c, 6.);
+        for child in [&c, &start("test.gain")] {
+            child.load_state(&data).unwrap();
+            let batch = child.drain_editor_events(2);
+            assert_eq!(batch.events.len(), 1);
+            assert_eq!(batch.events[0].kind, SandboxEditorEventKind::ExternalState);
+            assert_eq!(child.read_parameter(7).unwrap(), -20.);
+            block(child, 64, &[1.; 64]);
+            let (b, x) = block(child, 64, &[1.; 64]);
+            assert!(b.ready && x.iter().all(|y| (*y - 0.1).abs() < 1e-6));
+            assert!(
+                child
+                    .load_state(&[255])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("rejected")
+            );
+            assert_eq!(child.poll_health(), PluginHealth::Available);
+        }
+        let basic = start("test.basic");
+        for err in [
+            basic.save_state().unwrap_err(),
+            basic.load_state(&data).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("state unavailable"));
+        }
+    }
+    #[test]
+    fn state_parks_worker() {
+        let c = start("test.park");
+        block(&c, 64, &[1.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        for save in [true, false] {
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                let op = scope.spawn(|| {
+                    if save {
+                        assert_eq!(c.save_state().unwrap(), [37])
+                    } else {
+                        c.load_state(&[37]).unwrap()
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                submit(&c);
+                let now = Instant::now();
+                while !op.is_finished() {
+                    assert_eq!(c.poll_health(), PluginHealth::Available);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(now.elapsed() > SANDBOX_HEARTBEAT_DEADLINE);
+                op.join().unwrap();
+                eprintln!("save={save} duration={:?}", started.elapsed());
+            });
+            let (b, x) = block(&c, 64, &[1.; 64]);
+            assert!(b.ready);
+            // The one packet queued during the pause and the next packet
+            // both arrive intact: no missing samples at this bounded load.
+            assert_eq!(x, [1.; 64]);
+            let (b, x) = block(&c, 64, &[1.; 64]);
+            assert!(b.ready);
+            assert_eq!(x, [1.; 64]);
+        }
+    }
+    #[test]
+    fn reset_clock_and_tail() {
+        for id in ["test.clock", "test.delay"] {
+            let c = start(id);
+            block(&c, 16, &[1.; 64]);
+            let (_, x) = block(&c, 16, &[1.; 64]);
+            assert_eq!(x[0], 0.);
+            c.reset_for_offline_render().unwrap();
+            block(&c, 64, &[0.; 64]);
+            let (b, x) = block(&c, 64, &[0.; 64]);
+            assert!(b.ready);
+            assert_eq!(x, [0.; 64]);
+            if id == "test.clock" {
+                assert_eq!(block(&c, 64, &[0.; 64]).1, [64.; 64]);
+            }
+        }
+    }
+    #[test]
+    fn restart_delay() {
+        let c = start("test.delay");
+        let pid = c.editor_process().unwrap().0;
+        block(&c, 64, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        c.load_state(&[13]).unwrap();
+        assert_eq!(c.raw_latency_samples(), 13);
+        assert_eq!(c.dynamic_latency_samples(), 77);
+        let mut impulse = [0.; 64];
+        impulse[0] = 1.;
+        block(&c, 64, &impulse);
+        let (b, x) = block(&c, 64, &[0.; 64]);
+        assert!(b.ready);
+        assert_eq!(
+            x.iter()
+                .enumerate()
+                .filter(|(_, v)| **v != 0.)
+                .collect::<Vec<_>>(),
+            [(13, &1.)]
+        );
+        assert_eq!(pid, c.editor_process().unwrap().0);
+        assert_eq!(c.save_state().unwrap(), [13]);
+    }
+    #[test]
+    fn restart_before_ready() {
+        let c = start("test.initial");
+        assert_eq!(c.raw_latency_samples(), 13);
+        block(&c, 64, &[0.; 64]);
+        let (b, x) = block(&c, 64, &[0.; 64]);
+        assert!(b.ready);
+        assert_eq!(x, [21.; 64]);
+    }
+    #[test]
+    fn restart_from_audio() {
+        let c = start("test.restart");
+        let pid = c.editor_process().unwrap().0;
+        submit(&c);
+        let now = Instant::now();
+        while c.raw_latency_samples() != 13 {
+            assert!(now.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        block(&c, 64, &[0.; 64]);
+        let (b, x) = block(&c, 64, &[0.; 64]);
+        assert!(b.ready);
+        assert_eq!(x, [21.; 64]);
+        assert_eq!(pid, c.editor_process().unwrap().0);
+        let bad = start("test.badports");
+        submit(&bad);
+        await_health(&bad, PluginHealth::Crashed);
+    }
+    #[test]
+    fn offline_mode() {
+        let spawn = |id: &str| {
+            SandboxGainChain::spawn_clap(
+                HOST,
+                support::fixture(),
+                id,
+                SandboxPrepareOptions {
+                    offline_rendering: true,
+                    startup_timeout: if id == "test.renderhang" {
+                        Duration::from_millis(500)
+                    } else {
+                        options().startup_timeout
+                    },
+                    ..options()
+                },
+            )
+        };
+        assert_eq!(
+            spawn("test.basic").unwrap().offline_rendering_enabled(),
+            Some(false)
+        );
+        let c = spawn("test.slow").unwrap();
+        assert_eq!(c.offline_rendering_enabled(), Some(true));
+        block(&c, 64, &[1.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        c.reset_for_offline_render().unwrap();
+        for i in 0..6 {
+            let (b, x) = block(&c, 64, &[i as f32; 64]);
+            if i > 0 {
+                assert!(b.ready);
+                assert_eq!(x, [i as f32; 64]);
+            }
+        }
+        assert!(
+            spawn("test.renderabort")
+                .err()
+                .unwrap()
+                .is_child_startup_exit()
+        );
+        assert!(
+            spawn("test.renderhang")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("timed out")
+        );
+        assert!(
+            spawn("test.reject")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("offline mode rejected")
+        );
+    }
     fn note(c: &SandboxGainChain, time: u32, on: bool) {
         assert!(c.push_midi_event(SandboxMidiEvent {
             sample_offset: time,
@@ -114,6 +321,12 @@ mod active {
         assert!(b.ready, "{:?}", c.poll_health());
         assert_eq!(&x[..5], &[1.; 5]);
         assert!(x[5..31].iter().all(|v| (v - 0.1).abs() < 1e-6));
+        assert_eq!(c.read_parameter(9).unwrap(), -20.);
+        assert_eq!(c.read_parameter(8).unwrap(), 1.);
+        assert!(matches!(
+            c.read_parameter(42),
+            Err(SandboxError::UnknownParameter(_))
+        ));
         assert_eq!(c.poll_health(), PluginHealth::Available);
     }
     #[test]
@@ -170,7 +383,7 @@ mod active {
         }
     }
     fn submit(c: &SandboxGainChain) {
-        let x = [0.; 64];
+        let x = [1.; 64];
         let mut l = [0.; 64];
         let mut r = [0.; 64];
         let now = Instant::now();
@@ -190,7 +403,8 @@ mod active {
             }],
         );
         flush_audio_wakes();
-        assert!(now.elapsed() < SANDBOX_HEARTBEAT_DEADLINE);
+        // 15 blocks at 48 kHz/64, far below the 500 ms watchdog.
+        assert!(now.elapsed() < Duration::from_millis(20));
     }
     fn await_health(c: &SandboxGainChain, status: PluginHealth) {
         let now = Instant::now();
@@ -201,6 +415,23 @@ mod active {
     }
     #[test]
     fn crash_is_isolated() {
+        // Capture the fixture's abort marker in an isolated harness, without
+        // redirecting stderr of unrelated tests running in parallel.
+        if std::env::var_os("FLOAT_TEST_CLAP_ABORT").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "active::crash_is_isolated", "--nocapture"])
+                .env("FLOAT_TEST_CLAP_ABORT", "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success()
+                    && log.contains("fixture: abort in process")
+                    && !log.contains("process failed"),
+                "{log}"
+            );
+            return;
+        }
         let good = start("test.gain");
         let pid = good.editor_process().unwrap().0;
         block(&good, 64, &[0.25; 64]);

@@ -5395,7 +5395,16 @@ impl SandboxGainChain {
         // reader. Bypassing a live child here would suppress new audio until
         // the next Service health poll, turning a short miss into a long gap.
         // Only process/heartbeat failures control the persistent bypass state.
-        let health = if stale > SANDBOX_HEARTBEAT_DEADLINE {
+        // A parked CLAP worker cannot advance its heartbeat. Keep the hard
+        // hang deadline above, even when vendor state I/O never returns.
+        let parked = self.clap_child
+            && self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0;
+        let health = if !parked && stale > SANDBOX_HEARTBEAT_DEADLINE {
             PluginHealth::BypassedUnhealthy
         } else {
             PluginHealth::Available
