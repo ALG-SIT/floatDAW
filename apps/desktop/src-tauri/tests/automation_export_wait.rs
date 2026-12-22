@@ -48,7 +48,7 @@ fn headless_rpc(
             project_dir: project,
             config_dir,
             mirror_sink: None,
-            app_handle: None,
+            editor_windows: None,
         },
     )
     .unwrap();

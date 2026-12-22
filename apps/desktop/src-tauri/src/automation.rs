@@ -74,6 +74,15 @@ pub struct AutomationDiscovery {
     pub project_dir: PathBuf,
 }
 
+/// Window operations the desktop shell can provide to Automation RPC.
+pub trait EditorWindows: Send + Sync {
+    /// Opens the editor and returns the JSON response for the RPC client.
+    fn open(&self, facade: &DesktopFacade, instance: InstanceId) -> Result<Value, String>;
+
+    /// Closes the editor for this instance.
+    fn close(&self, instance: InstanceId) -> Result<(), String>;
+}
+
 /// Server configuration derived from launch flags.
 #[derive(Clone)]
 pub struct AutomationConfig {
@@ -87,8 +96,8 @@ pub struct AutomationConfig {
     pub config_dir: PathBuf,
     /// Shell sink (e.g. the webview) that RPC-initiated progress events are mirrored to.
     pub mirror_sink: Option<Arc<dyn DynEventSink>>,
-    /// Desktop shell handle used by GUI automation for native and detached editor windows.
-    pub app_handle: Option<tauri::AppHandle>,
+    /// Native and detached editor window operations, absent in headless mode.
+    pub editor_windows: Option<Arc<dyn EditorWindows>>,
 }
 
 impl AutomationConfig {
@@ -98,9 +107,9 @@ impl AutomationConfig {
         self
     }
 
-    /// Enables GUI-only RPC operations that need the desktop window manager.
-    pub fn with_app_handle(mut self, app: tauri::AppHandle) -> Self {
-        self.app_handle = Some(app);
+    /// Enables the editor window RPCs with the desktop shell implementation.
+    pub fn with_editor_windows(mut self, editor_windows: Arc<dyn EditorWindows>) -> Self {
+        self.editor_windows = Some(editor_windows);
         self
     }
 
@@ -116,7 +125,7 @@ impl AutomationConfig {
             project_dir,
             config_dir,
             mirror_sink: None,
-            app_handle: None,
+            editor_windows: None,
         }
     }
 }
@@ -133,7 +142,7 @@ pub struct AutomationContext {
     ai_provider: Arc<dyn crate::ai_provider::AiProvider>,
     ai_registry: crate::ai_provider::AiRequestRegistry,
     catalog: crate::plugin_catalog::PluginCatalogManager,
-    app_handle: Option<tauri::AppHandle>,
+    editor_windows: Option<Arc<dyn EditorWindows>>,
 }
 
 impl AutomationContext {
@@ -727,23 +736,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         )),
         "focus_drum_midi_clip" => Err(RpcError::new("clip focus is a graphical editor operation")),
         "open_plugin_editor" => {
-            let app = ctx
-                .app_handle
+            let windows = ctx
+                .editor_windows
                 .as_ref()
                 .ok_or_else(|| RpcError::new("plugin editor windows require the desktop shell"))?;
-            let instance = param(params, "instance_id")?;
-            crate::plugin_editors::open(app, facade, instance)
+            windows
+                .open(facade, param(params, "instance_id")?)
                 .map_err(RpcError::new)
-                .and_then(|opened| {
-                    serde_json::to_value(opened).map_err(|error| RpcError::new(error.to_string()))
-                })
         }
         "close_plugin_editor" => {
-            let app = ctx
-                .app_handle
+            let windows = ctx
+                .editor_windows
                 .as_ref()
                 .ok_or_else(|| RpcError::new("plugin editor windows require the desktop shell"))?;
-            crate::plugin_editors::close(app, param(params, "instance_id")?)
+            windows
+                .close(param(params, "instance_id")?)
                 .map_err(RpcError::new)?;
             ok(Value::Null)
         }
@@ -1855,7 +1862,7 @@ impl AutomationServer {
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
             catalog,
-            app_handle: config.app_handle.clone(),
+            editor_windows: config.editor_windows.clone(),
         });
         let token = Uuid::new_v4().to_string();
         let port = config
@@ -2118,7 +2125,7 @@ fn http_fallback_only_for_permission_denied() {
         project_dir: project,
         config_dir,
         mirror_sink: None,
-        app_handle: None,
+        editor_windows: None,
     };
     let start = |kind: ErrorKind| {
         AutomationServer::start_with_bind(

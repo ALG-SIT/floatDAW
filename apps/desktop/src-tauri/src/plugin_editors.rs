@@ -11,7 +11,26 @@ use float_core::InstanceId;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+use crate::facade::DesktopFacade;
 use crate::native_plugin_editors::NativeEditors;
+
+/// Connects Automation RPC to the existing desktop editor window operations.
+pub(crate) struct DesktopEditorWindows(pub(crate) tauri::AppHandle);
+
+impl crate::automation::EditorWindows for DesktopEditorWindows {
+    fn open(
+        &self,
+        facade: &DesktopFacade,
+        instance: InstanceId,
+    ) -> Result<serde_json::Value, String> {
+        let opened = open(&self.0, facade, instance)?;
+        serde_json::to_value(opened).map_err(|error| error.to_string())
+    }
+
+    fn close(&self, instance: InstanceId) -> Result<(), String> {
+        close(&self.0, instance)
+    }
+}
 
 /// Window transport selected for the editor.
 #[derive(Clone, Debug, Serialize)]
