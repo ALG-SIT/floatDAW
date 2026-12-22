@@ -42,6 +42,8 @@ mod prime;
 mod receipt;
 #[path = "music_vst3_bypass/topology.rs"]
 mod topology;
+#[path = "music_vst3_bypass/transport_change.rs"]
+mod transport_change;
 
 /// Manifest file read by the fixture child (`float-plugin-sandbox` feature
 /// `vst3-latency-fixture`); this crate does not enable that feature.
@@ -54,6 +56,8 @@ const WET: u128 = 0x4113_0003;
 const FIXTURE_INSTANCE: u128 = 0x4113_0004;
 
 static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The quiescence gate path is global to the process.
+static GATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)

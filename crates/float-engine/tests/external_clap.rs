@@ -707,6 +707,57 @@ fn discontinuity(stop: bool) {
     assert_eq!(read(&s), 5.);
 }
 #[test]
+fn external_published_edit_survives_immediate_seek() {
+    published_edit_during_latency_replan(false);
+}
+#[test]
+fn external_published_edit_survives_immediate_stop_and_play() {
+    published_edit_during_latency_replan(true);
+}
+/// The value edit and the EQ share one graph, and the moved latency of the
+/// other track is not planned yet, when the transport changes.
+fn published_edit_during_latency_replan(stop: bool) {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, vec![insert(DRY, 805, "clap:test.delay", 0)]);
+    let mut rt = start(&mut s);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    // The fixture moves its latency from 37 to 13 after this short block.
+    process(&mut rt, 17);
+    wait_for(|| {
+        s.snapshot()
+            .plugin_health()
+            .iter()
+            .any(|p| p.latency_replan_required)
+    });
+    process(&mut rt, 128);
+    apply(
+        &mut s,
+        vec![set("7", 5.), insert(WET, 806, "builtin:float.eq", 0)],
+    );
+    if stop {
+        s.transport().stop();
+        assert!(s.transport().play());
+    } else {
+        assert!(s.transport().seek(2048));
+    }
+    process(&mut rt, 128);
+    let status = s.activation_status();
+    eprintln!("stop={stop} {status:?}");
+    assert_eq!(status.published_generation, 2);
+    assert_eq!(status.callback_active_generation, Some(2));
+    assert_eq!(status.deferred_reason, None);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    let level = peak(&process(&mut rt, 128));
+    eprintln!("stop={stop} value={} peak={level}", read(&s));
+    assert_eq!(read(&s), 5.);
+    assert!(level > 0.1);
+}
+#[test]
 fn external_stopped_flush_supersedes_pending_playing_edit() {
     let rig = flush_rig();
     let mut s = rig.service(existing("test.flush"), 128);

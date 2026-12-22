@@ -144,6 +144,9 @@ pub(crate) struct GraphPublication {
     /// Committed project of the outgoing graph, kept only when that graph is the
     /// callback's actual graph and its processors cannot be written in place.
     outgoing_program: Option<Project>,
+    /// Whether the callback may adopt this graph after the transport moved.
+    /// Raw [`PlaybackRuntime::try_publish`] callers recreate the helpers instead.
+    admits_transport_change: bool,
 }
 
 impl GraphPublication {
@@ -216,6 +219,8 @@ pub(crate) struct RtMetricsProbe {
     activated: AtomicBool,
     quiescing: AtomicBool,
     published_loop_change: AtomicBool,
+    /// Copied from the publication under adoption ownership.
+    admits_transport_change: AtomicBool,
     quiescing_render_end: AtomicU64,
     deferred_callbacks: AtomicU64,
     deferred_reason: AtomicU64,
@@ -299,6 +304,7 @@ impl RtMetricsProbe {
             activated: AtomicBool::new(false),
             quiescing: AtomicBool::new(false),
             published_loop_change: AtomicBool::new(false),
+            admits_transport_change: AtomicBool::new(false),
             quiescing_render_end: AtomicU64::new(0),
             deferred_callbacks: AtomicU64::new(0),
             deferred_reason: AtomicU64::new(0),
@@ -826,6 +832,7 @@ impl PlaybackRuntime {
             metrics: self.acquire_publication(),
             source: PublicationSource::Published,
             outgoing_program: None,
+            admits_transport_change: false,
         };
         self.try_publish_reserved(publication, graph)
     }
@@ -877,6 +884,7 @@ impl PlaybackRuntime {
             metrics: Arc::clone(&self.rt_metrics),
             source: PublicationSource::Published,
             outgoing_program: None,
+            admits_transport_change: true,
         };
         let outgoing = self.graph.current.get();
         match self.rt_metrics.actual_graph() {
@@ -1074,6 +1082,9 @@ impl PlaybackRuntime {
                 .published_loop_change
                 .store(true, Ordering::Release);
         }
+        self.rt_metrics
+            .admits_transport_change
+            .store(publication.admits_transport_change, Ordering::Release);
         self.rt_metrics
             .sample_rate
             .store(u64::from(graph.sample_rate), Ordering::Release);
@@ -1840,6 +1851,10 @@ impl RtProcessor {
             return;
         }
         let changed = adoption.is_some() && published_changed;
+        let admits_transport_change = self
+            .rt_metrics
+            .admits_transport_change
+            .load(Ordering::Acquire);
         let candidate_replaced_before_first_callback = self.active_graph.is_none()
             && self
                 .activation_baseline_graph
@@ -1904,20 +1919,28 @@ impl RtProcessor {
             let frozen = self
                 .activation_transport_snapshot
                 .get_or_insert(transport_snapshot);
-            if *frozen != transport_snapshot
-                || self
-                    .rt_metrics
-                    .published_loop_change
-                    .load(Ordering::Acquire)
-                || self
-                    .last_rendered_transport_snapshot
-                    .is_some_and(|last| last != transport_snapshot)
+            // The Service never republishes for a moved transport, so refusing its
+            // graph here would stay silent forever. The barrier below still proves
+            // that every helper is idle. After a seek or stop the epoch differs, so
+            // receipts of the old position are rejected and staged audio is dropped.
+            if !admits_transport_change
+                && (*frozen != transport_snapshot
+                    || self
+                        .rt_metrics
+                        .published_loop_change
+                        .load(Ordering::Acquire)
+                    || self
+                        .last_rendered_transport_snapshot
+                        .is_some_and(|last| last != transport_snapshot))
             {
                 self.rt_metrics.deferred_reason.store(2, Ordering::Release);
             }
             active.begin_sandbox_activation_quiesce(&published);
         }
-        if shared_sandbox && self.rt_metrics.deferred_reason.load(Ordering::Acquire) == 2 {
+        if shared_sandbox
+            && !admits_transport_change
+            && self.rt_metrics.deferred_reason.load(Ordering::Acquire) == 2
+        {
             if self.rt_metrics.quiescing_render_end.load(Ordering::Relaxed) == 0 {
                 let watermark = self
                     .worker_pool
@@ -2056,6 +2079,13 @@ impl RtProcessor {
                 .store(false, Ordering::Release);
         }
         if changed {
+            if shared_sandbox
+                && self.last_rendered_transport_snapshot.is_some_and(|last| {
+                    (last.seek_epoch, last.stop_epoch) != (seek_epoch, stop_epoch)
+                })
+            {
+                published.forget_staged_audio();
+            }
             let active_generation = published.generation();
             let actual_address = std::ptr::from_ref::<CompiledGraph>(&published) as usize;
             if let Some(active) = self.active_graph.take() {

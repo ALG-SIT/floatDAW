@@ -146,6 +146,7 @@ fn buffer_growth() {
 
 #[test]
 fn crashed_child_does_not_block_another_track() {
+    let _serial = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let gate = SandboxQuiescenceTestGate::new().unwrap();
     SandboxGainChain::set_quiescence_test_gate_path_for_test(Some(gate.path()));
     let (mut s, mut rt) = playing("vst3:dev.floatdaw.sandbox-quiescence-test");
@@ -170,7 +171,58 @@ fn crashed_child_does_not_block_another_track() {
     let result = s.apply_batch(edit(), context(3));
     eprintln!("crashed: {:?} {:?}", result.as_ref().err(), start.elapsed());
     result.unwrap();
-    callback(&mut rt, &mut block);
+    assert_both_tracks_continue(&s, &mut rt);
+}
+
+/// A helper that must be recreated, because it never acknowledged the epoch of
+/// the last seek, stops holding other tracks once its process is gone.
+#[test]
+fn crashed_child_awaiting_recreation_does_not_block_another_track() {
+    let (mut s, mut rt) = playing(GAIN);
+    arrivals(&mut rt, 128);
+    assert!(s.transport().seek(1024));
+    arrivals(&mut rt, 128);
+    let edit = || insert(DRY, 777, "builtin:float.eq", 0);
+    assert!(matches!(
+        s.apply_batch(edit(), context(2)).unwrap_err(),
+        float_engine::EngineServiceError::GraphActivationRecoveryRequired
+    ));
+    assert!(s.kill_sandbox_child_for_test(id()));
+    wait(|| s.snapshot().plugin_health()[0].health == PluginHealth::Crashed);
+    s.apply_batch(edit(), context(3)).unwrap();
+    assert_both_tracks_continue(&s, &mut rt);
+}
+
+/// The dead child's track continues as dry audio at the unchanged PDC position.
+fn assert_both_tracks_continue(s: &EngineService, rt: &mut RtProcessor) {
+    let mut block = [0.; 256];
+    // The first block holds the activation fade. The seek returns to the source
+    // region however long the health change took.
+    callback(rt, &mut block);
+    assert!(s.transport().seek(1024));
+    callback(rt, &mut block);
+    let start = s.transport().position() as usize;
+    let mut data = vec![0.; 8192 * 2];
+    for block in data.chunks_exact_mut(256) {
+        callback(rt, block);
+    }
+    let expected: Vec<_> = (0..8192)
+        .filter_map(|i| match (start + i).checked_sub(128)? {
+            8192 => Some((i, 0.5)),
+            source if source % 4096 == 2048 => Some((i, 0.25)),
+            _ => None,
+        })
+        .collect();
+    assert!(expected.len() >= 2);
+    for ch in 0..2 {
+        let heard: Vec<_> = data
+            .chunks_exact(2)
+            .enumerate()
+            .filter(|(_, x)| x[ch].abs() > 1e-6)
+            .map(|(i, x)| (i, x[ch]))
+            .collect();
+        assert_eq!(heard, expected, "channel {ch} from {start}");
+    }
     assert_eq!(
         s.snapshot().plugin_health()[0].health,
         PluginHealth::Crashed
