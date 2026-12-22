@@ -75,7 +75,88 @@ fn http_fallback_floatctl_invokes_with_empty_socket_path() {
     });
 }
 
+/// The loopback HTTP shim is the only access control when Unix sockets are denied, so both
+/// routes must refuse a request without the per-launch token before doing any work.
+#[test]
+fn http_routes_require_the_launch_token() {
+    with_server(|_, server, _| {
+        let info = server.discovery();
+        let base = info.http_url.clone().expect("HTTP shim is enabled");
+        assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+        let token = info.token.clone();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let denied = [
+                None,
+                Some("Bearer wrong".to_owned()),
+                // The raw token without the scheme is not accepted either.
+                Some(token.clone()),
+                Some(format!("Bearer {token}x")),
+            ];
+            for header in &denied {
+                let mut invoke = client
+                    .post(format!("{base}/invoke/ping"))
+                    .json(&serde_json::json!({}));
+                let mut events = client.get(format!("{base}/events"));
+                if let Some(value) = header {
+                    invoke = invoke.header("authorization", value);
+                    events = events.header("authorization", value);
+                }
+                let invoke = invoke.send().await.unwrap();
+                assert_eq!(invoke.status(), 401, "invoke with {header:?}");
+                let body: serde_json::Value = invoke.json().await.unwrap();
+                assert!(body.get("result").is_none(), "{body}");
+                assert_eq!(
+                    events.send().await.unwrap().status(),
+                    401,
+                    "events with {header:?}"
+                );
+            }
+            let invoke = client
+                .post(format!("{base}/invoke/ping"))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(invoke.status(), 200);
+            let body: serde_json::Value = invoke.json().await.unwrap();
+            assert_eq!(body["result"]["pong"], true, "{body}");
+            let events = client
+                .get(format!("{base}/events"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(events.status(), 200);
+        });
+    });
+}
+
+/// Where Unix sockets work, no TCP listener opens unless a port was requested.
+#[cfg(unix)]
+#[test]
+fn http_stays_closed_without_a_port_when_the_unix_socket_binds() {
+    with_server_on(None, |_, server, _| {
+        let info = server.discovery();
+        assert!(!info.socket_path.as_os_str().is_empty());
+        assert_eq!(info.http_url, None);
+    });
+}
+
 fn with_server(
+    test: impl FnOnce(
+        &float_desktop::DesktopFacade,
+        &float_desktop::automation::AutomationServer,
+        &std::path::Path,
+    ),
+) {
+    with_server_on(Some(0), test);
+}
+
+fn with_server_on(
+    http_port: Option<u16>,
     test: impl FnOnce(
         &float_desktop::DesktopFacade,
         &float_desktop::automation::AutomationServer,
@@ -106,7 +187,7 @@ fn with_server(
         Default::default(),
         AutomationConfig {
             dir: project.join(".floatdaw"),
-            http_port: Some(0),
+            http_port,
             project_dir: project,
             config_dir: config_dir.clone(),
             mirror_sink: None,
