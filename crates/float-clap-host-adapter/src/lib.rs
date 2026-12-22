@@ -17,6 +17,7 @@ use clack_host::utils::Cookie;
 use clap_sys::events::{clap_event_midi, clap_event_note, clap_event_param_value};
 use thiserror::Error;
 
+pub mod child;
 mod scan;
 pub use scan::{ClapDescriptorInfo, ClapScanFailure, scan_clap_binary};
 
