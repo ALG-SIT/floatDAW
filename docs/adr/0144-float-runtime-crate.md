@@ -43,10 +43,14 @@ Ubuntu 26.04 でビルドした `float-headless` は Debian 13 の glibc 2.41 �
 基底を更新するときは両ジョブを一緒に更新し、GTK のない Debian 13 と Ubuntu 26.04 で再確認する。
 旧入口は GTK があるホストで、隣に新入口を置かずに検証する。
 
-## 残る PR
+## Linux への配布
 
-7 本目で Linux 配布物に新しい入口を含める。
+Linux だけ、別クレートの `float-headless` を Tauri の `externalBin` に加える。deb では `/usr/bin`、
+その deb から作る展開版では `floatctl` の隣に置く。デモと音源の相対参照を保つため `factory/` は分割せず、
+deb では `/usr/lib/Float DAW` の下、展開版では実行ファイルと同じ階層に配置する。
+GTK がない環境の利用者には GUI パッケージの依存を変えず、展開版を提供する。
+出荷前に実際の tar.gz を展開し、補助プログラムとリソースを含めた状態で両コンテナを検証する。
 
-現状の `apps/desktop/src-tauri/factory/` はデスクトップが丸ごと同梱し、デモが同じ木のドラムと楽器を相対パスで参照する。
-木を分割せず、共通クレートはビルド時にその場所から音源を埋め込む。配布時の `float-headless` がデモを探す場所と
-資源ツリーの最終配置は、7 本目で一緒に決める。
+macOS と Windows では Linux の GTK 依存の問題がなく、従来の `float-desktop --headless` が使える。
+実行ファイルを重複して配布しない。`float-daw --mcp-stdio` は `float-desktop` を直接起動するため、
+Linux では引き続き GTK が必要である。

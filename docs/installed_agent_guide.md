@@ -21,7 +21,9 @@ $ctl = Join-Path $installation.InstallLocation.Trim('"') 'floatctl.exe'
 
 全ユーザー向けの場合は同じキーを`HKLM:`から読む。NSISの`both`モードはMultiUser初期化を使うため、`/D=...`だけで最終インストール先を決めない。ユーザー単位の既定は`$env:LOCALAPPDATA\Programs\Float DAW`である。
 
-Linuxの`.deb`／`.rpm`では、`floatctl`とruntimeが`/usr/bin`に、同梱音源やデモなどのリソースが`/usr/lib/Float DAW`に入る。画面と音声機器がなくても`--no-audio`で起動できるが、runtimeはGTK 3、WebKitGTK 4.1、ALSAの共有ライブラリを読み込むため、パッケージの依存関係を入れておく。
+Linux で GTK を入れずに操作する場合は、[展開版（tar.gz）](linux_portable.md)の `floatctl launch --no-audio` を使う。隣の `float-headless` が起動し、画面や音声機器は不要。ALSA や D-Bus の共有ライブラリは必要である。旧い展開版に `float-headless` がなければ従来の `float-desktop` が起動するため、GTK も必要になる。
+
+Linux の `.deb`／`.rpm` では `floatctl` とランタイムは `/usr/bin` に、同梱音源やデモは `/usr/lib/Float DAW` に入る。deb は GUI のパッケージで、GTK 3 と WebKitGTK 4.1 に依存する。
 
 ```sh
 CTL=/usr/bin/floatctl

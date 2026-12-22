@@ -55,6 +55,17 @@ class WorkflowWiringTests(unittest.TestCase):
                 with self.subTest(job=job, command=command):
                     self.assertIn('run: |\n          sudo prlimit --pid $$ --memlock=268435456:268435456\n          ' + command, body)
 
+    def test_release_checks_extracted_portable_before_upload(self):
+        release = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
+        body = re.search(r'(?ms)^  linux-portable:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', release).group(1)
+        self.assertRegex(body, r'for bin in [^;]+float-headless[^;]*; do')
+        step = body.split('bash scripts/release-linux.sh', 1)[1].split('uses: actions/upload-artifact', 1)[0]
+        self.assertIn('"$RUNNER_TEMP/linux-release/"*.tar.gz', step)
+        self.assertIn('tar -xzf "$archive" -C "$portable" --strip-components=1', step)
+        self.assertIn('scripts/verify-linux-headless.sh --portable "$portable"', step)
+        self.assertIn('debian:13-slim ubuntu:26.04', step)
+        self.assertIn('${{ runner.temp }}/portable-no-gtk/**', body)
+
     def test_release_vst3_uses_runner_memlock_limit(self):
         release = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
         body = re.search(r'(?ms)^  linux-portable:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', release).group(1)
