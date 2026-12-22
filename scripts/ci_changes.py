@@ -53,7 +53,7 @@ def select_lanes(paths, statuses=None):
             lanes.update(('frontend', 'browser'))
         elif path.startswith('apps/desktop/public/') or path == 'apps/desktop/index.html':
             lanes.update(('frontend', 'browser'))
-        elif path.startswith('apps/desktop/e2e/'):
+        elif path.startswith(('apps/desktop/e2e/', 'crates/float-runtime/')):
             return set(ALL_LANES)
         elif path.startswith(('training/', 'apps/ml-worker/')):
             lanes.update(('training', 'rust'))

@@ -207,23 +207,27 @@ def main():
             print(f'ok: refused: {label}', flush=True)
 
         feed.offer(good, names[args.new], package)
-        # Another window has its own unsaved work, which this update could not save.
+        # Another process has its own unsaved work, which this update could not save.
         other = work / 'Other Song.floatproj'
         shutil.copyfile(project, other)
-        subprocess.Popen(
-            [str(desktop), str(other), '--automation', '--automation-http-port', '0', '--no-audio'],
-            env={k: v for k, v in env.items() if k != 'FLOAT_UPDATE_TEST_LOG'},
-            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait_for(lambda: control('--project', str(other), 'state'), 'second window')
-        launch(test_key)
-        control('--project', str(project), 'add-track', 'Unsaved')
-        wait_for(lambda: any(line.startswith('error') for line in lines()), 'second window refusal')
-        assert lines()[-1] == 'error OtherInstances', lines()
-        assert digest() == old_digest, 'another window: the installation changed'
-        assert control('--project', str(other), 'state'), 'the other window was closed'
-        control('--project', str(other), 'shutdown')
-        shutdown()
-        print('ok: refused: another window is open', flush=True)
+        others = {'window': [str(desktop), str(other), '--automation']}
+        if args.target.startswith('linux'):
+            others['headless session'] = [str(binaries / 'float-headless'), '--project', str(other)]
+        for label, command in others.items():
+            subprocess.Popen(
+                [*command, '--automation-http-port', '0', '--no-audio'],
+                env={k: v for k, v in env.items() if k != 'FLOAT_UPDATE_TEST_LOG'},
+                cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wait_for(lambda: control('--project', str(other), 'state'), label)
+            launch(test_key)
+            control('--project', str(project), 'add-track', 'Unsaved')
+            wait_for(lambda: any(line.startswith('error') for line in lines()), f'{label} refusal')
+            assert lines()[-1] == 'error OtherInstances', lines()
+            assert digest() == old_digest, f'another {label}: the installation changed'
+            assert control('--project', str(other), 'state'), f'the other {label} was closed'
+            control('--project', str(other), 'shutdown')
+            shutdown()
+            print(f'ok: refused: another {label} is open', flush=True)
 
         launch(test_key)
         control('--project', str(project), 'add-track', 'Unsaved')

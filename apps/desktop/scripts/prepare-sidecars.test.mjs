@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
   createMacHostBundle,
   generateMacInfoPlist,
+  stagedRuntimeNames,
   generateSidecarBundleConfig,
   writeSidecarBundleConfig,
   findMsvcRedistDir,
@@ -191,12 +192,23 @@ test("bundled third-party license sources exist", () => {
   }
 });
 
+test("stage float-headless only for Linux and keep desktop platforms unchanged", () => {
+  const common = ["float-plugin-host", "float-vst3-scanner"];
+  for (const platform of ["linux", "darwin", "win32"]) {
+    const expected = platform === "linux" ? [...common, "float-headless"] : common;
+    assert.deepEqual(stagedRuntimeNames(platform), expected);
+    assert.deepEqual(generateSidecarBundleConfig(platform).bundle.externalBin,
+      [...expected, "float-mp3-encoder"].map((name) => `binaries/${name}`));
+  }
+});
+
 test("generateSidecarBundleConfig excludes macOS code for non-darwin platforms", () => {
   for (const plat of ["win32", "linux", "freebsd", "openbsd"]) {
     const config = generateSidecarBundleConfig(plat);
     assert.deepEqual(config, {
       bundle: {
-        externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner", "binaries/float-mp3-encoder"],
+        externalBin: ["binaries/float-plugin-host", "binaries/float-vst3-scanner",
+          ...(plat === "linux" ? ["binaries/float-headless"] : []), "binaries/float-mp3-encoder"],
         resources: {
           "factory/": "factory/",
           "binaries/lame-source/": "third-party/lame/",

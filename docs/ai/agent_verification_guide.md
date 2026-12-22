@@ -12,7 +12,7 @@
 
 ```powershell
 # リポジトリルート
-cargo build -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins
+cargo build -p float-desktop -p float-runtime -p float-tools -p float-plugin-sandbox -p float-plugin --bins
 cd apps/desktop
 bun install --frozen-lockfile
 bun run build
@@ -46,10 +46,15 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
 それまではスタートメニューのショートカットから実パスを特定するか、
 `$FLOAT_DESKTOP_BIN` に `float-desktop.exe` の絶対パスを渡して確定させる。
 
-- どの `float-desktop --headless` を起動するかは `floatctl launch` が解決する。順序は
+- `floatctl launch` は各ディレクトリで `float-headless` → `float-desktop` の順に探す。探索順は
   `$FLOAT_DESKTOP_BIN` → floatctl と同ディレクトリ → enclosing `.app` の `Contents/MacOS`
   → Windows の Program Files / LocalAppData 配下（存在するものだけ）
-  → PATH の `float-desktop`。`$FLOAT_DESKTOP_BIN` に絶対パスを渡せば確定できる。
+  → PATH。隣に `float-desktop` しかなければ別の版の `float-headless` より優先する。
+  `$FLOAT_DESKTOP_BIN` は指定したものだけを使う。PATH では `float-headless` の起動が
+  `NotFound` のときだけ `float-desktop` を試す。起動後に失敗しても切り替えない。
+  開発ツリーでは `target/debug/float-headless` が先に選ばれる。`-p float-desktop` だけのビルドは
+  これを更新しないので、`-p float-runtime` も一緒にビルドする（古い `float-headless` が残っていると、
+  直したコードではなくそちらが起動する）。
 - GUI シェルを経由せず headless ランタイムだけ使う場合も、プラグイン sidecar の解決は
   実行ファイル隣接が優先される。配布物のVST3能力は、同梱scannerの
   `--capabilities` が返す `vst3_sdk_bridge` で確認する。macOSでは
@@ -65,6 +70,33 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
 
 ## バックエンドと音声
 
+GUI 依存のない入口を単独で検証する場合は、`cargo build --locked -p float-runtime --bin float-headless` の後、
+`target/debug/float-headless --project P --new-project --no-audio --automation-http-port 0` を直接起動する。
+標準出力の最初の行には接続用の認証情報が含まれる。ログには残さず、別の端末から `floatctl --project P state` で確認し、
+`floatctl --project P shutdown` で終了する。既存のプロジェクトを開くときは `--new-project` を外す。
+起動した実体は発見情報の PID から Linux では `readlink /proc/<PID>/exe`、macOS では
+`ps -o comm= -p <PID>`、Windows では `(Get-Process -Id <PID>).Path` で確認する。
+`float-headless` でも診断の接頭辞は `float-desktop:` なので、接頭辞では判別できない。
+
+Linux 配布と同じ Ubuntu 24.04 でビルドした 2 本を、Docker で検証する。出力には新しいディレクトリを使う。
+
+```sh
+scripts/verify-linux-headless.sh target/debug tmp/no-gtk
+# 対象を絞る場合は末尾に debian:13-slim または ubuntu:26.04 を指定する。
+```
+
+既定では両イメージで GUI ライブラリの不在とリンク先を確認し、ネットワークを切って MIDI 編集、保存、
+再起動、WAV 書き出しを実行する。イメージごとに `cache.txt`、`ldd.txt`、`sha256.txt`、`report.json` が残る。
+GTK があるホストで旧入口を確認する場合は `floatctl` と `float-desktop` だけを同じディレクトリにコピーし、
+`python3 scripts/verify_installed_headless.py --install-root DIR --output OUT --headless-smoke --expect-runtime float-desktop`
+を実行する。`--expect-runtime` は選択を強制せず、初回と再起動時の実体を照合する。
+
+出荷する tar.gz の検証は `--portable` を付けて展開先のディレクトリ全体を渡す（`docs/linux_portable.md`）。
+macOS の Docker Desktop で外付け APFS を bind mount すると、同梱するファイルの読み取り権限が失われ、
+deb の作成が `Permission denied` で止まることがある。そのときは `CARGO_TARGET_DIR` だけでなく、
+`git archive HEAD` で取り出したソースも Docker の名前付き volume に置き、そこで
+`bun install --frozen-lockfile` と `bun run bundle --bundles deb` を実行する。
+
 `FLOAT_CONFIG_DIR` を検証専用ディレクトリへ設定する。PowerShell では、例えば
 `$env:FLOAT_CONFIG_DIR = "$PWD\tmp\agent-check\config"` と指定する。
 
@@ -79,7 +111,7 @@ Windows の RPC は認証付き loopback HTTP、Unix は Unix socket を使用�
 `P/.floatdaw/automation.json`。Tauri コマンドと同名のメソッドを JSON params で呼び出せる。
 PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 `{"method":"…","params":{…}}` をファイルへ書き、`floatctl --project P script FILE` を使う。
-メソッドとパラメータは `describe` と `src-tauri/src/automation.rs` を正とする。
+メソッドとパラメータは `describe` と `crates/float-runtime/src/automation.rs` を正とする。
 
 Unix ではソケットの `bind` が権限エラー（`EPERM` / `EACCES`）のときだけ、本体が `127.0.0.1` の HTTP だけで待ち受ける。`floatctl` は `automation.json` を見て接続先を選ぶので、使い方は変わらない。`automation.json` の `socket_path` が空で `http_url` があれば HTTP のみ。両方あれば Unix ソケットを使う。モード `0600` のソケットと異なり、HTTP には同じマシンの他ユーザーも接続できるが、起動ごとのトークンがなければ操作もイベント購読もできない。常駐 MCP ブリッジのソケットも権限で拒否された場合、ヘッドレス起動は常駐ブリッジなしで続行する。`floatctl` からの操作は影響を受けない。
 
@@ -297,13 +329,13 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node scripts/ui-screens.mjs --out /tmp
 ```sh
 python3 scripts/verify_installed_headless.py --install-root '/Applications/Float DAW.app' --output tmp/installed-acceptance
 # Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
-# Linux (.deb/.rpm): python3 scripts/verify_installed_headless.py --install-root /usr/bin --output tmp/installed-acceptance
+# Linux (.deb/.rpm): python3 scripts/verify_installed_headless.py --install-root /usr/bin --expect-runtime float-headless --output tmp/installed-acceptance
 ```
 
 この検証スクリプトはPythonを使う。headless操作とEmbeddingGemma 2による音色検索には、Pythonは不要である。
-インストール済みの5バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
+インストール済みのバイナリ（Linuxは`float-headless`を含む6本、macOSとWindowsは5本）のみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
 MIDI作成、preview、Undo／Redo、RT capture、save/restart、WAV・FLAC・MP3・M4Aの書き出しと読み戻し、
-同梱デモの読み込みと再生を検証する。Linuxでは`/usr/bin`の隣の`lib/Float DAW`をリソースとして読む。`--plugin-id`で実音源も指定できる。
+同梱デモの読み込みと再生を検証する。Linuxで`--expect-runtime float-headless`を付けると、`float-headless`の欠落と、起動した実行ファイルの食い違いを失敗にする（付けないと、`float-headless`のない旧い配布物として`float-desktop`で通る）。Linuxでは`/usr/bin`の隣の`lib/Float DAW`をリソースとして読む。`--plugin-id`で実音源も指定できる。
 保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの
 実インストール後に同じ検証を実行する。
 

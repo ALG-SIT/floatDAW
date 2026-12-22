@@ -3,7 +3,8 @@
 #[test]
 fn runtime_modules_do_not_reference_desktop_shell_directly() {
     let mut references = Vec::new();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/float-runtime/src");
     let mut files = vec![
         "automation.rs",
         "boot.rs",

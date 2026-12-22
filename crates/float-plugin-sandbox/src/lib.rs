@@ -1916,6 +1916,11 @@ pub struct SandboxGainChain {
     child: Mutex<Option<Child>>,
     host_executable: Option<PathBuf>,
     clap_child: bool,
+    // Control -> RT. A graph activation may have closed the submission gate;
+    // carry committed edits across it, including intervening replans.
+    clap_pending: Vec<(AtomicU64, AtomicU64)>,
+    clap_delivery_failed: std::sync::atomic::AtomicBool,
+
     cross_process: bool,
     reset_requires_control_thread: bool,
     // Only private offline tenants get a stop flag. The RT paths never read it.
@@ -3074,6 +3079,23 @@ impl SandboxGainChain {
         )
     }
 
+    /// Non-RT test observation. send_control locks the receiver only after
+    /// enqueueing the command. No extra signalling is needed on the audio path.
+    #[doc(hidden)]
+    pub fn waiting_for_clap_restart_for_test(&self) -> bool {
+        self.clap_child
+            && matches!(
+                self.control_rx.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+            && self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0
+    }
+
     /// Returns the actual input sequence frozen by the recovery broker.
     #[doc(hidden)]
     pub fn recovery_watermark_for_test(&self) -> u64 {
@@ -3758,6 +3780,9 @@ impl SandboxGainChain {
             child: Mutex::new(child),
             host_executable: None,
             clap_child: false,
+            clap_pending: Vec::new(),
+            clap_delivery_failed: std::sync::atomic::AtomicBool::new(false),
+
             cross_process,
             reset_requires_control_thread,
             offline_cancelled: None,
@@ -3983,14 +4008,60 @@ impl SandboxGainChain {
         })
     }
 
+    // Only the caller observes the pause bit. The broker must not independently
+    // expire the same request while the child is restarting. Killing on caller
+    // timeout closes stdout, so no later request can consume a stale response.
+    fn recv_clap_control(
+        &self,
+        rx: &std::sync::mpsc::Receiver<String>,
+        deadline: Instant,
+    ) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let mut normal = Some(Instant::now() + SANDBOX_CONTROL_TIMEOUT);
+        loop {
+            let now = Instant::now();
+            if now >= deadline || stop_requested(self.offline_cancelled.as_deref()) {
+                return Err(Timeout);
+            }
+            if self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0
+            {
+                normal = None;
+            } else if normal.is_none() {
+                normal = Some(now + SANDBOX_CONTROL_TIMEOUT);
+            }
+            let until = normal.unwrap_or(deadline).min(deadline);
+            if now >= until {
+                return rx.try_recv().map_err(|_| Timeout);
+            }
+            let wait = (until - now).min(Duration::from_millis(10));
+            match recv_offline_reply(rx, wait, self.offline_cancelled.as_deref()) {
+                Err(Timeout) => continue,
+                reply => return reply,
+            }
+        }
+    }
+
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
-        self.send_command_and_wait_timeout(cmd, SANDBOX_CONTROL_TIMEOUT)
+        self.send_control(cmd, SANDBOX_CONTROL_TIMEOUT, self.clap_child)
     }
 
     fn send_command_and_wait_timeout(
         &self,
         cmd: &str,
         timeout: Duration,
+    ) -> Result<String, SandboxError> {
+        self.send_control(cmd, timeout, false)
+    }
+    fn send_control(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+        pause_for_restart: bool,
     ) -> Result<String, SandboxError> {
         if stop_requested(self.offline_cancelled.as_deref()) {
             return Err(SandboxError::Unhealthy);
@@ -4014,26 +4085,45 @@ impl SandboxGainChain {
             .as_ref()
             .cloned()
             .ok_or(SandboxError::Unhealthy)?;
-        tx.try_send((cmd.to_owned(), timeout))
+        let clap_deadline = if pause_for_restart {
+            let limit = self
+                .monitor
+                .lock()
+                .map_err(|_| SandboxError::Unhealthy)?
+                .hang_deadline
+                .min(SANDBOX_HANG_DEADLINE);
+            Some(Instant::now() + limit)
+        } else {
+            None
+        };
+        let broker_timeout = if clap_deadline.is_some() {
+            SANDBOX_HANG_DEADLINE
+        } else {
+            timeout
+        };
+        tx.try_send((cmd.to_owned(), broker_timeout))
             .map_err(|_| SandboxError::Unhealthy)?;
         let rx = self
             .control_rx
             .lock()
             .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?;
         let rx = rx.as_ref().ok_or(SandboxError::Unhealthy)?;
-        let response =
-            recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()).map_err(|_| {
-                self.transport
-                    .health()
-                    .store(HEALTH_CRASHED, Ordering::Release);
-                if let Ok(mut child) = self.child.lock()
-                    && let Some(child) = child.as_mut()
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                SandboxError::Unhealthy
-            })?;
+        let response = match clap_deadline {
+            Some(deadline) => self.recv_clap_control(rx, deadline),
+            None => recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()),
+        }
+        .map_err(|_| {
+            self.transport
+                .health()
+                .store(HEALTH_CRASHED, Ordering::Release);
+            if let Ok(mut child) = self.child.lock()
+                && let Some(child) = child.as_mut()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            SandboxError::Unhealthy
+        })?;
         Ok(response)
     }
 
@@ -4125,7 +4215,7 @@ impl SandboxGainChain {
             } else {
                 SANDBOX_CONTROL_TIMEOUT
             };
-            let response = self.send_command_and_wait_timeout("reset\n", timeout)?;
+            let response = self.send_control("reset\n", timeout, self.clap_child)?;
             if response != "ok" {
                 return Err(SandboxError::SharedMemory(format!(
                     "offline processor reset failed: {response}"
@@ -5395,7 +5485,16 @@ impl SandboxGainChain {
         // reader. Bypassing a live child here would suppress new audio until
         // the next Service health poll, turning a short miss into a long gap.
         // Only process/heartbeat failures control the persistent bypass state.
-        let health = if stale > SANDBOX_HEARTBEAT_DEADLINE {
+        // A parked CLAP worker cannot advance its heartbeat. Keep the hard
+        // hang deadline above, even when vendor state I/O never returns.
+        let parked = self.clap_child
+            && self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0;
+        let health = if !parked && stale > SANDBOX_HEARTBEAT_DEADLINE {
             PluginHealth::BypassedUnhealthy
         } else {
             PluginHealth::Available
@@ -5484,10 +5583,11 @@ impl SandboxGainChain {
         let Some(_submission) = self.begin_submission() else {
             return false;
         };
-        if !self
-            .transport
-            .parameter_value_is_valid(event.parameter_id, event.value)
-        {
+        if !self.transport.parameter_allowed(
+            event.parameter_id,
+            event.value,
+            origin == 1 && self.clap_child,
+        ) {
             return false;
         }
         let next_sequence = self.input_sequence.load(Ordering::Acquire) + 1;
@@ -5548,6 +5648,128 @@ impl SandboxGainChain {
         self.last_event_id
             .store(event.parameter_id, Ordering::Release);
         true
+    }
+
+    /// Report post-commit delivery failure separately from draft rejection.
+    pub fn clap_delivery_failed(&self) -> bool {
+        self.clap_delivery_failed.load(Ordering::Acquire)
+    }
+    /// A committed model cannot be rolled back by a late vendor failure.
+    pub fn deliver_clap_edit(&self, event: SandboxParameterEvent, playing: bool) {
+        let delivered = if playing {
+            self.queue_clap_parameter(event)
+        } else {
+            self.flush_clap_parameter(event).is_ok()
+        };
+        if !delivered {
+            self.clap_delivery_failed.store(true, Ordering::Release);
+        }
+    }
+    /// Check capacity before committing a Service batch. The only concurrent
+    /// consumer can free slots but cannot add another pending ID.
+    pub fn can_queue_clap_parameters(&self, ids: impl Iterator<Item = u32>) -> bool {
+        let free = self
+            .clap_pending
+            .iter()
+            .filter(|(key, _)| key.load(Ordering::Acquire) == u64::MAX)
+            .count();
+        ids.filter(|&id| {
+            !self
+                .clap_pending
+                .iter()
+                .any(|(key, _)| key.load(Ordering::Acquire) == u64::from(id))
+        })
+        .count()
+            <= free
+    }
+    /// One serialized Service producer; replace an unconsumed edit to the same ID.
+    /// u64::MAX is vacant, u64::MAX-1 is exclusively claimed, all CLAP IDs fit u32.
+    fn queue_clap_parameter(&self, event: SandboxParameterEvent) -> bool {
+        if !self.clap_child || !self.parameter_event_is_valid(event) {
+            return false;
+        }
+        let id = u64::from(event.parameter_id);
+        for expected in [id, u64::MAX] {
+            for (key, value) in &self.clap_pending {
+                if key.load(Ordering::Acquire) == expected
+                    && key
+                        .compare_exchange(
+                            expected,
+                            u64::MAX - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    value.store(event.value.to_bits(), Ordering::Relaxed);
+                    key.store(id, Ordering::Release);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// Single audio consumer, after activation resumes, before generated lanes.
+    pub fn drain_clap_parameters(&self) {
+        for (key, value) in &self.clap_pending {
+            let id = key.load(Ordering::Acquire);
+            let Ok(parameter_id) = u32::try_from(id) else {
+                continue;
+            };
+            if key
+                .compare_exchange(id, u64::MAX - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let event = SandboxParameterEvent {
+                parameter_id,
+                sample_offset: 0,
+                value: f64::from_bits(value.load(Ordering::Relaxed)),
+            };
+            let consumed = self.push_parameter_event(event);
+            key.store(if consumed { u64::MAX } else { id }, Ordering::Release);
+        }
+    }
+    /// Non-RT stopped edit. If flush is absent or ignored, retain the event for process.
+    pub fn flush_clap_parameter(&self, event: SandboxParameterEvent) -> Result<(), SandboxError> {
+        if self.clap_child && self.parameter_event_is_valid(event) {
+            let response = self.send_command_and_wait(&format!(
+                "flush {} {}\n",
+                event.parameter_id, event.value
+            ))?;
+            if response.trim() == "ok" {
+                for (key, _) in &self.clap_pending {
+                    let _ = key.compare_exchange(
+                        u64::from(event.parameter_id),
+                        u64::MAX,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                return Ok(());
+            }
+            if response.trim() == "ok pending" && self.queue_clap_parameter(event) {
+                return Ok(());
+            }
+        }
+        Err(SandboxError::UnknownParameter(
+            event.parameter_id.to_string(),
+        ))
+    }
+    /// Whether the active tenant is an external CLAP processor.
+    pub fn is_clap_child(&self) -> bool {
+        self.clap_child
+    }
+
+    /// Validates every point against one child-published generation without writing.
+    pub fn clap_lane_is_valid(&self, id: u32, mut values: impl Iterator<Item = f64>) -> bool {
+        let generation = self.transport.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let before = generation.load(Ordering::SeqCst);
+        self.clap_child
+            && before & 1 != 0
+            && values.all(|v| self.transport.parameter_allowed(id, v, true))
+            && generation.load(Ordering::SeqCst) == before
     }
 
     /// Checks whether a parameter event has a supported id and finite in-range value.
@@ -12291,6 +12513,13 @@ impl SandboxTransport {
         &self,
         parameters: &[SandboxParameterInfo],
     ) -> Result<(), SandboxError> {
+        self.publish_domains(parameters, false)
+    }
+    fn publish_domains(
+        &self,
+        parameters: &[SandboxParameterInfo],
+        clap: bool,
+    ) -> Result<(), SandboxError> {
         if parameters.len() > AU_PARAMETER_DOMAIN_CAPACITY {
             return Err(SandboxError::SharedMemory(
                 "plain parameter domain manifest capacity exceeded".to_owned(),
@@ -12298,10 +12527,11 @@ impl SandboxTransport {
         }
         let mut domains: Vec<_> = parameters
             .iter()
-            .map(|p| (p.id, p.min_plain, p.max_plain))
+            .map(|p| (p.id, p.min_plain, p.max_plain, p.automatable))
             .collect();
         domains.sort_unstable_by_key(|p| p.0);
-        for (index, &(id, min, max)) in domains.iter().enumerate() {
+        // Reject the whole manifest before touching the published table.
+        for (index, &(id, min, max, _)) in domains.iter().enumerate() {
             if !min.is_finite()
                 || !max.is_finite()
                 || min > max
@@ -12313,54 +12543,79 @@ impl SandboxTransport {
                     "invalid plain parameter domain manifest".to_owned(),
                 ));
             }
+        }
+        // A CLAP restart republishes the table while the parent keeps validating
+        // values. `PARAMETER_DOMAIN_KIND` doubles as a sequence: zero means the
+        // normalized domain, odd means a published table, and even means the single
+        // writer is replacing it. Readers reject when it is even or has moved.
+        let kind = self.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let mut writing = (kind.load(Ordering::SeqCst) | 1).wrapping_add(1);
+        if writing == 0 {
+            writing = 2;
+        }
+        kind.store(writing, Ordering::SeqCst);
+        for (index, &(id, min, max, auto)) in domains.iter().enumerate() {
             let base = AU_PARAMETER_DOMAINS_BASE + index * 24;
-            self.atomic_u32(base).store(id, Ordering::Relaxed);
+            // CLAP only: use the reserved word of the existing 24-byte row.
+            if clap {
+                self.atomic_u32(base + 4)
+                    .store(u32::from(auto), Ordering::SeqCst);
+            }
+            self.atomic_u32(base).store(id, Ordering::SeqCst);
             self.atomic_u64(base + 8)
-                .store(min.to_bits(), Ordering::Relaxed);
+                .store(min.to_bits(), Ordering::SeqCst);
             self.atomic_u64(base + 16)
-                .store(max.to_bits(), Ordering::Relaxed);
+                .store(max.to_bits(), Ordering::SeqCst);
         }
         self.atomic_u32(AU_PARAMETER_DOMAIN_COUNT)
-            .store(domains.len() as u32, Ordering::Release);
-        self.atomic_u32(PARAMETER_DOMAIN_KIND)
-            .store(1, Ordering::Release);
+            .store(domains.len() as u32, Ordering::SeqCst);
+        kind.store(writing | 1, Ordering::SeqCst);
         Ok(())
     }
 
     fn parameter_value_is_valid(&self, parameter_id: u32, value: f64) -> bool {
+        self.parameter_allowed(parameter_id, value, false)
+    }
+    fn parameter_allowed(&self, parameter_id: u32, value: f64, automation: bool) -> bool {
         if !value.is_finite() {
             return false;
         }
-        if self
-            .atomic_u32(PARAMETER_DOMAIN_KIND)
-            .load(Ordering::Acquire)
-            == 1
-        {
-            if !(value as f32).is_finite() {
+        let kind = self.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let published = kind.load(Ordering::SeqCst);
+        if published != 0 {
+            // Even: the child is replacing the table. Reject instead of waiting.
+            if published & 1 == 0 || !(value as f32).is_finite() {
                 return false;
             }
             let mut low = 0;
             let mut high = self
                 .atomic_u32(AU_PARAMETER_DOMAIN_COUNT)
-                .load(Ordering::Acquire) as usize;
+                .load(Ordering::SeqCst) as usize;
             if high > AU_PARAMETER_DOMAIN_CAPACITY {
                 return false;
             }
+            let mut valid = false;
             while low < high {
                 let mid = low + (high - low) / 2;
                 let base = AU_PARAMETER_DOMAINS_BASE + mid * 24;
-                let id = self.atomic_u32(base).load(Ordering::Relaxed);
+                let id = self.atomic_u32(base).load(Ordering::SeqCst);
                 if id < parameter_id {
                     low = mid + 1;
                 } else if id > parameter_id {
                     high = mid;
                 } else {
-                    let min = f64::from_bits(self.atomic_u64(base + 8).load(Ordering::Relaxed));
-                    let max = f64::from_bits(self.atomic_u64(base + 16).load(Ordering::Relaxed));
-                    return min.is_finite() && max.is_finite() && min <= value && value <= max;
+                    let min = f64::from_bits(self.atomic_u64(base + 8).load(Ordering::SeqCst));
+                    let max = f64::from_bits(self.atomic_u64(base + 16).load(Ordering::SeqCst));
+                    valid = (!automation || self.atomic_u32(base + 4).load(Ordering::SeqCst) == 1)
+                        && min.is_finite()
+                        && max.is_finite()
+                        && min <= value
+                        && value <= max;
+                    break;
                 }
             }
-            return false;
+            // A table replaced during the search may have mixed old and new rows.
+            return valid && kind.load(Ordering::SeqCst) == published;
         }
         (0.0..=1.0).contains(&value)
             || (parameter_id == MIDI_PROBE_STALL_PARAMETER && (0.0..=400.0).contains(&value))
@@ -20769,6 +21024,59 @@ mod parameter_domain_wire_regressions {
         ] {
             assert!(!transport.parameter_value_is_valid(id, value));
         }
+    }
+    #[test]
+    fn plain_domains_are_rejected_while_being_replaced() {
+        let transport = SandboxTransport::create(0).unwrap();
+        transport
+            .initialize_plain_parameter_domains(&[parameter(7, 0.0, 1.0)])
+            .unwrap();
+        let kind = transport.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let published = kind.load(Ordering::SeqCst);
+        assert_eq!(published & 1, 1);
+        assert!(transport.parameter_value_is_valid(7, 0.5));
+        kind.store(published + 1, Ordering::SeqCst);
+        assert!(!transport.parameter_value_is_valid(7, 0.5));
+        kind.store(published, Ordering::SeqCst);
+        transport
+            .initialize_plain_parameter_domains(&[parameter(7, 10.0, 11.0)])
+            .unwrap();
+        assert_ne!(kind.load(Ordering::SeqCst), published);
+        assert!(!transport.parameter_value_is_valid(7, 0.5));
+        assert!(transport.parameter_value_is_valid(7, 10.5));
+        // A rejected manifest leaves the published table in place.
+        assert!(
+            transport
+                .initialize_plain_parameter_domains(&[parameter(7, 1.0, 0.0)])
+                .is_err()
+        );
+        assert!(transport.parameter_value_is_valid(7, 10.5));
+    }
+    #[test]
+    fn replaced_plain_domains_are_never_read_as_a_mixture() {
+        let transport = SandboxTransport::create(0).unwrap();
+        let low: Vec<_> = (0..64).map(|id| parameter(id, 0.0, 1.0)).collect();
+        let high: Vec<_> = (0..64).map(|id| parameter(id, 10.0, 11.0)).collect();
+        transport.initialize_plain_parameter_domains(&low).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    transport.initialize_plain_parameter_domains(&high).unwrap();
+                    transport.initialize_plain_parameter_domains(&low).unwrap();
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            // 5.0 is in neither table. Only a row mixing the old minimum with the
+            // new maximum would admit it.
+            while !done.load(Ordering::SeqCst) {
+                for id in 0..64 {
+                    assert!(!transport.parameter_value_is_valid(id, 5.0));
+                }
+            }
+        });
+        assert!(transport.parameter_value_is_valid(63, 0.5));
+        assert!(!transport.parameter_value_is_valid(63, 10.5));
     }
     #[test]
     fn invalid_display_domain_metadata_is_rejected_before_ready() {

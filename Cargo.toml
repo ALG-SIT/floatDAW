@@ -19,6 +19,7 @@ members = [
     "crates/float-vst3",
     "crates/float-self-clap",
     "crates/float-tools",
+    "crates/float-runtime",
     "crates/float-datafactory",
     "apps/desktop/src-tauri",
 ]

@@ -10,7 +10,7 @@ license.workspace = true
 test-lifecycle = []
 
 [dependencies]
-clack-extensions = { version = "0.1.0", features = ["clack-host", "audio-ports", "note-ports", "latency", "params", "state"] }
+clack-extensions = { version = "0.1.0", features = ["clack-host", "audio-ports", "note-ports", "latency", "params", "state", "render"] }
 clack-host = "0.1.0"
 clap-sys = "0.5.0"
 thiserror.workspace = true

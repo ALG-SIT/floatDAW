@@ -237,7 +237,7 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           dpkg-deb -x "$deb" "$work/pkg"
-          for bin in float-desktop floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
+          for bin in float-desktop float-headless floatctl float-plugin-host float-vst3-scanner float-mp3-encoder; do
             floor=$(objdump -T "$work/pkg/usr/bin/$bin" | awk '$2!="w"' \
               | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 || true)
             echo "$bin glibc floor: ${floor:-none}"
@@ -253,6 +253,18 @@ jobs:
             exit 1
           fi
           bash scripts/release-linux.sh "$deb" "$RUNNER_TEMP/linux-release"
+
+      - name: Verify the shipped portable archive without GTK
+        shell: bash
+        run: |
+          set -euo pipefail
+          archives=("$RUNNER_TEMP/linux-release/"*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          archive=${archives[0]}
+          portable=$(mktemp -d)
+          trap 'rm -rf "$portable"' EXIT
+          tar -xzf "$archive" -C "$portable" --strip-components=1
+          scripts/verify-linux-headless.sh --portable "$portable" "$RUNNER_TEMP/portable-no-gtk" debian:13-slim ubuntu:26.04
 
       # deb を実際に導入し、.floatproj の関連付け（MIME 型、既定アプリ、Exec のファイル引数、
       # desktop-file-validate）と、ファイルマネージャーと同じ経路（gio open）での起動を確かめる。
@@ -286,6 +298,7 @@ jobs:
           name: float-daw-linux-x86_64
           path: |
             ${{ runner.temp }}/linux-release/**
+            ${{ runner.temp }}/portable-no-gtk/**
             apps/desktop/src-tauri/binaries/sidecars.manifest.json
           if-no-files-found: error
           retention-days: 14

@@ -1,0 +1,67 @@
+[package]
+name = "float-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+e2e = []
+test-support = []
+
+[dependencies]
+float-core = { path = "../float-core" }
+float-dsp = { path = "../float-dsp" }
+float-engine = { path = "../float-engine" }
+float-media = { path = "../float-media" }
+float-plugin = { path = "../float-plugin" }
+float-ml = { path = "../float-ml" }
+float-persist = { path = "../float-persist" }
+float-sound-embedding = { path = "../float-sound-embedding" }
+float-tools = { path = "../float-tools" }
+hound.workspace = true
+rubato.workspace = true
+serde.workspace = true
+blake3.workspace = true
+base64 = "0.22"
+ring = "0.17"
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = "0.1.20"
+plist = "1.9"
+walkdir = "2.5"
+regex = "1.12"
+schemars.workspace = true
+tempfile = "3.27"
+thiserror.workspace = true
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "time", "net", "sync", "process", "io-util", "fs"] }
+axum = "0.8"
+portable-pty = "0.9"
+rmcp = { version = "1.7.0", features = ["transport-streamable-http-server"] }
+tokio-stream = "0.1"
+uuid.workspace = true
+reqwest = { version = "0.13.4", features = ["json", "form"] }
+sha2.workspace = true
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+keyring = { version = "3", default-features = false }
+dotenvy = "0.15"
+tokio-util = { version = "0.7.18" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["linux-native-sync-persistent"] }
+zeroize = "=1.8.1"
+
+[dev-dependencies]
+float-engine = { path = "../float-engine", features = ["test-offline-render-admission"] }
+tokio = { version = "1.52.3", features = ["test-util"] }

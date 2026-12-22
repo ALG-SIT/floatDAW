@@ -381,7 +381,7 @@ pub(crate) async fn apply<R: Runtime>(
 }
 
 fn install_alone(install: impl FnOnce() -> Result<(), UpdateError>) -> Result<(), UpdateError> {
-    let _only = instances::only_instance()?;
+    let _only = float_runtime::instances::only_instance().ok_or(UpdateError::OtherInstances)?;
     install()
 }
 
@@ -442,7 +442,6 @@ fn install_and_exit<R: Runtime>(
 
 #[cfg(unix)]
 mod archive;
-pub(crate) mod instances;
 
 #[cfg(target_os = "linux")]
 #[path = "app_update/linux.rs"]

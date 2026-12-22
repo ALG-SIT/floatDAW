@@ -55,6 +55,17 @@ class WorkflowWiringTests(unittest.TestCase):
                 with self.subTest(job=job, command=command):
                     self.assertIn('run: |\n          sudo prlimit --pid $$ --memlock=268435456:268435456\n          ' + command, body)
 
+    def test_release_checks_extracted_portable_before_upload(self):
+        release = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
+        body = re.search(r'(?ms)^  linux-portable:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', release).group(1)
+        self.assertRegex(body, r'for bin in [^;]+float-headless[^;]*; do')
+        step = body.split('bash scripts/release-linux.sh', 1)[1].split('uses: actions/upload-artifact', 1)[0]
+        self.assertIn('"$RUNNER_TEMP/linux-release/"*.tar.gz', step)
+        self.assertIn('tar -xzf "$archive" -C "$portable" --strip-components=1', step)
+        self.assertIn('scripts/verify-linux-headless.sh --portable "$portable"', step)
+        self.assertIn('debian:13-slim ubuntu:26.04', step)
+        self.assertIn('${{ runner.temp }}/portable-no-gtk/**', body)
+
     def test_release_vst3_uses_runner_memlock_limit(self):
         release = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
         body = re.search(r'(?ms)^  linux-portable:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)', release).group(1)
@@ -96,9 +107,20 @@ class WorkflowWiringTests(unittest.TestCase):
         for text in ('macos-', 'windows-', 'platform-build', 'lane_platform', "runner.os == '"):
             with self.subTest(text=text):
                 self.assertNotIn(text, WORKFLOW)
-        for runner in re.findall(r'runs-on:\s*(.+)', WORKFLOW):
-            with self.subTest(runner=runner):
-                self.assertEqual(runner.strip(), 'ubuntu-latest')
+        for job, body in re.findall(r'(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', WORKFLOW):
+            for runner in re.findall(r'runs-on:\s*(.+)', body):
+                if job != 'backend':
+                    self.assertEqual(runner.strip(), 'ubuntu-latest', job)
+
+    def test_backend_matches_portable_build_and_checks_both_entry_points(self):
+        release = (Path(__file__).resolve().parents[1] / '.github/workflows/release.yml').read_text()
+        portable = re.search(r'(?ms)^  linux-portable:\n(.*?)(?=^  [\w-]+:\n|\Z)', release).group(1)
+        backend = re.search(r'(?ms)^  backend:\n(.*?)(?=^  [\w-]+:\n|\Z)', WORKFLOW).group(1)
+        runner = re.search(r'(?m)^    runs-on: (ubuntu-\d+\.\d+)\s*$', portable).group(1)
+        self.assertIn(f'    runs-on: {runner}\n', backend)
+        self.assertIn('scripts/verify-linux-headless.sh target/debug', backend)
+        self.assertIn('--headless-smoke --expect-runtime float-desktop', backend)
+        self.assertIn('scripts/agent_accept.sh --expect-headless', backend)
 
     def test_workflow_uses_only_github_hosted_runners(self):
         for text in ('CI_HEAVY_RUNNER', 'self-hosted', 'vars.'):

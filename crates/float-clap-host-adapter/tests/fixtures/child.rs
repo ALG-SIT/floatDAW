@@ -5,7 +5,7 @@
 use clap_sys::{
     entry::*,
     events::*,
-    ext::{audio_ports::*, latency::*, note_ports::*, params::*, state::*},
+    ext::{audio_ports::*, latency::*, note_ports::*, params::*, render::*, state::*},
     factory::plugin_factory::*,
     host::*,
     plugin::*,
@@ -14,7 +14,7 @@ use clap_sys::{
     version::*,
 };
 use std::{
-    ffi::{c_char, c_void, CStr},
+    ffi::{CStr, c_char, c_void},
     ptr::{addr_of, null},
 };
 const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
@@ -31,10 +31,19 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
-static IDS: [clap_plugin_descriptor; 16] = [
+// Engine builds need a non-unity default without sending parameter edits.
+static SHORT_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const LOG: Option<&str> = option_env!("FLOAT_TEST_CLAP_LOG");
+const DEFAULT_DB: f64 = if LOG.is_some() { -6.0 } else { 0.0 };
+const SYNTH_FEATURES: [*const c_char; 2] = [c"instrument".as_ptr(), null()];
+static IDS: [clap_plugin_descriptor; 25] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
-    descriptor(c"test.synth"),
+    clap_plugin_descriptor {
+        features: SYNTH_FEATURES.as_ptr(),
+        ..descriptor(c"test.synth")
+    },
     descriptor(c"test.basic"),
     descriptor(c"test.abort"),
     descriptor(c"test.midi"),
@@ -48,6 +57,15 @@ static IDS: [clap_plugin_descriptor; 16] = [
     descriptor(c"test.hang"),
     descriptor(c"test.slow"),
     descriptor(c"test.mainq"),
+    descriptor(c"test.park"),
+    descriptor(c"test.restart"),
+    descriptor(c"test.badports"),
+    descriptor(c"test.initial"),
+    descriptor(c"test.renderabort"),
+    descriptor(c"test.renderhang"),
+    descriptor(c"test.reject"),
+    descriptor(c"test.savehang"),
+    descriptor(c"test.busy"),
 ];
 /// Set by work that `test.mainq` posts from the audio thread to the main queue.
 static MAIN_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -58,25 +76,42 @@ mod main_queue {
     pub struct Queue([u8; 0]);
     extern "C" {
         pub static _dispatch_main_q: Queue;
-        pub fn dispatch_async_f(q: *const Queue, context: *mut c_void, work: extern "C" fn(*mut c_void));
+        pub fn dispatch_async_f(
+            q: *const Queue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
     }
     pub extern "C" fn ran(_: *mut c_void) {
         super::MAIN_RAN.store(true, Ordering::Release)
     }
 }
 struct Data {
+    abort: bool,
     host: *const clap_host,
-    db: f64,
+    offline: bool,
+    starts: u32,
+    stops: u32,
+    /// f64 bits. Main reads the value while audio writes it.
+    db: std::sync::atomic::AtomicU64,
     voice: f32,
     delay: usize,
     pending: u8,
     ring: [[f32; 64]; 2],
     pos: usize,
 }
-// SAFETY: create installs exactly one Data per plugin. No concurrent access
-// by main and audio in this fixture; destroy reclaims both allocations once.
+// SAFETY: create installs exactly one Data per plugin. Main and audio do not
+// call this at the same time; destroy reclaims both allocations once.
 unsafe fn data<'a>(p: *const clap_plugin) -> &'a mut Data {
     &mut *(*p).plugin_data.cast::<Data>()
+}
+// SAFETY: as above. Only the atomic field is borrowed, so main may read the
+// gain while audio holds the rest of Data.
+unsafe fn db<'a>(p: *const clap_plugin) -> &'a std::sync::atomic::AtomicU64 {
+    &*addr_of!((*(*p).plugin_data.cast::<Data>()).db)
+}
+unsafe fn gain(p: *const clap_plugin) -> f64 {
+    f64::from_bits(db(p).load(std::sync::atomic::Ordering::Relaxed))
 }
 unsafe fn id(p: *const clap_plugin) -> &'static CStr {
     CStr::from_ptr((*(*p).desc).id)
@@ -93,9 +128,27 @@ unsafe extern "C" fn create(
         return null();
     };
     eprintln!("fixture: create {}", CStr::from_ptr(name).to_string_lossy());
+    let mut abort = true;
+    if let Some(root) = LOG {
+        use std::io::Write;
+        let id = CStr::from_ptr(name).to_str().unwrap();
+        let log = std::path::Path::new(root).join(format!("{id}.pid"));
+        // Only the first incarnation crashes; explicit retry restores sound.
+        abort = !log.exists();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(log)
+            .unwrap();
+        writeln!(file, "{}", std::process::id()).unwrap();
+    }
     let d = Data {
+        abort,
         host,
-        db: 0.,
+        offline: false,
+        starts: 0,
+        stops: 0,
+        db: std::sync::atomic::AtomicU64::new(DEFAULT_DB.to_bits()),
         voice: 0.,
         delay: 0,
         pending: 37,
@@ -108,7 +161,7 @@ unsafe extern "C" fn create(
         init: Some(ok),
         destroy: Some(destroy),
         activate: Some(activate),
-        deactivate: Some(noop),
+        deactivate: Some(deactivate),
         start_processing: Some(ok),
         stop_processing: Some(noop),
         reset: Some(reset),
@@ -131,14 +184,43 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     d.pos = 0;
     d.voice = 0.;
 }
+unsafe extern "C" fn deactivate(p: *const clap_plugin) {
+    data(p).stops += 1;
+}
 unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
-    if id(p) == c"test.slow" {
+    if id(p) == c"test.slow" && !data(p).offline {
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
     reset(p);
     let d = data(p);
+    d.starts += 1;
+
+    if id(p) == c"test.busy" && d.starts > 1 {
+        if d.pending == 19 {
+            loop {
+                std::thread::park();
+            }
+        }
+        if d.pending == 21 {
+            SHORT_RESTART.store(true, std::sync::atomic::Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(480));
+        } else if let Some(root) = LOG {
+            let root = std::path::Path::new(root);
+            std::fs::write(root.join("restarting"), []).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !root.join("resume").exists() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1300));
+        }
+    }
+    if id(p) == c"test.initial" && d.starts == 1 {
+        d.pending = 13;
+        (*d.host).request_restart.unwrap()(d.host);
+    }
     d.delay = d.pending.into();
-    if id(p) == c"test.delay" {
+    if matches!(id(p).to_bytes(), b"test.delay" | b"test.restart") {
         let h = d.host;
         let ext =
             (*h).get_extension.unwrap()(h, CLAP_EXT_LATENCY.as_ptr()).cast::<clap_host_latency>();
@@ -152,15 +234,47 @@ unsafe extern "C" fn latency(p: *const clap_plugin) -> u32 {
     data(p).delay as u32
 }
 unsafe extern "C" fn save(p: *const clap_plugin, s: *const clap_ostream) -> bool {
+    if id(p) == c"test.savehang" {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    if id(p) == c"test.park" && !quiet() {
+        return false;
+    }
+    if id(p) == c"test.gain" {
+        let bytes = gain(p).to_le_bytes();
+        return (*s).write.unwrap()(s, bytes.as_ptr().cast(), 8) == 8;
+    }
     (*s).write.unwrap()(s, addr_of!(data(p).pending).cast(), 1) == 1
 }
 unsafe extern "C" fn load(p: *const clap_plugin, s: *const clap_istream) -> bool {
+    if id(p) == c"test.park" {
+        return quiet();
+    }
+    if id(p) == c"test.gain" {
+        let mut bytes = [0u8; 8];
+        if (*s).read.unwrap()(s, bytes.as_mut_ptr().cast(), 8) != 8 {
+            return false;
+        }
+        let db = f64::from_le_bytes(bytes);
+        if !(-24.0..=24.0).contains(&db) {
+            return false;
+        }
+        self::db(p).store(db.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let mut n = 0u8;
     if (*s).read.unwrap()(s, (&mut n as *mut u8).cast(), 1) != 1 || !(1..=64).contains(&n) {
         return false;
     }
     let d = data(p);
     d.pending = n;
+    if id(p) == c"test.busy" {
+        // Apply the new preset on the first audio block, not inside load.
+        d.db.store((-6f64).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let h = d.host;
     (*h).request_restart.unwrap()(h);
     (*h).request_process.unwrap()(h);
@@ -194,7 +308,8 @@ unsafe extern "C" fn audio_get(
             _ if i == 0 => CLAP_AUDIO_PORT_IS_MAIN,
             _ => 0,
         },
-        channel_count: if id(p) == c"test.wide" {
+        channel_count: if id(p) == c"test.wide" || (id(p) == c"test.badports" && data(p).stops > 0)
+        {
             6
         } else if i == 1 {
             1
@@ -210,7 +325,7 @@ unsafe extern "C" fn note_count(_: *const clap_plugin, input: bool) -> u32 {
     input.into()
 }
 unsafe extern "C" fn note_get(
-    _: *const clap_plugin,
+    p: *const clap_plugin,
     i: u32,
     input: bool,
     info: *mut clap_note_port_info,
@@ -221,26 +336,41 @@ unsafe extern "C" fn note_get(
     info.write(clap_note_port_info {
         id: 42,
         name: [0; 256],
-        supported_dialects: CLAP_NOTE_DIALECT_CLAP,
+        supported_dialects: CLAP_NOTE_DIALECT_CLAP
+            | if id(p) == c"test.gain" {
+                CLAP_NOTE_DIALECT_MIDI
+            } else {
+                0
+            },
         preferred_dialect: CLAP_NOTE_DIALECT_CLAP,
     });
     true
 }
+fn parameter_count() -> u32 {
+    if LOG.is_some_and(|dir| std::path::Path::new(dir).join("many").exists()) {
+        260
+    } else {
+        3
+    }
+}
 unsafe extern "C" fn param_count(_: *const clap_plugin) -> u32 {
-    3
+    parameter_count()
 }
 unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_param_info) -> bool {
-    if i > 2 {
+    if i >= parameter_count() {
         return false;
     }
     // SAFETY: all fields are C numbers, byte arrays or nullable cookie.
     let mut x: clap_param_info = std::mem::zeroed();
     x.id = 7 + i;
+    x.default_value = DEFAULT_DB;
     x.min_value = -24.;
     x.max_value = 24.;
     x.flags = match i {
+        0 if RESTARTED.load(std::sync::atomic::Ordering::Acquire) => 0,
         0 => CLAP_PARAM_IS_AUTOMATABLE,
         1 => CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_STEPPED,
+        2 if LOG.is_some() => CLAP_PARAM_IS_STEPPED,
         _ => CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED,
     };
     x.name[0] = if i == 0 { 71 } else { 77 };
@@ -250,15 +380,74 @@ unsafe extern "C" fn param_get(_: *const clap_plugin, i: u32, info: *mut clap_pa
 unsafe extern "C" fn extension(p: *const clap_plugin, name: *const c_char) -> *const c_void {
     match (CStr::from_ptr(name).to_bytes(), id(p).to_bytes()) {
         (b"clap.audio-ports", _) => addr_of!(AUDIO).cast(),
-        (b"clap.note-ports", b"test.synth" | b"test.midi" | b"test.flood") => {
+        (b"clap.note-ports", b"test.synth" | b"test.midi" | b"test.flood" | b"test.gain") => {
             addr_of!(NOTES).cast()
         }
-        (b"clap.params", b"test.gain") => addr_of!(PARAMS).cast(),
-        (b"clap.latency", b"test.delay") => addr_of!(LATENCY).cast(),
-        (b"clap.state", b"test.delay") => addr_of!(STATE).cast(),
+        (b"clap.params", b"test.gain" | b"test.busy") => addr_of!(PARAMS).cast(),
+        (b"clap.latency", b"test.delay" | b"test.restart" | b"test.initial") => {
+            addr_of!(LATENCY).cast()
+        }
+        (
+            b"clap.render",
+            b"test.slow" | b"test.renderabort" | b"test.renderhang" | b"test.reject",
+        ) => addr_of!(RENDER).cast(),
+        (
+            b"clap.state",
+            b"test.delay" | b"test.gain" | b"test.park" | b"test.savehang" | b"test.busy",
+        ) => addr_of!(STATE).cast(),
         _ => null(),
     }
 }
+// One test.park instance per child. Independent atomic probe, no Data borrow across sleep.
+static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn quiet() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let before = CALLS.load(SeqCst);
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    CALLS.load(SeqCst) == before
+}
+unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bool {
+    if key == 7 && SHORT_RESTART.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(510));
+    }
+    if id(p) == c"test.busy" && key == 9 {
+        loop {
+            std::thread::park();
+        }
+    }
+    if id(p) == c"test.busy" && key == 8 {
+        // How many blocks audio processed while main was inside this call.
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = CALLS.load(SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        out.write(f64::from(CALLS.load(SeqCst) - before));
+        return true;
+    }
+    // SAFETY: the host supplies one writable f64. Audio may be running.
+    out.write(match key {
+        7 | 9..=266 => gain(p),
+        8 => 1.,
+        _ => return false,
+    });
+    true
+}
+unsafe extern "C" fn render(p: *const clap_plugin, mode: clap_plugin_render_mode) -> bool {
+    match id(p).to_bytes() {
+        b"test.renderabort" => std::process::abort(),
+        b"test.renderhang" => loop {
+            std::thread::park()
+        },
+        b"test.reject" => false,
+        _ => {
+            data(p).offline = mode == CLAP_RENDER_OFFLINE;
+            true
+        }
+    }
+}
+static RENDER: clap_plugin_render = clap_plugin_render {
+    has_hard_realtime_requirement: None,
+    set: Some(render),
+};
 static AUDIO: clap_plugin_audio_ports = clap_plugin_audio_ports {
     count: Some(audio_count),
     get: Some(audio_get),
@@ -270,7 +459,7 @@ static NOTES: clap_plugin_note_ports = clap_plugin_note_ports {
 static PARAMS: clap_plugin_params = clap_plugin_params {
     count: Some(param_count),
     get_info: Some(param_get),
-    get_value: None,
+    get_value: Some(value),
     value_to_text: None,
     text_to_value: None,
     flush: None,
@@ -298,12 +487,15 @@ unsafe extern "C" fn process(
             main_queue::ran,
         );
     }
+    if LOG.is_some() && kind == b"test.basic" && b.frames_count == 127 {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
     if kind == b"test.hang" {
         loop {
             std::thread::park();
         }
     }
-    if kind == b"test.abort" {
+    if kind == b"test.abort" && data(p).abort {
         eprintln!("fixture: abort in process");
         std::process::abort()
     }
@@ -343,6 +535,31 @@ unsafe extern "C" fn process(
         }
     }
     let d = data(p);
+    if matches!(kind, b"test.park" | b"test.busy") {
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    // A loaded preset (61) or a short live block requests a slow restart.
+    if ((kind == b"test.busy" && (d.pending == 61 || matches!(b.frames_count, 17 | 19 | 21)))
+        || (LOG.is_some() && kind == b"test.gain" && b.frames_count == 23))
+        && d.starts == 1
+    {
+        if kind == b"test.gain" {
+            RESTARTED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        d.pending = b.frames_count as u8;
+        (*d.host).request_restart.unwrap()(d.host);
+    }
+    // A short control block triggers a real request_restart without state I/O.
+    if (matches!(kind, b"test.restart" | b"test.badports")
+        || (LOG.is_some() && kind == b"test.delay" && b.frames_count == 17))
+        && d.pending == 37
+    {
+        d.pending = 13;
+        (*d.host).request_restart.unwrap()(d.host);
+    }
+    if kind == b"test.slow" {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     let events = &*b.in_events;
     let mut index = 0;
     for frame in 0..b.frames_count as usize {
@@ -353,7 +570,10 @@ unsafe extern "C" fn process(
             }
             index += 1;
             match (*event).type_ {
-                CLAP_EVENT_PARAM_VALUE => d.db = (*event.cast::<clap_event_param_value>()).value,
+                CLAP_EVENT_PARAM_VALUE => d.db.store(
+                    (*event.cast::<clap_event_param_value>()).value.to_bits(),
+                    std::sync::atomic::Ordering::Relaxed,
+                ),
                 CLAP_EVENT_NOTE_ON => d.voice = 0.5,
                 CLAP_EVENT_NOTE_OFF => d.voice = 0.,
                 _ => (),
@@ -373,7 +593,13 @@ unsafe extern "C" fn process(
                 *(*(*b.audio_inputs).data32.add(ch)).add(frame)
             };
             let y = match kind {
-                b"test.gain" => x * 10f32.powf(d.db as f32 / 20.),
+                b"test.slow" => x + d.offline as u8 as f32,
+                b"test.restart" | b"test.initial" => (10 * d.starts + d.stops) as f32,
+                b"test.abort" if LOG.is_some() => -x,
+                b"test.gain" => {
+                    let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
+                    x * 10f32.powf(db as f32 / 20.)
+                }
                 b"test.delay" => std::mem::replace(&mut d.ring[ch][d.pos], x),
                 b"test.aux" => x + *(*(*b.audio_inputs.add(1)).data32).add(frame),
                 b"test.clock" => b.steady_time as f32,

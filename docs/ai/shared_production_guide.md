@@ -131,7 +131,7 @@ capture／export済みWAVも共通APIで数値化する。PCM 8／16／24／32-b
 既存runtimeがあればそれへ接続し、stdio自身が起動したruntimeだけを終了時にshutdownする。
 Windowsでは同梱`floatctl`のautomation経路を使い、機能の限られたengine-only fallbackへ切り替えない。
 
-開発時は`cargo build -p float-desktop -p float-tools --bins`で共有runtimeとCLIを揃えてから、
+開発時は`cargo build -p float-desktop -p float-runtime -p float-tools --bins`で共有runtimeとCLIを揃えてから、
 `cargo test -p float-tools --test mcp_stdio`または`python3 scripts/shared_production_accept.py --keep`を実行する。
 制作パネルの「更新」で、外部Agentが追加・更新したsession/branchを再取得できる。
 

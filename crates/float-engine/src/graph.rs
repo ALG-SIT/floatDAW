@@ -61,6 +61,21 @@ const STOP_RELEASE_EVENT_BUDGET: usize = 1_024;
 const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
 const CONTEXT_GAIN_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-context-gain-test";
 
+pub(crate) fn clap_edit_error() -> GraphCompileError {
+    GraphCompileError::UnsupportedProfile {
+        feature: "external CLAP parameter",
+        reason: "expected a writable decimal ID and Plain value in the current child domain; retry after restart",
+    }
+}
+pub(crate) fn external_clap_parameter_id(parameter: &str) -> Option<u32> {
+    if !parameter.bytes().all(|b| b.is_ascii_digit())
+        || (parameter.len() > 1 && parameter.starts_with('0'))
+    {
+        return None;
+    }
+    parameter.parse().ok().filter(|id| *id != u32::MAX)
+}
+
 // The staged producer and the direct setter accept the same legacy IDs.
 fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
     if parameter == "gain" {
@@ -516,6 +531,7 @@ enum PluginPreloadKind {
         class_id: Option<String>,
     },
     Au(String),
+    Clap(PathBuf),
 }
 
 struct PluginPreloadTask {
@@ -555,6 +571,7 @@ fn preload_foreign_processors(
     project: &Project,
     pool: &BuiltinProcessorPool,
     block_frames: usize,
+    clap_binaries: &HashMap<InstanceId, ClapBinary>,
 ) -> HashMap<InstanceId, Result<Arc<SandboxGainChain>, String>> {
     let mut tasks = VecDeque::new();
     let mut known_failures = HashMap::new();
@@ -577,7 +594,12 @@ fn preload_foreign_processors(
                     effect.plugin_id().id
                 ))
                 || pool
-                    .adopt_foreign(effect, project.meta().sample_rate(), block_frames)
+                    .adopt_foreign(
+                        effect,
+                        project.meta().sample_rate(),
+                        block_frames,
+                        clap_binaries.get(&effect.id()),
+                    )
                     .is_some()
             {
                 continue;
@@ -601,6 +623,12 @@ fn preload_foreign_processors(
                 float_core::PluginBackendKind::Au => {
                     PluginPreloadKind::Au(effect.plugin_id().id.clone())
                 }
+                float_core::PluginBackendKind::Clap => {
+                    let Some((bundle, _)) = clap_binaries.get(&effect.id()) else {
+                        continue;
+                    };
+                    PluginPreloadKind::Clap(bundle.clone())
+                }
                 _ => continue,
             };
             let identity = ForeignStartIdentity {
@@ -612,11 +640,12 @@ fn preload_foreign_processors(
                             .and_then(|metadata| metadata.modified())
                             .ok(),
                     )),
+                    PluginPreloadKind::Clap(_) => clap_binaries.get(&effect.id()).cloned(),
                     PluginPreloadKind::Au(_) => None,
                 },
                 class_id: match &kind {
                     PluginPreloadKind::Vst3 { class_id, .. } => class_id.clone(),
-                    PluginPreloadKind::Au(_) => None,
+                    PluginPreloadKind::Au(_) | PluginPreloadKind::Clap(_) => None,
                 },
                 sample_rate: project.meta().sample_rate(),
                 vst3_process_mode: compiler.vst3_process_mode,
@@ -665,6 +694,20 @@ fn preload_foreign_processors(
                                 bundle,
                                 class_id.as_deref(),
                                 options,
+                                compiler.offline_cancelled.clone(),
+                            )
+                        }
+                        PluginPreloadKind::Clap(bundle) => {
+                            SandboxGainChain::new_clap_with_offline_stop(
+                                bundle,
+                                &task.identity.plugin_id.id,
+                                float_plugin_sandbox::SandboxPrepareOptions {
+                                    sample_rate,
+                                    max_block_frames:
+                                        float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                    offline_rendering: compiler.offline_rendering,
+                                    ..Default::default()
+                                },
                                 compiler.offline_cancelled.clone(),
                             )
                         }
@@ -1390,12 +1433,31 @@ pub struct PluginHealthSnapshot {
     pub latency_replan_required: bool,
 }
 
+/// Explicit, local CLAP discovery scope. Absent by default. Project data can
+/// select only a verified descriptor ID, never a search root or a binary.
+#[derive(Clone, Debug)]
+pub struct ExternalClapCatalog {
+    /// Ordered roots used by the scanner.
+    pub directories: Vec<PathBuf>,
+    /// Cache populated by the isolated scanner for these roots.
+    pub cache_directory: PathBuf,
+}
+
+impl ExternalClapCatalog {
+    pub(crate) fn resolve(&self, id: &str) -> Option<float_plugin::PluginDescriptor> {
+        float_plugin::resolve_clap_descriptor_in(id, &self.directories, &self.cache_directory)
+    }
+}
+
+type ClapBinary = (PathBuf, Option<std::time::SystemTime>);
+
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
 #[derive(Clone, Default)]
 pub struct GraphCompiler {
     precompile_cache: Arc<Mutex<PrecompileCache>>,
     /// Shared by clones, so a proposal compile and the commit compile agree.
     foreign_start_failures: Arc<Mutex<ForeignStartFailures>>,
+    pub(crate) external_clap: Option<ExternalClapCatalog>,
     project_dir: Option<PathBuf>,
     staged_plugin_states: Option<Arc<HashMap<String, Vec<u8>>>>,
     captured_state_locations: HashMap<(InstanceId, String), PathBuf>,
@@ -1946,6 +2008,7 @@ impl GraphCompiler {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             foreign_start_failures: Arc::default(),
+            external_clap: None,
             project_dir: None,
             staged_plugin_states: None,
             captured_state_locations: HashMap::new(),
@@ -1965,6 +2028,7 @@ impl GraphCompiler {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             foreign_start_failures: Arc::default(),
+            external_clap: None,
             project_dir: Some(project_dir.into()),
             staged_plugin_states: None,
             captured_state_locations: HashMap::new(),
@@ -2164,6 +2228,12 @@ impl GraphCompiler {
     /// Selects own Audio and Bus pan and fader, plus compressor makeup automation.
     pub fn with_semantic_bus_pan_profile(mut self) -> Self {
         self.profile = CompileProfile::SemanticBusPan;
+        self
+    }
+
+    /// Enables isolated external CLAP stages for the selected scan scope.
+    pub fn with_external_clap(mut self, catalog: ExternalClapCatalog) -> Self {
+        self.external_clap = Some(catalog);
         self
     }
 
@@ -2891,7 +2961,21 @@ impl GraphCompiler {
         let solo_plan = SoloPlan::new(project);
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
-        let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
+        // Pin one resolver decision across preload, adoption and compilation.
+        let mut clap_binaries = HashMap::new();
+        if let Some(catalog) = &self.external_clap {
+            for effect in project.tracks().iter().flat_map(|t| t.chain()) {
+                let id = effect.plugin_id();
+                if id.backend == float_core::PluginBackendKind::Clap
+                    && let Some(bundle) = catalog.resolve(&id.id).and_then(|d| d.bundle_path)
+                {
+                    let modified = std::fs::metadata(&bundle).and_then(|m| m.modified()).ok();
+                    clap_binaries.insert(effect.id(), (bundle, modified));
+                }
+            }
+        }
+        let mut preloaded =
+            preload_foreign_processors(self, project, pool, block_frames, &clap_binaries);
         self.check_offline_cancellation()?;
         let mut staged_payload_reserved = 0usize;
         for track in project.tracks().iter().filter(|track| {
@@ -2911,14 +2995,20 @@ impl GraphCompiler {
             let clap_only = !enabled_effects.is_empty()
                 && enabled_effects.iter().all(|effect| {
                     effect.plugin_id().backend == float_core::PluginBackendKind::Clap
-                });
+                })
+                && !track
+                    .chain()
+                    .iter()
+                    .any(|e| clap_binaries.contains_key(&e.id()));
             let mut hosted_specs = Vec::new();
             let mut hosted_processors = Vec::new();
             for effect in track.chain().iter() {
                 self.check_offline_cancellation()?;
                 if !effect.enabled()
-                    && (effect.plugin_id().backend == float_core::PluginBackendKind::Clap
-                        || clap_only)
+                    && (clap_only
+                        || is_retained_self_clap(effect.plugin_id())
+                        || (self.external_clap.is_none()
+                            && effect.plugin_id().backend == float_core::PluginBackendKind::Clap))
                 {
                     // Legacy CLAP chains are rebuilt when enabled. A clap-only
                     // track replaces `processors` below, so bypassed built-ins in
@@ -2980,9 +3070,12 @@ impl GraphCompiler {
                     });
                     continue;
                 }
-                if let Some((chain, timeline_midi_ledger)) =
-                    pool.adopt_foreign(effect, project.meta().sample_rate(), block_frames)
-                {
+                if let Some((chain, timeline_midi_ledger)) = pool.adopt_foreign(
+                    effect,
+                    project.meta().sample_rate(),
+                    block_frames,
+                    clap_binaries.get(&effect.id()),
+                ) {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         match effect.plugin_id().backend {
                             float_core::PluginBackendKind::Vst3 => {
@@ -2990,6 +3083,9 @@ impl GraphCompiler {
                             }
                             float_core::PluginBackendKind::Au => {
                                 validate_music_au_chain(&chain, track.kind())?
+                            }
+                            float_core::PluginBackendKind::Clap => {
+                                validate_external_clap_chain(&chain, track.kind())?
                             }
                             _ => {}
                         }
@@ -3007,7 +3103,58 @@ impl GraphCompiler {
                     });
                     continue;
                 }
-                if effect.plugin_id().backend == float_core::PluginBackendKind::Clap {
+                if effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                    && !is_retained_self_clap(effect.plugin_id())
+                {
+                    if self.external_clap.is_none() && !clap_only {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_mixed_backend_chain_unsupported",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    // No fallback spawn: missing, excluded and refused targets must
+                    // never be retried here or sent to the self-CLAP loader.
+                    let Some(Ok(chain)) = preloaded.remove(&effect.id()) else {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_instantiate_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    };
+                    validate_external_clap_chain(&chain, track.kind())?;
+                    // Private candidate only. Never write an adopted tenant before commit.
+                    if !effect.params().iter().all(|(key, &value)| {
+                        external_clap_parameter_id(key).is_some_and(|parameter_id| {
+                            chain
+                                .flush_clap_parameter(SandboxParameterEvent {
+                                    sample_offset: 0,
+                                    parameter_id,
+                                    value,
+                                })
+                                .is_ok()
+                        })
+                    }) {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_parameter_invalid",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    processors.push(CompiledProcessor {
+                        instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().id.clone(),
+                        bypass_delay: None,
+                        bypassed: AtomicBool::new(!effect.enabled()),
+                        latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
+                        processor: CompiledProcessorKind::SandboxGain(chain),
+                        timeline_midi_ledger: Some(Arc::new(TimelineMidiLedger::new())),
+                        meter: None,
+                        previewed: AtomicBool::new(false),
+                    });
+                    continue;
+                }
+                if is_retained_self_clap(effect.plugin_id()) {
                     if !clap_only {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_mixed_backend_chain_unsupported",
@@ -3577,6 +3724,22 @@ impl GraphCompiler {
                             .iter()
                             .find(|p| p.instance_id == *instance_id)
                             .is_none_or(|p| {
+                                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor
+                                    && chain.is_clap_child()
+                                {
+                                    return pool
+                                        .foreign
+                                        .get(instance_id)
+                                        .is_some_and(|entry| entry.clap_lanes.contains(lane))
+                                        || external_clap_parameter_id(param_id).is_some_and(
+                                            |id| {
+                                                chain.clap_lane_is_valid(
+                                                    id,
+                                                    lane.points().iter().map(|point| point.value),
+                                                )
+                                            },
+                                        );
+                                }
                                 lane.points().iter().all(|point| {
                                     p.music_parameter_value_is_safe(param_id, point.value)
                                 })
@@ -4264,6 +4427,7 @@ impl GraphCompiler {
             .map(|_| AtomicUsize::new(0))
             .collect();
         let graph = CompiledGraph {
+            clap_binaries,
             generation,
             parameter_revision: AtomicU64::new(0),
             static_rebuild_required_events: AtomicU64::new(0),
@@ -4376,6 +4540,27 @@ fn validate_music_vst3_chain(
 /// auxiliary/sidechain port: unrouted inputs receive silence and unrouted
 /// outputs are not mixed, exactly as in Legacy.
 fn music_foreign_bus_layout_is_valid(chain: &SandboxGainChain, track_kind: TrackKind) -> bool {
+    foreign_bus_layout_is_valid(chain, track_kind, false)
+}
+
+fn validate_external_clap_chain(
+    chain: &SandboxGainChain,
+    track_kind: TrackKind,
+) -> Result<(), GraphCompileError> {
+    if !chain.is_cross_process() || !foreign_bus_layout_is_valid(chain, track_kind, true) {
+        return Err(GraphCompileError::UnsupportedProfile {
+            feature: "external CLAP stage",
+            reason: "requires an isolated child, a main output and either a main input or a note instrument on a MIDI track",
+        });
+    }
+    Ok(())
+}
+
+fn foreign_bus_layout_is_valid(
+    chain: &SandboxGainChain,
+    track_kind: TrackKind,
+    allow_sidechain_zero: bool,
+) -> bool {
     use float_plugin_sandbox::{SandboxBusDescriptor, SandboxBusRole};
     let valid = |buses: &[SandboxBusDescriptor], main_required: bool| {
         let active = buses.iter().filter(|bus| bus.active).collect::<Vec<_>>();
@@ -4391,7 +4576,9 @@ fn music_foreign_bus_layout_is_valid(chain: &SandboxGainChain, track_kind: Track
             // Bus zero is the chain bus only when it is that main bus.
             && active
                 .iter()
-                .all(|bus| bus.index != 0 || bus.role == SandboxBusRole::Main)
+                .all(|bus| bus.index != 0 || bus.role == SandboxBusRole::Main
+                    // CLAP instruments such as Surge XT can have only a sidechain.
+                    || (allow_sidechain_zero && !main_required && bus.role == SandboxBusRole::Sidechain))
     };
     let input_ok = if chain.is_instrument() {
         track_kind == TrackKind::Midi
@@ -4715,6 +4902,18 @@ fn compile_semantic_bundle(
                     reason: "the strict profile requires every persisted processor to have an exact compiled instance",
                 });
             };
+            if profile == CompileProfile::SemanticMusicMaking
+                && effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                && !is_retained_self_clap(effect.plugin_id())
+            {
+                let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+                    return Err(GraphCompileError::UnsupportedProfile {
+                        feature: "external CLAP stage",
+                        reason: "external CLAP must run in the sandbox",
+                    });
+                };
+                validate_external_clap_chain(chain, track.kind())?;
+            }
             if profile == CompileProfile::SemanticMusicMaking
                 && effect.plugin_id().backend == float_core::PluginBackendKind::Vst3
             {
@@ -5087,6 +5286,7 @@ pub type PluginParameterMap =
 
 /// Prebuilt Phase 0 RT graph. It performs no allocation, locking, lookup, or I/O.
 pub struct CompiledGraph {
+    clap_binaries: HashMap<InstanceId, ClapBinary>,
     generation: u64,
     parameter_revision: AtomicU64,
     static_rebuild_required_events: AtomicU64,
@@ -5811,6 +6011,10 @@ impl CompiledGraph {
                 .parameter_id(parameter)
                 .map(RtPluginParameter::ClapParamId),
             CompiledProcessorKind::SandboxGain(chain) => {
+                if chain.is_clap_child() {
+                    return external_clap_parameter_id(parameter)
+                        .map(RtPluginParameter::ClapParamId);
+                }
                 let id = if parameter == "gain" {
                     0
                 } else {
@@ -5986,6 +6190,12 @@ impl CompiledGraph {
                     foreign.insert(
                         processor.instance_id,
                         PooledForeignProcessor {
+                            clap_lanes: if chain.is_clap_child() {
+                                live_project.tracks().iter().flat_map(|t| t.automation()).filter(|lane| {
+                                    matches!(lane.target(), AutomationTarget::Plugin {instance_id, ..} if *instance_id == processor.instance_id)
+                                }).cloned().collect()
+                            } else {Vec::new()},
+                            clap_binary: self.clap_binaries.get(&processor.instance_id).cloned(),
                             bypass_delay: processor.bypass_delay.clone(),
                             stage: track.staged.as_ref().and_then(|staged| {
                                 staged.segments.iter().find_map(|segment| match segment {
@@ -6076,6 +6286,7 @@ impl CompiledGraph {
                 .map(|track| (track.id, track.compensated_delay.load(Ordering::Acquire)))
                 .collect(),
             allow_foreign_mutable_updates: false,
+            propose_clap_updates: false,
         }
     }
 
@@ -6356,7 +6567,9 @@ impl CompiledGraph {
             if matches!(
                 warning.code,
                 "plugin_unavailable" | "plugin_instantiate_failed" | "plugin_state_load_failed"
-            ) {
+            ) || (warning.code == "plugin_parameter_invalid"
+                && self.clap_binaries.contains_key(&warning.instance_id))
+            {
                 health.push(PluginHealthSnapshot {
                     instance_id: warning.instance_id,
                     health: PluginHealth::Unavailable,
@@ -6381,6 +6594,27 @@ impl CompiledGraph {
                         instance_id: processor.instance_id,
                         health: health_state,
                         reason: match health_state {
+                            PluginHealth::Available
+                                if chain.is_clap_child()
+                                    && track.automation.iter().any(|lane| {
+                                        track.processors[lane.processor].instance_id
+                                            == processor.instance_id
+                                            && !external_clap_parameter_id(&lane.parameter)
+                                                .is_some_and(|id| {
+                                                    chain.clap_lane_is_valid(
+                                                        id,
+                                                        lane.values.points.iter().map(|p| p.value),
+                                                    )
+                                                })
+                                    }) =>
+                            {
+                                Some("plugin_automation_unavailable".to_owned())
+                            }
+                            PluginHealth::Available
+                                if chain.is_clap_child() && chain.clap_delivery_failed() =>
+                            {
+                                Some("plugin_parameter_delivery_failed".to_owned())
+                            }
                             PluginHealth::Available => None,
                             PluginHealth::BypassedUnhealthy => {
                                 Some("plugin_heartbeat_stale".to_owned())
@@ -6908,6 +7142,9 @@ impl CompiledGraph {
                 let state = match &processor.processor {
                     CompiledProcessorKind::BuiltIn(_) => continue,
                     CompiledProcessorKind::SandboxGain(chain) => {
+                        if chain.is_clap_child() {
+                            continue;
+                        }
                         if !matches!(
                             chain.health(),
                             float_plugin_sandbox::PluginHealth::Available
@@ -7012,6 +7249,9 @@ impl CompiledGraph {
                     .iter()
                     .flat_map(|track| track.chain())
                     .find(|effect| effect.id() == processor.instance_id)?;
+                if chain.is_clap_child() {
+                    return None;
+                }
                 Some(crate::plugin_capture::SandboxCaptureTarget {
                     effect: effect.clone(),
                     editor_token: chain.editor_capture_token(),
@@ -7292,6 +7532,14 @@ impl CompiledGraph {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
                     && candidate.shares_sandbox_chain(processor.instance_id, chain)
                 {
+                    // A terminal CLAP worker cannot acknowledge its final request.
+                    // Keep its bypassed handle and health for explicit retry, but
+                    // never block unrelated edits on an abandoned receipt.
+                    if chain.health() == PluginHealth::Crashed
+                        && self.clap_binaries.contains_key(&processor.instance_id)
+                    {
+                        continue;
+                    }
                     ready &= if self.retains_sandbox_stream(candidate, chain) {
                         chain.poll_activation_quiesce_preserving_output()
                             == float_plugin_sandbox::SandboxActivationQuiesceStatus::Ready
@@ -9558,9 +9806,17 @@ impl CompiledGraph {
                     if waiting && !isolate && block.ready {
                         stage.awaiting_fresh_ready.store(false, Ordering::Relaxed);
                     }
+                    // A replacement FIFO already holds one new quantum of silence.
+                    // The adopted CLAP child's last receipt belongs to the old FIFO.
+                    let output_frames = if stage.discard_prior_receipt.load(Ordering::Relaxed) {
+                        stage.discard_prior_receipt.store(false, Ordering::Relaxed);
+                        0
+                    } else {
+                        block.output_frames
+                    };
                     for (position, fifos) in stage.fifos.iter().enumerate() {
                         let bus = &stage.outputs[position];
-                        for frame in 0..block.output_frames.min(bus.frames()) {
+                        for frame in 0..output_frames.min(bus.frames()) {
                             let (left, right) = if isolate || (waiting && !block.ready) {
                                 (0.0, 0.0)
                             } else if block.ready && !stage.chain.recovery_pending() {
@@ -11468,6 +11724,18 @@ impl CompiledTrack {
         frame_offset: usize,
         frames: usize,
     ) {
+        if frame_offset == 0 {
+            for p in &self.processors[staged.first_foreign..] {
+                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor
+                    && chain.is_clap_child()
+                    && chain.automation_epoch_is_ready(
+                        self.native_automation_epoch.load(Ordering::Acquire),
+                    )
+                {
+                    chain.drain_clap_parameters();
+                }
+            }
+        }
         let interval_end = frame_offset.saturating_add(1) >= frames;
         for lane in self.automation.iter().filter(|lane| {
             lane.processor >= staged.first_foreign
@@ -12006,6 +12274,7 @@ pub struct BuiltinProcessorPool {
     foreign: HashMap<InstanceId, PooledForeignProcessor>,
     hosted: HashMap<TrackId, PooledHostedChain>,
     allow_foreign_mutable_updates: bool,
+    propose_clap_updates: bool,
 }
 
 struct PooledHostedChain {
@@ -12028,6 +12297,8 @@ struct PooledClipReader {
 }
 
 struct PooledForeignProcessor {
+    clap_lanes: Vec<float_core::AutomationLane>,
+    clap_binary: Option<ClapBinary>,
     bypass_delay: Option<Arc<crate::bus_stage::RouteDelay>>,
     stage: Option<Arc<ForeignStage>>,
     effect: float_core::EffectInstance,
@@ -12113,24 +12384,38 @@ impl BuiltinProcessorPool {
         self
     }
 
+    pub(crate) fn proposing_clap_updates(mut self) -> Self {
+        self.propose_clap_updates = true;
+        self
+    }
+
     fn adopt_foreign(
         &self,
         effect: &float_core::EffectInstance,
         sample_rate: u32,
         block_frames: usize,
+        clap_binary: Option<&ClapBinary>,
     ) -> Option<(Arc<SandboxGainChain>, Arc<TimelineMidiLedger>)> {
         let entry = self.foreign.get(&effect.id())?;
-        let same_processor_identity = entry.effect.plugin_id() == effect.plugin_id()
+        let same_processor_identity = entry.clap_binary.as_ref() == clap_binary
+            && entry.effect.plugin_id() == effect.plugin_id()
             && entry.effect.stable_slot_id() == effect.stable_slot_id()
             && entry.effect.state_ref() == effect.state_ref()
             && entry.effect.latency_samples() == effect.latency_samples()
             && entry.effect.media_slots() == effect.media_slots();
-        let same_mutable_parameter_shape = entry.effect.params().keys().eq(effect.params().keys());
+        let same_mutable_parameter_shape = entry.effect.params().keys().eq(effect.params().keys())
+            || (entry.processor.is_clap_child()
+                && entry
+                    .effect
+                    .params()
+                    .keys()
+                    .all(|k| effect.params().contains_key(k)));
         let mutable_state_changed =
             entry.effect.enabled() != effect.enabled() || entry.effect.params() != effect.params();
         (same_processor_identity
             && (entry.effect == *effect
-                || (self.allow_foreign_mutable_updates
+                || ((self.allow_foreign_mutable_updates
+                    || (self.propose_clap_updates && entry.processor.is_clap_child()))
                     && same_mutable_parameter_shape
                     && mutable_state_changed))
             && entry.sample_rate == sample_rate
@@ -12533,6 +12818,9 @@ impl CompiledProcessor {
         match (&self.processor, parameter) {
             (CompiledProcessorKind::BuiltIn(_), _) => parameter.builtin_id().is_some(),
             (CompiledProcessorKind::Hosted { .. }, RtPluginParameter::ClapParamId(_)) => true,
+            (CompiledProcessorKind::SandboxGain(chain), kind) if chain.is_clap_child() => {
+                matches!(kind, RtPluginParameter::ClapParamId(_))
+            }
             (CompiledProcessorKind::SandboxGain(chain), RtPluginParameter::AuParamId(id)) => chain
                 .plugin_parameters()
                 .iter()
@@ -12552,6 +12840,10 @@ impl CompiledProcessor {
             CompiledProcessorKind::BuiltIn(_) => float_core::PluginBackendKind::BuiltIn,
             CompiledProcessorKind::Hosted { .. } => float_core::PluginBackendKind::Clap,
             CompiledProcessorKind::SandboxGain(ref chain) => {
+                if chain.is_clap_child() {
+                    return external_clap_parameter_id(parameter)
+                        .is_some_and(|id| chain.clap_lane_is_valid(id, std::iter::once(value)));
+                }
                 let raw = parameter
                     .strip_prefix("vst3:")
                     .or_else(|| parameter.strip_prefix("au:"))
@@ -12600,13 +12892,25 @@ impl CompiledProcessor {
         match (&self.processor, parameter) {
             (
                 CompiledProcessorKind::SandboxGain(processor),
+                crate::event::RtPluginParameter::ClapParamId(parameter_id),
+            ) if processor.is_clap_child() => {
+                processor.push_parameter_event(SandboxParameterEvent {
+                    sample_offset,
+                    parameter_id,
+                    value,
+                })
+            }
+            (
+                CompiledProcessorKind::SandboxGain(processor),
                 crate::event::RtPluginParameter::Vst3ParamId(parameter_id)
                 | crate::event::RtPluginParameter::AuParamId(parameter_id),
-            ) => processor.push_parameter_event(SandboxParameterEvent {
-                sample_offset,
-                parameter_id,
-                value,
-            }),
+            ) if !processor.is_clap_child() => {
+                processor.push_parameter_event(SandboxParameterEvent {
+                    sample_offset,
+                    parameter_id,
+                    value,
+                })
+            }
             (
                 CompiledProcessorKind::Hosted { chain_index, .. },
                 crate::event::RtPluginParameter::ClapParamId(parameter_id),
@@ -12647,7 +12951,11 @@ impl CompiledProcessor {
                 changed
             }
             CompiledProcessorKind::SandboxGain(processor) => {
-                let Some(parameter_id) = sandbox_parameter_id(parameter) else {
+                let Some(parameter_id) = (if processor.is_clap_child() {
+                    external_clap_parameter_id(parameter)
+                } else {
+                    sandbox_parameter_id(parameter)
+                }) else {
                     return false;
                 };
                 processor.push_parameter_event(SandboxParameterEvent {
@@ -13013,6 +13321,7 @@ struct ForeignStage {
     recovery_fifo_pending: AtomicBool,
     committed_latency: AtomicU32,
     awaiting_fresh_ready: AtomicBool,
+    discard_prior_receipt: AtomicBool,
     /// Main input of the previous call, used as a latency-aligned dry signal
     /// whenever the sandbox cannot supply that block.
     previous_left: Vec<AtomicU32>,
@@ -13161,12 +13470,23 @@ fn build_staged_chain(
                     });
                 segments.push(StageSegment::Foreign(
                     retained.map(Arc::clone).unwrap_or_else(|| {
-                        Arc::new(ForeignStage::new(index, Arc::clone(chain), block_frames))
+                        let adopted_clap =
+                            pool.foreign
+                                .get(&processor.instance_id)
+                                .is_some_and(|entry| {
+                                    entry.clap_binary.is_some()
+                                        && Arc::ptr_eq(&entry.processor, chain)
+                                });
+                        Arc::new(ForeignStage::new(
+                            index,
+                            Arc::clone(chain),
+                            block_frames,
+                            adopted_clap,
+                        ))
                     }),
                 ));
             }
-            // Retained CLAP chains never share a track with sandboxes: a mixed
-            // chain is compiled without its CLAP effects.
+            // Retained self-CLAP chains never share a track with sandboxes.
             CompiledProcessorKind::BuiltIn(_) | CompiledProcessorKind::Hosted { .. } => {
                 builtin_start.get_or_insert(index);
             }
@@ -13286,7 +13606,12 @@ fn preflight_route_payload(
 }
 
 impl ForeignStage {
-    fn new(processor: usize, chain: Arc<SandboxGainChain>, block_frames: usize) -> Self {
+    fn new(
+        processor: usize,
+        chain: Arc<SandboxGainChain>,
+        block_frames: usize,
+        adopted_clap: bool,
+    ) -> Self {
         use float_plugin_sandbox::SandboxBusBuffer;
         let frames = block_frames.max(chain.block_frames());
         let delay = block_frames;
@@ -13324,6 +13649,7 @@ impl ForeignStage {
             recovery_fifo_pending: AtomicBool::new(false),
             committed_latency: AtomicU32::new(sandbox_latency(&chain, block_frames)),
             awaiting_fresh_ready: AtomicBool::new(false),
+            discard_prior_receipt: AtomicBool::new(adopted_clap),
             previous_left: crate::bus_stage::atomic_channel(frames),
             previous_right: crate::bus_stage::atomic_channel(frames),
             main_input: active_inputs
@@ -15035,11 +15361,12 @@ fn apply_gain(sample: f32, gain: f32) -> f32 {
     if gain == 1.0 { sample } else { sample * gain }
 }
 
-/// Whether the engine can process the CLAP plug-in `descriptor_id` (the id after `clap:`).
-///
-/// Only the self-CLAP test fixture is hosted today. Any other CLAP, including one
-/// the catalog lists, compiles to a bypassed processor with a
-/// `plugin_instantiate_failed` warning until external hosting lands (#128, ADR-0142).
+/// Whether this exact backend and ID select the retained, in-process fixture.
+pub(crate) fn is_retained_self_clap(id: &float_core::PluginId) -> bool {
+    id.backend == float_core::PluginBackendKind::Clap && clap_plugin_is_hosted(&id.id)
+}
+
+/// Only these two IDs are hosted in the parent.
 pub(crate) fn clap_plugin_is_hosted(descriptor_id: &str) -> bool {
     HostedProcessorKind::from_plugin_id(descriptor_id).is_some()
 }
