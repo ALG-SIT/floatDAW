@@ -654,6 +654,21 @@ unsafe extern "C" fn process(
             } else {
                 *(*(*b.audio_inputs).data32.add(ch)).add(frame)
             };
+            // Leave the restart pump time to run before the last musical block.
+            if d.offline && frame == 0 && ch == 0 && x != 0. && marker("lose-in-audio") {
+                if !RESTARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    (*d.host).request_restart.unwrap()(d.host);
+                }
+                if d.starts == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                } else if !marker("restarted-in-audio") {
+                    std::fs::write(
+                        std::path::Path::new(LOG.unwrap()).join("restarted-in-audio"),
+                        [],
+                    )
+                    .unwrap();
+                }
+            }
             if d.offline && frame == 0 && ch == 0 && x != 0. && marker("fault") {
                 std::fs::write(std::path::Path::new(LOG.unwrap()).join("in-audio"), []).unwrap();
                 if marker("crash") {

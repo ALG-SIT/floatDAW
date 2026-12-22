@@ -1264,6 +1264,7 @@ fn render_export_graph(
         media,
         generation,
         OfflineGraphRenderContext {
+            export: true,
             cancelled,
             master_sum_target,
         },
@@ -2207,6 +2208,7 @@ impl OfflineSnapshotRenderer {
             self.generation,
             (self.preroll_start, start_sample, end_sample),
             OfflineGraphRenderContext {
+                export: false,
                 cancelled: self.cancelled.as_deref().unwrap_or(&AtomicBool::new(false)),
                 master_sum_target,
             },
@@ -2451,6 +2453,7 @@ fn with_offline_graph<T>(
         media,
         generation,
         OfflineGraphRenderContext {
+            export: false,
             cancelled: &AtomicBool::new(false),
             master_sum_target: None,
         },
@@ -2459,6 +2462,7 @@ fn with_offline_graph<T>(
 }
 
 struct OfflineGraphRenderContext<'a> {
+    export: bool,
     cancelled: &'a AtomicBool,
     master_sum_target: Option<TrackId>,
 }
@@ -2491,6 +2495,7 @@ fn with_offline_graph_cancellable<T>(
     let OfflineGraphRenderContext {
         cancelled,
         master_sum_target,
+        ..
     } = context;
     // The offline graph owns a separate foreign-plugin pool. VST3 instances in
     // that pool are configured for kOffline during child startup; the live
@@ -2556,32 +2561,48 @@ fn with_offline_graph_cancellable<T>(
         close_clap: !clap.is_empty(),
     };
     let entry = &mut *lease.cache;
-    let check_clap = |graph: &CompiledGraph| -> Result<(), EngineServiceError> {
-        if clap.is_empty() {
-            return Ok(());
-        }
-        let health = graph.plugin_health();
-        for track in project.tracks().iter().filter(|track| {
-            crate::graph::track_reaches_output_target(project, track, master_sum_target)
-        }) {
-            for effect in track
-                .chain()
-                .iter()
-                .filter(|e| e.enabled() && clap.contains(&e.id()))
-            {
-                if !health.iter().any(|h| {
-                    h.instance_id == effect.id()
-                        && h.health == crate::PluginHealth::Available
-                        && h.reason.is_none()
-                }) {
+    let check_clap =
+        |graph: &CompiledGraph, before_render: bool| -> Result<(), EngineServiceError> {
+            if clap.is_empty() {
+                return Ok(());
+            }
+            let health = graph.plugin_health();
+            for track in project.tracks().iter().filter(|track| {
+                crate::graph::track_reaches_output_target(project, track, master_sum_target)
+            }) {
+                for effect in track
+                    .chain()
+                    .iter()
+                    .filter(|e| e.enabled() && clap.contains(&e.id()))
+                {
+                    let status = health.iter().find(|h| h.instance_id == effect.id());
+                    // Keep compile warnings for preview fidelity. Export must report
+                    // the affected tracks before staging can retry a failed load.
+                    if let Some(h) = status {
+                        if before_render
+                            && context.export
+                            && matches!(
+                                h.health,
+                                crate::PluginHealth::Unavailable | crate::PluginHealth::Crashed
+                            )
+                        {
+                            return Err(EngineServiceError::ExportPluginsUnavailable(
+                                unavailable_export_plugins(graph, project, master_sum_target),
+                            ));
+                        }
+                        if h.health == crate::PluginHealth::Unavailable
+                            || (h.health == crate::PluginHealth::Available && h.reason.is_none())
+                        {
+                            continue;
+                        }
+                    }
                     return Err(EngineServiceError::OfflinePluginProcessingFailed(
                         effect.id(),
                     ));
                 }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -2614,7 +2635,7 @@ fn with_offline_graph_cancellable<T>(
         }
         thread::sleep(Duration::from_millis(50));
     }
-    check_clap(&entry.graph)?;
+    check_clap(&entry.graph, true)?;
     // Rebuild per-render staging FIFOs while adopting the cached processors.
     // This resets graph-local latency and MIDI queues without respawning healthy
     // native children or retaining prior render output.
@@ -2639,14 +2660,14 @@ fn with_offline_graph_cancellable<T>(
         target_index,
     )?;
     entry.graph.add_offline_loading_warnings(&instances);
-    check_clap(&entry.graph)?;
+    check_clap(&entry.graph, true)?;
     let output = render(&mut entry.graph);
     // Cancellation can interrupt a sandbox wait inside a block.
     if !clap.is_empty() && cancelled.load(Ordering::Acquire) {
         return Err(EngineServiceError::ExportCancelled);
     }
     let output = output?;
-    check_clap(&entry.graph)?;
+    check_clap(&entry.graph, false)?;
     Ok(output)
 }
 
@@ -2797,6 +2818,7 @@ fn render_project_snapshot(
         generation,
         (0, start_sample, end_sample),
         OfflineGraphRenderContext {
+            export: false,
             cancelled: &AtomicBool::new(false),
             master_sum_target,
         },
@@ -2815,6 +2837,7 @@ fn render_project_snapshot_with_preroll(
     let OfflineGraphRenderContext {
         cancelled,
         master_sum_target,
+        ..
     } = context;
     if cancelled.load(Ordering::Acquire) {
         return Err(EngineServiceError::ExportCancelled);
@@ -5459,8 +5482,8 @@ impl EngineService {
         self.export_audio_from_captured_snapshot(config, strict_override, progress_callback)
     }
 
-    // Without a child editor or output parameter feedback the committed
-    // project is the entire export input for external CLAP (ADR-0143).
+    // Export uses the committed project, not transient live values left by
+    // removed automation lanes (ADR-0143, #185).
     fn export_clap_instances(&self) -> Vec<InstanceId> {
         export_clap_instances(&self.compiler, self.bus.project())
     }
@@ -15628,6 +15651,97 @@ mod async_plugin_capture_tests {
             return;
         }
         raw_pending_capture_body(true, false);
+    }
+
+    #[test]
+    fn missing_clap_separates_save_and_export_with_identical_targets() {
+        let (base, track, _) = fixture();
+        let master = TrackId::from_uuid(uuid::Uuid::from_u128(0xac05));
+        let mut bus = CommandBus::new(
+            Project::new(
+                base.project().meta().clone(),
+                vec![
+                    float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+                    base.project().tracks()[0].clone(),
+                ],
+                float_core::MixerState::new(Some(master)),
+                vec![],
+            )
+            .unwrap(),
+        );
+        drop(base);
+        let missing = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac04));
+        bus.apply_batch(
+            Batch::new(
+                "missing",
+                vec![Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: missing,
+                    plugin_id: "clap:test.missing".into(),
+                    at: 2,
+                })],
+            ),
+            service_user_context(
+                10,
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+            ),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = EngineService::new_music_making_with_external_clap(
+            bus,
+            PlaybackMedia::new(),
+            16,
+            dir.path(),
+            vec![],
+            crate::ExternalClapCatalog {
+                directories: vec![],
+                cache_directory: dir.path().join("cache"),
+            },
+        )
+        .unwrap();
+        assert_eq!(service.export_clap_instances(), [missing]);
+        // Do not poll the worker between requests: admission must not depend on
+        // how quickly the two native children answer. The missing CLAP has no target.
+        let mut worker = crate::plugin_capture::PluginCaptureWorker::spawn().unwrap();
+        let mut pending = None;
+        dispatch_plugin_capture(
+            &mut service,
+            &mut worker,
+            &mut pending,
+            PendingSaveIntent::Save {
+                project_dir: dir.path().to_owned(),
+                app_version: "test".into(),
+                context: None,
+                expected_revision: None,
+                response: mpsc::sync_channel(1).0,
+            },
+        );
+        assert_eq!(pending.as_ref().unwrap().origins.len(), 2);
+        let (response, reply) = mpsc::sync_channel(1);
+        dispatch_plugin_capture(
+            &mut service,
+            &mut worker,
+            &mut pending,
+            PendingSaveIntent::Export {
+                config: ExportConfig {
+                    output_path: dir.path().join("mix.wav"),
+                    target_hz: 48_000,
+                    bits_per_sample: 24,
+                    range_kind: "all".into(),
+                    is_stem: false,
+                    tail_seconds: 0.,
+                },
+                strict_override: None,
+                progress_callback: Box::new(|_| {}),
+                response,
+            },
+        );
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Err(EngineServiceError::PluginCaptureBusy))
+        ));
+        assert!(worker.shutdown());
     }
 
     fn fixture() -> (EngineService, TrackId, Vec<InstanceId>) {

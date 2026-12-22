@@ -182,8 +182,15 @@ fn private_exited(rig: &Rig, id: &str, live: u32) {
     }
 }
 #[test]
-fn rejects_unrenderable_slots() {
-    for case in ["hard", "reject", "unknown", "blob", "param", "lose-lane"] {
+fn unavailable_slots_warn_in_preview() {
+    check_unavailable(true);
+}
+#[test]
+fn unavailable_slots_stop_export_before_writing() {
+    check_unavailable(false);
+}
+fn check_unavailable(preview: bool) {
+    for case in ["hard", "reject", "unknown", "blob", "param"] {
         let rig = Rig::new();
         let input = match case {
             "unknown" => existing("test.missing"),
@@ -195,19 +202,92 @@ fn rejects_unrenderable_slots() {
                     .unwrap();
                 (b.project().clone(), m)
             }
-            "lose-lane" => automated("7", 6.),
             _ => existing("test.gain"),
         };
         let mut s = rig.service(input, 128);
         mark(&rig, &["render", case]);
-        let preview = s.render_current(0, 4097).err();
-        let failed = export(&rig, &mut s).err();
-        eprintln!("{case} preview={preview:?} export={failed:?}");
-        assert!(
-            matches!(preview,Some(EngineServiceError::OfflinePluginProcessingFailed(id)) if id==iid(FIXTURE_INSTANCE))
-        );
-        assert!(failed.is_some_and(|reason| reason.contains("offline plug-in")));
-        assert!(!config(&rig).output_path.exists());
+        if preview {
+            let out = s.render_current(0, 4097).unwrap();
+            assert!(peak(&out.samples) > 0.);
+            assert!(
+                out.warnings
+                    .iter()
+                    .any(|w| w.instance_id == iid(FIXTURE_INSTANCE)
+                        && matches!(
+                            w.code,
+                            "plugin_instantiate_failed"
+                                | "plugin_unavailable"
+                                | "plugin_state_load_failed"
+                                | "plugin_parameter_invalid"
+                        )),
+                "{case}: {:?}",
+                out.warnings
+            );
+        } else {
+            assert_eq!(
+                export(&rig, &mut s).unwrap_err(),
+                format!(
+                    "export_plugins_unavailable: \"old\" [{}]",
+                    uid(FIXTURE_INSTANCE)
+                ),
+                "{case}"
+            );
+            assert!(!config(&rig).output_path.exists());
+        }
+    }
+}
+#[test]
+fn unavailable_lane_stops_rendering() {
+    let rig = Rig::new();
+    let mut s = rig.service(automated("7", 6.), 128);
+    mark(&rig, &["render", "lose-lane"]);
+    assert!(
+        matches!(s.render_current(0, 4097), Err(EngineServiceError::OfflinePluginProcessingFailed(id)) if id == iid(FIXTURE_INSTANCE))
+    );
+    assert!(
+        export(&rig, &mut s)
+            .unwrap_err()
+            .contains("offline plug-in")
+    );
+    assert!(!config(&rig).output_path.exists());
+}
+#[test]
+fn lane_lost_during_audio_stops_export() {
+    let rig = Rig::new();
+    let mut s = rig.service(automated("7", 6.), 128);
+    mark(&rig, &["render", "lose-in-audio"]);
+    let error = export(&rig, &mut s).err();
+    assert!(rig.dir.path().join("restarted-in-audio").exists());
+    assert!(error.is_some_and(|err| err.contains("offline plug-in")));
+    assert!(!config(&rig).output_path.exists());
+}
+fn mute_wet() -> Command {
+    Command::SetTrackParam(float_core::SetTrackParam {
+        track: TrackId::from_uuid(uid(WET)),
+        value: float_core::TrackParam::Mute(true),
+    })
+}
+#[test]
+fn unavailable_slots_outside_output_do_not_block_export() {
+    for cmd in [mute_wet(), toggle(false)] {
+        let rig = Rig::new();
+        let (p, m) = existing("test.missing");
+        let mut b = CommandBus::new(p);
+        b.apply_batch(Batch::new("exclude", vec![cmd]), context(1))
+            .unwrap();
+        let mut s = rig.service((b.project().clone(), m), 128);
+        assert!(peak(&export(&rig, &mut s).unwrap()) > 0.);
+    }
+}
+#[test]
+fn preview_reaps_muted_and_bypassed_children() {
+    for cmd in [mute_wet(), toggle(false)] {
+        let rig = Rig::new();
+        let mut s = rig.service(existing("test.gain"), 128);
+        apply(&mut s, vec![cmd]);
+        let live = *rig.pids("test.gain").last().unwrap();
+        s.render_current(0, 1024).unwrap();
+        private_exited(&rig, "test.gain", live);
     }
 }
 #[test]
