@@ -273,3 +273,37 @@ fn one_callback_between_edit_and_transport_change() {
         assert_adopted(&format!("control {name}"), &service, &mut rt, 1);
     }
 }
+
+/// A parameter edit reaches the child although a seek follows at once.
+#[test]
+fn seek_after_parameter_edit() {
+    let blocks = [false, true].map(|adopt_first| {
+        let (mut service, mut rt) = playing();
+        apply(
+            &mut service,
+            vec![Command::SetEffectParam(SetEffectParam {
+                instance: id(),
+                param_id: "vst3:0".into(),
+                value: 0.5,
+            })],
+        );
+        if adopt_first {
+            callback(&mut rt);
+        }
+        assert!(service.transport().seek(TARGET));
+        for _ in 0..4 {
+            callback(&mut rt);
+        }
+        let status = service.activation_status();
+        assert_eq!(
+            status.callback_active_generation,
+            Some(status.published_generation)
+        );
+        let block = callback(&mut rt);
+        eprintln!("adopt_first={adopt_first} {:?} {:?}", &block[..4], status);
+        block
+    });
+    assert_eq!(blocks[0], blocks[1]);
+    // Left is the dry track, right the edited one.
+    assert!((blocks[0][1] - blocks[0][0] * 0.5).abs() < 1e-4);
+}
