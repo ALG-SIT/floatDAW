@@ -47,6 +47,122 @@ fn headless_rpc_with_config(
         &std::path::Path,
     ),
 ) {
+    with_server(|facade, server, config| test(facade, &server.context(), config));
+}
+
+#[cfg(unix)]
+#[test]
+fn http_fallback_floatctl_invokes_with_empty_socket_path() {
+    with_server(|_, server, dir| {
+        let mut info = server.discovery().clone();
+        info.socket_path.clear();
+        let path = dir.join("http.json");
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&info).unwrap()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_floatctl"))
+            .arg("--discovery")
+            .arg(path)
+            .arg("ping")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["pong"], true);
+    });
+}
+
+/// The loopback HTTP shim is the only access control when Unix sockets are denied, so both
+/// routes must refuse a request without the per-launch token before doing any work.
+#[test]
+fn http_routes_require_the_launch_token() {
+    with_server(|_, server, _| {
+        let info = server.discovery();
+        let base = info.http_url.clone().expect("HTTP shim is enabled");
+        assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+        let token = info.token.clone();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let denied = [
+                None,
+                Some("Bearer wrong".to_owned()),
+                // The raw token without the scheme is not accepted either.
+                Some(token.clone()),
+                Some(format!("Bearer {token}x")),
+            ];
+            for header in &denied {
+                let mut invoke = client
+                    .post(format!("{base}/invoke/ping"))
+                    .json(&serde_json::json!({}));
+                let mut events = client.get(format!("{base}/events"));
+                if let Some(value) = header {
+                    invoke = invoke.header("authorization", value);
+                    events = events.header("authorization", value);
+                }
+                let invoke = invoke.send().await.unwrap();
+                assert_eq!(invoke.status(), 401, "invoke with {header:?}");
+                let body: serde_json::Value = invoke.json().await.unwrap();
+                assert!(body.get("result").is_none(), "{body}");
+                assert_eq!(
+                    events.send().await.unwrap().status(),
+                    401,
+                    "events with {header:?}"
+                );
+            }
+            let invoke = client
+                .post(format!("{base}/invoke/ping"))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(invoke.status(), 200);
+            let body: serde_json::Value = invoke.json().await.unwrap();
+            assert_eq!(body["result"]["pong"], true, "{body}");
+            let events = client
+                .get(format!("{base}/events"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(events.status(), 200);
+        });
+    });
+}
+
+/// Where Unix sockets work, no TCP listener opens unless a port was requested.
+#[cfg(unix)]
+#[test]
+fn http_stays_closed_without_a_port_when_the_unix_socket_binds() {
+    with_server_on(None, |_, server, _| {
+        let info = server.discovery();
+        assert!(!info.socket_path.as_os_str().is_empty());
+        assert_eq!(info.http_url, None);
+    });
+}
+
+fn with_server(
+    test: impl FnOnce(
+        &float_desktop::DesktopFacade,
+        &float_desktop::automation::AutomationServer,
+        &std::path::Path,
+    ),
+) {
+    with_server_on(Some(0), test);
+}
+
+fn with_server_on(
+    http_port: Option<u16>,
+    test: impl FnOnce(
+        &float_desktop::DesktopFacade,
+        &float_desktop::automation::AutomationServer,
+        &std::path::Path,
+    ),
+) {
     use float_desktop::automation::{AutomationConfig, AutomationServer};
     use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     let directory = tempfile::tempdir().unwrap();
@@ -71,7 +187,7 @@ fn headless_rpc_with_config(
         Default::default(),
         AutomationConfig {
             dir: project.join(".floatdaw"),
-            http_port: Some(0),
+            http_port,
             project_dir: project,
             config_dir: config_dir.clone(),
             mirror_sink: None,
@@ -79,7 +195,7 @@ fn headless_rpc_with_config(
         },
     )
     .unwrap();
-    test(&booted.facade, &server.context(), &config_dir);
+    test(&booted.facade, &server, &config_dir);
     drop(server);
     runtime.shutdown().unwrap();
 }

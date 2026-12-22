@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::automation::{AutomationConfig, AutomationServer};
-use crate::boot::{BootOptions, BootedRuntime, NonInteractivePrompter, boot_runtime};
+use crate::boot::{BootOptions, BootedRuntime, NonInteractivePrompter, boot_with_bridge_policy};
 use crate::events::EventBroadcaster;
 use crate::launch::LaunchArgs;
 use crate::runtime::AudioMode;
@@ -149,7 +149,7 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
     };
     let BootedRuntime {
         runtime, facade, ..
-    } = boot_runtime(&options, &prompter)?;
+    } = boot_with_bridge_policy(&options, &prompter, true)?;
     let runtime = Arc::new(runtime);
 
     let events = EventBroadcaster::default();

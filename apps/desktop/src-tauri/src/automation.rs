@@ -2,7 +2,7 @@
 //!
 //! Design: `docs/design/0081_agent_autonomous_verification.md` (layer 2).
 //!
-//! * Transport: Unix domain socket on Unix and authenticated loopback HTTP on Windows.
+//! * Transport: prefer Unix domain sockets; use authenticated loopback HTTP on Windows or if denied.
 //!   Discovery file `<automation_dir>/automation.json` (mode 0600 on Unix) holds the available
 //!   endpoint, per-launch bearer token, pid, and project path.
 //! * Method names are identical to the Tauri command names in `commands.rs`; params use the
@@ -21,10 +21,12 @@ use std::io::{BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -77,7 +79,7 @@ pub struct AutomationDiscovery {
 pub struct AutomationConfig {
     /// Directory for the socket discovery file (default `<project>/.floatdaw`).
     pub dir: PathBuf,
-    /// Loopback HTTP port (`Some(0)` = ephemeral). `None` disables HTTP.
+    /// Loopback HTTP port (`Some(0)` = ephemeral). `None` enables HTTP only without a socket.
     pub http_port: Option<u16>,
     /// Project directory (for discovery metadata).
     pub project_dir: PathBuf,
@@ -1778,7 +1780,6 @@ struct AutomationHttpServer {
     cancellation: tokio_util::sync::CancellationToken,
     join: tokio::task::JoinHandle<()>,
     address: std::net::SocketAddr,
-    token: Arc<Mutex<String>>,
 }
 
 impl Drop for AutomationHttpServer {
@@ -1791,25 +1792,51 @@ impl Drop for AutomationHttpServer {
 }
 
 impl AutomationServer {
-    /// Binds the socket, publishes discovery, and starts accepting clients.
-    #[cfg(unix)]
+    /// Publishes discovery for the Unix socket and/or authenticated loopback HTTP.
     pub fn start(
         runtime: Arc<DesktopRuntime>,
         events: EventBroadcaster,
         config: AutomationConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        use std::os::unix::fs::OpenOptionsExt;
+        Self::start_with_bind(
+            runtime,
+            events,
+            config,
+            #[cfg(unix)]
+            |path| UnixListener::bind(path),
+        )
+    }
+
+    fn start_with_bind(
+        runtime: Arc<DesktopRuntime>,
+        events: EventBroadcaster,
+        config: AutomationConfig,
+        #[cfg(unix)] bind: impl FnOnce(&std::path::Path) -> std::io::Result<UnixListener>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         std::fs::create_dir_all(&config.dir)?;
-        let socket_path = short_socket_path();
-        let listener = UnixListener::bind(&socket_path)?;
-        // Same-user only, like the discovery file: the token is the credential, the socket
-        // mode keeps other local users from even reaching the token check.
-        std::fs::set_permissions(
-            &socket_path,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
-        )?;
-        listener.set_nonblocking(true)?;
+        #[cfg(unix)]
+        let (socket_path, listener) = {
+            let path = short_socket_path();
+            match bind(&path) {
+                Ok(listener) => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                    listener.set_nonblocking(true)?;
+                    (path, Some(listener))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    eprintln!(
+                        "float-desktop: Unix socket denied ({error}); using loopback HTTP only"
+                    );
+                    (PathBuf::new(), None)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        #[cfg(windows)]
+        let socket_path = PathBuf::new();
         let catalog = runtime.catalog.clone();
         runtime
             .agent_adapter
@@ -1830,36 +1857,29 @@ impl AutomationServer {
             catalog,
             app_handle: config.app_handle.clone(),
         });
-        let http = match config.http_port {
-            Some(port) => Some(AutomationHttpServer::start(
-                Arc::clone(&ctx),
-                String::new(),
-                port,
-            )?),
-            None => None,
-        };
-        let http_url = http.as_ref().map(|server| server.url());
+        let token = Uuid::new_v4().to_string();
+        let port = config
+            .http_port
+            .or_else(|| socket_path.as_os_str().is_empty().then_some(0));
+        let http = port
+            .map(|port| AutomationHttpServer::start(Arc::clone(&ctx), token.clone(), port))
+            .transpose()?;
         let discovery = AutomationDiscovery {
-            socket_path: socket_path.clone(),
-            token: Uuid::new_v4().to_string(),
+            socket_path,
+            token,
             pid: std::process::id(),
-            http_url,
-            project_dir: config.project_dir.clone(),
+            http_url: http.as_ref().map(AutomationHttpServer::url),
+            project_dir: config.project_dir,
         };
-        if let Some(server) = http.as_ref() {
-            server.set_token(discovery.token.clone());
-        }
         let discovery_path = config.dir.join(DISCOVERY_FILE);
         let tmp = config
             .dir
             .join(format!("automation-{}.tmp", Uuid::new_v4()));
         {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.create_new(true).write(true).open(&tmp)?;
             serde_json::to_writer_pretty(&mut file, &discovery)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
@@ -1867,84 +1887,25 @@ impl AutomationServer {
         std::fs::rename(&tmp, &discovery_path)?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        let accept_ctx = Arc::clone(&ctx);
-        let accept_stop = Arc::clone(&stop);
-        let token = discovery.token.clone();
-        let accept_thread = std::thread::Builder::new()
-            .name("float-automation".to_owned())
-            .spawn(move || accept_loop(listener, accept_stop, token, accept_ctx))?;
+        #[cfg(unix)]
+        let accept_thread = listener
+            .map(|listener| {
+                let accept_ctx = Arc::clone(&ctx);
+                let accept_stop = Arc::clone(&stop);
+                let token = discovery.token.clone();
+                std::thread::Builder::new()
+                    .name("float-automation".to_owned())
+                    .spawn(move || accept_loop(listener, accept_stop, token, accept_ctx))
+            })
+            .transpose()?;
         Ok(Self {
             ctx,
             discovery,
             discovery_path,
             stop,
-            accept_thread: Some(accept_thread),
+            #[cfg(unix)]
+            accept_thread,
             _http: http,
-        })
-    }
-
-    /// Starts the loopback HTTP transport on Windows, where Unix sockets are unavailable.
-    #[cfg(windows)]
-    pub fn start(
-        runtime: Arc<DesktopRuntime>,
-        events: EventBroadcaster,
-        config: AutomationConfig,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        std::fs::create_dir_all(&config.dir)?;
-        let catalog = runtime.catalog.clone();
-        runtime
-            .agent_adapter
-            .set_event_sink(Arc::new(FanOutSink::new(
-                events.clone(),
-                config.mirror_sink.clone(),
-            )));
-        let ctx = Arc::new(AutomationContext {
-            runtime,
-            events,
-            shutdown: AtomicBool::new(false),
-            started: Instant::now(),
-            config_dir: config.config_dir.clone(),
-            secrets: crate::secrets::AiSecretManager::new(),
-            mirror_sink: config.mirror_sink.clone(),
-            ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
-            ai_registry: crate::ai_provider::AiRequestRegistry::new(),
-            catalog,
-            app_handle: config.app_handle.clone(),
-        });
-        let http = AutomationHttpServer::start(
-            Arc::clone(&ctx),
-            String::new(),
-            config.http_port.unwrap_or(0),
-        )?;
-        let discovery = AutomationDiscovery {
-            socket_path: PathBuf::new(),
-            token: Uuid::new_v4().to_string(),
-            pid: std::process::id(),
-            http_url: Some(http.url()),
-            project_dir: config.project_dir,
-        };
-        http.set_token(discovery.token.clone());
-        let discovery_path = config.dir.join(DISCOVERY_FILE);
-        let tmp = config
-            .dir
-            .join(format!("automation-{}.tmp", Uuid::new_v4()));
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)?;
-            serde_json::to_writer_pretty(&mut file, &discovery)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, &discovery_path)?;
-        Ok(Self {
-            ctx,
-            discovery,
-            discovery_path,
-            stop: Arc::new(AtomicBool::new(false)),
-            _http: Some(http),
         })
     }
 
@@ -1967,7 +1928,9 @@ impl AutomationServer {
     /// state is not dropped before the process ends.
     pub fn remove_discovery(&self) {
         let _ = std::fs::remove_file(&self.discovery_path);
-        let _ = std::fs::remove_file(&self.discovery.socket_path);
+        if !self.discovery.socket_path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.discovery.socket_path);
+        }
     }
 }
 
@@ -1980,11 +1943,7 @@ impl AutomationHttpServer {
         let runtime = tokio::runtime::Runtime::new()?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         let cancellation_for_server = cancellation.clone();
-        let token = Arc::new(Mutex::new(token));
-        let state = HttpState {
-            ctx,
-            token: Arc::clone(&token),
-        };
+        let state = HttpState { ctx, token };
         let listener = runtime.block_on(tokio::net::TcpListener::bind((
             std::net::Ipv4Addr::LOCALHOST,
             port,
@@ -2008,25 +1967,18 @@ impl AutomationHttpServer {
             cancellation,
             join,
             address,
-            token,
         })
     }
 
     fn url(&self) -> String {
         format!("http://{}", self.address)
     }
-
-    fn set_token(&self, token: String) {
-        if let Ok(mut current) = self.token.lock() {
-            *current = token;
-        }
-    }
 }
 
 #[derive(Clone)]
 struct HttpState {
     ctx: Arc<AutomationContext>,
-    token: Arc<Mutex<String>>,
+    token: String,
 }
 
 async fn http_invoke(
@@ -2116,16 +2068,12 @@ async fn http_preflight() -> Response {
     with_cors(response)
 }
 
-fn http_authorized(headers: &HeaderMap, token: &Arc<Mutex<String>>) -> bool {
+fn http_authorized(headers: &HeaderMap, token: &str) -> bool {
     headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|candidate| {
-            token
-                .lock()
-                .is_ok_and(|expected| candidate == expected.as_str())
-        })
+        .is_some_and(|candidate| candidate == token)
 }
 
 fn with_cors(mut response: Response) -> Response {
@@ -2141,6 +2089,61 @@ fn with_cors(mut response: Response) -> Response {
     response
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn http_fallback_only_for_permission_denied() {
+    use crate::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
+    use std::io::ErrorKind;
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("rpc.floatproj");
+    let config_dir = directory.path().join("config");
+    let booted = boot_runtime(
+        &BootOptions {
+            project_dir: project.clone(),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: config_dir.clone(),
+            work_root: directory.path().join("work"),
+            audio: crate::AudioMode::Null,
+            plugin_catalog: None,
+        },
+        &NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let runtime = std::sync::Arc::new(booted.runtime);
+    let config = AutomationConfig {
+        dir: project.join(".floatdaw"),
+        http_port: None,
+        project_dir: project,
+        config_dir,
+        mirror_sink: None,
+        app_handle: None,
+    };
+    let start = |kind: ErrorKind| {
+        AutomationServer::start_with_bind(
+            runtime.clone(),
+            Default::default(),
+            config.clone(),
+            |_| Err(kind.into()),
+        )
+    };
+    let error = start(ErrorKind::AddrInUse).err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::AddrInUse
+    );
+    let server = start(ErrorKind::PermissionDenied).unwrap();
+    let path = config.dir.join(DISCOVERY_FILE);
+    let info: AutomationDiscovery = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(info.socket_path.as_os_str().is_empty());
+    assert!(info.http_url.unwrap().starts_with("http://127.0.0.1:"));
+    assert!(!info.token.is_empty());
+    drop(server);
+    assert!(!path.exists());
+    runtime.shutdown().unwrap();
+}
+
 impl Drop for AutomationServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -2149,9 +2152,8 @@ impl Drop for AutomationServer {
             if let Some(thread) = self.accept_thread.take() {
                 let _ = thread.join();
             }
-            let _ = std::fs::remove_file(&self.discovery.socket_path);
         }
-        let _ = std::fs::remove_file(&self.discovery_path);
+        self.remove_discovery();
     }
 }
 

@@ -207,6 +207,21 @@ def wait_for_export_completion(event_lines, reader, timeout, cancel_export):
     raise RuntimeError(f'audio export did not finish within {timeout} seconds')
 
 
+def apply_midi_fixture(call, plugin_id):
+    """Create a track, instrument and four notes through one CommandBus batch."""
+    track, instance, clip = (str(uuid.uuid4()) for _ in range(3))
+    call('apply_batch', {'batch': {'label': 'Installed headless acceptance', 'commands': [
+        {'kind': 'add_track', 'payload': {'id': track, 'kind': 'midi', 'name': 'Installed acceptance'}},
+        {'kind': 'insert_effect', 'payload': {'track': track, 'instance': instance, 'plugin_id': plugin_id, 'at': 0}},
+        {'kind': 'add_clip', 'payload': {'track': track, 'clip': clip,
+            'placement': {'type': 'musical', 'start': 0}, 'extent': {'type': 'musical', 'len': 3840000},
+            'content': {'type': 'midi', 'value': {'notes': [
+                {'start': i*960000, 'len': 720000, 'key': note, 'velocity': 80}
+                for i, note in enumerate([60, 64, 67, 72])], 'events': [], 'local_start': 0, 'local_len': 3840000}}}}
+    ]}})
+    return track, instance
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install-root', type=Path, required=True)
@@ -415,16 +430,7 @@ def main():
             if plugin is None or not plugin['available'] or not plugin['enabled']:
                 raise RuntimeError('requested installed plugin is unavailable')
             report['catalog_plugin'] = plugin['name']
-        track, instance, clip = (str(uuid.uuid4()) for _ in range(3))
-        call('apply_batch', {'batch': {'label': 'Installed headless acceptance', 'commands': [
-            {'kind': 'add_track', 'payload': {'id': track, 'kind': 'midi', 'name': 'Installed acceptance'}},
-            {'kind': 'insert_effect', 'payload': {'track': track, 'instance': instance, 'plugin_id': args.plugin_id, 'at': 0}},
-            {'kind': 'add_clip', 'payload': {'track': track, 'clip': clip,
-                'placement': {'type': 'musical', 'start': 0}, 'extent': {'type': 'musical', 'len': 3840000},
-                'content': {'type': 'midi', 'value': {'notes': [
-                    {'start': i*960000, 'len': 720000, 'key': note, 'velocity': 80}
-                    for i, note in enumerate([60, 64, 67, 72])], 'events': [], 'local_start': 0, 'local_len': 3840000}}}}
-        ]}})
+        track, instance = apply_midi_fixture(call, args.plugin_id)
         report['before'] = preview()
         # The edit must change the rendered sound, and Undo/Redo must restore it.
         call('undo')
