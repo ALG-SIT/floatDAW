@@ -205,6 +205,56 @@ async fn mock_server_before_response(
     (endpoint, task)
 }
 
+#[test]
+fn refresh_saves_rotation_after_request_runtime_is_dropped() {
+    let store = std::sync::Arc::new(crate::secrets::SessionSecretStore::new());
+    let config = tempfile::tempdir().unwrap();
+    save_credentials(store.as_ref(), &credentials()).unwrap();
+    let server_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (started, received) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let (url, server) = server_runtime.block_on(mock_server_before_response(
+        "200 OK",
+        r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#,
+        move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(timeout).unwrap();
+        },
+    ));
+    let request = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let target = store.clone();
+    let dir = config.path().to_owned();
+    request.block_on(async move {
+        tokio::select! {
+            _ = run_refresh(async move { access_token_with(target.as_ref(), &url, &dir).await }) => panic!("refresh ended before response"),
+            result = tokio::time::timeout(timeout, received) => result.unwrap().unwrap(),
+        }
+    });
+    drop(request);
+    release.send(()).unwrap();
+    server_runtime.block_on(async {
+        server.await.unwrap();
+        // The refresh owns this lock through the final save.
+        let _guard = tokio::time::timeout(timeout, lock_session(config.path()))
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = load_credentials_fresh(store.as_ref()).unwrap().unwrap();
+        assert!(
+            saved.refresh_token.as_deref() == Some("rotated"),
+            "rotation was not saved"
+        );
+    });
+}
+
 #[tokio::test]
 async fn refresh_rotation_is_serialized() {
     let store = crate::secrets::SessionSecretStore::new();

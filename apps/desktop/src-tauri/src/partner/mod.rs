@@ -85,7 +85,7 @@ struct Run<'a> {
     secret: Option<RedactedSecret>,
     timeout: Duration,
     cancellation: CancellationToken,
-    on_progress: Option<crate::commands::AiProgressCallback>,
+    on_progress: Option<crate::command_core::AiProgressCallback>,
     /// Ask a reasoning-capable model to think before each answer.
     reasoning: bool,
     effort: Option<crate::ai_tools::PartnerEffort>,
@@ -143,7 +143,7 @@ pub(crate) async fn run(
     messages: Vec<AiChatRole>,
     timeout: Duration,
     cancellation: CancellationToken,
-    on_progress: Option<crate::commands::AiProgressCallback>,
+    on_progress: Option<crate::command_core::AiProgressCallback>,
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
     environment: PartnerEnvironment,
@@ -230,7 +230,7 @@ pub(crate) async fn run(
 impl Run<'_> {
     fn progress(&self, stage: &str) {
         if let Some(callback) = &self.on_progress {
-            callback(crate::commands::AiProgressUpdate {
+            callback(crate::command_core::AiProgressUpdate {
                 stage: stage.to_owned(),
                 plan: None,
                 summary: None,
@@ -242,7 +242,7 @@ impl Run<'_> {
     /// Sends a stage with stage-specific fields (see `AiProgressUpdate::detail`).
     fn progress_detail(&self, stage: &str, detail: Value) {
         if let Some(callback) = &self.on_progress {
-            callback(crate::commands::AiProgressUpdate {
+            callback(crate::command_core::AiProgressUpdate {
                 stage: stage.to_owned(),
                 detail: detail.as_object().cloned(),
                 ..Default::default()
@@ -260,7 +260,7 @@ impl Run<'_> {
                 crate::ai_tools::ToolStreamDelta::Text(text) => ("text", text),
                 crate::ai_tools::ToolStreamDelta::Thinking(text) => ("thinking", text),
             };
-            callback(crate::commands::AiProgressUpdate {
+            callback(crate::command_core::AiProgressUpdate {
                 stage: "partner_stream".to_owned(),
                 detail: json!({"turn": turn, "kind": kind, "delta": delta})
                     .as_object()
@@ -296,12 +296,12 @@ impl Run<'_> {
 
     fn progress_plan(&self) {
         if let Some(callback) = &self.on_progress {
-            callback(crate::commands::AiProgressUpdate {
+            callback(crate::command_core::AiProgressUpdate {
                 stage: "partner_plan_updated".to_owned(),
                 plan: Some(
                     self.plan
                         .iter()
-                        .map(|(text, status)| crate::commands::AiProgressPlanStep {
+                        .map(|(text, status)| crate::command_core::AiProgressPlanStep {
                             text: text.clone(),
                             status: status.clone(),
                         })
@@ -1763,7 +1763,7 @@ fn commits_project(method: &str) -> bool {
 
 fn tool_error_text(error: &float_tools::ToolError) -> String {
     let wrapped = crate::facade::DesktopError::Tool(error.clone());
-    let mut message = crate::commands::proposal_error_string(&wrapped);
+    let mut message = crate::command_core::proposal_error_string(&wrapped);
     if let Some((cut, _)) = message.char_indices().nth(2_000) {
         message.truncate(cut);
         message.push('\u{2026}');
