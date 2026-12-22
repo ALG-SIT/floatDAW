@@ -141,3 +141,28 @@ it("moves the controlled armed state from Audio to MIDI without a document edit"
   expect(edits[2].args.track).toBeNull();
   expectArm("MIDI", false);
 });
+
+it("displays the input stream error when stop_recording fails and reconciles recording state", async () => {
+  await click(armButton("Audio"));
+  await click(host.querySelector(".transport-record")!);
+  expect(project.recording.recording).toBe(true);
+
+  const streamError = "recording stopped due to audio input error (Xrun: audio input buffer overrun (xrun)); partial WAV at /test/partial.wav";
+  const baseImpl = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args = {}) => {
+    if (command === "stop_recording") {
+      project.recording.recording = false;
+      project.recording.recording_error = streamError;
+      project.recording.partial_file = "/test/partial.wav";
+      project.transport.playing = false;
+      throw streamError;
+    }
+    return baseImpl(command, args);
+  });
+
+  await click(host.querySelector(".transport-stop")!);
+  const alert = host.querySelector<HTMLElement>('.error[role="alert"]');
+  expect(alert?.textContent).toContain("audio input buffer overrun (xrun)");
+  expect(alert?.textContent?.toLowerCase()).not.toContain("metadata fault");
+  expect(host.querySelector(".transport-record")?.getAttribute("aria-pressed")).toBe("false");
+});

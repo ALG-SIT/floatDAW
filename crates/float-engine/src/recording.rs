@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use float_core::{
     AddClip, AddMediaAsset, ApplyContext, AudioClipContent, Batch, BeatTick, ClipContent,
@@ -66,6 +66,18 @@ pub enum RecordingError {
     /// Owned capture stopped after an invalid or untagged callback.
     #[error("owned capture stopped after a metadata fault; partial WAV at {path}")]
     OwnedCaptureFault {
+        /// Caller-supplied path containing the partial recording.
+        path: PathBuf,
+    },
+    /// Owned capture stopped after an audio input stream error.
+    #[error(
+        "recording stopped due to audio input error ({kind}: {message}); partial WAV at {path}"
+    )]
+    OwnedCaptureStreamError {
+        /// Categorized backend error kind.
+        kind: crate::AudioErrorKind,
+        /// Backend-provided error detail.
+        message: String,
         /// Caller-supplied path containing the partial recording.
         path: PathBuf,
     },
@@ -138,6 +150,8 @@ pub struct AudioInputSink {
     owned_identity: Option<CaptureIdentity>,
     owned_session_id: Option<String>,
     owned_fault: Arc<AtomicBool>,
+    // Control/writer threads only; never accessed from RT audio callbacks.
+    stream_error: Arc<AtomicU8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +193,7 @@ pub struct AudioCaptureMonitor {
     peak_bits: Arc<AtomicU32>,
     captured_samples: Arc<AtomicU64>,
     owned_fault: Arc<AtomicBool>,
+    stream_error: Arc<AtomicU8>,
 }
 
 /// Shared gate that starts audio retention at the remaining count-in boundary.
@@ -211,6 +226,51 @@ impl Default for AudioCaptureGate {
     }
 }
 
+const NO_STREAM_ERROR: u8 = 0;
+const STREAM_ERROR_KINDS: [crate::AudioErrorKind; 11] = [
+    crate::AudioErrorKind::NoInputDevice,
+    crate::AudioErrorKind::NoOutputDevice,
+    crate::AudioErrorKind::DeviceUnavailable,
+    crate::AudioErrorKind::PermissionDenied,
+    crate::AudioErrorKind::DeviceBusy,
+    crate::AudioErrorKind::UnsupportedConfiguration,
+    crate::AudioErrorKind::HostUnavailable,
+    crate::AudioErrorKind::RealtimePriorityDenied,
+    crate::AudioErrorKind::Xrun,
+    crate::AudioErrorKind::StreamInvalidated,
+    crate::AudioErrorKind::Backend,
+];
+
+fn encode_stream_error(kind: crate::AudioErrorKind) -> u8 {
+    STREAM_ERROR_KINDS
+        .iter()
+        .position(|candidate| *candidate == kind)
+        .map_or(11, |index| index as u8 + 1)
+}
+
+fn decode_stream_error(code: u8) -> Option<crate::AudioErrorKind> {
+    (code != NO_STREAM_ERROR)
+        .then(|| STREAM_ERROR_KINDS[usize::from(code - 1).min(STREAM_ERROR_KINDS.len() - 1)])
+}
+
+/// User-facing message for a stream error kind (no backend text or paths).
+fn stream_error_message(kind: crate::AudioErrorKind) -> &'static str {
+    use crate::AudioErrorKind as K;
+    match kind {
+        K::Xrun => "audio input buffer overrun (xrun)",
+        K::Backend => "audio input stream failed (unspecified backend error)",
+        K::DeviceUnavailable => "audio input device became unavailable",
+        K::PermissionDenied => "audio input permission denied",
+        K::DeviceBusy => "audio input device is busy",
+        K::UnsupportedConfiguration => "audio input stream configuration is unsupported",
+        K::HostUnavailable => "audio host became unavailable",
+        K::RealtimePriorityDenied => "realtime priority for audio input was denied",
+        K::StreamInvalidated => "audio input stream was invalidated",
+        K::NoInputDevice => "no audio input device is available",
+        K::NoOutputDevice => "no audio output device is available",
+    }
+}
+
 impl AudioCaptureMonitor {
     /// Returns current absolute peak.
     pub fn input_level(&self) -> f32 {
@@ -224,9 +284,23 @@ impl AudioCaptureMonitor {
     pub fn dropped_samples(&self) -> u64 {
         self.dropped.load(Ordering::Acquire)
     }
-    /// Marks a backend/device failure as making the owned take uncommittable.
+    /// Marks a metadata/session fault as making the owned take uncommittable.
     pub fn mark_fault(&self) {
         self.owned_fault.store(true, Ordering::Release);
+    }
+    /// Marks a backend input stream error as making the owned take uncommittable.
+    ///
+    /// Must only be called from non-RT control threads.
+    ///
+    /// Lock-free: the first kind wins and can never be lost to a poisoned mutex.
+    /// The reported message is derived from `kind` (see [`stream_error_message`]).
+    pub fn mark_stream_error(&self, kind: crate::AudioErrorKind) {
+        let _ = self.stream_error.compare_exchange(
+            NO_STREAM_ERROR,
+            encode_stream_error(kind),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -423,6 +497,7 @@ impl AudioInputSink {
             peak_bits: Arc::clone(&self.peak_bits),
             captured_samples: Arc::clone(&self.captured_samples),
             owned_fault: Arc::clone(&self.owned_fault),
+            stream_error: Arc::clone(&self.stream_error),
         }
     }
 
@@ -639,6 +714,7 @@ pub struct AudioRecordingWriter {
     capture_gaps: Vec<capture_clock::CaptureGap>,
     capture_origin_frame: Option<u64>,
     owned_fault: Arc<AtomicBool>,
+    stream_error: Arc<AtomicU8>,
     #[cfg(test)]
     fail_drain_after_samples: Option<u64>,
 }
@@ -717,6 +793,7 @@ impl AudioRecordingWriter {
         let capture_origin_frame = Arc::new(AtomicU64::new(u64::MAX));
         let path = path.as_ref().to_path_buf();
         let owned_fault = Arc::new(AtomicBool::new(false));
+        let stream_error = Arc::new(AtomicU8::new(NO_STREAM_ERROR));
         let writer = hound::WavWriter::create(
             &path,
             hound::WavSpec {
@@ -739,6 +816,7 @@ impl AudioRecordingWriter {
                 owned_identity: owned.as_ref().map(|(_, identity)| *identity),
                 owned_session_id: owned.as_ref().map(|(id, _)| id.clone()),
                 owned_fault: Arc::clone(&owned_fault),
+                stream_error: Arc::clone(&stream_error),
             },
             Self {
                 consumer,
@@ -758,6 +836,7 @@ impl AudioRecordingWriter {
                 capture_gaps: Vec::new(),
                 capture_origin_frame: None,
                 owned_fault,
+                stream_error,
                 #[cfg(test)]
                 fail_drain_after_samples: None,
             },
@@ -970,7 +1049,11 @@ impl AudioRecordingWriter {
                 error.to_string(),
             ));
         }
-        if self.owned_fault.load(Ordering::Acquire) {
+        let metadata_fault = self.owned_fault.load(Ordering::Acquire);
+        let stream_error =
+            decode_stream_error(self.stream_error.swap(NO_STREAM_ERROR, Ordering::AcqRel))
+                .map(|kind| (kind, stream_error_message(kind).to_owned()));
+        if metadata_fault || stream_error.is_some() {
             let total_frames = self.total_frames.load(Ordering::Acquire);
             if self.next_frame < total_frames {
                 self.capture_gaps.push(capture_clock::CaptureGap {
@@ -980,8 +1063,21 @@ impl AudioRecordingWriter {
                 });
             }
             let sidecar = self.path.with_extension("capture.json");
+            let fault_kind = if metadata_fault {
+                "metadata_fault"
+            } else {
+                "input_stream_error"
+            };
+            let stream_error_json = stream_error.as_ref().map(|(kind, message)| {
+                serde_json::json!({
+                    "kind": kind.to_string(),
+                    "message": message,
+                })
+            });
             let evidence = serde_json::json!({
                 "recording_state": "uncommittable_partial",
+                "fault_kind": fault_kind,
+                "stream_error": stream_error_json,
                 "transport_epoch_available": false,
                 "presentation_map_available": false,
                 "gap_metadata_quality": "unavailable_when_callback_metadata_was_not_retained",
@@ -989,11 +1085,21 @@ impl AudioRecordingWriter {
                 "metadata": self.capture_metadata,
                 "gaps": self.capture_gaps,
             });
-            let encoded = serde_json::to_vec_pretty(&evidence).map_err(|_| {
-                RecordingError::OwnedCaptureFault {
-                    path: self.path.clone(),
+            let build_fault_error = |path: PathBuf| {
+                if metadata_fault {
+                    RecordingError::OwnedCaptureFault { path }
+                } else if let Some((kind, message)) = stream_error.clone() {
+                    RecordingError::OwnedCaptureStreamError {
+                        kind,
+                        message,
+                        path,
+                    }
+                } else {
+                    RecordingError::OwnedCaptureFault { path }
                 }
-            })?;
+            };
+            let encoded = serde_json::to_vec_pretty(&evidence)
+                .map_err(|_| build_fault_error(self.path.clone()))?;
             std::fs::write(&sidecar, encoded).map_err(|error| RecordingError::PartialAudio {
                 path: self.path.clone(),
                 reason: format!("capture metadata could not be retained: {error}"),
@@ -1007,7 +1113,7 @@ impl AudioRecordingWriter {
                         sidecar.display()
                     ),
                 })?;
-            return Err(RecordingError::OwnedCaptureFault { path: self.path });
+            return Err(build_fault_error(self.path));
         }
         let total_frames = self.total_frames.load(Ordering::Acquire);
         if self.next_frame < total_frames {

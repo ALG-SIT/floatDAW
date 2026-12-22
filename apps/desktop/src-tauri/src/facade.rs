@@ -2251,12 +2251,15 @@ impl DesktopFacade {
                 track,
                 ..
             } => {
-                if stream
+                if let Some(kind) = stream
                     .poll_events()
-                    .iter()
-                    .any(|event| matches!(event, float_engine::BackendEvent::StreamError { .. }))
+                    .into_iter()
+                    .find_map(|event| match event {
+                        float_engine::BackendEvent::StreamError { kind, .. } => Some(kind),
+                        _ => None,
+                    })
                 {
-                    monitor.mark_fault();
+                    monitor.mark_stream_error(kind);
                 }
                 stop.store(true, Ordering::Release);
                 let writer_result = writer.join();
@@ -7000,5 +7003,228 @@ mod transport_lifecycle_tests {
             "exactly one toggle (play->stop) reached the engine"
         );
         booted.runtime.close_session().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recording_stream_error_tests {
+    use super::*;
+    use float_engine::{AudioError, AudioErrorKind, BackendEvent, CaptureBlockMetadata};
+    use tempfile::TempDir;
+
+    struct StubInputStream {
+        events: Vec<BackendEvent>,
+        fail_stop: bool,
+    }
+
+    impl AudioInputStream for StubInputStream {
+        fn start(&self) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), AudioError> {
+            if self.fail_stop {
+                Err(AudioError {
+                    kind: AudioErrorKind::Backend,
+                    message: "simulated stop failure".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn poll_events(&mut self) -> Vec<BackendEvent> {
+            std::mem::take(&mut self.events)
+        }
+    }
+
+    fn setup_active_audio_recording(
+        name: &str,
+        stream: StubInputStream,
+        trigger_metadata_fault: bool,
+    ) -> (TempDir, DesktopFacade, TrackId, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let project_dir = temp.path().join(format!("{name}.floatproj"));
+        let (service, runtime, _) =
+            float_tools::open_project_service(&project_dir, "test").unwrap();
+        drop(runtime);
+        let api = Arc::new(float_tools::ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "desktop-test",
+            PermissionLevel::ExecuteSafe,
+            None,
+            float_tools::DraftStore::default(),
+        ));
+        let facade = DesktopFacade::new(
+            Arc::clone(&service),
+            api,
+            project_dir.clone(),
+            "test",
+            None,
+            Some(0),
+            Arc::new(Mutex::new(BackendStatusView::default())),
+        );
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        facade
+            .apply_batch(Batch::new(
+                "Add audio track",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Audio".into(),
+                })],
+            ))
+            .unwrap();
+        let path = project_dir.join("media").join("take.tmp.wav");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut metadata = CaptureBlockMetadata::legacy(0, 2, 1);
+        metadata.session_id = format!("session-{name}");
+        let (mut sink, writer) = AudioRecordingWriter::create_owned(
+            &path,
+            48_000,
+            1,
+            1024,
+            metadata.session_id.clone(),
+            &metadata,
+        )
+        .unwrap();
+        let monitor = sink.monitor();
+        if trigger_metadata_fault {
+            sink.push(&[0.25, -0.25]);
+        } else {
+            sink.push_with_metadata(&[0.25, -0.25], &metadata).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            writer.finish_owned()
+        });
+        {
+            let mut controller = facade.recording.lock().unwrap();
+            controller.status.recording = true;
+            controller.status.armed_track = Some(track);
+            controller.active = Some(ActiveRecording::Audio {
+                stream: Box::new(stream),
+                stop,
+                writer: worker,
+                temporary_path: path.clone(),
+                monitor,
+                waveform: Arc::new(Mutex::new(Waveform::new())),
+                start_sample: 0,
+                track,
+            });
+        }
+        (temp, facade, track, path)
+    }
+
+    #[test]
+    fn stop_recording_reports_input_stream_xrun_without_metadata_fault() {
+        let (_temp, facade, track, path) = setup_active_audio_recording(
+            "xrun",
+            StubInputStream {
+                events: vec![BackendEvent::StreamError {
+                    kind: AudioErrorKind::Xrun,
+                    message: "audio input buffer overrun (xrun)".to_owned(),
+                }],
+                fail_stop: false,
+            },
+            false,
+        );
+        let error = facade.stop_recording().unwrap_err();
+        assert!(matches!(
+            error,
+            DesktopError::Recording(RecordingError::OwnedCaptureStreamError {
+                kind: AudioErrorKind::Xrun,
+                ..
+            })
+        ));
+        let rendered = error.to_string();
+        assert!(rendered.contains("overrun") && rendered.contains("Xrun"));
+        assert!(!rendered.to_lowercase().contains("metadata fault"));
+
+        let status = facade.recording.lock().unwrap().status.clone();
+        assert!(!status.recording);
+        assert_eq!(status.recording_error.as_deref(), Some(rendered.as_str()));
+        assert_eq!(
+            status.partial_file.as_deref(),
+            Some(path.display().to_string().as_str())
+        );
+        assert!(path.exists());
+        assert!(path.with_extension("capture.json").exists());
+        let snapshot = facade.service.snapshot().unwrap();
+        let target = snapshot
+            .project()
+            .tracks()
+            .iter()
+            .find(|t| t.id() == track)
+            .unwrap();
+        assert!(target.clips().is_empty(), "errored take must not commit");
+    }
+
+    #[test]
+    fn stop_recording_unknown_backend_stream_error_does_not_claim_overrun_or_metadata_fault() {
+        let (_temp, facade, _track, path) = setup_active_audio_recording(
+            "backend",
+            StubInputStream {
+                events: vec![BackendEvent::StreamError {
+                    kind: AudioErrorKind::Backend,
+                    message: "audio input stream failed (unspecified backend error)".to_owned(),
+                }],
+                fail_stop: false,
+            },
+            false,
+        );
+        let error = facade.stop_recording().unwrap_err();
+        assert!(matches!(
+            error,
+            DesktopError::Recording(RecordingError::OwnedCaptureStreamError {
+                kind: AudioErrorKind::Backend,
+                ..
+            })
+        ));
+        let lower = error.to_string().to_lowercase();
+        assert!(!lower.contains("overrun") && !lower.contains("xrun"));
+        assert!(!lower.contains("metadata fault"));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn stop_recording_preserves_true_metadata_fault_distinct_from_stream_error() {
+        let (_temp, facade, _track, path) = setup_active_audio_recording(
+            "metadata-fault",
+            StubInputStream {
+                events: Vec::new(),
+                fail_stop: false,
+            },
+            true,
+        );
+        let error = facade.stop_recording().unwrap_err();
+        assert!(matches!(
+            error,
+            DesktopError::Recording(RecordingError::OwnedCaptureFault { .. })
+        ));
+        assert!(error.to_string().contains("metadata fault"));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn stop_recording_stream_stop_failure_still_preserves_active_recording() {
+        let (_temp, facade, _track, _path) = setup_active_audio_recording(
+            "stop-fail",
+            StubInputStream {
+                events: Vec::new(),
+                fail_stop: true,
+            },
+            false,
+        );
+        assert!(facade.stop_recording().is_err());
+        let controller = facade.recording.lock().unwrap();
+        assert!(controller.active.is_some());
+        if let Some(ActiveRecording::Audio { stop, .. }) = &controller.active {
+            stop.store(true, Ordering::Release);
+        }
     }
 }
