@@ -1022,6 +1022,11 @@ impl PlaybackRuntime {
             .unwrap_or(published)
     }
 
+    pub(crate) fn keeps_shared_streams(&self, candidate: &CompiledGraph) -> bool {
+        self.graph_activation_source()
+            .keeps_shared_streams(candidate)
+    }
+
     /// Reopens retained sandbox helpers if a late edit check cancels publication.
     pub(crate) fn abort_graph_activation(&self, candidate: &CompiledGraph) {
         self.graph_activation_source()

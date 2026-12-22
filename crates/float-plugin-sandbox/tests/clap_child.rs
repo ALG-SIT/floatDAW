@@ -258,8 +258,30 @@ mod active {
     }
     #[test]
     fn offline_reset_waits_for_clap_restart() {
-        let c = live_restart(17);
-        c.reset_for_offline_render().unwrap();
+        let dir = support::fixture().parent().unwrap().join("reset");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resume = dir.join("resume");
+        let _ = std::fs::remove_file(&resume);
+        let plugin = support::build_fixture::build(&dir, true);
+        let c = SandboxGainChain::spawn_clap(HOST, plugin, "test.busy", options()).unwrap();
+        block(&c, 17, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        let start = Instant::now();
+        while !c.clap_restart_paused_for_test() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        std::thread::scope(|scope| {
+            let reset = scope.spawn(|| c.reset_for_offline_render());
+            while !c.waiting_for_clap_restart_for_test() {
+                assert!(!reset.is_finished() && start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            // Hold the acknowledged pause beyond the ordinary control deadline.
+            std::thread::sleep(Duration::from_secs(1));
+            std::fs::write(resume, []).unwrap();
+            reset.join().unwrap().unwrap();
+        });
         assert_eq!(c.poll_health(), PluginHealth::Available);
     }
     #[test]
@@ -267,25 +289,27 @@ mod active {
         let c = start("test.busy");
         block(&c, 64, &[0.; 64]);
         // A skipped sample creates a real InputGap on the restart packet.
-        let mut context = c.prepare_block_context(17, 0, 0, 0).unwrap();
+        let mut context = c.prepare_block_context(19, 0, 0, 0).unwrap();
         context.render_start += 1;
         context.delivery_render_start += 1;
         let buses = [SandboxBusBuffer::new(0, 2, 64)];
         c.process_bus_buffers_rt_block_with_context(
-            17,
+            19,
             &buses,
             &[SandboxBusBuffer::new(0, 2, 64)],
             context,
         );
         flush_audio_wakes();
         let start = Instant::now();
-        while !c.has_input_gap() {
+        c.set_hang_deadline(Duration::from_secs(5));
+        while !c.has_input_gap() || !c.clap_restart_paused_for_test() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }
         let result = c.rearm_input_gap_for_capture(|| {}, || true);
         eprintln!("rearm {result:?} {:?}", start.elapsed());
         assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
         assert_eq!(c.poll_health(), PluginHealth::Crashed);
     }
     #[test]

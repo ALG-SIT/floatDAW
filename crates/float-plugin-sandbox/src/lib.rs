@@ -3079,6 +3079,18 @@ impl SandboxGainChain {
         )
     }
 
+    /// Observe the worker pause before sending a test control command.
+    #[doc(hidden)]
+    pub fn clap_restart_paused_for_test(&self) -> bool {
+        self.clap_child
+            && self
+                .transport
+                .restart_component_flags()
+                .load(Ordering::Acquire)
+                & RESTART_PAUSED
+                != 0
+    }
+
     /// Non-RT test observation. send_control locks the receiver only after
     /// enqueueing the command. No extra signalling is needed on the audio path.
     #[doc(hidden)]
@@ -3088,12 +3100,7 @@ impl SandboxGainChain {
                 self.control_rx.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             )
-            && self
-                .transport
-                .restart_component_flags()
-                .load(Ordering::Acquire)
-                & RESTART_PAUSED
-                != 0
+            && self.clap_restart_paused_for_test()
     }
 
     /// Returns the actual input sequence frozen by the recovery broker.

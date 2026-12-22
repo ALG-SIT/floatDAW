@@ -4311,10 +4311,14 @@ impl EngineService {
             let publication = publication.expect("every compiled graph has a reservation");
             // The publication reservation keeps adoption stable. A pending graph
             // still owns the quiesce receipt: reopening its gates here loses it.
-            if retained_clap_only && matches!(activation_guard, Some(Some(_))) && {
-                let status = self.runtime.activation_status();
-                status.callback_active_generation == Some(status.published_generation)
-            } {
+            if retained_clap_only
+                && matches!(activation_guard, Some(Some(_)))
+                && self.runtime.keeps_shared_streams(&graph)
+                && {
+                    let status = self.runtime.activation_status();
+                    status.callback_active_generation == Some(status.published_generation)
+                }
+            {
                 self.runtime.abort_graph_activation(&graph);
                 drop(publication);
             } else {

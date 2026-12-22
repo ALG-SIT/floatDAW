@@ -7511,6 +7511,17 @@ impl CompiledGraph {
         self.state_lease.try_acquire()
     }
 
+    /// Only a retained stream can reopen without discarding the final output.
+    pub(crate) fn keeps_shared_streams(&self, candidate: &Self) -> bool {
+        self.tracks.iter().flat_map(|t| &t.processors).all(|p| {
+            let CompiledProcessorKind::SandboxGain(chain) = &p.processor else {
+                return true;
+            };
+            !candidate.shares_sandbox_chain(p.instance_id, chain)
+                || self.retains_sandbox_stream(candidate, chain)
+        })
+    }
+
     /// Freezes retained sandbox publishers that the candidate graph actually shares.
     pub(crate) fn begin_sandbox_activation_quiesce(&self, candidate: &Self) {
         for track in &self.tracks {

@@ -590,6 +590,38 @@ fn invalid_slot(mut commands: Vec<Command>) {
     assert!(out.chunks_exact(2).all(|x| x[0] == x[1]));
 }
 #[test]
+fn external_latency_change_then_edit_keeps_stream() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, vec![insert(DRY, 805, "clap:test.delay", 0)]);
+    let mut rt = start(&mut s);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    process(&mut rt, 17);
+    wait_for(|| {
+        s.snapshot()
+            .plugin_health()
+            .iter()
+            .any(|p| p.latency_replan_required)
+    });
+    apply(&mut s, vec![set("7", 5.)]);
+    let replanned = s.replan_music_latency_if_needed().unwrap();
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    let status = s.activation_status();
+    let out = process(&mut rt, 128);
+    eprintln!("replanned={replanned} {status:?} peak={}", peak(&out));
+    assert_eq!(plan(&s, 805), 141);
+    assert_eq!(
+        status.callback_active_generation,
+        Some(status.published_generation)
+    );
+    assert!(peak(&out) > 0.);
+    assert_eq!(read(&s), 5.);
+}
+#[test]
 fn external_pending_graph_keeps_quiesce_receipt_on_param_edit() {
     let rig = Rig::new();
     let mut s = rig.service(existing("test.gain"), 128);
@@ -644,7 +676,23 @@ fn external_vst3_peer_keeps_pcm_and_health_across_clap_edit() {
     let mut rt = start(&mut s);
     for v in [-6., 5.] {
         if v == 5. {
+            let peer_underruns = |s: &EngineService| {
+                s.snapshot()
+                    .plugin_health()
+                    .iter()
+                    .find(|h| h.instance_id == iid(804))
+                    .unwrap()
+                    .underruns
+            };
+            let before = peer_underruns(&s);
             apply(&mut s, vec![set("7", v)]);
+            let pos = s.transport().position() as usize;
+            let immediate = process(&mut rt, 128);
+            assert_eq!(
+                immediate.iter().step_by(2).copied().collect::<Vec<_>>(),
+                signal()[pos - 128..pos]
+            );
+            assert_eq!(peer_underruns(&s), before);
         }
         for _ in 0..16 {
             process(&mut rt, 128);
