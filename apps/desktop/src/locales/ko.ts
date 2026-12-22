@@ -22,6 +22,7 @@ export const ko: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "업데이트를 다운로드하지 못했습니다. 다시 시도하세요.",
   "appUpdate.signatureFailed": "업데이트 서명 또는 서명된 버전을 검증하지 못했습니다.",
   "appUpdate.projectBusy": "녹음, 내보내기 또는 프로젝트 전환을 마친 후 다시 시도하세요.",
+  "appUpdate.otherInstances": "다른 Float DAW 창을 모두 닫은 후 다시 시도하세요.",
   "appUpdate.saveFailed": "프로젝트를 완전히 저장하지 못해 앱을 업데이트하지 않았습니다.",
   "appUpdate.installFailed": "앱을 교체하지 못했습니다. 현재 설치는 변경되지 않았습니다.",
   "chatgptPlan.continue": "ChatGPT로 계속",

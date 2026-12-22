@@ -7577,12 +7577,10 @@ impl CompiledGraph {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
                     && candidate.shares_sandbox_chain(processor.instance_id, chain)
                 {
-                    // A terminal CLAP worker cannot acknowledge its final request.
+                    // A terminal sandbox worker cannot acknowledge its final request.
                     // Keep its bypassed handle and health for explicit retry, but
                     // never block unrelated edits on an abandoned receipt.
-                    if chain.health() == PluginHealth::Crashed
-                        && self.clap_binaries.contains_key(&processor.instance_id)
-                    {
+                    if chain.health() == PluginHealth::Crashed {
                         continue;
                     }
                     ready &= if self.retains_sandbox_stream(candidate, chain) {
@@ -9859,7 +9857,7 @@ impl CompiledGraph {
                         stage.awaiting_fresh_ready.store(false, Ordering::Relaxed);
                     }
                     // A replacement FIFO already holds one new quantum of silence.
-                    // The adopted CLAP child's last receipt belongs to the old FIFO.
+                    // The adopted child's last receipt belongs to the old FIFO.
                     let output_frames = if stage.discard_prior_receipt.load(Ordering::Relaxed) {
                         stage.discard_prior_receipt.store(false, Ordering::Relaxed);
                         0
@@ -13524,18 +13522,15 @@ fn build_staged_chain(
                     });
                 segments.push(StageSegment::Foreign(
                     retained.map(Arc::clone).unwrap_or_else(|| {
-                        let adopted_clap =
-                            pool.foreign
-                                .get(&processor.instance_id)
-                                .is_some_and(|entry| {
-                                    entry.clap_binary.is_some()
-                                        && Arc::ptr_eq(&entry.processor, chain)
-                                });
+                        let adopted_child = pool
+                            .foreign
+                            .get(&processor.instance_id)
+                            .is_some_and(|entry| Arc::ptr_eq(&entry.processor, chain));
                         Arc::new(ForeignStage::new(
                             index,
                             Arc::clone(chain),
                             block_frames,
-                            adopted_clap,
+                            adopted_child,
                         ))
                     }),
                 ));
@@ -13664,7 +13659,7 @@ impl ForeignStage {
         processor: usize,
         chain: Arc<SandboxGainChain>,
         block_frames: usize,
-        adopted_clap: bool,
+        adopted_child: bool,
     ) -> Self {
         use float_plugin_sandbox::SandboxBusBuffer;
         let frames = block_frames.max(chain.block_frames());
@@ -13703,7 +13698,7 @@ impl ForeignStage {
             recovery_fifo_pending: AtomicBool::new(false),
             committed_latency: AtomicU32::new(sandbox_latency(&chain, block_frames)),
             awaiting_fresh_ready: AtomicBool::new(false),
-            discard_prior_receipt: AtomicBool::new(adopted_clap),
+            discard_prior_receipt: AtomicBool::new(adopted_child),
             previous_left: crate::bus_stage::atomic_channel(frames),
             previous_right: crate::bus_stage::atomic_channel(frames),
             main_input: active_inputs

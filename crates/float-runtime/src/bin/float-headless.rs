@@ -1,6 +1,6 @@
 //! Windowless Float DAW automation server.
 use float_runtime::{
-    headless::run_headless, launch::LaunchArgs, session::use_persistent_vst3_scan_cache,
+    headless::run_headless, instances, launch::LaunchArgs, session::use_persistent_vst3_scan_cache,
 };
 use std::process::ExitCode;
 
@@ -18,6 +18,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    instances::register();
     match run_headless(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

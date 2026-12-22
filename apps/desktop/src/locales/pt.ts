@@ -22,6 +22,7 @@ export const pt: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "Não foi possível baixar a atualização. Tente novamente.",
   "appUpdate.signatureFailed": "Não foi possível verificar a assinatura ou a versão assinada.",
   "appUpdate.projectBusy": "Conclua a gravação, a exportação ou a troca de projeto e tente novamente.",
+  "appUpdate.otherInstances": "Feche todas as outras janelas do Float DAW e tente novamente.",
   "appUpdate.saveFailed": "Não foi possível salvar todo o projeto. O aplicativo não foi atualizado.",
   "appUpdate.installFailed": "Não foi possível substituir o aplicativo. A instalação atual não mudou.",
   "chatgptPlan.continue": "Continuar com ChatGPT",

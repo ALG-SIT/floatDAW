@@ -476,6 +476,8 @@ pub fn run() {
         }
     };
 
+    float_runtime::instances::register();
+
     if args.mcp_stdio {
         let proj_path = args.project.clone().expect("validated by LaunchArgs");
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -570,6 +572,8 @@ pub fn run() {
             // The menu reads settings through the path resolver, which Tauri
             // only manages after the builder's menu hook has already run.
             app.set_menu(build_native_menu(&app_handle)?)?;
+            #[cfg(float_update_test_feed)]
+            app_update::test_feed::drive(&app_handle);
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(geom) = load_window_geometry(&app_handle)
                     && geom.width.is_finite()

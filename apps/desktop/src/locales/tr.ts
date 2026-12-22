@@ -22,6 +22,7 @@ export const tr: Record<MessageKey, string> = {
   "appUpdate.downloadFailed": "Güncelleme indirilemedi. Tekrar deneyin.",
   "appUpdate.signatureFailed": "Güncelleme imzası veya imzalanmış sürüm doğrulanamadı.",
   "appUpdate.projectBusy": "Kaydı, dışa aktarmayı veya proje geçişini bitirip tekrar deneyin.",
+  "appUpdate.otherInstances": "Diğer tüm Float DAW pencerelerini kapatıp tekrar deneyin.",
   "appUpdate.saveFailed": "Proje tam olarak kaydedilemedi. Uygulama güncellenmedi.",
   "appUpdate.installFailed": "Uygulama değiştirilemedi. Mevcut kurulum değişmedi.",
   "chatgptPlan.continue": "ChatGPT ile devam et",

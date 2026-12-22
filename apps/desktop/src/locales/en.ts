@@ -19,6 +19,7 @@ export const physicalEn = {
   "appUpdate.downloadFailed": "Could not download the update. Try again.",
   "appUpdate.signatureFailed": "The update signature or signed version could not be verified.",
   "appUpdate.projectBusy": "Finish recording, exporting, or any active project transition and try again.",
+  "appUpdate.otherInstances": "Close all other Float DAW windows and try again.",
   "appUpdate.saveFailed": "The project could not be fully saved. The app was not updated.",
   "appUpdate.installFailed": "Could not replace the app. The current installation was not changed.",
   "physical.parameter.model": "Model",
