@@ -1280,12 +1280,16 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "set_app_settings" => {
             let settings: crate::settings::AppSettings = param(params, "settings")?;
             let apply_audio: bool = param_opt(params, "apply_audio")?.unwrap_or(false);
-            crate::settings::update_panel_settings_with_audio(&ctx.settings_path(), &settings, || {
-                if apply_audio {
-                    ctx.runtime.apply_audio_settings(&settings.audio)?;
-                }
-                Ok(())
-            })?;
+            crate::settings::update_panel_settings_with_audio(
+                &ctx.settings_path(),
+                &settings,
+                |input_period_changed| {
+                    if apply_audio {
+                        ctx.runtime.apply_audio_settings(&settings.audio, input_period_changed)?;
+                    }
+                    Ok(())
+                },
+            )?;
             ok(Value::Null)
         }
         "list_loop_library" => {

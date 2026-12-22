@@ -619,25 +619,21 @@ pub fn add_loop_folder(path: &Path, folder: std::path::PathBuf) -> Result<bool, 
 
 /// Saves settings panel edits without reconfiguring the live audio host.
 pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(), String> {
-    update_panel_settings_with_audio(path, requested, || Ok(()))
+    update_panel_settings_with_audio(path, requested, |_| Ok(()))
 }
 
-/// Updates the sections owned by the settings panel. A change confined to the input
-/// period does not need the output-apply callback, even if invoked via Apply Audio.
+/// Updates the sections owned by the settings panel. The callback is told whether
+/// the input period changed; only the live host can tell whether output must reopen.
 pub(crate) fn update_panel_settings_with_audio(
     path: &Path,
     requested: &AppSettings,
-    apply_audio: impl FnOnce() -> Result<(), String>,
+    apply_audio: impl FnOnce(bool) -> Result<(), String>,
 ) -> Result<(), String> {
     validate_audio_settings(&requested.audio)?;
     // Hold the settings lock across comparison, live apply and save so GUI/automation
     // writers cannot interleave an output apply with a different persisted baseline.
     update_settings(path, |current| {
-        let mut audio_with_new_period = current.audio.clone();
-        audio_with_new_period.input_period_frames = requested.audio.input_period_frames;
-        if current.audio == audio_with_new_period || audio_with_new_period != requested.audio {
-            apply_audio()?;
-        }
+        apply_audio(current.audio.input_period_frames != requested.audio.input_period_frames)?;
         current.general = requested.general.clone();
         current.audio = requested.audio.clone();
         current.ai = requested.ai.clone();
@@ -789,26 +785,21 @@ mod tests {
     }
 
     #[test]
-    fn input_period_only_update_does_not_apply_output_settings() {
+    fn rejected_output_apply_does_not_save_panel_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut settings = AppSettings::default();
-        save_settings(&path, &settings).unwrap();
         settings.audio.input_period_frames = Some(InputPeriodFrames(512));
-        update_panel_settings_with_audio(&path, &settings, || panic!("output must not restart"))
-            .unwrap();
-        assert_eq!(load_settings(&path).unwrap().audio, settings.audio);
+        save_settings(&path, &settings).unwrap();
+        let saved_audio = settings.audio.clone();
 
         settings.audio.input_period_frames = Some(InputPeriodFrames(1024));
         settings.audio.buffer_size = Some(128);
-        let rejected = update_panel_settings_with_audio(&path, &settings, || {
+        let rejected = update_panel_settings_with_audio(&path, &settings, |_| {
             Err("output unavailable".to_owned())
         });
         assert_eq!(rejected.unwrap_err(), "output unavailable");
-        assert_eq!(
-            load_settings(&path).unwrap().audio.input_period_frames,
-            Some(InputPeriodFrames(512))
-        );
+        assert_eq!(load_settings(&path).unwrap().audio, saved_audio);
     }
 
     #[test]

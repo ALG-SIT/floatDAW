@@ -26,6 +26,7 @@ impl crate::DesktopRuntime {
     pub(crate) fn apply_audio_settings(
         &self,
         audio: &crate::settings::AudioSettings,
+        input_period_changed: bool,
     ) -> Result<(), String> {
         // Keep the host handle locked through the reconfigure round trip.
         if let Some(host) = self
@@ -39,11 +40,18 @@ impl crate::DesktopRuntime {
                 .service()
                 .snapshot()
                 .map_err(|error| error.to_string())?;
+            // An unapplied metronome change is not a period-only edit either.
+            let skip_if_unchanged = input_period_changed
+                && audio.metronome_volume == self.service().transport().metronome_volume();
             host.reconfigure(
-                audio.output_device.clone(),
-                audio.master_output,
-                audio.sample_rate_for_project(snapshot.project().meta().sample_rate()),
-                audio.buffer_size.unwrap_or(256),
+                OutputRequest {
+                    device_id: audio.output_device.clone(),
+                    master_output: audio.master_output,
+                    sample_rate: audio
+                        .sample_rate_for_project(snapshot.project().meta().sample_rate()),
+                    buffer_size: audio.buffer_size.unwrap_or(256),
+                },
+                skip_if_unchanged,
             )?;
         }
         let enabled = self.service().transport().is_metronome_enabled();
@@ -95,15 +103,27 @@ impl Drop for ResidentHttpServer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct OutputRequest {
+    device_id: Option<String>,
+    master_output: MasterOutputMapping,
+    sample_rate: u32,
+    buffer_size: u32,
+}
+
+impl OutputRequest {
+    fn can_skip_reconfigure(&self, requested: &Self, skip_if_unchanged: bool) -> bool {
+        skip_if_unchanged && self == requested
+    }
+}
+
 /// Messages sent to the background AudioHost thread to control its lifecycle or reconfigure.
-pub enum AudioHostMessage {
+enum AudioHostMessage {
     Stop,
     Reconfigure {
-        device_id: Option<String>,
-        master_output: MasterOutputMapping,
-        sample_rate: u32,
-        buffer_size: u32,
+        output: OutputRequest,
         response: mpsc::SyncSender<Result<(), String>>,
+        skip_if_unchanged: bool,
     },
 }
 
@@ -183,21 +203,13 @@ impl AudioHost {
         Self { sender, thread }
     }
 
-    pub fn reconfigure(
-        &self,
-        device_id: Option<String>,
-        master_output: MasterOutputMapping,
-        sample_rate: u32,
-        buffer_size: u32,
-    ) -> Result<(), String> {
+    fn reconfigure(&self, output: OutputRequest, skip_if_unchanged: bool) -> Result<(), String> {
         let (response, rx) = mpsc::sync_channel(1);
         self.sender
             .send(AudioHostMessage::Reconfigure {
-                device_id,
-                master_output,
-                sample_rate,
-                buffer_size,
+                output,
                 response,
+                skip_if_unchanged,
             })
             .map_err(|e| e.to_string())?;
 
@@ -214,7 +226,28 @@ impl Drop for AudioHost {
     }
 }
 
-#[allow(unused_assignments)]
+fn serve_after_output_startup_failure(
+    receiver: mpsc::Receiver<AudioHostMessage>,
+    initial: &OutputRequest,
+    startup_error: &str,
+) {
+    // No stream was opened. A period-only save with the same output request
+    // needs no I/O; all other applies still fail with the original diagnostic.
+    while let Ok(AudioHostMessage::Reconfigure {
+        output,
+        response,
+        skip_if_unchanged,
+    }) = receiver.recv()
+    {
+        let result = if initial.can_skip_reconfigure(&output, skip_if_unchanged) {
+            Ok(())
+        } else {
+            Err(startup_error.to_owned())
+        };
+        let _ = response.send(result);
+    }
+}
+
 fn run_audio_host(
     rt: RtProcessor,
     initial_output_target: (Option<String>, MasterOutputMapping),
@@ -229,27 +262,26 @@ fn run_audio_host(
 
     let mut rt_slot = Some(rt);
 
-    let (mut current_device_id, initial_master_output) = initial_output_target;
-    let mut prev_master_output = initial_master_output;
-    let mut current_sample_rate = initial_sample_rate;
-    let mut current_buffer_size = initial_buffer_size;
-
-    let mut prev_device_id = current_device_id.clone();
-    let mut prev_sr = current_sample_rate;
-    let mut prev_buffer_size = current_buffer_size;
+    let (device_id, master_output) = initial_output_target;
+    let mut previous_request = OutputRequest {
+        device_id,
+        master_output,
+        sample_rate: initial_sample_rate,
+        buffer_size: initial_buffer_size,
+    };
 
     // The graph was compiled at the project's own rate, which an explicit
     // settings rate may differ from. Start from the real graph rate so that
     // `open_stream` resamples the project when they differ; assuming the
     // requested rate here fed a 48 kHz graph to a 96 kHz stream unresampled,
     // playing every project at double speed.
-    let mut project_sr = graph_sample_rate(&control.service, current_sample_rate);
+    let mut project_sr = graph_sample_rate(&control.service, initial_sample_rate);
 
     let open_res = open_stream(
         &mut backend,
-        (&current_device_id, initial_master_output),
-        current_sample_rate,
-        current_buffer_size,
+        (&previous_request.device_id, previous_request.master_output),
+        previous_request.sample_rate,
+        previous_request.buffer_size,
         &mut rt_slot,
         &mut project_sr,
         &control,
@@ -258,11 +290,12 @@ fn run_audio_host(
     let (mut stream, mut processor_return) = match open_res {
         Ok(opened) => opened,
         Err(e) => {
-            update_status(
-                &control.status,
-                "transport_only",
-                format!("Audio output unavailable: {e}"),
-            );
+            let startup_error = format!("Audio output unavailable: {e}");
+            update_status(&control.status, "transport_only", startup_error.clone());
+            drop(rt_slot);
+            drop(backend);
+            drop(control);
+            serve_after_output_startup_failure(receiver, &previous_request, &startup_error);
             return;
         }
     };
@@ -275,12 +308,17 @@ fn run_audio_host(
                 break;
             }
             Ok(AudioHostMessage::Reconfigure {
-                device_id,
-                master_output,
-                sample_rate,
-                buffer_size,
+                output,
                 response,
+                skip_if_unchanged,
             }) => {
+                // Compare the request that opened the running stream. A fallback
+                // device, mapping, rate or callback size must not force a reopen
+                // on a period-only save. An explicit reapply still retries them.
+                if previous_request.can_skip_reconfigure(&output, skip_if_unchanged) {
+                    let _ = response.send(Ok(()));
+                    continue;
+                }
                 // Reopening the device pauses callbacks, not the timeline's play
                 // state. A stop here changes the transport identity before the
                 // shared sandbox graph can quiesce and permanently blocks adoption.
@@ -294,9 +332,9 @@ fn run_audio_host(
 
                 let open_res = open_stream(
                     &mut backend,
-                    (&device_id, master_output),
-                    sample_rate,
-                    buffer_size,
+                    (&output.device_id, output.master_output),
+                    output.sample_rate,
+                    output.buffer_size,
                     &mut rt_slot,
                     &mut project_sr,
                     &control,
@@ -308,14 +346,7 @@ fn run_audio_host(
                         stream = new_stream;
                         processor_return = new_return;
 
-                        current_device_id = device_id.clone();
-                        current_sample_rate = sample_rate;
-                        current_buffer_size = buffer_size;
-
-                        prev_master_output = master_output;
-                        prev_device_id = current_device_id.clone();
-                        prev_sr = current_sample_rate;
-                        prev_buffer_size = current_buffer_size;
+                        previous_request = output;
 
                         let _ = response.send(Ok(()));
                     }
@@ -328,9 +359,9 @@ fn run_audio_host(
 
                         let rollback_res = open_stream(
                             &mut backend,
-                            (&prev_device_id, prev_master_output),
-                            prev_sr,
-                            prev_buffer_size,
+                            (&previous_request.device_id, previous_request.master_output),
+                            previous_request.sample_rate,
+                            previous_request.buffer_size,
                             &mut rt_slot,
                             &mut project_sr,
                             &control,
@@ -341,10 +372,6 @@ fn run_audio_host(
                                 last_backend_xruns = 0;
                                 stream = fallback_stream;
                                 processor_return = fallback_return;
-                                current_device_id = prev_device_id.clone();
-                                current_sample_rate = prev_sr;
-                                current_buffer_size = prev_buffer_size;
-
                                 let _ = response.send(Err(format!(
                                     "Reconfiguration failed: {err}. Rolled back to previous settings."
                                 )));
@@ -458,14 +485,18 @@ fn run_null_audio_host(
         match receiver.try_recv() {
             Ok(AudioHostMessage::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(AudioHostMessage::Reconfigure {
-                sample_rate: next_sr,
-                buffer_size: next_buffer,
+                output,
                 response,
-                ..
+                skip_if_unchanged,
             }) => {
                 // Match the device path: a backend change is not a transport
                 // command. Keep the sandbox's frozen transport identity continuous.
-                let next_sr = next_sr.max(1);
+                let next_sr = output.sample_rate.max(1);
+                let next_buffer = output.buffer_size.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
+                if skip_if_unchanged && next_sr == sample_rate && next_buffer == buffer_size {
+                    let _ = response.send(Ok(()));
+                    continue;
+                }
                 if next_sr != project_sr {
                     match service.update_sample_rate(next_sr) {
                         Ok(_) => project_sr = next_sr,
@@ -476,7 +507,6 @@ fn run_null_audio_host(
                         }
                     }
                 }
-                let next_buffer = next_buffer.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
                 if let Err(error) = apply_plugin_block_frames(&null_control, next_buffer as usize) {
                     let _ = response.send(Err(error));
                     continue;
@@ -880,6 +910,109 @@ fn record_callback_buffer(status: &Arc<Mutex<BackendStatusView>>, frames: u32) {
 
 #[cfg(test)]
 mod tests {
+    fn output_request() -> OutputRequest {
+        OutputRequest {
+            device_id: None,
+            master_output: MasterOutputMapping::default(),
+            sample_rate: 48_000,
+            buffer_size: 256,
+        }
+    }
+
+    #[test]
+    fn input_period_apply_compares_each_output_request_field() {
+        let initial = output_request();
+        assert!(initial.can_skip_reconfigure(&initial, true));
+        assert!(!initial.can_skip_reconfigure(&initial, false));
+        let changed_requests = [
+            OutputRequest {
+                device_id: Some("other-device".into()),
+                ..output_request()
+            },
+            OutputRequest {
+                master_output: MasterOutputMapping {
+                    mode: float_engine::MasterOutputMode::Mono,
+                    ..initial.master_output
+                },
+                ..output_request()
+            },
+            OutputRequest {
+                master_output: MasterOutputMapping {
+                    first_channel: 3,
+                    ..initial.master_output
+                },
+                ..output_request()
+            },
+            OutputRequest {
+                sample_rate: 96_000,
+                ..output_request()
+            },
+            OutputRequest {
+                buffer_size: 128,
+                ..output_request()
+            },
+        ];
+        for changed in changed_requests {
+            assert!(!initial.can_skip_reconfigure(&changed, true), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn input_period_apply_after_initial_output_failure_preserves_real_errors() {
+        let (sender, receiver) = mpsc::channel();
+        let startup_error = "Audio output unavailable: test startup error";
+        let host = AudioHost {
+            sender,
+            thread: Some(std::thread::spawn(move || {
+                serve_after_output_startup_failure(receiver, &output_request(), startup_error);
+            })),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut saved = serde_json::to_value(crate::settings::AppSettings::default()).unwrap();
+        let apply = |payload: &serde_json::Value, apply_audio: bool| {
+            let settings: crate::settings::AppSettings =
+                serde_json::from_value(payload.clone()).unwrap();
+            crate::settings::update_panel_settings_with_audio(&path, &settings, |changed| {
+                if apply_audio {
+                    host.reconfigure(
+                        OutputRequest {
+                            buffer_size: settings.audio.buffer_size.unwrap_or(256),
+                            ..output_request()
+                        },
+                        changed,
+                    )?;
+                }
+                Ok(())
+            })
+        };
+
+        saved["audio"]["input_period_frames"] = serde_json::json!(512);
+        assert_eq!(apply(&saved, true), Ok(()));
+        assert_eq!(apply(&saved, true), Err(startup_error.to_owned()));
+
+        saved["audio"]["buffer_size"] = serde_json::json!(128);
+        assert_eq!(apply(&saved, false), Ok(()));
+        let mut requested = saved.clone();
+        requested["audio"]["input_period_frames"] = serde_json::json!(1024);
+        assert_eq!(apply(&requested, true), Err(startup_error.to_owned()));
+        assert_eq!(
+            serde_json::to_value(crate::settings::load_settings(&path).unwrap()).unwrap(),
+            saved,
+        );
+    }
+
+    #[test]
+    fn input_period_apply_does_not_accept_an_unexpected_host_disconnect() {
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let host = AudioHost {
+            sender,
+            thread: None,
+        };
+        assert!(host.reconfigure(output_request(), true).is_err());
+    }
+
     #[test]
     fn buffer_reconfiguration_preserves_playing_transport_with_master_latency() {
         const CHILD: &str = "FLOAT_BUFFER_SWITCH_LOCAL_TENANT";
@@ -1029,8 +1162,14 @@ mod tests {
         wait_for_progress();
         for frames in [128, 512, 256] {
             eprintln!("reconfigure to {frames}, position={}", transport.position());
-            host.reconfigure(None, MasterOutputMapping::default(), 48_000, frames)
-                .unwrap();
+            host.reconfigure(
+                OutputRequest {
+                    buffer_size: frames,
+                    ..output_request()
+                },
+                false,
+            )
+            .unwrap();
             // Reproduce the reported playing=true/frozen state even if an old
             // AudioHost incorrectly stopped playback during reconfiguration.
             assert!(transport.play());

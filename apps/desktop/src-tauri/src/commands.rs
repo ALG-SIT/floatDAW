@@ -2118,12 +2118,16 @@ pub async fn set_app_settings(
     // both run on the blocking pool so the async executor is never parked on them.
     let saved = run_service_call("set_app_settings", move || {
         let path = config_dir.join("settings.json");
-        crate::settings::update_panel_settings_with_audio(&path, &settings, || {
-            if apply_audio && let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
-                runtime.apply_audio_settings(&settings.audio)?;
-            }
-            Ok(())
-        })
+        crate::settings::update_panel_settings_with_audio(
+            &path,
+            &settings,
+            |input_period_changed| {
+                if apply_audio && let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
+                    runtime.apply_audio_settings(&settings.audio, input_period_changed)?;
+                }
+                Ok(())
+            },
+        )
     })
     .await;
     if saved.is_ok() {
