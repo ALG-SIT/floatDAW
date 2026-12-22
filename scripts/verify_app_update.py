@@ -84,6 +84,21 @@ def install(target, package, work):
     return installed / 'Contents' / 'MacOS' if target.startswith('darwin') else installed
 
 
+def user_environment(values):
+    """Sets or removes (None) persistent user variables, and tells the shell about it.
+
+    The Windows installer starts the new version through Explorer, so it does not inherit
+    the environment of the old one.
+    """
+    if os.name != 'nt':
+        return
+    for name, value in values.items():
+        argument = '$null' if value is None else '$env:FLOAT_VALUE'
+        subprocess.run(['powershell', '-NoProfile', '-Command',
+                        f"[Environment]::SetEnvironmentVariable('{name}', {argument}, 'User')"],
+                       env=dict(os.environ, FLOAT_VALUE=value or ''), check=True, timeout=60)
+
+
 def wait_for(check, what, timeout=120):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -167,6 +182,9 @@ def main():
     feed = Feed(args.port)
     test_key = args.public_key.read_text('utf-8')
     old_digest = digest()
+    persistent = {name: env[name] for name in ('FLOAT_CONFIG_DIR', 'FLOAT_WORK_DIR', 'FLOAT_UPDATE_TEST_LOG')}
+    persistent.update(FLOAT_UPDATE_TEST_ENDPOINT=feed.endpoint, FLOAT_UPDATE_TEST_KEY=test_key)
+    user_environment(persistent)
     try:
         for label, manifest, body, key in (
             ('tampered package', good, bytes(tampered), test_key),
@@ -201,6 +219,7 @@ def main():
         print(f'ok: updated {args.old} -> {args.new}; the unsaved edit was saved and reopened', flush=True)
     finally:
         print('\n'.join(lines()), flush=True)
+        user_environment(dict.fromkeys(persistent))
         shutdown()
     shutil.rmtree(work, ignore_errors=True)
 
