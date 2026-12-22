@@ -2002,8 +2002,8 @@ mod clap_discovery;
 pub use clap_discovery::{
     CLAP_PATH_ENV, CLAP_SCAN_BUDGET, ClapCatalogReport, ClapFileScan, ClapSearchEnvironment,
     ClapTarget, clap_cache_dir, clap_capability, clap_search_directories,
-    clap_standard_directories, collect_clap_files, is_reserved_clap_id, resolve_clap_target,
-    resolve_clap_target_in, scan_clap_isolated, select_clap_descriptors,
+    clap_standard_directories, collect_clap_files, is_reserved_clap_id, resolve_clap_descriptor_in,
+    resolve_clap_target, resolve_clap_target_in, scan_clap_isolated, select_clap_descriptors,
 };
 
 /// CLAP backend. Discovery lives in [`clap_discovery`]; hosting an external plug-in

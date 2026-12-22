@@ -41,6 +41,11 @@ impl ClapReady {
         if r.latency > MAX_SANDBOX_LATENCY_SAMPLES as u32 {
             return Err(error("CLAP latency exceeds 4096 samples"));
         }
+        if !r.bus_inputs.iter().any(|b| b.role == SandboxBusRole::Main) && !r.accepts_midi {
+            return Err(error(
+                "CLAP without a main audio input requires a note input",
+            ));
+        }
         if r.bus_outputs.is_empty()
             || r.is_instrument != !r.bus_inputs.iter().any(|b| b.role == SandboxBusRole::Main)
         {
@@ -99,7 +104,9 @@ impl ClapReady {
 }
 fn parse(line: &str, id: &str, frames: usize, offline: bool) -> Result<ReadyMessage, SandboxError> {
     if let Some(reason) = line.trim().strip_prefix("error ") {
-        return Err(error(reason));
+        // This is a definitive refusal sent by the child before READY, not
+        // a transient timeout or spawn error. Preserve the startup classification.
+        return Err(error(&format!("{STARTUP_EXIT_BEFORE_READY}: {reason}")));
     }
     let json = line
         .trim()

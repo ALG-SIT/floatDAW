@@ -351,6 +351,19 @@ pub fn resolve_clap_target_in(
     directories: &[PathBuf],
     cache_directory: &Path,
 ) -> Option<ClapTarget> {
+    let selected = resolve_clap_descriptor_in(id, directories, cache_directory)?;
+    Some(ClapTarget {
+        bundle_path: selected.bundle_path?,
+        id: selected.plugin_id.id,
+    })
+}
+
+/// The exact verified winner, including its scanned role for preflight validation.
+pub fn resolve_clap_descriptor_in(
+    id: &str,
+    directories: &[PathBuf],
+    cache_directory: &Path,
+) -> Option<PluginDescriptor> {
     if is_reserved_clap_id(id) || id.trim().is_empty() {
         return None;
     }
@@ -376,13 +389,9 @@ pub fn resolve_clap_target_in(
             candidates.push(candidate);
         }
     }
-    let selected = select_clap_descriptors(candidates, &files)
+    select_clap_descriptors(candidates, &files)
         .into_iter()
-        .next()?;
-    Some(ClapTarget {
-        bundle_path: selected.bundle_path?,
-        id: selected.plugin_id.id,
-    })
+        .next()
 }
 
 impl ClapBackend {

@@ -173,6 +173,10 @@ pub fn run_clap_audio_child_with_options(
                     if let Ok(line) = commands.try_recv() {
                         let (cmd, arg) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
                         let reply = match cmd {
+                            "silence_and_authorize_rebase" => {
+                                signal(&gate, REARM, RUN, &mut parent, &worker)?;
+                                Ok("ok".into())
+                            }
                             "reset" => {
                                 signal(&gate, RESET, RUN, &mut parent, &worker)?;
                                 Ok("ok".into())
@@ -307,6 +311,7 @@ const PAUSE: u32 = 1;
 const PARKED: u32 = 2;
 const RESET: u32 = 3;
 const STOP: u32 = 4;
+const REARM: u32 = 5;
 fn signal<T>(
     gate: &AtomicU32,
     request: u32,
@@ -414,6 +419,14 @@ impl Buffers {
                 STOP => {
                     *sequence_cursor = last_sequence;
                     break;
+                }
+                REARM => {
+                    authorize_capture_rebase_after_silence(transport, || {
+                        self.silence(processor).map_err(str::to_owned)
+                    })
+                    .map_err(|_| "CLAP re-arm failed")?;
+                    let _ = gate.compare_exchange(REARM, RUN, Ordering::AcqRel, Ordering::Acquire);
+                    continue;
                 }
                 RESET => {
                     processor.reset();
@@ -541,6 +554,36 @@ impl Buffers {
         }
         Ok(())
     }
+    // Stopped-transport barrier: send releases on the same port and dialect as
+    // render. A vendor reset here would also discard state still being loaded.
+    fn silence(&mut self, processor: &mut ChildClapProcessor) -> AudioResult {
+        let Some(port) = self.layout.note_inputs.first() else {
+            return Ok(());
+        };
+        let channels = [&[0.0][..]; MAX_AUDIO_BUSES * 2];
+        let n: usize = self.layout.inputs.iter().map(|p| p.channels).sum();
+        self.span_events.clear();
+        for channel in 0..16 {
+            if port.accepts_clap() {
+                // The adapter accepts concrete keys, not wildcard note-offs.
+                for key in 0..128 {
+                    self.span_events.push(Input::Note(0, 0, channel, key, None));
+                }
+            }
+            if port.accepts_midi() {
+                for cc in [123, 120] {
+                    self.span_events
+                        .push(Input::Midi(0, 0, [0xb0 | channel as u8, cc, 0]));
+                }
+            }
+            if self.span_events.len() + 130 > V2_EVENT_CAPACITY || channel == 15 {
+                processor.process(1, &channels[..n], &self.span_events)?;
+                self.span_events.clear();
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_events(&mut self, span: protocol_v2::SubspanRecord) -> AudioResult {
         self.ordered.clear();
         self.span_events.clear();

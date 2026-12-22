@@ -74,6 +74,51 @@ mod active {
         assert_eq!(c.read_parameter(7).unwrap(), v);
     }
     #[test]
+    fn rearm_after_discontinuity() {
+        for id in ["test.gain", "test.synth"] {
+            let c = start(id);
+            if c.is_instrument() {
+                assert!(c.push_note_event(SandboxNoteEvent {
+                    channel: 0,
+                    sample_offset: 0,
+                    key: 60,
+                    velocity: 100,
+                    note_on: true
+                }));
+            }
+            let buses = [SandboxBusBuffer::new(0, 2, 64)];
+            c.process_bus_buffers_rt_block_with_context(
+                64,
+                &buses[..c.input_bus_descriptors().len()],
+                &[SandboxBusBuffer::new(0, 2, 64)],
+                c.prepare_block_context(64, 0, 1, 42).unwrap(),
+            );
+            flush_audio_wakes();
+            c.rebase_offline_render_after_warmup().unwrap();
+            block(&c, 64, &[0.; 64]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !c.has_input_gap() {
+                assert!(Instant::now() < deadline, "no discontinuity: {id}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            c.rearm_input_gap_for_capture(|| {}, || true).unwrap();
+            assert!(!c.has_input_gap());
+            assert!(c.editor_capture_token().is_some());
+            c.rebase_offline_render_after_warmup().unwrap();
+            block(&c, 64, &[1.; 64]);
+            let (result, output) = block(&c, 64, &[1.; 64]);
+            assert!(result.ready);
+            assert_eq!(output, [if id == "test.gain" { 1. } else { 0. }; 64]);
+        }
+    }
+    #[test]
+    fn no_main_without_notes_is_not_an_instrument() {
+        assert!(
+            SandboxGainChain::spawn_clap(HOST, support::fixture(), "test.nomain", options())
+                .is_err()
+        );
+    }
+    #[test]
     fn state_roundtrip() {
         let c = start("test.gain");
         set(&c, -20.);
