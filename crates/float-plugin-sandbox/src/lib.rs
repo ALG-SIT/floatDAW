@@ -4198,7 +4198,7 @@ impl SandboxGainChain {
             } else {
                 SANDBOX_CONTROL_TIMEOUT
             };
-            let response = self.send_command_and_wait_timeout("reset\n", timeout)?;
+            let response = self.send_control("reset\n", timeout, self.clap_child)?;
             if response != "ok" {
                 return Err(SandboxError::SharedMemory(format!(
                     "offline processor reset failed: {response}"

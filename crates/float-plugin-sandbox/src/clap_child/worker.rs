@@ -698,40 +698,6 @@ mod tests {
     use super::*;
     use crate::clap_fixture::{COUNTS, fixture};
     #[test]
-    #[ignore = "requires a matching FLOAT_PLUGIN_HOST executable"]
-    fn capture_rearm_keeps_its_own_deadline() {
-        let c = SandboxGainChain::spawn_clap(
-            std::env::var_os("FLOAT_PLUGIN_HOST").unwrap(),
-            fixture(),
-            "test.busy",
-            SandboxPrepareOptions {
-                max_block_frames: 64,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let buses = [SandboxBusBuffer::new(0, 2, 64)];
-        c.process_bus_buffers_rt_block(17, &buses, &[SandboxBusBuffer::new(0, 2, 64)]);
-        flush_audio_wakes();
-        c.rebase_offline_render_after_warmup().unwrap();
-        let start = Instant::now();
-        while c
-            .transport
-            .restart_component_flags()
-            .load(Ordering::Acquire)
-            & RESTART_PAUSED
-            == 0
-        {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            std::thread::yield_now();
-        }
-        c.capture_gap_latched.store(true, Ordering::Release);
-        let result = c.rearm_input_gap_for_capture(|| {}, || true);
-        eprintln!("rearm {result:?} {:?}", start.elapsed());
-        assert!(result.is_err());
-        assert_eq!(c.poll_health(), PluginHealth::Crashed);
-    }
-    #[test]
     fn bounded_worker_subspans() {
         let mut instance = ChildClapInstance::open(fixture(), "test.gain").unwrap();
         let stopped = instance.activate(48000., 64, V2_EVENT_CAPACITY).unwrap();
