@@ -18,6 +18,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod audio_wait;
+mod clap_child;
+#[cfg(feature = "clap-child")]
+pub use clap_child::run_clap_audio_child_with_options;
+#[cfg(all(test, feature = "clap-child"))]
+#[path = "../../float-clap-host-adapter/tests/fixtures/support.rs"]
+mod clap_fixture;
 mod editor_stacking;
 #[cfg(test)]
 mod offline_reset_tests;
@@ -1759,7 +1765,7 @@ pub enum SandboxParameterDomain {
     Unknown,
     /// VST3 normalized values, including the endpoints zero and one.
     Normalized,
-    /// Audio Unit native plain values.
+    /// Audio Unit or CLAP native plain values.
     Plain,
 }
 
@@ -1909,6 +1915,7 @@ pub struct SandboxGainChain {
     transport: Arc<SandboxTransport>,
     child: Mutex<Option<Child>>,
     host_executable: Option<PathBuf>,
+    clap_child: bool,
     cross_process: bool,
     reset_requires_control_thread: bool,
     // Only private offline tenants get a stop flag. The RT paths never read it.
@@ -3750,6 +3757,7 @@ impl SandboxGainChain {
             transport,
             child: Mutex::new(child),
             host_executable: None,
+            clap_child: false,
             cross_process,
             reset_requires_control_thread,
             offline_cancelled: None,
@@ -7061,6 +7069,16 @@ impl Drop for SandboxGainChain {
             && let Some(child) = &mut *child
             && child.try_wait().ok().flatten().is_none()
         {
+            // CLAP returns the stopped processor to main after observing closure.
+            // A stuck vendor must not hold teardown indefinitely.
+            if self.clap_child
+                && matches!(
+                    wait_for_child_exit(child, SANDBOX_STARTUP_EXIT_GRACE),
+                    Ok(Some(_))
+                )
+            {
+                return;
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -10675,8 +10693,8 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     run_au_audio_child_with_options(path, component_id, SandboxPrepareOptions::default())
 }
 
-#[cfg(any(test, feature = "au-child"))]
-fn reset_au_timeline_epoch(
+#[cfg(any(test, feature = "au-child", feature = "clap-child"))]
+fn reset_audio_timeline_epoch(
     transport: &SandboxTransport,
     events: &mut InputEventCollector,
     sequence: u64,
@@ -10884,7 +10902,7 @@ fn run_au_processor_worker(
             continue;
         };
         if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
-            reset_au_timeline_epoch(
+            reset_audio_timeline_epoch(
                 &transport,
                 &mut events,
                 sequence,
@@ -11061,7 +11079,7 @@ fn run_au_processor_worker(
 /// that protocol and redirect plugin-inherited stdout to stderr before loading
 /// the component. Call once, before loading any plug-in, in a dedicated child
 /// process; this changes that process's global stdout destination.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn separate_plugin_stdout() -> io::Result<File> {
     use std::os::fd::FromRawFd;
 
@@ -11206,7 +11224,7 @@ pub fn run_au_audio_child_with_options(
             max_plain: parameter.max,
         })
         .collect::<Vec<_>>();
-    transport.initialize_au_parameter_domains(&parameters)?;
+    transport.initialize_plain_parameter_domains(&parameters)?;
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut active_view: Option<float_au::AuView> = None;
     #[cfg(target_os = "macos")]
@@ -12269,13 +12287,13 @@ impl SandboxTransport {
         self.ring_audio_doorbell();
     }
 
-    fn initialize_au_parameter_domains(
+    fn initialize_plain_parameter_domains(
         &self,
         parameters: &[SandboxParameterInfo],
     ) -> Result<(), SandboxError> {
         if parameters.len() > AU_PARAMETER_DOMAIN_CAPACITY {
             return Err(SandboxError::SharedMemory(
-                "AU parameter domain manifest capacity exceeded".to_owned(),
+                "plain parameter domain manifest capacity exceeded".to_owned(),
             ));
         }
         let mut domains: Vec<_> = parameters
@@ -12292,7 +12310,7 @@ impl SandboxTransport {
                 || (index > 0 && domains[index - 1].0 == id)
             {
                 return Err(SandboxError::SharedMemory(
-                    "invalid AU display parameter domain manifest".to_owned(),
+                    "invalid plain parameter domain manifest".to_owned(),
                 ));
             }
             let base = AU_PARAMETER_DOMAINS_BASE + index * 24;
@@ -16762,7 +16780,7 @@ mod editor_event_tests {
         owner.input_sequence().store(1, Ordering::Release);
         assert!(worker.begin_output_block(1));
         assert!(worker.observe_timeline_epoch(1));
-        reset_au_timeline_epoch(&worker, &mut events, 1, 1, || Ok(())).unwrap();
+        reset_audio_timeline_epoch(&worker, &mut events, 1, 1, || Ok(())).unwrap();
         assert_eq!(owner.retired_input_sequence().load(Ordering::Acquire), 1);
         make_input_ready(&owner, 2, 64);
         let stats = events.collect_with_retired(&worker, 1, 2, false);
@@ -20734,7 +20752,7 @@ mod parameter_domain_wire_regressions {
         let transport = SandboxTransport::create(0).unwrap();
         assert!(!transport.parameter_value_is_valid(0, -80.0));
         transport
-            .initialize_au_parameter_domains(&[
+            .initialize_plain_parameter_domains(&[
                 parameter(2, 20.0, 20000.0),
                 parameter(0, -80.0, 6.0),
             ])
@@ -20761,7 +20779,11 @@ mod parameter_domain_wire_regressions {
             vec![parameter(0, 0.0, 1.0), parameter(0, 0.0, 2.0)],
         ] {
             let transport = SandboxTransport::create(0).unwrap();
-            assert!(transport.initialize_au_parameter_domains(&domains).is_err());
+            assert!(
+                transport
+                    .initialize_plain_parameter_domains(&domains)
+                    .is_err()
+            );
         }
     }
 }

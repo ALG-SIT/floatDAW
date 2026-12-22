@@ -31,7 +31,7 @@ const fn descriptor(id: &'static CStr) -> clap_plugin_descriptor {
         features: null(),
     }
 }
-static IDS: [clap_plugin_descriptor; 13] = [
+static IDS: [clap_plugin_descriptor; 15] = [
     descriptor(c"test.gain"),
     descriptor(c"test.delay"),
     descriptor(c"test.synth"),
@@ -45,6 +45,8 @@ static IDS: [clap_plugin_descriptor; 13] = [
     descriptor(c"test.latemain"),
     descriptor(c"test.gesture"),
     descriptor(c"test.clock"),
+    descriptor(c"test.hang"),
+    descriptor(c"test.slow"),
 ];
 struct Data {
     host: *const clap_host,
@@ -114,6 +116,9 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     d.voice = 0.;
 }
 unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
+    if id(p) == c"test.slow" {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
     reset(p);
     let d = data(p);
     d.delay = d.pending.into();
@@ -267,6 +272,11 @@ unsafe extern "C" fn process(
     let b = &*block;
     if b.audio_inputs_count != audio_count(p, true) || b.audio_outputs_count != 1 {
         return CLAP_PROCESS_ERROR;
+    }
+    if kind == b"test.hang" {
+        loop {
+            std::thread::park();
+        }
     }
     if kind == b"test.abort" {
         eprintln!("fixture: abort in process");
