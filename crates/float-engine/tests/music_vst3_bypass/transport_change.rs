@@ -489,8 +489,8 @@ fn playing_pair() -> (EngineService, RtProcessor) {
     (service, rt)
 }
 
-/// Sixteen callbacks adopt whatever is published and play both tracks in place.
-fn assert_sounding(name: &str, service: &EngineService, rt: &mut RtProcessor) {
+/// Sixteen callbacks adopt whatever is published.
+fn assert_settled(name: &str, service: &EngineService, rt: &mut RtProcessor) {
     for _ in 0..16 {
         callback(rt);
     }
@@ -501,6 +501,11 @@ fn assert_sounding(name: &str, service: &EngineService, rt: &mut RtProcessor) {
         "{name} {status:?}"
     );
     assert_eq!(status.deferred_reason, None, "{name}");
+}
+
+/// [`assert_settled`], and both tracks play in place.
+fn assert_sounding(name: &str, service: &EngineService, rt: &mut RtProcessor) {
+    assert_settled(name, service, rt);
     let at = service.transport().position() as usize;
     for (offset, frame) in callback(rt).chunks_exact(2).enumerate() {
         let expected = sample(at + offset - FRAMES);
@@ -514,24 +519,36 @@ fn assert_sounding(name: &str, service: &EngineService, rt: &mut RtProcessor) {
 }
 
 /// A child that is resetting, or whose last receipt is invalid, refuses the
-/// recreation of another plug-in instead of silencing every track.
+/// recreation of another plug-in instead of silencing every track. A stopped
+/// transport still drives the children, so it needs the same refusal.
 #[test]
 fn reinstantiate_after_seek_or_stop_keeps_sound() {
     let native = std::env::var_os("FLOAT_TEST_TRANSPORT_PLUGIN").is_some();
     let other = Some(InstanceId::from_uuid(uid(900)));
-    for change in ["seek", "stop+play"] {
+    for change in ["seek", "stop+play", "stop", "stopped seek"] {
+        let stopped = matches!(change, "stop" | "stopped seek");
         for gap in 0..3 {
             let name = format!("{change} gap={gap}");
             let (mut service, mut rt) = playing_pair();
-            if change == "seek" {
-                assert!(service.transport().seek(TARGET));
-            } else {
+            if change != "seek" {
                 service.transport().stop();
-                assert!(service.transport().play());
+            }
+            match change {
+                "stop+play" => assert!(service.transport().play()),
+                "stopped seek" => {
+                    // Let the stop's own reset finish first.
+                    for _ in 0..8 {
+                        callback(&mut rt);
+                    }
+                    assert!(service.transport().seek(TARGET));
+                }
+                "seek" => assert!(service.transport().seek(TARGET)),
+                _ => {}
             }
             for _ in 0..gap {
                 callback(&mut rt);
             }
+            assert_eq!(service.transport().is_playing(), !stopped, "{name}");
             let published = service.activation_status().published_generation;
             let started = std::time::Instant::now();
             let result = service.reinstantiate_plugin(other);
@@ -547,12 +564,23 @@ fn reinstantiate_after_seek_or_stop_keeps_sound() {
                 );
                 assert_eq!(service.activation_status().published_generation, published);
             }
-            assert_sounding(&name, &service, &mut rt);
-            // After two callbacks an installed plug-in may still be resetting.
-            assert!(gap == 2 || result.is_ok() == (gap == 0), "{name}");
+            let check = if stopped {
+                assert_settled
+            } else {
+                assert_sounding
+            };
+            check(&name, &service, &mut rt);
+            // After two callbacks an installed plug-in may still be resetting. The
+            // default child never resets, so an earlier stop keeps refusing.
+            let admitted = gap == 0 && (native || change != "stopped seek");
+            assert!(gap == 2 || result.is_ok() == admitted, "{name}");
             if native && result.is_err() {
                 service.reinstantiate_plugin(other).unwrap();
-                assert_sounding(&format!("{name} retry"), &service, &mut rt);
+                check(&format!("{name} retry"), &service, &mut rt);
+            }
+            if stopped {
+                assert!(service.transport().play());
+                assert_sounding(&format!("{name} play"), &service, &mut rt);
             }
         }
     }

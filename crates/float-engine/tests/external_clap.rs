@@ -806,10 +806,19 @@ fn published_edit_during_latency_replan(stop: bool) {
     assert!(level > 0.1);
 }
 /// The automatic latency re-plan meets a child that is resetting after a seek
-/// or stop: it waits for a later turn instead of silencing the song.
+/// or stop: it waits for a later turn instead of silencing the song. That also
+/// holds while stopped, where the children keep running.
 #[test]
 fn external_latency_replan_after_seek_or_stop_keeps_sound() {
-    for (stop, gap) in [(false, 0), (false, 1), (false, 2), (true, 1)] {
+    for (change, gap) in [
+        ("seek", 0),
+        ("seek", 1),
+        ("seek", 2),
+        ("stop+play", 1),
+        ("stop", 1),
+        ("stopped seek", 1),
+    ] {
+        let stopped = matches!(change, "stop" | "stopped seek");
         let rig = Rig::new();
         let mut s = rig.service(existing("test.gain"), 128);
         apply(&mut s, vec![insert(DRY, 805, "clap:test.delay", 0)]);
@@ -832,19 +841,29 @@ fn external_latency_replan_after_seek_or_stop_keeps_sound() {
                 .any(|p| p.latency_replan_required)
         };
         assert!(required(&s));
-        if stop {
+        if change != "seek" {
             s.transport().stop();
-            assert!(s.transport().play());
-        } else {
-            assert!(s.transport().seek(2048));
+        }
+        match change {
+            "stop+play" => assert!(s.transport().play()),
+            "stopped seek" => {
+                // Let the stop's own reset finish first.
+                for _ in 0..8 {
+                    process(&mut rt, 128);
+                }
+                assert!(s.transport().seek(2048));
+            }
+            "seek" => assert!(s.transport().seek(2048)),
+            _ => {}
         }
         for _ in 0..gap {
             process(&mut rt, 128);
         }
+        assert_eq!(s.transport().is_playing(), !stopped);
         let started = Instant::now();
         let first = s.replan_music_latency_if_needed().unwrap();
         eprintln!(
-            "case stop={stop} gap={gap} first={first} {:?}",
+            "case {change} gap={gap} first={first} {:?}",
             started.elapsed()
         );
         assert_eq!(required(&s), !first);
@@ -856,10 +875,11 @@ fn external_latency_replan_after_seek_or_stop_keeps_sound() {
             assert_eq!(
                 status.callback_active_generation,
                 Some(status.published_generation),
-                "stop={stop} gap={gap} {status:?}"
+                "{change} gap={gap} {status:?}"
             );
             assert_eq!(status.deferred_reason, None);
-            assert!(peak(&process(rt, 128)) > 0.1);
+            let level = peak(&process(rt, 128));
+            assert!(!s.transport().is_playing() || level > 0.1);
         };
         check(&s, &mut rt);
         if !first {
@@ -881,7 +901,14 @@ fn external_latency_replan_after_seek_or_stop_keeps_sound() {
             process(&mut rt, 128);
         }
         check(&s, &mut rt);
-        assert_eq!(first, gap != 1, "stop={stop} gap={gap}");
+        assert_eq!(first, gap != 1, "{change} gap={gap}");
+        if stopped {
+            assert!(s.transport().play());
+            for _ in 0..4 {
+                process(&mut rt, 128);
+            }
+            check(&s, &mut rt);
+        }
     }
 }
 #[test]
