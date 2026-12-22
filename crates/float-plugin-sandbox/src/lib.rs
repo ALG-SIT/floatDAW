@@ -5797,6 +5797,19 @@ impl SandboxGainChain {
             && generation.load(Ordering::SeqCst) == before
     }
 
+    /// Read the pre-edit Plain value only across one stable CLAP domain.
+    pub fn clap_edit_baseline(&self, id: u32) -> Option<f64> {
+        let generation = self.transport.atomic_u32(PARAMETER_DOMAIN_KIND);
+        let before = generation.load(Ordering::SeqCst);
+        if !self.clap_child || before & 1 == 0 {
+            return None;
+        }
+        let value = self.read_parameter(id).ok()?;
+        (self.transport.parameter_value_is_valid(id, value)
+            && generation.load(Ordering::SeqCst) == before)
+            .then_some(value)
+    }
+
     /// Checks whether a parameter event has a supported id and finite in-range value.
     pub fn parameter_event_is_valid(&self, event: SandboxParameterEvent) -> bool {
         self.transport

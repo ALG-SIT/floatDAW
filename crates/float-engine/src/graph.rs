@@ -6326,6 +6326,7 @@ impl CompiledGraph {
                 .collect(),
             allow_foreign_mutable_updates: false,
             propose_clap_updates: false,
+            clap_undo: Default::default(),
         }
     }
 
@@ -12326,6 +12327,7 @@ pub struct BuiltinProcessorPool {
     hosted: HashMap<TrackId, PooledHostedChain>,
     allow_foreign_mutable_updates: bool,
     propose_clap_updates: bool,
+    pub(crate) clap_undo: std::collections::HashSet<InstanceId>,
 }
 
 struct PooledHostedChain {
@@ -12460,7 +12462,8 @@ impl BuiltinProcessorPool {
                     .effect
                     .params()
                     .keys()
-                    .all(|k| effect.params().contains_key(k)));
+                    .all(|k| effect.params().contains_key(k)))
+            || (entry.processor.is_clap_child() && self.clap_undo.contains(&effect.id()));
         let mutable_state_changed =
             entry.effect.enabled() != effect.enabled() || entry.effect.params() != effect.params();
         (same_processor_identity

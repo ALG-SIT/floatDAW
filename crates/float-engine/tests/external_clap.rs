@@ -1165,6 +1165,8 @@ fn external_history_first_key_preserves_departure() {
     let mut s = rig.service(existing("test.gain"), 128);
     let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
     apply(&mut s, vec![set("7", -10.)]);
+    // A different tenant cannot use the first tenant's live baseline.
+    s.reinstantiate_plugin(Some(iid(FIXTURE_INSTANCE))).unwrap();
     let mut rt = start(&mut s);
     for _ in 0..6 {
         process(&mut rt, 128);
@@ -1474,6 +1476,35 @@ fn external_state_replacement_does_not_replay_old_pending_edit() {
     assert_eq!(read(&s), -9.);
 }
 #[test]
+fn external_history_live_first_key_undo_restores_blob_gain() {
+    let rig = Rig::new();
+    let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    let mut rt = start(&mut s);
+    let check = |rt: &mut RtProcessor, db: f32| {
+        for _ in 0..16 {
+            process(rt, 128);
+        }
+        let pcm = process(rt, 128);
+        assert!(peak(&pcm) > 0.1);
+        assert!(
+            pcm.chunks_exact(2)
+                .all(|x| (x[1] - x[0] * 10f32.powf(db / 20.)).abs() < 1e-6)
+        );
+    };
+    check(&mut rt, -9.);
+    assert_eq!(read(&s), -9.);
+    apply(&mut s, vec![set("7", 3.)]);
+    check(&mut rt, 3.);
+    s.undo(&policy, false).unwrap();
+    assert!(s.project().tracks()[2].chain()[0].params().is_empty());
+    check(&mut rt, -9.);
+    assert_eq!(read(&s), -9.);
+    s.redo(&policy, false).unwrap();
+    check(&mut rt, 3.);
+    assert_eq!(read(&s), 3.);
+}
+#[test]
 fn external_history_first_key_after_restore() {
     let rig = Rig::new();
     let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
@@ -1488,10 +1519,60 @@ fn external_history_first_key_after_restore() {
         process(&mut rt, 128);
     }
     let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    let pids = rig.pids("test.gain");
     s.undo(&policy, false).unwrap();
+    assert!(s.project().tracks()[2].chain()[0].params().is_empty());
+    // test.gain lacks flush: delivery is on the next audio block.
+    for _ in 0..5 {
+        process(&mut rt, 128);
+    }
     assert_eq!(read(&s), -9.);
+    assert_eq!(pids, rig.pids("test.gain"));
+    s.transport().play();
+    for _ in 0..16 {
+        process(&mut rt, 128);
+    }
+    let pcm = process(&mut rt, 128);
+    assert!(peak(&pcm) > 0.1);
+    assert!(
+        pcm.chunks_exact(2)
+            .all(|x| (x[1] - x[0] * 10f32.powf(-9. / 20.)).abs() < 1e-6)
+    );
     s.redo(&policy, false).unwrap();
+    for _ in 0..5 {
+        process(&mut rt, 128);
+    }
     assert_eq!(read(&s), 3.);
+}
+#[test]
+fn external_history_first_key_undo_flushes_without_audio() {
+    let rig = flush_rig();
+    let mut s = rig.service(existing("test.flush"), 128);
+    let before = read(&s);
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    apply(&mut s, vec![set("7", 2.)]);
+    assert_eq!(read(&s), 2.);
+    s.undo(&policy, false).unwrap();
+    assert!(s.project().tracks()[2].chain()[0].params().is_empty());
+    assert_eq!(read(&s), before);
+    assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 8), Some(2.));
+}
+#[test]
+fn external_history_first_key_undo_before_next_callback() {
+    let rig = Rig::new();
+    let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    apply(&mut s, vec![set("7", 3.)]);
+    s.undo(&policy, false).unwrap();
+    assert!(s.project().tracks()[2].chain()[0].params().is_empty());
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(read(&s), -9.);
 }
 #[test]
 fn external_history_reads_back_each_edit() {
