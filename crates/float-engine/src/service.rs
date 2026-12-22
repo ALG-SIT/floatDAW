@@ -4274,26 +4274,26 @@ impl EngineService {
         // Keep the candidate for validation and admission, not publication.
         let retained_clap_only = !force_rebuild
             && capture.is_none()
-            && !clap_updates.is_empty()
             && effect_updates.as_ref().is_some_and(|updates| {
-                updates.iter().all(|(id, _, _)| {
-                    graph
-                        .as_ref()
-                        .and_then(|g| g.native_plugin_editor(*id))
-                        .is_some_and(|editor| {
-                            editor.chain.is_clap_child()
-                                && self
-                                    .runtime
-                                    .native_plugin_editor(*id)
-                                    .is_some_and(|old| editor.same_processor(&old))
-                        })
-                })
+                !updates.is_empty()
+                    && updates.iter().all(|(id, _, _)| {
+                        graph
+                            .as_ref()
+                            .and_then(|g| g.native_plugin_editor(*id))
+                            .is_some_and(|editor| {
+                                editor.chain.is_clap_child()
+                                    && self
+                                        .runtime
+                                        .native_plugin_editor(*id)
+                                        .is_some_and(|old| editor.same_processor(&old))
+                            })
+                    })
             });
         let result = staged_bus.commit_draft(draft, context)?;
         // Do not commit a generation that the callback can only defer forever.
         // Validate retained helper receipts while the old graph is still authoritative;
         // failed admission reopens it, without changing project/history/transport.
-        let _activation_guard = graph
+        let activation_guard = graph
             .as_ref()
             .map(|graph| {
                 self.runtime
@@ -4309,7 +4309,12 @@ impl EngineService {
         self.bus = staged_bus;
         if let Some(graph) = graph {
             let publication = publication.expect("every compiled graph has a reservation");
-            if retained_clap_only {
+            // The publication reservation keeps adoption stable. A pending graph
+            // still owns the quiesce receipt: reopening its gates here loses it.
+            if retained_clap_only && matches!(activation_guard, Some(Some(_))) && {
+                let status = self.runtime.activation_status();
+                status.callback_active_generation == Some(status.published_generation)
+            } {
                 self.runtime.abort_graph_activation(&graph);
                 drop(publication);
             } else {

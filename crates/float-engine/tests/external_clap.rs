@@ -590,6 +590,90 @@ fn invalid_slot(mut commands: Vec<Command>) {
     assert!(out.chunks_exact(2).all(|x| x[0] == x[1]));
 }
 #[test]
+fn external_pending_graph_keeps_quiesce_receipt_on_param_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![insert(WET, 801, "builtin:float.eq", 0)]);
+    let pending = s.activation_status();
+    assert_ne!(
+        pending.callback_active_generation,
+        Some(pending.published_generation)
+    );
+    apply(&mut s, vec![set("7", 5.)]);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    let status = s.activation_status();
+    let out = process(&mut rt, 128);
+    eprintln!("STATUS {status:?} peak={}", peak(&out));
+    assert_eq!(
+        status.callback_active_generation,
+        Some(status.published_generation)
+    );
+    assert!(peak(&out) > 0.);
+    assert_eq!(read(&s), 5.);
+    apply(&mut s, vec![set("7", 2.)]);
+}
+#[test]
+fn external_same_value_does_not_republish() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 5.)]);
+    process(&mut rt, 128);
+    let before = s.activation_status().published_generation;
+    apply(&mut s, vec![set("7", 5.)]);
+    assert_eq!(s.activation_status().published_generation, before);
+}
+#[test]
+fn external_vst3_peer_keeps_pcm_and_health_across_clap_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(
+        &mut s,
+        vec![insert(DRY, 801, "vst3:dev.floatdaw.sandbox-gain-test", 0)],
+    );
+    let mut rt = start(&mut s);
+    for v in [-6., 5.] {
+        if v == 5. {
+            apply(&mut s, vec![set("7", v)]);
+        }
+        for _ in 0..16 {
+            process(&mut rt, 128);
+        }
+        let position = s.transport().position() as usize;
+        let out = process(&mut rt, 128);
+        assert_eq!(health(&s, 801), PluginHealth::Available);
+        let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
+        assert_eq!(left, signal()[position - 128..position]);
+        assert_eq!(read(&s), v);
+    }
+}
+#[test]
+fn external_corrected_saved_value_restores_slot() {
+    let rig = Rig::new();
+    let (p, m) = existing("test.gain");
+    let mut bus = CommandBus::new(p);
+    bus.apply_batch(Batch::new("seed", vec![set("7", 25.)]), context(1))
+        .unwrap();
+    let mut s = rig.service((bus.project().clone(), m), 128);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Unavailable);
+    apply(&mut s, vec![set("7", 3.)]);
+    let mut rt = start(&mut s);
+    for _ in 0..4 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    assert_eq!(read(&s), 3.);
+}
+#[test]
 fn external_playing_edit_survives_immediate_seek() {
     discontinuity(false);
 }
