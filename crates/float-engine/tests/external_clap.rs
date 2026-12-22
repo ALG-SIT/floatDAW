@@ -937,6 +937,574 @@ fn external_lane_plain_pcm() {
 fn disabled_save_preserves_external_slot_and_history() {
     preserve_slot(false);
 }
+fn seed_blob(rig: &Rig, id: &str, bytes: &[u8]) -> (Project, PlaybackMedia) {
+    let state = float_persist::store_plugin_state(rig.dir.path(), bytes).unwrap();
+    let (p, m) = existing(id);
+    let mut b = CommandBus::new(p);
+    b.apply_batch(
+        Batch::new(
+            "seed",
+            vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                instance: iid(FIXTURE_INSTANCE),
+                preset_ref: state.hash,
+                clear_parameter_overrides: false,
+            })],
+        ),
+        context(1),
+    )
+    .unwrap();
+    (b.project().clone(), m)
+}
+#[test]
+fn external_state_load_rejection_is_local() {
+    let rig = Rig::new();
+    let (p, m) = seed_blob(&rig, "test.gain", &[13]);
+    let mut s = rig.service((p.clone(), m), 128);
+    assert_eq!(
+        s.snapshot().plugin_health()[0].reason.as_deref(),
+        Some("plugin_state_load_failed")
+    );
+    s.save_project(rig.dir.path(), "test").unwrap();
+    assert_eq!(s.project().tracks()[2].chain(), p.tracks()[2].chain());
+    let mut rt = start(&mut s);
+    assert!(peak(&process(&mut rt, 128)) > 0.);
+}
+#[test]
+fn external_state_restore_before_first_note() {
+    let rig = Rig::new();
+    let s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+    assert_eq!(read(&s), -9.);
+}
+#[test]
+fn external_state_capture_then_seek_and_stop() {
+    let rig = Rig::new();
+    for stop in [false, true] {
+        let mut s = rig.service(existing("test.gain"), 128);
+        let saved = s.save_project(rig.dir.path(), "test").unwrap();
+        assert!(!saved.plugin_state_capture_incomplete);
+        let state = s.project().tracks()[2].chain()[0].state_ref().unwrap();
+        assert_eq!(
+            float_persist::load_plugin_state(rig.dir.path(), state).unwrap(),
+            (-6f64).to_le_bytes()
+        );
+        let mut rt = start(&mut s);
+        for _ in 0..4 {
+            process(&mut rt, 128);
+        }
+        apply(&mut s, vec![set("7", 5.)]);
+        if stop {
+            s.transport().stop()
+        } else {
+            assert!(s.transport().seek(2048));
+        }
+        for _ in 0..8 {
+            process(&mut rt, 128);
+        }
+        eprintln!("stop={stop} value={} {:?}", read(&s), s.activation_status());
+        assert_eq!(read(&s), 5.);
+    }
+}
+#[test]
+fn external_state_retry_after_playback_then_immediate_transport_change() {
+    for stop in [false, true] {
+        let rig = Rig::new();
+        let mut s = rig.service(existing("test.gain"), 128);
+        apply(&mut s, vec![set("7", -11.)]);
+        let mut rt = start(&mut s);
+        for _ in 0..4 {
+            process(&mut rt, 128);
+        }
+        assert!(
+            s.save_project(rig.dir.path(), "test")
+                .unwrap()
+                .plugin_state_capture_deferred
+        );
+        assert!(
+            s.autosave_project_status(rig.dir.path(), "test", 1, 2)
+                .unwrap()
+                .plugin_state_capture_deferred
+        );
+        s.transport().stop();
+        for _ in 0..4 {
+            process(&mut rt, 128);
+        }
+        let retry = s.save_project(rig.dir.path(), "test").unwrap();
+        assert!(!retry.plugin_state_capture_deferred && !retry.plugin_state_capture_incomplete);
+        assert!(s.project().tracks()[2].chain()[0].state_ref().is_some());
+        s.transport().play();
+        for _ in 0..4 {
+            process(&mut rt, 128);
+        }
+        apply(&mut s, vec![set("7", 5.)]);
+        if stop {
+            s.transport().stop()
+        } else {
+            assert!(s.transport().seek(2048));
+        }
+        for _ in 0..8 {
+            process(&mut rt, 128);
+        }
+        eprintln!("stop={stop} value={} {:?}", read(&s), s.activation_status());
+        assert_eq!(read(&s), 5.);
+    }
+}
+#[test]
+fn external_history_delete_before_first_process() {
+    let rig = Rig::new();
+    let mut s = rig.service(audio(signal()), 128);
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    apply(&mut s, vec![wet("clap:test.gain")]);
+    apply(&mut s, vec![set("7", 3.)]);
+    apply(&mut s, vec![toggle(false)]);
+    let first = rig.pids("test.gain");
+    apply(
+        &mut s,
+        vec![Command::RemoveEffect(float_core::RemoveEffect {
+            track: TrackId::from_uuid(uid(WET)),
+            instance: iid(FIXTURE_INSTANCE),
+        })],
+    );
+    s.undo(&policy, true).unwrap();
+    eprintln!(
+        "restored {:?} value {}",
+        s.project().tracks()[2].chain(),
+        read(&s)
+    );
+    assert_ne!(first, rig.pids("test.gain"));
+    assert_eq!(
+        s.project().tracks()[2].chain()[0].params().get("7"),
+        Some(&3.)
+    );
+    s.save_project(rig.dir.path(), "test").unwrap();
+    s.undo(&policy, true).unwrap();
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(read(&s), 3.);
+}
+#[test]
+fn external_state_processed_save_then_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", -4.)]);
+    for _ in 0..5 {
+        process(&mut rt, 128);
+    }
+    s.transport().stop();
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    assert!(
+        !s.save_project(rig.dir.path(), "test")
+            .unwrap()
+            .plugin_state_capture_incomplete
+    );
+    let p = float_persist::load_project(rig.dir.path())
+        .into_loaded()
+        .unwrap()
+        .project()
+        .clone();
+    drop(rt);
+    drop(s);
+    let mut s = rig.service((p, audio(signal()).1), 128);
+    assert_eq!(read(&s), -4.);
+    assert!(
+        !s.save_project(rig.dir.path(), "test")
+            .unwrap()
+            .plugin_state_capture_incomplete
+    );
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![set("7", 5.)]);
+    assert!(s.transport().seek(2048));
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    eprintln!("value={} {:?}", read(&s), s.activation_status());
+    assert_eq!(read(&s), 5.);
+}
+#[test]
+fn external_history_after_one_stop_block() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    for v in [1.5, 3.] {
+        apply(&mut s, vec![set("7", v)]);
+        process(&mut rt, 128);
+    }
+    s.transport().stop();
+    process(&mut rt, 128);
+    assert!(
+        s.snapshot()
+            .plugin_health()
+            .iter()
+            .all(|h| !h.latency_replan_required)
+    );
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    s.undo(&policy, false).unwrap();
+    process(&mut rt, 128);
+    assert_eq!(read(&s), 1.5);
+    s.redo(&policy, false).unwrap();
+    process(&mut rt, 128);
+    assert_eq!(read(&s), 3.);
+}
+#[test]
+fn external_history_first_key_preserves_departure() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    apply(&mut s, vec![set("7", -10.)]);
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    s.transport().stop();
+    for _ in 0..5 {
+        process(&mut rt, 128);
+    }
+    s.undo(&policy, false).unwrap();
+    assert!(s.project().tracks()[2].chain()[0].params().is_empty());
+    assert_eq!(read(&s), -6.);
+    process(&mut rt, 128);
+    s.redo(&policy, false).unwrap();
+    let effect = &s.project().tracks()[2].chain()[0];
+    assert_eq!(effect.params()["7"], -10.);
+    assert_eq!(
+        float_persist::load_plugin_state(rig.dir.path(), effect.state_ref().unwrap()).unwrap(),
+        (-10f64).to_le_bytes()
+    );
+    assert_eq!(read(&s), -10.);
+}
+#[test]
+fn external_history_vst3_retirement_still_clears_overrides() {
+    let rig = Rig::new();
+    let mut s = rig.service(audio(signal()), 128);
+    apply(&mut s, vec![wet("vst3:dev.floatdaw.sandbox-gain-test")]);
+    apply(&mut s, vec![set("vst3:0", 0.5)]);
+    let mut rt = s.take_rt_processor().unwrap();
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    apply(
+        &mut s,
+        vec![Command::RemoveEffect(float_core::RemoveEffect {
+            track: TrackId::from_uuid(uid(WET)),
+            instance: iid(FIXTURE_INSTANCE),
+        })],
+    );
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    s.undo(&policy, true).unwrap();
+    let effect = &s.project().tracks()[2].chain()[0];
+    assert!(effect.state_ref().is_some());
+    assert!(effect.params().is_empty());
+}
+#[test]
+fn external_state_delay_roundtrip_and_copy() {
+    let rig = Rig::new();
+    let dir = rig.dir.path();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(
+        &mut s,
+        vec![insert(DRY, 805, "clap:test.delay", 0), set("7", -8.)],
+    );
+    let mut rt = start(&mut s);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    process(&mut rt, 17);
+    wait_for(|| {
+        s.snapshot()
+            .plugin_health()
+            .iter()
+            .any(|h| h.latency_replan_required)
+    });
+    s.replan_music_latency_if_needed().unwrap();
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    s.transport().stop();
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    let previous = s.project().clone();
+    let auto = s.autosave_project_status(dir, "test", 1, 2).unwrap();
+    assert!(!auto.plugin_state_capture_incomplete);
+    assert_eq!(&previous, s.project());
+    assert!(
+        !s.save_project(dir, "test")
+            .unwrap()
+            .plugin_state_capture_incomplete
+    );
+    let loaded = float_persist::load_project(dir)
+        .into_loaded()
+        .unwrap()
+        .project()
+        .clone();
+    let delay = &loaded.tracks()[1].chain()[0];
+    let state = delay.state_ref().unwrap();
+    assert_eq!(float_persist::load_plugin_state(dir, state).unwrap(), [13]);
+    assert_eq!(loaded.tracks()[2].chain()[0].params()["7"], -8.);
+    let reference = s.render_current(0, 4096).unwrap().samples;
+    assert!(peak(&reference) > 0.);
+    let pids = rig.pids("test.delay");
+    drop(rt);
+    drop(s);
+    let mut s = rig.service((loaded.clone(), audio(signal()).1), 128);
+    assert_ne!(pids, rig.pids("test.delay"));
+    assert_eq!(plan(&s, 805), 141);
+    assert_eq!(read(&s), -8.);
+    assert!(
+        !s.save_project(dir, "test")
+            .unwrap()
+            .plugin_state_capture_incomplete
+    );
+    assert_eq!(s.project().tracks()[1].chain(), loaded.tracks()[1].chain());
+    assert_eq!(s.project().tracks()[2].chain(), loaded.tracks()[2].chain());
+    assert_eq!(reference, s.render_current(0, 4096).unwrap().samples);
+    apply(
+        &mut s,
+        vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+            tracks: vec![TrackId::from_uuid(uid(DRY))],
+            seed: uid(777),
+            include_clips: true,
+        })],
+    );
+    let copied = &s.project().tracks()[2].chain()[0];
+    assert_ne!(copied.id(), delay.id());
+    assert_eq!(copied.plugin_id(), delay.plugin_id());
+    assert_eq!(copied.state_ref(), Some(state));
+    assert_eq!(
+        s.plugin_bus_layout_snapshot().descriptors()[&copied.id()].latency_samples,
+        141
+    );
+    let mut rt = start(&mut s);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    assert!(peak(&process(&mut rt, 128)) > 0.);
+}
+#[test]
+fn external_state_missing_or_corrupt_is_local() {
+    for corrupt in [false, true] {
+        let rig = Rig::new();
+        let dir = rig.dir.path();
+        let (p, m) = seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes());
+        let state = p.tracks()[2].chain()[0].state_ref().unwrap();
+        let path = dir.join(float_persist::PLUGIN_STATE_DIR).join(&state.hash);
+        if corrupt {
+            std::fs::write(path, b"broken").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+        let mut s = rig.service((p.clone(), m), 128);
+        assert_eq!(
+            s.snapshot().plugin_health()[0].reason.as_deref(),
+            Some("plugin_state_load_failed")
+        );
+        apply(&mut s, vec![insert(DRY, 805, "clap:test.gain", 0)]);
+        assert_eq!(health(&s, 805), PluginHealth::Available);
+        assert_eq!(s.project().tracks()[2].chain(), p.tracks()[2].chain());
+        let mut rt = start(&mut s);
+        for _ in 0..6 {
+            process(&mut rt, 128);
+        }
+        assert!(peak(&process(&mut rt, 128)) > 0.);
+    }
+}
+#[test]
+fn external_state_previous_blob_survives_failed_save() {
+    let rig = Rig::new();
+    let dir = rig.dir.path();
+    let mut s = rig.service(existing("test.gain"), 128);
+    s.save_project(dir, "test").unwrap();
+    let original = s.project().tracks()[2].chain()[0]
+        .state_ref()
+        .unwrap()
+        .clone();
+    std::fs::write(dir.join("fail-save"), []).unwrap();
+    let saved = s.save_project(dir, "test").unwrap();
+    assert!(saved.plugin_state_capture_incomplete);
+    assert_eq!(
+        s.project().tracks()[2].chain()[0].state_ref(),
+        Some(&original)
+    );
+    assert_eq!(
+        float_persist::load_plugin_state(dir, &original).unwrap(),
+        (-6f64).to_le_bytes()
+    );
+}
+fn remove_gain() -> Command {
+    Command::RemoveEffect(float_core::RemoveEffect {
+        track: TrackId::from_uuid(uid(WET)),
+        instance: iid(FIXTURE_INSTANCE),
+    })
+}
+#[test]
+fn external_history_complete_cycle_with_save() {
+    let rig = Rig::new();
+    let mut s = rig.service(audio(signal()), 128);
+    let mut rt = s.take_rt_processor().unwrap();
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    let mut check = |s: &mut EngineService, step: usize| {
+        for _ in 0..6 {
+            process(&mut rt, 128);
+        }
+        let chain = s.project().tracks()[2].chain();
+        let enabled = matches!(step, 1 | 2);
+        let db = if step == 1 { -6. } else { 3. };
+        if (1..=3).contains(&step) {
+            assert_eq!(chain.len(), 1);
+            assert_eq!(chain[0].id(), iid(FIXTURE_INSTANCE));
+            assert_eq!(chain[0].plugin_id().id, "test.gain");
+            assert_eq!(chain[0].enabled(), enabled);
+            assert_eq!(read(s), db);
+        } else {
+            assert!(chain.is_empty());
+        }
+        let gain = if enabled {
+            10f32.powf(db as f32 / 20.)
+        } else {
+            1.
+        };
+        let pcm = s.render_current(0, 4096).unwrap().samples;
+        assert!(peak(&pcm) > 0.1);
+        assert!(
+            pcm[4096..]
+                .chunks_exact(2)
+                .all(|x| (x[1] - x[0] * gain).abs() < 1e-6),
+            "step {step}"
+        );
+    };
+    for (i, command) in [
+        wet("clap:test.gain"),
+        set("7", 3.),
+        toggle(false),
+        remove_gain(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rev = s.revision();
+        apply(&mut s, vec![command]);
+        assert!(s.revision() > rev);
+        check(&mut s, i + 1);
+    }
+    let first = rig.pids("test.gain");
+    for i in (0..4).rev() {
+        let rev = s.revision();
+        s.undo(&policy, false).unwrap();
+        assert!(s.revision() > rev);
+        if i == 3 {
+            assert_ne!(first, rig.pids("test.gain"));
+        }
+        check(&mut s, i);
+        if i == 2 {
+            s.save_project(rig.dir.path(), "test").unwrap();
+        }
+    }
+    for i in 1..=4 {
+        let rev = s.revision();
+        s.redo(&policy, false).unwrap();
+        assert!(s.revision() > rev);
+        check(&mut s, i);
+    }
+}
+#[test]
+fn external_state_storage_failure_preserves_pending_activation() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, vec![insert(DRY, 805, "clap:test.delay", 0)]);
+    let mut rt = s.take_rt_processor().unwrap();
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    apply(&mut s, vec![insert(DRY, 806, "builtin:float.eq", 0)]);
+    let path = rig.dir.path();
+    let reference = float_persist::store_plugin_state(path, &(-6f64).to_le_bytes()).unwrap();
+    let file = path
+        .join(float_persist::PLUGIN_STATE_DIR)
+        .join(reference.hash);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let rev = s.revision();
+    let err = s
+        .apply_batch(Batch::new("fail", vec![remove_gain()]), context(1))
+        .unwrap_err();
+    eprintln!("seal {err:?}");
+    assert_eq!(s.revision(), rev);
+    for _ in 0..8 {
+        process(&mut rt, 128);
+    }
+    let st = s.activation_status();
+    assert_eq!(
+        st.callback_active_generation,
+        Some(st.published_generation),
+        "{st:?}"
+    );
+}
+#[test]
+fn external_state_replacement_does_not_replay_old_pending_edit() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, vec![set("7", 3.)]);
+    let state = float_persist::store_plugin_state(rig.dir.path(), &(-9f64).to_le_bytes()).unwrap();
+    apply(
+        &mut s,
+        vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+            instance: iid(FIXTURE_INSTANCE),
+            preset_ref: state.hash,
+            clear_parameter_overrides: true,
+        })],
+    );
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(read(&s), -9.);
+}
+#[test]
+fn external_history_first_key_after_restore() {
+    let rig = Rig::new();
+    let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+    apply(&mut s, vec![set("7", 3.)]);
+    let mut rt = start(&mut s);
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    assert_eq!(read(&s), 3.);
+    s.transport().stop();
+    for _ in 0..5 {
+        process(&mut rt, 128);
+    }
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    s.undo(&policy, false).unwrap();
+    assert_eq!(read(&s), -9.);
+    s.redo(&policy, false).unwrap();
+    assert_eq!(read(&s), 3.);
+}
+#[test]
+fn external_history_reads_back_each_edit() {
+    let rig = flush_rig();
+    let mut s = rig.service(existing("test.flush"), 128);
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    apply(&mut s, vec![set("7", 1.)]);
+    apply(&mut s, vec![set("7", 3.)]);
+    assert_eq!(read(&s), 3.);
+    s.undo(&policy, true).unwrap();
+    assert_eq!(read(&s), 1.);
+    s.redo(&policy, true).unwrap();
+    assert_eq!(read(&s), 3.);
+}
 #[test]
 fn external_enabled_save_preserves_slot() {
     preserve_slot(true);

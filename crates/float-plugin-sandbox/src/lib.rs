@@ -2927,6 +2927,23 @@ impl SandboxGainChain {
             return SandboxActivationQuiesceStatus::Ready;
         }
         if self.transport.output_sequence().load(Ordering::Acquire) < watermark {
+            // The CLAP worker deliberately retires the stop/seek packet instead
+            // of rendering it. A retained stream needs no output for that packet.
+            // Wait for reset completion, and never certify missing manual controls
+            // or a new stream. This grants no capture token or synthetic receipt.
+            if self.clap_child
+                && preserve_output
+                && self
+                    .transport
+                    .retired_input_sequence()
+                    .load(Ordering::Acquire)
+                    == watermark
+                && self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER == 0
+                && self.transport.require_certain_parameter_controls().is_ok()
+            {
+                self.quiesce_complete.store(true, Ordering::Release);
+                return SandboxActivationQuiesceStatus::Ready;
+            }
             return SandboxActivationQuiesceStatus::Pending;
         }
         let block = watermark as usize % SANDBOX_RING_BLOCKS;

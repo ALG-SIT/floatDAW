@@ -243,6 +243,7 @@ unsafe extern "C" fn save(p: *const clap_plugin, s: *const clap_ostream) -> bool
         return false;
     }
     if id(p) == c"test.gain" {
+        if LOG.is_some_and(|dir|std::path::Path::new(dir).join("fail-save").exists()){return false;}
         let bytes = gain(p).to_le_bytes();
         return (*s).write.unwrap()(s, bytes.as_ptr().cast(), 8) == 8;
     }

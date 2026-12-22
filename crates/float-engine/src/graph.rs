@@ -3123,6 +3123,18 @@ impl GraphCompiler {
                         continue;
                     };
                     validate_external_clap_chain(&chain, track.kind())?;
+                    // Only private, newly spawned children reach this branch. In particular
+                    // there are no pending controls from the previous tenant to replay.
+                    if let Some(bytes) = state.as_deref()
+                        && !restore_external_clap(&chain, bytes, block_frames)
+                    {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_state_load_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    chain.set_reflected_state(effect.state_ref().map(|state| state.hash.clone()));
                     // Private candidate only. Never write an adopted tenant before commit.
                     if !effect.params().iter().all(|(key, &value)| {
                         external_clap_parameter_id(key).is_some_and(|parameter_id| {
@@ -4541,6 +4553,33 @@ fn validate_music_vst3_chain(
 /// outputs are not mixed, exactly as in Legacy.
 fn music_foreign_bus_layout_is_valid(chain: &SandboxGainChain, track_kind: TrackKind) -> bool {
     foreign_bus_layout_is_valid(chain, track_kind, false)
+}
+
+// A restored instrument may defer its preset until process. Complete a silent
+// packet before flushing explicit overrides or accepting the first note.
+fn restore_external_clap(chain: &SandboxGainChain, bytes: &[u8], frames: usize) -> bool {
+    if chain.load_state(bytes).is_err() {
+        return false;
+    }
+    let silence = |ports: &[float_plugin_sandbox::SandboxBusDescriptor]| {
+        ports
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| {
+                float_plugin_sandbox::SandboxBusBuffer::new(
+                    p.index,
+                    p.channels,
+                    chain.block_frames(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let inputs = silence(chain.input_bus_descriptors());
+    let outputs = silence(chain.output_bus_descriptors());
+    chain
+        .process_bus_buffers_offline_block_checked(frames, &inputs, &outputs)
+        .is_ok()
+        && chain.rebase_offline_render_after_warmup().is_ok()
 }
 
 fn validate_external_clap_chain(
@@ -7142,9 +7181,6 @@ impl CompiledGraph {
                 let state = match &processor.processor {
                     CompiledProcessorKind::BuiltIn(_) => continue,
                     CompiledProcessorKind::SandboxGain(chain) => {
-                        if chain.is_clap_child() {
-                            continue;
-                        }
                         if !matches!(
                             chain.health(),
                             float_plugin_sandbox::PluginHealth::Available
@@ -7249,9 +7285,6 @@ impl CompiledGraph {
                     .iter()
                     .flat_map(|track| track.chain())
                     .find(|effect| effect.id() == processor.instance_id)?;
-                if chain.is_clap_child() {
-                    return None;
-                }
                 Some(crate::plugin_capture::SandboxCaptureTarget {
                     effect: effect.clone(),
                     editor_token: chain.editor_capture_token(),
@@ -7981,10 +8014,17 @@ impl CompiledGraph {
 
     /// Reopens only shared sandbox instances after successful candidate adoption.
     pub(crate) fn resume_sandbox_activation_quiesce(&self, previous: &Self) {
+        self.resume_except_pending_clap(previous, None);
+    }
+
+    pub(crate) fn resume_except_pending_clap(&self, previous: &Self, pending: Option<&Self>) {
         for track in &self.tracks {
             for processor in &track.processors {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
                     && previous.shares_sandbox_chain(processor.instance_id, chain)
+                    && !(chain.is_clap_child()
+                        && pending
+                            .is_some_and(|g| g.shares_sandbox_chain(processor.instance_id, chain)))
                 {
                     chain.resume_activation_quiesce();
                 }

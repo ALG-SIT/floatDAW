@@ -258,12 +258,30 @@ mod active {
     }
     #[test]
     fn offline_reset_waits_for_clap_restart() {
-        let dir = support::fixture().parent().unwrap().join("reset");
+        check_restart_control(false);
+    }
+    #[test]
+    fn post_load_override_read_waits_for_clap_restart() {
+        check_restart_control(true);
+    }
+    fn check_restart_control(read: bool) {
+        let dir = support::fixture()
+            .parent()
+            .unwrap()
+            .join(if read { "read" } else { "reset" });
         std::fs::create_dir_all(&dir).unwrap();
         let resume = dir.join("resume");
         let _ = std::fs::remove_file(&resume);
         let plugin = support::build_fixture::build(&dir, true);
         let c = SandboxGainChain::spawn_clap(HOST, plugin, "test.busy", options()).unwrap();
+        c.load_state(&[13]).unwrap();
+        block(&c, 64, &[0.; 64]);
+        c.rebase_offline_render_after_warmup().unwrap();
+        assert!(c.push_parameter_event(SandboxParameterEvent {
+            parameter_id: 7,
+            value: -3.,
+            sample_offset: 0
+        }));
         block(&c, 17, &[0.; 64]);
         c.rebase_offline_render_after_warmup().unwrap();
         let start = Instant::now();
@@ -272,15 +290,21 @@ mod active {
             std::thread::yield_now();
         }
         std::thread::scope(|scope| {
-            let reset = scope.spawn(|| c.reset_for_offline_render());
+            let response = scope.spawn(|| {
+                if read {
+                    assert_eq!(c.read_parameter(7).unwrap(), -3.);
+                } else {
+                    c.reset_for_offline_render().unwrap();
+                }
+            });
             while !c.waiting_for_clap_restart_for_test() {
-                assert!(!reset.is_finished() && start.elapsed() < Duration::from_secs(5));
+                assert!(!response.is_finished() && start.elapsed() < Duration::from_secs(5));
                 std::thread::yield_now();
             }
             // Hold the acknowledged pause beyond the ordinary control deadline.
             std::thread::sleep(Duration::from_secs(1));
             std::fs::write(resume, []).unwrap();
-            reset.join().unwrap().unwrap();
+            response.join().unwrap();
         });
         assert_eq!(c.poll_health(), PluginHealth::Available);
     }
