@@ -534,6 +534,22 @@ fn external_stopped_float_param_is_not_replayed() {
     flush_once("7", 0.1, f64::from(0.1f32));
 }
 #[test]
+fn external_history_snapshot_precedes_saved_flush_override() {
+    let rig = flush_rig();
+    let project = {
+        let mut s = rig.service(existing("test.flush"), 128);
+        apply(&mut s, vec![set("7", 3.)]);
+        s.project().clone()
+    };
+    // ID 9 is read by the snapshot, not by the ID 7 flush readback.
+    std::fs::write(rig.dir.path().join("trace-order"), []).unwrap();
+    let s = rig.service((project, audio(signal()).1), 128);
+    assert_eq!(read(&s), 3.);
+    assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 8), Some(1.));
+    assert!(rig.dir.path().join("before-override").exists());
+}
+
+#[test]
 fn external_stopped_flush_applies_exactly_once() {
     flush_once("7", 0.5, 0.5);
 }
