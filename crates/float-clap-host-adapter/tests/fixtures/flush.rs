@@ -80,6 +80,9 @@ impl PluginMainThreadParams for Main<'_> {
             let observed = f64::from_bits(self.0.value.load(Ordering::Acquire));
             // Hold the main-thread readback after taking the snapshot, not the audio worker.
             let root = std::path::Path::new(env!("FLUSH_SIGNALS"));
+            if id.get() == 9 && root.join("trace-order").exists() && self.0.writes.load(Ordering::Acquire) == 0 {
+                std::fs::write(root.join("before-override"), []).unwrap();
+            }
             if root.join("hold").exists() {
                 std::fs::write(root.join("reading"), []).unwrap();
                 let start = std::time::Instant::now();

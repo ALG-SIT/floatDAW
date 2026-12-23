@@ -1915,6 +1915,8 @@ pub struct SandboxGainChain {
     transport: Arc<SandboxTransport>,
     child: Mutex<Option<Child>>,
     host_executable: Option<PathBuf>,
+    clap_restoring: Mutex<std::collections::HashSet<u32>>,
+    clap_initial: std::sync::OnceLock<ClapInitialValues>,
     clap_child: bool,
     // Control -> RT. A graph activation may have closed the submission gate;
     // carry committed edits across it, including intervening replans.
@@ -2147,6 +2149,12 @@ const SANDBOX_VST3_RESET_TIMEOUT: Duration = Duration::from_secs(100);
 /// over a second to create its view and blocks while loading an instrument.
 /// Timing out kills the child, so the bound must cover those stalls.
 const SANDBOX_EDITOR_TIMEOUT: Duration = SANDBOX_HANG_DEADLINE;
+const CLAP_VALUE_PAGE: usize = 576;
+struct ClapInitialValues {
+    generation: u32,
+    state: Option<String>,
+    values: std::collections::HashMap<u32, f64>,
+}
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -3804,6 +3812,8 @@ impl SandboxGainChain {
             transport,
             child: Mutex::new(child),
             host_executable: None,
+            clap_restoring: Default::default(),
+            clap_initial: Default::default(),
             clap_child: false,
             clap_pending: Vec::new(),
             clap_delivery_failed: std::sync::atomic::AtomicBool::new(false),
@@ -4288,6 +4298,7 @@ impl SandboxGainChain {
     /// Captures state for a reversible structural edit with a caller-owned
     /// deadline. A late reply is drained by the existing sandbox broker.
     pub fn save_state_for_edit(&self, deadline: Instant) -> Result<Vec<u8>, SandboxError> {
+        self.require_delivered_restores()?;
         self.transport.require_certain_parameter_controls()?;
         if !self.cross_process {
             return Ok(Vec::new());
@@ -4319,6 +4330,7 @@ impl SandboxGainChain {
 
     /// Saves the VST3 plug-in state from the child process.
     pub fn save_state(&self) -> Result<Vec<u8>, SandboxError> {
+        self.require_delivered_restores()?;
         self.transport.require_certain_parameter_controls()?;
         if !self.cross_process {
             return Ok(Vec::new());
@@ -5781,6 +5793,119 @@ impl SandboxGainChain {
         Err(SandboxError::UnknownParameter(
             event.parameter_id.to_string(),
         ))
+    }
+    /// Queue a missing-key restoration and fence captures until audio drains it.
+    /// Only control threads access the set; ordinary overrides are replayable.
+    pub fn deliver_clap_restore(&self, event: SandboxParameterEvent) {
+        let mut ids = self
+            .clap_restoring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ids.insert(event.parameter_id);
+        self.deliver_clap_edit(event, true);
+    }
+    fn require_delivered_restores(&self) -> Result<(), SandboxError> {
+        if self.clap_child {
+            let mut ids = self
+                .clap_restoring
+                .lock()
+                .map_err(|_| SandboxError::Unhealthy)?;
+            if !ids.is_empty() {
+                // The consumer exclusively claims a slot before writing the ring.
+                // Once published, the normal receipt and retirement checks apply.
+                if self.clap_delivery_failed()
+                    || self.clap_pending.iter().any(|(key, _)| {
+                        let key = key.load(Ordering::Acquire);
+                        key == u64::MAX - 1 || u32::try_from(key).is_ok_and(|id| ids.contains(&id))
+                    })
+                {
+                    return Err(SandboxError::Unhealthy);
+                }
+                ids.clear();
+            }
+        }
+        Ok(())
+    }
+    /// Snapshot a private live candidate after warmup, before applying overrides.
+    /// Replace a hung or crashed candidate; ordinary refusals leave no baseline.
+    pub fn snapshot_clap_initial_values(&self, state: Option<String>) -> bool {
+        if !self.clap_child || self.clap_initial.get().is_some() {
+            return false;
+        }
+        let generation = self
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        let mut values = std::collections::HashMap::new();
+        let mut total = None;
+        loop {
+            let start = values.len();
+            let line = match self.send_command_and_wait(&format!("initial_values {start}\n")) {
+                Ok(line) => line,
+                Err(_) => return self.poll_health() == PluginHealth::Crashed,
+            };
+            let mut words = line.split_ascii_whitespace();
+            if words.next() != Some("values")
+                || words.next().and_then(|v| v.parse().ok()) != Some(generation)
+            {
+                return false;
+            }
+            let Some(count) = words.next().and_then(|n| n.parse::<usize>().ok()) else {
+                return false;
+            };
+            if count > AU_PARAMETER_DOMAIN_CAPACITY || *total.get_or_insert(count) != count {
+                return false;
+            }
+            for word in words {
+                let Some((id, bits)) = word.split_once(':') else {
+                    return false;
+                };
+                let (Ok(id), Ok(bits)) = (id.parse(), u64::from_str_radix(bits, 16)) else {
+                    return false;
+                };
+                let value = f64::from_bits(bits);
+                if !self.transport.parameter_value_is_valid(id, value)
+                    || values.insert(id, value).is_some()
+                {
+                    return false;
+                }
+            }
+            if values.len() != count.min(start + CLAP_VALUE_PAGE)
+                || generation
+                    != self
+                        .transport
+                        .atomic_u32(PARAMETER_DOMAIN_KIND)
+                        .load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            if values.len() == count {
+                break;
+            }
+        }
+        let _ = self.clap_initial.set(ClapInitialValues {
+            generation,
+            state,
+            values,
+        });
+        false
+    }
+    /// Resolve an absent override against this tenant's initial program, never live readback.
+    pub fn clap_initial_value(&self, state: Option<&str>, id: u32) -> Option<f64> {
+        let initial = self.clap_initial.get()?;
+        let value = *initial.values.get(&id)?;
+        (initial.state.as_deref() == state
+            && self.reflected_state()?.as_deref() == state
+            && !self.clap_delivery_failed()
+            && self.health() == PluginHealth::Available
+            && self.transport.require_certain_parameter_controls().is_ok()
+            && self.transport.parameter_value_is_valid(id, value)
+            && self
+                .transport
+                .atomic_u32(PARAMETER_DOMAIN_KIND)
+                .load(Ordering::SeqCst)
+                == initial.generation)
+            .then_some(value)
     }
     /// Whether the active tenant is an external CLAP processor.
     pub fn is_clap_child(&self) -> bool {
@@ -15136,6 +15261,61 @@ mod discover_host_binary_tests {
             discover_host_binary_in(None, Some(bin.join("float-desktop")), temp.path(), false),
             Some(raw)
         );
+    }
+}
+
+#[cfg(test)]
+mod clap_initial_trust_tests {
+    use super::*;
+    fn ready() -> SandboxGainChain {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.clap_child = true;
+        chain.set_health(PluginHealth::Available);
+        let generation = chain
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        assert!(
+            chain
+                .clap_initial
+                .set(ClapInitialValues {
+                    generation,
+                    state: Some("a".into()),
+                    values: [(0, 0.5)].into_iter().collect()
+                })
+                .is_ok()
+        );
+        chain.set_reflected_state(Some("a".into()));
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), Some(0.5));
+        chain
+    }
+    #[test]
+    fn changed_state() {
+        let chain = ready();
+        chain.set_reflected_state(Some("b".into()));
+        assert_eq!(chain.clap_initial_value(Some("b"), 0), None);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
+    }
+    #[test]
+    fn uncertain_retirement() {
+        let chain = ready();
+        chain
+            .transport
+            .uncertain_parameter_sequence()
+            .store(1, Ordering::Release);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
+    }
+    #[test]
+    fn failed_delivery() {
+        let chain = ready();
+        chain.clap_delivery_failed.store(true, Ordering::Release);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
+    }
+    #[test]
+    fn unhealthy_tenant() {
+        let chain = ready();
+        chain.set_health(PluginHealth::Crashed);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
     }
 }
 

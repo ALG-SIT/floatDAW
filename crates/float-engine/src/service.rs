@@ -295,9 +295,16 @@ fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
         })
 }
 
+struct ClapRestore {
+    chain: Arc<float_plugin_sandbox::SandboxGainChain>,
+    values: HashMap<u32, f64>,
+}
+type ClapRestores = HashMap<InstanceId, ClapRestore>;
+
 type ClapUpdates = Vec<(
     Arc<float_plugin_sandbox::SandboxGainChain>,
     float_plugin_sandbox::SandboxParameterEvent,
+    bool, // Restoring a removed key: no model override protects the next capture.
 )>;
 
 fn committed_foreign_parameter_updates(
@@ -4056,6 +4063,7 @@ impl EngineService {
         before: &Project,
         after: &Project,
         graph: Option<&CompiledGraph>,
+        mut restores: ClapRestores,
     ) -> Result<ClapUpdates, EngineServiceError> {
         let mut clap_updates = Vec::new();
         if self.compiler.external_clap.is_some()
@@ -4098,19 +4106,56 @@ impl EngineService {
                             parameter_id,
                             value,
                         },
+                        false,
+                    ));
+                }
+                for key in old
+                    .params()
+                    .keys()
+                    .filter(|key| !effect.params().contains_key(*key))
+                {
+                    let parameter_id = crate::graph::external_clap_parameter_id(key)
+                        .ok_or_else(crate::graph::clap_edit_error)?;
+                    let value = restores
+                        .get_mut(&effect.id())
+                        .filter(|plan| Arc::ptr_eq(&plan.chain, &editor.chain))
+                        .and_then(|plan| plan.values.remove(&parameter_id))
+                        .filter(|value| {
+                            editor.chain.clap_initial_value(
+                                effect.state_ref().map(|s| s.hash.as_str()),
+                                parameter_id,
+                            ) == Some(*value)
+                        })
+                        .ok_or(EngineServiceError::GraphActivationNotAdmissible)?;
+                    clap_updates.push((
+                        editor.chain.clone(),
+                        float_plugin_sandbox::SandboxParameterEvent {
+                            parameter_id,
+                            sample_offset: 0,
+                            value,
+                        },
+                        true,
                     ));
                 }
                 if !editor.chain.can_queue_clap_parameters(
-                    clap_updates[start..].iter().map(|(_, e)| e.parameter_id),
+                    clap_updates[start..].iter().map(|(_, e, _)| e.parameter_id),
                 ) {
                     return Err(crate::graph::clap_edit_error().into());
                 }
             }
         }
+        // A missing or replaced tenant is not a successful history move.
+        if restores.values().any(|plan| !plan.values.is_empty()) {
+            return Err(EngineServiceError::GraphActivationNotAdmissible);
+        }
         Ok(clap_updates)
     }
     fn deliver_clap_updates(&self, clap_updates: ClapUpdates) {
-        for (chain, event) in clap_updates {
+        for (chain, event, restore) in clap_updates {
+            if restore {
+                chain.deliver_clap_restore(event);
+                continue;
+            }
             chain.deliver_clap_edit(
                 event,
                 self.transport().is_playing() || self.transport().is_recording(),
@@ -4387,8 +4432,12 @@ impl EngineService {
             Self::register_graph_instruments(&mut staged_bus, draft.project(), graph);
             staged_bus.validate_draft_instruments(&draft)?;
         }
-        let clap_updates =
-            self.plan_clap_updates(staged_bus.project(), draft.project(), graph.as_ref())?;
+        let clap_updates = self.plan_clap_updates(
+            staged_bus.project(),
+            draft.project(),
+            graph.as_ref(),
+            ClapRestores::new(),
+        )?;
         // Publishing an identical graph would tie a pure control edit to adoption:
         // the callback waits for every shared helper, and an immediate seek/stop
         // makes that adoption drop the staged audio.
@@ -4639,20 +4688,20 @@ impl EngineService {
         undo: bool,
         policy: &CommandPolicy,
         confirmed: bool,
-    ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
+    ) -> Result<(Option<StagedEditCapture>, ClapRestores), EngineServiceError> {
+        let mut restores = ClapRestores::new();
+        let playing = self.transport().is_playing();
         let mut retiring =
             self.retiring_external_instances(candidate, &self.runtime.live_external_instances());
-        // Removing an override requires a fresh child: the old value may have
+        // Without a trusted live baseline we need a fresh child: the old value may have
         // come from an opaque preset, not the parameter's factory default.
         // Capture the departing history endpoint before releasing its tenant.
         if self.compiler.external_clap.is_some() {
             for old in base.project().tracks().iter().flat_map(|t| t.chain()) {
                 if old.plugin_id().backend == PluginBackendKind::Clap
                     && !retiring.contains(&old.id())
-                    && self
-                        .runtime
-                        .native_plugin_editor(old.id())
-                        .is_some_and(|e| e.chain.is_clap_child())
+                    && let Some(editor) = self.runtime.native_plugin_editor(old.id())
+                    && editor.chain.is_clap_child()
                     && let Some(next) = candidate
                         .tracks()
                         .iter()
@@ -4663,6 +4712,33 @@ impl EngineService {
                         .keys()
                         .any(|key| !next.params().contains_key(key))
                 {
+                    // Decide once before any other child can stall compilation. Both
+                    // adoption passes must use this decision, never mutable health.
+                    if playing
+                        && old.state_ref() == next.state_ref()
+                        && let Some(values) = old
+                            .params()
+                            .keys()
+                            .filter(|key| !next.params().contains_key(*key))
+                            .map(|key| {
+                                let id = crate::graph::external_clap_parameter_id(key)?;
+                                let value = editor.chain.clap_initial_value(
+                                    next.state_ref().map(|s| s.hash.as_str()),
+                                    id,
+                                )?;
+                                Some((id, value))
+                            })
+                            .collect::<Option<HashMap<_, _>>>()
+                    {
+                        restores.insert(
+                            old.id(),
+                            ClapRestore {
+                                chain: editor.chain.clone(),
+                                values,
+                            },
+                        );
+                        continue;
+                    }
                     retiring.push(old.id());
                 }
             }
@@ -4677,14 +4753,15 @@ impl EngineService {
                 required.push(*instance);
             }
         }
-        self.stage_live_states_with_retirement(
+        let capture = self.stage_live_states_with_retirement(
             base,
             &required,
             &retiring,
             policy.allow_destructive(),
             confirmed,
             Some(undo),
-        )
+        )?;
+        Ok((capture, restores))
     }
 
     fn stage_live_states_with_retirement(
@@ -6318,7 +6395,7 @@ impl EngineService {
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let capture = self.stage_history_move_capture(
+        let (capture, restores) = self.stage_history_move_capture(
             &mut base,
             candidate.project(),
             !loop_only
@@ -6352,7 +6429,8 @@ impl EngineService {
                 &self
                     .runtime
                     .publication_pool(&publication, base.project())
-                    .with_foreign_mutable_updates(),
+                    .with_foreign_mutable_updates()
+                    .live_clap_history(restores.keys().copied()),
             )?;
             Some((publication, graph))
         };
@@ -6360,6 +6438,7 @@ impl EngineService {
             base.project(),
             candidate.project(),
             graph.as_ref().map(|(_, graph)| graph),
+            restores,
         )?;
         let _activation_guard = graph
             .as_ref()
@@ -6447,7 +6526,7 @@ impl EngineService {
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let capture = self.stage_history_move_capture(
+        let (capture, restores) = self.stage_history_move_capture(
             &mut base,
             candidate.project(),
             !loop_only
@@ -6481,7 +6560,8 @@ impl EngineService {
                 &self
                     .runtime
                     .publication_pool(&publication, base.project())
-                    .with_foreign_mutable_updates(),
+                    .with_foreign_mutable_updates()
+                    .live_clap_history(restores.keys().copied()),
             )?;
             Some((publication, graph))
         };
@@ -6489,6 +6569,7 @@ impl EngineService {
             base.project(),
             candidate.project(),
             graph.as_ref().map(|(_, graph)| graph),
+            restores,
         )?;
         let _activation_guard = graph
             .as_ref()
