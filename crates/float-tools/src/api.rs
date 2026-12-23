@@ -6117,14 +6117,14 @@ fn map_service_error(error: EngineServiceError) -> ToolError {
         EngineServiceError::OfflinePluginLatencyChanged(instance) => ToolError::new(
             ToolErrorCode::CompileFailed,
             format!(
-                "Offline plug-in {} changed its latency while rendering.",
+                "Offline plug-in {} did not settle on a latency during preparation or its output was withheld because the latency changed during rendering.",
                 instance.as_uuid()
             ),
         )
         .with_detail("instance_id", json!(instance))
         .with_detail("reason", "offline_plugin_latency_changed")
         .with_hint(
-            "Remove automation that changes this plug-in's latency, such as look-ahead or true-peak switches, or bypass it before retrying.",
+            "Set look-ahead or true peak directly on the plug-in and remove the corresponding automation, even a constant lane. If latency still changes, bypass the plug-in before retrying.",
         ),
         // A refusal the caller can act on, not a Service fault (ADR-0142, until #128).
         EngineServiceError::ClapPluginNotHosted { plugin_id } => ToolError::new(

@@ -6,6 +6,9 @@ impl From<crate::graph::GraphRenderFailure> for EngineServiceError {
             crate::graph::GraphRenderFailure::Processor(instance) => {
                 Self::OfflinePluginProcessingFailed(instance)
             }
+            crate::graph::GraphRenderFailure::LatencyChanged(instance) => {
+                Self::OfflinePluginLatencyChanged(instance)
+            }
             crate::graph::GraphRenderFailure::HostedChain { track, failure } => {
                 Self::OfflineHostedChainFailed { track, failure }
             }
@@ -2244,8 +2247,9 @@ const OFFLINE_SETTLE_QUIET: Duration = Duration::from_millis(1500);
 const OFFLINE_SETTLE_SAMPLE: Duration = Duration::from_millis(250);
 // Bound for a loader that never goes quiet (for example one streaming forever).
 const OFFLINE_SETTLE_CEILING: Duration = Duration::from_secs(120);
-// One replan follows a parameter-driven latency change. The margin covers a
-// plug-in that reports it in steps; one that never settles fails the render.
+// One rebuild normally adopts the settled latency. Allow two more if a child
+// publishes again during compilation. This bounds graph construction, not a
+// settling period: we neither wait for another report nor rewarm retained children.
 const MAX_OFFLINE_LATENCY_REPLANS: usize = 3;
 // Export and snapshot renderers issue exact 128-frame graph calls regardless of
 // the maximum block capacity negotiated with a sandboxed plug-in.
@@ -2703,10 +2707,6 @@ fn with_offline_graph_cancellable<T>(
     }
     let output = output?;
     check_clap(&entry.graph, false)?;
-    // The stage withheld its output from the change on: never report that as done.
-    if let Some(changed) = entry.graph.offline_latency_change(target_index) {
-        return Err(EngineServiceError::OfflinePluginLatencyChanged(changed));
-    }
     Ok(output)
 }
 
@@ -9708,9 +9708,7 @@ mod offline_graph_cache_tests {
         assert!(!output_path.exists(), "partial output must be removed");
     }
 
-    #[test]
-    fn offline_warmup_rebase_matches_render_with_large_sandbox_capacity() {
-        let compiler = GraphCompiler::new().with_max_block_frames(1024);
+    fn offline_alignment_fixture() -> (Project, PlaybackMedia, InstanceId) {
         let media_id = float_core::MediaId::from_uuid(uuid::Uuid::new_v4());
         let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
         let track = float_core::Track::from_parts(
@@ -9751,10 +9749,14 @@ mod offline_graph_cache_tests {
             float_core::TrackMixState::default(),
         );
         let empty = empty_project();
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
         let project = Project::new(
             empty.meta().clone(),
-            vec![track],
-            float_core::MixerState::default(),
+            vec![
+                track,
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
             vec![float_core::MediaAsset::new(
                 media_id,
                 None,
@@ -9774,6 +9776,13 @@ mod offline_graph_cache_tests {
             )
             .unwrap(),
         )]);
+        (project, media, instance)
+    }
+
+    #[test]
+    fn offline_warmup_rebase_matches_render_with_large_sandbox_capacity() {
+        let compiler = GraphCompiler::new().with_max_block_frames(1024);
+        let (project, media, _) = offline_alignment_fixture();
         let expected_graph = compiler.compile(&project, &media, 1).unwrap();
         let mut expected = vec![0.0; 8192 * 2];
         // The service renders 128-frame blocks even when the graph capacity is
@@ -9895,71 +9904,147 @@ mod offline_graph_cache_tests {
         );
     }
 
-    #[test]
-    fn offline_render_follows_a_latency_reported_after_the_graph_was_built() {
-        // A limiter's look-ahead switch changes its latency when the first block
-        // delivers the project's parameter values, after the graph was compiled.
-        let (project, graph, instance) = delayed_foreign_graph();
-        let chain = graph.native_plugin_editor(instance).unwrap().chain;
-        assert!(
-            chain.push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
-                sample_offset: 0,
-                parameter_id: 0,
-                value: 1.0,
-            })
-        );
-        let cache = Mutex::new(Some(OfflineGraphCache {
-            project: project.clone(),
-            media_signature: Vec::new(),
-            max_block_frames: GraphCompiler::new().max_block_frames(),
-            graph,
-            prepared: vec![Arc::clone(&chain)],
-        }));
-        let changed = Arc::clone(&chain);
-        let vendor = thread::spawn(move || {
-            thread::sleep(OFFLINE_WARMUP / 2);
-            changed.add_child_delay_for_test(534);
-        });
-        let render = render_project_snapshot(
-            &cache,
-            &GraphCompiler::new(),
-            &project,
-            &PlaybackMedia::new(),
-            2,
-            0,
-            8192,
-            None,
-        )
-        .unwrap();
-        vendor.join().unwrap();
-        assert!(render.samples.iter().any(|sample| sample.abs() > 0.01));
+    fn render_alignment_audio(graph: &mut CompiledGraph) -> Result<(), EngineServiceError> {
+        let mut audio = [0.0; 8192 * 2];
+        for (i, block) in audio
+            .chunks_exact_mut(OFFLINE_RENDER_BLOCK_FRAMES * 2)
+            .enumerate()
+        {
+            graph.render_offline_block_checked((i * OFFLINE_RENDER_BLOCK_FRAMES) as u64, block)?;
+        }
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+        Ok(())
+    }
+
+    struct LatencyFixture {
+        compiler: GraphCompiler,
+        project: Project,
+        media: PlaybackMedia,
+        cache: Mutex<Option<OfflineGraphCache>>,
+        instance: InstanceId,
+        chain: Arc<float_plugin_sandbox::SandboxGainChain>,
+    }
+
+    impl LatencyFixture {
+        fn new(compiler: GraphCompiler) -> Self {
+            let (project, media, instance) = offline_alignment_fixture();
+            let graph = compiler.compile(&project, &media, 1).unwrap();
+            let chain = graph.native_plugin_editor(instance).unwrap().chain;
+            assert!(
+                chain.has_child_process(),
+                "set FLOAT_PLUGIN_HOST to the built test host"
+            );
+            let cache = Mutex::new(Some(OfflineGraphCache {
+                project: project.clone(),
+                media_signature: playback_media_signature(&media),
+                max_block_frames: compiler.max_block_frames(),
+                graph,
+                prepared: vec![Arc::clone(&chain)],
+            }));
+            Self {
+                compiler,
+                project,
+                media,
+                cache,
+                instance,
+                chain,
+            }
+        }
+
+        fn render(
+            &self,
+            render: impl FnOnce(&mut CompiledGraph) -> Result<(), EngineServiceError>,
+        ) -> Result<(), EngineServiceError> {
+            with_offline_graph(
+                &self.cache,
+                &self.compiler,
+                &self.project,
+                &self.media,
+                2,
+                |graph| {
+                    assert!(Arc::ptr_eq(
+                        &self.chain,
+                        &graph.native_plugin_editor(self.instance).unwrap().chain
+                    ));
+                    render(graph)
+                },
+            )
+        }
     }
 
     #[test]
-    fn offline_render_reports_a_latency_changed_while_rendering() {
-        let (project, graph, instance) = delayed_foreign_graph();
-        let cache = Mutex::new(Some(OfflineGraphCache {
-            project: project.clone(),
-            media_signature: Vec::new(),
-            max_block_frames: GraphCompiler::new().max_block_frames(),
-            graph,
-            prepared: Vec::new(),
-        }));
-        let result = with_offline_graph(
-            &cache,
-            &GraphCompiler::new(),
-            &project,
-            &PlaybackMedia::new(),
-            2,
-            |graph| {
-                assert!(graph.add_sandbox_child_delay_for_test(instance, 534));
-                Ok(())
-            },
+    fn offline_render_follows_a_latency_reported_after_the_graph_was_built() {
+        for compiler in [
+            GraphCompiler::new(),
+            GraphCompiler::new().with_semantic_music_making_profile(),
+        ] {
+            let fixture = LatencyFixture::new(compiler);
+            let changed = Arc::clone(&fixture.chain);
+            let vendor = thread::spawn(move || {
+                // Synchronize with the first warmup submission, not test startup.
+                let deadline = Instant::now() + OFFLINE_WARMUP;
+                while changed.input_submission_sequence_for_test() == 0 {
+                    assert!(Instant::now() < deadline, "child did not receive warmup");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                changed.add_child_delay_for_test(534);
+            });
+            let result = fixture.render(render_alignment_audio);
+            vendor.join().unwrap();
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn offline_latency_change_is_reported_even_if_it_reverts_before_finish() {
+        let f = LatencyFixture::new(GraphCompiler::new().with_semantic_music_making_profile());
+        let result = f.render(|graph| {
+            let mut block = [0.0; 256];
+            graph.render_offline_block_checked(0, &mut block)?;
+            f.chain.add_child_delay_for_test(534);
+            let isolated = graph.render_offline_block_checked(128, &mut block);
+            f.chain.add_child_delay_for_test(0u32.wrapping_sub(534));
+            isolated?;
+            graph.render_offline_block_checked(256, &mut block)?;
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(EngineServiceError::OfflinePluginLatencyChanged(id)) if id == f.instance)
         );
-        assert!(matches!(
-            result,
-            Err(EngineServiceError::OfflinePluginLatencyChanged(changed)) if changed == instance
-        ));
+    }
+
+    #[test]
+    fn offline_latency_change_fails_on_both_attempts_with_the_same_child() {
+        let f = LatencyFixture::new(GraphCompiler::new().with_semantic_music_making_profile());
+        let initial = f.chain.dynamic_latency_samples();
+        for attempt in 1..=2 {
+            let result = f.render(|graph| {
+                // The lane starts at A even if the preceding attempt left the child at B.
+                f.chain.add_child_delay_for_test(
+                    initial.wrapping_sub(f.chain.dynamic_latency_samples()),
+                );
+                let mut block = [0.0; 256];
+                graph.render_offline_block_checked(0, &mut block)?;
+                f.chain.add_child_delay_for_test(534);
+                graph.render_offline_block_checked(128, &mut block)?;
+                Ok(())
+            });
+            assert!(
+                matches!(result, Err(EngineServiceError::OfflinePluginLatencyChanged(id)) if id == f.instance),
+                "attempt {attempt}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_latency_change_after_the_last_block_does_not_discard_valid_audio() {
+        let f = LatencyFixture::new(GraphCompiler::new().with_semantic_music_making_profile());
+        f.render(|graph| {
+            render_alignment_audio(graph)?;
+            f.chain.add_child_delay_for_test(534);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
