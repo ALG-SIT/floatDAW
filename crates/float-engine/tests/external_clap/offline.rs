@@ -43,6 +43,51 @@ fn range(rig: &Rig, s: &mut EngineService, start: u64) -> Result<Vec<f32>, Strin
         .collect())
 }
 #[test]
+fn clap_stems_match_solo_exports_and_reap_private_children() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let live = *rig.pids("test.gain").last().unwrap();
+    s.set_export_manifest_dir(rig.dir.path().join("manifests"));
+    assert!(s.transport().set_loop(true, 0, 4097));
+    let (tx, rx) = mpsc::channel();
+    s.export_audio(
+        ExportConfig {
+            is_stem: true,
+            ..config(&rig)
+        },
+        Box::new(move |p| {
+            if p.done {
+                tx.send(p).unwrap();
+            }
+        }),
+    )
+    .unwrap();
+    let done = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(done.error, None);
+    private_exited(&rig, "test.gain", live);
+    let files = done.artifact.unwrap().files;
+    assert_eq!(files.len(), 2);
+    for id in [DRY, WET] {
+        let track = TrackId::from_uuid(uid(id));
+        let file = files.iter().find(|f| f.track_id == Some(track)).unwrap();
+        let solo = |enabled| {
+            Command::SetTrackParam(float_core::SetTrackParam {
+                track,
+                value: float_core::TrackParam::Solo(enabled),
+            })
+        };
+        apply(&mut s, vec![solo(true)]);
+        let mix = export(&rig, &mut s).unwrap();
+        assert!(peak(&mix) > 0.);
+        assert!(
+            std::fs::read(&file.path).unwrap() == std::fs::read(config(&rig).output_path).unwrap()
+        );
+        std::fs::remove_file(config(&rig).output_path).unwrap();
+        apply(&mut s, vec![solo(false)]);
+    }
+}
+
+#[test]
 fn committed_state_without_live_save() {
     for case in ["stateless", "save-rejected", "lane", "savehang"] {
         let rig = Rig::new();

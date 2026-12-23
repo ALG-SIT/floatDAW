@@ -4240,6 +4240,7 @@ impl GraphCompiler {
                 pitch_bend_range: track.pitch_bend_range(),
                 pending_pitch_bend_range: AtomicBool::new(true),
                 live_pitch_bend_channels: AtomicU16::new(0),
+                skip_stem_source: false,
                 group_bus: solo_plan.group_bus_of(track.id()),
                 clips,
                 midi_notes,
@@ -4506,6 +4507,8 @@ impl GraphCompiler {
             generation,
             parameter_revision: AtomicU64::new(0),
             static_rebuild_required_events: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            stem_sources_selected: false,
             last_rendered_timeline_sample: AtomicI64::new(i64::MIN),
             transport_map: crate::transport_map::TransportMap::new(),
             tracks,
@@ -5392,6 +5395,8 @@ pub struct CompiledGraph {
     generation: u64,
     parameter_revision: AtomicU64,
     static_rebuild_required_events: AtomicU64,
+    #[cfg(debug_assertions)]
+    stem_sources_selected: bool,
     last_rendered_timeline_sample: AtomicI64,
     transport_map: crate::transport_map::TransportMap,
     tracks: Vec<CompiledTrack>,
@@ -8717,6 +8722,50 @@ impl CompiledGraph {
         first_failure
     }
 
+    /// Select once on a private, prepared graph before its first render. Skipped
+    /// sources never write their initially silent post-fader planes; reusing a
+    /// rendered graph would feed stale samples into the sends and group buses.
+    pub(crate) fn select_stem_sources(&mut self, target: Option<usize>) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(!self.stem_sources_selected, "select stem sources only once");
+            debug_assert_eq!(
+                self.last_rendered_timeline_sample.load(Ordering::Acquire),
+                i64::MIN,
+                "select stem sources before rendering"
+            );
+            self.stem_sources_selected = true;
+        }
+        // Pre-fader taps and plugin ports can read upstream of the solo gate.
+        // Ordinary post-fader and implicit group sends use the same gates as
+        // track_reaches_master_target. Keep the full PDC plan and summing order.
+        let mut keep = vec![false; self.tracks.len()];
+        for send in &self.sends {
+            if send.pre_fader {
+                keep[send.source] = true;
+                keep[send.destination] = true;
+            }
+        }
+        for route in &self.port_routes {
+            keep[route.source_track] = true;
+            keep[route.destination_track] = true;
+        }
+        for (index, keep) in keep.into_iter().enumerate() {
+            if !keep
+                && matches!(self.tracks[index].kind, TrackKind::Audio | TrackKind::Midi)
+                && Some(index) != target
+                && !self.track_reaches_master_target(index, target, self.tracks.len())
+            {
+                self.tracks[index].skip_stem_source = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stem_source_skipped(&self, index: usize) -> bool {
+        self.tracks[index].skip_stem_source
+    }
+
     // Share output reachability between offline preparation and checked failures.
     // Follow compiled routes without allocation; the track count bounds cycles.
     fn track_reaches_master_target(
@@ -9012,6 +9061,9 @@ impl CompiledGraph {
             }
         }
         for track in &self.tracks {
+            if track.skip_stem_source {
+                continue;
+            }
             if let Some(chain) = &track.hosted_chain
                 && !chain.begin_block(frames)
             {
@@ -9094,7 +9146,9 @@ impl CompiledGraph {
             let tempo = self.tempo_at_sample(timeline_sample);
             let render_frame = render_frame_base + frame_offset as u64;
             for (track_index, track) in self.tracks.iter().enumerate() {
-                if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
+                if !track.skip_stem_source
+                    && matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
+                {
                     if track.hosted_chain.is_some() {
                         let (left, right) = track.render_hosted_input_sample(
                             timeline_sample,
@@ -9186,7 +9240,8 @@ impl CompiledGraph {
             }
         }
         for (track_index, track) in self.tracks.iter().enumerate() {
-            if matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
+            if !track.skip_stem_source
+                && matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
                 && track.hosted_chain.is_some()
             {
                 let failure = self
@@ -9200,11 +9255,14 @@ impl CompiledGraph {
             }
         }
 
-        // Every source is rendered once. Tracks complete in routing order so a bus
+        // Each selected source is rendered once. Tracks complete in routing order so a bus
         // or a plug-in output can feed later tracks without re-running any
         // stateful processor.
         for &track_index in &self.graph_ir.serial_order {
             let track = &self.tracks[track_index];
+            if track.skip_stem_source {
+                continue;
+            }
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
@@ -11196,6 +11254,7 @@ struct CompiledTrack {
     pitch_bend_range: u8,
     pending_pitch_bend_range: AtomicBool,
     live_pitch_bend_channels: AtomicU16,
+    skip_stem_source: bool,
     group_bus: Option<TrackId>,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,

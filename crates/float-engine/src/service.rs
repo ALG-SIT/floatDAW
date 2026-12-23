@@ -1292,6 +1292,9 @@ fn render_export_graph(
             if !blocked.is_empty() {
                 return Err(EngineServiceError::ExportPluginsUnavailable(blocked));
             }
+            if config.is_stem {
+                graph.select_stem_sources(master_sum_target);
+            }
             let mut render_warnings = classify_export_warnings(graph.warnings());
             let audit_before = graph.render_audit();
             // PDC aligns parallel paths but does not remove endpoint delay. The
@@ -9634,18 +9637,19 @@ mod offline_graph_cache_tests {
         let mut service =
             EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
         assert!(service.runtime.transport().set_loop(true, 0, 512));
+        let config = |is_stem| ExportConfig {
+            output_path: dir.path().join("export.wav"),
+            target_hz: 48_000,
+            bits_per_sample: 24,
+            range_kind: "loop".into(),
+            is_stem,
+            tail_seconds: 0.0,
+        };
         let cancelled = Arc::clone(&service.export_cancel);
         let (sender, receiver) = mpsc::channel();
         service
             .export_audio(
-                ExportConfig {
-                    output_path: dir.path().join("export.wav"),
-                    target_hz: 48_000,
-                    bits_per_sample: 24,
-                    range_kind: "loop".into(),
-                    is_stem: true,
-                    tail_seconds: 0.0,
-                },
+                config(true),
                 Box::new(move |progress| {
                     // Cancel at the first completed item regardless of scheduling order.
                     if progress.current_track.is_some() {
@@ -9668,8 +9672,34 @@ mod offline_graph_cache_tests {
             }
         }
         assert!(first_completed);
-        assert_eq!(std::fs::read(first_output).unwrap(), b"existing first stem");
+        assert_eq!(
+            std::fs::read(&first_output).unwrap(),
+            b"existing first stem"
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // The terminal notification must leave the session immediately reusable.
+        service.render_current(0, 512).unwrap();
+        for is_stem in [true, false] {
+            let (sender, receiver) = mpsc::channel();
+            service
+                .export_audio(
+                    config(is_stem),
+                    Box::new(move |progress| {
+                        if progress.done {
+                            sender.send(progress).unwrap();
+                        }
+                    }),
+                )
+                .unwrap();
+            let done = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(done.error, None);
+            assert_eq!(
+                done.artifact.unwrap().files.len(),
+                if is_stem { 2 } else { 1 }
+            );
+        }
+        assert!(std::fs::read(first_output).unwrap().starts_with(b"RIFF"));
         service.shutdown().unwrap();
     }
 
