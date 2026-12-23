@@ -40,6 +40,8 @@ mod paused;
 mod prime;
 #[path = "music_vst3_bypass/receipt.rs"]
 mod receipt;
+#[path = "music_vst3_bypass/reset.rs"]
+mod reset;
 #[path = "music_vst3_bypass/topology.rs"]
 mod topology;
 #[path = "music_vst3_bypass/transport_change.rs"]
