@@ -2,6 +2,23 @@
 mod support;
 use support::{CASES, physical};
 
+/// Runs an independent check for every case on up to four threads. The next free
+/// thread takes the next case, because rendering cost differs widely by model.
+fn for_each_case(check: fn(&physical::Case)) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(case) =
+                    CASES.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    check(case);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn adding_a_voice_does_not_rescale_a_ringing_string() {
     use float_dsp::physical::PhysicalInstrument;
@@ -42,9 +59,7 @@ fn adding_a_voice_does_not_rescale_a_ringing_string() {
 
 #[test]
 fn tuning() {
-    for case in CASES {
-        physical::tuning(case);
-    }
+    for_each_case(physical::tuning);
 }
 /// Bar modes that are gone before the battery's 0.2-0.8 s tuning window:
 /// `(model, note, ratio to the fundamental)`, checked on the first 0.15 s by
@@ -103,9 +118,7 @@ fn lifecycle() {
 }
 #[test]
 fn timbre() {
-    for case in CASES {
-        physical::timbre(case);
-    }
+    for_each_case(physical::timbre);
 }
 #[test]
 fn levels() {
