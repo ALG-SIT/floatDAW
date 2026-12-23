@@ -12923,6 +12923,7 @@ impl SandboxTransport {
             return None;
         }
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let mut was_ready = false;
         let acquired = match self.input_owner_load(block) {
             owner if owner == protocol_v2::SlotOwner::Reading as u32 && current_owned => false,
             owner
@@ -12948,6 +12949,7 @@ impl SandboxTransport {
                 ) {
                     return None;
                 }
+                was_ready = true;
                 true
             }
             _ => return None,
@@ -13038,7 +13040,13 @@ impl SandboxTransport {
             Some((note_count, param_count, release_all))
         })();
         if acquired {
-            self.end_input_read(sequence);
+            // The host may have published a newer block here since `sequence` was
+            // retired. Emptying the slot would drop that block unrendered.
+            if was_ready && self.input_generation(block).load(Ordering::SeqCst) != sequence {
+                self.input_owner_store(block, protocol_v2::SlotOwner::Ready);
+            } else {
+                self.end_input_read(sequence);
+            }
         }
         result
     }
@@ -15538,6 +15546,34 @@ mod editor_event_tests {
             protocol_v2::SlotOwner::Writing,
             protocol_v2::SlotOwner::Ready
         ));
+    }
+
+    /// While a child recovers the events of a retired input, the host may already
+    /// have published a newer block into the same slot. That block is not the one
+    /// asked for, and it must stay available: nobody would ever render it again.
+    #[test]
+    fn recovering_a_retired_input_keeps_the_newer_block_in_its_slot() {
+        const FRAMES: usize = 64;
+        let transport = SandboxTransport::create(0).unwrap();
+        let old = 1;
+        let newer = old + SANDBOX_RING_BLOCKS as u64;
+        make_input_ready(&transport, newer, FRAMES);
+        transport.input_sequence().store(newer, Ordering::Release);
+        transport
+            .retired_input_sequence()
+            .store(newer - 1, Ordering::Release);
+        let mut notes = [SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0; 3],
+        }; MAX_BLOCK_PARAM_EVENTS];
+        let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+        assert!(
+            transport
+                .read_input_events_allow_retired(old, &mut notes, &mut params, true, false)
+                .is_none()
+        );
+        assert_eq!(transport.next_pending_input_sequence(newer - 1), newer);
+        assert!(transport.begin_output_block(newer));
     }
 
     fn transport_fixture(sequence: u32) -> SandboxTransportInfo {
