@@ -190,8 +190,38 @@ impl RetirePlan {
     }
 }
 
+/// Owns the basedrop Collector so that dropping the runtime reclaims its graphs.
+///
+/// A dropped `Collector` leaks everything still queued. For a graph with foreign
+/// plug-ins that leaves every sandbox child running until this process exits.
+struct GraphCollector(Option<Collector>);
+
+impl Drop for GraphCollector {
+    fn drop(&mut self) {
+        // `None` after an ordered shutdown.
+        let Some(mut collector) = self.0.take() else {
+            return;
+        };
+        collector.collect();
+        if collector.alloc_count() == 0 {
+            let _ = collector.try_cleanup();
+            return;
+        }
+        // The callback still renders a graph and must never destroy it itself, so
+        // wait for it to detach on a thread of our own.
+        let _ = std::thread::Builder::new()
+            .name("float-graph-reaper".to_owned())
+            .spawn(move || {
+                while collector.alloc_count() != 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    collector.collect();
+                }
+                let _ = collector.try_cleanup();
+            });
+    }
+}
+
 struct GraphRuntime {
-    collector: Option<Collector>,
     handle: Option<Handle>,
     current: Arc<SharedCell<CompiledGraph>>,
     retire_plans: Vec<RetirePlan>,
@@ -206,6 +236,9 @@ struct GraphRuntime {
     /// Set by any in-place processor write after `retained` was displaced. Once set,
     /// the retained program no longer describes its processors until replaced.
     retained_program_invalidated: AtomicBool,
+    /// Declared last: fields drop in order, and every graph above must already be
+    /// queued when the Collector runs for the last time.
+    collector: GraphCollector,
 }
 
 pub(crate) struct RtMetricsProbe {
@@ -351,7 +384,6 @@ impl GraphRuntime {
         let handle = collector.handle();
         let initial = Shared::new(&handle, initial);
         Self {
-            collector: Some(collector),
             handle: Some(handle),
             current: Arc::new(SharedCell::new(initial)),
             retire_plans: Vec::new(),
@@ -360,6 +392,7 @@ impl GraphRuntime {
             plugin_parameters_cache: std::sync::Mutex::new(None),
             retained: None,
             retained_program_invalidated: AtomicBool::new(false),
+            collector: GraphCollector(Some(collector)),
         }
     }
 
@@ -438,6 +471,7 @@ impl GraphRuntime {
 
     fn collect(&mut self) {
         self.collector
+            .0
             .as_mut()
             .expect("runtime collector must exist")
             .collect();
@@ -544,7 +578,7 @@ impl GraphRuntime {
         drop(final_graph);
         retire_plans.push(final_plan);
 
-        let collector_ref = collector.as_mut().expect("runtime collector must exist");
+        let collector_ref = collector.0.as_mut().expect("runtime collector must exist");
         while !retire_plans.is_empty() {
             collector_ref.collect();
             let mut index = 0;
@@ -559,7 +593,7 @@ impl GraphRuntime {
             std::thread::yield_now();
         }
         drop(handle.take());
-        let mut collector = collector.take().expect("runtime collector must exist");
+        let mut collector = collector.0.take().expect("runtime collector must exist");
         collector.collect();
         if collector.alloc_count() != 0 || collector.try_cleanup().is_err() {
             return Err(RuntimeShutdownError::CollectorNotEmpty);

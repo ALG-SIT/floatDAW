@@ -152,26 +152,6 @@ fn mark(rig: &Rig, names: &[&str]) {
         std::fs::write(rig.dir.path().join(name), []).unwrap();
     }
 }
-fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    }
-    #[cfg(windows)]
-    {
-        let out = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
-    }
-}
 fn private_exited(rig: &Rig, id: &str, live: u32) {
     let pids = rig.pids(id);
     eprintln!("{id} {pids:?}");

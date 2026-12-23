@@ -1875,6 +1875,54 @@ fn external_history_live_first_key_get_value_crash_retries_once() {
     assert_eq!(read(&s), -9.);
     assert_eq!(rig.pids("test.gain").len(), 3);
 }
+fn alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+}
+
+/// Dropping an engine without `shutdown` must not leave its plug-in children behind.
+#[test]
+fn external_children_exit_when_the_engine_is_dropped() {
+    for rt_outlives_service in [false, true] {
+        let rig = Rig::new();
+        let mut s = rig.service(audio(signal()), 128);
+        apply(&mut s, vec![wet("clap:test.gain")]);
+        let mut rt = start(&mut s);
+        for _ in 0..6 {
+            process(&mut rt, 128);
+        }
+        // Leaves a displaced graph the callback has not moved on from yet.
+        apply(&mut s, vec![toggle(false)]);
+        let pids = rig.pids("test.gain");
+        assert!(pids.iter().any(|pid| alive(*pid)));
+        if rt_outlives_service {
+            drop(s);
+            process(&mut rt, 128);
+            drop(rt);
+        } else {
+            drop(rt);
+            drop(s);
+        }
+        wait_for(|| !pids.iter().any(|pid| alive(*pid)));
+    }
+}
+
 #[test]
 fn external_history_live_first_key_timeout_replaces_only_once() {
     let rig = Rig::new();
@@ -1884,26 +1932,6 @@ fn external_history_live_first_key_timeout_replaces_only_once() {
     let record = std::fs::read_to_string(rig.dir.path().join(format!("{first}.shm"))).unwrap();
     eprintln!("timeout plus retry {:?}", now.elapsed());
     assert_eq!(read(&s), -9.);
-    fn alive(pid: u32) -> bool {
-        #[cfg(unix)]
-        {
-            std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        }
-        #[cfg(windows)]
-        {
-            let out = std::process::Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-            String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
-        }
-    }
     wait_for(|| !alive(first) && !std::path::Path::new(&record).exists());
     assert_eq!(rig.pids("test.busy").len(), 2);
     // Graph state lease is only acquired for published DSP. Exercise its
