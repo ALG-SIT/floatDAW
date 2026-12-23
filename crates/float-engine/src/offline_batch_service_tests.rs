@@ -470,20 +470,52 @@ fn with_insert(track: &float_core::Track, plugin: &str, latency: u32) -> float_c
     )
 }
 
+fn with_other_bus(
+    base: &Project,
+    mut tracks: Vec<float_core::Track>,
+    mut sends: Vec<float_core::SendRoute>,
+) -> Project {
+    let other = TrackId::from_uuid(id(410));
+    tracks.insert(
+        4,
+        float_core::Track::from_parts(
+            other,
+            float_core::TrackKind::Bus,
+            "Other",
+            vec![],
+            vec![],
+            vec![],
+            Default::default(),
+        ),
+    );
+    // Only the first source also feeds Other.
+    let mut send = sends[0].clone();
+    send.destination = other;
+    sends.push(send);
+    Project::new(
+        base.meta().clone(),
+        tracks,
+        float_core::MixerState::with_sends(Some(base.tracks()[4].id()), sends),
+        vec![base.media_asset(MediaId::from_uuid(id(2))).unwrap().clone()],
+    )
+    .unwrap()
+}
+
 #[test]
-fn stem_skips_independent_child_but_retains_latency_and_warnings() {
+fn stem_skips_unreachable_post_send_child_but_retains_latency_and_warnings() {
     let (base, media) = fixture(3, 4097);
     let mut tracks = base.tracks().to_vec();
     tracks[1] = with_insert(&tracks[1], "dev.floatdaw.sandbox-gain-test", 2048);
     tracks[2] = with_insert(&tracks[2], "dev.floatdaw.sandbox-gain", 0);
-    let project = Project::new(
-        base.meta().clone(),
-        tracks,
-        float_core::MixerState::new(Some(base.tracks()[4].id())),
-        vec![base.media_asset(MediaId::from_uuid(id(2))).unwrap().clone()],
-    )
-    .unwrap();
-    let (solo, target) = stem_render_project(&project, &project.tracks()[0]);
+    let project = with_other_bus(&base, tracks, base.mixer().sends()[..2].to_vec());
+    // Source, unrelated bus, shared return.
+    for (index, skip) in [(0, true), (4, true), (3, false)] {
+        compare_post_send_stem(&project, &media, index, skip);
+    }
+}
+
+fn compare_post_send_stem(project: &Project, media: &PlaybackMedia, index: usize, skip: bool) {
+    let (solo, target) = stem_render_project(project, &project.tracks()[index]);
     let directory = tempfile::tempdir().unwrap();
     let render = |is_stem: bool| {
         let path = directory.path().join(format!("{is_stem}.wav"));
@@ -500,7 +532,7 @@ fn stem_skips_independent_child_but_retains_latency_and_warnings() {
             &cache,
             &GraphCompiler::new(),
             &solo,
-            &media,
+            media,
             1,
             export_render_request(1024, 4097, 96000).unwrap(),
             &config,
@@ -523,11 +555,16 @@ fn stem_skips_independent_child_but_retains_latency_and_warnings() {
             .unwrap();
         (calls, result, std::fs::read(path).unwrap())
     };
-    // A mix of the same soloed project is the full-render reference.
+    // Same solo or bus target, without pruning.
     let (before, reference, wav) = render(false);
     let (after, stem, actual) = render(true);
     assert!(before > 0, "reference must submit real sandbox blocks");
-    assert_eq!(after, 0);
+    // The active child also receives a variable number of readiness probes.
+    if skip {
+        assert_eq!(after, 0, "stem {index}");
+    } else {
+        assert!(after > 0);
+    }
     assert!(reference.rendered_frames >= 4097 + 96000 + 2048);
     assert_eq!(reference.rendered_frames, stem.rendered_frames);
     assert_eq!(reference.written_frames, stem.written_frames);
@@ -541,8 +578,25 @@ fn stem_skips_independent_child_but_retains_latency_and_warnings() {
     assert_eq!(reference.readiness_notes, stem.readiness_notes);
     assert!(
         wav == actual,
-        "resampled stem changed relative to the solo mix"
+        "resampled stem changed relative to the full render"
     );
+}
+
+#[test]
+fn stem_retains_pre_fader_source_even_for_an_unrelated_bus() {
+    let (base, media) = fixture(3, 512);
+    let mut sends = base.mixer().sends().to_vec();
+    sends[1].pre_fader = true;
+    let project = with_other_bus(&base, base.tracks().to_vec(), sends);
+    let other = project.tracks()[4].id();
+    let mut graph = GraphCompiler::new()
+        .with_offline_rendering()
+        .compile(&project, &media, 1)
+        .unwrap();
+    graph.select_stem_sources(Some(graph.output_index_for_track(other).unwrap()));
+    assert!(!graph.stem_source_skipped(0));
+    assert!(!graph.stem_source_skipped(1));
+    assert!(graph.stem_source_skipped(2));
 }
 
 #[test]
@@ -575,7 +629,7 @@ fn stem_routed_sources_preserve_pcm_through_master() {
             "return" => sends[0].pre_fader = true,
             _ => sends.clear(),
         }
-        tracks[0].set_mute(true);
+        tracks[0].set_mute(mode != "group");
         tracks[0].set_solo(true);
         tracks[2].set_solo(true);
         let mixer = float_core::MixerState::with_sends(Some(tracks[4].id()), sends);
@@ -595,7 +649,10 @@ fn stem_routed_sources_preserve_pcm_through_master() {
                 }])
                 .unwrap();
         }
-        for index in [0, 1, 3] {
+        for index in [0, 1, 2, 3] {
+            if index == 2 && !matches!(mode, "sidechain" | "return") {
+                continue;
+            }
             if index == 0 && mode != "direct" {
                 continue;
             }
@@ -613,6 +670,20 @@ fn stem_routed_sources_preserve_pcm_through_master() {
                 graph.set_offline_source_end(4097);
                 if select {
                     graph.select_stem_sources(target);
+                    // Retain the pre-fader source and both plugin bus endpoints.
+                    if index == 2 {
+                        assert!(!graph.stem_source_skipped(0), "{mode} source");
+                        assert_eq!(
+                            graph.stem_source_skipped(1),
+                            mode == "return",
+                            "{mode} destination"
+                        );
+                    }
+                    if mode == "group" {
+                        // A sibling is silent for a member stem, not for the bus stem.
+                        assert_eq!(graph.stem_source_skipped(0), index == 1);
+                        assert!(!graph.stem_source_skipped(1));
+                    }
                 }
                 let mut pcm = vec![0f32; 2 * 8193];
                 graph.start_processing();
@@ -632,4 +703,30 @@ fn stem_routed_sources_preserve_pcm_through_master() {
             assert!(render(false) == render(true), "{mode} {index}");
         }
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "only once")]
+fn stem_selection_rejects_second_selection_even_without_skips() {
+    let (project, media) = fixture(2, 512);
+    let mut graph = GraphCompiler::new()
+        .with_offline_rendering()
+        .compile(&project, &media, 1)
+        .unwrap();
+    graph.select_stem_sources(None);
+    graph.select_stem_sources(None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "before rendering")]
+fn stem_selection_rejects_used_graph() {
+    let (project, media) = fixture(2, 512);
+    let mut graph = GraphCompiler::new()
+        .with_offline_rendering()
+        .compile(&project, &media, 1)
+        .unwrap();
+    graph.render_offline_block(0, &mut [0.; 256]);
+    graph.select_stem_sources(None);
 }

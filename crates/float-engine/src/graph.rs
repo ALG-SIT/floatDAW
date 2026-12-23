@@ -4507,6 +4507,8 @@ impl GraphCompiler {
             generation,
             parameter_revision: AtomicU64::new(0),
             static_rebuild_required_events: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            stem_sources_selected: false,
             last_rendered_timeline_sample: AtomicI64::new(i64::MIN),
             transport_map: crate::transport_map::TransportMap::new(),
             tracks,
@@ -5393,6 +5395,8 @@ pub struct CompiledGraph {
     generation: u64,
     parameter_revision: AtomicU64,
     static_rebuild_required_events: AtomicU64,
+    #[cfg(debug_assertions)]
+    stem_sources_selected: bool,
     last_rendered_timeline_sample: AtomicI64,
     transport_map: crate::transport_map::TransportMap,
     tracks: Vec<CompiledTrack>,
@@ -8718,32 +8722,48 @@ impl CompiledGraph {
         first_failure
     }
 
-    /// Called once on the private, fully prepared stem graph. Keep all routing
-    /// participants (including group members, pre-fader taps and sidechains),
-    /// even when a downstream gate appears closed. Only an isolated source can
-    /// be skipped. Its silent scratch slots still participate in the original
-    /// sum, and its latency still contributes to the full graph's PDC plan.
+    /// Select once on a private, prepared graph before its first render. Skipped
+    /// sources never write their initially silent post-fader planes; reusing a
+    /// rendered graph would feed stale samples into the sends and group buses.
     pub(crate) fn select_stem_sources(&mut self, target: Option<usize>) {
-        let mut routed = vec![false; self.tracks.len()];
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(!self.stem_sources_selected, "select stem sources only once");
+            debug_assert_eq!(
+                self.last_rendered_timeline_sample.load(Ordering::Acquire),
+                i64::MIN,
+                "select stem sources before rendering"
+            );
+            self.stem_sources_selected = true;
+        }
+        // Pre-fader taps and plugin ports can read upstream of the solo gate.
+        // Ordinary post-fader and implicit group sends use the same gates as
+        // track_reaches_master_target. Keep the full PDC plan and summing order.
+        let mut keep = vec![false; self.tracks.len()];
         for send in &self.sends {
-            routed[send.source] = true;
-            routed[send.destination] = true;
+            if send.pre_fader {
+                keep[send.source] = true;
+                keep[send.destination] = true;
+            }
         }
         for route in &self.port_routes {
-            routed[route.source_track] = true;
-            routed[route.destination_track] = true;
+            keep[route.source_track] = true;
+            keep[route.destination_track] = true;
         }
-        for (index, routed) in routed.into_iter().enumerate() {
-            let track = &self.tracks[index];
-            if !routed
-                && matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
-                && track.group_bus.is_none()
+        for (index, keep) in keep.into_iter().enumerate() {
+            if !keep
+                && matches!(self.tracks[index].kind, TrackKind::Audio | TrackKind::Midi)
                 && Some(index) != target
                 && !self.track_reaches_master_target(index, target, self.tracks.len())
             {
                 self.tracks[index].skip_stem_source = true;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stem_source_skipped(&self, index: usize) -> bool {
+        self.tracks[index].skip_stem_source
     }
 
     // Share output reachability between offline preparation and checked failures.
