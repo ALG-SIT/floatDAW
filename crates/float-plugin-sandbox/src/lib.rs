@@ -2841,7 +2841,39 @@ impl SandboxGainChain {
 
     /// Polls the bounded frozen barrier and distinguishes an invalid receipt from pending work.
     pub fn poll_activation_quiesce_status(&self) -> SandboxActivationQuiesceStatus {
+        let status = self.poll_activation_quiesce_status_with_output(false);
+        if status == SandboxActivationQuiesceStatus::Ready {
+            self.discard_quiesced_output();
+        }
+        status
+    }
+
+    /// Polls like [`Self::poll_activation_quiesce_status`] but leaves a valid final
+    /// output in place. Other children may still refuse the activation. The old
+    /// graph then keeps playing and owes that output, and a retry must find it.
+    /// Call [`Self::discard_quiesced_output`] once every child is ready.
+    pub fn poll_activation_quiesce_deferring_discard(&self) -> SandboxActivationQuiesceStatus {
         self.poll_activation_quiesce_status_with_output(false)
+    }
+
+    /// Releases the validated final output that a replacement stream must not play.
+    /// Does nothing before the barrier is ready or when no output is left.
+    pub fn discard_quiesced_output(&self) {
+        if !self.quiesce_complete.load(Ordering::Acquire) {
+            return;
+        }
+        let watermark = self.quiesce_watermark.load(Ordering::Acquire);
+        if !self.transport.begin_output_read_for_quiesce(watermark) {
+            return;
+        }
+        // The activation can still be cancelled. Keep the proof for the next one.
+        if let Ok(header) = self
+            .transport
+            .read_output_header(watermark as usize % SANDBOX_RING_BLOCKS)
+        {
+            self.activation_receipt_certificate.store(&header);
+        }
+        self.transport.end_output_read(watermark);
     }
 
     /// Checks the same barrier but retains its final validated READY output for
@@ -2853,7 +2885,7 @@ impl SandboxGainChain {
 
     fn poll_activation_quiesce_status_with_output(
         &self,
-        preserve_output: bool,
+        retains_stream: bool,
     ) -> SandboxActivationQuiesceStatus {
         if self.quiesce_recreate_required.load(Ordering::Acquire) {
             return SandboxActivationQuiesceStatus::RecreateRequired;
@@ -2941,8 +2973,33 @@ impl SandboxGainChain {
             // Wait for reset completion and certain manual controls. Once set,
             // quiesce_complete also serves later candidates on this closed gate,
             // even without retention. It grants no capture token or output receipt.
-            if self.clap_child
-                && preserve_output
+            //
+            // VST3 and AU workers drop that packet too. They must also have
+            // accepted its epoch, which a child that never resets does not do.
+            // Their replacement stream discards the prior receipt anyway, so
+            // retention is not required.
+            let packet_retired_by_reset = if self.clap_child {
+                retains_stream
+            } else {
+                self.transport.pending_epoch_reset().is_none()
+                    && self
+                        .transport
+                        .atomic_u32(EPOCH_ACCEPTED_VALID)
+                        .load(Ordering::Acquire)
+                        != 0
+                    && self
+                        .transport
+                        .atomic_u64(EPOCH_ACCEPTED_TARGET)
+                        .load(Ordering::Acquire)
+                        == self
+                            .transport
+                            .atomic_u64(
+                                INPUT_TRANSPORT_EPOCH_BASE
+                                    + watermark as usize % SANDBOX_RING_BLOCKS * 8,
+                            )
+                            .load(Ordering::Acquire)
+            };
+            if packet_retired_by_reset
                 && self
                     .transport
                     .retired_input_sequence()
@@ -3058,10 +3115,10 @@ impl SandboxGainChain {
                     && h.input_render_start == input_render
                     && h.delivery_render_start == input_delivery
             });
-        if valid && preserve_output {
+        if valid {
             // The frozen publisher and completed child cannot rewrite this slot.
-            // Return Read ownership to Ready, not Empty: the resumed stream still
-            // owes this exact previous-block receipt to its retained FIFO.
+            // Return Read ownership to Ready, not Empty: a retained stream, or the
+            // old graph after a refusal, still owes this exact receipt to its FIFO.
             self.transport
                 .output_owner_store(block, protocol_v2::SlotOwner::Ready);
         } else {
@@ -8293,37 +8350,10 @@ pub fn run_context_gain_audio_child(path: impl AsRef<Path>) -> Result<(), Sandbo
 #[doc(hidden)]
 pub const VST3_LATENCY_FIXTURE_MANIFEST: &str = "float-vst3-latency-fixture.txt";
 
-/// Upper bound on the physical delay a latency fixture allocates (about 21 s at 48 kHz).
-#[cfg(feature = "vst3-latency-fixture")]
-const VST3_LATENCY_FIXTURE_MAX_SAMPLES: u32 = 1 << 20;
-
-/// Runs a test-only stand-in for the VST3 tenant protocol.
-///
-/// Compiled only with the non-default `vst3-latency-fixture` feature. The
-/// parent spawns it exactly like an SDK-backed VST3 child (`--tenant
-/// vst3:bundle --vst3-bundle <dir>`), so the production READY admission sees
-/// the raw latency read from `<dir>/float-vst3-latency-fixture.txt`. The child
-/// physically delays both stereo channels by that same number of samples with
-/// a delay line allocated before its processing loop. It is a deterministic
-/// protocol fixture, not native plug-in or SDK qualification, and only the
-/// `vst3_latency_fixture_child` example calls it.
-#[cfg(feature = "vst3-latency-fixture")]
-#[doc(hidden)]
-pub fn run_vst3_latency_fixture_child(
-    path: impl AsRef<Path>,
-    bundle: impl AsRef<Path>,
-    max_block_frames: usize,
-) -> Result<(), SandboxError> {
-    let manifest = std::fs::read_to_string(bundle.as_ref().join(VST3_LATENCY_FIXTURE_MANIFEST))?;
-    let latency = manifest
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|latency| *latency <= VST3_LATENCY_FIXTURE_MAX_SAMPLES)
-        .ok_or_else(|| SandboxError::SharedMemory("invalid latency fixture manifest".to_owned()))?;
+fn protocol_fixture_ready(latency: u32, max_block_frames: usize) -> ReadyMessage {
     // Mirrors the SDK child's READY shape: raw latency, Audio IPC v2
     // acknowledgement and the default (fixed-size) subspan qualification.
-    let ready = ReadyMessage {
+    ReadyMessage {
         latency,
         parameters: [0, 1, 2, 7]
             .into_iter()
@@ -8354,7 +8384,49 @@ pub fn run_vst3_latency_fixture_child(
         offline_rendering_enabled: None,
         ipc_v2: Some(protocol_v2::IpcHandshake::current(max_block_frames as u32)),
         subspan_qualification: SubspanQualification::default(),
-    };
+    }
+}
+
+/// Runs the deterministic tenant that resets like a native plug-in.
+///
+/// A seek or stop changes the timeline epoch. This child then drops that block
+/// without an output, clears its delay and acknowledges the reset, as the VST3
+/// and AU workers do. `builtin-test:dev.floatdaw.sandbox-gain` never resets.
+#[doc(hidden)]
+pub fn run_reset_test_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
+    let ready = protocol_fixture_ready(0, MAX_SANDBOX_BLOCK_FRAMES);
+    run_audio_child_with_delay(path, None, false, Some(ready), |_| FixedDelay::new(0))
+}
+
+/// Upper bound on the physical delay a latency fixture allocates (about 21 s at 48 kHz).
+#[cfg(feature = "vst3-latency-fixture")]
+const VST3_LATENCY_FIXTURE_MAX_SAMPLES: u32 = 1 << 20;
+
+/// Runs a test-only stand-in for the VST3 tenant protocol.
+///
+/// Compiled only with the non-default `vst3-latency-fixture` feature. The
+/// parent spawns it exactly like an SDK-backed VST3 child (`--tenant
+/// vst3:bundle --vst3-bundle <dir>`), so the production READY admission sees
+/// the raw latency read from `<dir>/float-vst3-latency-fixture.txt`. The child
+/// physically delays both stereo channels by that same number of samples with
+/// a delay line allocated before its processing loop. It is a deterministic
+/// protocol fixture, not native plug-in or SDK qualification, and only the
+/// `vst3_latency_fixture_child` example calls it.
+#[cfg(feature = "vst3-latency-fixture")]
+#[doc(hidden)]
+pub fn run_vst3_latency_fixture_child(
+    path: impl AsRef<Path>,
+    bundle: impl AsRef<Path>,
+    max_block_frames: usize,
+) -> Result<(), SandboxError> {
+    let manifest = std::fs::read_to_string(bundle.as_ref().join(VST3_LATENCY_FIXTURE_MANIFEST))?;
+    let latency = manifest
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|latency| *latency <= VST3_LATENCY_FIXTURE_MAX_SAMPLES)
+        .ok_or_else(|| SandboxError::SharedMemory("invalid latency fixture manifest".to_owned()))?;
+    let ready = protocol_fixture_ready(latency, max_block_frames);
     run_audio_child_with_delay(path, None, false, Some(ready), |_| ExactDelay::new(latency))
 }
 
@@ -13109,6 +13181,11 @@ impl SandboxTransport {
             return None;
         }
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        // Owning a slot the host already emptied or reused could only cost the host
+        // its next block. The check is repeated below, once the slot is owned.
+        if self.input_generation(block).load(Ordering::SeqCst) != sequence {
+            return None;
+        }
         let mut was_ready = false;
         let acquired = match self.input_owner_load(block) {
             owner if owner == protocol_v2::SlotOwner::Reading as u32 && current_owned => false,
@@ -15808,6 +15885,77 @@ mod editor_event_tests {
         ));
     }
 
+    /// The host empties a retired slot before it writes the next block there. A
+    /// child still looking for the old input must not own that slot even briefly:
+    /// the host would find it taken and lose the block.
+    #[test]
+    fn recovering_a_reused_input_never_owns_its_slot() {
+        let transport = SandboxTransport::create(0).unwrap();
+        make_input_ready(&transport, 1, 64);
+        transport.input_sequence().store(1, Ordering::Release);
+        transport.retire_ready_inputs();
+        assert!(transport.reset_input_slot(1));
+        let done = AtomicBool::new(false);
+        let taken = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut notes = [SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0; 3],
+                }; MAX_BLOCK_PARAM_EVENTS];
+                let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+                for _ in 0..200_000 {
+                    assert!(
+                        transport
+                            .read_input_events_allow_retired(
+                                1,
+                                &mut notes,
+                                &mut params,
+                                true,
+                                false
+                            )
+                            .is_none()
+                    );
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut taken = 0_u32;
+            while !done.load(Ordering::Acquire) {
+                taken += u32::from(
+                    transport.input_owner_load(1) != protocol_v2::SlotOwner::Empty as u32,
+                );
+            }
+            taken
+        });
+        assert_eq!(taken, 0);
+    }
+
+    /// Recovery only borrows an emptied slot. Leaving it `Ready` would offer the
+    /// dropped input for rendering again, or block the host from reusing it.
+    #[test]
+    fn recovering_a_retired_input_returns_an_empty_slot_empty() {
+        const FRAMES: usize = 64;
+        let transport = SandboxTransport::create(0).unwrap();
+        let slot = 1;
+        make_input_ready(&transport, slot as u64, FRAMES);
+        transport.input_sequence().store(1, Ordering::Release);
+        transport.retire_ready_inputs();
+        let mut notes = [SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0; 3],
+        }; MAX_BLOCK_PARAM_EVENTS];
+        let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+        assert!(
+            transport
+                .read_input_events_allow_retired(1, &mut notes, &mut params, true, false)
+                .is_some()
+        );
+        assert_eq!(
+            transport.input_owner_load(slot),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert!(transport.reserve_event_staging_slot(1 + SANDBOX_RING_BLOCKS as u64));
+    }
+
     /// While a child recovers the events of a retired input, the host may already
     /// have published a newer block into the same slot. That block is not the one
     /// asked for, and it must stay available: nobody would ever render it again.
@@ -17631,75 +17779,78 @@ mod editor_event_tests {
     #[test]
     fn child_reading_a_retired_slot_does_not_gap_the_stream() {
         const FRAMES: usize = 64;
-        let chain = SandboxGainChain::local_fallback(0);
-        let bus = |level: f32| {
-            let bus = SandboxBusBuffer::new(0, 2, chain.block_frames());
-            for frame in 0..FRAMES {
-                bus.left()[frame].store(level.to_bits(), Ordering::Relaxed);
-                bus.right()[frame].store(level.to_bits(), Ordering::Relaxed);
+        // Generation 2 may be older than the last retired input, or be that input.
+        for retired in [8, 2] {
+            let chain = SandboxGainChain::local_fallback(0);
+            let bus = |level: f32| {
+                let bus = SandboxBusBuffer::new(0, 2, chain.block_frames());
+                for frame in 0..FRAMES {
+                    bus.left()[frame].store(level.to_bits(), Ordering::Relaxed);
+                    bus.right()[frame].store(level.to_bits(), Ordering::Relaxed);
+                }
+                [bus]
+            };
+            let event = |value| SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value,
+            };
+            let process = |level| {
+                chain.process_bus_buffers_rt_block(FRAMES, &bus(level), &bus(0.0));
+                let sequence = chain.input_sequence.load(Ordering::Acquire);
+                let slot = sequence as usize % SANDBOX_RING_BLOCKS;
+                (sequence, chain.transport.read_output_header(slot).unwrap())
+            };
+            for sequence in 1..=8 {
+                assert!(chain.push_parameter_event(event(0.25)));
+                assert_eq!(process(0.1).0, sequence);
             }
-            [bus]
-        };
-        let event = |value| SandboxParameterEvent {
-            sample_offset: 0,
-            parameter_id: 0,
-            value,
-        };
-        let process = |level| {
-            chain.process_bus_buffers_rt_block(FRAMES, &bus(level), &bus(0.0));
-            let sequence = chain.input_sequence.load(Ordering::Acquire);
-            let slot = sequence as usize % SANDBOX_RING_BLOCKS;
-            (sequence, chain.transport.read_output_header(slot).unwrap())
-        };
-        for sequence in 1..=8 {
-            assert!(chain.push_parameter_event(event(0.25)));
-            assert_eq!(process(0.1).0, sequence);
+            // The child now reads generation 2, which the reset retired,
+            // whose slot the parent empties while it publishes block 9.
+            chain
+                .transport
+                .retired_input_sequence()
+                .store(retired, Ordering::Release);
+            assert_eq!(
+                chain.transport.input_generation(2).load(Ordering::SeqCst),
+                2
+            );
+            chain
+                .transport
+                .input_owner_store(2, protocol_v2::SlotOwner::Reading);
+            let (sequence, header) = process(0.5);
+            assert_eq!(sequence, 9);
+            assert_eq!(header.input_render_start, 8 * FRAMES as u64);
+            assert_eq!(header.status, 0);
+            assert_eq!(
+                chain.input_block[0].load(Ordering::Relaxed),
+                0.5_f32.to_bits()
+            );
+            // Until the child is done, nobody else may touch the slot.
+            assert!(!chain.push_parameter_event(event(0.75)));
+            assert_eq!(
+                chain.transport.input_generation(2).load(Ordering::SeqCst),
+                2
+            );
+            chain
+                .transport
+                .input_owner_store(2, protocol_v2::SlotOwner::Empty);
+            assert!(chain.push_parameter_event(event(0.75)));
+            assert_eq!(
+                chain.transport.param_event_count(2).load(Ordering::SeqCst),
+                1
+            );
+            let (sequence, header) = process(0.5);
+            assert_eq!(sequence, 10);
+            assert_eq!(header.input_render_start, 9 * FRAMES as u64);
+            assert_eq!(header.status, 0);
+            assert!(!chain.has_input_gap());
+            chain.begin_activation_quiesce();
+            assert_eq!(
+                chain.poll_activation_quiesce_status(),
+                SandboxActivationQuiesceStatus::Ready
+            );
         }
-        // The reset retired everything so far; the child now reads generation 2,
-        // whose slot the parent empties while it publishes block 9.
-        chain
-            .transport
-            .retired_input_sequence()
-            .store(8, Ordering::Release);
-        assert_eq!(
-            chain.transport.input_generation(2).load(Ordering::SeqCst),
-            2
-        );
-        chain
-            .transport
-            .input_owner_store(2, protocol_v2::SlotOwner::Reading);
-        let (sequence, header) = process(0.5);
-        assert_eq!(sequence, 9);
-        assert_eq!(header.input_render_start, 8 * FRAMES as u64);
-        assert_eq!(header.status, 0);
-        assert_eq!(
-            chain.input_block[0].load(Ordering::Relaxed),
-            0.5_f32.to_bits()
-        );
-        // Until the child is done, nobody else may touch the slot.
-        assert!(!chain.push_parameter_event(event(0.75)));
-        assert_eq!(
-            chain.transport.input_generation(2).load(Ordering::SeqCst),
-            2
-        );
-        chain
-            .transport
-            .input_owner_store(2, protocol_v2::SlotOwner::Empty);
-        assert!(chain.push_parameter_event(event(0.75)));
-        assert_eq!(
-            chain.transport.param_event_count(2).load(Ordering::SeqCst),
-            1
-        );
-        let (sequence, header) = process(0.5);
-        assert_eq!(sequence, 10);
-        assert_eq!(header.input_render_start, 9 * FRAMES as u64);
-        assert_eq!(header.status, 0);
-        assert!(!chain.has_input_gap());
-        chain.begin_activation_quiesce();
-        assert_eq!(
-            chain.poll_activation_quiesce_status(),
-            SandboxActivationQuiesceStatus::Ready
-        );
     }
 
     /// A block that finds the ring full is one lost interval: the render cursor
@@ -18419,6 +18570,88 @@ mod editor_event_tests {
             chain.poll_activation_quiesce_preserving_output(),
             SandboxActivationQuiesceStatus::Ready
         );
+    }
+
+    /// VST3 and AU children drop the first packet after a seek or stop. Only the
+    /// reset that dropped the final packet settles it; every missing fact waits.
+    #[test]
+    fn native_quiesce_accepts_only_a_packet_dropped_by_a_finished_reset() {
+        for case in [
+            "settled",
+            "older packet retired",
+            "other epoch accepted",
+            "no epoch accepted",
+            "reset pending",
+            "barrier closed",
+            "manual value uncertain",
+        ] {
+            for retained in [false, true] {
+                let chain = SandboxGainChain::local_fallback(0);
+                let transport = &chain.transport;
+                transport.input_sequence().store(2, Ordering::Release);
+                transport
+                    .retired_input_sequence()
+                    .store(2, Ordering::Release);
+                transport
+                    .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + 2 * 8)
+                    .store(7, Ordering::Release);
+                transport.complete_epoch_reset(7);
+                match case {
+                    "older packet retired" => transport
+                        .retired_input_sequence()
+                        .store(1, Ordering::Release),
+                    "other epoch accepted" => transport.complete_epoch_reset(6),
+                    "no epoch accepted" => transport
+                        .atomic_u32(EPOCH_ACCEPTED_VALID)
+                        .store(0, Ordering::Release),
+                    "reset pending" => transport.request_epoch_reset(8),
+                    "barrier closed" => assert!(transport.begin_epoch_barrier()),
+                    "manual value uncertain" => transport
+                        .uncertain_parameter_sequence()
+                        .store(1, Ordering::Release),
+                    _ => {}
+                }
+                chain.begin_activation_quiesce();
+                let status = if retained {
+                    chain.poll_activation_quiesce_preserving_output()
+                } else {
+                    chain.poll_activation_quiesce_status()
+                };
+                let expected = if case == "settled" {
+                    SandboxActivationQuiesceStatus::Ready
+                } else {
+                    SandboxActivationQuiesceStatus::Pending
+                };
+                assert_eq!(status, expected, "{case} retained={retained}");
+            }
+        }
+    }
+
+    /// A refusal keeps the final output for the old graph. An activation that is
+    /// cancelled after the discard keeps its proof for the next attempt.
+    #[test]
+    fn deferred_discard_survives_refusal_and_cancellation() {
+        let chain = SandboxGainChain::local_fallback(0);
+        assert!(!chain.process_block_rt(64));
+        let block =
+            chain.transport.input_sequence().load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        for owner in [
+            protocol_v2::SlotOwner::Ready,
+            protocol_v2::SlotOwner::Empty,
+            protocol_v2::SlotOwner::Empty,
+        ] {
+            chain.begin_activation_quiesce();
+            chain.discard_quiesced_output();
+            assert_eq!(
+                chain.poll_activation_quiesce_deferring_discard(),
+                SandboxActivationQuiesceStatus::Ready
+            );
+            if owner == protocol_v2::SlotOwner::Empty {
+                chain.discard_quiesced_output();
+            }
+            assert_eq!(chain.transport.output_owner_load(block), owner as u32);
+            chain.resume_activation_quiesce();
+        }
     }
 
     #[test]

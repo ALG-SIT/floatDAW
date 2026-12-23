@@ -79,6 +79,12 @@ fn validate_empty(params: &Value) -> ToolResult<()> {
     decode::<Empty>(params.clone()).map(|_| ())
 }
 
+fn reinstantiate_error(error: crate::facade::DesktopError) -> ToolError {
+    error
+        .graph_activation_refusal()
+        .unwrap_or_else(|| runtime_error(error))
+}
+
 fn runtime_error(_error: impl std::fmt::Display) -> ToolError {
     ToolError::new(
         ToolErrorCode::Internal,
@@ -387,7 +393,7 @@ pub(crate) fn call(
         "reinstantiate_plugins" => decode::<ReinstantiateArgs>(params).and_then(|args| {
             facade
                 .reinstantiate_plugins(args.instance_id)
-                .map_err(runtime_error)
+                .map_err(reinstantiate_error)
                 .and_then(encode)
         }),
         _ => return None,
@@ -418,6 +424,26 @@ mod tests {
     use float_tools::{DraftStore, ToolApi, open_project_service};
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    /// The partner and MCP tools have their own error texts for the same failures.
+    #[test]
+    fn every_agent_tool_group_keeps_the_retryable_code() {
+        let groups: [fn(crate::facade::DesktopError) -> ToolError; 5] = [
+            crate::agent_music_operations::commit_error,
+            crate::agent_plugin_presets::map_error,
+            crate::agent_track_presets::map_error,
+            crate::agent_sound_recording::map_error,
+            reinstantiate_error,
+        ];
+        for map in groups {
+            let error = map(crate::facade::DesktopError::Service(
+                float_engine::EngineServiceThreadError::Service(
+                    float_engine::EngineServiceError::GraphActivationNotAdmissible,
+                ),
+            ));
+            assert_eq!(error.code(), ToolErrorCode::Busy);
+        }
+    }
 
     #[test]
     fn unobserved_au_parameter_does_not_report_a_metadata_default_as_restored_state() {

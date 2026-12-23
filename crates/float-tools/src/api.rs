@@ -62,6 +62,8 @@ pub enum ToolErrorCode {
     ConfirmationRequired,
     /// A proposal no longer matches the current committed revision.
     StaleDraft,
+    /// The engine is busy for a moment and nothing was changed. Retrying the same request can succeed.
+    Busy,
     /// A refinement routing rule was violated.
     RoutingViolation,
     /// Playback graph compilation rejected the proposed state.
@@ -6073,7 +6075,33 @@ fn map_service_thread_error(error: EngineServiceThreadError) -> ToolError {
     }
 }
 
+/// Describes an edit that the playing graph refused before any commit.
+///
+/// `Busy` clears without help. A plug-in that needs recovery does not, so it keeps
+/// another code and names the way out. Returns `None` for every other failure.
+pub fn graph_activation_refusal(error: &EngineServiceError) -> Option<ToolError> {
+    let refusal = match error {
+        EngineServiceError::GraphActivationNotAdmissible => ToolError::new(
+            ToolErrorCode::Busy,
+            "A plug-in is still finishing the previous transport change or edit. Nothing was changed.",
+        )
+        .with_detail("reason", "graph_activation_busy")
+        .with_hint("Wait about 100 ms, then send the same request again. If it is still busy after three tries, stop playback and retry. If it stays busy, stop retrying because a plug-in is not responding."),
+        EngineServiceError::GraphActivationRecoveryRequired => ToolError::new(
+            ToolErrorCode::Internal,
+            "A plug-in lost part of its input and must recover before the next edit. Nothing was changed.",
+        )
+        .with_detail("reason", "plugin_recovery_required")
+        .with_hint("Stop playback, save the project, then send the same request again."),
+        _ => return None,
+    };
+    Some(refusal.with_detail("commit_applied", json!(false)))
+}
+
 fn map_service_error(error: EngineServiceError) -> ToolError {
+    if let Some(refusal) = graph_activation_refusal(&error) {
+        return refusal;
+    }
     match error {
         EngineServiceError::Command(error) => map_command_error(error),
         EngineServiceError::Graph(GraphCompileError::MissingMedia(media)) => ToolError::new(
@@ -6293,6 +6321,22 @@ fn extract_model_features(analysis: &float_dsp::AnalysisSummary) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal that clears by itself must not look like a Service fault.
+    #[test]
+    fn busy_graph_is_retryable_and_recovery_is_not() {
+        let busy = map_service_error(EngineServiceError::GraphActivationNotAdmissible);
+        assert_eq!(json!(busy)["code"], "busy");
+        assert_eq!(busy.details()["reason"], "graph_activation_busy");
+        assert_eq!(busy.details()["commit_applied"], false);
+        let recovery = map_service_error(EngineServiceError::GraphActivationRecoveryRequired);
+        assert_ne!(recovery.code(), ToolErrorCode::Busy);
+        assert_eq!(recovery.details()["reason"], "plugin_recovery_required");
+        for error in [busy, recovery] {
+            let text = format!("{} {}", error.message(), error.hint().unwrap());
+            assert!(!text.contains("reopen"), "{text}");
+        }
+    }
 
     #[test]
     fn project_analysis_budget_is_independent_and_bounded() {
