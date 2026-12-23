@@ -6040,7 +6040,7 @@ impl SandboxGainChain {
     fn advance_input_sequence(&self) -> Option<u64> {
         let upcoming = self.input_sequence.load(Ordering::Acquire) + 1;
         if !self.transport.reserve_event_staging_slot(upcoming)
-            || !self.transport.reset_input_slot(upcoming + 1)
+            || !self.transport.prepare_following_input_slot(upcoming + 1)
             || !self.transport.input_owner_cas(
                 upcoming as usize % SANDBOX_RING_BLOCKS,
                 protocol_v2::SlotOwner::Writing,
@@ -6869,10 +6869,13 @@ impl SandboxGainChain {
             return SandboxBlockStatus::Failed;
         }
         let Some(sequence) = self.advance_input_sequence() else {
+            // One interval moves the render cursor once. Recording it as unpublished
+            // and then publishing a placeholder would skip a block nobody dropped.
             if context.is_none() {
                 self.note_unpublished_legacy_interval(frames);
+            } else {
+                self.record_invalid_bus_block(frames);
             }
-            self.record_invalid_bus_block(frames);
             outputs.zero(output_frames);
             return SandboxBlockStatus::Failed;
         };
@@ -12865,13 +12868,33 @@ impl SandboxTransport {
         ) {
             return false;
         }
+        self.clear_input_slot_events(block);
+        self.input_owner_store(block, protocol_v2::SlotOwner::Empty);
+        true
+    }
+
+    /// The caller owns `block`.
+    fn clear_input_slot_events(&self, block: usize) {
         self.input_generation(block).store(0, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         self.param_event_count(block).store(0, Ordering::SeqCst);
         self.parameter_origins(block).store(0, Ordering::SeqCst);
         self.note_event_count(block).store(0, Ordering::SeqCst);
-        self.input_owner_store(block, protocol_v2::SlotOwner::Empty);
-        true
+    }
+
+    /// Empties the slot after the one being published, unless a child is reading it.
+    ///
+    /// After an epoch reset a VST3 child briefly owns each retired slot to recover
+    /// its note releases. That input was already dropped, so it must not cost the
+    /// current block too: [`Self::reserve_event_staging_slot`] empties the slot later.
+    fn prepare_following_input_slot(&self, sequence: u64) -> bool {
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        self.reset_input_slot(sequence)
+            || (self.input_owner_load(block) == protocol_v2::SlotOwner::Reading as u32
+                && self.input_generation(block).load(Ordering::SeqCst)
+                    <= self.retired_input_sequence().load(Ordering::Acquire))
+            // The child may have finished between the two checks.
+            || self.reset_input_slot(sequence)
     }
 
     /// Copies the events of exactly input generation `sequence` into fixed buffers.
@@ -13394,6 +13417,23 @@ impl SandboxTransport {
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
         match self.input_owner_load(block) {
             owner if owner == protocol_v2::SlotOwner::Writing as u32 => true,
+            // `prepare_following_input_slot` left this slot to a child that was still
+            // reading it. Nobody may stage into it before the old events are gone.
+            owner
+                if owner == protocol_v2::SlotOwner::Empty as u32
+                    && self.input_generation(block).load(Ordering::SeqCst) != 0 =>
+            {
+                if !self.input_owner_cas(
+                    block,
+                    protocol_v2::SlotOwner::Empty,
+                    protocol_v2::SlotOwner::Reading,
+                ) {
+                    return false;
+                }
+                self.clear_input_slot_events(block);
+                self.input_owner_store(block, protocol_v2::SlotOwner::Writing);
+                true
+            }
             owner if owner == protocol_v2::SlotOwner::Empty as u32 => self.input_owner_cas(
                 block,
                 protocol_v2::SlotOwner::Empty,
@@ -17287,6 +17327,129 @@ mod editor_event_tests {
         assert_eq!(transport.next_pending_input_sequence(6), 9);
         // Generation 10 is staged but not published, so it cannot wake/advance DSP.
         assert_eq!(transport.next_pending_input_sequence(9), 9);
+    }
+
+    /// A child recovering note releases after an epoch reset owns a retired slot
+    /// for a moment. The block published meanwhile must be neither lost nor moved,
+    /// and the slot must not carry its old events into the next block.
+    #[test]
+    fn child_reading_a_retired_slot_does_not_gap_the_stream() {
+        const FRAMES: usize = 64;
+        let chain = SandboxGainChain::local_fallback(0);
+        let bus = |level: f32| {
+            let bus = SandboxBusBuffer::new(0, 2, chain.block_frames());
+            for frame in 0..FRAMES {
+                bus.left()[frame].store(level.to_bits(), Ordering::Relaxed);
+                bus.right()[frame].store(level.to_bits(), Ordering::Relaxed);
+            }
+            [bus]
+        };
+        let event = |value| SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value,
+        };
+        let process = |level| {
+            chain.process_bus_buffers_rt_block(FRAMES, &bus(level), &bus(0.0));
+            let sequence = chain.input_sequence.load(Ordering::Acquire);
+            let slot = sequence as usize % SANDBOX_RING_BLOCKS;
+            (sequence, chain.transport.read_output_header(slot).unwrap())
+        };
+        for sequence in 1..=8 {
+            assert!(chain.push_parameter_event(event(0.25)));
+            assert_eq!(process(0.1).0, sequence);
+        }
+        // The reset retired everything so far; the child now reads generation 2,
+        // whose slot the parent empties while it publishes block 9.
+        chain
+            .transport
+            .retired_input_sequence()
+            .store(8, Ordering::Release);
+        assert_eq!(
+            chain.transport.input_generation(2).load(Ordering::SeqCst),
+            2
+        );
+        chain
+            .transport
+            .input_owner_store(2, protocol_v2::SlotOwner::Reading);
+        let (sequence, header) = process(0.5);
+        assert_eq!(sequence, 9);
+        assert_eq!(header.input_render_start, 8 * FRAMES as u64);
+        assert_eq!(header.status, 0);
+        assert_eq!(
+            chain.input_block[0].load(Ordering::Relaxed),
+            0.5_f32.to_bits()
+        );
+        // Until the child is done, nobody else may touch the slot.
+        assert!(!chain.push_parameter_event(event(0.75)));
+        assert_eq!(
+            chain.transport.input_generation(2).load(Ordering::SeqCst),
+            2
+        );
+        chain
+            .transport
+            .input_owner_store(2, protocol_v2::SlotOwner::Empty);
+        assert!(chain.push_parameter_event(event(0.75)));
+        assert_eq!(
+            chain.transport.param_event_count(2).load(Ordering::SeqCst),
+            1
+        );
+        let (sequence, header) = process(0.5);
+        assert_eq!(sequence, 10);
+        assert_eq!(header.input_render_start, 9 * FRAMES as u64);
+        assert_eq!(header.status, 0);
+        assert!(!chain.has_input_gap());
+        chain.begin_activation_quiesce();
+        assert_eq!(
+            chain.poll_activation_quiesce_status(),
+            SandboxActivationQuiesceStatus::Ready
+        );
+    }
+
+    /// A block that finds the ring full is one lost interval: the render cursor
+    /// moves once, nothing is published in its place, and the gap stays visible.
+    #[test]
+    fn full_ring_loses_exactly_one_bus_interval() {
+        const FRAMES: usize = 64;
+        let chain = SandboxGainChain::local_fallback(0);
+        let bus = || [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+        let process = || {
+            chain.process_bus_buffers_rt_block(FRAMES, &bus(), &bus());
+        };
+        let lost = || {
+            chain
+                .transport
+                .input_event_stat(INPUT_STAT_LOST_BLOCKS)
+                .load(Ordering::Relaxed)
+        };
+        process();
+        for owner in [
+            protocol_v2::SlotOwner::Ready,
+            // Not retired: the child is behind, not recovering events.
+            protocol_v2::SlotOwner::Reading,
+        ] {
+            let sequence = chain.input_sequence.load(Ordering::Acquire);
+            let cursor = chain.render_cursor.load(Ordering::Acquire);
+            let before = lost();
+            let slot = (sequence + 2) as usize % SANDBOX_RING_BLOCKS;
+            chain
+                .transport
+                .input_generation(slot)
+                .store(sequence + 1, Ordering::SeqCst);
+            chain.transport.input_owner_store(slot, owner);
+            process();
+            assert_eq!(chain.input_sequence.load(Ordering::Acquire), sequence);
+            assert_eq!(
+                chain.render_cursor.load(Ordering::Acquire),
+                cursor + FRAMES as u64
+            );
+            assert_eq!(lost(), before + 1);
+            chain
+                .transport
+                .input_owner_store(slot, protocol_v2::SlotOwner::Empty);
+        }
+        process();
+        assert!(chain.has_input_gap());
     }
 
     #[test]
