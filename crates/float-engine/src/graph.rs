@@ -585,7 +585,13 @@ fn restore_au_state(
 
 struct PreloadedProcessor {
     chain: Arc<SandboxGainChain>,
-    au_restore: Option<Result<(), GraphCompileWarning>>,
+    au_restore: AuRestore,
+}
+
+enum AuRestore {
+    Pending,
+    MissingDocument(GraphCompileWarning),
+    Attempted(Result<(), GraphCompileWarning>),
 }
 
 fn preload_foreign_processors(
@@ -702,7 +708,7 @@ fn preload_foreign_processors(
                     let Some(task) = task else {
                         break;
                     };
-                    let mut au_restore = None;
+                    let mut au_restore = AuRestore::Pending;
                     let result = match task.kind {
                         PluginPreloadKind::Vst3 { bundle, class_id } => {
                             let options = float_plugin_sandbox::SandboxPrepareOptions {
@@ -738,10 +744,17 @@ fn preload_foreign_processors(
                             // Have the document ready before starting the MusicDevice.
                             // Waiting for unrelated children after READY can race a
                             // sampler's asynchronous choice of its default patch (#210).
-                            let state = (compiler.offline_rendering
-                                && component_id.starts_with("aumu:")
-                                && effect.state_ref().is_some())
-                            .then(|| compiler.plugin_state(effect));
+                            let state = if component_id.starts_with("aumu:") {
+                                match compiler.plugin_state(effect) {
+                                    Ok(bytes) => bytes,
+                                    Err(warning) => {
+                                        au_restore = AuRestore::MissingDocument(warning);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             let options = float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate,
                                 max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
@@ -758,9 +771,11 @@ fn preload_foreign_processors(
                                 && (compiler.profile != CompileProfile::SemanticMusicMaking
                                     || validate_music_au_chain(chain, track_kind).is_ok())
                             {
-                                au_restore = Some(state.and_then(|bytes| {
-                                    restore_au_state(chain, effect.id(), bytes.as_deref())
-                                }));
+                                au_restore = AuRestore::Attempted(restore_au_state(
+                                    chain,
+                                    effect.id(),
+                                    Some(&state),
+                                ));
                             }
                             result
                         }
@@ -3097,19 +3112,24 @@ impl GraphCompiler {
                 }
                 let (preloaded_chain, au_restore) = match preloaded.remove(&effect.id()) {
                     Some(Ok(processor)) => (Some(Ok(processor.chain)), processor.au_restore),
-                    Some(Err(error)) => (Some(Err(error)), None),
-                    None => (None, None),
+                    Some(Err(error)) => (Some(Err(error)), AuRestore::Pending),
+                    None => (None, AuRestore::Pending),
                 };
-                let state = if au_restore.is_some() {
-                    None // Consume the worker's result below, even on refusal. Never retry.
-                } else {
-                    match self.plugin_state(effect) {
-                        Ok(state) => state,
+                // Document errors precede mode warnings. A child refusal is
+                // reported after mode negotiation and must never trigger a retry.
+                let (state, au_restore) = match au_restore {
+                    AuRestore::Attempted(result) => (None, Some(result)),
+                    AuRestore::MissingDocument(warning) => {
+                        warnings.push(warning);
+                        continue;
+                    }
+                    AuRestore::Pending => match self.plugin_state(effect) {
+                        Ok(state) => (state, None),
                         Err(warning) => {
                             warnings.push(warning);
                             continue;
                         }
-                    }
+                    },
                 };
                 let backend_key = match effect.plugin_id().backend {
                     float_core::PluginBackendKind::BuiltIn => "builtin",
