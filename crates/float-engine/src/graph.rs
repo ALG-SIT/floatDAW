@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub enum GraphRenderFailure {
     /// An identified processor failed on this call.
     Processor(InstanceId),
+    /// An offline stage withheld wet audio because its latency no longer matched.
+    LatencyChanged(InstanceId),
     /// A retained chain failed without an identifiable member.
     HostedChain {
         /// Track owning the retained chain.
@@ -6420,6 +6422,29 @@ impl CompiledGraph {
             .collect()
     }
 
+    /// Finds a sandbox whose child reports another latency than this graph uses.
+    ///
+    /// Such a stage withholds its output, because its FIFOs and delay
+    /// compensation were built for the old value.
+    pub(crate) fn offline_latency_change(
+        &self,
+        master_sum_target: Option<usize>,
+    ) -> Option<InstanceId> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                self.track_reaches_master_target(*index, master_sum_target, self.tracks.len())
+            })
+            .flat_map(|(_, track)| &track.processors)
+            .find(|processor| {
+                !processor.is_bypassed()
+                    && matches!(&processor.processor, CompiledProcessorKind::SandboxGain(chain)
+                        if sandbox_latency(chain, self.block_frames) != processor.latency_samples())
+            })
+            .map(|processor| processor.instance_id)
+    }
+
     pub(crate) fn add_offline_loading_warnings(&mut self, instances: &[InstanceId]) {
         self.warnings
             .extend(instances.iter().map(|instance_id| GraphCompileWarning {
@@ -9153,9 +9178,7 @@ impl CompiledGraph {
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
-                        let failure = self
-                            .run_stages(track_index, &block)
-                            .map(GraphRenderFailure::Processor);
+                        let failure = self.run_stages(track_index, &block);
                         first_failure = first_failure.or(self.relevant_render_failure(
                             failure,
                             track_index,
@@ -9258,9 +9281,7 @@ impl CompiledGraph {
                     master_sum_target,
                 ));
             } else if master.staged.is_some() {
-                let failure = self
-                    .run_stages(master_index, &block)
-                    .map(GraphRenderFailure::Processor);
+                let failure = self.run_stages(master_index, &block);
                 first_failure = first_failure.or(self.relevant_render_failure(
                     failure,
                     master_index,
@@ -9405,7 +9426,7 @@ impl CompiledGraph {
             }
             let failure = self.run_stages(track_index, block);
             self.finish_staged_track(track_index, timeline_start, frames, None);
-            return failure.map(GraphRenderFailure::Processor);
+            return failure;
         }
         None
     }
@@ -9545,7 +9566,11 @@ impl CompiledGraph {
     }
 
     /// Runs a staged track chain on its plane, from the first sandbox onward.
-    fn run_stages(&self, track_index: usize, block: &BlockRenderContext<'_>) -> Option<InstanceId> {
+    fn run_stages(
+        &self,
+        track_index: usize,
+        block: &BlockRenderContext<'_>,
+    ) -> Option<GraphRenderFailure> {
         let BlockRenderContext {
             timeline_start,
             render_frame_base,
@@ -9673,6 +9698,7 @@ impl CompiledGraph {
                         }
                     }
                     let processor = &track.processors[stage.processor];
+                    let processor_failure = GraphRenderFailure::Processor(processor.instance_id);
                     let continuous_bypass =
                         processor.is_bypassed() && processor.bypass_delay.is_some();
                     // Continue wet CPU, state, context and events even while muted.
@@ -9744,7 +9770,7 @@ impl CompiledGraph {
                                 }
                             }
                         }
-                        first_failure.get_or_insert(track.processors[stage.processor].instance_id);
+                        first_failure.get_or_insert(processor_failure);
                         break;
                     }
                     if stage.chain.recovery_ready()
@@ -9775,8 +9801,7 @@ impl CompiledGraph {
                         ) else {
                             stage.abandon_quantum();
                             self.invalidate_refused_staged_chain(staged, segment_index, frames);
-                            first_failure
-                                .get_or_insert(track.processors[stage.processor].instance_id);
+                            first_failure.get_or_insert(processor_failure);
                             break;
                         };
                         self.staged_transport_info(*transport, records[0])
@@ -9791,8 +9816,7 @@ impl CompiledGraph {
                             render_transport,
                         ) else {
                             self.invalidate_refused_staged_chain(staged, segment_index, frames);
-                            first_failure
-                                .get_or_insert(track.processors[stage.processor].instance_id);
+                            first_failure.get_or_insert(processor_failure);
                             break;
                         };
                         stage.chain.push_transport_info(
@@ -9805,8 +9829,7 @@ impl CompiledGraph {
                             0, // Known legacy processor-state identity; never a vendor qualification.
                         ) else {
                             self.invalidate_refused_staged_chain(staged, segment_index, frames);
-                            first_failure
-                                .get_or_insert(track.processors[stage.processor].instance_id);
+                            first_failure.get_or_insert(processor_failure);
                             break;
                         };
                         let subspans = &records[..count];
@@ -9818,7 +9841,7 @@ impl CompiledGraph {
                                     | float_plugin_sandbox::SandboxOfflineBlockOutcome::Priming(block)) => (block, false),
                                 Err(_) => {
                                     if !continuous_bypass {
-                                        first_failure.get_or_insert(track.processors[stage.processor].instance_id);
+                                        first_failure.get_or_insert(processor_failure);
                                     }
                                     for bus in &stage.outputs {
                                         for frame in 0..bus.frames() {
@@ -9886,9 +9909,7 @@ impl CompiledGraph {
                                 // A continuously bypassed stage renders only its
                                 // delayed dry path; Legacy never runs it at all.
                                 if !continuous_bypass {
-                                    first_failure.get_or_insert(
-                                        track.processors[stage.processor].instance_id,
-                                    );
+                                    first_failure.get_or_insert(processor_failure);
                                 }
                                 for bus in &stage.outputs {
                                     for frame in 0..bus.frames() {
@@ -9928,6 +9949,13 @@ impl CompiledGraph {
                         || before_latency != accepted_latency
                         || sandbox_latency(&stage.chain, self.block_frames) != accepted_latency;
                     if isolate {
+                        // Report the exact block that loses wet audio. A final latency
+                        // read misses A -> B -> A and can blame a change after the last block.
+                        if offline && !continuous_bypass {
+                            first_failure.get_or_insert(GraphRenderFailure::LatencyChanged(
+                                processor.instance_id,
+                            ));
+                        }
                         stage.awaiting_fresh_ready.store(true, Ordering::Relaxed);
                         for fifos in &stage.fifos {
                             for fifo in fifos {
