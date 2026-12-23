@@ -73,9 +73,9 @@ struct RetirementCapture {
 }
 
 enum CaptureProjection<'a> {
-    Export(&'a [InstanceId]),
+    CommittedClap(&'a [InstanceId]),
     Live,
-    Recovery,
+    Recovery(&'a [InstanceId]),
     Retiring {
         instances: &'a [InstanceId],
         undo: Option<bool>,
@@ -298,13 +298,14 @@ fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
 struct ClapRestore {
     chain: Arc<float_plugin_sandbox::SandboxGainChain>,
     values: HashMap<u32, f64>,
+    lanes: HashSet<u32>,
 }
 type ClapRestores = HashMap<InstanceId, ClapRestore>;
 
 type ClapUpdates = Vec<(
     Arc<float_plugin_sandbox::SandboxGainChain>,
     float_plugin_sandbox::SandboxParameterEvent,
-    bool, // Restoring a removed key: no model override protects the next capture.
+    Option<bool>, // Some(true) for lane release, Some(false) for missing key.
 )>;
 
 fn committed_foreign_parameter_updates(
@@ -4058,6 +4059,100 @@ impl EngineService {
         self.apply_batch_inner(batch, context)
     }
 
+    // Complete the history plan before reserving publication. An explicit override
+    // does not depend on the snapshot; a missing one needs the exact restored value.
+    fn plan_lane_releases(
+        &self,
+        before: &Project,
+        after: &Project,
+        restores: &mut ClapRestores,
+    ) -> HashSet<InstanceId> {
+        let mut rebuild = HashSet::new();
+        if self.compiler.external_clap.is_none() {
+            return rebuild;
+        }
+        let active = |project: &Project| {
+            project
+                .tracks()
+                .iter()
+                .flat_map(|t| t.automation())
+                .filter(|lane| {
+                    lane.state() == &AutomationLaneState::Active && !lane.points().is_empty()
+                })
+                .filter_map(|lane| match lane.target() {
+                    AutomationTarget::Plugin {
+                        instance_id,
+                        plugin_id,
+                        param_id,
+                        ..
+                    } if plugin_id.backend == PluginBackendKind::Clap => {
+                        Some((*instance_id, param_id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<HashSet<_>>()
+        };
+        let remaining = active(after);
+        for (instance, key) in active(before).difference(&remaining) {
+            let Some(next) = after
+                .tracks()
+                .iter()
+                .flat_map(|t| t.chain())
+                .find(|e| e.id() == *instance)
+            else {
+                continue;
+            };
+            let Some(old) = before
+                .tracks()
+                .iter()
+                .flat_map(|t| t.chain())
+                .find(|e| e.id() == *instance)
+            else {
+                continue;
+            };
+            let Some(editor) = self.runtime.native_plugin_editor(*instance) else {
+                continue;
+            };
+            if !editor.chain.is_clap_child()
+                || next.plugin_id() != old.plugin_id()
+                || next.state_ref() != old.state_ref()
+                || old.params().get(key) != next.params().get(key)
+            {
+                continue;
+            }
+            let Some(id) = crate::graph::external_clap_parameter_id(key) else {
+                continue;
+            };
+            let value = next.params().get(key).copied().or_else(|| {
+                editor
+                    .chain
+                    .clap_initial_value(next.state_ref().map(|v| v.hash.as_str()), id)
+            });
+            if let Some(value) = value {
+                let plan = restores.entry(*instance).or_insert_with(|| ClapRestore {
+                    chain: editor.chain.clone(),
+                    values: HashMap::new(),
+                    lanes: HashSet::new(),
+                });
+                plan.values.insert(id, value);
+                plan.lanes.insert(id);
+            } else {
+                rebuild.insert(*instance);
+            }
+        }
+        // Lane releases must fit in one publication. Retrying cannot enlarge the queue.
+        for (id, plan) in restores.iter() {
+            if plan.lanes.len() > float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS
+                && plan.lanes.len() == plan.values.len()
+            {
+                rebuild.insert(*id);
+            }
+        }
+        // A replacement loads the whole committed state, including other released keys.
+        restores.retain(|id, _| !rebuild.contains(id));
+        rebuild
+    }
+
     fn plan_clap_updates(
         &self,
         before: &Project,
@@ -4106,36 +4201,34 @@ impl EngineService {
                             parameter_id,
                             value,
                         },
-                        false,
+                        None,
                     ));
                 }
-                for key in old
-                    .params()
-                    .keys()
-                    .filter(|key| !effect.params().contains_key(*key))
-                {
-                    let parameter_id = crate::graph::external_clap_parameter_id(key)
-                        .ok_or_else(crate::graph::clap_edit_error)?;
-                    let value = restores
-                        .get_mut(&effect.id())
-                        .filter(|plan| Arc::ptr_eq(&plan.chain, &editor.chain))
-                        .and_then(|plan| plan.values.remove(&parameter_id))
-                        .filter(|value| {
+                if let Some(plan) = restores.remove(&effect.id()) {
+                    if !Arc::ptr_eq(&plan.chain, &editor.chain) {
+                        return Err(EngineServiceError::GraphActivationNotAdmissible);
+                    }
+                    for (parameter_id, value) in plan.values {
+                        let explicit = effect.params().get(&parameter_id.to_string()).copied();
+                        if explicit.or_else(|| {
                             editor.chain.clap_initial_value(
                                 effect.state_ref().map(|s| s.hash.as_str()),
                                 parameter_id,
-                            ) == Some(*value)
-                        })
-                        .ok_or(EngineServiceError::GraphActivationNotAdmissible)?;
-                    clap_updates.push((
-                        editor.chain.clone(),
-                        float_plugin_sandbox::SandboxParameterEvent {
-                            parameter_id,
-                            sample_offset: 0,
-                            value,
-                        },
-                        true,
-                    ));
+                            )
+                        }) != Some(value)
+                        {
+                            return Err(EngineServiceError::GraphActivationNotAdmissible);
+                        }
+                        clap_updates.push((
+                            editor.chain.clone(),
+                            float_plugin_sandbox::SandboxParameterEvent {
+                                parameter_id,
+                                sample_offset: 0,
+                                value,
+                            },
+                            Some(plan.lanes.contains(&parameter_id)),
+                        ));
+                    }
                 }
                 if !editor.chain.can_queue_clap_parameters(
                     clap_updates[start..].iter().map(|(_, e, _)| e.parameter_id),
@@ -4144,16 +4237,24 @@ impl EngineService {
                 }
             }
         }
-        // A missing or replaced tenant is not a successful history move.
-        if restores.values().any(|plan| !plan.values.is_empty()) {
+        // Only non-adopted tenants remain. A lane release repairs the old child,
+        // not its replacement. Missing-key Undo still requires delivery (#189).
+        if restores
+            .values()
+            .any(|plan| plan.values.keys().any(|id| !plan.lanes.contains(id)))
+        {
             return Err(EngineServiceError::GraphActivationNotAdmissible);
         }
         Ok(clap_updates)
     }
     fn deliver_clap_updates(&self, clap_updates: ClapUpdates) {
         for (chain, event, restore) in clap_updates {
-            if restore {
-                chain.deliver_clap_restore(event);
+            if let Some(lane) = restore {
+                chain.deliver_clap_restore(
+                    event,
+                    !lane || self.transport().is_playing() || self.transport().is_recording(),
+                    lane,
+                );
                 continue;
             }
             chain.deliver_clap_edit(
@@ -4399,6 +4500,9 @@ impl EngineService {
         // Callback adoption stays reserved from processor selection through publication.
         let mut publication = None;
         let compiler = self.edit_graph_compiler(capture.as_ref());
+        let mut restores = ClapRestores::new();
+        let rebuild = self.plan_lane_releases(staged_bus.project(), draft.project(), &mut restores);
+        restores.retain(|id, _| !force_rebuild && !preset_reloads.contains(id));
         let graph = if force_rebuild {
             publication = Some(self.runtime.begin_publication(staged_bus.project())?);
             // A failed active graph may contain a dynamic vendor latency report that
@@ -4420,7 +4524,7 @@ impl EngineService {
                         .runtime
                         .publication_pool(reserved, staged_bus.project())
                         .with_foreign_mutable_updates()
-                        .without_foreign_instances(preset_reloads.iter().copied()),
+                        .without_foreign_instances(preset_reloads.iter().copied().chain(rebuild)),
                 )?,
             )
         };
@@ -4436,7 +4540,7 @@ impl EngineService {
             staged_bus.project(),
             draft.project(),
             graph.as_ref(),
-            ClapRestores::new(),
+            restores,
         )?;
         // Publishing an identical graph would tie a pure control edit to adoption:
         // the callback waits for every shared helper, and an immediate seek/stop
@@ -4735,6 +4839,7 @@ impl EngineService {
                             ClapRestore {
                                 chain: editor.chain.clone(),
                                 values,
+                                lanes: HashSet::new(),
                             },
                         );
                         continue;
@@ -4764,6 +4869,23 @@ impl EngineService {
         Ok((capture, restores))
     }
 
+    // Retain the committed endpoint rather than asking a tenant to serialize the
+    // last automation point. Never reinterpret a failed capture as success.
+    fn committed_lane_targets(&self, ids: &[InstanceId]) -> Vec<InstanceId> {
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                self.runtime
+                    .native_plugin_editor(*id)
+                    .is_some_and(|editor| {
+                        editor.chain.pending_clap_lanes_only()
+                            && self.runtime.capture_controls_ready_for(*id)
+                            && editor.chain.editor_capture_token().is_some()
+                    })
+            })
+            .collect()
+    }
+
     fn stage_live_states_with_retirement(
         &self,
         bus: &mut CommandBus,
@@ -4777,6 +4899,30 @@ impl EngineService {
         // its validated project is the authoritative program. Callers validate
         // candidate changes before reaching this edit-preparation helper.
         if instances.is_empty() || self.compiler.is_semantic_self_clap_profile() {
+            return Ok(None);
+        }
+        let skipped = if self.compiler.external_clap.is_some()
+            && instances.iter().any(|id| {
+                self.runtime
+                    .native_plugin_editor(*id)
+                    .is_some_and(|e| e.chain.is_clap_child())
+            }) {
+            self.runtime
+                .begin_plugin_control_capture()
+                .map(|_guard| self.committed_lane_targets(instances))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let keep = |ids: &[InstanceId]| {
+            ids.iter()
+                .copied()
+                .filter(|id| !skipped.contains(id))
+                .collect::<Vec<_>>()
+        };
+        let instances = &keep(instances)[..];
+        let retiring = &keep(retiring)[..];
+        if instances.is_empty() {
             return Ok(None);
         }
         let approve_loss = |unavailable: &[InstanceId]| -> Result<(), EngineServiceError> {
@@ -5605,7 +5751,7 @@ impl EngineService {
             &project_dir,
             captured,
             None,
-            CaptureProjection::Export(&self.export_clap_instances()),
+            CaptureProjection::CommittedClap(&self.export_clap_instances()),
         )?;
         if !failed.is_empty() {
             return Err(EngineServiceError::ExportPluginStateCaptureFailed(failed));
@@ -6395,7 +6541,7 @@ impl EngineService {
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let (capture, restores) = self.stage_history_move_capture(
+        let (capture, mut restores) = self.stage_history_move_capture(
             &mut base,
             candidate.project(),
             !loop_only
@@ -6413,6 +6559,7 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
+        let rebuild = self.plan_lane_releases(base.project(), candidate.project(), &mut restores);
         let graph = if loop_only
             || (mix_only
                 && !self.strict_supported_profile
@@ -6430,6 +6577,7 @@ impl EngineService {
                     .runtime
                     .publication_pool(&publication, base.project())
                     .with_foreign_mutable_updates()
+                    .without_foreign_instances(rebuild)
                     .live_clap_history(restores.keys().copied()),
             )?;
             Some((publication, graph))
@@ -6526,7 +6674,7 @@ impl EngineService {
             mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
         // Permission/history validation above must succeed before capture has any
         // vendor or storage side effects. Rebase only on a detached CommandBus.
-        let (capture, restores) = self.stage_history_move_capture(
+        let (capture, mut restores) = self.stage_history_move_capture(
             &mut base,
             candidate.project(),
             !loop_only
@@ -6544,6 +6692,7 @@ impl EngineService {
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
         };
+        let rebuild = self.plan_lane_releases(base.project(), candidate.project(), &mut restores);
         let graph = if loop_only
             || (mix_only
                 && !self.strict_supported_profile
@@ -6561,6 +6710,7 @@ impl EngineService {
                     .runtime
                     .publication_pool(&publication, base.project())
                     .with_foreign_mutable_updates()
+                    .without_foreign_instances(rebuild)
                     .live_clap_history(restores.keys().copied()),
             )?;
             Some((publication, graph))
@@ -6870,16 +7020,9 @@ impl EngineService {
         let (incomplete, recovery_ahead_of_manifest) = if active {
             (false, false)
         } else {
-            let captured = self
-                .runtime
-                .capture_external_plugin_states_guarded(self.bus.project(), control_guard.as_ref());
+            let (captured, skipped) = self.capture_for_save(control_guard.as_ref());
             let (failed_instances, _, recovery_ahead) =
-                Self::persist_captured_plugin_states_to_bus(
-                    project_dir,
-                    &captured,
-                    &mut autosave_bus,
-                    true,
-                )?;
+                Self::persist_autosave_states(project_dir, &captured, &mut autosave_bus, &skipped)?;
             (!failed_instances.is_empty(), recovery_ahead)
         };
         let deferred = active
@@ -6908,16 +7051,38 @@ impl EngineService {
         })
     }
 
+    fn capture_for_save(
+        &self,
+        control_guard: Option<&crate::runtime::PluginControlCaptureGuard>,
+    ) -> (crate::graph::ExternalPluginStateCapture, Vec<InstanceId>) {
+        let skipped = if control_guard.is_some() && self.compiler.external_clap.is_some() {
+            self.committed_lane_targets(&self.runtime.live_external_instances())
+        } else {
+            vec![]
+        };
+        let captured = if skipped.is_empty() {
+            self.runtime
+                .capture_external_plugin_states_guarded(self.bus.project(), control_guard)
+        } else {
+            self.runtime
+                .capture_except_guarded(self.bus.project(), control_guard, &skipped)
+        };
+        (captured, skipped)
+    }
+
     fn persist_live_plugin_states_with_context(
         &mut self,
         project_dir: &Path,
         context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
         let control_guard = self.runtime.begin_plugin_control_capture();
-        let captured = self
-            .runtime
-            .capture_external_plugin_states_guarded(self.bus.project(), control_guard.as_ref());
-        self.persist_captured_live_plugin_states_with_context(project_dir, &captured, context)
+        let (captured, skipped) = self.capture_for_save(control_guard.as_ref());
+        self.persist_captured_live_plugin_states_with_context(
+            project_dir,
+            &captured,
+            context,
+            &skipped,
+        )
     }
 
     #[cfg(test)]
@@ -6926,7 +7091,7 @@ impl EngineService {
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
-        self.persist_captured_live_plugin_states_with_context(project_dir, captured, None)
+        self.persist_captured_live_plugin_states_with_context(project_dir, captured, None, &[])
     }
 
     fn persist_captured_live_plugin_states_with_context(
@@ -6934,8 +7099,14 @@ impl EngineService {
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
         context: Option<ApplyContext>,
+        skipped: &[InstanceId],
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
-        self.persist_capture(project_dir, captured, context, CaptureProjection::Live)
+        self.persist_capture(
+            project_dir,
+            captured,
+            context,
+            CaptureProjection::CommittedClap(skipped),
+        )
     }
     fn persist_capture(
         &mut self,
@@ -7002,6 +7173,24 @@ impl EngineService {
 
     /// Persists captured blobs and applies their refs to the supplied bus.
     /// Autosave passes a detached CommandBus clone; manual Save passes the live bus.
+    fn persist_autosave_states(
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        bus: &mut CommandBus,
+        skipped: &[InstanceId],
+    ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
+        Self::stage_captured_plugin_states(
+            project_dir,
+            captured,
+            bus,
+            CaptureProjection::Recovery(skipped),
+            None,
+            true,
+            None,
+        )
+    }
+
+    #[cfg(test)]
     fn persist_captured_plugin_states_to_bus(
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
@@ -7017,6 +7206,7 @@ impl EngineService {
         )
     }
 
+    #[cfg(test)]
     fn persist_captured_plugin_states_to_bus_with_context(
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
@@ -7029,7 +7219,7 @@ impl EngineService {
             captured,
             bus,
             if recovery_projection {
-                CaptureProjection::Recovery
+                CaptureProjection::Recovery(&[])
             } else {
                 CaptureProjection::Live
             },
@@ -7048,8 +7238,8 @@ impl EngineService {
         update_runtime: bool,
         mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
-        let recovery_projection = matches!(projection, CaptureProjection::Recovery);
-        let expected = |id| !matches!(&projection,CaptureProjection::Export(excluded) if excluded.contains(&id));
+        let recovery_projection = matches!(projection, CaptureProjection::Recovery(_));
+        let expected = |id| !matches!(&projection, CaptureProjection::CommittedClap(excluded) | CaptureProjection::Recovery(excluded) if excluded.contains(&id));
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
             .states
@@ -13736,6 +13926,7 @@ impl PendingSaveIntent {
         self,
         service: &mut EngineService,
         captured: &crate::graph::ExternalPluginStateCapture,
+        skipped: &[InstanceId],
     ) -> PreparedSaveReply {
         #[cfg(test)]
         if let Some(hook) = &service.capture_test_current {
@@ -13775,6 +13966,7 @@ impl PendingSaveIntent {
                             &project_dir,
                             captured,
                             context.map(|context| *context),
+                            skipped,
                         )
                     })
                     .and_then(|failed| {
@@ -13791,11 +13983,11 @@ impl PendingSaveIntent {
                 response,
             } => {
                 let mut autosave_bus = service.bus.clone();
-                let result = EngineService::persist_captured_plugin_states_to_bus(
+                let result = EngineService::persist_autosave_states(
                     &project_dir,
                     captured,
                     &mut autosave_bus,
-                    true,
+                    skipped,
                 )
                 .and_then(|(failed, _, recovery_ahead_of_manifest)| {
                     float_persist::write_autosave_with_base_manifest(
@@ -13827,6 +14019,7 @@ impl PendingSaveIntent {
 }
 
 struct PendingPluginCapture {
+    skipped: Vec<InstanceId>,
     origins: Vec<crate::plugin_capture::SandboxCaptureTarget>,
     intents: Vec<PendingSaveIntent>,
     transport_guard: crate::transport::PluginStateCaptureGuard,
@@ -13966,7 +14159,16 @@ fn dispatch_plugin_capture(
             );
         }
     }
-    let job_targets = origins.clone();
+    let skipped: Vec<_> = origins
+        .iter()
+        .filter(|o| o.editor_token.is_some() && o.chain.pending_clap_lanes_only())
+        .map(|o| o.effect.id())
+        .collect();
+    let job_targets: Vec<_> = origins
+        .iter()
+        .filter(|o| !skipped.contains(&o.effect.id()))
+        .cloned()
+        .collect();
     let cancelled = worker.cancellation();
     let job: crate::plugin_capture::CaptureJob =
         Box::new(move || crate::plugin_capture::capture_sandbox_targets(&job_targets, &cancelled));
@@ -13984,6 +14186,7 @@ fn dispatch_plugin_capture(
     }
     service.capture_touched_instances = Some(std::collections::HashSet::new());
     *pending = Some(PendingPluginCapture {
+        skipped,
         origins,
         intents: vec![intent],
         transport_guard,
@@ -14049,11 +14252,21 @@ fn finish_plugin_capture(
                 effect.id() == *instance && effect.plugin_id().backend != PluginBackendKind::BuiltIn
             })
     });
+    let skipped: Vec<_> = pending
+        .origins
+        .iter()
+        .filter(|o| {
+            pending.skipped.contains(&o.effect.id())
+                && capture_target_is_current(service, o)
+                && o.chain.pending_clap_lanes_only()
+        })
+        .map(|o| o.effect.id())
+        .collect();
     service.capture_touched_instances = None;
     let replies = pending
         .intents
         .into_iter()
-        .map(|intent| intent.prepare(service, &captured))
+        .map(|intent| intent.prepare(service, &captured, &skipped))
         .collect::<Vec<_>>();
     // A completed Save must already permit Play; do not release the guard after
     // sending a reply, which could briefly reject a user's immediate next action.
@@ -15035,6 +15248,7 @@ mod async_plugin_capture_tests {
                 failed_instances: vec![instances[0]],
                 sandbox_boundaries: Vec::new(),
             },
+            &[],
         )
         .send(&mut all_queued);
         assert!(all_queued);
@@ -15161,7 +15375,7 @@ mod async_plugin_capture_tests {
             max_generations: 2,
             response,
         }
-        .prepare(&mut service, &captured)
+        .prepare(&mut service, &captured, &[])
         .send(&mut all_queued);
         assert!(all_queued);
 
@@ -15305,6 +15519,7 @@ mod async_plugin_capture_tests {
                 failed_instances: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             },
+            &[],
         )
         .send(&mut all_queued);
         assert!(all_queued);
@@ -15515,7 +15730,7 @@ mod async_plugin_capture_tests {
             max_generations: 2,
             response,
         }
-        .prepare(&mut service, &captured)
+        .prepare(&mut service, &captured, &[])
         .send(&mut all_queued);
         assert!(all_queued);
         let saved = result

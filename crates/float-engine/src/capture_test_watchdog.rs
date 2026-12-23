@@ -342,6 +342,7 @@ fn real_persistence_body(
     finish_plugin_capture(
         &mut engine,
         PendingPluginCapture {
+            skipped: vec![],
             origins: vec![],
             transport_guard: guard,
             control_guard: None,

@@ -481,7 +481,7 @@ crate-type=["cdylib"]
 path="flush.rs"
 [dependencies]
 clack-plugin="=0.1.0"
-clack-extensions={version="=0.1.0",features=["clack-plugin","audio-ports","params"]}
+clack-extensions={version="=0.1.0",features=["clack-plugin","audio-ports","params","state"]}
 "#,
         )
         .unwrap();
@@ -2154,6 +2154,8 @@ fn host_without_clap_child() {
     );
     assert!(rig.pids("test.gain").is_empty());
 }
+#[path = "external_clap/lane_release.rs"]
+mod lane_release;
 #[path = "external_clap/offline.rs"]
 mod offline;
 
