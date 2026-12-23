@@ -15399,6 +15399,25 @@ mod clap_initial_trust_tests {
         chain
     }
     #[test]
+    fn pending_release_never_masks_delivery_failure() {
+        let mut chain = ready();
+        let generation = chain
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        chain
+            .clap_restoring
+            .lock()
+            .unwrap()
+            .insert(0, Some(generation));
+        chain
+            .clap_pending
+            .push((AtomicU64::new(0), AtomicU64::new(0)));
+        assert!(chain.pending_clap_lanes_only());
+        chain.clap_delivery_failed.store(true, Ordering::Release);
+        assert!(!chain.pending_clap_lanes_only());
+    }
+    #[test]
     fn changed_state() {
         let chain = ready();
         chain.set_reflected_state(Some("b".into()));

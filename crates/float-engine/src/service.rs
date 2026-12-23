@@ -75,7 +75,7 @@ struct RetirementCapture {
 enum CaptureProjection<'a> {
     CommittedClap(&'a [InstanceId]),
     Live,
-    Recovery,
+    Recovery(&'a [InstanceId]),
     Retiring {
         instances: &'a [InstanceId],
         undo: Option<bool>,
@@ -4140,6 +4140,14 @@ impl EngineService {
                 rebuild.insert(*instance);
             }
         }
+        // Lane releases must fit in one publication. Retrying cannot enlarge the queue.
+        for (id, plan) in restores.iter() {
+            if plan.lanes.len() > float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS
+                && plan.lanes.len() == plan.values.len()
+            {
+                rebuild.insert(*id);
+            }
+        }
         // A replacement loads the whole committed state, including other released keys.
         restores.retain(|id, _| !rebuild.contains(id));
         rebuild
@@ -4894,14 +4902,14 @@ impl EngineService {
             return Ok(None);
         }
         let skipped = if self.compiler.external_clap.is_some()
-            && retiring.iter().any(|id| {
+            && instances.iter().any(|id| {
                 self.runtime
                     .native_plugin_editor(*id)
                     .is_some_and(|e| e.chain.is_clap_child())
             }) {
             self.runtime
                 .begin_plugin_control_capture()
-                .map(|_guard| self.committed_lane_targets(retiring))
+                .map(|_guard| self.committed_lane_targets(instances))
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -7012,16 +7020,9 @@ impl EngineService {
         let (incomplete, recovery_ahead_of_manifest) = if active {
             (false, false)
         } else {
-            let captured = self
-                .runtime
-                .capture_external_plugin_states_guarded(self.bus.project(), control_guard.as_ref());
+            let (captured, skipped) = self.capture_for_save(control_guard.as_ref());
             let (failed_instances, _, recovery_ahead) =
-                Self::persist_captured_plugin_states_to_bus(
-                    project_dir,
-                    &captured,
-                    &mut autosave_bus,
-                    true,
-                )?;
+                Self::persist_autosave_states(project_dir, &captured, &mut autosave_bus, &skipped)?;
             (!failed_instances.is_empty(), recovery_ahead)
         };
         let deferred = active
@@ -7050,22 +7051,32 @@ impl EngineService {
         })
     }
 
+    fn capture_for_save(
+        &self,
+        control_guard: Option<&crate::runtime::PluginControlCaptureGuard>,
+    ) -> (crate::graph::ExternalPluginStateCapture, Vec<InstanceId>) {
+        let skipped = if control_guard.is_some() && self.compiler.external_clap.is_some() {
+            self.committed_lane_targets(&self.runtime.live_external_instances())
+        } else {
+            vec![]
+        };
+        let captured = if skipped.is_empty() {
+            self.runtime
+                .capture_external_plugin_states_guarded(self.bus.project(), control_guard)
+        } else {
+            self.runtime
+                .capture_except_guarded(self.bus.project(), control_guard, &skipped)
+        };
+        (captured, skipped)
+    }
+
     fn persist_live_plugin_states_with_context(
         &mut self,
         project_dir: &Path,
         context: Option<ApplyContext>,
     ) -> Result<Vec<InstanceId>, EngineServiceError> {
         let control_guard = self.runtime.begin_plugin_control_capture();
-        let skipped = if control_guard.is_some() && self.compiler.external_clap.is_some() {
-            self.committed_lane_targets(&self.runtime.live_external_instances())
-        } else {
-            vec![]
-        };
-        let captured = self.runtime.capture_except_guarded(
-            self.bus.project(),
-            control_guard.as_ref(),
-            &skipped,
-        );
+        let (captured, skipped) = self.capture_for_save(control_guard.as_ref());
         self.persist_captured_live_plugin_states_with_context(
             project_dir,
             &captured,
@@ -7162,6 +7173,24 @@ impl EngineService {
 
     /// Persists captured blobs and applies their refs to the supplied bus.
     /// Autosave passes a detached CommandBus clone; manual Save passes the live bus.
+    fn persist_autosave_states(
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        bus: &mut CommandBus,
+        skipped: &[InstanceId],
+    ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
+        Self::stage_captured_plugin_states(
+            project_dir,
+            captured,
+            bus,
+            CaptureProjection::Recovery(skipped),
+            None,
+            true,
+            None,
+        )
+    }
+
+    #[cfg(test)]
     fn persist_captured_plugin_states_to_bus(
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
@@ -7177,6 +7206,7 @@ impl EngineService {
         )
     }
 
+    #[cfg(test)]
     fn persist_captured_plugin_states_to_bus_with_context(
         project_dir: &Path,
         captured: &crate::graph::ExternalPluginStateCapture,
@@ -7189,7 +7219,7 @@ impl EngineService {
             captured,
             bus,
             if recovery_projection {
-                CaptureProjection::Recovery
+                CaptureProjection::Recovery(&[])
             } else {
                 CaptureProjection::Live
             },
@@ -7208,8 +7238,8 @@ impl EngineService {
         update_runtime: bool,
         mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
-        let recovery_projection = matches!(projection, CaptureProjection::Recovery);
-        let expected = |id| !matches!(&projection,CaptureProjection::CommittedClap(excluded) if excluded.contains(&id));
+        let recovery_projection = matches!(projection, CaptureProjection::Recovery(_));
+        let expected = |id| !matches!(&projection, CaptureProjection::CommittedClap(excluded) | CaptureProjection::Recovery(excluded) if excluded.contains(&id));
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
             .states
@@ -13953,11 +13983,11 @@ impl PendingSaveIntent {
                 response,
             } => {
                 let mut autosave_bus = service.bus.clone();
-                let result = EngineService::persist_captured_plugin_states_to_bus(
+                let result = EngineService::persist_autosave_states(
                     &project_dir,
                     captured,
                     &mut autosave_bus,
-                    true,
+                    skipped,
                 )
                 .and_then(|(failed, _, recovery_ahead_of_manifest)| {
                     float_persist::write_autosave_with_base_manifest(

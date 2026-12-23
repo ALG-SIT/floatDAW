@@ -386,3 +386,150 @@ fn same_child_returns_to_blob_before_capture() {
     check(&s, &mut rt, -9.);
     assert_eq!(pids, rig.pids("test.gain"));
 }
+fn pending_release(rig: &Rig, flush: bool) -> (EngineService, RtProcessor) {
+    if flush {
+        std::fs::write(rig.dir.path().join("state"), []).unwrap();
+    }
+    let mut s = rig.service(audio(signal()), 128);
+    apply(
+        &mut s,
+        vec![wet(if flush {
+            "clap:test.flush"
+        } else {
+            "clap:test.gain"
+        })],
+    );
+    apply(&mut s, vec![point("7", 4.)]);
+    let mut rt = start(&mut s);
+    blocks(&mut rt, 14);
+    assert_eq!(read(&s), 4.);
+    if !flush {
+        s.transport().stop();
+        blocks(&mut rt, 6);
+    }
+    s.undo(&policy(), false).unwrap();
+    s.transport().stop();
+    assert_eq!(read(&s), 4.);
+    (s, rt)
+}
+fn duplicate_pending(flush: bool) {
+    let rig = if flush { flush_rig() } else { Rig::new() };
+    let (mut s, rt) = pending_release(&rig, flush);
+    apply(
+        &mut s,
+        vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+            tracks: vec![TrackId::from_uuid(uid(WET))],
+            seed: uid(0x77),
+            include_clips: true,
+        })],
+    );
+    let copy = &s.project().tracks()[3].chain()[0];
+    assert!(copy.state_ref().is_none());
+    assert_eq!(
+        s.external_clap_value(copy.id(), 7),
+        Some(if flush { 0. } else { -6. })
+    );
+    drop(rt);
+    s.shutdown().unwrap();
+}
+#[test]
+fn pending_release_duplicate_stopped() {
+    duplicate_pending(false);
+}
+#[test]
+fn pending_release_duplicate_live_flush() {
+    duplicate_pending(true);
+}
+#[test]
+fn pending_release_sample_rate() {
+    let rig = Rig::new();
+    let (mut s, rt) = pending_release(&rig, false);
+    s.update_sample_rate(44100).unwrap();
+    assert!(s.project().tracks()[2].chain()[0].state_ref().is_none());
+    drop(rt);
+    s.shutdown().unwrap();
+}
+#[test]
+fn pending_release_direct_autosave() {
+    let rig = Rig::new();
+    let (mut s, rt) = pending_release(&rig, false);
+    let saved = s
+        .autosave_project_status(rig.dir.path(), "test", 1, 4)
+        .unwrap();
+    assert!(!saved.plugin_state_capture_incomplete);
+    drop(rt);
+    s.shutdown().unwrap();
+}
+#[test]
+fn pending_release_worker_save() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, vec![point("7", 4.)]);
+    let (svc, mut rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
+    let tr = svc.transport();
+    tr.play();
+    blocks(&mut rt, 14);
+    tr.stop();
+    blocks(&mut rt, 6);
+    svc.undo(policy(), false).unwrap();
+    let result = svc.save_project(rig.dir.path(), "test").unwrap();
+    assert!(!result.plugin_state_capture_incomplete);
+    let p = float_persist::load_project(rig.dir.path())
+        .into_loaded()
+        .unwrap();
+    assert!(p.project().tracks()[2].chain()[0].state_ref().is_none());
+    drop(rt);
+    svc.shutdown().unwrap();
+}
+#[test]
+fn pending_release_worker_autosave() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, vec![point("7", 4.)]);
+    let (svc, mut rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
+    let tr = svc.transport();
+    tr.play();
+    blocks(&mut rt, 14);
+    tr.stop();
+    blocks(&mut rt, 6);
+    svc.undo(policy(), false).unwrap();
+    let result = svc
+        .autosave_project_status(rig.dir.path(), "test", 1, 4)
+        .unwrap();
+    assert!(!result.plugin_state_capture_incomplete);
+    let p = float_persist::latest_valid_autosave(rig.dir.path()).unwrap();
+    assert!(
+        p.loaded.project().tracks()[2].chain()[0]
+            .state_ref()
+            .is_none()
+    );
+    drop(rt);
+    svc.shutdown().unwrap();
+}
+#[test]
+fn pending_release_large_batch() {
+    let rig = Rig::new();
+    mark(&rig, &["many"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    let pol = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 600);
+    let mut rt = start(&mut s);
+    blocks(&mut rt, 6);
+    let points = (7u32..)
+        .filter(|i| !matches!(*i, 8 | 9))
+        .take(258)
+        .map(|id| point(&id.to_string(), 4.))
+        .collect();
+    s.apply_batch(
+        Batch::new("lanes", points),
+        ApplyContext::execute(Actor::User, Timestamp::new(1), pol.clone()),
+    )
+    .unwrap();
+    blocks(&mut rt, 8);
+    let before = rig.pids("test.gain");
+    s.undo(&pol, false).unwrap();
+    assert_ne!(before, rig.pids("test.gain"));
+    blocks(&mut rt, 8);
+    assert_eq!(read(&s), -6.);
+    drop(rt);
+    s.shutdown().unwrap();
+}
