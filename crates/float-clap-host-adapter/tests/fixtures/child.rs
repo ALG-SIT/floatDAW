@@ -211,6 +211,13 @@ unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> 
     if id(p) == c"test.slow" && !data(p).offline {
         std::thread::sleep(std::time::Duration::from_secs(10));
     }
+    if id(p) == c"test.delay" && marker("hold-activate") {
+        std::fs::write(std::path::Path::new(LOG.unwrap()).join("activating"), []).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while marker("hold-activate") && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     reset(p);
     let d = data(p);
     d.starts += 1;
@@ -443,6 +450,7 @@ unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bo
     if key == 7 && SHORT_RESTART.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(510));
     }
+    if key == 9 && marker("abort-value") { std::process::abort(); }
     if key == 9 && marker("reject-value") {
         return false;
     }
@@ -589,6 +597,9 @@ unsafe extern "C" fn process(
     let d = data(p);
     if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if kind == b"test.gain" && d.starts > 1 && marker("hold-activate") {
+        std::fs::write(std::path::Path::new(LOG.unwrap()).join("after-restart"), []).unwrap();
     }
     if kind == b"test.synth" && d.pending == 42 {
         d.delay = 42;

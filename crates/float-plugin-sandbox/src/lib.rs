@@ -4147,7 +4147,7 @@ impl SandboxGainChain {
             Some(deadline) => self.recv_clap_control(rx, deadline),
             None => recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()),
         }
-        .map_err(|failure| {
+        .map_err(|_| {
             self.transport
                 .health()
                 .store(HEALTH_CRASHED, Ordering::Release);
@@ -4156,11 +4156,6 @@ impl SandboxGainChain {
             {
                 let _ = child.kill();
                 let _ = child.wait();
-            }
-            if cmd.starts_with("initial_values ")
-                && failure == std::sync::mpsc::RecvTimeoutError::Timeout
-            {
-                return SandboxError::Io(std::io::ErrorKind::TimedOut.into());
             }
             SandboxError::Unhealthy
         })?;
@@ -5832,7 +5827,7 @@ impl SandboxGainChain {
         Ok(())
     }
     /// Snapshot a private live candidate after warmup, before applying overrides.
-    /// Only a timeout requires replacement; unsupported replies leave no baseline.
+    /// Replace a hung or crashed candidate; ordinary refusals leave no baseline.
     pub fn snapshot_clap_initial_values(&self, state: Option<String>) -> bool {
         if !self.clap_child || self.clap_initial.get().is_some() {
             return false;
@@ -5847,10 +5842,7 @@ impl SandboxGainChain {
             let start = values.len();
             let line = match self.send_command_and_wait(&format!("initial_values {start}\n")) {
                 Ok(line) => line,
-                Err(SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    return true;
-                }
-                Err(_) => return false,
+                Err(_) => return self.poll_health() == PluginHealth::Crashed,
             };
             let mut words = line.split_ascii_whitespace();
             if words.next() != Some("values")
@@ -15269,6 +15261,61 @@ mod discover_host_binary_tests {
             discover_host_binary_in(None, Some(bin.join("float-desktop")), temp.path(), false),
             Some(raw)
         );
+    }
+}
+
+#[cfg(test)]
+mod clap_initial_trust_tests {
+    use super::*;
+    fn ready() -> SandboxGainChain {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.clap_child = true;
+        chain.set_health(PluginHealth::Available);
+        let generation = chain
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        assert!(
+            chain
+                .clap_initial
+                .set(ClapInitialValues {
+                    generation,
+                    state: Some("a".into()),
+                    values: [(0, 0.5)].into_iter().collect()
+                })
+                .is_ok()
+        );
+        chain.set_reflected_state(Some("a".into()));
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), Some(0.5));
+        chain
+    }
+    #[test]
+    fn changed_state() {
+        let chain = ready();
+        chain.set_reflected_state(Some("b".into()));
+        assert_eq!(chain.clap_initial_value(Some("b"), 0), None);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
+    }
+    #[test]
+    fn uncertain_retirement() {
+        let chain = ready();
+        chain
+            .transport
+            .uncertain_parameter_sequence()
+            .store(1, Ordering::Release);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
+    }
+    #[test]
+    fn failed_delivery() {
+        let chain = ready();
+        chain.clap_delivery_failed.store(true, Ordering::Release);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
+    }
+    #[test]
+    fn unhealthy_tenant() {
+        let chain = ready();
+        chain.set_health(PluginHealth::Crashed);
+        assert_eq!(chain.clap_initial_value(Some("a"), 0), None);
     }
 }
 

@@ -1773,6 +1773,93 @@ fn external_history_live_first_key_save_without_callback() {
     }
 }
 #[test]
+fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
+    for restart in [false, true] {
+        let rig = Rig::new();
+        let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+        apply(&mut s, vec![insert(DRY, 902, "clap:test.delay", 0)]);
+        let mut rt = start(&mut s);
+        for _ in 0..6 {
+            process(&mut rt, 128);
+        }
+        let st = float_persist::store_plugin_state(rig.dir.path(), &[37]).unwrap();
+        let load = Command::LoadPluginPreset(float_core::LoadPluginPreset {
+            instance: iid(902),
+            preset_ref: st.hash,
+            clear_parameter_overrides: false,
+        });
+        apply(&mut s, vec![set("7", 3.), load]);
+        for _ in 0..10 {
+            process(&mut rt, 128);
+        }
+        assert_eq!(read(&s), 3.);
+        let before = s.project().clone();
+        let hold = rig.dir.path().join("hold-activate");
+        std::fs::write(&hold, []).unwrap();
+        let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+        let (result, s) = std::thread::scope(|scope| {
+            let task = scope.spawn(move || (s.undo(&policy, false).map(|_| ()), s));
+            wait_for(|| rig.dir.path().join("activating").exists());
+            if restart {
+                process(&mut rt, 23);
+                wait_for(|| {
+                    process(&mut rt, 128);
+                    rig.dir.path().join("after-restart").exists()
+                });
+            }
+            assert!(!task.is_finished());
+            std::fs::remove_file(hold).unwrap();
+            task.join().unwrap()
+        });
+        for _ in 0..10 {
+            process(&mut rt, 128);
+        }
+        eprintln!(
+            "restart={restart} undo={result:?} health={:?} value={:?}",
+            s.snapshot().plugin_health(),
+            s.external_clap_value(iid(FIXTURE_INSTANCE), 7)
+        );
+        if restart {
+            assert!(matches!(
+                result,
+                Err(EngineServiceError::GraphActivationNotAdmissible)
+            ));
+            assert_eq!(s.project(), &before);
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+        assert_eq!(read(&s), if restart { 3. } else { -9. });
+        assert_eq!(rig.pids("test.gain").len(), 1);
+    }
+}
+#[test]
+fn external_history_live_first_key_get_value_crash_retries_once() {
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("abort-value"), []).unwrap();
+    let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
+    let mut rt = start(&mut s);
+    check_blob_gain(&mut rt, -9.);
+    assert_eq!(read(&s), -9.);
+    assert_eq!(rig.pids("test.gain").len(), 2);
+    apply(&mut s, vec![set("7", 3.)]);
+    check_blob_gain(&mut rt, 3.);
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    assert!(matches!(
+        s.undo(&policy, false),
+        Err(EngineServiceError::Command(
+            float_core::CommandError::ConfirmationRequired { .. }
+        ))
+    ));
+    s.transport().stop();
+    for _ in 0..6 {
+        process(&mut rt, 128);
+    }
+    s.undo(&policy, false).unwrap();
+    assert_eq!(read(&s), -9.);
+    assert_eq!(rig.pids("test.gain").len(), 3);
+}
+#[test]
 fn external_history_live_first_key_timeout_replaces_only_once() {
     let rig = Rig::new();
     let now = Instant::now();
