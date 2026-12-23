@@ -2154,10 +2154,10 @@ fn host_without_clap_child() {
     );
     assert!(rig.pids("test.gain").is_empty());
 }
-#[path = "external_clap/offline.rs"]
-mod offline;
 #[path = "external_clap/lane_release.rs"]
 mod lane_release;
+#[path = "external_clap/offline.rs"]
+mod offline;
 
 #[test]
 fn synth_notes_and_role() {

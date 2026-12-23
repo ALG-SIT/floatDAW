@@ -15218,6 +15218,7 @@ mod async_plugin_capture_tests {
                 failed_instances: vec![instances[0]],
                 sandbox_boundaries: Vec::new(),
             },
+            &[],
         )
         .send(&mut all_queued);
         assert!(all_queued);
@@ -15344,7 +15345,7 @@ mod async_plugin_capture_tests {
             max_generations: 2,
             response,
         }
-        .prepare(&mut service, &captured)
+        .prepare(&mut service, &captured, &[])
         .send(&mut all_queued);
         assert!(all_queued);
 
@@ -15488,6 +15489,7 @@ mod async_plugin_capture_tests {
                 failed_instances: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             },
+            &[],
         )
         .send(&mut all_queued);
         assert!(all_queued);
@@ -15698,7 +15700,7 @@ mod async_plugin_capture_tests {
             max_generations: 2,
             response,
         }
-        .prepare(&mut service, &captured)
+        .prepare(&mut service, &captured, &[])
         .send(&mut all_queued);
         assert!(all_queued);
         let saved = result
