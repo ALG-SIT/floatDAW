@@ -15800,6 +15800,33 @@ mod editor_event_tests {
         ));
     }
 
+    /// Recovery only borrows an emptied slot. Leaving it `Ready` would offer the
+    /// dropped input for rendering again, or block the host from reusing it.
+    #[test]
+    fn recovering_a_retired_input_returns_an_empty_slot_empty() {
+        const FRAMES: usize = 64;
+        let transport = SandboxTransport::create(0).unwrap();
+        let slot = 1;
+        make_input_ready(&transport, slot as u64, FRAMES);
+        transport.input_sequence().store(1, Ordering::Release);
+        transport.retire_ready_inputs();
+        let mut notes = [SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0; 3],
+        }; MAX_BLOCK_PARAM_EVENTS];
+        let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+        assert!(
+            transport
+                .read_input_events_allow_retired(1, &mut notes, &mut params, true, false)
+                .is_some()
+        );
+        assert_eq!(
+            transport.input_owner_load(slot),
+            protocol_v2::SlotOwner::Empty as u32
+        );
+        assert!(transport.reserve_event_staging_slot(1 + SANDBOX_RING_BLOCKS as u64));
+    }
+
     /// While a child recovers the events of a retired input, the host may already
     /// have published a newer block into the same slot. That block is not the one
     /// asked for, and it must stay available: nobody would ever render it again.
@@ -17623,75 +17650,78 @@ mod editor_event_tests {
     #[test]
     fn child_reading_a_retired_slot_does_not_gap_the_stream() {
         const FRAMES: usize = 64;
-        let chain = SandboxGainChain::local_fallback(0);
-        let bus = |level: f32| {
-            let bus = SandboxBusBuffer::new(0, 2, chain.block_frames());
-            for frame in 0..FRAMES {
-                bus.left()[frame].store(level.to_bits(), Ordering::Relaxed);
-                bus.right()[frame].store(level.to_bits(), Ordering::Relaxed);
+        // Generation 2 may be older than the last retired input, or be that input.
+        for retired in [8, 2] {
+            let chain = SandboxGainChain::local_fallback(0);
+            let bus = |level: f32| {
+                let bus = SandboxBusBuffer::new(0, 2, chain.block_frames());
+                for frame in 0..FRAMES {
+                    bus.left()[frame].store(level.to_bits(), Ordering::Relaxed);
+                    bus.right()[frame].store(level.to_bits(), Ordering::Relaxed);
+                }
+                [bus]
+            };
+            let event = |value| SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value,
+            };
+            let process = |level| {
+                chain.process_bus_buffers_rt_block(FRAMES, &bus(level), &bus(0.0));
+                let sequence = chain.input_sequence.load(Ordering::Acquire);
+                let slot = sequence as usize % SANDBOX_RING_BLOCKS;
+                (sequence, chain.transport.read_output_header(slot).unwrap())
+            };
+            for sequence in 1..=8 {
+                assert!(chain.push_parameter_event(event(0.25)));
+                assert_eq!(process(0.1).0, sequence);
             }
-            [bus]
-        };
-        let event = |value| SandboxParameterEvent {
-            sample_offset: 0,
-            parameter_id: 0,
-            value,
-        };
-        let process = |level| {
-            chain.process_bus_buffers_rt_block(FRAMES, &bus(level), &bus(0.0));
-            let sequence = chain.input_sequence.load(Ordering::Acquire);
-            let slot = sequence as usize % SANDBOX_RING_BLOCKS;
-            (sequence, chain.transport.read_output_header(slot).unwrap())
-        };
-        for sequence in 1..=8 {
-            assert!(chain.push_parameter_event(event(0.25)));
-            assert_eq!(process(0.1).0, sequence);
+            // The child now reads generation 2, which the reset retired,
+            // whose slot the parent empties while it publishes block 9.
+            chain
+                .transport
+                .retired_input_sequence()
+                .store(retired, Ordering::Release);
+            assert_eq!(
+                chain.transport.input_generation(2).load(Ordering::SeqCst),
+                2
+            );
+            chain
+                .transport
+                .input_owner_store(2, protocol_v2::SlotOwner::Reading);
+            let (sequence, header) = process(0.5);
+            assert_eq!(sequence, 9);
+            assert_eq!(header.input_render_start, 8 * FRAMES as u64);
+            assert_eq!(header.status, 0);
+            assert_eq!(
+                chain.input_block[0].load(Ordering::Relaxed),
+                0.5_f32.to_bits()
+            );
+            // Until the child is done, nobody else may touch the slot.
+            assert!(!chain.push_parameter_event(event(0.75)));
+            assert_eq!(
+                chain.transport.input_generation(2).load(Ordering::SeqCst),
+                2
+            );
+            chain
+                .transport
+                .input_owner_store(2, protocol_v2::SlotOwner::Empty);
+            assert!(chain.push_parameter_event(event(0.75)));
+            assert_eq!(
+                chain.transport.param_event_count(2).load(Ordering::SeqCst),
+                1
+            );
+            let (sequence, header) = process(0.5);
+            assert_eq!(sequence, 10);
+            assert_eq!(header.input_render_start, 9 * FRAMES as u64);
+            assert_eq!(header.status, 0);
+            assert!(!chain.has_input_gap());
+            chain.begin_activation_quiesce();
+            assert_eq!(
+                chain.poll_activation_quiesce_status(),
+                SandboxActivationQuiesceStatus::Ready
+            );
         }
-        // The reset retired everything so far; the child now reads generation 2,
-        // whose slot the parent empties while it publishes block 9.
-        chain
-            .transport
-            .retired_input_sequence()
-            .store(8, Ordering::Release);
-        assert_eq!(
-            chain.transport.input_generation(2).load(Ordering::SeqCst),
-            2
-        );
-        chain
-            .transport
-            .input_owner_store(2, protocol_v2::SlotOwner::Reading);
-        let (sequence, header) = process(0.5);
-        assert_eq!(sequence, 9);
-        assert_eq!(header.input_render_start, 8 * FRAMES as u64);
-        assert_eq!(header.status, 0);
-        assert_eq!(
-            chain.input_block[0].load(Ordering::Relaxed),
-            0.5_f32.to_bits()
-        );
-        // Until the child is done, nobody else may touch the slot.
-        assert!(!chain.push_parameter_event(event(0.75)));
-        assert_eq!(
-            chain.transport.input_generation(2).load(Ordering::SeqCst),
-            2
-        );
-        chain
-            .transport
-            .input_owner_store(2, protocol_v2::SlotOwner::Empty);
-        assert!(chain.push_parameter_event(event(0.75)));
-        assert_eq!(
-            chain.transport.param_event_count(2).load(Ordering::SeqCst),
-            1
-        );
-        let (sequence, header) = process(0.5);
-        assert_eq!(sequence, 10);
-        assert_eq!(header.input_render_start, 9 * FRAMES as u64);
-        assert_eq!(header.status, 0);
-        assert!(!chain.has_input_gap());
-        chain.begin_activation_quiesce();
-        assert_eq!(
-            chain.poll_activation_quiesce_status(),
-            SandboxActivationQuiesceStatus::Ready
-        );
     }
 
     /// A block that finds the ring full is one lost interval: the render cursor
