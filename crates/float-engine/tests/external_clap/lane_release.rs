@@ -20,10 +20,28 @@ fn blocks(rt: &mut RtProcessor, n: usize) {
         process(rt, 128);
     }
 }
-fn check(s: &EngineService, rt: &mut RtProcessor, expected: f32) {
+fn check(s: &EngineService, rt: &mut RtProcessor, expected: f32) -> f32 {
     s.transport().play();
-    check_blob_gain(rt, expected);
+    // The worker can miss a callback. Require consecutive matching blocks,
+    // not a reply on one particular callback or a silent block.
+    let gain = 10f32.powf(expected / 20.);
+    let mut consecutive = 0;
+    let mut pcm = Vec::new();
+    wait_for(|| {
+        pcm = process(rt, 128);
+        if peak(&pcm) > 0.1
+            && pcm
+                .chunks_exact(2)
+                .all(|x| (x[1] - x[0] * gain).abs() < 1e-6)
+        {
+            consecutive += 1;
+        } else {
+            consecutive = 0;
+        }
+        consecutive == 3
+    });
     assert_eq!(read(s), f64::from(expected));
+    db(&pcm)
 }
 #[test]
 fn no_callback_retire_and_save() {
@@ -239,8 +257,7 @@ fn release_matches_export_and_reopen() {
                     s.transport().play();
                 }
                 let expected = if explicit { 1. } else { -6. };
-                check(&s, &mut rt, expected);
-                let live = db(&process(&mut rt, 128));
+                let live = check(&s, &mut rt, expected);
                 let v = read(&s);
                 s.transport().stop();
                 blocks(&mut rt, 6);
@@ -256,8 +273,7 @@ fn release_matches_export_and_reopen() {
                 drop(s);
                 let mut s = rig.service((p, audio(signal()).1), 128);
                 let mut rt = start(&mut s);
-                check(&s, &mut rt, expected);
-                let reopen = db(&process(&mut rt, 128));
+                let reopen = check(&s, &mut rt, expected);
                 eprintln!(
                     "TABLE undo={undo} explicit={explicit} playing={playing} elapsed={elapsed:?} live={live:.3} value={v} export={ex} saved={after} incomplete={} reopen={reopen:.3}",
                     a.plugin_state_capture_incomplete
@@ -460,9 +476,7 @@ fn pending_release_direct_autosave() {
     drop(rt);
     s.shutdown().unwrap();
 }
-#[test]
-fn pending_release_worker_save() {
-    let rig = Rig::new();
+fn pending_worker(rig: &Rig) -> (float_engine::EngineServiceThread, RtProcessor) {
     let mut s = rig.service(existing("test.gain"), 128);
     apply(&mut s, vec![point("7", 4.)]);
     let (svc, mut rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
@@ -472,6 +486,12 @@ fn pending_release_worker_save() {
     tr.stop();
     blocks(&mut rt, 6);
     svc.undo(policy(), false).unwrap();
+    (svc, rt)
+}
+#[test]
+fn pending_release_worker_save() {
+    let rig = Rig::new();
+    let (svc, rt) = pending_worker(&rig);
     let result = svc.save_project(rig.dir.path(), "test").unwrap();
     assert!(!result.plugin_state_capture_incomplete);
     let p = float_persist::load_project(rig.dir.path())
@@ -484,15 +504,7 @@ fn pending_release_worker_save() {
 #[test]
 fn pending_release_worker_autosave() {
     let rig = Rig::new();
-    let mut s = rig.service(existing("test.gain"), 128);
-    apply(&mut s, vec![point("7", 4.)]);
-    let (svc, mut rt) = float_engine::EngineServiceThread::spawn(s).unwrap();
-    let tr = svc.transport();
-    tr.play();
-    blocks(&mut rt, 14);
-    tr.stop();
-    blocks(&mut rt, 6);
-    svc.undo(policy(), false).unwrap();
+    let (svc, rt) = pending_worker(&rig);
     let result = svc
         .autosave_project_status(rig.dir.path(), "test", 1, 4)
         .unwrap();
