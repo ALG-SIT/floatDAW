@@ -4218,7 +4218,9 @@ impl GraphCompiler {
                 &processors,
                 block_frames,
                 pool,
-                self.profile == CompileProfile::SemanticMusicMaking,
+                // Only live graph edits continue the same stream. Offline passes
+                // reuse the child, but need a full delay of silence in each FIFO.
+                self.profile == CompileProfile::SemanticMusicMaking && !self.offline_rendering,
             );
             tracks.push(CompiledTrack {
                 staged,

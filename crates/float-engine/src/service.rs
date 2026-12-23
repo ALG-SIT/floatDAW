@@ -9975,6 +9975,48 @@ mod offline_graph_cache_tests {
     }
 
     #[test]
+    fn repeated_offline_render_starts_with_a_fresh_fifo_on_the_same_processor() {
+        let (project, media, instance) = offline_alignment_fixture(true);
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_max_block_frames(256);
+        let cache = Mutex::new(None);
+        // End halfway through the delayed 128-frame ramp. The old FIFO still
+        // contains its second half, and the last submission was only 64 frames.
+        let render = || {
+            let audio =
+                render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 320, None)
+                    .unwrap();
+            let editor = cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .graph
+                .native_plugin_editor(instance)
+                .unwrap();
+            (audio.samples, editor)
+        };
+        let (first, original) = render();
+        let (second, retained) = render();
+        assert!(original.same_processor(&retained));
+        // Check the old tail and the new onset independently: clearing only
+        // the FIFO samples would still move the new ramp from frame 256 to 192.
+        let onset = |samples: &[f32]| {
+            samples
+                .chunks_exact(2)
+                .enumerate()
+                .skip(128)
+                .find(|(_, frame)| frame[0] != 0.0)
+                .map(|(index, _)| index)
+        };
+        assert_eq!(onset(&first), Some(256));
+        assert_eq!(onset(&second), onset(&first));
+        assert!(second[..128 * 2].iter().all(|&sample| sample == 0.0));
+        assert_eq!(first, second);
+    }
+
+    #[test]
     fn offline_warmup_rebase_matches_render_with_large_sandbox_capacity() {
         let compiler = GraphCompiler::new().with_max_block_frames(1024);
         let (project, media, _) = offline_alignment_fixture(true);
