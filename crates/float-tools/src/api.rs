@@ -6086,7 +6086,7 @@ pub fn graph_activation_refusal(error: &EngineServiceError) -> Option<ToolError>
             "A plug-in is still finishing the previous transport change or edit. Nothing was changed.",
         )
         .with_detail("reason", "graph_activation_busy")
-        .with_hint("Wait about 100 ms, then send the same request again."),
+        .with_hint("Wait about 100 ms, then send the same request again. If it is still busy after three tries, stop playback and retry. If it stays busy, stop retrying because a plug-in is not responding."),
         EngineServiceError::GraphActivationRecoveryRequired => ToolError::new(
             ToolErrorCode::Internal,
             "A plug-in lost part of its input and must recover before the next edit. Nothing was changed.",

@@ -209,6 +209,7 @@ target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗�
 
 トラックのsoloなどの編集で `audio graph activation is busy` が返った場合は、処理中のcallback／helperが完了してから再試行する。
 このとき変更は反映されていない。文面ではなく `error.tool_error.code` が `busy` であることで判定し、約100 ms待って同じ要求を送る。
+3回続けて `busy` が返ったら同じ間隔で繰り返さず、再生を止めてから送り直す。それでも `busy` が続く場合は応答していないプラグインがあるので、`reinstantiate_plugins` で対象を作り直す。
 MCPとAIパートナーのツールも同じ `busy` を返す。`details.reason` が `plugin_recovery_required` のときは待っても解消しないので、次の手順を使う。
 `audio graph activation requires plug-in recovery` は別の状態であり、待機だけで解消するとは限らない。
 起動中にhelperが入力区間を取りこぼすと、healthが `available` でも最終レシートに `InputGap` が残り、安全なgraph切替を拒否する。
