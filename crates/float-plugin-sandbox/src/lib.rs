@@ -18413,6 +18413,88 @@ mod editor_event_tests {
         );
     }
 
+    /// VST3 and AU children drop the first packet after a seek or stop. Only the
+    /// reset that dropped the final packet settles it; every missing fact waits.
+    #[test]
+    fn native_quiesce_accepts_only_a_packet_dropped_by_a_finished_reset() {
+        for case in [
+            "settled",
+            "older packet retired",
+            "other epoch accepted",
+            "no epoch accepted",
+            "reset pending",
+            "barrier closed",
+            "manual value uncertain",
+        ] {
+            for retained in [false, true] {
+                let chain = SandboxGainChain::local_fallback(0);
+                let transport = &chain.transport;
+                transport.input_sequence().store(2, Ordering::Release);
+                transport
+                    .retired_input_sequence()
+                    .store(2, Ordering::Release);
+                transport
+                    .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + 2 * 8)
+                    .store(7, Ordering::Release);
+                transport.complete_epoch_reset(7);
+                match case {
+                    "older packet retired" => transport
+                        .retired_input_sequence()
+                        .store(1, Ordering::Release),
+                    "other epoch accepted" => transport.complete_epoch_reset(6),
+                    "no epoch accepted" => transport
+                        .atomic_u32(EPOCH_ACCEPTED_VALID)
+                        .store(0, Ordering::Release),
+                    "reset pending" => transport.request_epoch_reset(8),
+                    "barrier closed" => assert!(transport.begin_epoch_barrier()),
+                    "manual value uncertain" => transport
+                        .uncertain_parameter_sequence()
+                        .store(1, Ordering::Release),
+                    _ => {}
+                }
+                chain.begin_activation_quiesce();
+                let status = if retained {
+                    chain.poll_activation_quiesce_preserving_output()
+                } else {
+                    chain.poll_activation_quiesce_status()
+                };
+                let expected = if case == "settled" {
+                    SandboxActivationQuiesceStatus::Ready
+                } else {
+                    SandboxActivationQuiesceStatus::Pending
+                };
+                assert_eq!(status, expected, "{case} retained={retained}");
+            }
+        }
+    }
+
+    /// A refusal keeps the final output for the old graph. An activation that is
+    /// cancelled after the discard keeps its proof for the next attempt.
+    #[test]
+    fn deferred_discard_survives_refusal_and_cancellation() {
+        let chain = SandboxGainChain::local_fallback(0);
+        assert!(!chain.process_block_rt(64));
+        let block =
+            chain.transport.input_sequence().load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        for owner in [
+            protocol_v2::SlotOwner::Ready,
+            protocol_v2::SlotOwner::Empty,
+            protocol_v2::SlotOwner::Empty,
+        ] {
+            chain.begin_activation_quiesce();
+            chain.discard_quiesced_output();
+            assert_eq!(
+                chain.poll_activation_quiesce_deferring_discard(),
+                SandboxActivationQuiesceStatus::Ready
+            );
+            if owner == protocol_v2::SlotOwner::Empty {
+                chain.discard_quiesced_output();
+            }
+            assert_eq!(chain.transport.output_owner_load(block), owner as u32);
+            chain.resume_activation_quiesce();
+        }
+    }
+
     #[test]
     fn quiesce_accepts_certified_consumed_final_ok_receipt() {
         let chain = SandboxGainChain::local_fallback(0);
