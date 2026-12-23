@@ -132,6 +132,12 @@ unsafe extern "C" fn create(
     if let Some(root) = LOG {
         use std::io::Write;
         let id = CStr::from_ptr(name).to_str().unwrap();
+        if id == "test.busy" {
+            if let Some(path) = std::env::args_os().skip_while(|s| s != "--audio-shm").nth(1) {
+                let record = std::path::Path::new(root).join(format!("{}.shm", std::process::id()));
+                std::fs::write(record, path.to_string_lossy().as_bytes()).unwrap();
+            }
+        }
         let log = std::path::Path::new(root).join(format!("{id}.pid"));
         // Only the first incarnation crashes; explicit retry restores sound.
         abort = !log.exists();
@@ -436,6 +442,9 @@ fn quiet() -> bool {
 unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bool {
     if key == 7 && SHORT_RESTART.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(510));
+    }
+    if key == 9 && marker("reject-value") {
+        return false;
     }
     if id(p) == c"test.busy" && key == 9 {
         loop {

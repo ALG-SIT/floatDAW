@@ -298,6 +298,7 @@ fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
 type ClapUpdates = Vec<(
     Arc<float_plugin_sandbox::SandboxGainChain>,
     float_plugin_sandbox::SandboxParameterEvent,
+    bool, // Restoring a removed key: no model override protects the next capture.
 )>;
 
 fn committed_foreign_parameter_updates(
@@ -4098,10 +4099,29 @@ impl EngineService {
                             parameter_id,
                             value,
                         },
+                        false,
+                    ));
+                }
+                for key in old
+                    .params()
+                    .keys()
+                    .filter(|key| !effect.params().contains_key(*key))
+                {
+                    let value = crate::graph::clap_restore_value(&editor.chain, effect, key)
+                        .ok_or_else(crate::graph::clap_edit_error)?;
+                    clap_updates.push((
+                        editor.chain.clone(),
+                        float_plugin_sandbox::SandboxParameterEvent {
+                            parameter_id: crate::graph::external_clap_parameter_id(key)
+                                .ok_or_else(crate::graph::clap_edit_error)?,
+                            sample_offset: 0,
+                            value,
+                        },
+                        true,
                     ));
                 }
                 if !editor.chain.can_queue_clap_parameters(
-                    clap_updates[start..].iter().map(|(_, e)| e.parameter_id),
+                    clap_updates[start..].iter().map(|(_, e, _)| e.parameter_id),
                 ) {
                     return Err(crate::graph::clap_edit_error().into());
                 }
@@ -4110,7 +4130,11 @@ impl EngineService {
         Ok(clap_updates)
     }
     fn deliver_clap_updates(&self, clap_updates: ClapUpdates) {
-        for (chain, event) in clap_updates {
+        for (chain, event, restore) in clap_updates {
+            if restore {
+                chain.deliver_clap_restore(event);
+                continue;
+            }
             chain.deliver_clap_edit(
                 event,
                 self.transport().is_playing() || self.transport().is_recording(),
@@ -4642,17 +4666,15 @@ impl EngineService {
     ) -> Result<Option<StagedEditCapture>, EngineServiceError> {
         let mut retiring =
             self.retiring_external_instances(candidate, &self.runtime.live_external_instances());
-        // Removing an override requires a fresh child: the old value may have
+        // Without a trusted live baseline we need a fresh child: the old value may have
         // come from an opaque preset, not the parameter's factory default.
         // Capture the departing history endpoint before releasing its tenant.
         if self.compiler.external_clap.is_some() {
             for old in base.project().tracks().iter().flat_map(|t| t.chain()) {
                 if old.plugin_id().backend == PluginBackendKind::Clap
                     && !retiring.contains(&old.id())
-                    && self
-                        .runtime
-                        .native_plugin_editor(old.id())
-                        .is_some_and(|e| e.chain.is_clap_child())
+                    && let Some(editor) = self.runtime.native_plugin_editor(old.id())
+                    && editor.chain.is_clap_child()
                     && let Some(next) = candidate
                         .tracks()
                         .iter()
@@ -4663,6 +4685,16 @@ impl EngineService {
                         .keys()
                         .any(|key| !next.params().contains_key(key))
                 {
+                    if self.transport().is_playing()
+                        && old.state_ref() == next.state_ref()
+                        && old.params().keys().all(|key| {
+                            next.params().contains_key(key)
+                                || crate::graph::clap_restore_value(&editor.chain, next, key)
+                                    .is_some()
+                        })
+                    {
+                        continue;
+                    }
                     retiring.push(old.id());
                 }
             }
@@ -6352,7 +6384,8 @@ impl EngineService {
                 &self
                     .runtime
                     .publication_pool(&publication, base.project())
-                    .with_foreign_mutable_updates(),
+                    .with_foreign_mutable_updates()
+                    .live_clap_history(self.transport().is_playing()),
             )?;
             Some((publication, graph))
         };
@@ -6481,7 +6514,8 @@ impl EngineService {
                 &self
                     .runtime
                     .publication_pool(&publication, base.project())
-                    .with_foreign_mutable_updates(),
+                    .with_foreign_mutable_updates()
+                    .live_clap_history(self.transport().is_playing()),
             )?;
             Some((publication, graph))
         };

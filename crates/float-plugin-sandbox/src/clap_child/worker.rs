@@ -208,6 +208,9 @@ pub fn run_clap_audio_child_with_options(
                             }
                             // A value is readable on main at any time. Parking the
                             // worker for it would drop audio on every read.
+                            "initial_values" => {
+                                initial_values(&mut instance, contract, &transport, arg)
+                            }
                             "param" => control(&mut instance, contract, cmd, arg),
                             "save" | "load" => {
                                 signal(&gate, PAUSE, PARKED, &mut parent, &worker)?;
@@ -286,6 +289,25 @@ fn restart_requested(instance: &mut ChildClapInstance) -> bool {
         instance.callback();
     }
     restart
+}
+// At most 576 * (10 decimal digits + colon + 16 hex digits + space) plus
+// the header fits in MAX_CONTROL_LINE_BYTES. No vendor strings cross here.
+fn initial_values(
+    instance: &mut ChildClapInstance,
+    contract: &ReadyMessage,
+    t: &SandboxTransport,
+    arg: &str,
+) -> Result<String, &'static str> {
+    use std::fmt::Write;
+    let start = arg.parse::<usize>().map_err(|_| "bad page")?;
+    let generation = t.atomic_u32(PARAMETER_DOMAIN_KIND).load(Ordering::SeqCst);
+    let writable = contract.parameters.iter().filter(|p| !p.read_only);
+    let mut line = format!("values {generation} {}", writable.clone().count());
+    for p in writable.skip(start).take(CLAP_VALUE_PAGE) {
+        let v = instance.value(p.id).ok_or("value unavailable")?;
+        write!(line, " {}:{:x}", p.id, v.to_bits()).map_err(|_| "bad value")?;
+    }
+    Ok(line)
 }
 // Called exclusively on main. `save` and `load` run after the worker
 // acknowledged the block boundary.
