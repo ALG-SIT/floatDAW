@@ -29,7 +29,7 @@ Unhealthyな起動は上限時間付きで待ち、失敗を明示する。新�
 
 Noteとcontroller eventはzero-based MIDI channelを持ち、既存fileではchannel 0を既定値とする。Schema 10でProgram Change（0〜127）とeventごとのchannelを追加した。Schema 9以前の対応fileはchannel 0へmigrationする。Hostのmusical timeはcanonical TempoMap/MeterMapから計算してblockごとに公開し、停止時にはplayingをclearする。
 
-VST3の初期化では、`setActive(true)` の成功後、`setProcessing(true)` の前に、制御スレッドでイベント入力バス0の `IMidiMapping` をチャンネルごとに取得する。コントローラーの初期化直後には、Vitalのように、問い合わせが成功しても異なるCCに同一の仮IDを返す音源がある。処理中は保存した対応表から `IParameterChanges` に変換し、割り当てのないCCは無視する。
+VST3の初期化では、`setActive(true)` の成功後、`setProcessing(true)` の前に、制御スレッドでイベント入力バス0の `IMidiMapping` をチャンネルごとに取得する。SDKの指定は `UI-thread & Connected` である。Vitalではコンポーネントとコントローラーの接続前は異なるCCへの問い合わせが同じID 0で成功し、接続直後から個別のIDが返る。Program Change（130）は `kCountCtrlNumber` と同じ値で、隣のチャンネルのCC0を返す音源がある。`kIsProgramChange` を持つパラメーターがある場合だけ130を問い合わせ、成功した割り当て先がそのいずれかと一致する場合だけ採用する。処理中は保存した対応表から `IParameterChanges` に変換し、割り当てのないCCは無視する。
 
 AU host callbackとsandbox ring payloadは、processing pathでlockやallocationを行わず、上限付きatomic snapshotを使う。
 
