@@ -60,6 +60,7 @@ const STOP_RELEASE_EVENT_BUDGET: usize = 1_024;
 /// Deterministic multi-bus sandbox tenant used by routing regression tests.
 const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
 const CONTEXT_GAIN_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-context-gain-test";
+const RESET_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-reset-test";
 
 pub(crate) fn clap_edit_error() -> GraphCompileError {
     GraphCompileError::UnsupportedProfile {
@@ -609,6 +610,7 @@ fn preload_foreign_processors(
                     if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test"
                         && effect.plugin_id().id != "dev.floatdaw.sandbox-gain"
                         && effect.plugin_id().id != CONTEXT_GAIN_TEST_PLUGIN_ID
+                        && effect.plugin_id().id != RESET_TEST_PLUGIN_ID
                         && effect.plugin_id().id != MULTIBUS_TEST_PLUGIN_ID =>
                 {
                     let Some(target) = float_plugin::resolve_vst3_target(&effect.plugin_id().id)
@@ -3228,6 +3230,7 @@ impl GraphCompiler {
                     if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test"
                         && effect.plugin_id().id != "dev.floatdaw.sandbox-quiescence-test"
                         && effect.plugin_id().id != CONTEXT_GAIN_TEST_PLUGIN_ID
+                        && effect.plugin_id().id != RESET_TEST_PLUGIN_ID
                         && effect.plugin_id().id != MULTIBUS_TEST_PLUGIN_ID
                     {
                         // Any scanned VST3 resolves here: a class id or bundle
@@ -3365,13 +3368,19 @@ impl GraphCompiler {
                                 continue;
                             }
                         }
-                    } else if effect.plugin_id().id == CONTEXT_GAIN_TEST_PLUGIN_ID {
+                    } else if matches!(
+                        effect.plugin_id().id.as_str(),
+                        CONTEXT_GAIN_TEST_PLUGIN_ID | RESET_TEST_PLUGIN_ID
+                    ) {
+                        let tenant = if effect.plugin_id().id == RESET_TEST_PLUGIN_ID {
+                            "builtin-test:dev.floatdaw.sandbox-reset"
+                        } else {
+                            "builtin-test:dev.floatdaw.sandbox-context-gain"
+                        };
                         let chain = match std::env::var_os("FLOAT_PLUGIN_HOST") {
-                            Some(host) => SandboxGainChain::spawn_tenant(
-                                PathBuf::from(host),
-                                "builtin-test:dev.floatdaw.sandbox-context-gain",
-                                0,
-                            ),
+                            Some(host) => {
+                                SandboxGainChain::spawn_tenant(PathBuf::from(host), tenant, 0)
+                            }
                             None => Err(float_plugin_sandbox::SandboxError::Unhealthy),
                         };
                         match chain {
@@ -7581,6 +7590,7 @@ impl CompiledGraph {
     }
 
     /// Polls each retained sandbox's live owner words and final published request.
+    /// Once all are ready, releases the outputs that replacement streams must skip.
     pub(crate) fn sandbox_activation_quiescent(&self, candidate: &Self) -> bool {
         let mut ready = true;
         for track in &self.tracks {
@@ -7594,16 +7604,38 @@ impl CompiledGraph {
                     if chain.health() == PluginHealth::Crashed {
                         continue;
                     }
-                    ready &= if self.retains_sandbox_stream(candidate, chain) {
-                        chain.poll_activation_quiesce_preserving_output()
-                            == float_plugin_sandbox::SandboxActivationQuiesceStatus::Ready
-                    } else {
-                        chain.poll_activation_quiesce()
-                    };
+                    ready &= self.poll_sandbox_activation(candidate, chain)
+                        == float_plugin_sandbox::SandboxActivationQuiesceStatus::Ready;
                 }
             }
         }
-        ready
+        if !ready {
+            return false;
+        }
+        // Only now is no child left that can refuse. Discarding earlier would cost
+        // the old graph a block and make an immediate retry ask for recovery.
+        for processor in self.tracks.iter().flat_map(|track| &track.processors) {
+            if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                && candidate.shares_sandbox_chain(processor.instance_id, chain)
+                && !self.retains_sandbox_stream(candidate, chain)
+            {
+                chain.discard_quiesced_output();
+            }
+        }
+        true
+    }
+
+    /// Polls one shared child without using up its final output.
+    fn poll_sandbox_activation(
+        &self,
+        candidate: &Self,
+        chain: &Arc<SandboxGainChain>,
+    ) -> float_plugin_sandbox::SandboxActivationQuiesceStatus {
+        if self.retains_sandbox_stream(candidate, chain) {
+            chain.poll_activation_quiesce_preserving_output()
+        } else {
+            chain.poll_activation_quiesce_deferring_discard()
+        }
     }
 
     pub(crate) fn sandbox_activation_recreate_required(&self, candidate: &Self) -> bool {
@@ -7618,11 +7650,7 @@ impl CompiledGraph {
                     if chain.health() == PluginHealth::Crashed {
                         return false;
                     }
-                    return (if self.retains_sandbox_stream(candidate, chain) {
-                        chain.poll_activation_quiesce_preserving_output()
-                    } else {
-                        chain.poll_activation_quiesce_status()
-                    })
+                    return self.poll_sandbox_activation(candidate, chain)
                         == float_plugin_sandbox::SandboxActivationQuiesceStatus::RecreateRequired;
                 }
                 false

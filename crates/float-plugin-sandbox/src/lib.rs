@@ -2832,7 +2832,39 @@ impl SandboxGainChain {
 
     /// Polls the bounded frozen barrier and distinguishes an invalid receipt from pending work.
     pub fn poll_activation_quiesce_status(&self) -> SandboxActivationQuiesceStatus {
+        let status = self.poll_activation_quiesce_status_with_output(false);
+        if status == SandboxActivationQuiesceStatus::Ready {
+            self.discard_quiesced_output();
+        }
+        status
+    }
+
+    /// Polls like [`Self::poll_activation_quiesce_status`] but leaves a valid final
+    /// output in place. Other children may still refuse the activation. The old
+    /// graph then keeps playing and owes that output, and a retry must find it.
+    /// Call [`Self::discard_quiesced_output`] once every child is ready.
+    pub fn poll_activation_quiesce_deferring_discard(&self) -> SandboxActivationQuiesceStatus {
         self.poll_activation_quiesce_status_with_output(false)
+    }
+
+    /// Releases the validated final output that a replacement stream must not play.
+    /// Does nothing before the barrier is ready or when no output is left.
+    pub fn discard_quiesced_output(&self) {
+        if !self.quiesce_complete.load(Ordering::Acquire) {
+            return;
+        }
+        let watermark = self.quiesce_watermark.load(Ordering::Acquire);
+        if !self.transport.begin_output_read_for_quiesce(watermark) {
+            return;
+        }
+        // The activation can still be cancelled. Keep the proof for the next one.
+        if let Ok(header) = self
+            .transport
+            .read_output_header(watermark as usize % SANDBOX_RING_BLOCKS)
+        {
+            self.activation_receipt_certificate.store(&header);
+        }
+        self.transport.end_output_read(watermark);
     }
 
     /// Checks the same barrier but retains its final validated READY output for
@@ -2844,7 +2876,7 @@ impl SandboxGainChain {
 
     fn poll_activation_quiesce_status_with_output(
         &self,
-        preserve_output: bool,
+        retains_stream: bool,
     ) -> SandboxActivationQuiesceStatus {
         if self.quiesce_recreate_required.load(Ordering::Acquire) {
             return SandboxActivationQuiesceStatus::RecreateRequired;
@@ -2932,8 +2964,33 @@ impl SandboxGainChain {
             // Wait for reset completion and certain manual controls. Once set,
             // quiesce_complete also serves later candidates on this closed gate,
             // even without retention. It grants no capture token or output receipt.
-            if self.clap_child
-                && preserve_output
+            //
+            // VST3 and AU workers drop that packet too. They must also have
+            // accepted its epoch, which a child that never resets does not do.
+            // Their replacement stream discards the prior receipt anyway, so
+            // retention is not required.
+            let packet_retired_by_reset = if self.clap_child {
+                retains_stream
+            } else {
+                self.transport.pending_epoch_reset().is_none()
+                    && self
+                        .transport
+                        .atomic_u32(EPOCH_ACCEPTED_VALID)
+                        .load(Ordering::Acquire)
+                        != 0
+                    && self
+                        .transport
+                        .atomic_u64(EPOCH_ACCEPTED_TARGET)
+                        .load(Ordering::Acquire)
+                        == self
+                            .transport
+                            .atomic_u64(
+                                INPUT_TRANSPORT_EPOCH_BASE
+                                    + watermark as usize % SANDBOX_RING_BLOCKS * 8,
+                            )
+                            .load(Ordering::Acquire)
+            };
+            if packet_retired_by_reset
                 && self
                     .transport
                     .retired_input_sequence()
@@ -3049,10 +3106,10 @@ impl SandboxGainChain {
                     && h.input_render_start == input_render
                     && h.delivery_render_start == input_delivery
             });
-        if valid && preserve_output {
+        if valid {
             // The frozen publisher and completed child cannot rewrite this slot.
-            // Return Read ownership to Ready, not Empty: the resumed stream still
-            // owes this exact previous-block receipt to its retained FIFO.
+            // Return Read ownership to Ready, not Empty: a retained stream, or the
+            // old graph after a refusal, still owes this exact receipt to its FIFO.
             self.transport
                 .output_owner_store(block, protocol_v2::SlotOwner::Ready);
         } else {
@@ -8107,37 +8164,10 @@ pub fn run_context_gain_audio_child(path: impl AsRef<Path>) -> Result<(), Sandbo
 #[doc(hidden)]
 pub const VST3_LATENCY_FIXTURE_MANIFEST: &str = "float-vst3-latency-fixture.txt";
 
-/// Upper bound on the physical delay a latency fixture allocates (about 21 s at 48 kHz).
-#[cfg(feature = "vst3-latency-fixture")]
-const VST3_LATENCY_FIXTURE_MAX_SAMPLES: u32 = 1 << 20;
-
-/// Runs a test-only stand-in for the VST3 tenant protocol.
-///
-/// Compiled only with the non-default `vst3-latency-fixture` feature. The
-/// parent spawns it exactly like an SDK-backed VST3 child (`--tenant
-/// vst3:bundle --vst3-bundle <dir>`), so the production READY admission sees
-/// the raw latency read from `<dir>/float-vst3-latency-fixture.txt`. The child
-/// physically delays both stereo channels by that same number of samples with
-/// a delay line allocated before its processing loop. It is a deterministic
-/// protocol fixture, not native plug-in or SDK qualification, and only the
-/// `vst3_latency_fixture_child` example calls it.
-#[cfg(feature = "vst3-latency-fixture")]
-#[doc(hidden)]
-pub fn run_vst3_latency_fixture_child(
-    path: impl AsRef<Path>,
-    bundle: impl AsRef<Path>,
-    max_block_frames: usize,
-) -> Result<(), SandboxError> {
-    let manifest = std::fs::read_to_string(bundle.as_ref().join(VST3_LATENCY_FIXTURE_MANIFEST))?;
-    let latency = manifest
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|latency| *latency <= VST3_LATENCY_FIXTURE_MAX_SAMPLES)
-        .ok_or_else(|| SandboxError::SharedMemory("invalid latency fixture manifest".to_owned()))?;
+fn protocol_fixture_ready(latency: u32, max_block_frames: usize) -> ReadyMessage {
     // Mirrors the SDK child's READY shape: raw latency, Audio IPC v2
     // acknowledgement and the default (fixed-size) subspan qualification.
-    let ready = ReadyMessage {
+    ReadyMessage {
         latency,
         parameters: [0, 1, 2, 7]
             .into_iter()
@@ -8168,7 +8198,49 @@ pub fn run_vst3_latency_fixture_child(
         offline_rendering_enabled: None,
         ipc_v2: Some(protocol_v2::IpcHandshake::current(max_block_frames as u32)),
         subspan_qualification: SubspanQualification::default(),
-    };
+    }
+}
+
+/// Runs the deterministic tenant that resets like a native plug-in.
+///
+/// A seek or stop changes the timeline epoch. This child then drops that block
+/// without an output, clears its delay and acknowledges the reset, as the VST3
+/// and AU workers do. `builtin-test:dev.floatdaw.sandbox-gain` never resets.
+#[doc(hidden)]
+pub fn run_reset_test_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
+    let ready = protocol_fixture_ready(0, MAX_SANDBOX_BLOCK_FRAMES);
+    run_audio_child_with_delay(path, None, false, Some(ready), |_| FixedDelay::new(0))
+}
+
+/// Upper bound on the physical delay a latency fixture allocates (about 21 s at 48 kHz).
+#[cfg(feature = "vst3-latency-fixture")]
+const VST3_LATENCY_FIXTURE_MAX_SAMPLES: u32 = 1 << 20;
+
+/// Runs a test-only stand-in for the VST3 tenant protocol.
+///
+/// Compiled only with the non-default `vst3-latency-fixture` feature. The
+/// parent spawns it exactly like an SDK-backed VST3 child (`--tenant
+/// vst3:bundle --vst3-bundle <dir>`), so the production READY admission sees
+/// the raw latency read from `<dir>/float-vst3-latency-fixture.txt`. The child
+/// physically delays both stereo channels by that same number of samples with
+/// a delay line allocated before its processing loop. It is a deterministic
+/// protocol fixture, not native plug-in or SDK qualification, and only the
+/// `vst3_latency_fixture_child` example calls it.
+#[cfg(feature = "vst3-latency-fixture")]
+#[doc(hidden)]
+pub fn run_vst3_latency_fixture_child(
+    path: impl AsRef<Path>,
+    bundle: impl AsRef<Path>,
+    max_block_frames: usize,
+) -> Result<(), SandboxError> {
+    let manifest = std::fs::read_to_string(bundle.as_ref().join(VST3_LATENCY_FIXTURE_MANIFEST))?;
+    let latency = manifest
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|latency| *latency <= VST3_LATENCY_FIXTURE_MAX_SAMPLES)
+        .ok_or_else(|| SandboxError::SharedMemory("invalid latency fixture manifest".to_owned()))?;
+    let ready = protocol_fixture_ready(latency, max_block_frames);
     run_audio_child_with_delay(path, None, false, Some(ready), |_| ExactDelay::new(latency))
 }
 
