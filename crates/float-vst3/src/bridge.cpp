@@ -1170,20 +1170,6 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, in
         // The SDK contract requires an initialized controller before the host
         // installs its component handler.
         handle.controller->setComponentHandler(&handle.handler);
-        IMidiMapping* mapping = nullptr;
-        if (handle.controller->queryInterface(
-                IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
-            for (int16 channel = 0; channel < 16; ++channel) {
-                for (int32 controller = 0; controller <= kCtrlProgramChange; ++controller) {
-                    ParamID parameter = kNoParamId;
-                    if (mapping->getMidiControllerAssignment(
-                            0, channel, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
-                        handle.midi_mapping[channel][controller] = parameter;
-                    }
-                }
-            }
-            mapping->release();
-        }
         if (!handle.single_component_controller && handle.component->queryInterface(
                 IConnectionPoint::iid,
                 reinterpret_cast<void**>(&handle.component_connection)) == kResultOk &&
@@ -1267,6 +1253,42 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, in
         return false;
     }
     handle.component_active = true;
+    // IMidiMapping requires the UI thread and connected component/controller.
+    // Before connection Vital returns success with placeholder IDs.
+    if (handle.controller) {
+        IMidiMapping* mapping = nullptr;
+        if (handle.controller->queryInterface(
+                IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
+            // 130 is also kCountCtrlNumber. Some plug-ins return the next
+            // channel's CC0 for it. Only ask for Program Change when the
+            // controller advertises a program parameter, and verify the ID.
+            std::vector<ParamID> programs;
+            const int32 count = handle.controller->getParameterCount();
+            for (int32 index = 0; index < count; ++index) {
+                ParameterInfo info {};
+                if (handle.controller->getParameterInfo(index, info) == kResultOk &&
+                    (info.flags & ParameterInfo::kIsProgramChange)) {
+                    programs.push_back(info.id);
+                }
+            }
+            for (int16 channel = 0; channel < 16; ++channel) {
+                for (int32 controller = 0; controller <= kCtrlProgramChange; ++controller) {
+                    if (controller == kCtrlProgramChange && programs.empty()) continue;
+                    ParamID parameter = kNoParamId;
+                    if (mapping->getMidiControllerAssignment(
+                            0, channel, static_cast<CtrlNumber>(controller), parameter) != kResultTrue) {
+                        continue;
+                    }
+                    if (controller == kCtrlProgramChange &&
+                        std::find(programs.begin(), programs.end(), parameter) == programs.end()) {
+                        continue;
+                    }
+                    handle.midi_mapping[channel][controller] = parameter;
+                }
+            }
+            mapping->release();
+        }
+    }
     auto processing_result = handle.processor->setProcessing(true);
     if (processing_result != kResultOk && processing_result != kNotImplemented) {
         error = "IAudioProcessor::setProcessing(true) failed";
@@ -2496,3 +2518,5 @@ void float_vst3_terminate_process(int32_t code) {
 #endif
 
 } // extern "C"
+
+#include "activation_midi_tests.h"

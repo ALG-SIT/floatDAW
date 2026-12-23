@@ -1915,7 +1915,8 @@ pub struct SandboxGainChain {
     transport: Arc<SandboxTransport>,
     child: Mutex<Option<Child>>,
     host_executable: Option<PathBuf>,
-    clap_restoring: Mutex<std::collections::HashSet<u32>>,
+    // None: missing-key Undo. Some: generation of the lane release.
+    clap_restoring: Mutex<std::collections::HashMap<u32, Option<u32>>>,
     clap_initial: std::sync::OnceLock<ClapInitialValues>,
     clap_child: bool,
     // Control -> RT. A graph activation may have closed the submission gate;
@@ -5750,6 +5751,16 @@ impl SandboxGainChain {
     }
     /// A committed model cannot be rolled back by a late vendor failure.
     pub fn deliver_clap_edit(&self, event: SandboxParameterEvent, playing: bool) {
+        // An ordinary override replaces the pending slot. Do not let an old lane
+        // marker exempt an unrelated future edit from a genuine capture.
+        if let Ok(mut ids) = self.clap_restoring.lock()
+            && matches!(ids.get(&event.parameter_id), Some(Some(_)))
+        {
+            ids.remove(&event.parameter_id);
+        }
+        self.deliver_clap_value(event, playing);
+    }
+    fn deliver_clap_value(&self, event: SandboxParameterEvent, playing: bool) {
         let delivered = if playing {
             self.queue_clap_parameter(event)
         } else {
@@ -5851,15 +5862,64 @@ impl SandboxGainChain {
             event.parameter_id.to_string(),
         ))
     }
-    /// Queue a missing-key restoration and fence captures until audio drains it.
+    /// Track restoration origin until the pending slot drains or is superseded.
     /// Only control threads access the set; ordinary overrides are replayable.
-    pub fn deliver_clap_restore(&self, event: SandboxParameterEvent) {
+    pub fn deliver_clap_restore(&self, event: SandboxParameterEvent, playing: bool, lane: bool) {
         let mut ids = self
             .clap_restoring
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ids.insert(event.parameter_id);
-        self.deliver_clap_edit(event, true);
+        let generation = lane.then(|| {
+            self.transport
+                .atomic_u32(PARAMETER_DOMAIN_KIND)
+                .load(Ordering::SeqCst)
+        });
+        let id = event.parameter_id;
+        let pending = self
+            .clap_pending
+            .iter()
+            .any(|(key, _)| key.load(Ordering::Acquire) == u64::from(id));
+        if !pending || !lane || !ids.contains_key(&id) {
+            ids.insert(id, generation);
+        }
+        self.deliver_clap_value(event, playing);
+    }
+    /// Only under callback exclusion. A pending lane release is already represented
+    /// by the committed state; a pending missing-key Undo is not interchangeable.
+    pub fn pending_clap_lanes_only(&self) -> bool {
+        if !self.clap_child {
+            return false;
+        }
+        let Ok(ids) = self.clap_restoring.lock() else {
+            return false;
+        };
+        if ids.is_empty() {
+            return false;
+        }
+        let generation = self
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        let mut found = false;
+        for (key, _) in &self.clap_pending {
+            let key = key.load(Ordering::Acquire);
+            if key == u64::MAX - 1 {
+                return false;
+            }
+            if let Ok(id) = u32::try_from(key)
+                && let Some(origin) = ids.get(&id)
+            {
+                if *origin != Some(generation) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+            && self.health() == PluginHealth::Available
+            && !self.clap_delivery_failed()
+            && !self.has_input_gap()
+            && self.settled_control_input_sequence().is_some()
     }
     fn require_delivered_restores(&self) -> Result<(), SandboxError> {
         if self.clap_child {
@@ -5873,7 +5933,8 @@ impl SandboxGainChain {
                 if self.clap_delivery_failed()
                     || self.clap_pending.iter().any(|(key, _)| {
                         let key = key.load(Ordering::Acquire);
-                        key == u64::MAX - 1 || u32::try_from(key).is_ok_and(|id| ids.contains(&id))
+                        key == u64::MAX - 1
+                            || u32::try_from(key).is_ok_and(|id| ids.contains_key(&id))
                     })
                 {
                     return Err(SandboxError::Unhealthy);
@@ -15413,6 +15474,25 @@ mod clap_initial_trust_tests {
         chain.set_reflected_state(Some("a".into()));
         assert_eq!(chain.clap_initial_value(Some("a"), 0), Some(0.5));
         chain
+    }
+    #[test]
+    fn pending_release_never_masks_delivery_failure() {
+        let mut chain = ready();
+        let generation = chain
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        chain
+            .clap_restoring
+            .lock()
+            .unwrap()
+            .insert(0, Some(generation));
+        chain
+            .clap_pending
+            .push((AtomicU64::new(0), AtomicU64::new(0)));
+        assert!(chain.pending_clap_lanes_only());
+        chain.clap_delivery_failed.store(true, Ordering::Release);
+        assert!(!chain.pending_clap_lanes_only());
     }
     #[test]
     fn changed_state() {

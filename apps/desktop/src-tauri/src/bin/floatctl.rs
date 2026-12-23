@@ -503,6 +503,10 @@ fn launch(args: &[String]) {
                     command.stderr(Stdio::null());
                 }
             }
+            // Agent shells clean up a finished command by killing its process group
+            // (#195). A new group is enough for that; the session stays the caller's.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             #[cfg(windows)]
             stop_inheriting_console_handles();
         }

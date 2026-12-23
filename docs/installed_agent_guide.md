@@ -44,6 +44,8 @@ CLIは同じフォルダのruntimeを探す。CLIを別の場所へコピーし�
 "$CTL" --project P get_command_schema '{"kind":"add_clip"}'
 ```
 
+`launch`で起動した本体は、呼び出し元とは別のプロセスグループ（macOS・Linux）で動き、コマンドが終わっても残る。使い終えたら`shutdown`で終了する。起動の完了前に`launch`を中断した場合も、本体が残ることがある。`--wait`を付けると本体は呼び出し元と同じグループに残り、Ctrl-Cで一緒に終了する。
+
 `describe`は操作名、引数、利用可能なCommand、schema versionを返す。`get_command_schema`はMIDIを含むCommandのJSON schemaを返す。既存のUUIDとrevisionは`state`から取得し、新しいトラック、クリップ、音源instanceには新しいUUIDを使う。
 
 編集は`apply_batch`の`batch.commands`と`base_revision`で送る。Batchは一括で検証・反映し、`project.json`を直接書き換えない。共通制作APIの操作と権限は[共通制作Agentガイド](ai/shared_production_guide.md)を参照する。

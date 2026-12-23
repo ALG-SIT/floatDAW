@@ -2,7 +2,7 @@ use super::*;
 use float_engine::ExportConfig;
 use std::sync::mpsc;
 
-fn config(rig: &Rig) -> ExportConfig {
+pub(super) fn config(rig: &Rig) -> ExportConfig {
     ExportConfig {
         output_path: rig.dir.path().join("mix.wav"),
         target_hz: 48000,
@@ -12,7 +12,7 @@ fn config(rig: &Rig) -> ExportConfig {
         tail_seconds: 0.,
     }
 }
-fn export(rig: &Rig, s: &mut EngineService) -> Result<Vec<f32>, String> {
+pub(super) fn export(rig: &Rig, s: &mut EngineService) -> Result<Vec<f32>, String> {
     range(rig, s, 0)
 }
 fn range(rig: &Rig, s: &mut EngineService, start: u64) -> Result<Vec<f32>, String> {
@@ -147,7 +147,7 @@ fn save_and_export_cannot_share_capture() {
     drop(rt);
     service.shutdown().unwrap();
 }
-fn mark(rig: &Rig, names: &[&str]) {
+pub(super) fn mark(rig: &Rig, names: &[&str]) {
     for name in names {
         std::fs::write(rig.dir.path().join(name), []).unwrap();
     }
