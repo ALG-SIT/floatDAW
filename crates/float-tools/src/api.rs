@@ -6114,6 +6114,18 @@ fn map_service_error(error: EngineServiceError) -> ToolError {
         .with_hint(
             "Inspect this instance's health; test real-time capture or bypass it before retrying.",
         ),
+        EngineServiceError::OfflinePluginLatencyChanged(instance) => ToolError::new(
+            ToolErrorCode::CompileFailed,
+            format!(
+                "Offline plug-in {} changed its latency while rendering.",
+                instance.as_uuid()
+            ),
+        )
+        .with_detail("instance_id", json!(instance))
+        .with_detail("reason", "offline_plugin_latency_changed")
+        .with_hint(
+            "Remove automation that changes this plug-in's latency, such as look-ahead or true-peak switches, or bypass it before retrying.",
+        ),
         // A refusal the caller can act on, not a Service fault (ADR-0142, until #128).
         EngineServiceError::ClapPluginNotHosted { plugin_id } => ToolError::new(
             ToolErrorCode::NotAvailable,
@@ -6334,6 +6346,10 @@ mod tests {
             (
                 EngineServiceError::OfflinePluginProcessingFailed(instance),
                 "offline_plugin_processing_failed",
+            ),
+            (
+                EngineServiceError::OfflinePluginLatencyChanged(instance),
+                "offline_plugin_latency_changed",
             ),
         ] {
             let error = map_service_error(source);

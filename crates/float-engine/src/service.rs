@@ -1795,6 +1795,9 @@ pub enum EngineServiceError {
     /// A sandboxed processor did not recover before offline rendering could start.
     #[error("offline plug-in {0:?} did not become ready before the timeout")]
     OfflinePluginNotReady(InstanceId),
+    /// A sandboxed processor reported another latency than the offline graph uses.
+    #[error("offline plug-in {0:?} changed its latency while rendering")]
+    OfflinePluginLatencyChanged(InstanceId),
     /// A sandboxed processor failed during a checked offline render block.
     #[error("offline plug-in {0:?} failed while rendering")]
     OfflinePluginProcessingFailed(InstanceId),
@@ -2241,6 +2244,9 @@ const OFFLINE_SETTLE_QUIET: Duration = Duration::from_millis(1500);
 const OFFLINE_SETTLE_SAMPLE: Duration = Duration::from_millis(250);
 // Bound for a loader that never goes quiet (for example one streaming forever).
 const OFFLINE_SETTLE_CEILING: Duration = Duration::from_secs(120);
+// One replan follows a parameter-driven latency change. The margin covers a
+// plug-in that reports it in steps; one that never settles fails the render.
+const MAX_OFFLINE_LATENCY_REPLANS: usize = 3;
 // Export and snapshot renderers issue exact 128-frame graph calls regardless of
 // the maximum block capacity negotiated with a sandboxed plug-in.
 const OFFLINE_RENDER_BLOCK_FRAMES: usize = 128;
@@ -2666,6 +2672,28 @@ fn with_offline_graph_cancellable<T>(
         cancelled,
         target_index,
     )?;
+    // The first blocks deliver the project's parameter values, and a limiter's
+    // look-ahead switch then changes the latency this graph was built with.
+    // Rebuild around the same children; they stay prepared, so nothing settles twice.
+    let mut replans = 0;
+    while let Some(changed) = entry.graph.offline_latency_change(target_index) {
+        if replans == MAX_OFFLINE_LATENCY_REPLANS {
+            return Err(EngineServiceError::OfflinePluginLatencyChanged(changed));
+        }
+        replans += 1;
+        let pool = entry.graph.builtin_processor_pool(project);
+        let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
+        drop(pool);
+        entry.graph = next_graph;
+        prepare_offline_processors(
+            &entry.graph,
+            &mut entry.prepared,
+            project.meta().sample_rate(),
+            OFFLINE_WARMUP,
+            cancelled,
+            target_index,
+        )?;
+    }
     entry.graph.add_offline_loading_warnings(&instances);
     check_clap(&entry.graph, true)?;
     let output = render(&mut entry.graph);
@@ -2675,6 +2703,10 @@ fn with_offline_graph_cancellable<T>(
     }
     let output = output?;
     check_clap(&entry.graph, false)?;
+    // The stage withheld its output from the change on: never report that as done.
+    if let Some(changed) = entry.graph.offline_latency_change(target_index) {
+        return Err(EngineServiceError::OfflinePluginLatencyChanged(changed));
+    }
     Ok(output)
 }
 
@@ -9861,6 +9893,73 @@ mod offline_graph_cache_tests {
                     .unwrap()
             )
         );
+    }
+
+    #[test]
+    fn offline_render_follows_a_latency_reported_after_the_graph_was_built() {
+        // A limiter's look-ahead switch changes its latency when the first block
+        // delivers the project's parameter values, after the graph was compiled.
+        let (project, graph, instance) = delayed_foreign_graph();
+        let chain = graph.native_plugin_editor(instance).unwrap().chain;
+        assert!(
+            chain.push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value: 1.0,
+            })
+        );
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: Vec::new(),
+            max_block_frames: GraphCompiler::new().max_block_frames(),
+            graph,
+            prepared: vec![Arc::clone(&chain)],
+        }));
+        let changed = Arc::clone(&chain);
+        let vendor = thread::spawn(move || {
+            thread::sleep(OFFLINE_WARMUP / 2);
+            changed.add_child_delay_for_test(534);
+        });
+        let render = render_project_snapshot(
+            &cache,
+            &GraphCompiler::new(),
+            &project,
+            &PlaybackMedia::new(),
+            2,
+            0,
+            8192,
+            None,
+        )
+        .unwrap();
+        vendor.join().unwrap();
+        assert!(render.samples.iter().any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn offline_render_reports_a_latency_changed_while_rendering() {
+        let (project, graph, instance) = delayed_foreign_graph();
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: Vec::new(),
+            max_block_frames: GraphCompiler::new().max_block_frames(),
+            graph,
+            prepared: Vec::new(),
+        }));
+        let result = with_offline_graph(
+            &cache,
+            &GraphCompiler::new(),
+            &project,
+            &PlaybackMedia::new(),
+            2,
+            |graph| {
+                assert!(graph.add_sandbox_child_delay_for_test(instance, 534));
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(EngineServiceError::OfflinePluginLatencyChanged(changed)) if changed == instance
+        ));
     }
 
     #[test]

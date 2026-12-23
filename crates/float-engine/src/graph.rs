@@ -6420,6 +6420,29 @@ impl CompiledGraph {
             .collect()
     }
 
+    /// Finds a sandbox whose child reports another latency than this graph uses.
+    ///
+    /// Such a stage withholds its output, because its FIFOs and delay
+    /// compensation were built for the old value.
+    pub(crate) fn offline_latency_change(
+        &self,
+        master_sum_target: Option<usize>,
+    ) -> Option<InstanceId> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                self.track_reaches_master_target(*index, master_sum_target, self.tracks.len())
+            })
+            .flat_map(|(_, track)| &track.processors)
+            .find(|processor| {
+                !processor.is_bypassed()
+                    && matches!(&processor.processor, CompiledProcessorKind::SandboxGain(chain)
+                        if sandbox_latency(chain, self.block_frames) != processor.latency_samples())
+            })
+            .map(|processor| processor.instance_id)
+    }
+
     pub(crate) fn add_offline_loading_warnings(&mut self, instances: &[InstanceId]) {
         self.warnings
             .extend(instances.iter().map(|instance_id| GraphCompileWarning {
