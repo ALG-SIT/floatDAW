@@ -1662,7 +1662,11 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
   const selectedTrackId = trackSelection.active;
   const selectedTrackIds = trackSelection.ids;
   const trackGroups = ui.project?.track_groups ?? [];
-  const arrangementTracks = visibleGroupTracks(tracks, trackGroups);
+  // Keep one array per project snapshot: a new array on every transport update repaints the whole timeline canvas.
+  const arrangementTracks = useMemo(
+    () => visibleGroupTracks(ui.project?.tracks ?? [], ui.project?.track_groups ?? []),
+    [ui.project?.tracks, ui.project?.track_groups],
+  );
   const outputLabel = (track: TrackDetail) => track.kind === "master" ? t("send.stereo") : tracks.find(item => item.track_id === trackGroups.find(group => group.members.includes(track.track_id))?.bus)?.name ?? t("track.kindMaster");
   const setSelectedTrackId = trackSelection.focus;
   const mixerTracks = [...tracks].sort((a, b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus"));
