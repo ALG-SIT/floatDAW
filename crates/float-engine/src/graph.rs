@@ -1,7 +1,7 @@
 //! v3 §5 Phase 0 Track(ClipPlayer→Gain/Pan→Mute/Solo)→Master graph compiler.
 
-#[cfg(all(test, feature = "test-clap-lifecycle"))]
-static QUIESCENCE_FIXTURE_COMPILATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub(crate) static QUIESCENCE_FIXTURE_COMPILATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;

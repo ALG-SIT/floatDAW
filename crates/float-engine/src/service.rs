@@ -4980,7 +4980,8 @@ impl EngineService {
     /// renderer isolates a stage whose latency differs from its plan), so the
     /// unchanged project is recompiled reusing every live instance and published
     /// at the next callback boundary. No project state, history or capture is
-    /// written. Returns whether a re-planned graph was published.
+    /// written. Returns whether a re-planned graph was published; `false` with a
+    /// latency still pending means a shared helper was busy, so call it again.
     pub fn replan_music_latency_if_needed(&mut self) -> Result<bool, EngineServiceError> {
         if !self.compiler.is_music_making_profile()
             || !self
@@ -5002,6 +5003,16 @@ impl EngineService {
         {
             return Err(EngineServiceError::Graph(error));
         }
+        // A helper that is still resetting after a seek or stop never answers the
+        // block it dropped. Publishing now would wait for it in silence; the next
+        // turn finds it idle.
+        let Ok(_activation_guard) = self.runtime.prepare_graph_activation_within(
+            &graph,
+            None,
+            crate::runtime::RETRYABLE_ACTIVATION_WAIT,
+        ) else {
+            return Ok(false);
+        };
         Self::register_graph_instruments(&mut self.bus, &project, &graph);
         self.runtime.publish_reserved(publication, graph);
         self.next_generation = self.next_generation.saturating_add(1);
@@ -5079,6 +5090,10 @@ impl EngineService {
     }
 
     /// Recreates one selected plug-in, or only unhealthy plug-ins when `instance` is `None`.
+    ///
+    /// Fails without any change while another live plug-in cannot be handed over:
+    /// [`EngineServiceError::GraphActivationNotAdmissible`] is worth retrying, for
+    /// example one callback after a seek or stop.
     pub fn reinstantiate_plugin(
         &mut self,
         instance: Option<InstanceId>,
@@ -5194,6 +5209,13 @@ impl EngineService {
         {
             return Err(EngineServiceError::PluginStateCaptureRequired);
         }
+        // As for an edit, never publish what the callback could only wait for: the
+        // refused caller keeps the old graph playing and may retry.
+        let _activation_guard = self.runtime.prepare_graph_activation_within(
+            &graph,
+            capture.as_ref().map(|capture| &capture.control_guard),
+            crate::runtime::RETRYABLE_ACTIVATION_WAIT,
+        )?;
         let project = candidate.project().clone();
         Self::register_graph_instruments(&mut candidate, &project, &graph);
         *offline_cache = None;

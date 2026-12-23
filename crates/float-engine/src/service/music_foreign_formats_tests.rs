@@ -5,6 +5,9 @@ use super::*;
 #[path = "music_foreign_cycle_tests.rs"]
 mod music_foreign_cycle_tests;
 
+#[path = "music_activation_barrier_tests.rs"]
+mod music_activation_barrier_tests;
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires owned native AU child"]
