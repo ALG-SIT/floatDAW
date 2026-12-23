@@ -218,6 +218,8 @@ pub(crate) struct MasterMeter {
     sample_write_sequence: AtomicU64,
     sample_ring: Box<[AtomicU64]>,
     true_peak_weights: [[f64; TRUE_PEAK_RADIUS as usize * 2]; 3],
+    #[cfg(test)]
+    true_peak_ring_loads: AtomicU64,
     true_peak_hold_bits: AtomicU32,
     analyzer: Mutex<MeterAnalyzer>,
 }
@@ -251,6 +253,8 @@ impl MasterMeter {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             true_peak_weights: true_peak_weights(),
+            #[cfg(test)]
+            true_peak_ring_loads: AtomicU64::new(0),
             true_peak_hold_bits: AtomicU32::new(0),
             analyzer: Mutex::new(MeterAnalyzer::new()),
         }
@@ -415,15 +419,25 @@ impl MasterMeter {
         let mut peak = left.abs().max(right.abs());
         if sequence >= (TRUE_PEAK_RADIUS as u64 * 2 - 1) {
             let start = sequence + 1 - TRUE_PEAK_RADIUS as u64 * 2;
+            // The capture writer owns these slots for this call. Read each
+            // stereo tap once into a local window shared by all three phases.
+            let mask = self.sample_ring.len() - 1;
+            let window: [[f64; 2]; TRUE_PEAK_RADIUS as usize * 2] = std::array::from_fn(|offset| {
+                #[cfg(test)]
+                self.true_peak_ring_loads.fetch_add(1, Ordering::Relaxed);
+                let packed =
+                    self.sample_ring[(start as usize + offset) & mask].load(Ordering::Relaxed);
+                [
+                    f64::from(f32::from_bits(packed as u32)),
+                    f64::from(f32::from_bits((packed >> 32) as u32)),
+                ]
+            });
             for weights in &self.true_peak_weights {
                 let mut values = [0.0_f64; 2];
                 let mut weight_sum = 0.0;
-                for (offset, weight) in weights.iter().enumerate() {
-                    let packed = self.sample_ring
-                        [(start as usize + offset) % self.sample_ring.len()]
-                    .load(Ordering::Relaxed);
-                    values[0] += f64::from(f32::from_bits(packed as u32)) * weight;
-                    values[1] += f64::from(f32::from_bits((packed >> 32) as u32)) * weight;
+                for (&[left, right], weight) in window.iter().zip(weights) {
+                    values[0] += left * weight;
+                    values[1] += right * weight;
                     weight_sum += weight;
                 }
                 if weight_sum.abs() > f64::EPSILON {
@@ -794,6 +808,187 @@ fn normalize_biquad(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Biq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REFERENCE_RADIUS: usize = 16;
+    const REFERENCE_TAPS: usize = 2 * REFERENCE_RADIUS;
+
+    // Phase-major reference from a10ed62c, independent of the production
+    // ring, coefficient table and peak accumulator.
+    struct ReferenceTruePeak([[f64; REFERENCE_TAPS]; 3]);
+
+    impl ReferenceTruePeak {
+        fn new() -> Self {
+            Self(std::array::from_fn(|phase| {
+                std::array::from_fn(|tap| {
+                    use std::f64::consts::PI;
+
+                    let index = tap as isize + 1 - REFERENCE_RADIUS as isize;
+                    let distance = (phase + 1) as f64 * 0.25 - index as f64;
+                    let angle = PI * distance;
+                    (angle.sin() / angle)
+                        * (0.5 + 0.5 * (PI * distance / REFERENCE_RADIUS as f64).cos())
+                })
+            }))
+        }
+
+        fn frame_peak(&self, history: &[[f32; 2]]) -> f32 {
+            let [left, right] = history[history.len() - 1];
+            let mut peak = left.abs().max(right.abs());
+            if history.len() >= REFERENCE_TAPS {
+                let tail = &history[history.len() - REFERENCE_TAPS..];
+                for phase in &self.0 {
+                    for channel in 0..2 {
+                        let mut sum = 0.0;
+                        let mut norm = 0.0;
+                        for (frame, &w) in tail.iter().zip(phase) {
+                            sum += f64::from(frame[channel]) * w;
+                            norm += w;
+                        }
+                        peak = peak.max((sum / norm).abs() as f32);
+                    }
+                }
+            }
+            peak
+        }
+    }
+
+    fn true_peak_fixture() -> Vec<[f32; 2]> {
+        (0..3 * MASTER_SPECTRUM_FFT_SIZE)
+            .map(|n| {
+                // Alternate which channel has intersample overshoot; these
+                // bursts straddle startup and physical ring boundaries.
+                let burst = if n % 4 < 2 { 0.75 } else { -0.75 };
+                let distance = n % MASTER_SPECTRUM_FFT_SIZE;
+                let mut frame = [
+                    ((n * 37) % 101) as f32 / 256.0 - 0.2,
+                    ((n * 83) % 127) as f32 / 256.0 - 0.25,
+                ];
+                if !(64..MASTER_SPECTRUM_FFT_SIZE - 64).contains(&distance) {
+                    frame[n / MASTER_SPECTRUM_FFT_SIZE % 2] = burst;
+                }
+                frame
+            })
+            .collect()
+    }
+
+    #[test]
+    fn true_peak_reference_bits_match_at_startup_and_through_ring_wrap() {
+        let meter = MasterMeter::new(48_000);
+        let reference = ReferenceTruePeak::new();
+        let frames = true_peak_fixture();
+        let mut overshoot = [false; 2];
+        for (index, frame) in frames.iter().enumerate() {
+            meter.capture(frame);
+            let expected = reference.frame_peak(&frames[..=index]);
+            assert_eq!(
+                meter.true_peak_hold_bits.swap(0, Ordering::AcqRel),
+                expected.to_bits(),
+                "frame {index}"
+            );
+            let ring_offset = index % MASTER_SPECTRUM_FFT_SIZE;
+            // The whole reference window is in the burst of just one channel.
+            if (REFERENCE_TAPS..64).contains(&ring_offset) {
+                overshoot[index / MASTER_SPECTRUM_FFT_SIZE % 2] |= expected > 0.75;
+            }
+        }
+        assert_eq!(
+            overshoot,
+            [true, true],
+            "exercise interpolation in both channels"
+        );
+    }
+
+    #[test]
+    fn true_peak_ring_loads_each_tap_only_once() {
+        let meter = MasterMeter::new(48_000);
+        let frames = true_peak_fixture();
+        for frame in &frames[..REFERENCE_TAPS - 1] {
+            meter.capture(frame);
+        }
+        assert_eq!(meter.true_peak_ring_loads.load(Ordering::Relaxed), 0);
+
+        for frame in &frames[REFERENCE_TAPS - 1..] {
+            meter.capture(frame);
+        }
+        let windows = frames.len() - REFERENCE_TAPS + 1;
+        assert_eq!(
+            meter.true_peak_ring_loads.load(Ordering::Relaxed),
+            (windows * REFERENCE_TAPS) as u64,
+            "load each packed stereo tap once, not once per phase"
+        );
+    }
+
+    #[test]
+    fn true_peak_capture_preserves_peak_and_ring_with_concurrent_readers() {
+        use std::sync::Barrier;
+
+        // An odd block size puts the physical wraps inside concurrent rounds.
+        const BLOCK: usize = 127;
+        let frames = true_peak_fixture();
+        let rounds = frames.len().div_ceil(BLOCK);
+        let meter = MasterMeter::new(48_000);
+        let barrier = Barrier::new(3);
+        let (observed, trailing) = std::thread::scope(|scope| {
+            let levels = scope.spawn(|| {
+                let mut peaks = Vec::with_capacity(rounds);
+                for _ in 0..rounds {
+                    barrier.wait();
+                    peaks.push(meter.snapshot().true_peak_db);
+                    barrier.wait();
+                }
+                peaks
+            });
+            let spectra = scope.spawn(|| {
+                let mut valid = true;
+                for _ in 0..rounds {
+                    barrier.wait();
+                    let spectrum = meter.spectrum();
+                    valid &= spectrum.fft_size == MASTER_SPECTRUM_FFT_SIZE
+                        && spectrum.magnitudes_db.len() == MASTER_SPECTRUM_FFT_SIZE / 2 + 1
+                        && spectrum.magnitudes_db.iter().all(|v| v.is_finite());
+                    barrier.wait();
+                }
+                valid
+            });
+            let mut trailing = Vec::with_capacity(rounds);
+            for block in frames.chunks(BLOCK) {
+                barrier.wait();
+                for frame in block {
+                    meter.capture(frame);
+                }
+                barrier.wait();
+                // Both readers are done with this block and cannot start the
+                // next one until the writer reaches the next barrier.
+                trailing.push(meter.snapshot().true_peak_db);
+            }
+            assert!(spectra.join().unwrap(), "spectrum remains readable");
+            (levels.join().unwrap(), trailing)
+        });
+
+        // The two drains partition each block at a scheduling-dependent point.
+        // Neither the split nor the FFT's choice of window changes its maximum.
+        let reference = ReferenceTruePeak::new();
+        for (round, (during, after)) in observed.into_iter().zip(trailing).enumerate() {
+            let start = round * BLOCK;
+            let end = (start + BLOCK).min(frames.len());
+            let expected = (start..end)
+                .map(|i| reference.frame_peak(&frames[..=i]))
+                .fold(0.0_f32, f32::max);
+            assert_eq!(
+                during.max(after).to_bits(),
+                (amplitude_to_db(f64::from(expected)) as f32).to_bits(),
+                "round {round}"
+            );
+        }
+        assert_eq!(meter.snapshot().true_peak_db, LUFS_FLOOR as f32);
+
+        let samples = meter.latest_samples();
+        let tail = &frames[frames.len() - MASTER_SPECTRUM_FFT_SIZE..];
+        assert_eq!(samples.len(), tail.len());
+        for ((left, right), frame) in samples.into_iter().zip(tail) {
+            assert_eq!([left, right].map(f32::to_bits), frame.map(f32::to_bits));
+        }
+    }
 
     #[test]
     fn true_peak_is_held_until_the_next_snapshot() {

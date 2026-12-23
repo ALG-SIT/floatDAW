@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=STEINBERG_VST3_SDK_DIR");
     println!("cargo:rerun-if-env-changed=FLOAT_REQUIRE_VST3_SDK");
     println!("cargo:rerun-if-changed=src/bridge.cpp");
+    println!("cargo:rerun-if-changed=src/activation_midi_tests.h");
     println!("cargo:rerun-if-changed=src/connection_proxy.h");
     println!("cargo:rerun-if-changed=src/connection_proxy_tests.cpp");
 
