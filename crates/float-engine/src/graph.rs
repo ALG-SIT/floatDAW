@@ -4240,6 +4240,7 @@ impl GraphCompiler {
                 pitch_bend_range: track.pitch_bend_range(),
                 pending_pitch_bend_range: AtomicBool::new(true),
                 live_pitch_bend_channels: AtomicU16::new(0),
+                skip_stem_source: false,
                 group_bus: solo_plan.group_bus_of(track.id()),
                 clips,
                 midi_notes,
@@ -8717,6 +8718,34 @@ impl CompiledGraph {
         first_failure
     }
 
+    /// Called once on the private, fully prepared stem graph. Keep all routing
+    /// participants (including group members, pre-fader taps and sidechains),
+    /// even when a downstream gate appears closed. Only an isolated source can
+    /// be skipped. Its silent scratch slots still participate in the original
+    /// sum, and its latency still contributes to the full graph's PDC plan.
+    pub(crate) fn select_stem_sources(&mut self, target: Option<usize>) {
+        let mut routed = vec![false; self.tracks.len()];
+        for send in &self.sends {
+            routed[send.source] = true;
+            routed[send.destination] = true;
+        }
+        for route in &self.port_routes {
+            routed[route.source_track] = true;
+            routed[route.destination_track] = true;
+        }
+        for (index, routed) in routed.into_iter().enumerate() {
+            let track = &self.tracks[index];
+            if !routed
+                && matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
+                && track.group_bus.is_none()
+                && Some(index) != target
+                && !self.track_reaches_master_target(index, target, self.tracks.len())
+            {
+                self.tracks[index].skip_stem_source = true;
+            }
+        }
+    }
+
     // Share output reachability between offline preparation and checked failures.
     // Follow compiled routes without allocation; the track count bounds cycles.
     fn track_reaches_master_target(
@@ -9012,6 +9041,9 @@ impl CompiledGraph {
             }
         }
         for track in &self.tracks {
+            if track.skip_stem_source {
+                continue;
+            }
             if let Some(chain) = &track.hosted_chain
                 && !chain.begin_block(frames)
             {
@@ -9094,7 +9126,9 @@ impl CompiledGraph {
             let tempo = self.tempo_at_sample(timeline_sample);
             let render_frame = render_frame_base + frame_offset as u64;
             for (track_index, track) in self.tracks.iter().enumerate() {
-                if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
+                if !track.skip_stem_source
+                    && matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
+                {
                     if track.hosted_chain.is_some() {
                         let (left, right) = track.render_hosted_input_sample(
                             timeline_sample,
@@ -9186,7 +9220,8 @@ impl CompiledGraph {
             }
         }
         for (track_index, track) in self.tracks.iter().enumerate() {
-            if matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
+            if !track.skip_stem_source
+                && matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
                 && track.hosted_chain.is_some()
             {
                 let failure = self
@@ -9200,11 +9235,14 @@ impl CompiledGraph {
             }
         }
 
-        // Every source is rendered once. Tracks complete in routing order so a bus
+        // Each selected source is rendered once. Tracks complete in routing order so a bus
         // or a plug-in output can feed later tracks without re-running any
         // stateful processor.
         for &track_index in &self.graph_ir.serial_order {
             let track = &self.tracks[track_index];
+            if track.skip_stem_source {
+                continue;
+            }
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
@@ -11196,6 +11234,7 @@ struct CompiledTrack {
     pitch_bend_range: u8,
     pending_pitch_bend_range: AtomicBool,
     live_pitch_bend_channels: AtomicU16,
+    skip_stem_source: bool,
     group_bus: Option<TrackId>,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,
