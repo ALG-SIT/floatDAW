@@ -9708,9 +9708,22 @@ mod offline_graph_cache_tests {
         assert!(!output_path.exists(), "partial output must be removed");
     }
 
-    fn offline_alignment_fixture() -> (Project, PlaybackMedia, InstanceId) {
+    fn offline_alignment_fixture(enabled: bool) -> (Project, PlaybackMedia, InstanceId) {
         let media_id = float_core::MediaId::from_uuid(uuid::Uuid::new_v4());
         let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let mut effect = serde_json::to_value(float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Gain",
+            0,
+        ))
+        .unwrap();
+        effect["enabled"] = enabled.into();
+        let effect: float_core::EffectInstance = serde_json::from_value(effect).unwrap();
+        assert_eq!(effect.enabled(), enabled);
         let track = float_core::Track::from_parts(
             TrackId::from_uuid(uuid::Uuid::new_v4()),
             float_core::TrackKind::Audio,
@@ -9736,15 +9749,7 @@ mod offline_graph_cache_tests {
                 )
                 .unwrap(),
             ],
-            vec![float_core::EffectInstance::new(
-                instance,
-                float_core::PluginId {
-                    backend: PluginBackendKind::Vst3,
-                    id: "dev.floatdaw.sandbox-gain-test".into(),
-                },
-                "Gain",
-                0,
-            )],
+            vec![effect],
             Vec::new(),
             float_core::TrackMixState::default(),
         );
@@ -9782,7 +9787,7 @@ mod offline_graph_cache_tests {
     #[test]
     fn offline_warmup_rebase_matches_render_with_large_sandbox_capacity() {
         let compiler = GraphCompiler::new().with_max_block_frames(1024);
-        let (project, media, _) = offline_alignment_fixture();
+        let (project, media, _) = offline_alignment_fixture(true);
         let expected_graph = compiler.compile(&project, &media, 1).unwrap();
         let mut expected = vec![0.0; 8192 * 2];
         // The service renders 128-frame blocks even when the graph capacity is
@@ -9927,7 +9932,11 @@ mod offline_graph_cache_tests {
 
     impl LatencyFixture {
         fn new(compiler: GraphCompiler) -> Self {
-            let (project, media, instance) = offline_alignment_fixture();
+            Self::with_effect(compiler, true)
+        }
+
+        fn with_effect(compiler: GraphCompiler, enabled: bool) -> Self {
+            let (project, media, instance) = offline_alignment_fixture(enabled);
             let graph = compiler.compile(&project, &media, 1).unwrap();
             let chain = graph.native_plugin_editor(instance).unwrap().chain;
             assert!(
@@ -10043,6 +10052,19 @@ mod offline_graph_cache_tests {
             render_alignment_audio(graph)?;
             f.chain.add_child_delay_for_test(534);
             Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn offline_latency_change_of_a_bypassed_plugin_keeps_the_dry_audio() {
+        let f = LatencyFixture::with_effect(
+            GraphCompiler::new().with_semantic_music_making_profile(),
+            false,
+        );
+        f.render(|graph| {
+            f.chain.add_child_delay_for_test(534);
+            render_alignment_audio(graph)
         })
         .unwrap();
     }
