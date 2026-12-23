@@ -19,6 +19,12 @@ impl Plugin for Fixture {
     type MainThread<'a> = Main<'a>;
     fn declare_extensions(b: &mut PluginExtensions<Self>, _: Option<&Shared>) {
         b.register::<PluginAudioPorts>().register::<PluginParams>();
+        if std::path::Path::new(env!("FLUSH_SIGNALS"))
+            .join("state")
+            .exists()
+        {
+            b.register::<clack_extensions::state::PluginState>();
+        }
     }
 }
 impl DefaultPluginFactory for Fixture {
@@ -80,7 +86,10 @@ impl PluginMainThreadParams for Main<'_> {
             let observed = f64::from_bits(self.0.value.load(Ordering::Acquire));
             // Hold the main-thread readback after taking the snapshot, not the audio worker.
             let root = std::path::Path::new(env!("FLUSH_SIGNALS"));
-            if id.get() == 9 && root.join("trace-order").exists() && self.0.writes.load(Ordering::Acquire) == 0 {
+            if id.get() == 9
+                && root.join("trace-order").exists()
+                && self.0.writes.load(Ordering::Acquire) == 0
+            {
                 std::fs::write(root.join("before-override"), []).unwrap();
             }
             if root.join("hold").exists() {
@@ -104,6 +113,22 @@ impl PluginMainThreadParams for Main<'_> {
     }
     fn flush(&mut self, _: &InputEvents, _: &mut OutputEvents) {
         panic!("unexpected main flush")
+    }
+}
+impl clack_extensions::state::PluginStateImpl for Main<'_> {
+    fn save(&mut self, output: &mut clack_plugin::stream::OutputStream) -> Result<(), PluginError> {
+        use std::io::Write;
+        output.write_all(&self.0.value.load(Ordering::Acquire).to_le_bytes())?;
+        Ok(())
+    }
+    fn load(&mut self, input: &mut clack_plugin::stream::InputStream) -> Result<(), PluginError> {
+        use std::io::Read;
+        let mut bytes = [0; 8];
+        input.read_exact(&mut bytes)?;
+        self.0
+            .value
+            .store(u64::from_le_bytes(bytes), Ordering::Release);
+        Ok(())
     }
 }
 impl AudioSide<'_> {
@@ -132,8 +157,29 @@ impl<'a> PluginAudioProcessor<'a, Shared, Main<'a>> for AudioSide<'a> {
     ) -> Result<Self, PluginError> {
         Ok(Self(s))
     }
-    fn process(&mut self, _: Process, _: Audio, e: Events) -> Result<ProcessStatus, PluginError> {
+    fn process(
+        &mut self,
+        _: Process,
+        mut audio: Audio,
+        e: Events,
+    ) -> Result<ProcessStatus, PluginError> {
         self.apply(e.input);
+        let gain = 10f32.powf(f64::from_bits(self.0.value.load(Ordering::Acquire)) as f32 / 20.);
+        for mut port in &mut audio {
+            if let Some(channels) = port.channels()?.into_f32() {
+                for pair in channels {
+                    match pair {
+                        ChannelPair::InputOutput(input, output) => {
+                            for (x, y) in input.iter().zip(output) {
+                                *y = *x * gain;
+                            }
+                        }
+
+                        _ => (),
+                    }
+                }
+            }
+        }
         Ok(ProcessStatus::Continue)
     }
 }
