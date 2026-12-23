@@ -221,6 +221,8 @@ fn refused_edit_leaves_other_children_ready_for_a_retry() {
     let mut service = service((0..65_536).map(sample).collect());
     service.set_plugin_block_frames(FRAMES).unwrap();
     apply(&mut service, insert(WET, FIXTURE_INSTANCE, NEVER_RESETS)).unwrap();
+    // A lost answer falls back to the dry signal, so the child must change the level.
+    apply(&mut service, level(0.5)).unwrap();
     apply(
         &mut service,
         insert(DRY, OTHER, "vst3:dev.floatdaw.sandbox-quiescence-test"),
@@ -248,7 +250,17 @@ fn refused_edit_leaves_other_children_ready_for_a_retry() {
             "attempt={attempt} {result:?}"
         );
     }
+    // The old graph keeps playing after a refusal. The finished child answered
+    // the previous block, so this block must carry exactly that sound.
+    let at = service.transport().position() as usize;
+    for (offset, frame) in render(&mut rt).chunks_exact(2).enumerate() {
+        let expected = 0.5 * sample(at + offset - FRAMES);
+        assert!(
+            (frame[1] - expected).abs() < 1e-4,
+            "offset={offset} {frame:?} != {expected}"
+        );
+    }
     gate.release();
     apply(&mut service, insert(WET, 777, "builtin:float.eq")).unwrap();
-    assert_in_place("retry", &service, &mut rt, 1.0);
+    assert_in_place("retry", &service, &mut rt, 0.5);
 }
