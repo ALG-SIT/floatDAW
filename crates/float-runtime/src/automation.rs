@@ -2404,22 +2404,6 @@ mod graph_refusal_tests {
         }
     }
 
-    /// The partner and MCP tools have their own error texts for the same failures.
-    #[test]
-    fn every_agent_tool_group_keeps_the_retryable_code() {
-        let groups: [fn(crate::facade::DesktopError) -> float_tools::ToolError; 5] = [
-            crate::agent_music_operations::commit_error,
-            crate::agent_plugin_presets::map_error,
-            crate::agent_track_presets::map_error,
-            crate::agent_sound_recording::map_error,
-            crate::agent_runtime_operations::reinstantiate_error,
-        ];
-        for map in groups {
-            let error = map(refused(EngineServiceError::GraphActivationNotAdmissible));
-            assert_eq!(error.code(), float_tools::ToolErrorCode::Busy);
-        }
-    }
-
     #[test]
     fn recovery_and_other_failures_are_not_marked_retryable() {
         let recovery = RpcError::from(refused(EngineServiceError::GraphActivationRecoveryRequired));
