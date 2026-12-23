@@ -1,4 +1,20 @@
 use super::*;
+fn touch_binary(rig: &Rig) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // A loaded DLL denies data writes. SetFileTime only needs FILE_WRITE_ATTRIBUTES.
+        options.access_mode(0x100);
+    }
+    #[cfg(not(windows))]
+    options.write(true);
+    options
+        .open(rig.dir.path().join("fixture.clap"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+}
 fn blocks(rt: &mut RtProcessor, n: usize) {
     for _ in 0..n {
         process(rt, 128);
@@ -110,12 +126,7 @@ fn lane_release_updated_binary() {
                     s.transport().stop();
                     blocks(&mut rt, 6);
                 }
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(rig.dir.path().join("fixture.clap"))
-                    .unwrap()
-                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
-                    .unwrap();
+                touch_binary(&rig);
                 let result = if undo {
                     s.undo(
                         &CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16),
@@ -165,12 +176,7 @@ fn updated_binary_still_rejects_missing_key_undo() {
     let mut rt = start(&mut s);
     apply(&mut s, vec![set("7", 3.)]);
     check(&s, &mut rt, 3.);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(rig.dir.path().join("fixture.clap"))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
-        .unwrap();
+    touch_binary(&rig);
     assert!(matches!(
         s.undo(
             &CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16),
