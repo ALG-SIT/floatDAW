@@ -132,6 +132,12 @@ unsafe extern "C" fn create(
     if let Some(root) = LOG {
         use std::io::Write;
         let id = CStr::from_ptr(name).to_str().unwrap();
+        if id == "test.busy" {
+            if let Some(path) = std::env::args_os().skip_while(|s| s != "--audio-shm").nth(1) {
+                let record = std::path::Path::new(root).join(format!("{}.shm", std::process::id()));
+                std::fs::write(record, path.to_string_lossy().as_bytes()).unwrap();
+            }
+        }
         let log = std::path::Path::new(root).join(format!("{id}.pid"));
         // Only the first incarnation crashes; explicit retry restores sound.
         abort = !log.exists();
@@ -204,6 +210,13 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
     if id(p) == c"test.slow" && !data(p).offline {
         std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+    if id(p) == c"test.delay" && marker("hold-activate") {
+        std::fs::write(std::path::Path::new(LOG.unwrap()).join("activating"), []).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while marker("hold-activate") && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     reset(p);
     let d = data(p);
@@ -437,6 +450,10 @@ unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bo
     if key == 7 && SHORT_RESTART.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(510));
     }
+    if key == 9 && marker("abort-value") { std::process::abort(); }
+    if key == 9 && marker("reject-value") {
+        return false;
+    }
     if id(p) == c"test.busy" && key == 9 {
         loop {
             std::thread::park();
@@ -580,6 +597,9 @@ unsafe extern "C" fn process(
     let d = data(p);
     if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if kind == b"test.gain" && d.starts > 1 && marker("hold-activate") {
+        std::fs::write(std::path::Path::new(LOG.unwrap()).join("after-restart"), []).unwrap();
     }
     if kind == b"test.synth" && d.pending == 42 {
         d.delay = 42;

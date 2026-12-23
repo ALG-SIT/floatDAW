@@ -1455,6 +1455,8 @@ type ClapBinary = (PathBuf, Option<std::time::SystemTime>);
 #[derive(Clone, Default)]
 pub struct GraphCompiler {
     precompile_cache: Arc<Mutex<PrecompileCache>>,
+    /// Skip optional reads after a hang or crash for the rest of this session.
+    clap_snapshot_failures: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Shared by clones, so a proposal compile and the commit compile agree.
     foreign_start_failures: Arc<Mutex<ForeignStartFailures>>,
     pub(crate) external_clap: Option<ExternalClapCatalog>,
@@ -2008,6 +2010,7 @@ impl GraphCompiler {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             foreign_start_failures: Arc::default(),
+            clap_snapshot_failures: Default::default(),
             external_clap: None,
             project_dir: None,
             staged_plugin_states: None,
@@ -2028,6 +2031,7 @@ impl GraphCompiler {
         Self {
             precompile_cache: Arc::new(Mutex::new(PrecompileCache::default())),
             foreign_start_failures: Arc::default(),
+            clap_snapshot_failures: Default::default(),
             external_clap: None,
             project_dir: Some(project_dir.into()),
             staged_plugin_states: None,
@@ -3115,7 +3119,7 @@ impl GraphCompiler {
                     }
                     // No fallback spawn: missing, excluded and refused targets must
                     // never be retried here or sent to the self-CLAP loader.
-                    let Some(Ok(chain)) = preloaded.remove(&effect.id()) else {
+                    let Some(Ok(mut chain)) = preloaded.remove(&effect.id()) else {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_instantiate_failed",
                             instance_id: effect.id(),
@@ -3135,6 +3139,52 @@ impl GraphCompiler {
                         continue;
                     }
                     chain.set_reflected_state(effect.state_ref().map(|state| state.hash.clone()));
+                    let id = &effect.plugin_id().id;
+                    if !self.offline_rendering
+                        && self
+                            .clap_snapshot_failures
+                            .lock()
+                            .is_ok_and(|ids| !ids.contains(id))
+                        && chain.snapshot_clap_initial_values(
+                            effect.state_ref().map(|v| v.hash.clone()),
+                        )
+                    {
+                        // A hung or crashed vendor get_value is fatal to this private
+                        // tenant. Skip the optional command for this ID for the session.
+                        if let Ok(mut ids) = self.clap_snapshot_failures.lock() {
+                            ids.insert(id.clone());
+                        }
+                        drop(chain);
+                        let replacement = SandboxGainChain::new_clap_with_offline_stop(
+                            &clap_binaries[&effect.id()].0,
+                            id,
+                            float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate: f64::from(project.meta().sample_rate()),
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                        let Ok(replacement) = replacement else {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_instantiate_failed",
+                                instance_id: effect.id(),
+                            });
+                            continue;
+                        };
+                        chain = Arc::new(replacement);
+                        validate_external_clap_chain(&chain, track.kind())?;
+                        if let Some(bytes) = state.as_deref()
+                            && !restore_external_clap(&chain, bytes, block_frames)
+                        {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_state_load_failed",
+                                instance_id: effect.id(),
+                            });
+                            continue;
+                        }
+                        chain.set_reflected_state(effect.state_ref().map(|v| v.hash.clone()));
+                    }
                     // Private candidate only. Never write an adopted tenant before commit.
                     if !effect.params().iter().all(|(key, &value)| {
                         external_clap_parameter_id(key).is_some_and(|parameter_id| {
@@ -6325,6 +6375,7 @@ impl CompiledGraph {
                 .map(|track| (track.id, track.compensated_delay.load(Ordering::Acquire)))
                 .collect(),
             allow_foreign_mutable_updates: false,
+            live_clap_history: Default::default(),
             propose_clap_updates: false,
         }
     }
@@ -12356,6 +12407,7 @@ pub struct BuiltinProcessorPool {
     foreign: HashMap<InstanceId, PooledForeignProcessor>,
     hosted: HashMap<TrackId, PooledHostedChain>,
     allow_foreign_mutable_updates: bool,
+    live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
 }
 
@@ -12472,6 +12524,10 @@ impl BuiltinProcessorPool {
         self
     }
 
+    pub(crate) fn live_clap_history(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
+        self.live_clap_history.extend(instances);
+        self
+    }
     pub(crate) fn proposing_clap_updates(mut self) -> Self {
         self.propose_clap_updates = true;
         self
@@ -12493,11 +12549,9 @@ impl BuiltinProcessorPool {
             && entry.effect.media_slots() == effect.media_slots();
         let same_mutable_parameter_shape = entry.effect.params().keys().eq(effect.params().keys())
             || (entry.processor.is_clap_child()
-                && entry
-                    .effect
-                    .params()
-                    .keys()
-                    .all(|k| effect.params().contains_key(k)));
+                && entry.effect.params().keys().all(|k| {
+                    effect.params().contains_key(k) || self.live_clap_history.contains(&effect.id())
+                }));
         let mutable_state_changed =
             entry.effect.enabled() != effect.enabled() || entry.effect.params() != effect.params();
         (same_processor_identity
