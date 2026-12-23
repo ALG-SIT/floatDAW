@@ -3838,6 +3838,16 @@ mod tests {
 
     #[cfg(float_vst3_sdk_bridge)]
     #[test]
+    fn activation_midi_mapping_reaches_realtime_and_offline_processors() {
+        unsafe extern "C" {
+            fn float_vst3_test_activation_midi_mapping() -> std::os::raw::c_int;
+        }
+        // SAFETY: The probe owns its instrument and handle for the entire call.
+        assert_eq!(unsafe { float_vst3_test_activation_midi_mapping() }, 1);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
     fn sdk_output_parameter_queue_preserves_pairs_and_reports_overflow() {
         unsafe extern "C" {
             fn float_vst3_test_output_parameter_queue() -> std::os::raw::c_int;

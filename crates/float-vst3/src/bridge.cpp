@@ -1170,20 +1170,6 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, in
         // The SDK contract requires an initialized controller before the host
         // installs its component handler.
         handle.controller->setComponentHandler(&handle.handler);
-        IMidiMapping* mapping = nullptr;
-        if (handle.controller->queryInterface(
-                IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
-            for (int16 channel = 0; channel < 16; ++channel) {
-                for (int32 controller = 0; controller <= kCtrlProgramChange; ++controller) {
-                    ParamID parameter = kNoParamId;
-                    if (mapping->getMidiControllerAssignment(
-                            0, channel, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
-                        handle.midi_mapping[channel][controller] = parameter;
-                    }
-                }
-            }
-            mapping->release();
-        }
         if (!handle.single_component_controller && handle.component->queryInterface(
                 IConnectionPoint::iid,
                 reinterpret_cast<void**>(&handle.component_connection)) == kResultOk &&
@@ -1267,6 +1253,24 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, in
         return false;
     }
     handle.component_active = true;
+    // Vital returns success with placeholder IDs before activation. Resolve the
+    // bus-0 map on the control thread after activation, before processing starts.
+    if (handle.controller) {
+        IMidiMapping* mapping = nullptr;
+        if (handle.controller->queryInterface(
+                IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
+            for (int16 channel = 0; channel < 16; ++channel) {
+                for (int32 controller = 0; controller <= kCtrlProgramChange; ++controller) {
+                    ParamID parameter = kNoParamId;
+                    if (mapping->getMidiControllerAssignment(
+                            0, channel, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
+                        handle.midi_mapping[channel][controller] = parameter;
+                    }
+                }
+            }
+            mapping->release();
+        }
+    }
     auto processing_result = handle.processor->setProcessing(true);
     if (processing_result != kResultOk && processing_result != kNotImplemented) {
         error = "IAudioProcessor::setProcessing(true) failed";
@@ -2496,3 +2500,5 @@ void float_vst3_terminate_process(int32_t code) {
 #endif
 
 } // extern "C"
+
+#include "activation_midi_tests.h"
