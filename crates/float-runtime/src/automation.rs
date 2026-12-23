@@ -229,7 +229,7 @@ impl RpcError {
     fn from_edit(error: crate::facade::DesktopError) -> Self {
         Self {
             message: error.to_string(),
-            tool_error: None,
+            tool_error: error.graph_activation_refusal(),
             confirmation: error.edit_confirmation().map(Box::new),
         }
     }
@@ -243,9 +243,15 @@ impl RpcError {
     }
 }
 
-impl<E: std::fmt::Display> From<E> for RpcError {
+impl<E: std::fmt::Display + 'static> From<E> for RpcError {
     fn from(error: E) -> Self {
-        Self::new(error.to_string())
+        let mut result = Self::new(error.to_string());
+        // Any method can publish a graph. Mark its refusal here so that no arm can
+        // reduce a retryable failure to text.
+        result.tool_error = (&error as &dyn std::any::Any)
+            .downcast_ref::<crate::facade::DesktopError>()
+            .and_then(crate::facade::DesktopError::graph_activation_refusal);
+        result
     }
 }
 
@@ -2367,6 +2373,62 @@ mod framing_tests {
         assert!(write_line(&writer, &json!({"id": 2, "result": true})));
         // Keep the socket open: success must come from an explicit frame flush.
         receive.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod graph_refusal_tests {
+    use super::*;
+    use float_engine::{EngineServiceError, EngineServiceThreadError};
+
+    fn refused(error: EngineServiceError) -> crate::facade::DesktopError {
+        crate::facade::DesktopError::Service(EngineServiceThreadError::Service(error))
+    }
+
+    /// Edits use `from_edit`, every other method the plain conversion.
+    #[test]
+    fn every_rpc_path_marks_a_refusal_that_can_be_retried() {
+        let busy = || refused(EngineServiceError::GraphActivationNotAdmissible);
+        for error in [RpcError::from_edit(busy()), RpcError::from(busy())] {
+            assert_eq!(
+                error.message,
+                "audio graph activation is busy; retry the edit"
+            );
+            let json = serde_json::to_value(&error).unwrap();
+            assert_eq!(json["tool_error"]["code"], "busy");
+            assert_eq!(
+                json["tool_error"]["details"]["reason"],
+                "graph_activation_busy"
+            );
+            assert_eq!(json["tool_error"]["details"]["commit_applied"], false);
+        }
+    }
+
+    /// The partner and MCP tools have their own error texts for the same failures.
+    #[test]
+    fn every_agent_tool_group_keeps_the_retryable_code() {
+        let groups: [fn(crate::facade::DesktopError) -> float_tools::ToolError; 5] = [
+            crate::agent_music_operations::commit_error,
+            crate::agent_plugin_presets::map_error,
+            crate::agent_track_presets::map_error,
+            crate::agent_sound_recording::map_error,
+            crate::agent_runtime_operations::reinstantiate_error,
+        ];
+        for map in groups {
+            let error = map(refused(EngineServiceError::GraphActivationNotAdmissible));
+            assert_eq!(error.code(), float_tools::ToolErrorCode::Busy);
+        }
+    }
+
+    #[test]
+    fn recovery_and_other_failures_are_not_marked_retryable() {
+        let recovery = RpcError::from(refused(EngineServiceError::GraphActivationRecoveryRequired));
+        let tool_error = recovery.tool_error.unwrap();
+        assert_ne!(tool_error.code(), float_tools::ToolErrorCode::Busy);
+        assert_eq!(tool_error.details()["reason"], "plugin_recovery_required");
+        let other = RpcError::from(refused(EngineServiceError::ProjectEditsFrozen));
+        assert!(other.tool_error.is_none());
+        assert!(RpcError::from("text").tool_error.is_none());
     }
 }
 

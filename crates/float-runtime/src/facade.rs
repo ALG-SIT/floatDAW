@@ -828,6 +828,14 @@ pub struct EditConfirmationDetails {
 }
 
 impl DesktopError {
+    /// Describes a refusal by the playing graph, including whether to retry it.
+    pub fn graph_activation_refusal(&self) -> Option<ToolError> {
+        let Self::Service(EngineServiceThreadError::Service(error)) = self else {
+            return None;
+        };
+        float_tools::graph_activation_refusal(error)
+    }
+
     /// Extracts structured confirmation details when an edit requires them.
     pub fn edit_confirmation(&self) -> Option<EditConfirmationDetails> {
         if let Self::Service(EngineServiceThreadError::Service(

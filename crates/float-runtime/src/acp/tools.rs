@@ -366,7 +366,7 @@ fn public_error(error: &float_tools::ToolError) -> Value {
     })
     .collect();
     let mut details = details;
-    // MIDI export reasons are fixed identifiers, never filesystem error text.
+    // These reasons are fixed identifiers, never filesystem error text.
     if let Some(
         reason @ ("invalid_track_ids"
         | "invalid_midi_range"
@@ -375,7 +375,9 @@ fn public_error(error: &float_tools::ToolError) -> Value {
         | "output_exists"
         | "output_location_unsupported"
         | "midi_encoding_failed"
-        | "midi_write_failed"),
+        | "midi_write_failed"
+        | "graph_activation_busy"
+        | "plugin_recovery_required"),
     ) = error.details().get("reason").and_then(Value::as_str)
     {
         details.insert("reason".into(), json!(reason));
@@ -1441,6 +1443,18 @@ mod tests {
             public_error(&error)["details"]["reason"],
             "output_location_unsupported"
         );
+    }
+
+    #[test]
+    fn retryable_graph_refusal_reaches_acp() {
+        let refusal = float_tools::graph_activation_refusal(
+            &float_engine::EngineServiceError::GraphActivationNotAdmissible,
+        )
+        .unwrap();
+        let result = public_error(&refusal);
+        assert_eq!(result["code"], "busy");
+        assert_eq!(result["details"]["reason"], "graph_activation_busy");
+        assert_eq!(result["details"]["commit_applied"], false);
     }
 
     #[test]

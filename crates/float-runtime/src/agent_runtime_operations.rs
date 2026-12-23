@@ -79,6 +79,12 @@ fn validate_empty(params: &Value) -> ToolResult<()> {
     decode::<Empty>(params.clone()).map(|_| ())
 }
 
+pub(crate) fn reinstantiate_error(error: crate::facade::DesktopError) -> ToolError {
+    error
+        .graph_activation_refusal()
+        .unwrap_or_else(|| runtime_error(error))
+}
+
 fn runtime_error(_error: impl std::fmt::Display) -> ToolError {
     ToolError::new(
         ToolErrorCode::Internal,
@@ -387,7 +393,7 @@ pub(crate) fn call(
         "reinstantiate_plugins" => decode::<ReinstantiateArgs>(params).and_then(|args| {
             facade
                 .reinstantiate_plugins(args.instance_id)
-                .map_err(runtime_error)
+                .map_err(reinstantiate_error)
                 .and_then(encode)
         }),
         _ => return None,

@@ -314,7 +314,10 @@ pub(crate) fn read_music_state(
     read::read(method, params, project, catalog)
 }
 
-fn commit_error(error: DesktopError) -> ToolError {
+pub(crate) fn commit_error(error: DesktopError) -> ToolError {
+    if let Some(refusal) = error.graph_activation_refusal() {
+        return refusal;
+    }
     match error {
         DesktopError::Tool(error) => error,
         DesktopError::Service(float_engine::EngineServiceThreadError::Service(

@@ -227,7 +227,10 @@ fn desktop_error(_error: impl std::fmt::Display) -> ToolError {
     )
 }
 
-fn map_error(error: DesktopError) -> ToolError {
+pub(crate) fn map_error(error: DesktopError) -> ToolError {
+    if let Some(refusal) = error.graph_activation_refusal() {
+        return refusal;
+    }
     match error {
         DesktopError::Tool(error) => error,
         DesktopError::Service(float_engine::EngineServiceThreadError::Service(

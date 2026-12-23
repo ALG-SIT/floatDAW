@@ -297,7 +297,10 @@ fn decode<T: for<'de> Deserialize<'de>>(value: Value) -> ToolResult<T> {
     float_tools::decode_operation_arguments(value, "Operation parameters are invalid.")
 }
 
-fn map_error(error: DesktopError) -> ToolError {
+pub(crate) fn map_error(error: DesktopError) -> ToolError {
+    if let Some(refusal) = error.graph_activation_refusal() {
+        return refusal;
+    }
     if let DesktopError::Service(float_engine::EngineServiceThreadError::Service(
         float_engine::EngineServiceError::Command(float_core::CommandError::StaleDraft {
             base,
