@@ -13120,6 +13120,11 @@ impl SandboxTransport {
             return None;
         }
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        // Owning a slot the host already emptied or reused could only cost the host
+        // its next block. The check is repeated below, once the slot is owned.
+        if self.input_generation(block).load(Ordering::SeqCst) != sequence {
+            return None;
+        }
         let mut was_ready = false;
         let acquired = match self.input_owner_load(block) {
             owner if owner == protocol_v2::SlotOwner::Reading as u32 && current_owned => false,
@@ -15798,6 +15803,50 @@ mod editor_event_tests {
             protocol_v2::SlotOwner::Writing,
             protocol_v2::SlotOwner::Ready
         ));
+    }
+
+    /// The host empties a retired slot before it writes the next block there. A
+    /// child still looking for the old input must not own that slot even briefly:
+    /// the host would find it taken and lose the block.
+    #[test]
+    fn recovering_a_reused_input_never_owns_its_slot() {
+        let transport = SandboxTransport::create(0).unwrap();
+        make_input_ready(&transport, 1, 64);
+        transport.input_sequence().store(1, Ordering::Release);
+        transport.retire_ready_inputs();
+        assert!(transport.reset_input_slot(1));
+        let done = AtomicBool::new(false);
+        let taken = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut notes = [SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0; 3],
+                }; MAX_BLOCK_PARAM_EVENTS];
+                let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+                for _ in 0..200_000 {
+                    assert!(
+                        transport
+                            .read_input_events_allow_retired(
+                                1,
+                                &mut notes,
+                                &mut params,
+                                true,
+                                false
+                            )
+                            .is_none()
+                    );
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut taken = 0_u32;
+            while !done.load(Ordering::Acquire) {
+                taken += u32::from(
+                    transport.input_owner_load(1) != protocol_v2::SlotOwner::Empty as u32,
+                );
+            }
+            taken
+        });
+        assert_eq!(taken, 0);
     }
 
     /// Recovery only borrows an emptied slot. Leaving it `Ready` would offer the
