@@ -239,6 +239,7 @@ fn independent_prepared_graphs_really_overlap_without_sleep() {
                 &media,
                 1,
                 OfflineGraphRenderContext {
+                    export: false,
                     cancelled: &AtomicBool::new(false),
                     master_sum_target: *target,
                 },

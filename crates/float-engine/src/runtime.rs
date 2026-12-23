@@ -1331,6 +1331,15 @@ impl PlaybackRuntime {
         project: &Project,
         control_guard: Option<&PluginControlCaptureGuard>,
     ) -> crate::graph::ExternalPluginStateCapture {
+        self.capture_except_guarded(project, control_guard, &[])
+    }
+
+    pub(crate) fn capture_except_guarded(
+        &self,
+        project: &Project,
+        control_guard: Option<&PluginControlCaptureGuard>,
+        excluded: &[InstanceId],
+    ) -> crate::graph::ExternalPluginStateCapture {
         if !control_guard.is_some_and(|guard| Arc::ptr_eq(&guard.0, &self.rt_metrics)) {
             return Self::failed_external_plugin_state_capture(project);
         }
@@ -1347,8 +1356,9 @@ impl PlaybackRuntime {
         let (pending, eligible): (Vec<_>, Vec<_>) = self
             .live_external_instances()
             .into_iter()
+            .filter(|id| !excluded.contains(id))
             .partition(|instance| self.event_sender.has_pending_for(*instance));
-        let mut capture = if pending.is_empty() {
+        let mut capture = if pending.is_empty() && excluded.is_empty() {
             self.graph
                 .current
                 .get()

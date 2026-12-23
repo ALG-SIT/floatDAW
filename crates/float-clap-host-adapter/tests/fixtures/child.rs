@@ -192,6 +192,11 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     d.ring = [[0.; 64]; 2];
     d.pos = 0;
     d.voice = 0.;
+    // A reset before the first process loses the staged preset. Warmup
+    // alone must not substitute for committing it before the export reset.
+    if id(p) == c"test.synth" && d.pending == 42 {
+        d.pending = 37;
+    }
 }
 unsafe extern "C" fn deactivate(p: *const clap_plugin) {
     data(p).stops += 1;
@@ -243,6 +248,13 @@ unsafe extern "C" fn latency(p: *const clap_plugin) -> u32 {
     data(p).delay as u32
 }
 unsafe extern "C" fn save(p: *const clap_plugin, s: *const clap_ostream) -> bool {
+    if let Some(root) = LOG.map(std::path::Path::new) {
+        std::fs::write(root.join("saved"), std::process::id().to_string()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while root.join("hold-save").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     if id(p) == c"test.savehang" {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -280,6 +292,9 @@ unsafe extern "C" fn load(p: *const clap_plugin, s: *const clap_istream) -> bool
     }
     let d = data(p);
     d.pending = n;
+    if id(p) == c"test.synth" {
+        return true;
+    }
     if id(p) == c"test.busy" {
         // Apply the new preset on the first audio block, not inside load.
         d.db.store((-6f64).to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -393,6 +408,8 @@ unsafe extern "C" fn extension(p: *const clap_plugin, name: *const c_char) -> *c
         (b"clap.note-ports", b"test.synth" | b"test.midi" | b"test.flood" | b"test.gain") => {
             addr_of!(NOTES).cast()
         }
+        (b"clap.render", b"test.gain") if marker("render") => addr_of!(RENDER).cast(),
+        (b"clap.state", b"test.synth") if marker("preset") => addr_of!(STATE).cast(),
         (b"clap.params", b"test.gain" | b"test.busy") => addr_of!(PARAMS).cast(),
         (b"clap.latency", b"test.delay" | b"test.restart" | b"test.initial") => {
             addr_of!(LATENCY).cast()
@@ -449,13 +466,29 @@ unsafe extern "C" fn render(p: *const clap_plugin, mode: clap_plugin_render_mode
         },
         b"test.reject" => false,
         _ => {
+            if id(p) == c"test.gain" {
+                if data(p).starts != 0 || mode != CLAP_RENDER_OFFLINE || marker("reject") {
+                    return false;
+                }
+                std::fs::write(
+                    std::path::Path::new(LOG.unwrap()).join("offline"),
+                    std::process::id().to_string(),
+                )
+                .unwrap();
+            }
             data(p).offline = mode == CLAP_RENDER_OFFLINE;
             true
         }
     }
 }
+fn marker(name: &str) -> bool {
+    LOG.is_some_and(|root| std::path::Path::new(root).join(name).exists())
+}
+extern "C" fn hard(_: *const clap_plugin) -> bool {
+    marker("hard")
+}
 static RENDER: clap_plugin_render = clap_plugin_render {
-    has_hard_realtime_requirement: None,
+    has_hard_realtime_requirement: Some(hard),
     set: Some(render),
 };
 static AUDIO: clap_plugin_audio_ports = clap_plugin_audio_ports {
@@ -500,7 +533,7 @@ unsafe extern "C" fn process(
     if LOG.is_some() && kind == b"test.basic" && b.frames_count == 127 {
         std::thread::sleep(std::time::Duration::from_millis(180));
     }
-    if kind == b"test.hang" {
+    if kind == b"test.hang" || (kind == b"test.gain" && !data(p).offline && marker("live-hang")) {
         loop {
             std::thread::park();
         }
@@ -547,6 +580,17 @@ unsafe extern "C" fn process(
     let d = data(p);
     if matches!(kind, b"test.park" | b"test.busy") {
         CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if kind == b"test.synth" && d.pending == 42 {
+        d.delay = 42;
+    }
+    if d.offline
+        && kind == b"test.gain"
+        && d.starts == 1
+        && marker("lose-lane")
+        && !RESTARTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        (*d.host).request_restart.unwrap()(d.host);
     }
     if kind == b"test.busy" && d.pending == 42 {
         d.db.store((-9f64).to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -602,10 +646,38 @@ unsafe extern "C" fn process(
         // stereo input; the aux fixture adds one mono input. Access only this frame.
         for ch in 0..2 {
             let x = if kind == b"test.synth" {
-                d.voice
+                if d.delay == 42 {
+                    d.voice * 0.5
+                } else {
+                    d.voice
+                }
             } else {
                 *(*(*b.audio_inputs).data32.add(ch)).add(frame)
             };
+            // Leave the restart pump time to run before the last musical block.
+            if d.offline && frame == 0 && ch == 0 && x != 0. && marker("lose-in-audio") {
+                if !RESTARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    (*d.host).request_restart.unwrap()(d.host);
+                }
+                if d.starts == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                } else if !marker("restarted-in-audio") {
+                    std::fs::write(
+                        std::path::Path::new(LOG.unwrap()).join("restarted-in-audio"),
+                        [],
+                    )
+                    .unwrap();
+                }
+            }
+            if d.offline && frame == 0 && ch == 0 && x != 0. && marker("fault") {
+                std::fs::write(std::path::Path::new(LOG.unwrap()).join("in-audio"), []).unwrap();
+                if marker("crash") {
+                    std::process::abort();
+                }
+                while marker("fault") {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
             let y = match kind {
                 b"test.slow" => x + d.offline as u8 as f32,
                 b"test.restart" | b"test.initial" => (10 * d.starts + d.stops) as f32,
