@@ -901,6 +901,156 @@ mod tests {
         );
     }
 
+    #[test]
+    fn import_refusal_matches_acp_mcp_and_automation_rpc() {
+        use crate::automation::{AutomationConfig, AutomationServer, dispatch};
+        use crate::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
+        use float_engine::EngineServiceError;
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("import.floatproj");
+        let config_dir = directory.path().join("config");
+        let booted = boot_runtime(
+            &BootOptions {
+                project_dir: project.clone(),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = Arc::new(booted.runtime);
+        let automation = AutomationServer::start(
+            runtime.clone(),
+            Default::default(),
+            AutomationConfig {
+                dir: project.join(".floatdaw"),
+                http_port: Some(0),
+                project_dir: project,
+                config_dir,
+                mirror_sink: None,
+                editor_windows: None,
+            },
+        )
+        .unwrap();
+        let api = Arc::new(
+            booted
+                .facade
+                .agent_run_api(uuid::Uuid::new_v4(), "import test".into()),
+        );
+        let gate = Gate {
+            api: Some(api.clone()),
+            ..Gate::default()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+                let server =
+                    tokio::spawn(float_tools::FloatMcpServer::new(api.clone()).serve(server_io));
+                let (reader, mut writer) = tokio::io::split(client_io);
+                let mut responses = tokio::io::BufReader::new(reader).lines();
+                let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                    "protocolVersion":"2025-06-18", "capabilities":{},
+                    "clientInfo":{"name":"import-contract", "version":"1"},
+                }});
+                writer
+                    .write_all(format!("{initialize}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let initialized: Value = serde_json::from_str(
+                    &tokio::time::timeout(Duration::from_secs(5), responses.next_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(initialized["result"].is_object(), "{initialized}");
+                writer
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                    .await
+                    .unwrap();
+                let server = server.await.unwrap().unwrap();
+                for (id, error, code, reason) in [
+                    (
+                        "busy",
+                        EngineServiceError::GraphActivationNotAdmissible,
+                        "busy",
+                        "graph_activation_busy",
+                    ),
+                    (
+                        "recover",
+                        EngineServiceError::GraphActivationRecoveryRequired,
+                        "internal",
+                        "plugin_recovery_required",
+                    ),
+                    (
+                        "restore",
+                        EngineServiceError::ClapRestoreUnavailable,
+                        "not_available",
+                        "clap_restore_unavailable",
+                    ),
+                ] {
+                    let expected = json!(float_tools::graph_activation_refusal(&error).unwrap());
+                    runtime.agent_adapter().emit_import_progress_for_test(
+                        id,
+                        json!({
+                            "job_id": id, "stage": "failed", "progress": 1.0,
+                            "error": expected["message"], "tool_error": expected,
+                        }),
+                    );
+                    let params = json!({"job_id": id});
+                    let call = json!({"method":"get_import_status", "params":params});
+                    let acp = gate
+                        .call("get_import_status", params)
+                        .structured_content
+                        .unwrap();
+                    let rpc = dispatch(&automation.context(), "agent_call", &call).unwrap();
+                    let request = json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{
+                        "name":"agent_call", "arguments":call,
+                    }});
+                    writer
+                        .write_all(format!("{request}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    let mcp: Value = serde_json::from_str(
+                        &tokio::time::timeout(Duration::from_secs(5), responses.next_line())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(mcp["id"], id);
+                    let mcp = &mcp["result"]["structuredContent"];
+                    let mut jobs = super::super::jobs::Jobs::default();
+                    jobs.observe("load_loop_into_track", None, &json!({"job_id":id}));
+                    let waited = jobs.settle(&api);
+                    assert_eq!(waited["settled"], true);
+                    assert_eq!(waited["failed"], true);
+                    for status in [&acp, &rpc, &mcp["result"], &waited["jobs"][0]["result"]] {
+                        assert_eq!(status["status"], "failed");
+                        assert_eq!(status["tool_error"]["code"], code);
+                        assert_eq!(status["tool_error"]["details"]["reason"], reason);
+                        assert_eq!(status["tool_error"]["details"]["commit_applied"], false);
+                        assert_eq!(status["tool_error"], expected);
+                    }
+                }
+                server.cancel().await.unwrap();
+            });
+        drop(automation);
+        runtime.shutdown().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actual_http_mcp_stream_keeps_progress_and_final_result() {
         use float_core::PermissionLevel;

@@ -13,6 +13,24 @@
  * `.then()`, so a job that settled before that callback ran leaked its listener.
  */
 
+/** Public graph activation refusal shared with the agent API. */
+export type ImportToolError = {
+  code: "busy" | "not_available" | "internal";
+  message: string;
+  details: {
+    reason: "graph_activation_busy" | "plugin_recovery_required" | "clap_restore_unavailable";
+    commit_applied: false;
+  };
+  hint: string | null;
+};
+
+/** Failed import wait, retaining the legacy error message. */
+export class ImportJobError extends Error {
+  constructor(message: string, public readonly tool_error?: ImportToolError) {
+    super(message);
+  }
+}
+
 /** Progress event emitted by one backend import job. */
 export type ImportProgressPayload = {
   job_id: string;
@@ -20,6 +38,7 @@ export type ImportProgressPayload = {
   stage: string;
   progress: number;
   error: string | null;
+  tool_error?: ImportToolError;
 };
 
 /** Terminal stages, after which no further events arrive for a job. */
@@ -85,8 +104,9 @@ export async function runImportJob(
     deps.onProgress?.(payload);
     if (!TERMINAL_STAGES.has(payload.stage)) return;
     if (payload.stage === "done") finish("done");
-    else if (payload.stage === "failed") finish(new Error(payload.error || IMPORT_FAILED_MARKER));
-    else finish(new Error(IMPORT_CANCELLED_MARKER));
+    else if (payload.stage === "failed") {
+      finish(new ImportJobError(payload.error || IMPORT_FAILED_MARKER, payload.tool_error));
+    } else finish(new Error(IMPORT_CANCELLED_MARKER));
   });
 
   try {

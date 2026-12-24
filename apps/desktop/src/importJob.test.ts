@@ -62,6 +62,22 @@ function createBackend() {
 }
 
 describe("runImportJob", () => {
+  it("preserves the activation refusal on the rejected wait", async () => {
+    const backend = createBackend();
+    const tool_error: ImportProgressPayload["tool_error"] = {
+      code: "internal",
+      message: "A plug-in lost part of its input and must recover before the next edit. Nothing was changed.",
+      details: { reason: "plugin_recovery_required", commit_applied: false },
+      hint: "Stop playback, save the project, then send the same request again.",
+    };
+    backend.setOnInvoke(() => backend.emit(progress("job-refused", "failed", {
+      error: "Legacy message", tool_error,
+    })));
+    await expect(runImportJob(backend.deps, {
+      path: "/a/kick.wav", trackId: null, startSample: 0, jobId: "job-refused",
+    })).rejects.toMatchObject({ message: "Legacy message", tool_error });
+    expect(backend.handlerCount()).toBe(0);
+  });
   it("registers the progress listener before invoking the backend", async () => {
     const backend = createBackend();
     backend.setOnInvoke(() => backend.emit(progress("job-1", "done")));

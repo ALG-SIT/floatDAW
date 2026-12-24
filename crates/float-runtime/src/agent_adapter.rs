@@ -232,14 +232,21 @@ impl EventSink for ImportWaitSink {
                 "cancelled" => "cancelled",
                 _ => "running",
             };
-            jobs.imports.insert(self.job_id.clone(), json!({
+            let mut record = json!({
                 "job_id": self.job_id,
                 "status": status,
                 "stage": stage,
                 "progress": payload.get("progress").and_then(Value::as_f64),
                 "completion": payload.get("completion").filter(|value| !value.is_null()),
                 "error": (status == "failed").then_some("Import failed; inspect runtime event details."),
-            }));
+            });
+            // The facade creates this optional field only through the public activation mapper.
+            if status == "failed"
+                && let Some(refusal) = payload.get("tool_error").filter(|value| !value.is_null())
+            {
+                record["tool_error"] = refusal.clone();
+            }
+            jobs.imports.insert(self.job_id.clone(), record);
         }
     }
 }
@@ -560,6 +567,18 @@ pub struct DesktopAgentAdapter {
 }
 
 type PluginEditorOpener = dyn Fn(float_core::InstanceId) -> ToolResult<Value> + Send + Sync;
+
+#[cfg(test)]
+impl DesktopAgentAdapter {
+    pub(crate) fn emit_import_progress_for_test(&self, job_id: &str, payload: Value) {
+        ImportWaitSink {
+            forward: self.sink(),
+            job_id: job_id.to_owned(),
+            jobs: Arc::clone(&self.jobs),
+        }
+        .emit_json("float://import-progress", payload);
+    }
+}
 
 impl DesktopAgentAdapter {
     pub(crate) fn new(
@@ -1694,6 +1713,59 @@ mod plugin_catalog_page_tests {
 #[cfg(test)]
 mod import_completion_tests {
     use super::*;
+
+    #[test]
+    fn import_refusal_status_keeps_the_public_error() {
+        let jobs = Arc::new(Mutex::new(AgentJobState::default()));
+        let sink = ImportWaitSink {
+            forward: AdapterEventSink::default(),
+            job_id: "refused".into(),
+            jobs: jobs.clone(),
+        };
+        let tool_error = float_tools::graph_activation_refusal(
+            &float_engine::EngineServiceError::ClapRestoreUnavailable,
+        )
+        .unwrap();
+        sink.emit_json(
+            "float://import-progress",
+            json!({
+                "job_id": "refused", "stage": "failed", "error": "Legacy message",
+                "progress": 1.0, "tool_error": tool_error,
+            }),
+        );
+        let jobs = jobs.lock().unwrap();
+        let status = &jobs.imports["refused"];
+        assert_eq!(status["status"], "failed");
+        assert!(status["error"].is_string());
+        assert_eq!(status["tool_error"], json!(tool_error));
+    }
+
+    #[test]
+    fn cancelled_or_legacy_failed_import_has_no_structured_error() {
+        let jobs = Arc::new(Mutex::new(AgentJobState::default()));
+        let sink = ImportWaitSink {
+            forward: AdapterEventSink::default(),
+            job_id: "old".into(),
+            jobs: jobs.clone(),
+        };
+        for (stage, error) in [
+            ("failed", Some("private vendor reply")),
+            ("cancelled", None),
+        ] {
+            sink.emit_json(
+                "float://import-progress",
+                json!({
+                    "job_id": "old", "stage": stage, "progress": 1.0, "error": error,
+                }),
+            );
+            let jobs = jobs.lock().unwrap();
+            let status = &jobs.imports["old"];
+            assert_eq!(status["status"], stage);
+            assert_eq!(status["error"].is_string(), error.is_some());
+            assert!(status.get("tool_error").is_none());
+            assert!(!status.to_string().contains("private vendor reply"));
+        }
+    }
 
     #[test]
     fn completed_import_status_keeps_commit_undo_metadata() {
