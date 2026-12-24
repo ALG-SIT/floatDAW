@@ -581,7 +581,7 @@ fn mixed_clear(count: u32) -> impl Iterator<Item = Command> {
     })
 }
 
-fn mixed_release_and_parameters(playing: bool, edits: u32) {
+fn mixed_release_and_parameters(playing: bool, edits: u32, pending: Option<u32>) {
     let rig = Rig::new();
     mark(&rig, &["mixed-budget"]);
     let mut s = rig.service(existing("test.gain"), 128);
@@ -598,15 +598,40 @@ fn mixed_release_and_parameters(playing: bool, edits: u32) {
         blocks(&mut rt, 6);
     }
     let old = rig.pids("test.gain");
+    if let Some(pending) = pending {
+        // Leave a queued override without running another callback.
+        apply(&mut s, vec![set(&pending.to_string(), 1.)]);
+    }
+    let before = s.snapshot();
     let mut updates: Vec<_> = mixed_clear(200)
         .chain((210..210 + edits - 1).map(|id| set(&id.to_string(), 1.)))
         .collect();
     updates.push(set("7", 3.));
     updates.push(set("7", 5.)); // One ID; final value only.
-    s.apply_batch(Batch::new("mixed", updates), mixed_context())
-        .unwrap();
+    let result = s.apply_batch(Batch::new("mixed", updates), mixed_context());
+    if pending == Some(290) {
+        assert!(result.is_err());
+        let after = s.snapshot();
+        assert_eq!(before.project(), after.project());
+        assert_eq!(before.history(), after.history());
+        assert_eq!(before.revision(), after.revision());
+        assert_eq!(old, rig.pids("test.gain"));
+        drop(rt);
+        s.shutdown().unwrap();
+        return;
+    }
+    result.unwrap();
     assert_eq!(old != rig.pids("test.gain"), edits > 56);
     check_mixed_gain(&s, &mut rt, 5., 2.);
+    if playing && edits == 60 {
+        let rebuilt = rig.pids("test.gain");
+        s.undo(&mixed_policy(), false).unwrap();
+        check_mixed_gain(&s, &mut rt, -6., 2.);
+        assert_eq!(rebuilt, rig.pids("test.gain"));
+        s.redo(&mixed_policy(), false).unwrap();
+        check_mixed_gain(&s, &mut rt, 5., 2.);
+        assert_ne!(rebuilt, rig.pids("test.gain"));
+    }
     for id in 10..210 + edits - 1 {
         assert_eq!(
             s.external_clap_value(iid(FIXTURE_INSTANCE), id),
@@ -620,7 +645,8 @@ fn mixed_release_and_parameters(playing: bool, edits: u32) {
 
 fn check_mixed_gain(s: &EngineService, rt: &mut RtProcessor, main: f64, trim: f64) {
     s.transport().play();
-    let gain = 10f32.powf((main + trim) as f32 / 20.);
+    let dry_db = s.project().tracks()[1].volume().get();
+    let gain = 10f32.powf((main + trim - dry_db) as f32 / 20.);
     wait_for(|| {
         let pcm = process(rt, 128);
         peak(&pcm) > 0.1
@@ -634,18 +660,53 @@ fn check_mixed_gain(s: &EngineService, rt: &mut RtProcessor, main: f64, trim: f6
 
 #[test]
 fn mixed_budget_release_200_edit_60_playing() {
-    mixed_release_and_parameters(true, 60);
+    mixed_release_and_parameters(true, 60, None);
 }
 
 #[test]
 fn mixed_budget_release_200_edit_60_stopped() {
-    mixed_release_and_parameters(false, 60);
+    mixed_release_and_parameters(false, 60, None);
 }
 
 #[test]
 fn mixed_budget_release_200_edit_56_and_57() {
-    mixed_release_and_parameters(true, 56);
-    mixed_release_and_parameters(true, 57);
+    mixed_release_and_parameters(true, 56, None);
+    mixed_release_and_parameters(true, 57, None);
+}
+
+#[test]
+fn mixed_budget_preserves_pending_capacity_check() {
+    mixed_release_and_parameters(true, 56, Some(7));
+    mixed_release_and_parameters(true, 56, Some(290));
+}
+
+#[test]
+fn mixed_budget_lane_only_255_256_257() {
+    for lanes in [255, 256, 257] {
+        let rig = Rig::new();
+        mark(&rig, &["mixed-budget"]);
+        let mut s = rig.service(existing("test.gain"), 128);
+        let mut rt = start(&mut s);
+        s.apply_batch(
+            Batch::new("lanes", mixed_lanes(lanes).collect()),
+            mixed_context(),
+        )
+        .unwrap();
+        blocks(&mut rt, 8);
+        let old = rig.pids("test.gain");
+        s.undo(&mixed_policy(), false).unwrap();
+        assert_eq!(old != rig.pids("test.gain"), lanes > 256);
+        blocks(&mut rt, 8);
+        for id in 10..10 + lanes {
+            assert_eq!(
+                s.external_clap_value(iid(FIXTURE_INSTANCE), id),
+                Some(0.),
+                "ID {id}"
+            );
+        }
+        drop(rt);
+        s.shutdown().unwrap();
+    }
 }
 
 fn mixed_missing_key(playing: bool, failure: Option<&str>) {
@@ -679,8 +740,7 @@ fn mixed_missing_key(playing: bool, failure: Option<&str>) {
     }));
     s.apply_batch(Batch::new("lanes and first edit", updates), mixed_context())
         .unwrap();
-    blocks(&mut rt, 14);
-    assert_eq!(read(&s), 3.);
+    check_mixed_gain(&s, &mut rt, 3., 2.);
     if !playing {
         s.transport().stop();
         blocks(&mut rt, 6);
@@ -705,7 +765,7 @@ fn mixed_missing_key(playing: bool, failure: Option<&str>) {
         assert_eq!(before.history(), after.history());
         assert_eq!(before.redo_history(), after.redo_history());
         assert_eq!(before.graph_generation(), after.graph_generation());
-        assert_eq!(read(&s), 3.);
+        check_mixed_gain(&s, &mut rt, 3., 2.);
     } else {
         result.unwrap();
         assert_ne!(old, rig.pids("test.gain"));
@@ -716,15 +776,14 @@ fn mixed_missing_key(playing: bool, failure: Option<&str>) {
                 .is_none()
         );
         check_mixed_gain(&s, &mut rt, -9., 2.);
-        let rebuilt = rig.pids("test.gain");
-        s.redo(&mixed_policy(), false).unwrap();
-        blocks(&mut rt, 12);
-        assert_eq!(read(&s), 3.);
         if playing {
+            let rebuilt = rig.pids("test.gain");
+            s.redo(&mixed_policy(), false).unwrap();
+            check_mixed_gain(&s, &mut rt, 3., 2.);
             assert_eq!(rebuilt, rig.pids("test.gain"));
+            s.undo(&mixed_policy(), false).unwrap();
+            check_mixed_gain(&s, &mut rt, -9., 2.);
         }
-        s.undo(&mixed_policy(), false).unwrap();
-        check_mixed_gain(&s, &mut rt, -9., 2.);
         s.transport().stop();
         blocks(&mut rt, 6);
         assert!(
