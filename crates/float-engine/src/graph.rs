@@ -10251,7 +10251,7 @@ impl CompiledGraph {
                     // with a silent FIFO and discard that audio, not the DSP receipt.
                     if control_only {
                         for fifo in stage.fifos.iter().flatten() {
-                            fifo.clear_after_gap(stage.fifo_delay, 0);
+                            fifo.clear_after_gap(stage.fifo_delay, stage.fifo_delay);
                         }
                         stage.discard_prior_receipt.store(true, Ordering::Relaxed);
                     }
