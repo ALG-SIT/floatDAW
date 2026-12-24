@@ -140,9 +140,14 @@ mod tests {
             directory.file(&format!("float-sandbox-{dead}-notes.shm"), old),
             directory.file(&format!("other-{dead}-1-42.shm"), old),
         ];
+        // Init belongs to another user: the probe fails, but not because it is gone.
+        #[cfg(unix)]
+        let foreign = directory.file("float-sandbox-1-1-42.shm", old);
         sweep(&directory.0);
 
         assert!(!stale.exists());
+        #[cfg(unix)]
+        assert!(foreign.exists());
         for path in kept {
             assert!(path.exists(), "{} must stay", path.display());
         }
