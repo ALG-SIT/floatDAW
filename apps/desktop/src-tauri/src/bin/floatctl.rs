@@ -460,6 +460,10 @@ fn launch_runtime_exe() -> Option<PathBuf> {
     })
 }
 
+/// Process creation flag: start outside the caller's job object.
+#[cfg(windows)]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
 fn launch(args: &[String]) {
     let wait = args.iter().any(|arg| arg == "--wait");
     let mut stderr_log = None;
@@ -508,7 +512,18 @@ fn launch(args: &[String]) {
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
             #[cfg(windows)]
-            stop_inheriting_console_handles();
+            {
+                use std::os::windows::process::CommandExt;
+                stop_inheriting_console_handles();
+                // Agent shells on Windows clean up by closing a kill-on-close job (#195).
+                // Leave the job where it allows that; where it does not, CreateProcess
+                // refuses the flag and the runtime starts inside the job as before.
+                command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+                if let Ok(child) = command.spawn() {
+                    return Ok(child);
+                }
+                command.creation_flags(0);
+            }
         }
         command.spawn()
     })
