@@ -8655,6 +8655,20 @@ mod offline_graph_cache_tests {
             0,
         );
         effect.set_param("gain".into(), 0.0);
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![held_note_track(effect)],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let graph = compiler
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap();
+        (project, graph, instance)
+    }
+
+    fn held_note_track(effect: float_core::EffectInstance) -> float_core::Track {
         let len = float_core::BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap();
         let clip = float_core::Clip::new(
             float_core::ClipId::from_uuid(uuid::Uuid::new_v4()),
@@ -8677,7 +8691,7 @@ mod offline_graph_cache_tests {
             float_core::Db::UNITY,
         )
         .unwrap();
-        let track = float_core::Track::from_parts(
+        float_core::Track::from_parts(
             TrackId::from_uuid(uuid::Uuid::new_v4()),
             float_core::TrackKind::Midi,
             "Async loader",
@@ -8685,18 +8699,7 @@ mod offline_graph_cache_tests {
             vec![effect],
             Vec::new(),
             float_core::TrackMixState::default(),
-        );
-        let project = Project::new(
-            empty_project().meta().clone(),
-            vec![track],
-            float_core::MixerState::default(),
-            Vec::new(),
         )
-        .unwrap();
-        let graph = compiler
-            .compile(&project, &PlaybackMedia::new(), 1)
-            .unwrap();
-        (project, graph, instance)
     }
 
     fn missing_plugin_project(mute: bool) -> (Project, InstanceId) {
@@ -10005,6 +10008,66 @@ mod offline_graph_cache_tests {
             .unwrap(),
         )]);
         (project, media, instance)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Vital AU with its initial preset and FLOAT_PLUGIN_HOST"]
+    fn vital_au_reuses_the_same_attack_after_a_held_note_without_tail() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let mut effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Au,
+                id: "aumu:Vita:Tyte".into(),
+            },
+            "Vital",
+            0,
+        );
+        // Vital AU: Oscillator 1 Phase Randomization. The default varies even
+        // between two fresh instances, so it cannot test processor reuse.
+        effect.set_param("50802".into(), 0.0);
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                held_note_track(effect),
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
+            Vec::new(),
+        )
+        .unwrap();
+        let compiler = GraphCompiler::new().with_semantic_music_making_profile();
+        let cache = Mutex::new(None);
+        let media = PlaybackMedia::new();
+        let render = || {
+            // One quarter note at 120 BPM, 48 kHz; cut at its end, no tail.
+            let audio =
+                render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 24_000, None)
+                    .unwrap();
+            let editor = cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .graph
+                .native_plugin_editor(instance)
+                .unwrap();
+            assert!(editor.chain.has_child_process());
+            (audio.samples, editor)
+        };
+        let (first, original) = render();
+        let (second, retained) = render();
+        assert!(original.same_processor(&retained));
+        assert!(first.iter().any(|s| s.abs() > 0.01));
+        assert_eq!(first.len(), second.len());
+        // Independent of onset thresholds: compare every stereo sample within
+        // one 24-bit PCM step, including the first block of the attack.
+        const PCM_STEP: f32 = 1.0 / 8_388_608.0;
+        for (index, (a, b)) in first.iter().zip(&second).enumerate() {
+            assert!((a - b).abs() <= PCM_STEP, "sample {index}: {a} vs {b}");
+        }
     }
 
     #[test]
