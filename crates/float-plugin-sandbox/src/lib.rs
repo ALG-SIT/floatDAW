@@ -6226,7 +6226,15 @@ impl SandboxGainChain {
     /// published packet, as the child receives them, for timing contract tests.
     #[doc(hidden)]
     pub fn published_midi_events_for_test(&self) -> (usize, Vec<SandboxMidiEvent>) {
-        let block = self.input_sequence.load(Ordering::Acquire) as usize % SANDBOX_RING_BLOCKS;
+        self.published_midi_packet_for_test(self.input_sequence.load(Ordering::Acquire))
+    }
+
+    /// Reads a packet still in the input ring after a short, completed test pass.
+    #[doc(hidden)]
+    pub fn published_midi_packet_for_test(&self, sequence: u64) -> (usize, Vec<SandboxMidiEvent>) {
+        let latest = self.input_sequence.load(Ordering::Acquire);
+        assert!(sequence <= latest && latest - sequence < SANDBOX_RING_BLOCKS as u64);
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
         let frames = self
             .transport
             .input_frame_count(block)

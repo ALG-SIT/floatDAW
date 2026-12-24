@@ -10525,6 +10525,47 @@ mod offline_graph_cache_tests {
     }
 
     #[test]
+    fn offline_warmup_releases_first_and_cuts_only_in_the_last_discarded_block() {
+        use float_plugin_sandbox::SandboxMidiEvent;
+
+        let (graph, chain) = local_offline_instrument(true);
+        // At 8 kHz each 128-frame block spans 16 ms. Keep the whole pass
+        // in the input ring without assuming an exact number of warmup blocks.
+        reset_and_prepare_offline_processors(
+            &graph,
+            &mut Vec::new(),
+            8_000,
+            Duration::from_millis(32),
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        let last = chain.input_submission_sequence_for_test();
+        assert!(last >= 2);
+        for sequence in 1..=last {
+            let controllers: &[u8] = if sequence == 1 {
+                &[64, 123]
+            } else if sequence == last {
+                &[120]
+            } else {
+                &[]
+            };
+            let expected = (0..16)
+                .flat_map(|channel| {
+                    controllers.iter().map(move |&cc| SandboxMidiEvent {
+                        sample_offset: 0,
+                        data: [0xB0 | channel, cc, 0],
+                    })
+                })
+                .collect::<Vec<_>>();
+            let (frames, events) = chain.published_midi_packet_for_test(sequence);
+            assert_eq!(frames, OFFLINE_RENDER_BLOCK_FRAMES);
+            assert_eq!(events, expected, "warmup packet {sequence} of {last}");
+        }
+        assert!(chain.queued_midi_events_for_test().is_empty());
+    }
+
+    #[test]
     fn warmup_budget_and_cancel_do_not_claim_vendor_readiness() {
         let (_, graph, instance) = delayed_foreign_graph();
         let mut prepared = Vec::new();
