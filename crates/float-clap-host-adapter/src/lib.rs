@@ -2431,6 +2431,15 @@ mod checked_chain_tests {
         chain.access.store(false, Ordering::Release);
         input();
         assert_eq!(chain.process_checked(), Ok(()));
+        // Each processed block needs new input.
+        assert_eq!(
+            chain.process_checked(),
+            Err(RetainedChainFailure {
+                processor_index: None,
+                cause: RetainedChainFailureCause::BlockNotReady
+            })
+        );
+        input();
         assert!(chain.process());
         chain.stop_processing();
     }
