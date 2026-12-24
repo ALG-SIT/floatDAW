@@ -303,6 +303,58 @@ struct ClapRestore {
     values: HashMap<u32, f64>,
     lanes: HashSet<u32>,
 }
+impl ClapRestore {
+    fn check_chain(
+        &self,
+        chain: &Arc<float_plugin_sandbox::SandboxGainChain>,
+    ) -> Result<(), EngineServiceError> {
+        if !Arc::ptr_eq(&self.chain, chain) {
+            return Err(if self.has_required_values() {
+                EngineServiceError::ClapRestoreUnavailable
+            } else {
+                EngineServiceError::GraphActivationNotAdmissible
+            });
+        }
+        Ok(())
+    }
+
+    fn has_required_values(&self) -> bool {
+        self.values.keys().any(|id| !self.lanes.contains(id))
+    }
+
+    fn check_value(
+        &self,
+        effect: &float_core::EffectInstance,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), EngineServiceError> {
+        let explicit = effect.params().get(&parameter_id.to_string()).copied();
+        let lane_release = self.lanes.contains(&parameter_id);
+        let restart_in_progress = || {
+            self.chain.clap_restart_in_progress()
+                && self.chain.health() == crate::PluginHealth::Available
+        };
+        // The paused worker may not yet have published its new parameter domain.
+        if !lane_release && explicit.is_none() && restart_in_progress() {
+            return Err(EngineServiceError::GraphActivationNotAdmissible);
+        }
+        let actual = explicit.or_else(|| {
+            self.chain
+                .clap_initial_value(effect.state_ref().map(|s| s.hash.as_str()), parameter_id)
+        });
+        if actual != Some(value) {
+            return Err(
+                if lane_release || (actual.is_none() && restart_in_progress()) {
+                    EngineServiceError::GraphActivationNotAdmissible
+                } else {
+                    EngineServiceError::ClapRestoreUnavailable
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
 type ClapRestores = HashMap<InstanceId, ClapRestore>;
 
 type ClapUpdates = Vec<(
@@ -1773,6 +1825,11 @@ pub enum EngineServiceError {
     /// A retained helper is still busy; the edit was not committed.
     #[error("audio graph activation is busy; retry the edit")]
     GraphActivationNotAdmissible,
+    /// A required live CLAP history restore no longer has a matching child or value.
+    #[error(
+        "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed. Stop playback before trying Undo again. An updated plug-in may be unavailable even if Undo succeeds."
+    )]
+    ClapRestoreUnavailable,
     /// A completed helper receipt cannot authorize handoff; waiting alone cannot repair it.
     #[error(
         "audio graph activation requires plug-in recovery; stop playback and save the project before retrying the edit; reopen the project if recovery remains incomplete"
@@ -4240,20 +4297,9 @@ impl EngineService {
                     ));
                 }
                 if let Some(plan) = restores.remove(&effect.id()) {
-                    if !Arc::ptr_eq(&plan.chain, &editor.chain) {
-                        return Err(EngineServiceError::GraphActivationNotAdmissible);
-                    }
-                    for (parameter_id, value) in plan.values {
-                        let explicit = effect.params().get(&parameter_id.to_string()).copied();
-                        if explicit.or_else(|| {
-                            editor.chain.clap_initial_value(
-                                effect.state_ref().map(|s| s.hash.as_str()),
-                                parameter_id,
-                            )
-                        }) != Some(value)
-                        {
-                            return Err(EngineServiceError::GraphActivationNotAdmissible);
-                        }
+                    plan.check_chain(&editor.chain)?;
+                    for (&parameter_id, &value) in &plan.values {
+                        plan.check_value(effect, parameter_id, value)?;
                         clap_updates.push((
                             editor.chain.clone(),
                             float_plugin_sandbox::SandboxParameterEvent {
@@ -4274,11 +4320,8 @@ impl EngineService {
         }
         // Only non-adopted tenants remain. A lane release repairs the old child,
         // not its replacement. Missing-key Undo still requires delivery (#189).
-        if restores
-            .values()
-            .any(|plan| plan.values.keys().any(|id| !plan.lanes.contains(id)))
-        {
-            return Err(EngineServiceError::GraphActivationNotAdmissible);
+        if restores.values().any(ClapRestore::has_required_values) {
+            return Err(EngineServiceError::ClapRestoreUnavailable);
         }
         Ok(clap_updates)
     }

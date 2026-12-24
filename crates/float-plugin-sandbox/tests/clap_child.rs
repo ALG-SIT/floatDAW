@@ -285,7 +285,7 @@ mod active {
         block(&c, 17, &[0.; 64]);
         c.rebase_offline_render_after_warmup().unwrap();
         let start = Instant::now();
-        while !c.clap_restart_paused_for_test() {
+        while !c.clap_restart_in_progress() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }
@@ -404,7 +404,7 @@ mod active {
         flush_audio_wakes();
         let start = Instant::now();
         c.set_hang_deadline(Duration::from_secs(5));
-        while !c.has_input_gap() || !c.clap_restart_paused_for_test() {
+        while !c.has_input_gap() || !c.clap_restart_in_progress() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }

@@ -377,7 +377,8 @@ fn public_error(error: &float_tools::ToolError) -> Value {
         | "midi_encoding_failed"
         | "midi_write_failed"
         | "graph_activation_busy"
-        | "plugin_recovery_required"),
+        | "plugin_recovery_required"
+        | "clap_restore_unavailable"),
     ) = error.details().get("reason").and_then(Value::as_str)
     {
         details.insert("reason".into(), json!(reason));
