@@ -4319,17 +4319,30 @@ impl SandboxGainChain {
         self.offline_render_base.store(base, Ordering::Release);
         self.last_block_valid.store(false, Ordering::Release);
         self.last_block_frames.store(0, Ordering::Release);
-        // Clear held voices only on MIDI receivers before the first new render event.
-        // AudioUnitReset/VST3 control-thread activation cycling also resets DSP, but some
-        // sample instruments keep voices alive across those lifecycle calls. Audio-only
-        // effects cannot accept these controllers (AU returns an unsupported MIDI call).
-        if self.accepts_midi {
-            for channel in 0..16_u8 {
-                for controller in [120_u8, 123_u8] {
-                    let _ = self.push_midi_event(SandboxMidiEvent {
-                        sample_offset: 0,
-                        data: [0xB0 | channel, controller, 0],
-                    });
+        // Activation/reset alone need not release an instrument's voices. Let
+        // them decay during warmup: cutting a release immediately with CC120
+        // can change the next attack (Vital AU and VST3, #193).
+        self.queue_offline_controllers(&[64, 123])
+    }
+
+    /// Queues All Sound Off for the last discarded block of offline warmup.
+    /// Keep this separate from both the initial release and project MIDI.
+    pub fn queue_offline_all_sound_off(&self) -> Result<(), SandboxError> {
+        self.queue_offline_controllers(&[120])
+    }
+
+    fn queue_offline_controllers(&self, controllers: &[u8]) -> Result<(), SandboxError> {
+        // Audio-only effects may reject MIDI outright (notably AU).
+        if !self.accepts_midi {
+            return Ok(());
+        }
+        for channel in 0..16_u8 {
+            for &controller in controllers {
+                if !self.push_midi_event(SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xB0 | channel, controller, 0],
+                }) {
+                    return Err(SandboxError::Unhealthy);
                 }
             }
         }

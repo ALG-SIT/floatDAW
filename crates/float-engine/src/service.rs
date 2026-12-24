@@ -2333,12 +2333,9 @@ fn prepare_offline_processors(
                 settled = settle.observe(started.elapsed(), &samples)
                     != float_plugin_sandbox::process_activity::SettleState::Waiting;
                 next_sample = Instant::now() + OFFLINE_SETTLE_SAMPLE;
-                if settled {
-                    break;
-                }
             }
-        } else if started.elapsed() >= budget {
-            break;
+        } else {
+            settled = started.elapsed() >= budget;
         }
         if cancelled.load(Ordering::Acquire) {
             return Err(EngineServiceError::ExportCancelled);
@@ -2349,7 +2346,9 @@ fn prepare_offline_processors(
             if cancelled.load(Ordering::Acquire) {
                 return Err(EngineServiceError::ExportCancelled);
             }
-            if *abandoned {
+            // Only MIDI receivers need the final discarded block. Send CC120
+            // after the release has had the full warmup to decay, before rebase.
+            if *abandoned || (settled && !chain.accepts_midi()) {
                 continue;
             }
             // Music keeps a bypassed instance running with its wet output
@@ -2365,9 +2364,10 @@ fn prepare_offline_processors(
             }
             // Only silent buses; no project MIDI/automation, note chasing or
             // timeline advance. Child main threads keep pumping independently.
-            if chain
-                .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
-                .is_err()
+            if (settled && chain.queue_offline_all_sound_off().is_err())
+                || chain
+                    .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
+                    .is_err()
             {
                 if discarded {
                     *abandoned = true;
@@ -2375,6 +2375,9 @@ fn prepare_offline_processors(
                 }
                 return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
             }
+        }
+        if settled {
+            break;
         }
         next_block += Duration::from_secs_f64(frames as f64 / f64::from(sample_rate));
         // Never catch up in a burst after a slow vendor call.
