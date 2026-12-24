@@ -6098,7 +6098,7 @@ pub fn graph_activation_refusal(error: &EngineServiceError) -> Option<ToolError>
             "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed.",
         )
         .with_detail("reason", "clap_restore_unavailable")
-        .with_hint("Stop playback before trying Undo again. An updated plug-in may be unavailable even if Undo succeeds."),
+        .with_hint("Stop playback, then try the same operation again. An updated plug-in may still be unavailable afterward."),
         _ => return None,
     };
     Some(refusal.with_detail("commit_applied", json!(false)))
@@ -6359,7 +6359,7 @@ mod tests {
                     "code": "not_available",
                     "message": "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed.",
                     "details": {"reason": "clap_restore_unavailable", "commit_applied": false},
-                    "hint": "Stop playback before trying Undo again. An updated plug-in may be unavailable even if Undo succeeds."
+                    "hint": "Stop playback, then try the same operation again. An updated plug-in may still be unavailable afterward."
                 }
             })
         );

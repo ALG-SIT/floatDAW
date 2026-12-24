@@ -322,6 +322,19 @@ impl ClapRestore {
         self.values.keys().any(|id| !self.lanes.contains(id))
     }
 
+    fn check_values(&self, effect: &float_core::EffectInstance) -> Result<(), EngineServiceError> {
+        // Check required restores first so a lane mismatch cannot hide their refusal.
+        // This does not change the order in which the accepted updates are queued.
+        let required = self
+            .values
+            .iter()
+            .filter(|(id, _)| !self.lanes.contains(id));
+        let lanes = self.values.iter().filter(|(id, _)| self.lanes.contains(id));
+        required
+            .chain(lanes)
+            .try_for_each(|(&id, &value)| self.check_value(effect, id, value))
+    }
+
     fn check_value(
         &self,
         effect: &float_core::EffectInstance,
@@ -329,27 +342,16 @@ impl ClapRestore {
         value: f64,
     ) -> Result<(), EngineServiceError> {
         let explicit = effect.params().get(&parameter_id.to_string()).copied();
-        let lane_release = self.lanes.contains(&parameter_id);
-        let restart_in_progress = || {
-            self.chain.clap_restart_in_progress()
-                && self.chain.health() == crate::PluginHealth::Available
-        };
-        // The paused worker may not yet have published its new parameter domain.
-        if !lane_release && explicit.is_none() && restart_in_progress() {
-            return Err(EngineServiceError::GraphActivationNotAdmissible);
-        }
         let actual = explicit.or_else(|| {
             self.chain
                 .clap_initial_value(effect.state_ref().map(|s| s.hash.as_str()), parameter_id)
         });
         if actual != Some(value) {
-            return Err(
-                if lane_release || (actual.is_none() && restart_in_progress()) {
-                    EngineServiceError::GraphActivationNotAdmissible
-                } else {
-                    EngineServiceError::ClapRestoreUnavailable
-                },
-            );
+            return Err(if self.lanes.contains(&parameter_id) {
+                EngineServiceError::GraphActivationNotAdmissible
+            } else {
+                EngineServiceError::ClapRestoreUnavailable
+            });
         }
         Ok(())
     }
@@ -394,7 +396,22 @@ mod clap_restore_plan_tests {
     #[test]
     fn clap_restore_plan_rejects_wrong_value() {
         let plan = restore(false);
-        let mut effect = float_core::EffectInstance::new(
+        let mut effect = effect();
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param("7".into(), 3.0);
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param("7".into(), -6.0);
+        assert!(plan.check_values(&effect).is_ok());
+    }
+
+    fn effect() -> float_core::EffectInstance {
+        float_core::EffectInstance::new(
             InstanceId::from_uuid(uuid::Uuid::new_v4()),
             float_core::PluginId {
                 backend: PluginBackendKind::Clap,
@@ -402,18 +419,56 @@ mod clap_restore_plan_tests {
             },
             "fixture",
             0,
-        );
+        )
+    }
+
+    #[test]
+    fn clap_restore_plan_lane_only_chain_mismatch_stays_busy() {
+        let plan = restore(true);
         assert!(matches!(
-            plan.check_value(&effect, 7, -6.0),
-            Err(EngineServiceError::ClapRestoreUnavailable)
+            plan.check_chain(&chain()),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ));
+        assert!(plan.check_chain(&plan.chain).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_lane_value_mismatch_stays_busy() {
+        let plan = restore(true);
+        let mut effect = effect();
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
         ));
         effect.set_param("7".into(), 3.0);
         assert!(matches!(
-            plan.check_value(&effect, 7, -6.0),
-            Err(EngineServiceError::ClapRestoreUnavailable)
+            plan.check_values(&effect),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
         ));
         effect.set_param("7".into(), -6.0);
-        assert!(plan.check_value(&effect, 7, -6.0).is_ok());
+        assert!(plan.check_values(&effect).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_checks_required_value_before_lane_value() {
+        let mut plan = restore(false);
+        plan.values.insert(10, 1.0);
+        // Make unordered traversal visit the lane first regardless of the hash seed.
+        let lane = *plan.values.keys().next().unwrap();
+        plan.lanes.insert(lane);
+        let required = *plan.values.keys().find(|&&id| id != lane).unwrap();
+        let mut effect = effect();
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param(required.to_string(), plan.values[&required]);
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ));
+        effect.set_param(lane.to_string(), plan.values[&lane]);
+        assert!(plan.check_values(&effect).is_ok());
     }
 
     #[test]
@@ -1927,7 +1982,7 @@ pub enum EngineServiceError {
     GraphActivationNotAdmissible,
     /// A required live CLAP history restore no longer has a matching child or value.
     #[error(
-        "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed. Stop playback before trying Undo again. An updated plug-in may be unavailable even if Undo succeeds."
+        "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed. Stop playback, then try the same operation again. An updated plug-in may still be unavailable afterward."
     )]
     ClapRestoreUnavailable,
     /// A completed helper receipt cannot authorize handoff; waiting alone cannot repair it.
@@ -4398,8 +4453,8 @@ impl EngineService {
                 }
                 if let Some(plan) = restores.remove(&effect.id()) {
                     plan.check_chain(&editor.chain)?;
+                    plan.check_values(effect)?;
                     for (&parameter_id, &value) in &plan.values {
-                        plan.check_value(effect, parameter_id, value)?;
                         clap_updates.push((
                             editor.chain.clone(),
                             float_plugin_sandbox::SandboxParameterEvent {

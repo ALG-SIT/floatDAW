@@ -216,10 +216,10 @@ fn updated_binary_rejects_live_missing_key_undo_until_stopped() {
         let error = s.undo(&policy(), false).unwrap_err();
         let message = error.to_string();
         assert!(
-            message.contains("Stop playback before trying Undo"),
+            message.contains("Stop playback, then try the same operation again."),
             "{message}"
         );
-        assert!(message.contains("may be unavailable"), "{message}");
+        assert!(message.contains("may still be unavailable"), "{message}");
         let after = s.snapshot();
         assert_eq!(after.project(), before.project());
         assert_eq!(after.revision(), before.revision());

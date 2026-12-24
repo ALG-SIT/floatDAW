@@ -3164,9 +3164,9 @@ impl SandboxGainChain {
         )
     }
 
-    /// Whether the external CLAP worker has paused for a restart.
-    /// This is an observation, not proof the child is healthy or that its old values still apply.
-    pub fn clap_restart_in_progress(&self) -> bool {
+    /// Observe the worker pause before sending a test control command.
+    #[doc(hidden)]
+    pub fn clap_restart_paused_for_test(&self) -> bool {
         self.clap_child
             && self
                 .transport
@@ -3185,7 +3185,7 @@ impl SandboxGainChain {
                 self.control_rx.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             )
-            && self.clap_restart_in_progress()
+            && self.clap_restart_paused_for_test()
     }
 
     /// Returns the actual input sequence frozen by the recovery broker.
