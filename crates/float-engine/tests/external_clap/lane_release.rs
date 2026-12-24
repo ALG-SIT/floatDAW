@@ -723,7 +723,7 @@ fn mixed_missing_key(playing: bool, failure: Option<&str>) {
                 Batch::new(
                     "explicit",
                     (first..first + 128)
-                        .map(|id| set(&id.to_string(), 0.))
+                        .map(|id| set(&id.to_string(), 1.))
                         .collect(),
                 ),
                 mixed_context(),
@@ -817,6 +817,181 @@ fn mixed_budget_undo_257_lanes_and_first_edit_live() {
 #[test]
 fn mixed_budget_undo_257_lanes_and_first_edit_stopped() {
     mixed_missing_key(false, None);
+}
+
+#[test]
+fn mixed_budget_proposal_replaces_only_private_child() {
+    let rig = Rig::new();
+    mark(&rig, &["mixed-budget"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    s.apply_batch(
+        Batch::new("lanes", mixed_lanes(257).collect()),
+        mixed_context(),
+    )
+    .unwrap();
+    let mut rt = start(&mut s);
+    check_mixed_gain(&s, &mut rt, -6., 0.);
+    let old = rig.pids("test.gain");
+    assert_eq!(old.len(), 1);
+    let before = s.snapshot();
+    let batch = Batch::new("proposal", mixed_clear(257).chain([set("7", 3.)]).collect());
+    s.propose_batch(
+        batch,
+        ApplyContext::propose(Actor::User, Timestamp::new(3), mixed_policy()),
+    )
+    .unwrap();
+    let after = s.snapshot();
+    assert_eq!(after.project(), before.project());
+    assert_eq!(after.revision(), before.revision());
+    assert_eq!(after.history(), before.history());
+    assert_eq!(after.graph_generation(), before.graph_generation());
+    let pids = rig.pids("test.gain");
+    assert_eq!(pids.len(), 2);
+    assert!(alive(old[0]));
+    wait_for(|| !alive(pids[1]));
+    check_mixed_gain(&s, &mut rt, -6., 0.);
+    drop(rt);
+    s.shutdown().unwrap();
+}
+
+#[test]
+fn mixed_budget_changed_release_id_still_triggers_replacement() {
+    let rig = Rig::new();
+    mark(&rig, &["mixed-budget"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    apply(&mut s, mixed_lanes(1).collect());
+    let mut rt = start(&mut s);
+    check_mixed_gain(&s, &mut rt, -6., 0.);
+    let old = rig.pids("test.gain");
+    let commands = mixed_clear(1)
+        .chain([set("10", 0.)]) // Restored initial value; no pending event in the new child.
+        .chain((11..267).map(|id| set(&id.to_string(), 1.)))
+        .collect();
+    s.apply_batch(
+        Batch::new("release and change same ID", commands),
+        mixed_context(),
+    )
+    .unwrap();
+    assert_eq!(rig.pids("test.gain").len(), old.len() + 1);
+    blocks(&mut rt, 8);
+    assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 10), Some(0.));
+    assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 266), Some(1.));
+    drop(rt);
+    s.shutdown().unwrap();
+}
+
+#[cfg(feature = "test-activation-publisher")]
+#[test]
+fn mixed_budget_late_refusal_reopens_other_child() {
+    let rig = Rig::new();
+    mark(&rig, &["mixed-budget"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    let other = 0x4113_0199;
+    apply(
+        &mut s,
+        vec![
+            insert(DRY, other, "clap:test.gain", 0),
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: iid(other),
+                param_id: "7".into(),
+                value: 0.,
+            }),
+        ],
+    );
+    s.apply_batch(
+        Batch::new("lanes", mixed_lanes(257).collect()),
+        mixed_context(),
+    )
+    .unwrap();
+    let mut rt = start(&mut s);
+    check_mixed_gain(&s, &mut rt, -6., 0.);
+    let old = rt
+        .adopted_sandbox_chain_for_test(iid(FIXTURE_INSTANCE))
+        .unwrap();
+    let dry = rt.adopted_sandbox_chain_for_test(iid(other)).unwrap();
+    let old_at_probe = old.clone();
+    let dry_at_probe = dry.clone();
+    EngineService::set_clap_recheck_probe_for_test(move || {
+        assert!(dry_at_probe.quiesce_watermark_for_test().is_some());
+        old_at_probe.set_reflected_state(Some("changed after activation".into()));
+    });
+    let batch = || {
+        Batch::new(
+            "release and write",
+            mixed_clear(257).chain([set("7", 3.)]).collect(),
+        )
+    };
+    let before = s.snapshot();
+    assert_eq!(
+        rt.active_generation_for_test(),
+        Some(before.graph_generation())
+    );
+    let dry_sequence = dry.input_submission_sequence_for_test();
+    assert!(matches!(
+        s.apply_batch(batch(), mixed_context()),
+        Err(EngineServiceError::ClapRestoreUnavailable)
+    ));
+    assert_eq!(s.revision(), before.revision());
+    assert_eq!(s.snapshot().history(), before.history());
+    blocks(&mut rt, 4);
+    assert!(
+        dry.input_submission_sequence_for_test() > dry_sequence,
+        "the rejected edit left the shared child frozen"
+    );
+    check_mixed_gain(&s, &mut rt, -6., 0.);
+    old.set_reflected_state(None);
+    s.apply_batch(batch(), mixed_context()).unwrap();
+    check_mixed_gain(&s, &mut rt, 3., 0.);
+    assert!(Arc::ptr_eq(
+        &dry,
+        &rt.adopted_sandbox_chain_for_test(iid(other)).unwrap()
+    ));
+    drop((dry, old, rt));
+    s.shutdown().unwrap();
+}
+
+#[test]
+fn mixed_budget_rejected_start_does_not_poison_proposal_or_edit() {
+    let rig = Rig::new();
+    mark(&rig, &["mixed-budget"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    s.apply_batch(
+        Batch::new("lanes", mixed_lanes(257).collect()),
+        mixed_context(),
+    )
+    .unwrap();
+    let mut rt = start(&mut s);
+    check_mixed_gain(&s, &mut rt, -6., 0.);
+    let old = rig.pids("test.gain");
+    let before = s.snapshot();
+    let batch = || {
+        Batch::new(
+            "release and write",
+            mixed_clear(257).chain([set("7", 3.)]).collect(),
+        )
+    };
+    let proposal = || ApplyContext::propose(Actor::User, Timestamp::new(3), mixed_policy());
+    mark(&rig, &["fail-mixed-start"]);
+    assert!(matches!(
+        s.propose_batch(batch(), proposal()),
+        Err(EngineServiceError::ClapRestoreUnavailable)
+    ));
+    assert_eq!(rig.pids("test.gain").len(), old.len() + 1);
+    assert!(matches!(
+        s.apply_batch(batch(), mixed_context()),
+        Err(EngineServiceError::ClapRestoreUnavailable)
+    ));
+    assert_eq!(
+        rig.pids("test.gain").len(),
+        old.len() + 2,
+        "the retry must try to start a child"
+    );
+    std::fs::remove_file(rig.dir.path().join("fail-mixed-start")).unwrap();
+    assert_eq!(before.project(), s.project());
+    s.apply_batch(batch(), mixed_context()).unwrap();
+    check_mixed_gain(&s, &mut rt, 3., 0.);
+    drop(rt);
+    s.shutdown().unwrap();
 }
 
 #[test]

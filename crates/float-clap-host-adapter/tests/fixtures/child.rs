@@ -150,6 +150,9 @@ unsafe extern "C" fn create(
         // One write per line: children started together share this file.
         file.write_all(format!("{}\n", std::process::id()).as_bytes())
             .unwrap();
+        if id == "test.gain" && marker("fail-mixed-start") {
+            std::process::exit(42);
+        }
     }
     let d = Data {
         abort,

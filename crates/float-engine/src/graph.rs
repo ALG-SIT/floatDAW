@@ -541,6 +541,7 @@ struct PluginPreloadTask<'a> {
     instance: InstanceId,
     kind: PluginPreloadKind<'a>,
     identity: ForeignStartIdentity,
+    remember_failure: bool,
 }
 
 /// Everything a sandbox start depends on besides machine load.
@@ -689,6 +690,7 @@ fn preload_foreign_processors(
                 instance: effect.id(),
                 kind,
                 identity,
+                remember_failure: !pool.attempt_local_clap_starts.contains(&effect.id()),
             });
         }
     }
@@ -786,7 +788,10 @@ fn preload_foreign_processors(
                     })
                     .map_err(|error| {
                         let message = error.to_string();
-                        if error.is_child_startup_exit() && !compiler.offline_stop_requested() {
+                        if task.remember_failure
+                            && error.is_child_startup_exit()
+                            && !compiler.offline_stop_requested()
+                        {
                             compiler.remember_foreign_start_failure(
                                 task.instance,
                                 task.identity,
@@ -6458,6 +6463,7 @@ impl CompiledGraph {
             allow_foreign_mutable_updates: false,
             live_clap_history: Default::default(),
             propose_clap_updates: false,
+            attempt_local_clap_starts: Default::default(),
         }
     }
 
@@ -12658,6 +12664,7 @@ pub struct BuiltinProcessorPool {
     allow_foreign_mutable_updates: bool,
     live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
+    attempt_local_clap_starts: std::collections::HashSet<InstanceId>,
 }
 
 struct PooledHostedChain {
@@ -12814,6 +12821,17 @@ impl BuiltinProcessorPool {
         self.live_clap_history.extend(instances);
         self
     }
+    // These private children are mandatory for an edit or proposal. A startup
+    // failure rejects the attempt and must not poison the still-live slot.
+    // Already-known failures remain untouched and still participate in lookup.
+    pub(crate) fn with_attempt_local_clap_starts(
+        mut self,
+        ids: impl Iterator<Item = InstanceId>,
+    ) -> Self {
+        self.attempt_local_clap_starts.extend(ids);
+        self
+    }
+
     pub(crate) fn proposing_clap_updates(mut self) -> Self {
         self.propose_clap_updates = true;
         self

@@ -470,11 +470,33 @@ impl ClapLaneRebuilds {
         project: &Project,
         graph: &CompiledGraph,
     ) -> Result<(), EngineServiceError> {
+        #[cfg(feature = "test-activation-publisher")]
+        if !self.required.is_empty() {
+            CLAP_RECHECK_PROBE.with(|probe| {
+                if let Some(probe) = probe.take() {
+                    probe();
+                }
+            });
+        }
         let result = self.check_chains(project, graph);
         if result.is_err() {
             runtime.abort_retirement_activation(graph);
         }
         result
+    }
+}
+
+#[cfg(feature = "test-activation-publisher")]
+thread_local! {
+    static CLAP_RECHECK_PROBE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "test-activation-publisher")]
+impl EngineService {
+    /// Injects a single observation between activation and a mandatory CLAP check.
+    #[doc(hidden)]
+    pub fn set_clap_recheck_probe_for_test(probe: impl FnOnce() + 'static) {
+        CLAP_RECHECK_PROBE.set(Some(Box::new(probe)));
     }
 }
 
@@ -4683,7 +4705,9 @@ impl EngineService {
             project,
             &self.media,
             self.next_generation,
-            &pool.without_foreign_instances(rebuild.instances.iter().copied()),
+            &pool
+                .without_foreign_instances(rebuild.instances.iter().copied())
+                .with_attempt_local_clap_starts(rebuild.required.keys().copied()),
         )?;
         if binaries
             .iter()
