@@ -377,7 +377,8 @@ fn public_error(error: &float_tools::ToolError) -> Value {
         | "midi_encoding_failed"
         | "midi_write_failed"
         | "graph_activation_busy"
-        | "plugin_recovery_required"),
+        | "plugin_recovery_required"
+        | "clap_restore_unavailable"),
     ) = error.details().get("reason").and_then(Value::as_str)
     {
         details.insert("reason".into(), json!(reason));
@@ -1455,6 +1456,19 @@ mod tests {
         assert_eq!(result["code"], "busy");
         assert_eq!(result["details"]["reason"], "graph_activation_busy");
         assert_eq!(result["details"]["commit_applied"], false);
+    }
+
+    #[test]
+    fn clap_restore_refusal_preserves_its_fixed_reason_in_acp() {
+        let refusal = float_tools::graph_activation_refusal(
+            &float_engine::EngineServiceError::ClapRestoreUnavailable,
+        )
+        .unwrap();
+        let result = public_error(&refusal);
+        assert_eq!(result["code"], "not_available");
+        assert_eq!(result["details"]["reason"], "clap_restore_unavailable");
+        assert_eq!(result["details"]["commit_applied"], false);
+        assert_eq!(result, json!(refusal));
     }
 
     #[test]

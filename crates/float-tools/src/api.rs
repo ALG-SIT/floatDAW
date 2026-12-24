@@ -6077,8 +6077,8 @@ fn map_service_thread_error(error: EngineServiceThreadError) -> ToolError {
 
 /// Describes an edit that the playing graph refused before any commit.
 ///
-/// `Busy` clears without help. A plug-in that needs recovery does not, so it keeps
-/// another code and names the way out. Returns `None` for every other failure.
+/// A transient refusal carries retry guidance. A missing CLAP restore or a plug-in
+/// that needs recovery instead names the required action. Other failures return `None`.
 pub fn graph_activation_refusal(error: &EngineServiceError) -> Option<ToolError> {
     let refusal = match error {
         EngineServiceError::GraphActivationNotAdmissible => ToolError::new(
@@ -6093,6 +6093,12 @@ pub fn graph_activation_refusal(error: &EngineServiceError) -> Option<ToolError>
         )
         .with_detail("reason", "plugin_recovery_required")
         .with_hint("Stop playback, save the project, then send the same request again."),
+        EngineServiceError::ClapRestoreUnavailable => ToolError::new(
+            ToolErrorCode::NotAvailable,
+            "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed.",
+        )
+        .with_detail("reason", "clap_restore_unavailable")
+        .with_hint("Stop playback, then try the same operation again. An updated plug-in may still be unavailable afterward."),
         _ => return None,
     };
     Some(refusal.with_detail("commit_applied", json!(false)))
@@ -6336,6 +6342,44 @@ mod tests {
             let text = format!("{} {}", error.message(), error.hint().unwrap());
             assert!(!text.contains("reopen"), "{text}");
         }
+    }
+
+    #[test]
+    fn clap_restore_refusal_uses_the_mcp_error_contract() {
+        let error = map_service_thread_error(EngineServiceThreadError::Service(
+            EngineServiceError::ClapRestoreUnavailable,
+        ));
+        let response = crate::ToolResponse::<Value>::from(Err(error));
+        assert_eq!(
+            json!(response),
+            json!({
+                "ok": false,
+                "result": null,
+                "error": {
+                    "code": "not_available",
+                    "message": "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed.",
+                    "details": {"reason": "clap_restore_unavailable", "commit_applied": false},
+                    "hint": "Stop playback, then try the same operation again. An updated plug-in may still be unavailable afterward."
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn activation_reset_competition_and_single_helper_timeout_stay_busy() {
+        for cause in [
+            float_engine::ActivationDeferredReason::Busy,
+            float_engine::ActivationDeferredReason::HelperTimeout,
+        ] {
+            let error = map_service_error(cause.into());
+            assert_eq!(error.code(), ToolErrorCode::Busy);
+            assert_eq!(error.details()["reason"], "graph_activation_busy");
+            assert_eq!(error.details()["commit_applied"], false);
+        }
+        let error =
+            map_service_error(float_engine::ActivationDeferredReason::RecreateRequired.into());
+        assert_eq!(error.details()["reason"], "plugin_recovery_required");
+        assert_eq!(error.details()["commit_applied"], false);
     }
 
     #[test]

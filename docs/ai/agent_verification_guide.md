@@ -218,6 +218,7 @@ MCPとAIパートナーのツールも同じ `busy` を返す。`details.reason`
 回復できない場合はプロジェクトを開き直す。停止中の外部state captureを伴うautosave（120秒間隔）でも回復する場合があるが、
 固定時間待ちをロード完了の判定として使わない。再生中のSaveは外部state captureを延期するため、この回復手順の代用にはならない。
 この手順はベンダーのサンプルロード完了や発音を保証しないので、音源ごとのMIDI区間をcaptureして別に確認する。
+`details.reason` が `clap_restore_unavailable` のときは、再生を止めてから同じ操作をやり直す。更新されたプラグインは、操作が成功しても利用不可になる場合がある。
 
 保存後は `project.json` の各 chain の `state_ref` が null でないこと、`query_state` の
 `plugin_state_capture_incomplete` が false であることを確認する（ベンダー state の保存漏れ検出）。
