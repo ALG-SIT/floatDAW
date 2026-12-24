@@ -5111,6 +5111,9 @@ pub struct ImportProgress {
     pub progress: f32,
     /// Error message, if the import failed.
     pub error: Option<String>,
+    /// Public classification when graph activation refused the import before commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_error: Option<ToolError>,
     /// Undo/revision identity when the import committed successfully.
     pub completion: Option<ImportCompletionMetadata>,
 }
@@ -5679,8 +5682,10 @@ fn run_import_job<S, F>(
         let file_name = file_name.clone();
         move |stage: &str,
               progress: f32,
-              error: Option<String>,
+              failure: Option<&DesktopError>,
               completion: Option<ImportCompletionMetadata>| {
+            let tool_error = failure.and_then(DesktopError::graph_activation_refusal);
+            let error = failure.map(ToString::to_string);
             app.emit_event(
                 "float://import-progress",
                 ImportProgress {
@@ -5689,6 +5694,7 @@ fn run_import_job<S, F>(
                     stage: stage.to_owned(),
                     progress,
                     error,
+                    tool_error,
                     completion,
                 },
             );
@@ -5816,7 +5822,7 @@ fn run_import_job<S, F>(
     match result {
         Ok(completion) => emit_progress("done", 1.0, None, Some(completion)),
         Err(DesktopError::Cancelled) => emit_progress("cancelled", 1.0, None, None),
-        Err(e) => emit_progress("failed", 1.0, Some(e.to_string()), None),
+        Err(error) => emit_progress("failed", 1.0, Some(&error), None),
     }
 
     // Must be the last statement: the manager reaps and joins this thread once the flag is set.
@@ -6483,6 +6489,7 @@ mod recording_input_selection_tests {
 mod async_agent_import_revision_tests {
     use super::*;
     use crate::events::BroadcastEvent;
+    use float_engine::EngineServiceError;
     use serde_json::{Value, json};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -6782,6 +6789,93 @@ mod async_agent_import_revision_tests {
             preexisting_proxy,
             "stale import must restore the pre-existing proxy bytes"
         );
+    }
+
+    #[test]
+    fn general_import_failure_keeps_its_reason_without_a_tool_error() {
+        let (temp, facade, service, track) = fixture("general-import-failure");
+        let source = temp.path().join("notes.txt");
+        std::fs::write(&source, "not audio").unwrap();
+        let (sink, events) = record_progress();
+        facade
+            .import_media_to_track_with_context(
+                sink,
+                &source,
+                track,
+                0,
+                "unsupported-import".into(),
+                ImportCommitFence {
+                    context: agent_context(),
+                    expected_revision: Some(service.snapshot().unwrap().revision()),
+                },
+            )
+            .unwrap();
+        let terminal = wait_for_stage(&events, "failed", Duration::from_secs(5));
+        // The desktop shows this text next to the file name, so the reason must survive.
+        let error = terminal["error"].as_str().unwrap();
+        assert!(error.contains("unsupported audio format"), "{error}");
+        assert!(terminal.get("tool_error").is_none());
+    }
+
+    #[test]
+    fn import_progress_reads_legacy_payload_without_tool_error() {
+        let legacy = json!({
+            "job_id": "old", "file_name": "test.wav", "stage": "failed",
+            "progress": 1.0, "error": "Legacy failure", "completion": null,
+        });
+        let progress: ImportProgress = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(progress.tool_error.is_none());
+        assert_eq!(json!(progress), legacy);
+    }
+
+    #[test]
+    fn import_refusal_event_keeps_the_engine_classification() {
+        for (error, code, reason) in [
+            (
+                EngineServiceError::from(float_engine::ActivationDeferredReason::Busy),
+                "busy",
+                "graph_activation_busy",
+            ),
+            (
+                EngineServiceError::GraphActivationRecoveryRequired,
+                "internal",
+                "plugin_recovery_required",
+            ),
+            (
+                EngineServiceError::ClapRestoreUnavailable,
+                "not_available",
+                "clap_restore_unavailable",
+            ),
+        ] {
+            let (temp, facade, service, _) = fixture("import-refusal");
+            let wav = temp.path().join("short.wav");
+            write_wav(&wav, 1);
+            let (sink, events) = record_progress();
+            let revision = service.snapshot().unwrap().revision();
+            let expected = float_tools::graph_activation_refusal(&error).unwrap();
+            // Inject the typed engine refusal at the job boundary without starting a plug-in.
+            facade
+                .spawn_import_job(
+                    sink,
+                    &wav,
+                    "refused-import".into(),
+                    ImportCommitFence {
+                        context: agent_context(),
+                        expected_revision: Some(revision),
+                    },
+                    move |_, _| Err(EngineServiceThreadError::Service(error).into()),
+                )
+                .unwrap();
+            let terminal = wait_for_stage(&events, "failed", Duration::from_secs(5));
+            assert!(terminal["error"].is_string());
+            assert_eq!(terminal["tool_error"]["code"], code);
+            assert_eq!(terminal["tool_error"]["details"]["reason"], reason);
+            assert_eq!(terminal["tool_error"]["details"]["commit_applied"], false);
+            assert_eq!(terminal["tool_error"], json!(expected));
+            let snapshot = service.snapshot().unwrap();
+            assert_eq!(snapshot.revision(), revision);
+            assert!(snapshot.project().pool().is_empty());
+        }
     }
 
     #[test]

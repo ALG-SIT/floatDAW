@@ -1495,10 +1495,11 @@ fn readonly_principal_rejects_persistent_sound_and_recording_before_dispatch() {
 
 #[test]
 fn shared_import_preserves_authenticated_actor_and_source() {
+    use float_desktop::automation::dispatch;
     use float_tools::ToolApiBackend;
     use serde_json::json;
 
-    headless_rpc(|facade, _ctx| {
+    headless_rpc(|facade, ctx| {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agent-import.wav");
         let mut writer = hound::WavWriter::create(
@@ -1525,10 +1526,17 @@ fn shared_import_preserves_authenticated_actor_and_source() {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let status = facade
-                .agent_call("get_import_status".into(), json!({"job_id":job_id}))
-                .unwrap();
+            let status = dispatch(
+                ctx,
+                "agent_call",
+                &json!({
+                    "method":"get_import_status", "params":{"job_id":job_id},
+                }),
+            )
+            .unwrap();
             if status["status"] == "completed" {
+                assert!(status["error"].is_null());
+                assert!(status.get("tool_error").is_none());
                 break;
             }
             assert_ne!(status["status"], "failed", "{status}");
@@ -1555,6 +1563,8 @@ fn shared_import_preserves_authenticated_actor_and_source() {
                 .agent_call("get_import_status", json!({"job_id":mcp_job_id}))
                 .unwrap();
             if status["status"] == "completed" {
+                assert!(status["error"].is_null());
+                assert!(status.get("tool_error").is_none());
                 break;
             }
             assert_ne!(status["status"], "failed", "{status}");
