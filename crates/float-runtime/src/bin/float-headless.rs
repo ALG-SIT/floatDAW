@@ -2,11 +2,11 @@
 use float_runtime::{
     headless::run_headless, instances, launch::LaunchArgs, session::use_persistent_vst3_scan_cache,
 };
-use std::process::ExitCode;
+use std::{ffi::OsString, process::ExitCode};
 
 fn main() -> ExitCode {
     use_persistent_vst3_scan_cache();
-    let argv = std::iter::once(String::from("--headless")).chain(std::env::args().skip(1));
+    let argv = std::iter::once(OsString::from("--headless")).chain(std::env::args_os().skip(1));
     let args = match LaunchArgs::parse(argv, true) {
         Ok(args) if !args.mcp_stdio => args,
         Ok(_) => {
