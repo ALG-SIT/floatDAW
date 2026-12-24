@@ -5952,7 +5952,8 @@ impl SandboxGainChain {
         self.deliver_clap_value(event, playing);
     }
     /// Whether a planned edit can replace this child from its committed state.
-    /// Does not consume a restore receipt or stop the audio callback.
+    /// Forgets missing-key restore markers only after the queue and a matching
+    /// DSP receipt confirm delivery. Never stops or waits on the audio thread.
     pub fn clap_edit_replacement_ready(&self, state: Option<&str>) -> bool {
         if !self.clap_child
             || self.poll_health() != PluginHealth::Available
@@ -5965,13 +5966,29 @@ impl SandboxGainChain {
         {
             return false;
         }
-        self.clap_restoring.lock().is_ok_and(|ids| {
-            !ids.values().any(Option::is_none)
-                || (self.clap_pending.iter().all(|(key, _)| {
-                    let key = key.load(Ordering::Acquire);
-                    key != u64::MAX - 1
-                        && !u32::try_from(key).is_ok_and(|id| ids.get(&id) == Some(&None))
-                }) && self.settled_control_input_sequence().is_some())
+        self.clap_restoring.lock().is_ok_and(|mut ids| {
+            if !ids.values().any(Option::is_none) {
+                return true;
+            }
+            if self.clap_pending.iter().any(|(key, _)| {
+                let key = key.load(Ordering::Acquire);
+                key == u64::MAX - 1
+                    || u32::try_from(key).is_ok_and(|id| ids.get(&id) == Some(&None))
+            }) {
+                return false;
+            }
+            // The slot leaves the queue only after staging in the shared ring.
+            // An unrelated later block must not invalidate a confirmed restore.
+            // A short non-RT wait covers the worker finishing the final receipt.
+            let deadline = Instant::now() + Duration::from_millis(5);
+            while self.settled_control_input_sequence().is_none() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            ids.retain(|_, origin| origin.is_some());
+            true
         })
     }
 
@@ -15603,6 +15620,66 @@ mod clap_initial_trust_tests {
         assert!(!chain.clap_edit_replacement_ready(Some("a")));
         chain.clap_pending[0].0.store(u64::MAX, Ordering::Release);
         assert!(chain.clap_edit_replacement_ready(Some("a")));
+    }
+
+    #[test]
+    fn clap_edit_replacement_rejects_unhealthy_or_uncertain_source() {
+        assert!(ready().clap_edit_replacement_ready(Some("a")));
+        let chain = ready();
+        chain.set_health(PluginHealth::Crashed);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        let chain = ready();
+        chain.clap_delivery_failed.store(true, Ordering::Release);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        let chain = ready();
+        chain.capture_gap_latched.store(true, Ordering::Release);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        let chain = ready();
+        chain
+            .recovery_phase
+            .store(RECOVERY_RUNNING + 1, Ordering::Release);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        let chain = ready();
+        chain.editor_opened.store(true, Ordering::Release);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        let chain = ready();
+        chain
+            .transport
+            .uncertain_parameter_sequence()
+            .store(1, Ordering::Release);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+    }
+
+    #[test]
+    fn clap_edit_confirmed_restore_does_not_depend_on_later_blocks() {
+        let mut chain = ready();
+        chain
+            .clap_pending
+            .push((AtomicU64::new(u64::MAX), AtomicU64::new(0)));
+        chain.clap_restoring.lock().unwrap().insert(0, None);
+        chain.push_transport_info(SandboxTransportInfo::default());
+        let seq = chain.advance_input_sequence().unwrap();
+        chain.capture_legacy_context(seq, 64);
+        chain
+            .transport
+            .write_input(seq, 64, &chain.input_block, true, None);
+        assert!(
+            !chain.clap_edit_replacement_ready(Some("a")),
+            "restore is not confirmed yet"
+        );
+        chain.process_locally(seq, 64);
+        assert!(chain.clap_edit_replacement_ready(Some("a")));
+        chain.push_transport_info(SandboxTransportInfo::default());
+        let next = chain.advance_input_sequence().unwrap();
+        chain.capture_legacy_context(next, 64);
+        chain
+            .transport
+            .write_input(next, 64, &chain.input_block, true, None);
+        assert!(chain.settled_control_input_sequence().is_none());
+        assert!(
+            chain.clap_edit_replacement_ready(Some("a")),
+            "a later, unrelated block is not part of this restore"
+        );
     }
 
     #[test]
