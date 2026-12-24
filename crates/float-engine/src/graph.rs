@@ -528,18 +528,18 @@ pub(crate) struct CapturedSandboxBoundary {
     pub(crate) token: float_plugin_sandbox::SandboxEditorCaptureToken,
 }
 
-enum PluginPreloadKind {
+enum PluginPreloadKind<'a> {
     Vst3 {
         bundle: PathBuf,
         class_id: Option<String>,
     },
-    Au(String),
+    Au(&'a float_core::EffectInstance, TrackKind),
     Clap(PathBuf),
 }
 
-struct PluginPreloadTask {
+struct PluginPreloadTask<'a> {
     instance: InstanceId,
-    kind: PluginPreloadKind,
+    kind: PluginPreloadKind<'a>,
     identity: ForeignStartIdentity,
 }
 
@@ -569,13 +569,38 @@ struct ForeignStartFailures {
     entries: HashMap<InstanceId, ForeignStartFailure>,
 }
 
+fn restore_au_state(
+    chain: &SandboxGainChain,
+    instance_id: InstanceId,
+    state: Option<&[u8]>,
+) -> Result<(), GraphCompileWarning> {
+    if let Some(state) = state {
+        chain.load_state(state).map_err(|_| GraphCompileWarning {
+            code: "plugin_state_load_failed",
+            instance_id,
+        })?;
+    }
+    Ok(())
+}
+
+struct PreloadedProcessor {
+    chain: Arc<SandboxGainChain>,
+    au_restore: AuRestore,
+}
+
+enum AuRestore {
+    Pending,
+    MissingDocument(GraphCompileWarning),
+    Attempted(Result<(), GraphCompileWarning>),
+}
+
 fn preload_foreign_processors(
     compiler: &GraphCompiler,
     project: &Project,
     pool: &BuiltinProcessorPool,
     block_frames: usize,
     clap_binaries: &HashMap<InstanceId, ClapBinary>,
-) -> HashMap<InstanceId, Result<Arc<SandboxGainChain>, String>> {
+) -> HashMap<InstanceId, Result<PreloadedProcessor, String>> {
     let mut tasks = VecDeque::new();
     let mut known_failures = HashMap::new();
     for track in project.tracks() {
@@ -624,9 +649,7 @@ fn preload_foreign_processors(
                         class_id: target.class_id,
                     }
                 }
-                float_core::PluginBackendKind::Au => {
-                    PluginPreloadKind::Au(effect.plugin_id().id.clone())
-                }
+                float_core::PluginBackendKind::Au => PluginPreloadKind::Au(effect, track.kind()),
                 float_core::PluginBackendKind::Clap => {
                     let Some((bundle, _)) = clap_binaries.get(&effect.id()) else {
                         continue;
@@ -645,11 +668,11 @@ fn preload_foreign_processors(
                             .ok(),
                     )),
                     PluginPreloadKind::Clap(_) => clap_binaries.get(&effect.id()).cloned(),
-                    PluginPreloadKind::Au(_) => None,
+                    PluginPreloadKind::Au(..) => None,
                 },
                 class_id: match &kind {
                     PluginPreloadKind::Vst3 { class_id, .. } => class_id.clone(),
-                    PluginPreloadKind::Au(_) | PluginPreloadKind::Clap(_) => None,
+                    PluginPreloadKind::Au(..) | PluginPreloadKind::Clap(_) => None,
                 },
                 sample_rate: project.meta().sample_rate(),
                 vst3_process_mode: compiler.vst3_process_mode,
@@ -685,6 +708,7 @@ fn preload_foreign_processors(
                     let Some(task) = task else {
                         break;
                     };
+                    let mut au_restore = AuRestore::Pending;
                     let result = match task.kind {
                         PluginPreloadKind::Vst3 { bundle, class_id } => {
                             let options = float_plugin_sandbox::SandboxPrepareOptions {
@@ -715,21 +739,51 @@ fn preload_foreign_processors(
                                 compiler.offline_cancelled.clone(),
                             )
                         }
-                        PluginPreloadKind::Au(component_id) => {
+                        PluginPreloadKind::Au(effect, track_kind) => {
+                            let component_id = &effect.plugin_id().id;
+                            // Have the document ready before starting the MusicDevice.
+                            // Waiting for unrelated children after READY can race a
+                            // sampler's asynchronous choice of its default patch (#210).
+                            let state = if component_id.starts_with("aumu:") {
+                                match compiler.plugin_state(effect) {
+                                    Ok(bytes) => bytes,
+                                    Err(warning) => {
+                                        au_restore = AuRestore::MissingDocument(warning);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             let options = float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate,
                                 max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
                                 offline_rendering: compiler.offline_rendering,
                                 ..Default::default()
                             };
-                            SandboxGainChain::new_au_with_offline_stop(
-                                &component_id,
+                            let result = SandboxGainChain::new_au_with_offline_stop(
+                                component_id,
                                 options,
                                 compiler.offline_cancelled.clone(),
-                            )
+                            );
+                            if let (Ok(chain), Some(state)) = (&result, state)
+                                && !compiler.offline_stop_requested()
+                                && (compiler.profile != CompileProfile::SemanticMusicMaking
+                                    || validate_music_au_chain(chain, track_kind).is_ok())
+                            {
+                                au_restore = AuRestore::Attempted(restore_au_state(
+                                    chain,
+                                    effect.id(),
+                                    Some(&state),
+                                ));
+                            }
+                            result
                         }
                     }
-                    .map(Arc::new)
+                    .map(|chain| PreloadedProcessor {
+                        chain: Arc::new(chain),
+                        au_restore,
+                    })
                     .map_err(|error| {
                         let message = error.to_string();
                         if error.is_child_startup_exit() && !compiler.offline_stop_requested() {
@@ -2467,6 +2521,39 @@ impl GraphCompiler {
         self.compile_reusing(project, media, generation, &BuiltinProcessorPool::default())
     }
 
+    fn plugin_state(
+        &self,
+        effect: &float_core::EffectInstance,
+    ) -> Result<Option<Vec<u8>>, GraphCompileWarning> {
+        let Some(state_ref) = effect.state_ref() else {
+            return Ok(None);
+        };
+        if let Some(bytes) = self
+            .staged_plugin_states
+            .as_ref()
+            .and_then(|blobs| blobs.get(&state_ref.hash))
+        {
+            return Ok(Some(bytes.clone()));
+        }
+        let captured_dir = self
+            .tracks_captured_state_locations()
+            .then(|| {
+                self.captured_state_locations
+                    .get(&(effect.id(), state_ref.hash.clone()))
+            })
+            .flatten();
+        let failed = || GraphCompileWarning {
+            code: "plugin_state_load_failed",
+            instance_id: effect.id(),
+        };
+        let project_dir = captured_dir
+            .or(self.project_dir.as_ref())
+            .ok_or_else(failed)?;
+        float_persist::load_plugin_state(project_dir, state_ref)
+            .map(Some)
+            .map_err(|_| failed())
+    }
+
     pub(crate) fn tracks_captured_state_locations(&self) -> bool {
         matches!(
             self.profile,
@@ -3023,42 +3110,26 @@ impl GraphCompiler {
                     // that chain would otherwise be constructed and discarded.
                     continue;
                 }
-                let state = if let Some(state_ref) = effect.state_ref()
-                    && let Some(bytes) = self
-                        .staged_plugin_states
-                        .as_ref()
-                        .and_then(|blobs| blobs.get(&state_ref.hash))
-                {
-                    Some(bytes.clone())
-                } else if let Some(state_ref) = effect.state_ref() {
-                    let captured_dir = matches!(
-                        self.profile,
-                        CompileProfile::SemanticSelfClap | CompileProfile::SemanticMusicMaking
-                    )
-                    .then(|| {
-                        self.captured_state_locations
-                            .get(&(effect.id(), state_ref.hash.clone()))
-                    })
-                    .flatten();
-                    let Some(project_dir) = captured_dir.or(self.project_dir.as_ref()) else {
-                        warnings.push(GraphCompileWarning {
-                            code: "plugin_state_load_failed",
-                            instance_id: effect.id(),
-                        });
+                let (preloaded_chain, au_restore) = match preloaded.remove(&effect.id()) {
+                    Some(Ok(processor)) => (Some(Ok(processor.chain)), processor.au_restore),
+                    Some(Err(error)) => (Some(Err(error)), AuRestore::Pending),
+                    None => (None, AuRestore::Pending),
+                };
+                // Document errors precede mode warnings. A child refusal is
+                // reported after mode negotiation and must never trigger a retry.
+                let (state, au_restore) = match au_restore {
+                    AuRestore::Attempted(result) => (None, Some(result)),
+                    AuRestore::MissingDocument(warning) => {
+                        warnings.push(warning);
                         continue;
-                    };
-                    match float_persist::load_plugin_state(project_dir, state_ref) {
-                        Ok(state) => Some(state),
-                        Err(_) => {
-                            warnings.push(GraphCompileWarning {
-                                code: "plugin_state_load_failed",
-                                instance_id: effect.id(),
-                            });
+                    }
+                    AuRestore::Pending => match self.plugin_state(effect) {
+                        Ok(state) => (state, None),
+                        Err(warning) => {
+                            warnings.push(warning);
                             continue;
                         }
-                    }
-                } else {
-                    None
+                    },
                 };
                 let backend_key = match effect.plugin_id().backend {
                     float_core::PluginBackendKind::BuiltIn => "builtin",
@@ -3123,7 +3194,7 @@ impl GraphCompiler {
                     }
                     // No fallback spawn: missing, excluded and refused targets must
                     // never be retried here or sent to the self-CLAP loader.
-                    let Some(Ok(mut chain)) = preloaded.remove(&effect.id()) else {
+                    let Some(Ok(mut chain)) = preloaded_chain else {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_instantiate_failed",
                             instance_id: effect.id(),
@@ -3299,7 +3370,7 @@ impl GraphCompiler {
                             });
                             continue;
                         };
-                        let chain = preloaded.remove(&effect.id()).unwrap_or_else(|| {
+                        let chain = preloaded_chain.unwrap_or_else(|| {
                             SandboxGainChain::new_vst3_with_offline_stop(
                                 &target.bundle,
                                 target.class_id.as_deref(),
@@ -3498,7 +3569,7 @@ impl GraphCompiler {
                     continue;
                 }
                 if effect.plugin_id().backend == float_core::PluginBackendKind::Au {
-                    let chain = preloaded.remove(&effect.id()).unwrap_or_else(|| {
+                    let chain = preloaded_chain.unwrap_or_else(|| {
                         SandboxGainChain::new_au_with_offline_stop(
                             &effect.plugin_id().id,
                             float_plugin_sandbox::SandboxPrepareOptions {
@@ -3531,13 +3602,10 @@ impl GraphCompiler {
                             instance_id: effect.id(),
                         });
                     }
-                    if let Some(state) = state.as_deref()
-                        && chain.load_state(state).is_err()
-                    {
-                        warnings.push(GraphCompileWarning {
-                            code: "plugin_state_load_failed",
-                            instance_id: effect.id(),
-                        });
+                    let restore = au_restore
+                        .unwrap_or_else(|| restore_au_state(&chain, effect.id(), state.as_deref()));
+                    if let Err(warning) = restore {
+                        warnings.push(warning);
                         continue;
                     }
                     chain.set_reflected_state(
@@ -15166,6 +15234,10 @@ fn equal_sample_range_by<T>(
     let end = first + sorted[first..].partition_point(|item| sample_of(item) == sample);
     first..end
 }
+
+#[cfg(all(test, unix))]
+#[path = "graph/au_preload_tests.rs"]
+mod au_preload_tests;
 
 #[cfg(test)]
 #[path = "graph/solo_tests.rs"]
