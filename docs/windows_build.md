@@ -93,7 +93,7 @@ CIと同じくテスト本体は直列に実行する。`-j 2`はコンパイル
 macOS と Windows の検証は、CI 時間を抑えるため GitHub Actions では行わない。Rust crate や OS 固有コードを変えた PR は、マージ前に手元で次を実行して結果を PR に書く。
 
 ```sh
-scripts/local_platform_checks.sh               # macOS: cargo check（desktop・tools・plugin・sandbox の bin）
+scripts/local_platform_checks.sh               # macOS: cargo check（desktop・tools・plugin・sandbox の bin）と、プラグイン窓のAppKit試験
 scripts/local_platform_checks.sh --windows     # macOS に加えて Windows 機でも実行（下の環境変数が必要）
 scripts/local_platform_checks.sh --windows-only --ref <commit>
 scripts/local_platform_checks.sh --windows --dry-run   # 実行せず PowerShell を表示

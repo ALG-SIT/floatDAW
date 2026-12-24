@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # macOS/Windows platform checks that no longer run on GitHub-hosted runners.
 #
-# macOS (default): cargo check of desktop and automation transports in this checkout.
+# macOS (default): cargo check of desktop and automation transports in this checkout,
+#   then the AppKit editor-window lifecycle test (briefly shows small windows).
 # --windows: also run the Windows command list on a Windows host over ssh. The commit is
 #   fetched into the remote repository and checked out in a dedicated detached worktree,
 #   so the remote main checkout's branch and uncommitted files are never touched.
@@ -27,7 +28,7 @@ host=${FLOAT_WINDOWS_HOST:-}
 remote_repo=${FLOAT_WINDOWS_REPO:-}
 remote_worktree=${FLOAT_WINDOWS_WORKTREE:-}
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,6 +62,8 @@ cd "$repo_root"
 
 # Keep these lists in sync with scripts/test_ci_export_manifest.py.
 MACOS_CHECK='cargo check -p float-desktop -p float-runtime -p float-tools -p float-plugin -p float-plugin-sandbox --bins'
+# The AppKit fixture opens real windows, so it runs here instead of on the Linux-only CI.
+MACOS_APPKIT_TEST='cargo test -p float-plugin-sandbox --test mac_appkit_lifecycle'
 WINDOWS_COMMANDS=(
   "$MACOS_CHECK"
   'DESKTOP cargo test -p float-plugin-sandbox --lib native_editor::windows_computer::tests::input_is_local_unicode_capable_and_rejects_foreign_focus -- --exact --test-threads=1'
@@ -78,10 +81,12 @@ if [ "$run_macos" = 1 ]; then
     echo "macOS checks must run on macOS; use --windows-only elsewhere." >&2
     exit 2
   fi
-  echo "==> macOS: $MACOS_CHECK"
-  if [ "$dry_run" = 0 ]; then
-    $MACOS_CHECK
-  fi
+  for command in "$MACOS_CHECK" "$MACOS_APPKIT_TEST"; do
+    echo "==> macOS: $command"
+    if [ "$dry_run" = 0 ]; then
+      $command
+    fi
+  done
 fi
 
 [ "$run_windows" = 1 ] || exit 0

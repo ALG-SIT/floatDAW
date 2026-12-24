@@ -31,7 +31,7 @@ GitHub ActionsはGitHub-hostedのLinux（`ubuntu-latest`）だけで動かす。
 macOS・Windows固有コード（`cfg(target_os)`、native editor、ACP起動、export manifest、VST3 degradeなど）またはRust crateを変更したPRは、マージ前に次を実行し、結果をPRに記載する。
 
 ```sh
-scripts/local_platform_checks.sh --windows   # Macでcargo check、Windowsはssh先で固定テスト群
+scripts/local_platform_checks.sh --windows   # Macでcargo checkとAppKit試験、Windowsはssh先で固定テスト群
 ```
 
 Windows側は対象commitをoriginからfetchし、専用のdetached worktreeで検証するため、commitをpushしてから実行する。詳細は`docs/windows_build.md`の「ローカルplatform検証（マージ前）」を参照する。過去のPR証拠に残る`platform`レーンは未知レーンとして拒否し、他の候補の探索は続ける。

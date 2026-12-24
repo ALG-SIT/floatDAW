@@ -95,6 +95,8 @@ class LocalPlatformChecksTests(unittest.TestCase):
         out = self.dry_run()
         self.assertIn("==> macOS: cargo check -p float-desktop -p float-runtime -p float-tools -p float-plugin "
                       "-p float-plugin-sandbox --bins", out)
+        # Linux-only CI cannot run the AppKit fixture, so this script is where it runs.
+        self.assertIn("==> macOS: cargo test -p float-plugin-sandbox --test mac_appkit_lifecycle", out)
         self.assertNotIn("windows", out)
 
 
