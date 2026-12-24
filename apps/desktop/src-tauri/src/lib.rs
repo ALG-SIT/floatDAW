@@ -653,7 +653,7 @@ pub fn run() {
                 let opened_project = urls
                     .iter()
                     .filter_map(|url| url.to_file_path().ok())
-                    .find(|path| path.extension().is_some_and(|ext| ext == "floatproj"));
+                    .find(|path| float_runtime::launch::is_project_document(path));
                 if let Some(path) = opened_project {
                     if app_handle.try_state::<Arc<DesktopRuntime>>().is_some() {
                         begin_warm_open_handoff(app_handle.clone(), path);

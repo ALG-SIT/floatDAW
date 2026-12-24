@@ -3,7 +3,8 @@
 //! Parsing is pure so the exact dialog-free guarantees of `--non-interactive` and
 //! `--headless` can be unit tested without a window.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use crate::boot::{BackupPolicy, UncleanShutdownPolicy};
 
@@ -83,23 +84,34 @@ pub enum LaunchArgsError {
     McpProjectRequired,
 }
 
+/// Whether `path` names a Float DAW project document. File associations on every supported OS
+/// match the extension case-insensitively, so `Song.FLOATPROJ` also reaches the app.
+pub fn is_project_document(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("floatproj"))
+}
+
 impl LaunchArgs {
     /// Parses the process arguments (without the program name) plus the environment.
-    pub fn parse<I: IntoIterator<Item = String>>(
-        args: I,
-        env_non_interactive: bool,
-    ) -> Result<Self, LaunchArgsError> {
+    ///
+    /// Paths are kept as given: a document name need not be valid UTF-8.
+    pub fn parse<I>(args: I, env_non_interactive: bool) -> Result<Self, LaunchArgsError>
+    where
+        I: IntoIterator,
+        I::Item: Into<OsString>,
+    {
         let mut result = Self {
             non_interactive: env_non_interactive,
             ..Self::default()
         };
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().map(Into::into);
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| {
                 args.next()
                     .ok_or_else(|| LaunchArgsError::MissingValue(flag.to_owned()))
             };
-            match arg.as_str() {
+            // An argument that is not valid UTF-8 cannot be a flag, only a document path.
+            match arg.to_str().unwrap_or_default() {
                 "--mcp-stdio" => result.mcp_stdio = true,
                 "--project" => result.project = Some(PathBuf::from(value("--project")?)),
                 "--new-project" => result.new_project = true,
@@ -115,7 +127,9 @@ impl LaunchArgs {
                     result.automation_dir = Some(PathBuf::from(value("--automation-dir")?));
                 }
                 "--automation-http-port" => {
-                    let raw = value("--automation-http-port")?;
+                    let raw = value("--automation-http-port")?
+                        .to_string_lossy()
+                        .into_owned();
                     result.automation_http_port =
                         Some(raw.parse().map_err(|_| LaunchArgsError::InvalidValue {
                             flag: "--automation-http-port".to_owned(),
@@ -124,7 +138,7 @@ impl LaunchArgs {
                         })?);
                 }
                 "--on-unclean" => {
-                    let raw = value("--on-unclean")?;
+                    let raw = value("--on-unclean")?.to_string_lossy().into_owned();
                     result.on_unclean = match raw.as_str() {
                         "recover" => UncleanShutdownPolicy::Recover,
                         "discard" => UncleanShutdownPolicy::Discard,
@@ -138,7 +152,7 @@ impl LaunchArgs {
                     };
                 }
                 "--on-backup" => {
-                    let raw = value("--on-backup")?;
+                    let raw = value("--on-backup")?.to_string_lossy().into_owned();
                     result.on_backup = match raw.as_str() {
                         "accept" => BackupPolicy::Accept,
                         "abort" => BackupPolicy::Abort,
@@ -153,14 +167,11 @@ impl LaunchArgs {
                 }
                 "--permission" => return Err(LaunchArgsError::PermissionRejected),
                 // Windows/Linux file associations launch the app with the document path.
-                document
-                    if result.project.is_none()
-                        && !document.starts_with('-')
-                        && std::path::Path::new(document)
-                            .extension()
-                            .is_some_and(|extension| extension == "floatproj") =>
+                _ if result.project.is_none()
+                    && !arg.as_encoded_bytes().starts_with(b"-")
+                    && is_project_document(Path::new(&arg)) =>
                 {
-                    result.project = Some(PathBuf::from(document));
+                    result.project = Some(PathBuf::from(arg));
                 }
                 // Unknown arguments are ignored for compatibility with OS launch arguments
                 // (e.g. `-psn_...` on macOS).
@@ -176,10 +187,10 @@ impl LaunchArgs {
         Ok(result)
     }
 
-    /// Parses `std::env::args()` and `FLOAT_NON_INTERACTIVE`.
+    /// Parses `std::env::args_os()` and `FLOAT_NON_INTERACTIVE`.
     pub fn from_process() -> Result<Self, LaunchArgsError> {
         let env = std::env::var(NON_INTERACTIVE_ENV).is_ok_and(|v| v == "1" || v == "true");
-        Self::parse(std::env::args().skip(1), env)
+        Self::parse(std::env::args_os().skip(1), env)
     }
 
     /// Whether any native dialog may be shown during startup.
@@ -219,6 +230,30 @@ mod tests {
     }
 
     #[test]
+    fn document_extension_ignores_case() {
+        for name in ["Song.FLOATPROJ", "/tmp/Song.FloatProj"] {
+            assert_eq!(parse(&[name]).unwrap().project, Some(PathBuf::from(name)));
+        }
+        assert_eq!(parse(&["Song.floatproj.bak"]).unwrap().project, None);
+        assert_eq!(parse(&["-x.FLOATPROJ"]).unwrap().project, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arguments_that_are_not_utf8_are_accepted() {
+        use std::os::unix::ffi::OsStringExt;
+        let document = OsString::from_vec(b"/tmp/\xff\xfe.floatproj".to_vec());
+        let other = OsString::from_vec(b"\xff.txt".to_vec());
+        let parse = |args: Vec<OsString>| LaunchArgs::parse(args, false).unwrap();
+
+        // An unrelated argument is ignored, and the document keeps its exact bytes.
+        let opened = parse(vec![other, document.clone()]);
+        assert_eq!(opened.project, Some(PathBuf::from(&document)));
+        let explicit = parse(vec!["--project".into(), document.clone()]);
+        assert_eq!(explicit.project, Some(PathBuf::from(&document)));
+    }
+
+    #[test]
     fn non_interactive_requires_project() {
         assert_eq!(
             parse(&["--non-interactive"]),
@@ -229,7 +264,7 @@ mod tests {
             Err(LaunchArgsError::ProjectRequired)
         );
         assert_eq!(
-            LaunchArgs::parse(std::iter::empty(), true),
+            LaunchArgs::parse(std::iter::empty::<OsString>(), true),
             Err(LaunchArgsError::ProjectRequired)
         );
     }
