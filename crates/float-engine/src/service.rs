@@ -10463,6 +10463,67 @@ mod offline_graph_cache_tests {
         }));
     }
 
+    fn local_offline_instrument(
+        enabled: bool,
+    ) -> (CompiledGraph, Arc<float_plugin_sandbox::SandboxGainChain>) {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let mut effect = serde_json::to_value(float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Instrument",
+            0,
+        ))
+        .unwrap();
+        effect["enabled"] = enabled.into();
+        let track = held_note_track(serde_json::from_value(effect).unwrap());
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let local = float_plugin_sandbox::SandboxGainChain::local_fallback(0);
+        let inputs = local.input_bus_descriptors().to_vec();
+        let outputs = local.output_bus_descriptors().to_vec();
+        let chain =
+            Arc::new(local.with_reported_layout_for_test(inputs, outputs, true, true, Vec::new()));
+        let mut pool = crate::graph::BuiltinProcessorPool::default();
+        pool.insert_sandbox_for_test(
+            &project.tracks()[0].chain()[0],
+            project.meta().sample_rate(),
+            Arc::clone(&chain),
+        );
+        let graph = GraphCompiler::new()
+            .with_max_block_frames(128)
+            .with_offline_rendering()
+            .compile_reusing(&project, &PlaybackMedia::new(), 1, &pool)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &graph.native_plugin_editor(instance).unwrap().chain,
+            &chain
+        ));
+        (graph, chain)
+    }
+
+    #[test]
+    fn offline_bypassed_instrument_skips_reset_midi_on_repeated_renders() {
+        let (graph, chain) = local_offline_instrument(false);
+        assert!(graph.offline_processors(None).is_empty());
+        for _ in 0..10 {
+            let before = chain.queued_midi_events_for_test();
+            graph.reset_for_offline_render(None).unwrap();
+            assert_eq!(chain.queued_midi_events_for_test(), before);
+            graph
+                .render_offline_block_checked(0, &mut [0.0; 256])
+                .unwrap();
+        }
+        assert_eq!(chain.input_submission_sequence_for_test(), 0);
+    }
+
     #[test]
     fn warmup_budget_and_cancel_do_not_claim_vendor_readiness() {
         let (_, graph, instance) = delayed_foreign_graph();
