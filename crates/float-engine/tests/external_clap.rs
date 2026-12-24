@@ -983,6 +983,61 @@ fn external_restart_with_pending_audio_blocks_other_track_edit() {
     );
 }
 
+// Same held helper restart as the edit above, but with the revision-fenced import commit.
+#[test]
+fn external_restart_with_pending_audio_refuses_import_commit() {
+    let rig = Rig::new();
+    let wav = rig.dir.path().join("import.wav");
+    float_media::write_f32_wave(&wav, &[0.0; 128], 1, SAMPLE_RATE).unwrap();
+    let imported = float_media::MediaImportService::new(rig.dir.path(), SAMPLE_RATE)
+        .import_wav(&wav, MediaId::from_uuid(uid(0x4113_0100)))
+        .unwrap();
+    let mut s = rig.service(existing("test.busy"), 128);
+    let mut rt = start(&mut s);
+    process(&mut rt, 17);
+    wait_for(|| rig.dir.path().join("restarting").exists());
+    process(&mut rt, 128);
+    let revision = s.revision();
+    let before = s.project().pool().len();
+    let batch = Batch::new(
+        "Import while helper is restarting",
+        vec![
+            Command::AddMediaAsset(float_core::AddMediaAsset {
+                asset: imported.asset().clone(),
+            }),
+            Command::AddClip(float_core::AddClip {
+                track: TrackId::from_uuid(uid(DRY)),
+                clip: ClipId::from_uuid(uid(0x4113_0101)),
+                placement: ClipPlacement::Absolute {
+                    start: SampleTime::ZERO,
+                },
+                extent: ClipExtent::Samples { len: 128 },
+                content: ClipContent::Audio(
+                    AudioClipContent::new(
+                        imported.asset().id(),
+                        SampleTime::ZERO,
+                        128,
+                        StretchMode::None,
+                    )
+                    .unwrap(),
+                ),
+            }),
+        ],
+    );
+    let result =
+        s.apply_imported_media_many_at_revision(vec![imported], batch, revision, context(1));
+    std::fs::write(rig.dir.path().join("resume"), []).unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ),
+        "{result:?}"
+    );
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.project().pool().len(), before);
+}
+
 #[test]
 fn external_busy_read() {
     let rig = Rig::new();
