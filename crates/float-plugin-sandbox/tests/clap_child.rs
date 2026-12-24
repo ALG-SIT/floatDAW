@@ -675,9 +675,12 @@ mod active {
         assert!(now.elapsed() < Duration::from_millis(20));
     }
     fn await_health(c: &SandboxGainChain, status: PluginHealth) {
+        // Windows keeps a crashed process alive until error reporting finishes,
+        // which took 4.7 s on a run that missed the 5 s limit.
+        let limit = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
         let now = Instant::now();
         while c.poll_health() != status {
-            assert!(now.elapsed() < Duration::from_secs(5), "{:?}", c.health());
+            assert!(now.elapsed() < limit, "{:?}", c.health());
             std::thread::sleep(Duration::from_millis(10));
         }
     }
