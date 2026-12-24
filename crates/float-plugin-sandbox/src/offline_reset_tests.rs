@@ -6,6 +6,7 @@ fn audio_only_effect_offline_reset_does_not_stage_midi() {
     let chain = SandboxGainChain::local_fallback(0);
     assert!(!chain.accepts_midi());
     chain.reset_for_offline_render().unwrap();
+    chain.queue_offline_all_sound_off().unwrap();
     assert!(
         chain.queued_midi_events_for_test().is_empty(),
         "audio-only effects must not receive instrument panic controllers"
@@ -22,7 +23,7 @@ fn midi_receiver_offline_reset_preserves_panic_on_every_channel() {
         let events = chain.queued_midi_events_for_test();
         assert_eq!(events.len(), 32);
         for channel in 0..16_u8 {
-            for (offset, controller) in [120, 123].into_iter().enumerate() {
+            for (offset, controller) in [64, 123].into_iter().enumerate() {
                 assert_eq!(
                     events[usize::from(channel) * 2 + offset].data,
                     [0xb0 | channel, controller, 0]
