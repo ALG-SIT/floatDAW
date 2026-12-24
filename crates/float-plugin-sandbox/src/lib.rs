@@ -58,6 +58,7 @@ mod native_computer;
 mod native_editor;
 pub use native_computer::PluginEditorInput;
 pub mod process_activity;
+mod stale_transport;
 
 #[cfg(windows)]
 struct AudioWorkerScheduling {
@@ -14576,6 +14577,7 @@ impl Drop for SandboxTransport {
 }
 
 fn create_transport_file(anonymous: bool) -> std::io::Result<(PathBuf, File)> {
+    stale_transport::sweep_once();
     let path = unique_transport_path();
     #[cfg(target_os = "linux")]
     {
