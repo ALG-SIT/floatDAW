@@ -303,7 +303,214 @@ struct ClapRestore {
     values: HashMap<u32, f64>,
     lanes: HashSet<u32>,
 }
+impl ClapRestore {
+    fn check_chain(
+        &self,
+        chain: &Arc<float_plugin_sandbox::SandboxGainChain>,
+    ) -> Result<(), EngineServiceError> {
+        if !Arc::ptr_eq(&self.chain, chain) {
+            return Err(if self.has_required_values() {
+                EngineServiceError::ClapRestoreUnavailable
+            } else {
+                EngineServiceError::GraphActivationNotAdmissible
+            });
+        }
+        Ok(())
+    }
+
+    fn has_required_values(&self) -> bool {
+        self.values.keys().any(|id| !self.lanes.contains(id))
+    }
+
+    fn check_values(&self, effect: &float_core::EffectInstance) -> Result<(), EngineServiceError> {
+        // Check required restores first so a lane mismatch cannot hide their refusal.
+        // This does not change the order in which the accepted updates are queued.
+        let required = self
+            .values
+            .iter()
+            .filter(|(id, _)| !self.lanes.contains(id));
+        let lanes = self.values.iter().filter(|(id, _)| self.lanes.contains(id));
+        required
+            .chain(lanes)
+            .try_for_each(|(&id, &value)| self.check_value(effect, id, value))
+    }
+
+    fn check_value(
+        &self,
+        effect: &float_core::EffectInstance,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), EngineServiceError> {
+        let explicit = effect.params().get(&parameter_id.to_string()).copied();
+        let actual = explicit.or_else(|| {
+            self.chain
+                .clap_initial_value(effect.state_ref().map(|s| s.hash.as_str()), parameter_id)
+        });
+        if actual != Some(value) {
+            return Err(if self.lanes.contains(&parameter_id) {
+                EngineServiceError::GraphActivationNotAdmissible
+            } else {
+                EngineServiceError::ClapRestoreUnavailable
+            });
+        }
+        Ok(())
+    }
+}
+
 type ClapRestores = HashMap<InstanceId, ClapRestore>;
+
+#[cfg(test)]
+mod clap_restore_plan_tests {
+    use super::*;
+    use float_plugin_sandbox::{SandboxGainChain, SandboxPrepareOptions};
+
+    fn chain() -> Arc<SandboxGainChain> {
+        Arc::new(SandboxGainChain::new_with_options(
+            0,
+            SandboxPrepareOptions::default(),
+        ))
+    }
+
+    fn restore(lane_only: bool) -> ClapRestore {
+        ClapRestore {
+            chain: chain(),
+            values: HashMap::from([(7, -6.0)]),
+            lanes: if lane_only {
+                HashSet::from([7])
+            } else {
+                HashSet::new()
+            },
+        }
+    }
+
+    #[test]
+    fn clap_restore_plan_rejects_wrong_chain() {
+        let plan = restore(false);
+        assert!(matches!(
+            plan.check_chain(&chain()),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        assert!(plan.check_chain(&plan.chain).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_rejects_wrong_value() {
+        let plan = restore(false);
+        let mut effect = effect();
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param("7".into(), 3.0);
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param("7".into(), -6.0);
+        assert!(plan.check_values(&effect).is_ok());
+    }
+
+    fn effect() -> float_core::EffectInstance {
+        float_core::EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "fixture".into(),
+            },
+            "fixture",
+            0,
+        )
+    }
+
+    #[test]
+    fn clap_restore_plan_lane_only_chain_mismatch_stays_busy() {
+        let plan = restore(true);
+        assert!(matches!(
+            plan.check_chain(&chain()),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ));
+        assert!(plan.check_chain(&plan.chain).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_lane_value_mismatch_stays_busy() {
+        let plan = restore(true);
+        let mut effect = effect();
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ));
+        effect.set_param("7".into(), 3.0);
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ));
+        effect.set_param("7".into(), -6.0);
+        assert!(plan.check_values(&effect).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_checks_required_value_before_lane_value() {
+        let mut plan = restore(false);
+        plan.values.insert(10, 1.0);
+        // Make unordered traversal visit the lane first regardless of the hash seed.
+        let lane = *plan.values.keys().next().unwrap();
+        plan.lanes.insert(lane);
+        let required = *plan.values.keys().find(|&&id| id != lane).unwrap();
+        let mut effect = effect();
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param(required.to_string(), plan.values[&required]);
+        assert!(matches!(
+            plan.check_values(&effect),
+            Err(EngineServiceError::GraphActivationNotAdmissible)
+        ));
+        effect.set_param(lane.to_string(), plan.values[&lane]);
+        assert!(plan.check_values(&effect).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_only_rejects_unconsumed_required_values() {
+        let project = Project::new(
+            float_core::ProjectMeta::new(
+                1,
+                float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
+                48_000,
+                float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+                float_core::TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let service = EngineService::new(
+            CommandBus::new(project.clone()),
+            PlaybackMedia::default(),
+            16,
+        )
+        .unwrap();
+        let id = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let plan = |restore| {
+            service.plan_clap_updates(&project, &project, None, HashMap::from([(id, restore)]))
+        };
+        assert!(matches!(
+            plan(restore(false)),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        assert!(plan(restore(true)).unwrap().is_empty());
+        let mut mixed = restore(true);
+        mixed.values.insert(10, 1.0);
+        assert!(matches!(
+            plan(mixed),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        service.shutdown().unwrap();
+    }
+}
 
 type ClapUpdates = Vec<(
     Arc<float_plugin_sandbox::SandboxGainChain>,
@@ -1773,6 +1980,11 @@ pub enum EngineServiceError {
     /// A retained helper is still busy; the edit was not committed.
     #[error("audio graph activation is busy; retry the edit")]
     GraphActivationNotAdmissible,
+    /// A required live CLAP history restore no longer has a matching child or value.
+    #[error(
+        "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed. Stop playback, then try the same operation again. An updated plug-in may still be unavailable afterward."
+    )]
+    ClapRestoreUnavailable,
     /// A completed helper receipt cannot authorize handoff; waiting alone cannot repair it.
     #[error(
         "audio graph activation requires plug-in recovery; stop playback and save the project before retrying the edit; reopen the project if recovery remains incomplete"
@@ -4252,20 +4464,9 @@ impl EngineService {
                     ));
                 }
                 if let Some(plan) = restores.remove(&effect.id()) {
-                    if !Arc::ptr_eq(&plan.chain, &editor.chain) {
-                        return Err(EngineServiceError::GraphActivationNotAdmissible);
-                    }
-                    for (parameter_id, value) in plan.values {
-                        let explicit = effect.params().get(&parameter_id.to_string()).copied();
-                        if explicit.or_else(|| {
-                            editor.chain.clap_initial_value(
-                                effect.state_ref().map(|s| s.hash.as_str()),
-                                parameter_id,
-                            )
-                        }) != Some(value)
-                        {
-                            return Err(EngineServiceError::GraphActivationNotAdmissible);
-                        }
+                    plan.check_chain(&editor.chain)?;
+                    plan.check_values(effect)?;
+                    for (&parameter_id, &value) in &plan.values {
                         clap_updates.push((
                             editor.chain.clone(),
                             float_plugin_sandbox::SandboxParameterEvent {
@@ -4286,11 +4487,8 @@ impl EngineService {
         }
         // Only non-adopted tenants remain. A lane release repairs the old child,
         // not its replacement. Missing-key Undo still requires delivery (#189).
-        if restores
-            .values()
-            .any(|plan| plan.values.keys().any(|id| !plan.lanes.contains(id)))
-        {
-            return Err(EngineServiceError::GraphActivationNotAdmissible);
+        if restores.values().any(ClapRestore::has_required_values) {
+            return Err(EngineServiceError::ClapRestoreUnavailable);
         }
         Ok(clap_updates)
     }

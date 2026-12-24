@@ -1789,7 +1789,7 @@ fn external_history_live_first_key_save_without_callback() {
     }
 }
 #[test]
-fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
+fn external_history_live_first_key_invalidated_by_restart_preserves_slot() {
     for restart in [false, true] {
         let rig = Rig::new();
         let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
@@ -1838,7 +1838,7 @@ fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
         if restart {
             assert!(matches!(
                 result,
-                Err(EngineServiceError::GraphActivationNotAdmissible)
+                Err(EngineServiceError::ClapRestoreUnavailable)
             ));
             assert_eq!(s.project(), &before);
         } else {
@@ -1847,6 +1847,8 @@ fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
         assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
         assert_eq!(read(&s), if restart { 3. } else { -9. });
         assert_eq!(rig.pids("test.gain").len(), 1);
+        drop(rt);
+        s.shutdown().unwrap();
     }
 }
 #[test]
