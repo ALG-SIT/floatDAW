@@ -16915,7 +16915,8 @@ mod stop_release_queue_tests {
             parameter_id: 0,
             value: 1.0
         }));
-        render_bypass_block(&graph, 512, true);
+        let dry = render_bypass_block(&graph, 512, true);
+        assert!(dry.iter().any(|s| *s != 0.0));
         let stage = graph.tracks[0]
             .staged
             .as_ref()
@@ -16930,6 +16931,14 @@ mod stop_release_queue_tests {
                 }
             })
             .unwrap();
+        for bus in &stage.inputs {
+            for frame in 0..128 {
+                assert_eq!(crate::bus_stage::load(bus.left(), frame), 0.0);
+                if bus.channels() == 2 {
+                    assert_eq!(crate::bus_stage::load(bus.right(), frame), 0.0);
+                }
+            }
+        }
         let peak = (0..128).fold(0.0_f32, |a, f| {
             a.max(crate::bus_stage::load(stage.aligned[0].left(), f).abs())
         });
@@ -16961,15 +16970,159 @@ mod stop_release_queue_tests {
         install_bypass_stage(graph)
     }
 
+    // Model compilation with an adopted tenant and ledger, not the Legacy
+    // in-place setter. The callback transfers the cursor only on adoption.
+    fn music_rebuild(source: &CompiledGraph, enabled: bool) -> CompiledGraph {
+        let (mut graph, _) = music_bypass_graph();
+        let old = &source.tracks[0];
+        let CompiledProcessorKind::SandboxGain(chain) = &old.processors[0].processor else {
+            panic!()
+        };
+        let track = &mut graph.tracks[0];
+        track.has_external_instrument = true;
+        track.midi_notes = old.midi_notes.clone();
+        track.midi_note_off_indices = old.midi_note_off_indices.clone();
+        track.processors[0].processor = CompiledProcessorKind::SandboxGain(Arc::clone(chain));
+        track.processors[0].bypassed = AtomicBool::new(!enabled);
+        track.processors[0].timeline_midi_ledger = old.processors[0].timeline_midi_ledger.clone();
+        track.timeline_midi_ledgers[0] = old.timeline_midi_ledgers[0].clone();
+        track.staged = build_staged_chain(
+            &track.processors,
+            graph.block_frames,
+            &BuiltinProcessorPool::default(),
+            false,
+        );
+        graph
+    }
+
+    #[test]
+    fn bypass_music_adoption_chases_once_across_intervening_rebuilds() {
+        for enabled_path in [&[true][..], &[true, true], &[true, false, true]] {
+            let (mut graph, chain) = music_bypass_graph();
+            graph.tracks[0].has_external_instrument = true;
+            graph.tracks[0].midi_notes = vec![super::midi_event_index_tests::note(10, 1024, 60)];
+            graph.tracks[0].midi_note_off_indices = vec![0];
+            render_bypass_block(&graph, 0, true);
+            for &enabled in enabled_path {
+                let mut next = music_rebuild(&graph, enabled);
+                next.tracks[0].automation.push(CompiledAutomation {
+                    processor: 0,
+                    parameter: "gain".into(),
+                    values: CompiledAutomationValues::new(vec![CompiledAutomationPoint {
+                        sample: 0,
+                        value: 0.25,
+                        curve: CurveShape::Hold,
+                    }]),
+                    native_event_stride: 128,
+                });
+                // Another track changes concurrently; only the MIDI program matters.
+                next.tracks[1]
+                    .gain_db_bits
+                    .store((-3.0_f64).to_bits(), Ordering::Relaxed);
+                graph.copy_pdc_history_into(&next);
+                assert_eq!(next.tracks[0].last_midi_sample.load(Ordering::Acquire), 127);
+                if !enabled {
+                    assert!(
+                        !next.tracks[0].timeline_midi_ledgers[0]
+                            .as_ref()
+                            .unwrap()
+                            .chase_on_resume
+                            .load(Ordering::Acquire)
+                    );
+                }
+                graph = next;
+            }
+            render_bypass_block(&graph, 128, true);
+            let events = chain.published_midi_events_for_test().1;
+            assert_eq!(
+                events.iter().filter(|e| e.data == [0x90, 60, 100]).count(),
+                1
+            );
+            assert_eq!(chain.published_parameter_events_for_test()[0].value, 0.25);
+            render_bypass_block(&graph, 256, true);
+            assert!(chain.published_midi_events_for_test().1.is_empty());
+        }
+    }
+
+    #[test]
+    fn bypass_music_changed_notes_use_discontinuity_chase() {
+        let (mut source, chain) = music_bypass_graph();
+        source.tracks[0].has_external_instrument = true;
+        source.tracks[0].midi_notes = vec![super::midi_event_index_tests::note(10, 1000, 60)];
+        source.tracks[0].midi_note_off_indices = vec![0];
+        render_bypass_block(&source, 0, true);
+        let mut target = music_rebuild(&source, true);
+        target.tracks[0].midi_notes[0].key = 62;
+        source.copy_pdc_history_into(&target);
+        assert_eq!(
+            target.tracks[0].last_midi_sample.load(Ordering::Acquire),
+            i64::MIN
+        );
+        render_bypass_block(&target, 128, true);
+        let keys: Vec<_> = chain
+            .published_midi_events_for_test()
+            .1
+            .into_iter()
+            .filter(|e| e.data[0] == 0x90)
+            .map(|e| e.data[1])
+            .collect();
+        assert_eq!(keys, [62]);
+    }
+
+    #[test]
+    fn bypass_overlap_replenishes_only_missing_voices() {
+        for held in [0, 1, 2] {
+            let (mut graph, chain) = local_bypass_graph();
+            let track = &mut graph.tracks[0];
+            track.midi_notes = (0..3)
+                .map(|i| super::midi_event_index_tests::note(10 + i * 128, 600 + i * 128, 60))
+                .collect();
+            track.midi_note_off_indices = vec![0, 1, 2];
+            let id = track.processors[0].instance_id;
+            for b in 0..3 {
+                assert!(graph.set_effect_enabled(&[(id, b < held)]));
+                render_bypass_block(&graph, b * 128, true);
+            }
+            assert!(graph.set_effect_enabled(&[(id, true)]));
+            render_bypass_block(&graph, 384, true);
+            assert_eq!(
+                chain
+                    .published_midi_events_for_test()
+                    .1
+                    .iter()
+                    .filter(|e| e.data[0] == 0x90)
+                    .count(),
+                3 - held as usize
+            );
+            render_bypass_block(&graph, 512, true);
+            let ledger = graph.tracks[0].timeline_midi_ledgers[0].as_ref().unwrap();
+            assert_eq!(ledger.note_counts[60].load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn bypass_music_seek_does_not_attack_a_held_note() {
+        let (mut graph, chain) = music_bypass_graph();
+        graph.tracks[0].midi_notes = vec![super::midi_event_index_tests::note(200, 1200, 61)];
+        graph.tracks[0].midi_note_off_indices = vec![0];
+        render_bypass_block(&graph, 0, true);
+        render_bypass_block(&graph, 500, true);
+        let events = chain.published_midi_events_for_test().1;
+        assert!(events.iter().any(|e| e.data[0] == 0xb0));
+        assert!(!events.iter().any(|e| e.data[0] == 0x90));
+    }
+
     #[test]
     fn bypass_music_loop_quantum() {
-        let (graph, chain) = music_bypass_graph();
+        let (mut graph, chain) = music_bypass_graph();
+        graph.tracks[0].midi_notes = vec![super::midi_event_index_tests::note(50, 500, 61)];
+        graph.tracks[0].midi_note_off_indices = vec![0];
         let (_, mut receiver) = crate::event::event_queue(1);
         let ctx = TransportRenderContext {
             playing: true,
             recording: false,
             loop_enabled: true,
-            loop_start: 0,
+            loop_start: 128,
             loop_end: 1088,
             timeline_epoch: 0,
             transport_epoch: 0,
@@ -16981,7 +17134,7 @@ mod stop_release_queue_tests {
             let mut off = 0_usize;
             while off < 128 {
                 if pos >= 1088 {
-                    pos = 0;
+                    pos = 128;
                 }
                 let n = (128 - off).min((1088 - pos) as usize);
                 graph.render_chunk(
@@ -17005,6 +17158,7 @@ mod stop_release_queue_tests {
                 assert_eq!(sent, 1);
                 let (frames, midi) = chain.published_midi_events_for_test();
                 assert_eq!(frames, 128);
+                assert!(!midi.iter().any(|e| e.data[0] == 0x90));
                 assert!(
                     midi.iter()
                         .any(|e| e.sample_offset == 64 && e.data[0] == 0xb0)

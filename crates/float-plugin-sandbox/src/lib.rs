@@ -22206,11 +22206,7 @@ mod bypass_epoch_tests {
 
     // Publish without the local processor, then run the real child-side branch:
     // same order as the AU worker (observe epoch -> reset, otherwise process).
-    fn send(
-        chain: &SandboxGainChain,
-        events: &mut InputEventCollector,
-        epoch: u64,
-    ) -> &'static str {
+    fn publish(chain: &SandboxGainChain, epoch: u64) -> u64 {
         let info = SandboxTransportInfo {
             timeline_epoch: epoch,
             ..SandboxTransportInfo::default()
@@ -22221,6 +22217,15 @@ mod bypass_epoch_tests {
         chain
             .transport
             .write_input(seq, 64, &chain.input_block, true, None);
+        seq
+    }
+
+    fn send(
+        chain: &SandboxGainChain,
+        events: &mut InputEventCollector,
+        epoch: u64,
+    ) -> &'static str {
+        let seq = publish(chain, epoch);
         if chain.transport.observe_timeline_epoch(epoch) {
             // While the worker is stalled, the producer must not flood the ring.
             for _ in 0..32 {
@@ -22244,6 +22249,110 @@ mod bypass_epoch_tests {
             sample_offset: 0,
             data: [0x80, 60, 0]
         }));
+    }
+
+    // Run the worker separately so two callbacks can publish before it wakes.
+    fn consume(chain: &SandboxGainChain, events: &mut InputEventCollector, last: &mut u64) {
+        loop {
+            let seq = chain.transport.next_pending_input_sequence(*last);
+            if seq == *last {
+                return;
+            }
+            *last = seq;
+            if seq
+                <= chain
+                    .transport
+                    .retired_input_sequence()
+                    .load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let epoch = chain.input_epoch(seq);
+            if chain.transport.observe_timeline_epoch(epoch) {
+                assert!(chain.transport.begin_output_block(seq));
+                reset_audio_timeline_epoch(&chain.transport, events, seq, epoch, || Ok(()))
+                    .unwrap();
+            } else {
+                chain.process_locally(seq, 64);
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_reannounces_an_epoch_retired_by_an_older_reset() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.cross_process = true;
+        let mut events = InputEventCollector::new();
+        send(&chain, &mut events, 0);
+        let stop = publish(&chain, 1);
+        let seek = publish(&chain, 2);
+        let transport = &chain.transport;
+        assert!(transport.begin_output_block(stop));
+        transport.abort_output_block_for_epoch_reset(stop);
+        transport.request_epoch_reset(1);
+        assert!(!chain.needs_bypass_submission(3));
+        assert!(transport.begin_epoch_barrier());
+        transport.retire_ready_inputs();
+        assert_eq!(
+            transport.retired_input_sequence().load(Ordering::Acquire),
+            seek
+        );
+        assert!(!chain.needs_bypass_submission(2));
+        transport.complete_epoch_reset(1);
+        assert!(!chain.needs_bypass_submission(2));
+        transport.end_epoch_barrier();
+        assert!(chain.needs_bypass_submission(2));
+        assert_eq!(send(&chain, &mut events, 2), "dropped");
+        assert!(chain.needs_bypass_submission(2));
+        assert_eq!(send(&chain, &mut events, 2), "processed");
+        assert!(!chain.needs_bypass_submission(2));
+        assert!(settled(&chain));
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 0.5
+        }));
+        assert_eq!(send(&chain, &mut events, 2), "processed");
+        assert!(settled(&chain));
+        chain.cross_process = false;
+    }
+
+    #[test]
+    fn bypass_epoch_bursts_settle_with_bounded_retries() {
+        for seed in 1..=64_u64 {
+            let mut chain = SandboxGainChain::local_fallback(0);
+            chain.cross_process = true;
+            let mut events = InputEventCollector::new();
+            let mut last = 0;
+            let mut epoch = 0;
+            publish(&chain, epoch);
+            consume(&chain, &mut events, &mut last);
+            let mut bits = seed;
+            for _ in 0..12 {
+                bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+                epoch += bits >> 63;
+                if chain.needs_bypass_submission(epoch) {
+                    publish(&chain, epoch);
+                }
+                if bits & (1 << 62) != 0 {
+                    consume(&chain, &mut events, &mut last);
+                }
+            }
+            consume(&chain, &mut events, &mut last);
+            for _ in 0..2 {
+                if chain.needs_bypass_submission(epoch) {
+                    publish(&chain, epoch);
+                }
+                consume(&chain, &mut events, &mut last);
+            }
+            assert!(chain.automation_epoch_is_ready(epoch), "seed {seed}");
+            assert!(!chain.needs_bypass_submission(epoch), "seed {seed}");
+            assert!(
+                chain.settled_control_input_sequence().is_some(),
+                "seed {seed}"
+            );
+            chain.cross_process = false;
+        }
     }
 
     #[test]
