@@ -220,6 +220,8 @@ MCPとAIパートナーのツールも同じ `busy` を返す。`details.reason`
 この手順はベンダーのサンプルロード完了や発音を保証しないので、音源ごとのMIDI区間をcaptureして別に確認する。
 `details.reason` が `clap_restore_unavailable` のときは、再生を止めてから同じ操作をやり直す。更新されたプラグインは、操作が成功しても利用不可になる場合がある。
 
+素材の取り込みはジョブ内でコミットする。起動要求が成功しても、ジョブは後から `failed` になり得る。アクティベーション拒否の場合、`float://import-progress` の `failed` イベントと `get_import_status` の結果に同じ `tool_error` が入る。ACP の後処理は待機したジョブの結果にこの項目を残し、デスクトップの待機処理も拒否時のエラーにこの項目を残す。既存の `error` は表示用の文字列として残る。分類は `tool_error.code` と `tool_error.details.reason` を読み、`tool_error.hint` の案内に従う。`commit_applied` は `false` で、新しいメディアやクリップは登録されていない。成功・取消・一般の失敗、および旧版の応答には `tool_error` がない。
+
 保存後は `project.json` の各 chain の `state_ref` が null でないこと、`query_state` の
 `plugin_state_capture_incomplete` が false であることを確認する（ベンダー state の保存漏れ検出）。
 Windows の live preset 検証ではエディタを開いたまま vendor browser からプリセットを選び、
