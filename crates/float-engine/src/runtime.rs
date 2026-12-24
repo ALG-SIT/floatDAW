@@ -602,12 +602,20 @@ impl GraphRuntime {
     }
 }
 
+#[cfg(test)]
+pub(crate) enum ResetWaitCheckpoint {
+    Entered,
+    Pending,
+}
+
 /// Service-owned Phase 0 runtime connecting graph publication, transport, and events.
 pub struct PlaybackRuntime {
     graph: GraphRuntime,
     transport: TransportControl,
     rt_transport: Arc<TransportState>,
     event_sender: RtEventSender,
+    #[cfg(test)]
+    pub(crate) reset_wait_probe: Option<Box<dyn Fn(ResetWaitCheckpoint) + Send + Sync>>,
     event_receiver: Option<RtEventReceiver>,
     output_tap: crate::OutputTap,
     output_tap_sink: Option<crate::OutputTapSink>,
@@ -646,6 +654,8 @@ impl PlaybackRuntime {
             transport,
             rt_transport,
             event_sender,
+            #[cfg(test)]
+            reset_wait_probe: None,
             event_receiver: Some(event_receiver),
             output_tap,
             output_tap_sink: Some(output_tap_sink),
@@ -1014,6 +1024,28 @@ impl PlaybackRuntime {
         existing_guard: Option<&PluginControlCaptureGuard>,
     ) -> Result<Option<PluginControlCaptureGuard>, ActivationDeferredReason> {
         self.prepare_graph_activation_within(candidate, existing_guard, EDIT_ACTIVATION_WAIT)
+    }
+
+    /// Let a shared VST3 child finish a transport reset while the old graph
+    /// still renders. This is only a hint: activation must recheck the actual
+    /// source and all receipts under callback exclusion even after a timeout.
+    pub(crate) fn await_reinstantiate_reset(&self, candidate: &CompiledGraph) {
+        #[cfg(test)]
+        if let Some(probe) = &self.reset_wait_probe {
+            probe(ResetWaitCheckpoint::Entered);
+        }
+        if self.event_receiver.is_some() || self.transport.plugin_state_capture_active() {
+            return;
+        }
+        let source = self.graph_activation_source();
+        let deadline = Instant::now() + EDIT_ACTIVATION_WAIT;
+        while source.shared_reset_pending(candidate) && Instant::now() < deadline {
+            #[cfg(test)]
+            if let Some(probe) = &self.reset_wait_probe {
+                probe(ResetWaitCheckpoint::Pending);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// [`Self::prepare_graph_activation`] with a caller-selected wait.
@@ -2618,6 +2650,28 @@ impl RtProcessor {
         self.active_graph
             .as_ref()?
             .sandbox_submission_sequence_for_test(instance)
+    }
+
+    /// Observes the final input's reset acknowledgement without driving another callback.
+    #[doc(hidden)]
+    pub fn sandbox_reset_completed_for_test(&self, instance: InstanceId) -> Option<bool> {
+        Some(
+            self.active_graph
+                .as_ref()?
+                .sandbox_ref_for_test(instance)?
+                .input_reset_completed_for_test(),
+        )
+    }
+
+    /// Observes final slot ownership without consuming the response.
+    #[doc(hidden)]
+    pub fn sandbox_output_ready_for_test(&self, instance: InstanceId) -> Option<bool> {
+        Some(
+            self.active_graph
+                .as_ref()?
+                .sandbox_ref_for_test(instance)?
+                .final_output_ready_for_test(),
+        )
     }
 
     /// Reads actual helper completion outside a callback; never waits or consumes a receipt.

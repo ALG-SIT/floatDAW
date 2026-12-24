@@ -72,6 +72,30 @@ fn callback(rt: &mut RtProcessor) -> Vec<f32> {
     block
 }
 
+// Exactly one callback. Another submission would hide the dropped final packet.
+fn reset_callback(rt: &mut RtProcessor) {
+    let ids = [FIXTURE_INSTANCE, OTHER];
+    let before = ids.map(|id| {
+        rt.sandbox_submission_sequence_for_test(instance(id))
+            .unwrap()
+    });
+    render(rt);
+    let start = std::time::Instant::now();
+    for (id, sequence) in ids.into_iter().zip(before) {
+        assert_eq!(
+            rt.sandbox_submission_sequence_for_test(instance(id)),
+            Some(sequence + 1)
+        );
+        while rt.sandbox_reset_completed_for_test(instance(id)) != Some(true) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "reset did not complete: {id}"
+            );
+            std::thread::yield_now();
+        }
+    }
+}
+
 fn playing(plugin: &str) -> (EngineService, RtProcessor) {
     let mut service = service((0..65_536).map(sample).collect());
     service.set_plugin_block_frames(FRAMES).unwrap();
@@ -101,7 +125,7 @@ fn change_transport(service: &EngineService, change: &str) {
 fn assert_in_place(name: &str, service: &EngineService, rt: &mut RtProcessor, gain: f32) {
     if !service.transport().is_playing() {
         assert!(service.transport().play());
-        // The new epoch makes the children drop this block too.
+        // Play after the acknowledged stop can also return a normal response.
         render(rt);
     }
     for _ in 0..8 {
@@ -138,7 +162,7 @@ fn edits_pass_right_after_a_reset() {
                 callback(&mut rt);
             }
             change_transport(&service, change);
-            render(&mut rt);
+            reset_callback(&mut rt);
             let result = match edit {
                 "other track" => apply(&mut service, insert(DRY, 777, "builtin:float.eq")),
                 "insert before" => apply(&mut service, insert(WET, 777, "builtin:float.eq")),
@@ -177,7 +201,7 @@ fn repeated_parameter_edit_can_be_undone_right_after_a_stop() {
     };
     for (name, redo, value) in [("undo", false, 0.25), ("redo", true, 0.5)] {
         service.transport().stop();
-        render(&mut rt);
+        reset_callback(&mut rt);
         let moved = if redo {
             service.redo(&policy(), true)
         } else {
@@ -209,6 +233,17 @@ fn child_that_never_resets_keeps_refusing_edits_after_a_stop() {
         );
         assert_eq!(service.activation_status().published_generation, published);
     }
+}
+
+/// No callback between the observations: only admission can consume the answer.
+#[test]
+fn admitted_edit_discards_only_the_replaced_streams_output() {
+    let (mut service, rt) = playing(NEVER_RESETS);
+    let ready = |id| rt.sandbox_output_ready_for_test(instance(id)).unwrap();
+    assert!(ready(FIXTURE_INSTANCE) && ready(OTHER));
+    apply(&mut service, insert(WET, 777, "builtin:float.eq")).unwrap();
+    assert!(!ready(FIXTURE_INSTANCE));
+    assert!(ready(OTHER));
 }
 
 /// A refused edit must not use up the answer another child already gave: the

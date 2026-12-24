@@ -64,13 +64,14 @@ fn callback_frames(rt: &mut RtProcessor, frames: usize) -> Vec<f32> {
     // A native child drops the block that starts its reset, so it never reports
     // that one complete; the default child finishes every block.
     let native = std::env::var_os("FLOAT_TEST_TRANSPORT_PLUGIN").is_some();
-    let limit = Duration::from_millis(if native { 100 } else { 5000 });
     let start = std::time::Instant::now();
-    while rt.sandbox_submission_completed_for_test(id()) == Some(false) {
-        if start.elapsed() >= limit {
-            assert!(native, "child did not finish");
-            break;
-        }
+    while rt.sandbox_submission_completed_for_test(id()) == Some(false)
+        && !(native && rt.sandbox_reset_completed_for_test(id()) == Some(true))
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "child did not finish or acknowledge reset"
+        );
         std::thread::yield_now();
     }
     block
@@ -605,9 +606,9 @@ fn reinstantiate_after_seek_or_stop_keeps_sound() {
                 assert_sounding
             };
             check(&name, &service, &mut rt);
-            // After two callbacks an installed plug-in may still be resetting. The
-            // default child never resets, so an earlier stop keeps refusing.
-            let admitted = gap == 0 && (native || change != "stopped seek");
+            // The native child has acknowledged the dropped input. The default
+            // child never resets, so an earlier stop keeps refusing.
+            let admitted = native || (gap == 0 && change != "stopped seek");
             assert!(gap == 2 || result.is_ok() == admitted, "{name}");
             if native && result.is_err() {
                 service.reinstantiate_plugin(other).unwrap();
