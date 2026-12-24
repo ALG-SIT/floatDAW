@@ -51,6 +51,9 @@ use crate::launch::LaunchArgs;
 use crate::session::DesktopRuntime;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+/// How long teardown waits for replies that are still being written. An open event stream
+/// or a long request uses the whole budget and is then cut off.
+const REPLY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(unix)]
 const MAX_SOCKET_CLIENTS: usize = 32;
 #[cfg(unix)]
@@ -143,12 +146,27 @@ pub struct AutomationContext {
     ai_registry: crate::ai_provider::AiRequestRegistry,
     catalog: crate::plugin_catalog::PluginCatalogManager,
     editor_windows: Option<Arc<dyn EditorWindows>>,
+    /// `shutdown` requests on the Unix socket whose reply is not written yet.
+    #[cfg(unix)]
+    unwritten_shutdown_replies: AtomicUsize,
+    /// Widens the window between handling `shutdown` and writing its reply.
+    #[cfg(test)]
+    shutdown_reply_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl AutomationContext {
     /// The facade all methods are routed through.
     pub fn facade(&self) -> &DesktopFacade {
         &self.runtime.facade
+    }
+
+    fn delay_shutdown_reply(&self, _method: &str) {
+        #[cfg(test)]
+        if _method == "shutdown" {
+            std::thread::sleep(Duration::from_millis(
+                self.shutdown_reply_delay_ms.load(Ordering::Relaxed),
+            ));
+        }
     }
 
     /// Whether an RPC client requested process shutdown.
@@ -1875,6 +1893,10 @@ impl AutomationServer {
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
             catalog,
             editor_windows: config.editor_windows.clone(),
+            #[cfg(unix)]
+            unwritten_shutdown_replies: AtomicUsize::new(0),
+            #[cfg(test)]
+            shutdown_reply_delay_ms: Default::default(),
         });
         let token = Uuid::new_v4().to_string();
         let port = config
@@ -1943,9 +1965,37 @@ impl AutomationServer {
         Arc::clone(&self.ctx)
     }
 
-    /// Removes the discovery file and socket now. Used by the GUI exit path, where managed
-    /// state is not dropped before the process ends.
+    /// Waits (bounded) until pending replies are written, such as the one for the
+    /// `shutdown` that is ending the process. Also stops the HTTP listener.
+    fn drain_replies(&self) {
+        let deadline = Instant::now() + REPLY_DRAIN_TIMEOUT;
+        if let Some(http) = &self._http {
+            http.cancellation.cancel();
+        }
+        loop {
+            #[cfg(unix)]
+            let writing = self.ctx.unwritten_shutdown_replies.load(Ordering::Acquire) > 0;
+            #[cfg(not(unix))]
+            let writing = false;
+            let serving = self
+                ._http
+                .as_ref()
+                .is_some_and(|http| !http.join.is_finished());
+            if !(writing || serving) || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Finishes pending replies, then removes the discovery file and socket. Used by the GUI
+    /// exit path, where managed state is not dropped before the process ends.
     pub fn remove_discovery(&self) {
+        self.drain_replies();
+        self.remove_discovery_files();
+    }
+
+    fn remove_discovery_files(&self) {
         let _ = std::fs::remove_file(&self.discovery_path);
         if !self.discovery.socket_path.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.discovery.socket_path);
@@ -2014,7 +2064,12 @@ async fn http_invoke(
             .into_response();
     }
     let context = Arc::clone(&state.ctx);
-    let body = match tokio::task::spawn_blocking(move || dispatch(&context, &method, &params)).await
+    let body = match tokio::task::spawn_blocking(move || {
+        let reply = dispatch(&context, &method, &params);
+        context.delay_shutdown_reply(&method);
+        reply
+    })
+    .await
     {
         Ok(Ok(result)) => json!({"result":result}),
         Ok(Err(error)) => json!({"error":error}),
@@ -2172,7 +2227,11 @@ impl Drop for AutomationServer {
                 let _ = thread.join();
             }
         }
-        self.remove_discovery();
+        self.drain_replies();
+        // Dropping the HTTP runtime waits for dispatches still running on it (an awaited
+        // export, say). Keep the discovery file until those are done.
+        drop(self._http.take());
+        self.remove_discovery_files();
     }
 }
 
@@ -2328,11 +2387,23 @@ fn handle_client(
             );
             continue;
         }
+        // The server may be torn down as soon as `dispatch` raises the flag.
+        let stopping = request.method == "shutdown";
+        if stopping {
+            ctx.unwritten_shutdown_replies
+                .fetch_add(1, Ordering::AcqRel);
+        }
         let response = match dispatch(&ctx, &request.method, &request.params) {
             Ok(result) => json!({ "id": request.id, "result": result }),
             Err(error) => json!({ "id": request.id, "error": error }),
         };
-        if !write_line(&writer, &response) {
+        ctx.delay_shutdown_reply(&request.method);
+        let written = write_line(&writer, &response);
+        if stopping {
+            ctx.unwritten_shutdown_replies
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        if !written {
             break;
         }
     }
@@ -2342,6 +2413,146 @@ fn handle_client(
 pub fn read_discovery(automation_dir: &Path) -> Result<AutomationDiscovery, std::io::Error> {
     let text = std::fs::read_to_string(automation_dir.join(DISCOVERY_FILE))?;
     serde_json::from_str(&text).map_err(std::io::Error::other)
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_reply_tests {
+    use super::*;
+    use crate::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
+    use std::io::Read;
+
+    /// Runs `attempt` against `count` fresh servers whose `shutdown` reply takes `delay_ms`.
+    fn with_delayed_servers(
+        count: usize,
+        delay_ms: u64,
+        mut attempt: impl FnMut(AutomationServer),
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("rpc.floatproj");
+        let config_dir = directory.path().join("config");
+        let booted = boot_runtime(
+            &BootOptions {
+                project_dir: project.clone(),
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: config_dir.clone(),
+                work_root: directory.path().join("work"),
+                audio: crate::AudioMode::Null,
+                plugin_catalog: None,
+            },
+            &NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = Arc::new(booted.runtime);
+        for _ in 0..count {
+            let server = AutomationServer::start(
+                runtime.clone(),
+                Default::default(),
+                AutomationConfig {
+                    dir: project.join(".floatdaw"),
+                    http_port: Some(0),
+                    project_dir: project.clone(),
+                    config_dir: config_dir.clone(),
+                    mirror_sink: None,
+                    editor_windows: None,
+                },
+            )
+            .unwrap();
+            server
+                .ctx
+                .shutdown_reply_delay_ms
+                .store(delay_ms, Ordering::Relaxed);
+            attempt(server);
+        }
+        runtime.shutdown().unwrap();
+    }
+
+    fn wait_for_request(server: &AutomationServer) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !server.shutdown_requested() {
+            assert!(Instant::now() < deadline, "shutdown was never handled");
+            std::thread::yield_now();
+        }
+    }
+
+    fn http_request(server: &AutomationServer, verb: &str, path: &str) -> std::net::TcpStream {
+        let url = server.discovery().http_url.clone().unwrap();
+        let mut stream = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "{verb} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\n\
+             content-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}",
+            server.discovery().token
+        )
+        .unwrap();
+        stream
+    }
+
+    #[test]
+    fn unix_shutdown_reply_is_written_before_the_server_is_gone() {
+        with_delayed_servers(20, 50, |server| {
+            let mut stream = UnixStream::connect(&server.discovery().socket_path).unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"id": 1, "token": server.discovery().token, "method": "shutdown"})
+            )
+            .unwrap();
+            wait_for_request(&server);
+            drop(server);
+            // The process may exit now, so the reply must already be in the socket.
+            stream.set_nonblocking(true).unwrap();
+            let mut reply = String::new();
+            let _ = BufReader::new(stream).read_line(&mut reply);
+            assert!(reply.contains("shutting_down"), "reply: {reply:?}");
+        });
+    }
+
+    #[test]
+    fn http_shutdown_reply_is_written_before_the_server_is_gone() {
+        with_delayed_servers(20, 50, |server| {
+            let mut stream = http_request(&server, "POST", "/invoke/shutdown");
+            wait_for_request(&server);
+            drop(server);
+            let mut reply = String::new();
+            let _ = stream.read_to_string(&mut reply);
+            assert!(reply.contains("shutting_down"), "reply: {reply:?}");
+        });
+    }
+
+    #[test]
+    fn discovery_outlives_an_http_dispatch_that_exceeds_the_drain_timeout() {
+        let delay = REPLY_DRAIN_TIMEOUT + Duration::from_secs(1);
+        with_delayed_servers(1, delay.as_millis() as u64, |server| {
+            let discovery = server.discovery_path.clone();
+            let _stream = http_request(&server, "POST", "/invoke/shutdown");
+            wait_for_request(&server);
+            let teardown = std::thread::spawn(move || drop(server));
+            std::thread::sleep(REPLY_DRAIN_TIMEOUT + Duration::from_millis(400));
+            assert!(
+                discovery.exists(),
+                "removed while the process still has work"
+            );
+            teardown.join().unwrap();
+            assert!(!discovery.exists());
+        });
+    }
+
+    #[test]
+    fn open_event_stream_delays_server_drop_only_briefly() {
+        let mut slowest = Duration::ZERO;
+        with_delayed_servers(1, 0, |server| {
+            let mut stream = http_request(&server, "GET", "/events");
+            assert!(stream.read(&mut [0; 64]).unwrap() > 0);
+            let started = Instant::now();
+            drop(server);
+            slowest = slowest.max(started.elapsed());
+        });
+        assert!(slowest < Duration::from_secs(3), "drop took {slowest:?}");
+    }
 }
 
 #[cfg(all(test, unix))]
