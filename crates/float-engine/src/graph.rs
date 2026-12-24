@@ -16511,6 +16511,17 @@ mod stop_release_queue_tests {
         assert!(processor.bypass_delay.is_none());
         assert!(graph.set_effect_enabled(&[(processor.instance_id, false)]));
         graph.set_timeline_idle(true);
+        let event = SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 0.75,
+        };
+        assert!(chain.push_parameter_event(event));
+        assert!(
+            chain
+                .editor_capture_token_before(std::time::Instant::now())
+                .is_none()
+        );
         let (_, mut receiver) = crate::event::event_queue(1);
         let mut output = [0.0; 256];
         graph.render_block(
@@ -16530,6 +16541,7 @@ mod stop_release_queue_tests {
         let capture = graph.capture_external_plugin_states();
         assert!(capture.failed_instances.is_empty());
         assert_eq!(capture.states[0].0, processor.instance_id);
+        assert_eq!(chain.published_parameter_events_for_test(), [event]);
         assert!(
             chain
                 .published_midi_events_for_test()
@@ -16537,6 +16549,26 @@ mod stop_release_queue_tests {
                 .iter()
                 .any(|event| event.data == [0xb0, 101, 0])
         );
+    }
+
+    #[test]
+    fn bypass_offline_only_processes_stages_with_a_dry_delay() {
+        for delayed in [false, true] {
+            let mut graph = external_midi_graph();
+            let track = &mut graph.tracks[0];
+            let processor = &mut track.processors[track.external_midi_processors[0]];
+            processor.set_bypassed(true);
+            if delayed {
+                processor.bypass_delay = Some(Arc::new(crate::bus_stage::RouteDelay::new(128)));
+            }
+            let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+                panic!("sandbox fixture");
+            };
+            let chain = Arc::clone(chain);
+            let before = chain.input_submission_sequence_for_test();
+            graph.render_offline_block(0, &mut [0.0; 256]);
+            assert_eq!(chain.input_submission_sequence_for_test() > before, delayed);
+        }
     }
 
     #[test]
