@@ -9926,7 +9926,12 @@ impl CompiledGraph {
                             }
                         }
                     }
-                    if control_only && (offline || !stage.chain.has_staged_input()) {
+                    if control_only
+                        && (offline
+                            || !stage.chain.needs_bypass_submission(
+                                track.native_automation_epoch.load(Ordering::Acquire),
+                            ))
+                    {
                         stage.abandon_quantum();
                         // A bypassed instance passes the plane through untouched. Its
                         // buses are silent, so routes tapping them must not replay the
@@ -16543,13 +16548,17 @@ mod stop_release_queue_tests {
     // Build the staged path without host discovery: the local gain tenant mirrors
     // audio, and its input ring records the same MIDI and parameter packets.
     fn local_bypass_graph() -> (CompiledGraph, Arc<SandboxGainChain>) {
-        let mut graph = builtin_midi_graph();
+        install_bypass_stage(builtin_midi_graph())
+    }
+
+    fn install_bypass_stage(mut graph: CompiledGraph) -> (CompiledGraph, Arc<SandboxGainChain>) {
         let chain = Arc::new(SandboxGainChain::local_fallback(0));
         let track = &mut graph.tracks[0];
         track.instrument_processors.clear();
         track.external_midi_processors = vec![0];
         track.live_reset_controls = Box::new([AtomicU8::new(0)]);
         track.processors[0].processor = CompiledProcessorKind::SandboxGain(Arc::clone(&chain));
+        track.processors[0].bypass_delay = None;
         track.processors[0].set_bypassed(true);
         track.processors[0]
             .latency_samples
@@ -16668,33 +16677,105 @@ mod stop_release_queue_tests {
     }
 
     #[test]
-    fn bypass_preserves_timeline_note_order_without_replaying_the_last_packet() {
-        let (mut graph, chain) = local_bypass_graph();
-        let track = &mut graph.tracks[0];
-        track.midi_notes = vec![super::midi_event_index_tests::note(133, 403, 60)];
-        track.midi_note_off_indices = vec![0];
-        let instance = track.processors[0].instance_id;
-        render_bypass_block(&graph, 0, true); // controller chase
-        let initial = chain.input_submission_sequence_for_test();
+    fn bypass_chases_only_still_active_notes_when_enabled() {
+        for chase in [false, true] {
+            let (mut graph, chain) = local_bypass_graph();
+            graph.set_note_chase_enabled(chase);
+            let track = &mut graph.tracks[0];
+            track.midi_notes = (0..17)
+                .map(|i| {
+                    super::midi_event_index_tests::note(
+                        133 + i * 128,
+                        if i == 16 { 2400 } else { 200 + i * 128 },
+                        60,
+                    )
+                })
+                .collect();
+            track.midi_note_off_indices = (0..17).collect();
+            let instance = track.processors[0].instance_id;
+            render_bypass_block(&graph, 0, true);
+            for b in 1..=17 {
+                render_bypass_block(&graph, b * 128, true);
+                assert!(
+                    !chain
+                        .published_midi_events_for_test()
+                        .1
+                        .iter()
+                        .any(|e| e.data[0] == 0x90)
+                );
+            }
+            assert!(graph.set_effect_enabled(&[(instance, true)]));
+            let first = render_bypass_block(&graph, 2304, true);
+            assert!(first.iter().all(|s| *s == 0.0));
+            let on = chain
+                .published_midi_events_for_test()
+                .1
+                .into_iter()
+                .filter(|e| e.data[0] == 0x90)
+                .collect::<Vec<_>>();
+            assert_eq!(on.len(), usize::from(chase));
+            render_bypass_block(&graph, 2432, true);
+            assert!(
+                !chain
+                    .published_midi_events_for_test()
+                    .1
+                    .iter()
+                    .any(|e| e.data[0] == 0x90)
+            );
+            assert!(!chain.has_input_gap());
+        }
+    }
+
+    #[test]
+    fn bypass_skips_live_attacks_but_releases_prior_notes() {
+        let (graph, chain) = local_bypass_graph();
+        let track = &graph.tracks[0];
+        let id = track.processors[0].instance_id;
+        assert!(graph.set_effect_enabled(&[(id, true)]));
+        graph.apply_live_note(track.id, 0, 60, 100, 0);
+        render_bypass_block(&graph, 0, true);
+        assert!(graph.set_effect_enabled(&[(id, false)]));
+        graph.apply_live_note(track.id, 0, 61, 100, 1);
+        graph.apply_live_note(track.id, 0, 60, 0, 2);
         render_bypass_block(&graph, 128, true);
-        assert_eq!(chain.input_submission_sequence_for_test(), initial + 1);
-        let on = chain.published_midi_events_for_test().1;
-        assert_eq!(on.len(), 1);
-        assert_eq!((on[0].sample_offset, on[0].data), (5, [0x90, 60, 100]));
-        render_bypass_block(&graph, 256, true);
-        assert_eq!(chain.input_submission_sequence_for_test(), initial + 1);
-        let dry = render_bypass_block(&graph, 384, true);
-        assert!(dry.iter().any(|s| *s != 0.0));
-        assert_eq!(chain.input_submission_sequence_for_test(), initial + 2);
-        let off = chain.published_midi_events_for_test().1;
-        assert_eq!(off.len(), 1);
-        assert_eq!((off[0].sample_offset, off[0].data), (19, [0x80, 60, 0]));
-        assert!(graph.set_effect_enabled(&[(instance, true)]));
-        let first = render_bypass_block(&graph, 512, true);
-        assert!(first.iter().all(|s| *s == 0.0), "bypassed audio leaked");
-        assert!(chain.published_midi_events_for_test().1.is_empty());
-        assert!(!chain.has_input_gap());
-        assert_eq!(chain.underrun_count(), 0);
+        let events = chain.published_midi_events_for_test().1;
+        assert!(!events.iter().any(|e| e.data[0] == 0x90));
+        assert!(events.iter().any(|e| e.data == [0x80, 60, 0]));
+    }
+
+    #[test]
+    fn bypass_suppresses_only_generated_lane_values() {
+        let (mut graph, chain) = local_bypass_graph();
+        graph.tracks[0].automation.push(CompiledAutomation {
+            processor: 0,
+            parameter: "gain".into(),
+            values: CompiledAutomationValues::new(vec![
+                CompiledAutomationPoint {
+                    sample: 0,
+                    value: 0.25,
+                    curve: CurveShape::Hold,
+                },
+                CompiledAutomationPoint {
+                    sample: 512,
+                    value: 0.75,
+                    curve: CurveShape::Hold,
+                },
+            ]),
+            native_event_stride: 128,
+        });
+        let lane = &graph.tracks[0].automation[0].values;
+        for b in 0..4 {
+            render_bypass_block(&graph, b * 128, true);
+        }
+        assert_eq!(chain.input_submission_sequence_for_test(), 1);
+        assert!(chain.published_parameter_events_for_test().is_empty());
+        lane.apply_write(AutomationWrite::Touch, 0.5);
+        render_bypass_block(&graph, 512, true);
+        assert_eq!(chain.published_parameter_events_for_test()[0].value, 0.5);
+        lane.apply_write(AutomationWrite::TouchEnd, 0.0);
+        assert!(graph.set_effect_enabled(&[(graph.tracks[0].processors[0].instance_id, true)]));
+        render_bypass_block(&graph, 640, true);
+        assert_eq!(chain.published_parameter_events_for_test()[0].value, 0.75);
     }
 
     #[test]
@@ -16713,6 +16794,149 @@ mod stop_release_queue_tests {
         }
         let out = render_bypass_samples::<128>(&graph, 256, true);
         assert!(out.iter().any(|s| *s != 0.0));
+    }
+
+    #[test]
+    fn bypass_stale_audio_when_no_control_was_sent() {
+        let (mut graph, _) = local_bypass_graph();
+        let track = &mut graph.tracks[0];
+        track.midi_notes = vec![super::midi_event_index_tests::note(0, 1_000_000, 60)];
+        track.midi_note_off_indices = vec![0];
+        let instance = track.processors[0].instance_id;
+        assert!(graph.set_effect_enabled(&[(instance, true)]));
+        for b in 0..4 {
+            render_bypass_block(&graph, b * 128, true);
+        }
+        graph.tracks[0].midi_notes[0]
+            .muted
+            .store(true, Ordering::Release);
+        assert!(graph.set_effect_enabled(&[(instance, false)]));
+        for b in 4..40 {
+            render_bypass_block(&graph, b * 128, true);
+        }
+        assert!(graph.set_effect_enabled(&[(instance, true)]));
+        assert!(
+            render_bypass_block(&graph, 5120, true)
+                .iter()
+                .all(|s| *s == 0.0)
+        );
+    }
+
+    // A port route taps the aligned bus: it must stay silent while bypassed.
+    #[test]
+    fn bypass_aligned_is_silent_on_control_blocks() {
+        let (mut graph, chain) = local_bypass_graph();
+        let track = &mut graph.tracks[0];
+        track.midi_notes = vec![super::midi_event_index_tests::note(0, 1_000_000, 60)];
+        track.midi_note_off_indices = vec![0];
+        let instance = track.processors[0].instance_id;
+        assert!(graph.set_effect_enabled(&[(instance, true)]));
+        for b in 0..4 {
+            render_bypass_block(&graph, b * 128, true);
+        }
+        assert!(graph.set_effect_enabled(&[(instance, false)]));
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 1.0
+        }));
+        render_bypass_block(&graph, 512, true);
+        let stage = graph.tracks[0]
+            .staged
+            .as_ref()
+            .unwrap()
+            .segments
+            .iter()
+            .find_map(|s| {
+                if let StageSegment::Foreign(f) = s {
+                    Some(f)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let peak = (0..128).fold(0.0_f32, |a, f| {
+            a.max(crate::bus_stage::load(stage.aligned[0].left(), f).abs())
+        });
+
+        assert_eq!(peak, 0.0);
+    }
+    fn music_bypass_graph() -> (CompiledGraph, Arc<SandboxGainChain>) {
+        let graph = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .compile(
+                &{
+                    let seed = builtin_midi_project();
+                    let master = TrackId::from_uuid(uuid::Uuid::from_u128(0x5_799));
+                    Project::new(
+                        seed.meta().clone(),
+                        vec![
+                            seed.tracks()[0].clone(),
+                            Track::new(master, TrackKind::Master, "Master"),
+                        ],
+                        MixerState::new(Some(master)),
+                        Vec::new(),
+                    )
+                    .unwrap()
+                },
+                &PlaybackMedia::new(),
+                1,
+            )
+            .unwrap();
+        install_bypass_stage(graph)
+    }
+
+    #[test]
+    fn bypass_music_loop_quantum() {
+        let (graph, chain) = music_bypass_graph();
+        let (_, mut receiver) = crate::event::event_queue(1);
+        let ctx = TransportRenderContext {
+            playing: true,
+            recording: false,
+            loop_enabled: true,
+            loop_start: 0,
+            loop_end: 1088,
+            timeline_epoch: 0,
+            transport_epoch: 0,
+        };
+        let mut pos = 0_u64;
+        for cb in 0..9 {
+            let mut out = [0.0_f32; 256];
+            let before = chain.input_submission_sequence_for_test();
+            let mut off = 0_usize;
+            while off < 128 {
+                if pos >= 1088 {
+                    pos = 0;
+                }
+                let n = (128 - off).min((1088 - pos) as usize);
+                graph.render_chunk(
+                    pos,
+                    &mut out[off * 2..(off + n) * 2],
+                    Some(&mut receiver),
+                    off,
+                    ctx,
+                    None,
+                    CallbackQuantum {
+                        offset: off,
+                        frames: 128,
+                    },
+                );
+                pos += n as u64;
+                off += n;
+            }
+            let sent = chain.input_submission_sequence_for_test() - before;
+            assert!(sent <= 1);
+            if cb == 8 {
+                assert_eq!(sent, 1);
+                let (frames, midi) = chain.published_midi_events_for_test();
+                assert_eq!(frames, 128);
+                assert!(
+                    midi.iter()
+                        .any(|e| e.sample_offset == 64 && e.data[0] == 0xb0)
+                );
+            }
+        }
+        assert!(!chain.has_input_gap());
     }
 
     #[test]
