@@ -3246,6 +3246,19 @@ impl SandboxGainChain {
             .atomic_u64(DOORBELL_BASE + 32)
             .load(Ordering::Acquire)
     }
+    /// Model native fixed-quantum admission in an in-process graph test.
+    #[cfg(feature = "test-control-reset")]
+    pub fn fixed_quantum_for_test(&mut self) {
+        self.subspan_qualification = SubspanQualification::default();
+    }
+
+    /// Hold a local fixture before the broker admits recovery submissions.
+    #[cfg(feature = "test-control-reset")]
+    pub fn block_recovery_for_test(&self) {
+        self.recovery_phase
+            .store(RECOVERY_REQUESTED, Ordering::Release);
+    }
+
     /// Recreate the VST3 interval after acknowledgement but before worker resume.
     /// The fixture must be idle and its test must own the only callback driver.
     #[cfg(feature = "test-control-reset")]
@@ -6135,13 +6148,25 @@ impl SandboxGainChain {
         })
     }
 
-    /// Whether the next input slot is being staged for publication. The RT
-    /// producer checks this after queuing events, not as proof of DSP receipt.
-    pub fn needs_bypass_submission(&self, _epoch: u64) -> bool {
-        let next = self.input_sequence.load(Ordering::Acquire).wrapping_add(1);
+    /// A sparse RT producer must announce a changed transport epoch even in
+    /// silence. The child retires that packet during reset. Wait for acceptance
+    /// before sending its replacement; never pump packets while reset stalls.
+    pub fn needs_bypass_submission(&self, epoch: u64) -> bool {
+        let sequence = self.input_sequence.load(Ordering::Acquire);
+        let next = sequence.wrapping_add(1) as usize % SANDBOX_RING_BLOCKS;
+        if self.transport.input_owner_load(next) == protocol_v2::SlotOwner::Writing as u32 {
+            return true;
+        }
+        if sequence == 0 || !self.cross_process || self.health() != PluginHealth::Available {
+            return false;
+        }
+        if !self.automation_epoch_is_ready(epoch) {
+            return self.input_epoch(sequence) != epoch;
+        }
         self.transport
-            .input_owner_load(next as usize % SANDBOX_RING_BLOCKS)
-            == protocol_v2::SlotOwner::Writing as u32
+            .retired_input_sequence()
+            .load(Ordering::Acquire)
+            == sequence
     }
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
@@ -22197,6 +22222,10 @@ mod bypass_epoch_tests {
             .transport
             .write_input(seq, 64, &chain.input_block, true, None);
         if chain.transport.observe_timeline_epoch(epoch) {
+            // While the worker is stalled, the producer must not flood the ring.
+            for _ in 0..32 {
+                assert!(!chain.needs_bypass_submission(epoch));
+            }
             assert!(chain.transport.begin_output_block(seq));
             reset_audio_timeline_epoch(&chain.transport, events, seq, epoch, || Ok(())).unwrap();
             "dropped"
@@ -22215,6 +22244,28 @@ mod bypass_epoch_tests {
             sample_offset: 0,
             data: [0x80, 60, 0]
         }));
+    }
+
+    #[test]
+    fn bypass_drains_deferred_clap_after_reset() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.clap_child = true;
+        chain.cross_process = true;
+        let mut events = InputEventCollector::new();
+        assert_eq!(send(&chain, &mut events, 0), "processed");
+        chain
+            .clap_pending
+            .push((AtomicU64::new(0), AtomicU64::new(0.5f64.to_bits())));
+        assert!(!chain.automation_epoch_is_ready(1));
+        assert!(chain.needs_bypass_submission(1));
+        assert_eq!(send(&chain, &mut events, 1), "dropped");
+        assert!(chain.automation_epoch_is_ready(1));
+        chain.drain_clap_parameters();
+        assert_eq!(chain.clap_pending[0].0.load(Ordering::Acquire), u64::MAX);
+        assert!(chain.needs_bypass_submission(1));
+        assert_eq!(send(&chain, &mut events, 1), "processed");
+        assert!(settled(&chain));
+        chain.cross_process = false;
     }
 
     #[test]
