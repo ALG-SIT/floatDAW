@@ -861,3 +861,34 @@ fn m1_bus_fader_pdc_send_history_survives_unrelated_route_removal() {
     assert_eq!(copied_history.len(), old_history.len());
     assert_eq!(copied_history, old_history);
 }
+
+/// A seek must drop the old position everywhere it waits: the compensation lines
+/// of `U` and `W`, and the limiter's own lookahead on `A`.
+#[test]
+fn seek_drops_old_audio_from_compensation_and_lookahead() {
+    const SPLIT: usize = 2048;
+    // The new position is silent, so any output after the seek is stale.
+    let samples: Arc<[f32]> = (0..FRAMES * 2)
+        .map(|i| if i / 2 < SPLIT { 0.25 } else { 0.0 })
+        .collect();
+    let media = PlaybackMedia::from([A_MEDIA, U_MEDIA].map(|id| {
+        (
+            MediaId::from_uuid(uid(id)),
+            MediaBuffer::new(samples.clone(), 2, 48_000).unwrap(),
+        )
+    }));
+    let graph = GraphCompiler::new()
+        .with_semantic_bus_fader_profile()
+        .compile(&project(Variant::default()), &media, 1)
+        .unwrap();
+    let mut runtime = crate::PlaybackRuntime::new(graph, 16);
+    assert!(runtime.transport().play());
+    let mut rt = runtime.take_rt_processor().unwrap();
+    let before = render(&mut rt, PREFIX);
+    assert!(before[PREFIX * 2 - 1] > 0.1);
+    assert!(runtime.transport().seek(SPLIT as u64 + 512));
+    let after = render(&mut rt, LATENCY * 2);
+    let stale = after.iter().filter(|x| x.abs() > 1.0e-6).count();
+    let peak = after.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+    assert_eq!(stale, 0, "stale samples, peak {peak}");
+}

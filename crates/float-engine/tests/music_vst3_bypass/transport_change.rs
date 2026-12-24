@@ -307,6 +307,40 @@ fn stop_after_retained_stream_edit_is_silent() {
     }
 }
 
+/// A plain seek adopts no graph, so the playing graph itself must drop the audio
+/// it still holds: the plug-in track's FIFO and the other track's compensation.
+#[test]
+fn seek_without_edit_drops_audio_of_the_old_position() {
+    for (name, frames, bypassed) in [
+        ("whole block", FRAMES, false),
+        ("short callback", FRAMES / 2, false),
+        ("bypassed", FRAMES, true),
+    ] {
+        let (mut service, mut rt) = playing();
+        if bypassed {
+            apply(
+                &mut service,
+                vec![Command::SetEffectEnabled(SetEffectEnabled {
+                    instance: id(),
+                    enabled: false,
+                })],
+            );
+            for _ in 0..16 {
+                callback(&mut rt);
+            }
+        }
+        callback_frames(&mut rt, frames);
+        assert!(service.transport().seek(TARGET));
+        let block = callback(&mut rt);
+        for (side, track) in ["dry", "wet"].into_iter().enumerate() {
+            let old = block.chunks_exact(2).filter(|f| f[side] > 1e-6).count();
+            assert_eq!(old, 0, "{name}: {track} plays the old position");
+        }
+        // Both tracks then continue at the compensated new position.
+        assert_adopted(name, &service, &mut rt, 1);
+    }
+}
+
 fn seek_after_edit(name: &str, edit: impl FnOnce(&mut EngineService)) {
     let (mut service, mut rt) = playing();
     edit(&mut service);

@@ -2208,6 +2208,15 @@ impl RtProcessor {
             .active_graph
             .as_ref()
             .expect("active graph was just installed");
+        // Compared with the last rendered callback, not `seek_changed`: a callback
+        // that returned silence for an activation has already consumed that flag.
+        if playing
+            && self
+                .last_rendered_transport_snapshot
+                .is_some_and(|last| last.seek_epoch != seek_epoch)
+        {
+            active.forget_audio_before_seek();
+        }
         // A dynamic latency change can outgrow preallocated compensation after
         // the graph is already active. Keep the callback deterministic and silent
         // until a coherent plan succeeds; the graph retains the structured cause.
