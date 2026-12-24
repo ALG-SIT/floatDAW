@@ -4361,7 +4361,7 @@ impl SandboxGainChain {
         self.queue_offline_controllers(&[64, 123])
     }
 
-    /// Queues All Sound Off for the last discarded block of offline warmup.
+    /// Queues All Sound Off before the final silent drain of offline warmup.
     /// Keep this separate from both the initial release and project MIDI.
     pub fn queue_offline_all_sound_off(&self) -> Result<(), SandboxError> {
         self.queue_offline_controllers(&[120])

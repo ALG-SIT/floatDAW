@@ -2307,6 +2307,9 @@ fn prepare_offline_processors(
             (inputs, outputs)
         })
         .collect::<Vec<_>>();
+    // After CC120, allow 100 ms of audio for short fades (Vital AU with
+    // delay/reverb). Submit whole blocks offline, without a wall-clock sleep.
+    let post_cut_blocks = (sample_rate as usize).div_ceil(10 * frames);
     let mut abandoned = vec![false; pending.len()];
     let started = Instant::now();
     let mut next_block = started;
@@ -2346,7 +2349,7 @@ fn prepare_offline_processors(
             if cancelled.load(Ordering::Acquire) {
                 return Err(EngineServiceError::ExportCancelled);
             }
-            // Only MIDI receivers need the final discarded block. Send CC120
+            // Only MIDI receivers need the final discarded blocks. Send CC120
             // after the release has had the full warmup to decay, before rebase.
             if *abandoned || (settled && !chain.accepts_midi()) {
                 continue;
@@ -2364,16 +2367,22 @@ fn prepare_offline_processors(
             }
             // Only silent buses; no project MIDI/automation, note chasing or
             // timeline advance. Child main threads keep pumping independently.
-            if (settled && chain.queue_offline_all_sound_off().is_err())
-                || chain
-                    .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
-                    .is_err()
-            {
-                if discarded {
-                    *abandoned = true;
-                    continue;
+            let extra = if settled { post_cut_blocks } else { 0 };
+            for block in 0..=extra {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(EngineServiceError::ExportCancelled);
                 }
-                return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
+                if (settled && block == 0 && chain.queue_offline_all_sound_off().is_err())
+                    || chain
+                        .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
+                        .is_err()
+                {
+                    if discarded {
+                        *abandoned = true;
+                        break;
+                    }
+                    return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
+                }
             }
         }
         if settled {
@@ -10525,27 +10534,28 @@ mod offline_graph_cache_tests {
     }
 
     #[test]
-    fn offline_warmup_releases_first_and_cuts_only_in_the_last_discarded_block() {
+    fn offline_warmup_releases_first_and_cuts_once_before_silent_drain() {
         use float_plugin_sandbox::SandboxMidiEvent;
 
         let (graph, chain) = local_offline_instrument(true);
-        // At 8 kHz each 128-frame block spans 16 ms. Keep the whole pass
+        // Use a simulated 4 kHz clock (32 ms per block) to keep the pass
         // in the input ring without assuming an exact number of warmup blocks.
         reset_and_prepare_offline_processors(
             &graph,
             &mut Vec::new(),
-            8_000,
-            Duration::from_millis(32),
+            4_000,
+            Duration::from_millis(64),
             &AtomicBool::new(false),
             None,
         )
         .unwrap();
         let last = chain.input_submission_sequence_for_test();
-        assert!(last >= 2);
+        // 100 ms rounded up to four silent packets after the cut.
+        assert!(last >= 6);
         for sequence in 1..=last {
             let controllers: &[u8] = if sequence == 1 {
                 &[64, 123]
-            } else if sequence == last {
+            } else if sequence == last - 4 {
                 &[120]
             } else {
                 &[]
