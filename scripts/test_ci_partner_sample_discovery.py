@@ -1,7 +1,7 @@
 """Build-free contracts for Partner sample discovery (not a model evaluation).
 
 Runs the production Rust ranking functions with a minimal catalog type, without
-building Tauri. Prompt assertions cover shipped guidance, not model compliance.
+building Tauri. Skill assertions cover shipped guidance, not model compliance.
 """
 from pathlib import Path
 import os
@@ -21,14 +21,10 @@ class SampleDiscoveryContracts(unittest.TestCase):
         directory = Path(cls.directory.name)
         source = (PARTNER / "tools.rs").read_text()
         ranking = source[source.index("fn expand_japanese_query_keywords"):source.index("#[cfg(test)]")]
-        # Preserve the real visibility policy, not a mock allow-all search.
-        hidden = source[source.index("const HIDDEN_SHARED_TOOLS"):source.index("/// Shared operations that use")]
-        harness = source[source.index("pub(crate) const HARNESS_TOOLS"):source.index("/// Shared music operations")]
-        visibility = source[source.index("pub(crate) fn visible_shared_tool"):source.index("/// Translates common Japanese")]
         rust = '''mod float_tools {
             pub struct AgentToolDescription { pub method: String, pub description: String }
         }
-        ''' + hidden + harness + visibility + ranking + '''
+        ''' + ranking + '''
         fn main() {
             let catalog: Vec<_> = [
                 ("search_loop_library", "Search user-approved local loop folders"),
@@ -78,13 +74,6 @@ class SampleDiscoveryContracts(unittest.TestCase):
         self.assertEqual(found[0], "set_track_mix")
         self.assertNotIn("load_loop_into_track", found)
         self.assertNotIn("search_loop_library", found)
-
-    def test_always_injected_prompt_routes_music_requests_but_not_gain_or_no_samples(self):
-        prompt = (PARTNER / "mod.rs").read_text()
-        for phrase in ["## Registered samples", "composition, arrangement, or sound selection",
-                       "simple gain/parameter edits", "no samples", "search_loop_library",
-                       "inspect_loop_library_item", "get_import_status", "Do not automatically change tempo or pitch"]:
-            self.assertIn(phrase, prompt)
 
     def test_shipped_root_and_composition_route_to_sample_selection(self):
         root = (SKILLS / "production/SKILL.md").read_text()

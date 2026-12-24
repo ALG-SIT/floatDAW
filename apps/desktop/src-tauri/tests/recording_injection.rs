@@ -267,7 +267,12 @@ fn recorded_audio_split_and_recording_undo_redo() {
         .arm_recording(Some(track), Some(format!("file:{}", input.display())), 0)
         .unwrap();
     facade.start_recording().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    // The split below needs more than 2,400 recorded frames, however busy the machine is.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while facade.query_state().unwrap().recording.preview_frames < 4_800 {
+        assert!(std::time::Instant::now() < deadline, "no input progress");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     facade.stop_recording().unwrap();
     let clip_ids = || {
         let state = facade.query_state().unwrap();
