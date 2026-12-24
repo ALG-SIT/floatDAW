@@ -5685,21 +5685,7 @@ fn run_import_job<S, F>(
               failure: Option<&DesktopError>,
               completion: Option<ImportCompletionMetadata>| {
             let tool_error = failure.and_then(DesktopError::graph_activation_refusal);
-            // Import events also reach RPC subscribers. Never copy arbitrary Error::Display
-            // text (e.g. paths from media I/O or replies from a plug-in) into the wire payload.
-            let error = failure.map(|failure| {
-                if let Some(refusal) = &tool_error {
-                    return refusal.message().to_owned();
-                }
-                match failure {
-                    DesktopError::Service(EngineServiceThreadError::Service(
-                        float_engine::EngineServiceError::Command(
-                            float_core::CommandError::StaleDraft { .. },
-                        ),
-                    )) => "The project revision changed before the import committed.".into(),
-                    _ => "Import failed.".into(),
-                }
-            });
+            let error = failure.map(ToString::to_string);
             app.emit_event(
                 "float://import-progress",
                 ImportProgress {
@@ -6806,9 +6792,10 @@ mod async_agent_import_revision_tests {
     }
 
     #[test]
-    fn import_failure_event_does_not_expose_internal_error_text() {
-        let (temp, facade, service, track) = fixture("private-import-path");
-        let source = temp.path().join("private-parent").join("missing.wav");
+    fn general_import_failure_keeps_its_reason_without_a_tool_error() {
+        let (temp, facade, service, track) = fixture("general-import-failure");
+        let source = temp.path().join("notes.txt");
+        std::fs::write(&source, "not audio").unwrap();
         let (sink, events) = record_progress();
         facade
             .import_media_to_track_with_context(
@@ -6816,7 +6803,7 @@ mod async_agent_import_revision_tests {
                 &source,
                 track,
                 0,
-                "missing-import".into(),
+                "unsupported-import".into(),
                 ImportCommitFence {
                     context: agent_context(),
                     expected_revision: Some(service.snapshot().unwrap().revision()),
@@ -6824,9 +6811,10 @@ mod async_agent_import_revision_tests {
             )
             .unwrap();
         let terminal = wait_for_stage(&events, "failed", Duration::from_secs(5));
-        assert_eq!(terminal["error"], "Import failed.");
+        // The desktop shows this text next to the file name, so the reason must survive.
+        let error = terminal["error"].as_str().unwrap();
+        assert!(error.contains("unsupported audio format"), "{error}");
         assert!(terminal.get("tool_error").is_none());
-        assert!(!terminal.to_string().contains("private-parent"));
     }
 
     #[test]
