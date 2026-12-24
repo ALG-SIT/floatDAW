@@ -16535,8 +16535,16 @@ mod stop_release_queue_tests {
     }
 
     fn render_bypass_block(graph: &CompiledGraph, start: u64, playing: bool) -> [f32; 256] {
+        render_bypass_samples(graph, start, playing)
+    }
+
+    fn render_bypass_samples<const N: usize>(
+        graph: &CompiledGraph,
+        start: u64,
+        playing: bool,
+    ) -> [f32; N] {
         let (_, mut receiver) = crate::event::event_queue(1);
-        let mut output = [0.0; 256];
+        let mut output = [0.0; N];
         graph.render_block(
             start,
             &mut output,
@@ -16658,6 +16666,24 @@ mod stop_release_queue_tests {
         assert!(chain.published_midi_events_for_test().1.is_empty());
         assert!(!chain.has_input_gap());
         assert_eq!(chain.underrun_count(), 0);
+    }
+
+    #[test]
+    fn bypass_restores_the_full_delay_across_short_callbacks() {
+        let (mut graph, _) = local_bypass_graph();
+        let track = &mut graph.tracks[0];
+        track.midi_notes = vec![super::midi_event_index_tests::note(133, 403, 60)];
+        track.midi_note_off_indices = vec![0];
+        let instance = track.processors[0].instance_id;
+        render_bypass_block(&graph, 0, true);
+        assert!(graph.set_effect_enabled(&[(instance, true)]));
+        // Two 64-frame callbacks must still cover the full 128-frame delay.
+        for start in [128, 192] {
+            let out = render_bypass_samples::<128>(&graph, start, true);
+            assert!(out.iter().all(|s| *s == 0.0), "early output at {start}");
+        }
+        let out = render_bypass_samples::<128>(&graph, 256, true);
+        assert!(out.iter().any(|s| *s != 0.0));
     }
 
     #[test]
