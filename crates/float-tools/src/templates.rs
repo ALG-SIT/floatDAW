@@ -416,23 +416,32 @@ mod tests {
             let (service, rt, _) = crate::open_project_service(&destination, "test").unwrap();
             let rate = f64::from(project.meta().sample_rate());
             let tempo = project.meta().tempo_map();
-            for marker in project.markers() {
-                let float_core::ClipPlacement::Musical { start } = marker.position else {
-                    continue;
-                };
-                let start = tempo.beat_to_sample(start).get() as u64 + (rate * 0.5) as u64;
-                let render = service
-                    .render_current(start, start + rate as u64 * 2)
-                    .unwrap();
-                assert!(render.warnings.is_empty(), "{id}: {:?}", render.warnings);
-                assert!(render.samples.iter().all(|v| v.is_finite()));
-                let peak = render.samples.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
-                let rms = (render
-                    .samples
-                    .iter()
-                    .map(|v| f64::from(*v).powi(2))
-                    .sum::<f64>()
-                    / render.samples.len() as f64)
+            let sections: Vec<_> = project
+                .markers()
+                .iter()
+                .filter_map(|marker| {
+                    let float_core::ClipPlacement::Musical { start } = marker.position else {
+                        return None;
+                    };
+                    let start = tempo.beat_to_sample(start).get() as u64 + (rate * 0.5) as u64;
+                    Some((marker, start, start + rate as u64 * 2))
+                })
+                .collect();
+            // Offline renders always run from the song origin, so one render per
+            // section would repeat every earlier section. Render the song once
+            // and check each section's own two seconds.
+            let first = sections.iter().map(|section| section.1).min().unwrap();
+            let last = sections.iter().map(|section| section.2).max().unwrap();
+            let render = service.render_current(first, last).unwrap();
+            assert!(render.warnings.is_empty(), "{id}: {:?}", render.warnings);
+            assert_eq!(render.samples.len() as u64, (last - first) * 2, "{id}");
+            for (marker, start, end) in sections {
+                let samples =
+                    &render.samples[((start - first) * 2) as usize..((end - first) * 2) as usize];
+                assert!(samples.iter().all(|v| v.is_finite()));
+                let peak = samples.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
+                let rms = (samples.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
+                    / samples.len() as f64)
                     .sqrt();
                 assert!(peak <= 1.0, "{id} at {} clips at {peak}", marker.name);
                 assert!(rms > 1.0e-4, "{id} at {} is silent", marker.name);
