@@ -44,7 +44,12 @@ CLIは同じフォルダのruntimeを探す。CLIを別の場所へコピーし�
 "$CTL" --project P get_command_schema '{"kind":"add_clip"}'
 ```
 
-`launch`で起動した本体は、呼び出し元とは別のプロセスグループ（macOS・Linux）で動き、コマンドが終わっても残る。使い終えたら`shutdown`で終了する。起動の完了前に`launch`を中断した場合も、本体が残ることがある。`--wait`を付けると本体は呼び出し元と同じグループに残り、Ctrl-Cで一緒に終了する。
+`launch`で起動した本体は、呼び出し元とは別のプロセスグループ（macOS・Linux）やジョブの外（Windows、ジョブが離脱を許す場合）で動き、コマンドが終わっても残る。使い終えたら`shutdown`で終了する。起動の完了前に`launch`を中断した場合も、本体が残ることがある。`--wait`を付けると本体は呼び出し元と同じグループに残り、Ctrl-Cで一緒に終了する。
+
+エージェントのサンドボックスから使うときは、次の条件に注意する。
+
+- ソケットを作れないサンドボックスでは、`launch`が`Operation not permitted`で止まる。Codex CLIの`workspace-write`（macOS）は、設定の`[sandbox_workspace_write]`で`network_access = true`にすると起動でき、Codexの終了後も本体が残る。
+- Windowsで、離脱を許さないジョブの終了と一緒に子を止める環境では、本体も終了する。その環境の外で`launch`し、`--project P`を付けた操作だけを中から行う。
 
 `describe`は操作名、引数、利用可能なCommand、schema versionを返す。`get_command_schema`はMIDIを含むCommandのJSON schemaを返す。既存のUUIDとrevisionは`state`から取得し、新しいトラック、クリップ、音源instanceには新しいUUIDを使う。
 
