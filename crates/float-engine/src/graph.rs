@@ -9899,8 +9899,11 @@ impl CompiledGraph {
                     }
                     let processor = &track.processors[stage.processor];
                     let processor_failure = GraphRenderFailure::Processor(processor.instance_id);
+                    // Even idle RT blocks stage MIDI (pitch-bend range) and parameters.
+                    // Without a submission the input slot stays Writing and blocks capture.
+                    // Offline graphs need wet processing only for the delayed dry path.
                     let continuous_bypass =
-                        processor.is_bypassed() && processor.bypass_delay.is_some();
+                        processor.is_bypassed() && (!offline || processor.bypass_delay.is_some());
                     // Continue wet CPU, state, context and events even while muted.
                     // Input buses already hold the original plane, so the plane can
                     // retain delayed dry without another scratch allocation.
