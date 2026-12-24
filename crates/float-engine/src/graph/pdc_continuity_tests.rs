@@ -862,12 +862,11 @@ fn m1_bus_fader_pdc_send_history_survives_unrelated_route_removal() {
     assert_eq!(copied_history, old_history);
 }
 
-/// A seek must drop the old position everywhere it waits: the compensation lines
-/// of `U` and `W`, and the limiter's own lookahead on `A`.
-#[test]
-fn seek_drops_old_audio_from_compensation_and_lookahead() {
-    const SPLIT: usize = 2048;
-    // The new position is silent, so any output after the seek is stale.
+/// The media is silent from here on, so any output after a seek past it is stale.
+const SPLIT: usize = 2048;
+
+/// Plays `PREFIX` audible frames of `project` with that media.
+fn playing_before_split() -> (crate::PlaybackRuntime, crate::RtProcessor) {
     let samples: Arc<[f32]> = (0..FRAMES * 2)
         .map(|i| if i / 2 < SPLIT { 0.25 } else { 0.0 })
         .collect();
@@ -886,9 +885,57 @@ fn seek_drops_old_audio_from_compensation_and_lookahead() {
     let mut rt = runtime.take_rt_processor().unwrap();
     let before = render(&mut rt, PREFIX);
     assert!(before[PREFIX * 2 - 1] > 0.1);
-    assert!(runtime.transport().seek(SPLIT as u64 + 512));
-    let after = render(&mut rt, LATENCY * 2);
+    (runtime, rt)
+}
+
+fn assert_no_stale_audio(name: &str, rt: &mut crate::RtProcessor) {
+    let after = render(rt, LATENCY * 2);
     let stale = after.iter().filter(|x| x.abs() > 1.0e-6).count();
     let peak = after.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
-    assert_eq!(stale, 0, "stale samples, peak {peak}");
+    assert_eq!(stale, 0, "{name}: stale samples, peak {peak}");
+}
+
+/// A seek must drop the old position everywhere it waits: the compensation lines
+/// of `U` and `W`, and the limiter's own lookahead on `A`.
+#[test]
+fn seek_drops_old_audio_from_compensation_and_lookahead() {
+    let (runtime, mut rt) = playing_before_split();
+    assert!(runtime.transport().seek(SPLIT as u64 + 512));
+    assert_no_stale_audio("seek", &mut rt);
+}
+
+/// A late worker owns the state across the seek and still writes old audio.
+/// Nothing may be cleared under it, and what it wrote must not be heard later.
+#[test]
+fn seek_waits_for_a_late_worker_before_dropping_old_audio() {
+    let (runtime, mut rt) = playing_before_split();
+    let graph = runtime.published_graph_for_test();
+    let lease = graph.try_state_lease().unwrap();
+    let history = graph.main_output_history_for_test(track_id(U));
+    assert!(runtime.transport().seek(SPLIT as u64 + 512));
+    let mut output = vec![1.0; 64];
+    rt.process(&mut output);
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    assert_eq!(graph.main_output_history_for_test(track_id(U)), history);
+    let late = graph.tracks.iter().find(|t| t.id == track_id(U)).unwrap();
+    for _ in 0..LATENCY {
+        late.main_output_delay.process(0.25, 0.25);
+    }
+    drop(lease);
+    assert_no_stale_audio("late worker", &mut rt);
+}
+
+/// Stopping drains only as many frames as the callbacks that ran while stopped.
+#[test]
+fn seek_while_stopped_drops_old_audio_on_play() {
+    for (before_seek, after_seek) in [(16, 0), (0, 16), (16, 16)] {
+        let (runtime, mut rt) = playing_before_split();
+        let transport = runtime.transport();
+        transport.stop();
+        render(&mut rt, before_seek);
+        assert!(transport.seek(SPLIT as u64 + 512));
+        render(&mut rt, after_seek);
+        assert!(transport.play());
+        assert_no_stale_audio(&format!("stopped {before_seek}+{after_seek}"), &mut rt);
+    }
 }

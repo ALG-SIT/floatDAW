@@ -337,7 +337,8 @@ fn seek_without_edit_drops_audio_of_the_old_position() {
             assert_eq!(old, 0, "{name}: {track} plays the old position");
         }
         // Both tracks then continue at the compensated new position.
-        assert_adopted(name, &service, &mut rt, 1);
+        let rendered = assert_adopted(name, &service, &mut rt, 1);
+        assert!(!plays_old_position(&rendered), "{name}");
     }
 }
 

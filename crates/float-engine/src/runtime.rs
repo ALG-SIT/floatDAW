@@ -752,6 +752,7 @@ impl PlaybackRuntime {
             transition: OutputTransition::default(),
             active_parameter_revision: 0,
             active_seek_epoch: 0,
+            cleared_seek_epoch: 0,
             last_loop_region: (false, 0, 0),
             last_callback_position: 0,
             active_stop_epoch: 0,
@@ -827,6 +828,7 @@ impl PlaybackRuntime {
                 transition: OutputTransition::default(),
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
+                cleared_seek_epoch: 0,
                 last_loop_region: (false, 0, 0),
                 last_callback_position: 0,
                 active_stop_epoch: 0,
@@ -1782,6 +1784,8 @@ pub struct RtProcessor {
     transition: OutputTransition,
     active_parameter_revision: u64,
     active_seek_epoch: u64,
+    /// Last seek whose old-position audio was dropped from the playing graph.
+    cleared_seek_epoch: u64,
     last_loop_region: (bool, u64, u64),
     last_callback_position: u64,
     active_stop_epoch: u64,
@@ -2208,21 +2212,20 @@ impl RtProcessor {
             .active_graph
             .as_ref()
             .expect("active graph was just installed");
-        // Compared with the last rendered callback, not `seek_changed`: a callback
-        // that returned silence for an activation has already consumed that flag.
-        if playing
-            && self
-                .last_rendered_transport_snapshot
-                .is_some_and(|last| last.seek_epoch != seek_epoch)
-        {
-            active.forget_audio_before_seek();
-        }
         // A dynamic latency change can outgrow preallocated compensation after
         // the graph is already active. Keep the callback deterministic and silent
         // until a coherent plan succeeds; the graph retains the structured cause.
         if active.last_pdc_failure().is_some() {
             output.fill(0.0);
             return;
+        }
+        // Audio of the old position stays owed until it is really dropped: a late
+        // worker may still write it, and a seek while stopped is heard on play.
+        let stale_audio = playing
+            && self.cleared_seek_epoch != seek_epoch
+            && !active.try_forget_audio_before_seek();
+        if playing && !stale_audio {
+            self.cleared_seek_epoch = seek_epoch;
         }
         active.set_note_chase_enabled(self.transport.note_chase_enabled());
         // Stopped is not silent. The timeline contributes nothing, but the graph
@@ -2335,6 +2338,9 @@ impl RtProcessor {
                     );
                 } else {
                     active.capture_master_output(chunk_output);
+                }
+                if stale_audio {
+                    chunk_output.fill(0.0);
                 }
 
                 if self.transport.metronome_enabled() {
