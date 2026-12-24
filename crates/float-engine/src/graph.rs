@@ -16501,6 +16501,45 @@ mod stop_release_queue_tests {
     }
 
     #[test]
+    fn bypass_without_dry_delay_settles_controls_before_capture() {
+        let graph = external_midi_graph();
+        let track = &graph.tracks[0];
+        let processor = &track.processors[track.external_midi_processors[0]];
+        let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+            panic!("sandbox fixture");
+        };
+        assert!(processor.bypass_delay.is_none());
+        assert!(graph.set_effect_enabled(&[(processor.instance_id, false)]));
+        graph.set_timeline_idle(true);
+        let (_, mut receiver) = crate::event::event_queue(1);
+        let mut output = [0.0; 256];
+        graph.render_block(
+            0,
+            &mut output,
+            &mut receiver,
+            TransportRenderContext {
+                playing: false,
+                recording: false,
+                loop_enabled: false,
+                loop_start: 0,
+                loop_end: 0,
+                timeline_epoch: 0,
+                transport_epoch: 0,
+            },
+        );
+        let capture = graph.capture_external_plugin_states();
+        assert!(capture.failed_instances.is_empty());
+        assert_eq!(capture.states[0].0, processor.instance_id);
+        assert!(
+            chain
+                .published_midi_events_for_test()
+                .1
+                .iter()
+                .any(|event| event.data == [0xb0, 101, 0])
+        );
+    }
+
+    #[test]
     fn inline_capture_rejects_an_unsettled_editor_boundary() {
         let graph = external_midi_graph();
         let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x5_700));
