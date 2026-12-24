@@ -158,6 +158,9 @@ for (const theme of ["light", "dark"] as const) {
         kind: "move_midi_events",
         payload: { clip: "notes", indices: [kind === "pitch_bend" ? 2 : 3], delta_ticks: beat / 2 },
       });
+      // The fixture records the move without applying it, so the chart holds the moved event for a few
+      // frames, then reverts it and clears the selection. Wait for that before the next lane is clicked.
+      await expect.poll(async () => (await eventNode.last().boundingBox())?.x ?? NaN).toBeCloseTo(targetNode.x, 1);
     }
     // Resize while zoomed and scrolled, then exercise both charts at the right edge.
     await page.setViewportSize({ width: width + 40, height: 664 });
