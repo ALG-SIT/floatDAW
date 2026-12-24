@@ -7984,6 +7984,20 @@ impl CompiledGraph {
                         source.last_midi_sample.load(Ordering::Acquire),
                         Ordering::Release,
                     );
+                    // The shared ledger carries an unconsumed chase through a
+                    // second adoption. Only a bypass transition changes it.
+                    for &index in &target.external_midi_processors {
+                        let previous = &source.processors[index];
+                        let next = &target.processors[index];
+                        if previous.is_bypassed() != next.is_bypassed()
+                            && (previous.control_only_bypass() || next.control_only_bypass())
+                            && let Some(ledger) = &next.timeline_midi_ledger
+                        {
+                            ledger
+                                .chase_on_resume
+                                .store(!next.is_bypassed(), Ordering::Release);
+                        }
+                    }
                 }
             }
         }
@@ -9875,7 +9889,20 @@ impl CompiledGraph {
                     }
                     let accumulate = accumulating && (open != 0 || !quantum_end);
                     let base = if accumulate { open } else { 0 };
+                    let processor = &track.processors[stage.processor];
+                    let bypassed = processor.is_bypassed();
+                    let control_only = bypassed && processor.bypass_delay.is_none();
                     for (position, bus) in stage.inputs.iter().enumerate() {
+                        // Never excite a bypassed effect's tail with dry or sidechain audio.
+                        if control_only {
+                            for frame in base..base + frames {
+                                store(bus.left(), frame, 0.0);
+                                if bus.channels() == 2 {
+                                    store(bus.right(), frame, 0.0);
+                                }
+                            }
+                            continue;
+                        }
                         for frame in 0..frames {
                             let (mut left, mut right) = if Some(position) == stage.main_input {
                                 (
@@ -9904,13 +9931,10 @@ impl CompiledGraph {
                             }
                         }
                     }
-                    let processor = &track.processors[stage.processor];
                     let processor_failure = GraphRenderFailure::Processor(processor.instance_id);
                     // Even idle RT blocks stage MIDI (pitch-bend range) and parameters.
                     // Without a submission the input slot stays Writing and blocks capture.
                     // Offline graphs need wet processing only for the delayed dry path.
-                    let bypassed = processor.is_bypassed();
-                    let control_only = bypassed && processor.bypass_delay.is_none();
                     // With a dry delay, keep processing the wet path even while muted.
                     // Input buses already hold the original plane, so the plane can
                     // retain delayed dry without another scratch allocation.
@@ -12405,29 +12429,12 @@ impl CompiledTrack {
                 {
                     continue;
                 }
-                for note in &self.midi_notes {
-                    if !note.active_at(source_sample) {
-                        continue;
-                    }
-                    // A key already held before bypass still has its original voice.
-                    if resumed
-                        && !chase_after_reset
-                        && p.timeline_midi_ledger
-                            .as_ref()
-                            .is_some_and(|ledger| ledger.holds(note))
-                    {
-                        continue;
-                    }
-                    if p.note_on_external(
-                        self.hosted_chain.as_deref(),
-                        note.key,
-                        note.velocity,
-                        note.channel,
-                        sample_offset,
-                    ) {
-                        self.record_timeline_note(processor, note.channel, note.key, true);
-                    }
-                }
+                self.chase_external_notes(
+                    processor,
+                    source_sample,
+                    sample_offset,
+                    resumed && !chase_after_reset,
+                );
             }
         }
         let events = self
@@ -12495,6 +12502,45 @@ impl CompiledTrack {
                         self.record_timeline_note(processor, note.channel, note.key, true);
                     }
                 }
+            }
+        }
+    }
+
+    // Keep the fixed per-key scratch off the per-sample dispatch stack.
+    #[inline(never)]
+    fn chase_external_notes(
+        &self,
+        processor: usize,
+        source_sample: i64,
+        sample_offset: u32,
+        resuming: bool,
+    ) {
+        let p = &self.processors[processor];
+        // Each held voice covers one active note, not all notes of its key.
+        // Snapshot before sending: accepted attacks increment this same ledger.
+        let mut held = [0u32; TIMELINE_MIDI_NOTE_STATES];
+        if resuming && let Some(ledger) = &p.timeline_midi_ledger {
+            for (remaining, count) in held.iter_mut().zip(ledger.note_counts.iter()) {
+                *remaining = count.load(Ordering::Relaxed);
+            }
+        }
+        for note in &self.midi_notes {
+            if !note.active_at(source_sample) {
+                continue;
+            }
+            let remaining = &mut held[usize::from(note.channel) * 128 + usize::from(note.key)];
+            if *remaining != 0 {
+                *remaining -= 1;
+                continue;
+            }
+            if p.note_on_external(
+                self.hosted_chain.as_deref(),
+                note.key,
+                note.velocity,
+                note.channel,
+                sample_offset,
+            ) {
+                self.record_timeline_note(processor, note.channel, note.key, true);
             }
         }
     }
