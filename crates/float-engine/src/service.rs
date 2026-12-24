@@ -5567,6 +5567,10 @@ impl EngineService {
         {
             return Err(EngineServiceError::PluginStateCaptureRequired);
         }
+        // Never extend a callback freeze already held for state capture.
+        if capture.is_none() {
+            self.runtime.await_reinstantiate_reset(&graph);
+        }
         // As for an edit, never publish what the callback could only wait for: the
         // refused caller keeps the old graph playing and may retry.
         let _activation_guard = self.runtime.prepare_graph_activation_within(

@@ -48,6 +48,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
+# Engine dev-dependency only: hold the reset fixture at the VST3 resume boundary.
+test-control-reset = []
 # Non-default integration-test admission instrumentation.
 test-activation-publisher = []
 # Non-default, Unix-only publish-to-child-start benchmark instrumentation.

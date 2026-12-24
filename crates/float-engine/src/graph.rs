@@ -6094,29 +6094,24 @@ impl CompiledGraph {
     /// Returns the submitted sandbox input sequence for deterministic quiescence tests.
     #[doc(hidden)]
     pub fn sandbox_submission_sequence_for_test(&self, instance: InstanceId) -> Option<u64> {
-        self.tracks
-            .iter()
-            .flat_map(|track| &track.processors)
-            .find(|processor| processor.instance_id == instance)
-            .and_then(|processor| match &processor.processor {
-                CompiledProcessorKind::SandboxGain(chain) => {
-                    Some(chain.input_submission_sequence_for_test())
-                }
-                _ => None,
-            })
+        self.sandbox_ref_for_test(instance)
+            .map(SandboxGainChain::input_submission_sequence_for_test)
     }
 
     /// Observes the real helper completion watermark without consuming its output.
     #[doc(hidden)]
     pub fn sandbox_submission_completed_for_test(&self, instance: InstanceId) -> Option<bool> {
+        self.sandbox_ref_for_test(instance)
+            .map(SandboxGainChain::input_submission_completed_for_test)
+    }
+
+    pub(crate) fn sandbox_ref_for_test(&self, instance: InstanceId) -> Option<&SandboxGainChain> {
         self.tracks
             .iter()
             .flat_map(|track| &track.processors)
             .find(|processor| processor.instance_id == instance)
             .and_then(|processor| match &processor.processor {
-                CompiledProcessorKind::SandboxGain(chain) => {
-                    Some(chain.input_submission_completed_for_test())
-                }
+                CompiledProcessorKind::SandboxGain(chain) => Some(chain.as_ref()),
                 _ => None,
             })
     }
@@ -7724,6 +7719,14 @@ impl CompiledGraph {
             };
             !candidate.shares_sandbox_chain(p.instance_id, chain)
                 || self.retains_sandbox_stream(candidate, chain)
+        })
+    }
+
+    pub(crate) fn shared_reset_pending(&self, candidate: &Self) -> bool {
+        self.tracks.iter().flat_map(|t| &t.processors).any(|p| {
+            matches!(&p.processor, CompiledProcessorKind::SandboxGain(chain)
+                if chain.control_thread_reset_pending()
+                    && candidate.shares_sandbox_chain(p.instance_id, chain))
         })
     }
 

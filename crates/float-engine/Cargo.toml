@@ -43,6 +43,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+float-plugin-sandbox = { path = "../float-plugin-sandbox", features = ["test-control-reset"] }
 float-au = { path = "../float-au" }
 assert_no_alloc = { version = "1.1.2", default-features = false, features = [
     "warn_debug",
