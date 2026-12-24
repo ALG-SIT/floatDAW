@@ -224,6 +224,17 @@ unsafe extern "C" fn activate(p: *const clap_plugin, _: f64, _: u32, _: u32) -> 
     let d = data(p);
     d.starts += 1;
 
+    if id(p) == c"test.gain" && d.starts > 1 && marker("hold-gain-restart") {
+        std::fs::write(
+            std::path::Path::new(LOG.unwrap()).join("gain-restarting"),
+            [],
+        )
+        .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while marker("hold-gain-restart") && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     if id(p) == c"test.busy" && d.starts > 1 {
         if d.pending == 19 {
             loop {

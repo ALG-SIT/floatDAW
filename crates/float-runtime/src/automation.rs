@@ -2616,6 +2616,30 @@ mod graph_refusal_tests {
     }
 
     #[test]
+    fn clap_restore_refusal_keeps_the_same_contract_on_both_rpc_paths() {
+        let unavailable = || refused(EngineServiceError::ClapRestoreUnavailable);
+        let expected = json!(
+            float_tools::graph_activation_refusal(&EngineServiceError::ClapRestoreUnavailable,)
+                .unwrap()
+        );
+        for rpc in [
+            RpcError::from_edit(unavailable()),
+            RpcError::from(unavailable()),
+        ] {
+            let result = json!(rpc);
+            assert_eq!(result["tool_error"], expected);
+            assert_eq!(result["tool_error"]["code"], "not_available");
+            assert_eq!(
+                result["tool_error"]["details"]["reason"],
+                "clap_restore_unavailable"
+            );
+            assert_eq!(result["tool_error"]["details"]["commit_applied"], false);
+            assert!(rpc.message.ends_with(expected["hint"].as_str().unwrap()));
+            assert!(rpc.confirmation.is_none());
+        }
+    }
+
+    #[test]
     fn recovery_and_other_failures_are_not_marked_retryable() {
         let recovery = RpcError::from(refused(EngineServiceError::GraphActivationRecoveryRequired));
         let tool_error = recovery.tool_error.unwrap();

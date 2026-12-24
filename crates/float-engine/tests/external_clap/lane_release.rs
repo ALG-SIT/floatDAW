@@ -186,23 +186,65 @@ fn lane_release_updated_binary() {
         }
     }
 }
-// Replace this expectation when fixing #189, not when releasing a lane.
 #[test]
-fn updated_binary_still_rejects_missing_key_undo() {
+fn updated_binary_rejects_live_missing_key_undo_until_stopped() {
     let rig = Rig::new();
-    let mut s = rig.service(existing("test.gain"), 128);
+    // A constant source lets us compare entire settled PCM blocks bit for bit
+    // without a seek (and its unrelated reset) between the Undo attempts.
+    let mut s = rig.service(audio(vec![0.25; 32768]), 128);
+    apply(&mut s, vec![wet("clap:test.gain")]);
     let mut rt = start(&mut s);
     apply(&mut s, vec![set("7", 3.)]);
-    check(&s, &mut rt, 3.);
+    let pcm = |s: &EngineService, rt: &mut RtProcessor| {
+        check(s, rt, 3.);
+        let mut block = Vec::new();
+        wait_for(|| {
+            block = process(rt, 128);
+            assert_eq!(block.len(), 256);
+            block
+                .chunks_exact(2)
+                .all(|x| x[0] > 0.1 && (x[1] - x[0] * 10f32.powf(3. / 20.)).abs() < 1e-6)
+        });
+        block
+    };
+    let before_pcm = pcm(&s, &mut rt);
+    let before = s.snapshot();
+    let pids = rig.pids("test.gain");
+    assert_eq!(pids.len(), 1);
     touch_binary(&rig);
-    assert!(matches!(
-        s.undo(
-            &CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16),
-            false
-        ),
-        Err(EngineServiceError::GraphActivationNotAdmissible)
-    ));
-    check(&s, &mut rt, 3.);
+    for _ in 0..2 {
+        let error = s.undo(&policy(), false).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("Stop playback before trying Undo"),
+            "{message}"
+        );
+        assert!(message.contains("may be unavailable"), "{message}");
+        let after = s.snapshot();
+        assert_eq!(after.project(), before.project());
+        assert_eq!(after.revision(), before.revision());
+        assert_eq!(after.history(), before.history());
+        assert_eq!(after.redo_history(), before.redo_history());
+        assert_eq!(after.graph_generation(), before.graph_generation());
+        assert_eq!(rig.pids("test.gain"), pids);
+        assert_eq!(read(&s), 3.);
+        assert_eq!(pcm(&s, &mut rt), before_pcm);
+    }
+    s.transport().stop();
+    blocks(&mut rt, 6);
+    s.undo(&policy(), false).unwrap();
+    assert!(
+        !s.project().tracks()[2].chain()[0]
+            .params()
+            .contains_key("7")
+    );
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Unavailable);
+    assert!(s.snapshot().plugin_health().iter().any(|entry| {
+        entry.instance_id == iid(FIXTURE_INSTANCE)
+            && entry.reason.as_deref() == Some("plugin_instantiate_failed")
+    }));
+    drop(rt);
+    s.shutdown().unwrap();
 }
 use super::offline::{config, export, mark};
 fn db(pcm: &[f32]) -> f32 {

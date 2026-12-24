@@ -357,6 +357,106 @@ impl ClapRestore {
 
 type ClapRestores = HashMap<InstanceId, ClapRestore>;
 
+#[cfg(test)]
+mod clap_restore_plan_tests {
+    use super::*;
+    use float_plugin_sandbox::{SandboxGainChain, SandboxPrepareOptions};
+
+    fn chain() -> Arc<SandboxGainChain> {
+        Arc::new(SandboxGainChain::new_with_options(
+            0,
+            SandboxPrepareOptions::default(),
+        ))
+    }
+
+    fn restore(lane_only: bool) -> ClapRestore {
+        ClapRestore {
+            chain: chain(),
+            values: HashMap::from([(7, -6.0)]),
+            lanes: if lane_only {
+                HashSet::from([7])
+            } else {
+                HashSet::new()
+            },
+        }
+    }
+
+    #[test]
+    fn clap_restore_plan_rejects_wrong_chain() {
+        let plan = restore(false);
+        assert!(matches!(
+            plan.check_chain(&chain()),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        assert!(plan.check_chain(&plan.chain).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_rejects_wrong_value() {
+        let plan = restore(false);
+        let mut effect = float_core::EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "fixture".into(),
+            },
+            "fixture",
+            0,
+        );
+        assert!(matches!(
+            plan.check_value(&effect, 7, -6.0),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param("7".into(), 3.0);
+        assert!(matches!(
+            plan.check_value(&effect, 7, -6.0),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        effect.set_param("7".into(), -6.0);
+        assert!(plan.check_value(&effect, 7, -6.0).is_ok());
+    }
+
+    #[test]
+    fn clap_restore_plan_only_rejects_unconsumed_required_values() {
+        let project = Project::new(
+            float_core::ProjectMeta::new(
+                1,
+                float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
+                48_000,
+                float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+                float_core::TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let service = EngineService::new(
+            CommandBus::new(project.clone()),
+            PlaybackMedia::default(),
+            16,
+        )
+        .unwrap();
+        let id = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let plan = |restore| {
+            service.plan_clap_updates(&project, &project, None, HashMap::from([(id, restore)]))
+        };
+        assert!(matches!(
+            plan(restore(false)),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        assert!(plan(restore(true)).unwrap().is_empty());
+        let mut mixed = restore(true);
+        mixed.values.insert(10, 1.0);
+        assert!(matches!(
+            plan(mixed),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        service.shutdown().unwrap();
+    }
+}
+
 type ClapUpdates = Vec<(
     Arc<float_plugin_sandbox::SandboxGainChain>,
     float_plugin_sandbox::SandboxParameterEvent,

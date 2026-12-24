@@ -1459,6 +1459,19 @@ mod tests {
     }
 
     #[test]
+    fn clap_restore_refusal_preserves_its_fixed_reason_in_acp() {
+        let refusal = float_tools::graph_activation_refusal(
+            &float_engine::EngineServiceError::ClapRestoreUnavailable,
+        )
+        .unwrap();
+        let result = public_error(&refusal);
+        assert_eq!(result["code"], "not_available");
+        assert_eq!(result["details"]["reason"], "clap_restore_unavailable");
+        assert_eq!(result["details"]["commit_applied"], false);
+        assert_eq!(result, json!(refusal));
+    }
+
+    #[test]
     fn sanitized_argument_errors_reach_agents_without_storage_reasons() {
         #[derive(serde::Deserialize)]
         struct Args {

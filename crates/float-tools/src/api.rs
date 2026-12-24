@@ -6345,6 +6345,44 @@ mod tests {
     }
 
     #[test]
+    fn clap_restore_refusal_uses_the_mcp_error_contract() {
+        let error = map_service_thread_error(EngineServiceThreadError::Service(
+            EngineServiceError::ClapRestoreUnavailable,
+        ));
+        let response = crate::ToolResponse::<Value>::from(Err(error));
+        assert_eq!(
+            json!(response),
+            json!({
+                "ok": false,
+                "result": null,
+                "error": {
+                    "code": "not_available",
+                    "message": "The previous CLAP plug-in value cannot be restored during playback. Nothing was changed.",
+                    "details": {"reason": "clap_restore_unavailable", "commit_applied": false},
+                    "hint": "Stop playback before trying Undo again. An updated plug-in may be unavailable even if Undo succeeds."
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn activation_reset_competition_and_single_helper_timeout_stay_busy() {
+        for cause in [
+            float_engine::ActivationDeferredReason::Busy,
+            float_engine::ActivationDeferredReason::HelperTimeout,
+        ] {
+            let error = map_service_error(cause.into());
+            assert_eq!(error.code(), ToolErrorCode::Busy);
+            assert_eq!(error.details()["reason"], "graph_activation_busy");
+            assert_eq!(error.details()["commit_applied"], false);
+        }
+        let error =
+            map_service_error(float_engine::ActivationDeferredReason::RecreateRequired.into());
+        assert_eq!(error.details()["reason"], "plugin_recovery_required");
+        assert_eq!(error.details()["commit_applied"], false);
+    }
+
+    #[test]
     fn project_analysis_budget_is_independent_and_bounded() {
         assert_eq!(MAX_PROJECT_ANALYSIS_FRAMES, 43_200_000);
         assert_eq!(MAX_TOOL_RENDER_FRAMES, 12_000_000);

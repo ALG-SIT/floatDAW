@@ -1790,7 +1790,7 @@ fn external_history_live_first_key_save_without_callback() {
 }
 #[test]
 fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
-    for restart in [false, true] {
+    for (restart, paused) in [(false, false), (true, false), (true, true)] {
         let rig = Rig::new();
         let mut s = rig.service(seed_blob(&rig, "test.gain", &(-9f64).to_le_bytes()), 128);
         apply(&mut s, vec![insert(DRY, 902, "clap:test.delay", 0)]);
@@ -1811,6 +1811,10 @@ fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
         assert_eq!(read(&s), 3.);
         let before = s.project().clone();
         let hold = rig.dir.path().join("hold-activate");
+        let hold_restart = rig.dir.path().join("hold-gain-restart");
+        if paused {
+            std::fs::write(&hold_restart, []).unwrap();
+        }
         std::fs::write(&hold, []).unwrap();
         let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
         let (result, s) = std::thread::scope(|scope| {
@@ -1820,12 +1824,23 @@ fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
                 process(&mut rt, 23);
                 wait_for(|| {
                     process(&mut rt, 128);
-                    rig.dir.path().join("after-restart").exists()
+                    rig.dir
+                        .path()
+                        .join(if paused {
+                            "gain-restarting"
+                        } else {
+                            "after-restart"
+                        })
+                        .exists()
                 });
             }
             assert!(!task.is_finished());
             std::fs::remove_file(hold).unwrap();
-            task.join().unwrap()
+            let result = task.join().unwrap();
+            if paused {
+                std::fs::remove_file(hold_restart).unwrap();
+            }
+            result
         });
         for _ in 0..10 {
             process(&mut rt, 128);
@@ -1836,10 +1851,19 @@ fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
             s.external_clap_value(iid(FIXTURE_INSTANCE), 7)
         );
         if restart {
-            assert!(matches!(
-                result,
-                Err(EngineServiceError::GraphActivationNotAdmissible)
-            ));
+            let error = result.unwrap_err();
+            if paused {
+                assert!(matches!(
+                    error,
+                    EngineServiceError::GraphActivationNotAdmissible
+                ));
+            } else {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Stop playback before trying Undo")
+                );
+            }
             assert_eq!(s.project(), &before);
         } else {
             result.unwrap();
@@ -1847,6 +1871,8 @@ fn external_history_live_first_key_restart_during_mixed_undo_preserves_slot() {
         assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
         assert_eq!(read(&s), if restart { 3. } else { -9. });
         assert_eq!(rig.pids("test.gain").len(), 1);
+        drop(rt);
+        s.shutdown().unwrap();
     }
 }
 #[test]
