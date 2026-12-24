@@ -6160,13 +6160,20 @@ impl SandboxGainChain {
         if sequence == 0 || !self.cross_process || self.health() != PluginHealth::Available {
             return false;
         }
-        if !self.automation_epoch_is_ready(epoch) {
-            return self.input_epoch(sequence) != epoch;
-        }
-        self.transport
+        // An older reset can retire a newer announcement too. Acquire its
+        // watermark *before* checking the barrier: retirement is published
+        // inside the barrier, so seeing it cannot pair with a pre-reset gate.
+        let retired = self
+            .transport
             .retired_input_sequence()
             .load(Ordering::Acquire)
-            == sequence
+            == sequence;
+        if self.transport.pending_epoch_reset().is_some()
+            || self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER != 0
+        {
+            return false;
+        }
+        retired || (self.input_epoch(sequence) != epoch && !self.automation_epoch_is_ready(epoch))
     }
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
