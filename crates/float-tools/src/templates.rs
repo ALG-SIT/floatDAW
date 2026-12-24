@@ -375,11 +375,29 @@ fn build_factory(id: &str, project_dir: &Path) -> Result<Project, Box<dyn std::e
 mod tests {
     use super::*;
 
+    /// Checks independent items on up to four threads. The next free thread
+    /// takes the next item, because the songs differ widely in cost. At most
+    /// four decoded songs are alive at once.
+    fn for_each_parallel<T: Sync>(items: &[T], check: impl Fn(&T) + Sync) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(item) =
+                        items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        check(item);
+                    }
+                });
+            }
+        });
+    }
+
     /// Every installed demo builds from its manifest, needs no third-party
     /// plug-in, and renders finite, unclipped, non-silent audio in each section.
     #[test]
     fn factory_demos_build_offline_and_render_every_section() {
-        for id in crate::demos::DEMO_IDS {
+        for_each_parallel(crate::demos::DEMO_IDS, |id| {
             let Some(dir) = crate::demos::factory_dir() else {
                 panic!("factory resources missing");
             };
@@ -451,13 +469,14 @@ mod tests {
                 panic!("test owns service");
             };
             service.shutdown().unwrap();
-        }
+        });
     }
 
     #[test]
     fn factory_entries_instantiate_and_user_copy_roundtrips() {
         let catalog = tempfile::tempdir().unwrap();
-        for entry in list_project_templates(catalog.path()).unwrap() {
+        let entries = list_project_templates(catalog.path()).unwrap();
+        for_each_parallel(&entries, |entry| {
             // Each song has three self-contained media copies. Release them
             // before the next song instead of retaining every decoded demo.
             let root = tempfile::tempdir().unwrap();
@@ -488,9 +507,7 @@ mod tests {
                 "test",
             )
             .unwrap();
-            let copy = root
-                .path()
-                .join(format!("{}-copy", entry.factory_key.unwrap()));
+            let copy = root.path().join(format!("{key}-copy"));
             let restored =
                 create_project_from_template(root.path(), &saved.id, &copy, "test").unwrap();
             assert_eq!(project.tracks(), restored.tracks());
@@ -499,7 +516,7 @@ mod tests {
                 list_project_templates(root.path()).unwrap().len(),
                 FACTORY.len() + 1
             );
-        }
+        });
     }
 
     #[test]
@@ -531,7 +548,7 @@ mod tests {
         let Some(factory) = crate::demos::factory_dir() else {
             panic!("factory resources missing");
         };
-        for id in crate::demos::DEMO_IDS {
+        for_each_parallel(crate::demos::DEMO_IDS, |id| {
             let root = tempfile::tempdir().unwrap();
             assert!(
                 factory.join("demos").join(id).join("demo.json").is_file(),
@@ -583,7 +600,7 @@ mod tests {
                 0,
                 "{id} clip ids reused"
             );
-        }
+        });
     }
 
     #[test]
