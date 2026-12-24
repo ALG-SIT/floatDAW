@@ -146,7 +146,9 @@ unsafe extern "C" fn create(
             .create(true)
             .open(log)
             .unwrap();
-        writeln!(file, "{}", std::process::id()).unwrap();
+        // One write per line: children started together share this file.
+        file.write_all(format!("{}\n", std::process::id()).as_bytes())
+            .unwrap();
     }
     let d = Data {
         abort,
