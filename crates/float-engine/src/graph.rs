@@ -6478,22 +6478,34 @@ impl CompiledGraph {
         }
     }
 
+    // Reset and warmup must agree: a sandbox without a processing block never
+    // consumes the MIDI queued by reset. Continuous bypass still runs the child.
+    fn offline_render_processors(
+        &self,
+        master_sum_target: Option<usize>,
+    ) -> impl Iterator<Item = &CompiledProcessor> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| {
+                self.track_reaches_master_target(*index, master_sum_target, self.tracks.len())
+            })
+            .flat_map(|(_, track)| &track.processors)
+            .filter(|processor| {
+                !matches!(processor.processor, CompiledProcessorKind::SandboxGain(_))
+                    || !processor.is_bypassed()
+                    || processor.bypass_delay.is_some()
+            })
+    }
+
     /// Isolated foreign processors for control-side offline preparation.
     pub(crate) fn offline_processors(
         &self,
         master_sum_target: Option<usize>,
     ) -> Vec<(InstanceId, Arc<SandboxGainChain>)> {
-        self.tracks
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| {
-                self.track_reaches_master_target(*index, master_sum_target, self.tracks.len())
-            })
-            .flat_map(|(_, track)| &track.processors)
+        self.offline_render_processors(master_sum_target)
             .filter_map(|processor| match &processor.processor {
-                CompiledProcessorKind::SandboxGain(chain)
-                    if !processor.is_bypassed() || processor.bypass_delay.is_some() =>
-                {
+                CompiledProcessorKind::SandboxGain(chain) => {
                     Some((processor.instance_id, Arc::clone(chain)))
                 }
                 _ => None,
@@ -7594,13 +7606,8 @@ impl CompiledGraph {
         &self,
         master_sum_target: Option<usize>,
     ) -> Result<(), GraphCompileError> {
-        for (index, track) in self.tracks.iter().enumerate() {
-            if !self.track_reaches_master_target(index, master_sum_target, self.tracks.len()) {
-                continue;
-            }
-            for processor in &track.processors {
-                processor.reset_for_offline_render()?;
-            }
+        for processor in self.offline_render_processors(master_sum_target) {
+            processor.reset_for_offline_render()?;
         }
         Ok(())
     }
@@ -12702,6 +12709,28 @@ struct AutomatedBuiltinProgram {
 }
 
 impl BuiltinProcessorPool {
+    #[cfg(test)]
+    pub(crate) fn insert_sandbox_for_test(
+        &mut self,
+        effect: &float_core::EffectInstance,
+        sample_rate: u32,
+        processor: Arc<SandboxGainChain>,
+    ) {
+        self.foreign.insert(
+            effect.id(),
+            PooledForeignProcessor {
+                effect: effect.clone(),
+                sample_rate,
+                processor,
+                timeline_midi_ledger: Arc::new(TimelineMidiLedger::new()),
+                bypass_delay: None,
+                stage: None,
+                clap_binary: None,
+                clap_lanes: Vec::new(),
+            },
+        );
+    }
+
     /// Removes built-in processors while retaining reusable foreign instances.
     ///
     /// Proposal compilation may reuse an unchanged sandboxed plug-in, avoiding

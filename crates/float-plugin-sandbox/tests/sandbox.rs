@@ -1400,6 +1400,45 @@ fn probe_note(key: u8, note_on: bool) -> SandboxNoteEvent {
     }
 }
 
+#[test]
+fn offline_reset_releases_held_and_sustained_voices_before_hard_silence() {
+    let chain = SandboxGainChain::spawn_tenant(host_binary(), MIDI_PROBE_TENANT, 0).unwrap();
+    let block = || {
+        assert!(chain.begin_block(128));
+        chain
+            .process_block_offline(128)
+            .then(|| chain.output_frame(0).unwrap().0)
+    };
+    for _ in 0..2 {
+        chain.reset_for_offline_render().unwrap();
+        assert_eq!(block(), None);
+        let (_, release) = chain.published_midi_events_for_test();
+        assert!(!release.iter().any(|event| event.data[1] == 120));
+        chain.queue_offline_all_sound_off().unwrap();
+        // The first packet alone must already have released both voices.
+        assert_eq!(block(), Some(0.0));
+        let (_, hard_stop) = chain.published_midi_events_for_test();
+        assert_eq!(hard_stop.len(), 16);
+        for (channel, event) in hard_stop.iter().enumerate() {
+            assert_eq!(event.data, [0xb0 | channel as u8, 120, 0]);
+            assert_eq!(event.sample_offset, 0);
+        }
+        chain.rebase_offline_render_after_warmup().unwrap();
+
+        assert_eq!(block(), None);
+        assert!(chain.push_midi_event(SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0xb0, 64, 127]
+        }));
+        assert!(chain.push_note_event(probe_note(60, true)));
+        assert!(chain.push_note_event(probe_note(62, true)));
+        assert_eq!(block(), Some(0.0));
+        assert!(chain.push_note_event(probe_note(60, false)));
+        assert_eq!(block(), Some(2.0));
+        assert_eq!(block(), Some(2.0));
+    }
+}
+
 fn stall_probe(chain: &SandboxGainChain, milliseconds: f64) {
     assert!(chain.push_parameter_event(SandboxParameterEvent {
         sample_offset: 0,
