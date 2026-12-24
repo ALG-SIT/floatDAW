@@ -602,12 +602,20 @@ impl GraphRuntime {
     }
 }
 
+#[cfg(test)]
+pub(crate) enum ResetWaitCheckpoint {
+    Entered,
+    Pending,
+}
+
 /// Service-owned Phase 0 runtime connecting graph publication, transport, and events.
 pub struct PlaybackRuntime {
     graph: GraphRuntime,
     transport: TransportControl,
     rt_transport: Arc<TransportState>,
     event_sender: RtEventSender,
+    #[cfg(test)]
+    pub(crate) reset_wait_probe: Option<Box<dyn Fn(ResetWaitCheckpoint) + Send + Sync>>,
     event_receiver: Option<RtEventReceiver>,
     output_tap: crate::OutputTap,
     output_tap_sink: Option<crate::OutputTapSink>,
@@ -646,6 +654,8 @@ impl PlaybackRuntime {
             transport,
             rt_transport,
             event_sender,
+            #[cfg(test)]
+            reset_wait_probe: None,
             event_receiver: Some(event_receiver),
             output_tap,
             output_tap_sink: Some(output_tap_sink),
@@ -1020,12 +1030,20 @@ impl PlaybackRuntime {
     /// still renders. This is only a hint: activation must recheck the actual
     /// source and all receipts under callback exclusion even after a timeout.
     pub(crate) fn await_reinstantiate_reset(&self, candidate: &CompiledGraph) {
+        #[cfg(test)]
+        if let Some(probe) = &self.reset_wait_probe {
+            probe(ResetWaitCheckpoint::Entered);
+        }
         if self.event_receiver.is_some() || self.transport.plugin_state_capture_active() {
             return;
         }
         let source = self.graph_activation_source();
         let deadline = Instant::now() + EDIT_ACTIVATION_WAIT;
         while source.shared_reset_pending(candidate) && Instant::now() < deadline {
+            #[cfg(test)]
+            if let Some(probe) = &self.reset_wait_probe {
+                probe(ResetWaitCheckpoint::Pending);
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
     }

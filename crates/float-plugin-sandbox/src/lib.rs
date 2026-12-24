@@ -3246,6 +3246,16 @@ impl SandboxGainChain {
             .atomic_u64(DOORBELL_BASE + 32)
             .load(Ordering::Acquire)
     }
+    /// Recreate the VST3 interval after acknowledgement but before worker resume.
+    /// The fixture must be idle and its test must own the only callback driver.
+    #[cfg(feature = "test-control-reset")]
+    pub fn hold_reset_barrier_for_test(&self) -> impl Fn() + Send + Sync + 'static {
+        assert!(self.input_reset_completed_for_test());
+        assert!(self.transport.begin_epoch_barrier());
+        let transport = Arc::clone(&self.transport);
+        move || transport.end_epoch_barrier()
+    }
+
     /// Observes a dropped input after its reset acknowledgement, without polling admission.
     #[doc(hidden)]
     pub fn input_reset_completed_for_test(&self) -> bool {
@@ -3480,7 +3490,8 @@ impl SandboxGainChain {
             Some(child),
             stdin,
             Some(reader),
-            false,
+            cfg!(feature = "test-control-reset")
+                && tenant == "builtin-test:dev.floatdaw.sandbox-reset",
         )
         .with_host_executable(executable.as_ref()))
     }
@@ -17643,6 +17654,12 @@ mod editor_event_tests {
             .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + 8)
             .store(7, Ordering::Release);
         owner.input_sequence().store(1, Ordering::Release);
+        chain.reset_requires_control_thread = false;
+        assert!(!chain.control_thread_reset_pending());
+        chain.reset_requires_control_thread = true;
+        chain.set_health(PluginHealth::Crashed);
+        assert!(!chain.control_thread_reset_pending());
+        chain.set_health(PluginHealth::Available);
         assert!(chain.control_thread_reset_pending());
         assert!(worker.begin_output_block(1));
         assert!(worker.request_vst3_reset_if_changed(1, 7));
@@ -17656,6 +17673,7 @@ mod editor_event_tests {
             .restart_component_flags()
             .store(RESTART_PAUSED, Ordering::Release);
         restart_vst3_component_for_epoch_on_main(&control, 7, || {
+            assert_eq!(control.pending_epoch_reset(), Some(7));
             assert_eq!(owner.retired_input_sequence().load(Ordering::Acquire), 1);
             assert!(chain.control_thread_reset_pending());
             assert!(!worker.rebase_producer_after_epoch_ack(7));
