@@ -3246,6 +3246,31 @@ impl SandboxGainChain {
             .atomic_u64(DOORBELL_BASE + 32)
             .load(Ordering::Acquire)
     }
+    /// Observes a dropped input after its reset acknowledgement, without polling admission.
+    #[doc(hidden)]
+    pub fn input_reset_completed_for_test(&self) -> bool {
+        let seq = self.input_submission_sequence_for_test();
+        seq != 0
+            && self
+                .transport
+                .retired_input_sequence()
+                .load(Ordering::Acquire)
+                == seq
+            && self
+                .transport
+                .atomic_u32(EPOCH_ACCEPTED_VALID)
+                .load(Ordering::Acquire)
+                != 0
+            && self.automation_epoch_is_ready(self.input_epoch(seq))
+    }
+
+    /// Checks ownership of the final output slot, not just its publication watermark.
+    #[doc(hidden)]
+    pub fn final_output_ready_for_test(&self) -> bool {
+        self.transport
+            .has_output_block(self.input_submission_sequence_for_test())
+    }
+
     /// Observes actual helper completion without consuming receipts or changing admission.
     #[doc(hidden)]
     pub fn input_submission_completed_for_test(&self) -> bool {
@@ -5646,12 +5671,14 @@ impl SandboxGainChain {
             return false;
         }
         let sequence = self.transport.input_sequence().load(Ordering::Acquire);
+        sequence != 0 && !self.automation_epoch_is_ready(self.input_epoch(sequence))
+    }
+
+    fn input_epoch(&self, sequence: u64) -> u64 {
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
-        let epoch = self
-            .transport
+        self.transport
             .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + block * 8)
-            .load(Ordering::Acquire);
-        sequence != 0 && !self.automation_epoch_is_ready(epoch)
+            .load(Ordering::Acquire)
     }
 
     /// Whether generated lane values can be applied without retirement by a native
@@ -9695,9 +9722,7 @@ fn run_vst3_processor_worker(
             transport.abort_output_block(sequence);
             continue;
         };
-        if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
-            transport.abort_output_block_for_epoch_reset(sequence);
-            transport.request_epoch_reset(transport_info.timeline_epoch);
+        if transport.request_vst3_reset_if_changed(sequence, transport_info.timeline_epoch) {
             awaiting_epoch_reset = Some(transport_info.timeline_epoch);
             event_cursor.epoch_reset_requested(control_generation.load(Ordering::Acquire));
             last_sequence = sequence;
@@ -9982,9 +10007,9 @@ fn restart_vst3_component_on_main(
 
 #[cfg(feature = "vst3-child")]
 fn restart_vst3_component_for_epoch_on_main(
-    editor_host: &float_vst3::Vst3EditorHost,
     transport: &SandboxTransport,
     epoch: u64,
+    restart: impl FnOnce() -> Result<(), SandboxError>,
 ) -> Result<(), SandboxError> {
     if !transport.begin_epoch_barrier() {
         return Err(SandboxError::SharedMemory(
@@ -9993,11 +10018,7 @@ fn restart_vst3_component_for_epoch_on_main(
     }
     pause_vst3_worker(transport)?;
     transport.retire_ready_inputs();
-    let result = editor_host
-        .restart_component()
-        .map_err(|error| SandboxError::SharedMemory(error.to_string()))
-        .map(|_| publish_vst3_latency(transport, editor_host.latency_samples()));
-    match result {
+    match restart() {
         Ok(()) => {
             transport.complete_epoch_reset(epoch);
             resume_vst3_worker(transport);
@@ -10710,8 +10731,12 @@ pub fn run_vst3_audio_child_with_options(
             break;
         }
         if let Some(epoch) = observer.pending_epoch_reset()
-            && let Err(error) =
-                restart_vst3_component_for_epoch_on_main(&editor_host, &observer, epoch)
+            && let Err(error) = restart_vst3_component_for_epoch_on_main(&observer, epoch, || {
+                editor_host
+                    .restart_component()
+                    .map_err(|error| SandboxError::SharedMemory(error.to_string()))
+                    .map(|_| publish_vst3_latency(&observer, editor_host.latency_samples()))
+            })
         {
             eprintln!("float-plugin-host: VST3 epoch reset failed: {error}");
             mark_crashed_unless_intentionally_closed(observer.health());
@@ -14006,6 +14031,16 @@ impl SandboxTransport {
         self.atomic_u64(EPOCH_ACCEPTED_TARGET)
             .load(Ordering::Acquire)
             != epoch
+    }
+
+    #[cfg(feature = "vst3-child")]
+    fn request_vst3_reset_if_changed(&self, sequence: u64, epoch: u64) -> bool {
+        if !self.observe_timeline_epoch(epoch) {
+            return false;
+        }
+        self.abort_output_block_for_epoch_reset(sequence);
+        self.request_epoch_reset(epoch);
+        true
     }
 
     fn request_epoch_reset(&self, epoch: u64) {
@@ -17583,6 +17618,60 @@ mod editor_event_tests {
         assert_eq!(events.sustained, 0);
     }
 
+    // Exercise the worker and control paths with separate mappings. Stand in
+    // only for the paused worker and the vendor restart (no native window).
+    #[cfg(feature = "vst3-child")]
+    #[test]
+    fn vst3_worker_dropped_packet_waits_for_control_ack() {
+        let owner = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(owner.path()).unwrap();
+        let control = SandboxTransport::open_observer(owner.path()).unwrap();
+        let mut chain = SandboxGainChain::from_transport(
+            owner,
+            protocol_fixture_ready(0, DEFAULT_SANDBOX_BLOCK_FRAMES),
+            DEFAULT_SANDBOX_BLOCK_FRAMES,
+            None,
+            None,
+            None,
+            true,
+        );
+        chain.cross_process = true;
+        let owner = &chain.transport;
+        assert!(!worker.observe_timeline_epoch(6));
+        make_input_ready(owner, 1, 64);
+        owner
+            .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + 8)
+            .store(7, Ordering::Release);
+        owner.input_sequence().store(1, Ordering::Release);
+        assert!(chain.control_thread_reset_pending());
+        assert!(worker.begin_output_block(1));
+        assert!(worker.request_vst3_reset_if_changed(1, 7));
+        assert_eq!(control.pending_epoch_reset(), Some(7));
+        chain.begin_activation_quiesce();
+        assert_eq!(
+            chain.poll_activation_quiesce_deferring_discard(),
+            SandboxActivationQuiesceStatus::Pending
+        );
+        worker
+            .restart_component_flags()
+            .store(RESTART_PAUSED, Ordering::Release);
+        restart_vst3_component_for_epoch_on_main(&control, 7, || {
+            assert_eq!(owner.retired_input_sequence().load(Ordering::Acquire), 1);
+            assert!(chain.control_thread_reset_pending());
+            assert!(!worker.rebase_producer_after_epoch_ack(7));
+            Ok(())
+        })
+        .unwrap();
+        worker.restart_component_flags().store(0, Ordering::Release);
+        assert!(!chain.control_thread_reset_pending());
+        assert!(worker.rebase_producer_after_epoch_ack(7));
+        assert!(!owner.has_output_block(1));
+        assert_eq!(
+            chain.poll_activation_quiesce_deferring_discard(),
+            SandboxActivationQuiesceStatus::Ready
+        );
+    }
+
     #[test]
     fn vst3_epoch_reset_rebases_worker_mapping_not_observer() {
         let owner = SandboxTransport::create(0).unwrap();
@@ -18583,6 +18672,10 @@ mod editor_event_tests {
             .transport
             .retired_input_sequence()
             .store(2, Ordering::Release);
+        assert_eq!(
+            chain.poll_activation_quiesce_deferring_discard(),
+            SandboxActivationQuiesceStatus::Pending
+        );
         assert_eq!(
             chain.poll_activation_quiesce_preserving_output(),
             SandboxActivationQuiesceStatus::Ready

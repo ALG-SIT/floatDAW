@@ -2634,6 +2634,28 @@ impl RtProcessor {
             .sandbox_submission_sequence_for_test(instance)
     }
 
+    /// Observes the final input's reset acknowledgement without driving another callback.
+    #[doc(hidden)]
+    pub fn sandbox_reset_completed_for_test(&self, instance: InstanceId) -> Option<bool> {
+        Some(
+            self.active_graph
+                .as_ref()?
+                .sandbox_ref_for_test(instance)?
+                .input_reset_completed_for_test(),
+        )
+    }
+
+    /// Observes final slot ownership without consuming the response.
+    #[doc(hidden)]
+    pub fn sandbox_output_ready_for_test(&self, instance: InstanceId) -> Option<bool> {
+        Some(
+            self.active_graph
+                .as_ref()?
+                .sandbox_ref_for_test(instance)?
+                .final_output_ready_for_test(),
+        )
+    }
+
     /// Reads actual helper completion outside a callback; never waits or consumes a receipt.
     #[doc(hidden)]
     pub fn sandbox_submission_completed_for_test(&self, instance: InstanceId) -> Option<bool> {
