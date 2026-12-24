@@ -283,7 +283,7 @@ impl HttpConnection {
             if !response.status().is_success() {
                 return Err(format!("HTTP {}", response.status()));
             }
-            let mut pending = String::new();
+            let mut pending = Vec::new();
             let mut seen = 0usize;
             loop {
                 if count.is_some_and(|max| seen >= max) {
@@ -301,10 +301,12 @@ impl HttpConnection {
                 let Some(bytes) = chunk.map_err(|error| error.to_string())? else {
                     return Ok(());
                 };
-                pending.push_str(&String::from_utf8_lossy(&bytes));
+                pending.extend_from_slice(&bytes);
                 // SSE frames end with a blank line; comments (":") are keep-alives.
-                while let Some(end) = pending.find("\n\n") {
-                    let frame: String = pending.drain(..end + 2).collect();
+                // Decode only whole frames: a chunk may end inside a multibyte character.
+                while let Some(end) = pending.windows(2).position(|pair| pair == b"\n\n") {
+                    let frame: Vec<u8> = pending.drain(..end + 2).collect();
+                    let frame = String::from_utf8_lossy(&frame);
                     for line in frame.lines() {
                         if let Some(data) = line.strip_prefix("data: ") {
                             println!("{data}");
