@@ -194,6 +194,20 @@ impl RouteDelay {
         true
     }
 
+    /// Silences the samples the next `delay` reads would return, in O(active delay).
+    ///
+    /// The clock is unchanged, and a route without delay is not touched.
+    pub(crate) fn clear_pending(&self) {
+        let capacity = self.left.len();
+        let delay = self.delay() as usize;
+        let start = self.cursor.load(Ordering::Relaxed) + capacity - delay;
+        for offset in 0..delay {
+            let index = (start + offset) % capacity;
+            store(&self.left, index, 0.0);
+            store(&self.right, index, 0.0);
+        }
+    }
+
     /// Returns the samples the next `delay` reads will return, oldest first.
     #[cfg(test)]
     pub(crate) fn pending_history_bits_for_test(&self) -> Vec<(u32, u32)> {
@@ -287,6 +301,25 @@ pub(crate) fn plan_track_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_delay_clear_pending_silences_old_frames_and_keeps_the_delay() {
+        const DELAY: u32 = 5;
+        // More frames than the ring holds, so the pending range also wraps.
+        for before in [3, 8, 11, 40] {
+            let route = RouteDelay::new(7);
+            route.set_delay(DELAY);
+            for n in 0..before {
+                route.process(1.0 + n as f32, -1.0 - n as f32);
+            }
+            route.clear_pending();
+            for n in 0..20_u32 {
+                let expected = n.checked_sub(DELAY).map_or(0.0, |n| 100.0 + n as f32);
+                let got = route.process(100.0 + n as f32, -100.0 - n as f32);
+                assert_eq!(got, (expected, -expected), "before={before} n={n}");
+            }
+        }
+    }
 
     #[test]
     fn fifo_delay_is_constant_for_any_chunking() {

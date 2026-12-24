@@ -8242,6 +8242,47 @@ impl CompiledGraph {
         }
     }
 
+    /// Drops everything rendered before a seek that has not been output yet: audio
+    /// staged for a sandbox, audio waiting in any delay-compensation line, and the
+    /// lookahead of latent built-in effects. Echo and reverb state is kept.
+    ///
+    /// Returns `false` without changing anything while a worker or another
+    /// renderer still owns the shared state.
+    pub(crate) fn try_forget_audio_before_seek(&self) -> bool {
+        let Some(_lease) = self.try_state_lease() else {
+            return false;
+        };
+        self.forget_staged_audio();
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::BuiltIn(builtin) = &processor.processor
+                    && builtin.latency_samples() > 0
+                {
+                    builtin.reset_state();
+                }
+            }
+            track.main_output_delay.clear_pending();
+            if let Some(tap) = &track.route_tap {
+                tap.pre_delay.clear_pending();
+                tap.post_delay.clear_pending();
+            }
+            for delay in track
+                .processors
+                .iter()
+                .filter_map(|p| p.bypass_delay.as_ref())
+            {
+                delay.clear_pending();
+            }
+        }
+        for send in &self.sends {
+            send.delay.clear_pending();
+        }
+        for route in &self.port_routes {
+            route.delay.clear_pending();
+        }
+        true
+    }
+
     /// Returns whether the shared graph state is quiescent.
     pub(crate) fn state_is_quiescent(&self) -> bool {
         self.state_lease.is_quiescent()

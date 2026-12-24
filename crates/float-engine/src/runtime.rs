@@ -752,6 +752,7 @@ impl PlaybackRuntime {
             transition: OutputTransition::default(),
             active_parameter_revision: 0,
             active_seek_epoch: 0,
+            cleared_seek_epoch: 0,
             last_loop_region: (false, 0, 0),
             last_callback_position: 0,
             active_stop_epoch: 0,
@@ -827,6 +828,7 @@ impl PlaybackRuntime {
                 transition: OutputTransition::default(),
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
+                cleared_seek_epoch: 0,
                 last_loop_region: (false, 0, 0),
                 last_callback_position: 0,
                 active_stop_epoch: 0,
@@ -1782,6 +1784,8 @@ pub struct RtProcessor {
     transition: OutputTransition,
     active_parameter_revision: u64,
     active_seek_epoch: u64,
+    /// Last seek whose old-position audio was dropped from the playing graph.
+    cleared_seek_epoch: u64,
     last_loop_region: (bool, u64, u64),
     last_callback_position: u64,
     active_stop_epoch: u64,
@@ -2215,6 +2219,14 @@ impl RtProcessor {
             output.fill(0.0);
             return;
         }
+        // Audio of the old position stays owed until it is really dropped: a late
+        // worker may still write it, and a seek while stopped is heard on play.
+        let stale_audio = playing
+            && self.cleared_seek_epoch != seek_epoch
+            && !active.try_forget_audio_before_seek();
+        if playing && !stale_audio {
+            self.cleared_seek_epoch = seek_epoch;
+        }
         active.set_note_chase_enabled(self.transport.note_chase_enabled());
         // Stopped is not silent. The timeline contributes nothing, but the graph
         // still runs so an auditioned pad, a live note and a ringing tail are
@@ -2283,8 +2295,11 @@ impl RtProcessor {
             if chunk_frames > 0 {
                 let chunk_output = &mut output[offset * 2..(offset + chunk_frames) * 2];
                 // Workers render the published generation; an unadopted one renders serially.
+                // While old audio is still owed nothing renders, so it cannot reach the
+                // meters or the block a later deadline miss replays.
                 let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
-                    !rendering_unadopted
+                    !stale_audio
+                        && !rendering_unadopted
                         && self.events.peek().is_none()
                         && pool.try_render_callback(
                             active,
@@ -2307,7 +2322,10 @@ impl RtProcessor {
                             chunk_output,
                         )
                 });
-                if !rendered_by_workers {
+                if stale_audio {
+                    chunk_output.fill(0.0);
+                    active.capture_master_output(chunk_output);
+                } else if !rendered_by_workers {
                     active.render_callback_segment(
                         position,
                         chunk_output,
