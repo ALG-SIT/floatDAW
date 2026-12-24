@@ -2295,8 +2295,11 @@ impl RtProcessor {
             if chunk_frames > 0 {
                 let chunk_output = &mut output[offset * 2..(offset + chunk_frames) * 2];
                 // Workers render the published generation; an unadopted one renders serially.
+                // While old audio is still owed nothing renders, so it cannot reach the
+                // meters or the block a later deadline miss replays.
                 let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
-                    !rendering_unadopted
+                    !stale_audio
+                        && !rendering_unadopted
                         && self.events.peek().is_none()
                         && pool.try_render_callback(
                             active,
@@ -2319,7 +2322,10 @@ impl RtProcessor {
                             chunk_output,
                         )
                 });
-                if !rendered_by_workers {
+                if stale_audio {
+                    chunk_output.fill(0.0);
+                    active.capture_master_output(chunk_output);
+                } else if !rendered_by_workers {
                     active.render_callback_segment(
                         position,
                         chunk_output,
@@ -2338,9 +2344,6 @@ impl RtProcessor {
                     );
                 } else {
                     active.capture_master_output(chunk_output);
-                }
-                if stale_audio {
-                    chunk_output.fill(0.0);
                 }
 
                 if self.transport.metronome_enabled() {

@@ -917,6 +917,9 @@ fn seek_waits_for_a_late_worker_before_dropping_old_audio() {
     rt.process(&mut output);
     assert!(output.iter().all(|sample| *sample == 0.0));
     assert_eq!(graph.main_output_history_for_test(track_id(U)), history);
+    // The worker may finish at any moment, so this callback must not even try to
+    // render: a refused attempt would have been counted here.
+    assert_eq!(graph.lease_fallback_blocks.load(Ordering::Relaxed), 0);
     let late = graph.tracks.iter().find(|t| t.id == track_id(U)).unwrap();
     for _ in 0..LATENCY {
         late.main_output_delay.process(0.25, 0.25);
