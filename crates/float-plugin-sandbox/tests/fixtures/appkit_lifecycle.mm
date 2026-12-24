@@ -73,6 +73,9 @@ static bool verify_visible_callbacks() {
 @property(nonatomic) int clicks;
 @end
 @implementation FixtureVendorView
+// 画面のロック中などは窓がキーになれず、AppKitが最初のクリックを窓の活性化に使う。
+// ホストがクリックを一度だけ通すことを見る試験なので、窓の状態に左右されないようにする。
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)mouseDown:(NSEvent *)event { self.clicks++; }
 @end
 
