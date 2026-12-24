@@ -298,6 +298,7 @@ fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
         })
 }
 
+#[derive(Clone)]
 struct ClapRestore {
     chain: Arc<float_plugin_sandbox::SandboxGainChain>,
     values: HashMap<u32, f64>,
@@ -359,6 +360,124 @@ impl ClapRestore {
 
 type ClapRestores = HashMap<InstanceId, ClapRestore>;
 
+fn clap_edit_effect(project: &Project, id: InstanceId) -> Option<&float_core::EffectInstance> {
+    project
+        .tracks()
+        .iter()
+        .flat_map(|t| t.chain())
+        .find(|effect| effect.id() == id)
+}
+
+fn changed_clap_parameters<'a>(
+    old: &'a float_core::EffectInstance,
+    next: &'a float_core::EffectInstance,
+) -> impl Iterator<Item = (&'a str, f64)> {
+    next.params().iter().filter_map(|(key, &value)| {
+        (old.params().get(key) != Some(&value)).then_some((key.as_str(), value))
+    })
+}
+
+#[derive(Default)]
+struct ClapLaneRebuilds {
+    instances: HashSet<InstanceId>,
+    required: ClapRestores,
+}
+
+impl ClapLaneRebuilds {
+    fn finish(
+        &mut self,
+        restores: &mut ClapRestores,
+        released: &HashSet<InstanceId>,
+        explicit: impl Fn(InstanceId) -> Vec<u32>,
+    ) {
+        for (id, plan) in restores.iter() {
+            if !released.contains(id) {
+                continue;
+            }
+            let edited = explicit(*id);
+            let ids: HashSet<_> = plan
+                .values
+                .keys()
+                .copied()
+                .chain(edited.iter().copied())
+                .collect();
+            let overflow = ids.len() > float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS;
+            if overflow {
+                self.instances.insert(*id);
+            }
+            // A lane-only correction is obsolete when the old child is discarded.
+            // A missing-key restore is not. Mixed overflow also depends on the
+            // new child receiving the final explicit values.
+            if self.instances.contains(id)
+                && (plan.has_required_values() || (overflow && !edited.is_empty()))
+            {
+                self.required.insert(*id, plan.clone());
+            }
+        }
+        restores.retain(|id, _| !self.instances.contains(id));
+    }
+
+    fn check_chains(
+        &self,
+        project: &Project,
+        graph: &CompiledGraph,
+    ) -> Result<(), EngineServiceError> {
+        for (id, plan) in &self.required {
+            let effect =
+                clap_edit_effect(project, *id).ok_or(EngineServiceError::ClapRestoreUnavailable)?;
+            let state = effect.state_ref().map(|s| s.hash.as_str());
+            let next = graph
+                .native_plugin_editor(*id)
+                .ok_or(EngineServiceError::ClapRestoreUnavailable)?;
+            if !plan.chain.clap_edit_replacement_ready(state)
+                || !next.chain.is_clap_child()
+                || Arc::ptr_eq(&plan.chain, &next.chain)
+                || next.chain.poll_health() != float_plugin_sandbox::PluginHealth::Available
+                || next.chain.clap_delivery_failed()
+                || next.chain.recovery_pending()
+                || next.chain.reflected_state().as_ref().map(|s| s.as_deref()) != Some(state)
+            {
+                return Err(EngineServiceError::ClapRestoreUnavailable);
+            }
+            for (&parameter_id, &value) in plan
+                .values
+                .iter()
+                .filter(|(id, _)| !plan.lanes.contains(id))
+            {
+                if plan.chain.clap_initial_value(state, parameter_id) != Some(value)
+                    || !next.chain.parameter_event_is_valid(
+                        float_plugin_sandbox::SandboxParameterEvent {
+                            sample_offset: 0,
+                            parameter_id,
+                            value,
+                        },
+                    )
+                    || next
+                        .chain
+                        .clap_initial_value(state, parameter_id)
+                        .is_some_and(|actual| actual != value)
+                {
+                    return Err(EngineServiceError::ClapRestoreUnavailable);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recheck_after_activation(
+        &self,
+        runtime: &PlaybackRuntime,
+        project: &Project,
+        graph: &CompiledGraph,
+    ) -> Result<(), EngineServiceError> {
+        let result = self.check_chains(project, graph);
+        if result.is_err() {
+            runtime.abort_retirement_activation(graph);
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod clap_restore_plan_tests {
     use super::*;
@@ -381,6 +500,92 @@ mod clap_restore_plan_tests {
                 HashSet::new()
             },
         }
+    }
+
+    fn budget_plan(lanes: u32, offset: u32, missing: bool) -> ClapRestore {
+        ClapRestore {
+            chain: chain(),
+            lanes: (offset..offset + lanes).collect(),
+            values: (offset..offset + lanes)
+                .chain(missing.then_some(1000))
+                .map(|id| (id, 0.))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn clap_mixed_budget_counts_distinct_ids_per_child() {
+        let first = effect().id();
+        let second = effect().id();
+        for (lanes, explicit, missing, replaces, required) in [
+            (255, vec![], false, false, false),
+            (256, vec![], false, false, false),
+            (257, vec![], false, true, false),
+            (
+                200,
+                (200..256).chain([0, 255]).collect(),
+                false,
+                false,
+                false,
+            ),
+            (200, (200..257).collect(), false, true, true),
+            (256, vec![], true, true, true),
+            (0, (0..257).collect(), false, false, false),
+        ] {
+            let mut restores = ClapRestores::from([
+                (first, budget_plan(lanes, 0, missing)),
+                (second, budget_plan(200, 2000, false)),
+            ]);
+            let mut decision = ClapLaneRebuilds::default();
+            let released = if lanes == 0 {
+                HashSet::from([second])
+            } else {
+                HashSet::from([first, second])
+            };
+            decision.finish(&mut restores, &released, |id| {
+                if id == first {
+                    explicit.clone()
+                } else {
+                    vec![]
+                }
+            });
+            assert_eq!(
+                decision.instances.contains(&first),
+                replaces,
+                "lanes={lanes}, edits={}",
+                explicit.len()
+            );
+            assert_eq!(decision.required.contains_key(&first), required);
+            assert_eq!(restores.contains_key(&first), !replaces);
+            assert!(!decision.instances.contains(&second));
+            assert!(restores.contains_key(&second));
+        }
+    }
+
+    #[test]
+    fn clap_mixed_budget_counts_explicit_change_that_supersedes_a_release() {
+        let id = effect().id();
+        let mut restores = ClapRestores::from([(id, budget_plan(0, 0, false))]);
+        let mut decision = ClapLaneRebuilds::default();
+        decision.finish(&mut restores, &HashSet::from([id]), |_| (0..257).collect());
+        assert!(decision.required.contains_key(&id));
+        assert!(restores.is_empty());
+    }
+
+    #[test]
+    fn clap_mixed_budget_unknown_lane_preserves_required_restore() {
+        let id = effect().id();
+        let mut restores = ClapRestores::from([(id, budget_plan(0, 0, true))]);
+        let mut decision = ClapLaneRebuilds {
+            instances: HashSet::from([id]),
+            ..Default::default()
+        };
+        decision.finish(&mut restores, &HashSet::from([id]), |_| vec![]);
+        assert!(restores.is_empty());
+        assert_eq!(
+            decision.required.get(&id).map(|plan| plan.values[&1000]),
+            Some(0.)
+        );
     }
 
     #[test]
@@ -471,9 +676,8 @@ mod clap_restore_plan_tests {
         assert!(plan.check_values(&effect).is_ok());
     }
 
-    #[test]
-    fn clap_restore_plan_only_rejects_unconsumed_required_values() {
-        let project = Project::new(
+    fn test_project(tracks: Vec<float_core::Track>) -> Project {
+        Project::new(
             float_core::ProjectMeta::new(
                 1,
                 float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
@@ -482,11 +686,47 @@ mod clap_restore_plan_tests {
                 float_core::TimeSignature::new(4, 4).unwrap(),
             )
             .unwrap(),
-            Vec::new(),
+            tracks,
             float_core::MixerState::default(),
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn clap_mixed_budget_rejects_bypassed_required_candidate() {
+        let effect = effect();
+        let id = effect.id();
+        let target = test_project(vec![float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Audio,
+            "fixture",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            Default::default(),
+        )]);
+        let graph = GraphCompiler::default()
+            .compile(&test_project(vec![]), &PlaybackMedia::default(), 1)
+            .unwrap();
+        let decision = ClapLaneRebuilds {
+            instances: HashSet::from([id]),
+            required: ClapRestores::from([(id, restore(false))]),
+        };
+        assert!(matches!(
+            decision.check_chains(&target, &graph),
+            Err(EngineServiceError::ClapRestoreUnavailable)
+        ));
+        assert!(
+            ClapLaneRebuilds::default()
+                .check_chains(&target, &graph)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clap_restore_plan_only_rejects_unconsumed_required_values() {
+        let project = test_project(vec![]);
         let service = EngineService::new(
             CommandBus::new(project.clone()),
             PlaybackMedia::default(),
@@ -4325,11 +4565,12 @@ impl EngineService {
         before: &Project,
         after: &Project,
         restores: &mut ClapRestores,
-    ) -> HashSet<InstanceId> {
-        let mut rebuild = HashSet::new();
+    ) -> ClapLaneRebuilds {
+        let mut rebuild = ClapLaneRebuilds::default();
         if self.compiler.external_clap.is_none() {
             return rebuild;
         }
+        let mut released = HashSet::new();
         let active = |project: &Project| {
             project
                 .tracks()
@@ -4353,19 +4594,18 @@ impl EngineService {
         };
         let remaining = active(after);
         for (instance, key) in active(before).difference(&remaining) {
-            let Some(next) = after
-                .tracks()
-                .iter()
-                .flat_map(|t| t.chain())
-                .find(|e| e.id() == *instance)
-            else {
+            let Some((track, old)) = before.tracks().iter().find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .find(|e| e.id() == *instance)
+                    .map(|e| (track.id(), e))
+            }) else {
                 continue;
             };
-            let Some(old) = before
-                .tracks()
-                .iter()
-                .flat_map(|t| t.chain())
-                .find(|e| e.id() == *instance)
+            let Some(next) = after
+                .track(track)
+                .and_then(|track| track.chain().iter().find(|e| e.id() == *instance))
             else {
                 continue;
             };
@@ -4375,41 +4615,84 @@ impl EngineService {
             if !editor.chain.is_clap_child()
                 || next.plugin_id() != old.plugin_id()
                 || next.state_ref() != old.state_ref()
-                || old.params().get(key) != next.params().get(key)
+                || next.stable_slot_id() != old.stable_slot_id()
             {
                 continue;
             }
             let Some(id) = crate::graph::external_clap_parameter_id(key) else {
                 continue;
             };
+            released.insert(*instance);
+            let plan = restores.entry(*instance).or_insert_with(|| ClapRestore {
+                chain: editor.chain.clone(),
+                values: HashMap::new(),
+                lanes: HashSet::new(),
+            });
+            if old.params().get(key) != next.params().get(key) {
+                // This released ID is handled by the explicit edit or the history restore.
+                continue;
+            }
             let value = next.params().get(key).copied().or_else(|| {
                 editor
                     .chain
                     .clap_initial_value(next.state_ref().map(|v| v.hash.as_str()), id)
             });
             if let Some(value) = value {
-                let plan = restores.entry(*instance).or_insert_with(|| ClapRestore {
-                    chain: editor.chain.clone(),
-                    values: HashMap::new(),
-                    lanes: HashSet::new(),
-                });
                 plan.values.insert(id, value);
                 plan.lanes.insert(id);
             } else {
-                rebuild.insert(*instance);
+                rebuild.instances.insert(*instance);
             }
         }
-        // Lane releases must fit in one publication. Retrying cannot enlarge the queue.
-        for (id, plan) in restores.iter() {
-            if plan.lanes.len() > float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS
-                && plan.lanes.len() == plan.values.len()
-            {
-                rebuild.insert(*id);
+        rebuild.finish(restores, &released, |id| {
+            match (clap_edit_effect(before, id), clap_edit_effect(after, id)) {
+                (Some(old), Some(next)) => changed_clap_parameters(old, next)
+                    .filter_map(|(key, _)| crate::graph::external_clap_parameter_id(key))
+                    .collect(),
+                _ => Vec::new(),
             }
-        }
-        // A replacement loads the whole committed state, including other released keys.
-        restores.retain(|id, _| !rebuild.contains(id));
+        });
+        // A released lane whose value changed may have no separate update.
+        restores.retain(|_, plan| !plan.values.is_empty());
         rebuild
+    }
+
+    fn compile_clap_edit(
+        &self,
+        compiler: &GraphCompiler,
+        project: &Project,
+        pool: crate::graph::BuiltinProcessorPool,
+        rebuild: &ClapLaneRebuilds,
+    ) -> Result<CompiledGraph, EngineServiceError> {
+        let mut binaries = Vec::with_capacity(rebuild.required.len());
+        for (&id, plan) in &rebuild.required {
+            let effect =
+                clap_edit_effect(project, id).ok_or(EngineServiceError::ClapRestoreUnavailable)?;
+            let binary = pool
+                .clap_replacement_source_binary(effect, &plan.chain)
+                .ok_or(EngineServiceError::ClapRestoreUnavailable)?;
+            if !plan
+                .chain
+                .clap_edit_replacement_ready(effect.state_ref().map(|s| s.hash.as_str()))
+            {
+                return Err(EngineServiceError::ClapRestoreUnavailable);
+            }
+            binaries.push((id, binary));
+        }
+        let graph = compiler.compile_reusing(
+            project,
+            &self.media,
+            self.next_generation,
+            &pool.without_foreign_instances(rebuild.instances.iter().copied()),
+        )?;
+        if binaries
+            .iter()
+            .any(|(id, binary)| !graph.matches_clap_replacement_binary(*id, binary))
+        {
+            return Err(EngineServiceError::ClapRestoreUnavailable);
+        }
+        rebuild.check_chains(project, &graph)?;
+        Ok(graph)
     }
 
     fn plan_clap_updates(
@@ -4447,12 +4730,15 @@ impl EngineService {
                     continue;
                 };
                 let start = clap_updates.len();
-                for (key, &value) in effect.params() {
-                    if old.params().get(key) == Some(&value) {
-                        continue;
-                    }
+                for (key, value) in changed_clap_parameters(old, effect) {
                     let parameter_id = crate::graph::external_clap_parameter_id(key)
                         .ok_or_else(crate::graph::clap_edit_error)?;
+                    if restores
+                        .get(&effect.id())
+                        .is_some_and(|plan| plan.values.contains_key(&parameter_id))
+                    {
+                        continue;
+                    }
                     clap_updates.push((
                         editor.chain.clone(),
                         float_plugin_sandbox::SandboxParameterEvent {
@@ -4746,8 +5032,17 @@ impl EngineService {
         let mut publication = None;
         let compiler = self.edit_graph_compiler(capture.as_ref());
         let mut restores = ClapRestores::new();
-        let rebuild = self.plan_lane_releases(staged_bus.project(), draft.project(), &mut restores);
+        let mut rebuild =
+            self.plan_lane_releases(staged_bus.project(), draft.project(), &mut restores);
         restores.retain(|id, _| !force_rebuild && !preset_reloads.contains(id));
+        rebuild
+            .required
+            .retain(|id, _| !force_rebuild && !preset_reloads.contains(id));
+        if !rebuild.required.is_empty() {
+            staged_bus
+                .clone()
+                .commit_draft(draft.clone(), context.clone())?;
+        }
         let graph = if force_rebuild {
             publication = Some(self.runtime.begin_publication(staged_bus.project())?);
             // A failed active graph may contain a dynamic vendor latency report that
@@ -4761,15 +5056,14 @@ impl EngineService {
             let reserved =
                 publication.insert(self.runtime.begin_publication(staged_bus.project())?);
             Some(
-                compiler.compile_reusing(
+                self.compile_clap_edit(
+                    &compiler,
                     draft.project(),
-                    &self.media,
-                    self.next_generation,
-                    &self
-                        .runtime
+                    self.runtime
                         .publication_pool(reserved, staged_bus.project())
                         .with_foreign_mutable_updates()
-                        .without_foreign_instances(preset_reloads.iter().copied().chain(rebuild)),
+                        .without_foreign_instances(preset_reloads.iter().copied()),
+                    &rebuild,
                 )?,
             )
         };
@@ -4824,6 +5118,9 @@ impl EngineService {
             })
             .transpose()?;
         let graph_rebuilt = graph.is_some();
+        if let Some(graph) = &graph {
+            rebuild.recheck_after_activation(&self.runtime, staged_bus.project(), graph)?;
+        }
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref())?;
         self.bus = staged_bus;
         if let Some(graph) = graph {
@@ -5634,12 +5931,12 @@ impl EngineService {
             .builtin_processor_pool(self.bus.project())
             .without_builtins()
             .proposing_clap_updates();
-        let graph = self.compiler.compile_reusing(
+        let rebuild = self.plan_lane_releases(
+            self.bus.project(),
             draft.project(),
-            &self.media,
-            self.next_generation,
-            &pool,
-        )?;
+            &mut ClapRestores::new(),
+        );
+        let graph = self.compile_clap_edit(&self.compiler, draft.project(), pool, &rebuild)?;
         self.validate_clap_insertions(draft.project(), &graph, &batch.commands)?;
         Self::register_graph_instruments(&mut self.bus, draft.project(), &graph);
         self.bus.validate_draft_instruments(&draft)?;
@@ -6818,16 +7115,14 @@ impl EngineService {
         } else {
             // Callback adoption stays reserved from processor selection through publication.
             let publication = self.runtime.begin_publication(base.project())?;
-            let graph = self.edit_graph_compiler(capture.as_ref()).compile_reusing(
+            let graph = self.compile_clap_edit(
+                &self.edit_graph_compiler(capture.as_ref()),
                 candidate.project(),
-                &self.media,
-                self.next_generation,
-                &self
-                    .runtime
+                self.runtime
                     .publication_pool(&publication, base.project())
                     .with_foreign_mutable_updates()
-                    .without_foreign_instances(rebuild)
                     .live_clap_history(restores.keys().copied()),
+                &rebuild,
             )?;
             Some((publication, graph))
         };
@@ -6849,6 +7144,9 @@ impl EngineService {
             })
             .transpose()?;
         let graph_rebuilt = graph.is_some();
+        if let Some((_, graph)) = &graph {
+            rebuild.recheck_after_activation(&self.runtime, candidate.project(), graph)?;
+        }
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
         if let Some((publication, graph)) = graph {
@@ -6951,16 +7249,14 @@ impl EngineService {
         } else {
             // Callback adoption stays reserved from processor selection through publication.
             let publication = self.runtime.begin_publication(base.project())?;
-            let graph = self.edit_graph_compiler(capture.as_ref()).compile_reusing(
+            let graph = self.compile_clap_edit(
+                &self.edit_graph_compiler(capture.as_ref()),
                 candidate.project(),
-                &self.media,
-                self.next_generation,
-                &self
-                    .runtime
+                self.runtime
                     .publication_pool(&publication, base.project())
                     .with_foreign_mutable_updates()
-                    .without_foreign_instances(rebuild)
                     .live_clap_history(restores.keys().copied()),
+                &rebuild,
             )?;
             Some((publication, graph))
         };
@@ -6982,6 +7278,9 @@ impl EngineService {
             })
             .transpose()?;
         let graph_rebuilt = graph.is_some();
+        if let Some((_, graph)) = &graph {
+            rebuild.recheck_after_activation(&self.runtime, candidate.project(), graph)?;
+        }
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
         if let Some((publication, graph)) = graph {

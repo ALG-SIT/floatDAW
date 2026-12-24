@@ -5951,6 +5951,30 @@ impl SandboxGainChain {
         }
         self.deliver_clap_value(event, playing);
     }
+    /// Whether a planned edit can replace this child from its committed state.
+    /// Does not consume a restore receipt or stop the audio callback.
+    pub fn clap_edit_replacement_ready(&self, state: Option<&str>) -> bool {
+        if !self.clap_child
+            || self.poll_health() != PluginHealth::Available
+            || self.clap_delivery_failed()
+            || self.has_input_gap()
+            || self.recovery_pending()
+            || self.may_have_vendor_edits()
+            || self.reflected_state().as_ref().map(|hash| hash.as_deref()) != Some(state)
+            || self.transport.require_certain_parameter_controls().is_err()
+        {
+            return false;
+        }
+        self.clap_restoring.lock().is_ok_and(|ids| {
+            !ids.values().any(Option::is_none)
+                || (self.clap_pending.iter().all(|(key, _)| {
+                    let key = key.load(Ordering::Acquire);
+                    key != u64::MAX - 1
+                        && !u32::try_from(key).is_ok_and(|id| ids.get(&id) == Some(&None))
+                }) && self.settled_control_input_sequence().is_some())
+        })
+    }
+
     /// Only under callback exclusion. A pending lane release is already represented
     /// by the committed state; a pending missing-key Undo is not interchangeable.
     pub fn pending_clap_lanes_only(&self) -> bool {
@@ -15559,6 +15583,44 @@ mod clap_initial_trust_tests {
         assert_eq!(chain.clap_initial_value(Some("a"), 0), Some(0.5));
         chain
     }
+    #[test]
+    fn clap_edit_replacement_distinguishes_pending_restore_origins() {
+        let mut chain = ready();
+        let generation = chain
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        chain
+            .clap_pending
+            .push((AtomicU64::new(0), AtomicU64::new(0)));
+        chain
+            .clap_restoring
+            .lock()
+            .unwrap()
+            .insert(0, Some(generation));
+        assert!(chain.clap_edit_replacement_ready(Some("a")));
+        chain.clap_restoring.lock().unwrap().insert(0, None);
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        chain.clap_pending[0].0.store(u64::MAX, Ordering::Release);
+        assert!(chain.clap_edit_replacement_ready(Some("a")));
+    }
+
+    #[test]
+    fn clap_edit_queue_capacity_counts_new_ids_only() {
+        let mut chain = ready();
+        chain.clap_pending = (0..MAX_BLOCK_PARAM_EVENTS)
+            .map(|index| {
+                (
+                    AtomicU64::new(if index == 0 { 0 } else { u64::MAX }),
+                    AtomicU64::new(0),
+                )
+            })
+            .collect();
+        assert!(chain.can_queue_clap_parameters(0..256));
+        assert!(!chain.can_queue_clap_parameters(1..257));
+        assert!(chain.can_queue_clap_parameters(1..256));
+    }
+
     #[test]
     fn pending_release_never_masks_delivery_failure() {
         let mut chain = ready();

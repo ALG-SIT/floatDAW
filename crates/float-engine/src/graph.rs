@@ -1507,7 +1507,7 @@ impl ExternalClapCatalog {
     }
 }
 
-type ClapBinary = (PathBuf, Option<std::time::SystemTime>);
+pub(crate) type ClapBinary = (PathBuf, Option<std::time::SystemTime>);
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
 #[derive(Clone, Default)]
@@ -6776,6 +6776,19 @@ impl CompiledGraph {
                 .store(mix_ramp_samples(track.sample_rate), Ordering::Release);
         }
         true
+    }
+
+    /// Compare the pinned resolver decision and reject a file change during preparation.
+    pub(crate) fn matches_clap_replacement_binary(
+        &self,
+        instance: InstanceId,
+        expected: &ClapBinary,
+    ) -> bool {
+        let Some((path, Some(modified))) = self.clap_binaries.get(&instance) else {
+            return false;
+        };
+        self.clap_binaries.get(&instance) == Some(expected)
+            && std::fs::metadata(path).and_then(|m| m.modified()).ok() == Some(*modified)
     }
 
     /// Polls non-RT sandbox process state and returns health for UI/API surfacing.
@@ -12780,6 +12793,21 @@ impl BuiltinProcessorPool {
                 .retain(|_, entry| !entry.effects.iter().any(|effect| effect.id() == instance));
         }
         self
+    }
+
+    pub(crate) fn clap_replacement_source_binary(
+        &self,
+        effect: &float_core::EffectInstance,
+        chain: &Arc<SandboxGainChain>,
+    ) -> Option<ClapBinary> {
+        let source = self.foreign.get(&effect.id())?;
+        (Arc::ptr_eq(&source.processor, chain)
+            && source.effect.plugin_id() == effect.plugin_id()
+            && source.effect.stable_slot_id() == effect.stable_slot_id()
+            && source.effect.state_ref() == effect.state_ref()
+            && source.effect.media_slots() == effect.media_slots())
+        .then(|| source.clap_binary.clone())
+        .flatten()
     }
 
     pub(crate) fn live_clap_history(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
