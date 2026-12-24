@@ -9902,9 +9902,9 @@ impl CompiledGraph {
                     // Even idle RT blocks stage MIDI (pitch-bend range) and parameters.
                     // Without a submission the input slot stays Writing and blocks capture.
                     // Offline graphs need wet processing only for the delayed dry path.
-                    let continuous_bypass =
-                        processor.is_bypassed() && (!offline || processor.bypass_delay.is_some());
-                    // Continue wet CPU, state, context and events even while muted.
+                    let bypassed = processor.is_bypassed();
+                    let control_only = bypassed && processor.bypass_delay.is_none();
+                    // With a dry delay, keep processing the wet path even while muted.
                     // Input buses already hold the original plane, so the plane can
                     // retain delayed dry without another scratch allocation.
                     if let Some(delay) = &processor.bypass_delay {
@@ -9913,13 +9913,13 @@ impl CompiledGraph {
                                 load(&staged.plane_left, frame),
                                 load(&staged.plane_right, frame),
                             );
-                            if continuous_bypass {
+                            if bypassed {
                                 store(&staged.plane_left, frame, left);
                                 store(&staged.plane_right, frame, right);
                             }
                         }
                     }
-                    if processor.is_bypassed() && !continuous_bypass {
+                    if control_only && (offline || !stage.chain.has_staged_input()) {
                         stage.abandon_quantum();
                         // A bypassed instance passes the plane through untouched. Its
                         // buses are silent, so routes tapping them must not replay the
@@ -10043,7 +10043,7 @@ impl CompiledGraph {
                                 Ok(float_plugin_sandbox::SandboxOfflineBlockOutcome::Ready(block)
                                     | float_plugin_sandbox::SandboxOfflineBlockOutcome::Priming(block)) => (block, false),
                                 Err(_) => {
-                                    if !continuous_bypass {
+                                    if !bypassed {
                                         first_failure.get_or_insert(processor_failure);
                                     }
                                     for bus in &stage.outputs {
@@ -10111,7 +10111,7 @@ impl CompiledGraph {
                             Err(_) => {
                                 // A continuously bypassed stage renders only its
                                 // delayed dry path; Legacy never runs it at all.
-                                if !continuous_bypass {
+                                if !bypassed {
                                     first_failure.get_or_insert(processor_failure);
                                 }
                                 for bus in &stage.outputs {
@@ -10154,7 +10154,7 @@ impl CompiledGraph {
                     if isolate {
                         // Report the exact block that loses wet audio. A final latency
                         // read misses A -> B -> A and can blame a change after the last block.
-                        if offline && !continuous_bypass {
+                        if offline && !bypassed {
                             first_failure.get_or_insert(GraphRenderFailure::LatencyChanged(
                                 processor.instance_id,
                             ));
@@ -10242,12 +10242,20 @@ impl CompiledGraph {
                             }
                             None => (0.0, 0.0),
                         };
-                        if !continuous_bypass {
+                        if !bypassed {
                             store(&staged.plane_left, frame, left);
                             store(&staged.plane_right, frame, right);
                         }
                     }
-                    if continuous_bypass {
+                    // The next submission returns this packet's wet output. Restart
+                    // with a silent FIFO and discard that audio, not the DSP receipt.
+                    if control_only {
+                        for fifo in stage.fifos.iter().flatten() {
+                            fifo.clear_after_gap(stage.fifo_delay, 0);
+                        }
+                        stage.discard_prior_receipt.store(true, Ordering::Relaxed);
+                    }
+                    if bypassed {
                         for bus in &stage.aligned {
                             for frame in 0..frames {
                                 store(bus.left(), frame, 0.0);
@@ -12872,8 +12880,8 @@ impl BuiltinProcessorPool {
 }
 
 struct CompiledProcessor {
-    /// Music's fixed-latency dry path. Warmed even while active, without feeding
-    /// bypassed DSP; retained with an adopted instance, never allocated on RT.
+    /// Music's fixed-latency dry path. Warmed even while active;
+    /// retained with an adopted instance, never allocated on RT.
     bypass_delay: Option<Arc<crate::bus_stage::RouteDelay>>,
     instance_id: InstanceId,
     /// Plug-in identifier, kept for control-side processor reuse. Never read on RT.
@@ -12881,8 +12889,8 @@ struct CompiledProcessor {
     latency_samples: std::sync::atomic::AtomicU32,
     /// RT-visible bypass, so `SetEffectEnabled` never has to rebuild the graph.
     ///
-    /// A bypassed processor keeps its instance and its DSP memory; it just stops
-    /// being fed. Compiling the effect away instead would destroy that memory on
+    /// A bypassed processor keeps its instance and its DSP memory.
+    /// Compiling the effect away instead would destroy that memory on
     /// every toggle (phase 0086).
     bypassed: AtomicBool,
     processor: CompiledProcessorKind,

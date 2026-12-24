@@ -6122,6 +6122,15 @@ impl SandboxGainChain {
         })
     }
 
+    /// Whether the next input slot is being staged for publication. The RT
+    /// producer checks this after queuing events, not as proof of DSP receipt.
+    pub fn has_staged_input(&self) -> bool {
+        let next = self.input_sequence.load(Ordering::Acquire).wrapping_add(1);
+        self.transport
+            .input_owner_load(next as usize % SANDBOX_RING_BLOCKS)
+            == protocol_v2::SlotOwner::Writing as u32
+    }
+
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
     pub fn push_midi_event(&self, event: SandboxMidiEvent) -> bool {
         self.midi_input_revision.fetch_add(1, Ordering::AcqRel);
