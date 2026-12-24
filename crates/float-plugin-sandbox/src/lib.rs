@@ -5639,6 +5639,21 @@ impl SandboxGainChain {
         }
     }
 
+    /// A scheduling hint for non-RT graph preparation, not a quiescence proof.
+    /// Include the interval before the VST3 worker notices the new input epoch.
+    pub fn control_thread_reset_pending(&self) -> bool {
+        if !self.reset_requires_control_thread || self.health() == PluginHealth::Crashed {
+            return false;
+        }
+        let sequence = self.transport.input_sequence().load(Ordering::Acquire);
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let epoch = self
+            .transport
+            .atomic_u64(INPUT_TRANSPORT_EPOCH_BASE + block * 8)
+            .load(Ordering::Acquire);
+        sequence != 0 && !self.automation_epoch_is_ready(epoch)
+    }
+
     /// Whether generated lane values can be applied without retirement by a native
     /// epoch reset. A first epoch needs no reset; changed epochs replay their lane
     /// after reset acknowledgement, never as unreceipted manual controls.

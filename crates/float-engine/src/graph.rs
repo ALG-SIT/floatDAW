@@ -7727,6 +7727,14 @@ impl CompiledGraph {
         })
     }
 
+    pub(crate) fn shared_reset_pending(&self, candidate: &Self) -> bool {
+        self.tracks.iter().flat_map(|t| &t.processors).any(|p| {
+            matches!(&p.processor, CompiledProcessorKind::SandboxGain(chain)
+                if chain.control_thread_reset_pending()
+                    && candidate.shares_sandbox_chain(p.instance_id, chain))
+        })
+    }
+
     /// Freezes retained sandbox publishers that the candidate graph actually shares.
     pub(crate) fn begin_sandbox_activation_quiesce(&self, candidate: &Self) {
         for track in &self.tracks {

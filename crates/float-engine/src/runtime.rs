@@ -1016,6 +1016,20 @@ impl PlaybackRuntime {
         self.prepare_graph_activation_within(candidate, existing_guard, EDIT_ACTIVATION_WAIT)
     }
 
+    /// Let a shared VST3 child finish a transport reset while the old graph
+    /// still renders. This is only a hint: activation must recheck the actual
+    /// source and all receipts under callback exclusion even after a timeout.
+    pub(crate) fn await_reinstantiate_reset(&self, candidate: &CompiledGraph) {
+        if self.event_receiver.is_some() || self.transport.plugin_state_capture_active() {
+            return;
+        }
+        let source = self.graph_activation_source();
+        let deadline = Instant::now() + EDIT_ACTIVATION_WAIT;
+        while source.shared_reset_pending(candidate) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// [`Self::prepare_graph_activation`] with a caller-selected wait.
     pub(crate) fn prepare_graph_activation_within(
         &self,
