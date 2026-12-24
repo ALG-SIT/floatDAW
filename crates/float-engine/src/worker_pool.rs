@@ -2485,6 +2485,13 @@ pub(crate) mod m4_tests {
         }
         assert!(graph.state_is_quiescent());
         assert_eq!(control.worker_done_seq[0].load(Ordering::Acquire), sequence);
+        // The reaper releases the resource permits after the DSP lease, so a
+        // quiescent graph does not yet mean that all eight workers are available.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while PROCESS_BUDGET.lock().unwrap().workers != 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(PROCESS_BUDGET.lock().unwrap().workers, 0);
         assert!(
             DeadlineWorkerPool::new(
                 Arc::clone(&current),
