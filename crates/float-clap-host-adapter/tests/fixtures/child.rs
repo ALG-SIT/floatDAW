@@ -94,6 +94,7 @@ struct Data {
     stops: u32,
     /// f64 bits. Main reads the value while audio writes it.
     db: std::sync::atomic::AtomicU64,
+    wide: Option<[std::sync::atomic::AtomicU64; 300]>,
     voice: f32,
     delay: usize,
     pending: u8,
@@ -157,6 +158,9 @@ unsafe extern "C" fn create(
         starts: 0,
         stops: 0,
         db: std::sync::atomic::AtomicU64::new(DEFAULT_DB.to_bits()),
+        wide: marker("mixed-budget").then(|| std::array::from_fn(|_| {
+            std::sync::atomic::AtomicU64::new(0)
+        })),
         voice: 0.,
         delay: 0,
         pending: 37,
@@ -281,7 +285,13 @@ unsafe extern "C" fn save(p: *const clap_plugin, s: *const clap_ostream) -> bool
     if id(p) == c"test.gain" {
         if LOG.is_some_and(|dir|std::path::Path::new(dir).join("fail-save").exists()){return false;}
         let bytes = gain(p).to_le_bytes();
-        return (*s).write.unwrap()(s, bytes.as_ptr().cast(), 8) == 8;
+        if (*s).write.unwrap()(s, bytes.as_ptr().cast(), 8) != 8 {
+            return false;
+        }
+        return data(p).wide.as_ref().is_none_or(|wide| wide.iter().all(|value| {
+            let bytes = value.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes();
+            (*s).write.unwrap()(s, bytes.as_ptr().cast(), 8) == 8
+        }));
     }
     (*s).write.unwrap()(s, addr_of!(data(p).pending).cast(), 1) == 1
 }
@@ -290,6 +300,21 @@ unsafe extern "C" fn load(p: *const clap_plugin, s: *const clap_istream) -> bool
         return quiet();
     }
     if id(p) == c"test.gain" {
+        if marker("reject-mixed-load") { return false; }
+        if marker("touch-during-mixed-load") {
+            let path = std::path::Path::new(LOG.unwrap()).join("fixture.clap");
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.access_mode(0x100);
+            }
+            #[cfg(not(windows))]
+            options.write(true);
+            options.open(path).unwrap().set_modified(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(120),
+            ).unwrap();
+        }
         let mut bytes = [0u8; 8];
         if (*s).read.unwrap()(s, bytes.as_mut_ptr().cast(), 8) != 8 {
             return false;
@@ -299,6 +324,14 @@ unsafe extern "C" fn load(p: *const clap_plugin, s: *const clap_istream) -> bool
             return false;
         }
         self::db(p).store(db.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(wide) = &data(p).wide {
+            for (i, value) in wide.iter().enumerate() {
+                let n = (*s).read.unwrap()(s, bytes.as_mut_ptr().cast(), 8);
+                if i == 0 && n == 0 { break; } // Seed blobs can contain just the primary gain.
+                if n != 8 { return false; }
+                value.store(u64::from_le_bytes(bytes), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         return true;
     }
     let mut n = 0u8;
@@ -387,7 +420,9 @@ unsafe extern "C" fn note_get(
     true
 }
 fn parameter_count() -> u32 {
-    if LOG.is_some_and(|dir| std::path::Path::new(dir).join("many").exists()) {
+    if marker("mixed-budget") {
+        300
+    } else if marker("many") {
         260
     } else {
         3
@@ -467,6 +502,13 @@ unsafe extern "C" fn value(p: *const clap_plugin, key: u32, out: *mut f64) -> bo
         let before = CALLS.load(SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(100));
         out.write(f64::from(CALLS.load(SeqCst) - before));
+        return true;
+    }
+    let wide = &*addr_of!((*(*p).plugin_data.cast::<Data>()).wide);
+    if let Some(value) = wide.as_ref().and_then(|wide| {
+        (key > 8).then(|| wide.get((key - 7) as usize)).flatten()
+    }) {
+        out.write(f64::from_bits(value.load(std::sync::atomic::Ordering::Relaxed)));
         return true;
     }
     // SAFETY: the host supplies one writable f64. Audio may be running.
@@ -650,10 +692,14 @@ unsafe extern "C" fn process(
             }
             index += 1;
             match (*event).type_ {
-                CLAP_EVENT_PARAM_VALUE => d.db.store(
-                    (*event.cast::<clap_event_param_value>()).value.to_bits(),
-                    std::sync::atomic::Ordering::Relaxed,
-                ),
+                CLAP_EVENT_PARAM_VALUE => {
+                    let event = &*event.cast::<clap_event_param_value>();
+                    let cell = match &d.wide {
+                        Some(wide) if event.param_id > 8 => &wide[(event.param_id - 7) as usize],
+                        _ => &d.db,
+                    };
+                    cell.store(event.value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                }
                 CLAP_EVENT_NOTE_ON => d.voice = 0.5,
                 CLAP_EVENT_NOTE_OFF => d.voice = 0.,
                 _ => (),
@@ -706,7 +752,10 @@ unsafe extern "C" fn process(
                 b"test.abort" if LOG.is_some() => -x,
                 b"test.gain" => {
                     let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
-                    x * 10f32.powf(db as f32 / 20.)
+                    let trim = d.wide.as_ref().map_or(0., |wide| {
+                        f64::from_bits(wide[2].load(std::sync::atomic::Ordering::Relaxed))
+                    });
+                    x * 10f32.powf((db + trim) as f32 / 20.)
                 }
                 b"test.delay" => std::mem::replace(&mut d.ring[ch][d.pos], x),
                 b"test.aux" => x + *(*(*b.audio_inputs.add(1)).data32).add(frame),
