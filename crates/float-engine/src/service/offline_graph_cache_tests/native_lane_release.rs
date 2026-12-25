@@ -651,7 +651,14 @@ fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
             instance: id,
             chain,
             token,
-            readings: [(0, 0.8), (1, 0.7), (2, 0.3), (4, 1e100), (5, f64::NAN)].into(),
+            readings: [
+                (0, 0.8),
+                (1, 0.7),
+                (2, f64::from(0.3_f32)),
+                (4, 1e100),
+                (5, f64::NAN),
+            ]
+            .into(),
         }],
     };
     assert!(

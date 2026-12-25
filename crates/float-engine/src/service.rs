@@ -8303,6 +8303,8 @@ impl EngineService {
                     if let Some(id) = crate::graph::sandbox_parameter_id(key)
                         && let Some(&value) = b.readings.get(&id)
                         && value != effect.params()[key]
+                        // A plain f32 echo must not split otherwise identical history snapshots.
+                        && value != f64::from(effect.params()[key] as f32)
                         && !b.chain.native_restore_pending_for(id)
                         && !native_lanes(bus.project())
                             .any(|(target, _, _)| target == (instance, id))
