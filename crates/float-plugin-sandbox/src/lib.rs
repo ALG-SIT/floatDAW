@@ -1926,6 +1926,8 @@ pub struct SandboxGainChain {
     // Control -> RT. A graph activation may have closed the submission gate;
     // carry committed edits across it, including intervening replans.
     clap_pending: Vec<(AtomicU64, AtomicU64)>,
+    native_restore_pending: AtomicBool,
+    native_restores: std::sync::OnceLock<Vec<(AtomicU64, AtomicU64)>>,
     clap_delivery_failed: std::sync::atomic::AtomicBool,
 
     cross_process: bool,
@@ -1957,6 +1959,10 @@ pub struct SandboxGainChain {
     render_cursor: AtomicU64,
     output_sequence: AtomicU64,
     offline_render_base: AtomicU64,
+    // Parent-only provenance for the single unpublished input. The shared
+    // per-block mask cannot distinguish individual points in a mixed packet.
+    staged_generated: [AtomicBool; MAX_BLOCK_PARAM_EVENTS],
+    staged_base_gain: AtomicU64,
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
     /// Frames already assembled into the next packet by an accumulating host
@@ -3992,6 +3998,8 @@ impl SandboxGainChain {
             clap_initial: Default::default(),
             clap_child: false,
             clap_pending: Vec::new(),
+            native_restore_pending: AtomicBool::new(false),
+            native_restores: Default::default(),
             clap_delivery_failed: std::sync::atomic::AtomicBool::new(false),
 
             cross_process,
@@ -4022,6 +4030,8 @@ impl SandboxGainChain {
             render_cursor: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
             offline_render_base: AtomicU64::new(0),
+            staged_generated: std::array::from_fn(|_| AtomicBool::new(false)),
+            staged_base_gain: AtomicU64::new(1.0_f64.to_bits()),
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
             event_offset_base: AtomicU32::new(0),
@@ -4141,6 +4151,12 @@ impl SandboxGainChain {
         if let Ok(mut reflected) = self.reflected_state.lock() {
             *reflected = Some(hash);
         }
+    }
+
+    /// Simulate a successful window open without presenting a native view.
+    #[cfg(feature = "test-control-reset")]
+    pub fn mark_editor_opened_for_test(&self) {
+        self.editor_opened.store(true, Ordering::Release);
     }
 
     /// Whether the plug-in's own window was opened for this child.
@@ -4519,7 +4535,53 @@ impl SandboxGainChain {
         if self.accepts_midi {
             self.transport.discard_staged_offline_midi(base + 1);
         }
+        if !self.clap_child {
+            self.discard_staged_offline_automation(base + 1);
+        }
         self.queue_offline_controllers(&[64, 123])
+    }
+
+    // The offline owner is serialized. Keep committed controls in order even
+    // when a cancelled block interleaved them with generated automation.
+    fn discard_staged_offline_automation(&self, sequence: u64) {
+        let t = &self.transport;
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        if t.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32
+            || t.parameter_origins(block).load(Ordering::Acquire) & 1 == 0
+        {
+            return;
+        }
+        let count = t
+            .param_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        let mut kept = 0;
+        let mut gain = self.staged_base_gain.load(Ordering::Relaxed);
+        for i in 0..count {
+            if self.staged_generated[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let id = t.param_event_id(block, i).load(Ordering::Relaxed);
+            let value = t.param_event_value(block, i).load(Ordering::Relaxed);
+            if id == 0 {
+                gain = value;
+            }
+            if kept != i {
+                t.param_event_id(block, kept).store(id, Ordering::Relaxed);
+                t.param_event_value(block, kept)
+                    .store(value, Ordering::Relaxed);
+                t.param_event_offset(block, kept).store(
+                    t.param_event_offset(block, i).load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                self.staged_generated[kept].store(false, Ordering::Relaxed);
+            }
+            kept += 1;
+        }
+        t.gain_bits().store(gain, Ordering::Release);
+        t.parameter_origins(block).fetch_and(!1, Ordering::AcqRel);
+        t.param_event_count(block)
+            .store(kept as u32, Ordering::Release);
     }
 
     /// Queues All Sound Off before the final silent drain of offline warmup.
@@ -5947,6 +6009,14 @@ impl SandboxGainChain {
             .parameter_origins(block)
             .fetch_or(origin, Ordering::AcqRel);
         let index = current_count as usize;
+        self.staged_generated[index].store(origin == 1, Ordering::Relaxed);
+        // The gain fixture reads a mirror updated immediately, before publication.
+        if index == 0 {
+            self.staged_base_gain.store(
+                self.transport.gain_bits().load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         let sample_offset = event
             .sample_offset
             .saturating_add(self.event_offset_base.load(Ordering::Acquire));
@@ -6001,14 +6071,24 @@ impl SandboxGainChain {
     /// Check capacity before committing a Service batch. The only concurrent
     /// consumer can free slots but cannot add another pending ID.
     pub fn can_queue_clap_parameters(&self, ids: impl Iterator<Item = u32>) -> bool {
-        let free = self
-            .clap_pending
+        Self::can_queue(&self.clap_pending, ids)
+    }
+    /// Service thread only. Reserve storage before committing a native lane release.
+    pub fn can_queue_native_restores(&self, ids: impl Iterator<Item = u32>) -> bool {
+        let slots = self.native_restores.get_or_init(|| {
+            (0..MAX_BLOCK_PARAM_EVENTS)
+                .map(|_| (AtomicU64::new(u64::MAX), AtomicU64::new(0)))
+                .collect()
+        });
+        Self::can_queue(slots, ids)
+    }
+    fn can_queue(slots: &[(AtomicU64, AtomicU64)], ids: impl Iterator<Item = u32>) -> bool {
+        let free = slots
             .iter()
             .filter(|(key, _)| key.load(Ordering::Acquire) == u64::MAX)
             .count();
         ids.filter(|&id| {
-            !self
-                .clap_pending
+            !slots
                 .iter()
                 .any(|(key, _)| key.load(Ordering::Acquire) == u64::from(id))
         })
@@ -6021,9 +6101,23 @@ impl SandboxGainChain {
         if !self.clap_child || !self.parameter_event_is_valid(event) {
             return false;
         }
+        Self::queue_parameter(&self.clap_pending, event)
+    }
+    /// Enqueue a committed native override after capacity and value validation.
+    pub fn queue_native_restore(&self, event: SandboxParameterEvent) -> bool {
+        let queued = self
+            .native_restores
+            .get()
+            .is_some_and(|slots| Self::queue_parameter(slots, event));
+        if queued {
+            self.native_restore_pending.store(true, Ordering::Release);
+        }
+        queued
+    }
+    fn queue_parameter(slots: &[(AtomicU64, AtomicU64)], event: SandboxParameterEvent) -> bool {
         let id = u64::from(event.parameter_id);
         for expected in [id, u64::MAX] {
-            for (key, value) in &self.clap_pending {
+            for (key, value) in slots {
                 if key.load(Ordering::Acquire) == expected
                     && key
                         .compare_exchange(
@@ -6044,7 +6138,23 @@ impl SandboxGainChain {
     }
     /// Single audio consumer, after activation resumes, before generated lanes.
     pub fn drain_clap_parameters(&self) {
-        for (key, value) in &self.clap_pending {
+        self.drain_pending(&self.clap_pending);
+    }
+    /// Drain retained native overrides only after the activation gate reopens.
+    /// OnceLock::get does not wait for initialization on the control thread.
+    pub fn drain_native_restores(&self, epoch: u64) {
+        if self.native_restore_pending.load(Ordering::Acquire)
+            && self.automation_epoch_is_ready(epoch)
+            && let Some(slots) = self.native_restores.get()
+            && self.native_restore_pending.swap(false, Ordering::AcqRel)
+            && !self.drain_pending(slots)
+        {
+            self.native_restore_pending.store(true, Ordering::Release);
+        }
+    }
+    fn drain_pending(&self, slots: &[(AtomicU64, AtomicU64)]) -> bool {
+        let mut complete = true;
+        for (key, value) in slots {
             let id = key.load(Ordering::Acquire);
             let Ok(parameter_id) = u32::try_from(id) else {
                 continue;
@@ -6061,8 +6171,10 @@ impl SandboxGainChain {
                 value: f64::from_bits(value.load(Ordering::Relaxed)),
             };
             let consumed = self.push_parameter_event(event);
+            complete &= consumed;
             key.store(if consumed { u64::MAX } else { id }, Ordering::Release);
         }
+        complete
     }
     /// Non-RT stopped edit. If flush is absent or ignored, retain the event for process.
     pub fn flush_clap_parameter(&self, event: SandboxParameterEvent) -> Result<(), SandboxError> {
@@ -14002,8 +14114,7 @@ impl SandboxTransport {
         if self.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32 {
             return;
         }
-        // Notes and controllers are rebuilt from the new timeline. Parameter
-        // events may be pending committed values, so leave their queue alone.
+        // Notes and controllers are rebuilt from the new timeline.
         self.note_event_count(block).store(0, Ordering::Release);
     }
 
@@ -19349,6 +19460,39 @@ mod editor_event_tests {
             chain.poll_activation_quiesce_status(),
             SandboxActivationQuiesceStatus::RecreateRequired
         );
+    }
+
+    #[test]
+    fn native_lane_restore_waits_for_epoch_and_retries_rejected_submission() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        assert!(chain.can_queue_native_restores([0].into_iter()));
+        assert!(chain.queue_native_restore(SandboxParameterEvent {
+            parameter_id: 0,
+            sample_offset: 0,
+            value: 0.375
+        }));
+        chain.cross_process = true;
+        chain
+            .transport
+            .atomic_u32(EPOCH_ACCEPTED_VALID)
+            .store(1, Ordering::Release);
+        chain
+            .transport
+            .atomic_u64(EPOCH_ACCEPTED_TARGET)
+            .store(1, Ordering::Release);
+        chain.drain_native_restores(2);
+        chain.cross_process = false;
+        assert!(chain.native_restore_pending.load(Ordering::Acquire));
+        chain.begin_activation_quiesce();
+        chain.drain_native_restores(2);
+        assert!(chain.native_restore_pending.load(Ordering::Acquire));
+        chain.resume_activation_quiesce();
+        chain.drain_native_restores(2);
+        assert!(!chain.native_restore_pending.load(Ordering::Acquire));
+        chain.process_block_offline(64);
+        let events = chain.published_parameter_events_for_test();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, 0.375);
     }
 
     #[test]

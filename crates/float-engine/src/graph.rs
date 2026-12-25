@@ -80,7 +80,7 @@ pub(crate) fn external_clap_parameter_id(parameter: &str) -> Option<u32> {
 }
 
 // The staged producer and the direct setter accept the same legacy IDs.
-fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
+pub(crate) fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
     if parameter == "gain" {
         Some(0)
     } else {
@@ -6478,6 +6478,7 @@ impl CompiledGraph {
                 .map(|track| (track.id, track.compensated_delay.load(Ordering::Acquire)))
                 .collect(),
             allow_foreign_mutable_updates: false,
+            lane_edits: Default::default(),
             live_clap_history: Default::default(),
             propose_clap_updates: false,
             attempt_local_clap_starts: Default::default(),
@@ -6520,6 +6521,21 @@ impl CompiledGraph {
                     || !processor.is_bypassed()
                     || processor.bypass_delay.is_some()
             })
+    }
+
+    /// Let a released lane settle on its explicit value during the warmup, not
+    /// in the first exported block.
+    pub(crate) fn drain_offline_native_restores(&self) {
+        for track in &self.tracks {
+            let epoch = track.native_automation_epoch.load(Ordering::Acquire);
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && !chain.is_clap_child()
+                {
+                    chain.drain_native_restores(epoch);
+                }
+            }
+        }
     }
 
     /// Isolated foreign processors for control-side offline preparation.
@@ -12191,13 +12207,15 @@ impl CompiledTrack {
     ) {
         if frame_offset == 0 {
             for p in &self.processors[staged.first_foreign..] {
-                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor
-                    && chain.is_clap_child()
-                    && chain.automation_epoch_is_ready(
-                        self.native_automation_epoch.load(Ordering::Acquire),
-                    )
-                {
-                    chain.drain_clap_parameters();
+                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor {
+                    let epoch = self.native_automation_epoch.load(Ordering::Acquire);
+                    if chain.is_clap_child() {
+                        if chain.automation_epoch_is_ready(epoch) {
+                            chain.drain_clap_parameters();
+                        }
+                    } else {
+                        chain.drain_native_restores(epoch);
+                    }
                 }
             }
         }
@@ -12793,6 +12811,7 @@ pub struct BuiltinProcessorPool {
     foreign: HashMap<InstanceId, PooledForeignProcessor>,
     hosted: HashMap<TrackId, PooledHostedChain>,
     allow_foreign_mutable_updates: bool,
+    lane_edits: std::collections::HashSet<InstanceId>,
     live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
     attempt_local_clap_starts: std::collections::HashSet<InstanceId>,
@@ -12976,6 +12995,11 @@ impl BuiltinProcessorPool {
         .flatten()
     }
 
+    // Only lane transitions whose parameter writes are reserved separately.
+    pub(crate) fn with_lane_edits(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
+        self.lane_edits.extend(instances);
+        self
+    }
     pub(crate) fn live_clap_history(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
         self.live_clap_history.extend(instances);
         self
@@ -13025,6 +13049,8 @@ impl BuiltinProcessorPool {
             entry.effect.enabled() != effect.enabled() || entry.effect.params() != effect.params();
         (same_processor_identity
             && (entry.effect == *effect
+                || (self.lane_edits.contains(&effect.id())
+                    && entry.effect.enabled() == effect.enabled())
                 || ((self.allow_foreign_mutable_updates
                     || (self.propose_clap_updates && entry.processor.is_clap_child()))
                     && same_mutable_parameter_shape

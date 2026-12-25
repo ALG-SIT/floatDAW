@@ -2,6 +2,43 @@
 use super::*;
 
 #[test]
+fn offline_reset_filters_only_generated_points_even_without_midi() {
+    for mixed in [false, true] {
+        let chain = SandboxGainChain::local_fallback(0);
+        let point = SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 0.25,
+        };
+        let committed = SandboxParameterEvent {
+            sample_offset: 3,
+            value: 0.5,
+            ..point
+        };
+        assert!(chain.push_automation_parameter_event(point));
+        if mixed {
+            assert!(chain.push_parameter_event(committed));
+        }
+        assert!(chain.push_automation_parameter_event(point));
+        chain.reset_for_offline_render().unwrap();
+        chain.reset_for_offline_render().unwrap();
+        let input = [SandboxBusBuffer::new(0, 2, 128)];
+        let output = [SandboxBusBuffer::new(0, 2, 128)];
+        chain
+            .process_bus_buffers_offline_block_checked(128, &input, &output)
+            .unwrap();
+        assert_eq!(
+            chain.published_parameter_events_for_test(),
+            mixed.then_some(committed).into_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            f64::from_bits(chain.transport.gain_bits().load(Ordering::Acquire)),
+            if mixed { 0.5 } else { 1.0 }
+        );
+    }
+}
+
+#[test]
 fn audio_only_effect_offline_reset_does_not_stage_midi() {
     let chain = SandboxGainChain::local_fallback(0);
     assert!(!chain.accepts_midi());
@@ -98,6 +135,13 @@ fn first_offline_packet_after_abort(
                 .transport
                 .input_owner_store(following, protocol_v2::SlotOwner::Reading);
         }
+        assert!(
+            chain.push_automation_parameter_event(SandboxParameterEvent {
+                sample_offset: 23,
+                value: 0.75,
+                ..parameter
+            })
+        );
         assert!(chain.push_midi_event(SandboxMidiEvent {
             sample_offset: 40,
             data: [0x90, 60, 100]
