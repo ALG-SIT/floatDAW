@@ -378,11 +378,17 @@ fn changed_clap_parameters<'a>(
     })
 }
 
+type NativeLaneRestore = (
+    Arc<float_plugin_sandbox::SandboxGainChain>,
+    Vec<float_plugin_sandbox::SandboxParameterEvent>,
+);
+
 #[derive(Default)]
 struct ClapLaneRebuilds {
     // Native and CLAP releases share the exclusion list, not the CLAP restore protocol.
     instances: HashSet<InstanceId>,
     required: ClapRestores,
+    native: HashMap<InstanceId, NativeLaneRestore>,
 }
 
 impl ClapLaneRebuilds {
@@ -419,11 +425,38 @@ impl ClapLaneRebuilds {
         restores.retain(|id, _| !self.instances.contains(id));
     }
 
+    // Only after the last fallible commit check, before callback adoption.
+    fn deliver_native(&self, graph: &CompiledGraph) {
+        for (&id, (chain, events)) in &self.native {
+            if graph
+                .native_plugin_editor(id)
+                .is_some_and(|next| Arc::ptr_eq(chain, &next.chain))
+            {
+                for &event in events {
+                    let queued = chain.queue_native_restore(event);
+                    debug_assert!(queued);
+                }
+            }
+        }
+    }
     fn check_chains(
         &self,
         project: &Project,
         graph: &CompiledGraph,
     ) -> Result<(), EngineServiceError> {
+        for (&id, (chain, events)) in &self.native {
+            if graph
+                .native_plugin_editor(id)
+                .is_some_and(|next| Arc::ptr_eq(chain, &next.chain))
+                && (!events
+                    .iter()
+                    .all(|&event| chain.parameter_event_is_valid(event))
+                    || !chain
+                        .can_queue_native_restores(events.iter().map(|event| event.parameter_id)))
+            {
+                return Err(EngineServiceError::GraphPublicationConflict);
+            }
+        }
         for (id, plan) in &self.required {
             let effect =
                 clap_edit_effect(project, *id).ok_or(EngineServiceError::ClapRestoreUnavailable)?;
@@ -736,6 +769,7 @@ mod clap_restore_plan_tests {
         let decision = ClapLaneRebuilds {
             instances: HashSet::from([id]),
             required: ClapRestores::from([(id, restore(false))]),
+            ..Default::default()
         };
         assert!(matches!(
             decision.check_chains(&target, &graph),
@@ -3037,14 +3071,20 @@ fn native_lane_targets(project: &Project) -> impl Iterator<Item = (InstanceId, u
 // A native reset preserves parameter values. After a target disappears, only
 // a fresh instance knows the value in the opaque preset (possibly no override).
 // Compare destinations, not lane IDs, point values or the number of lanes.
-fn released_native_instances(before: &Project, after: &Project) -> HashSet<InstanceId> {
+fn released_native_targets(before: &Project, after: &Project) -> HashSet<(InstanceId, u32)> {
     let mut released: HashSet<_> = native_lane_targets(before).collect();
     if !released.is_empty() {
         for target in native_lane_targets(after) {
             released.remove(&target);
         }
     }
-    released.into_iter().map(|(id, _)| id).collect()
+    released
+}
+fn released_native_instances(before: &Project, after: &Project) -> HashSet<InstanceId> {
+    released_native_targets(before, after)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
 }
 
 fn with_offline_graph_cancellable<T>(
@@ -4667,10 +4707,40 @@ impl EngineService {
         after: &Project,
         restores: &mut ClapRestores,
     ) -> ClapLaneRebuilds {
-        let mut rebuild = ClapLaneRebuilds {
-            instances: released_native_instances(before, after),
-            ..Default::default()
-        };
+        let mut rebuild = ClapLaneRebuilds::default();
+        for (id, parameter_id) in released_native_targets(before, after) {
+            // Recreating an editor child could discard a silent preset edit.
+            // Keep it, correcting only the released keys with known overrides.
+            let Some(editor) = self.runtime.native_plugin_editor(id).filter(|editor| {
+                editor.chain.may_have_vendor_edits() || editor.chain.has_program_change()
+            }) else {
+                rebuild.instances.insert(id);
+                continue;
+            };
+            if let Some(&value) = after
+                .tracks()
+                .iter()
+                .flat_map(|t| t.chain())
+                .find(|e| e.id() == id)
+                .and_then(|e| {
+                    e.params().iter().find_map(|(key, value)| {
+                        (crate::graph::sandbox_parameter_id(key) == Some(parameter_id))
+                            .then_some(value)
+                    })
+                })
+            {
+                rebuild
+                    .native
+                    .entry(id)
+                    .or_insert_with(|| (editor.chain.clone(), Vec::new()))
+                    .1
+                    .push(float_plugin_sandbox::SandboxParameterEvent {
+                        parameter_id,
+                        value,
+                        sample_offset: 0,
+                    });
+            }
+        }
         if self.compiler.external_clap.is_none() {
             return rebuild;
         }
@@ -5230,6 +5300,7 @@ impl EngineService {
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref())?;
         self.bus = staged_bus;
         if let Some(graph) = graph {
+            rebuild.deliver_native(&graph);
             let publication = publication.expect("every compiled graph has a reservation");
             // The publication reservation keeps adoption stable. A pending graph
             // still owns the quiesce receipt: reopening its gates here loses it.
@@ -5385,7 +5456,6 @@ impl EngineService {
         if live.is_empty() {
             return Vec::new();
         }
-        let released = released_native_instances(self.bus.project(), candidate);
         self.bus
             .project()
             .tracks()
@@ -5399,14 +5469,7 @@ impl EngineService {
                                 && after.stable_slot_id() == effect.stable_slot_id()
                         })
                     });
-                    // As on a preset load, do not silently drop opaque native editor edits.
-                    let vendor_edits = released.contains(&effect.id())
-                        && self
-                            .runtime
-                            .native_plugin_editor(effect.id())
-                            .is_some_and(|editor| editor.chain.may_have_vendor_edits());
-                    ((!survives || vendor_edits) && live.contains(&effect.id()))
-                        .then_some(effect.id())
+                    (!survives && live.contains(&effect.id())).then_some(effect.id())
                 })
             })
             .collect()
@@ -7264,6 +7327,7 @@ impl EngineService {
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
         if let Some((publication, graph)) = graph {
+            rebuild.deliver_native(&graph);
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
         }
@@ -7398,6 +7462,7 @@ impl EngineService {
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
         if let Some((publication, graph)) = graph {
+            rebuild.deliver_native(&graph);
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
         }
@@ -7901,13 +7966,9 @@ impl EngineService {
         mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let recovery_projection = matches!(projection, CaptureProjection::Recovery(_));
-        let automated: HashSet<_> = if matches!(projection, CaptureProjection::Export(_)) {
-            native_lane_targets(bus.project())
-                .map(|(id, _)| id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let automated: HashSet<_> = native_lane_targets(bus.project())
+            .map(|(id, _)| id)
+            .collect();
         let expected = |id| match &projection {
             CaptureProjection::Export(excluded)
             | CaptureProjection::CommittedClap(excluded)
@@ -8019,9 +8080,20 @@ impl EngineService {
                     CaptureProjection::Retiring { undo: Some(_), .. }
                 );
             let authoritative = editor_authoritative || hosted_snapshot;
-            // Export must not turn a live automation point into the preset for
-            // the next edit. Keep capture failures and editor authority intact.
-            if !authoritative && automated.contains(&instance) {
+            let program_change = committed_effect.is_some_and(|effect| {
+                matches!(
+                    effect.plugin_id().backend,
+                    PluginBackendKind::Au | PluginBackendKind::Vst3
+                )
+            }) && boundary.is_some_and(|b| b.chain.has_program_change());
+            // Without an editor, vendor change or program selection, the live
+            // snapshot would promote temporary lane points to preset values.
+            if !authoritative
+                && !retiring
+                && automated.contains(&instance)
+                && !program_change
+                && boundary.is_some_and(|boundary| !boundary.chain.may_have_vendor_edits())
+            {
                 continue;
             }
             let committed_hash = committed_effect
@@ -8046,7 +8118,8 @@ impl EngineService {
                             // A retiring CLAP has completed its restore packet and
                             // can now differ from the preset (e.g. first-key Undo).
                             && !(retiring && boundary.chain.is_clap_child())
-                            && !boundary.chain.editor_was_opened())
+                            && !boundary.chain.editor_was_opened()
+                            && !program_change)
                 })
             {
                 if retiring {

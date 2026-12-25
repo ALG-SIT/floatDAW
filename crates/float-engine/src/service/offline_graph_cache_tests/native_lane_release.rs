@@ -316,36 +316,217 @@ fn native_lane_release_vital() {
         // The live window is shorter and may miss the absolute maximum.
         assert!((peak(&loud) - peak(&fresh)).abs() < 0.001);
         assert!(diff <= 1.0 / 8388608.0);
+
+        // Retain the editor child through a playing release. Its DSP must get
+        // the override too, not just the fresh child used for export.
+        service
+            .apply_batch(
+                Batch::new(
+                    "override",
+                    vec![
+                        Command::SetEffectParam(float_core::SetEffectParam {
+                            instance,
+                            param_id: "51696".into(),
+                            value: 0.5,
+                        }),
+                        lane_command(instance, "51696", Some(0.1)),
+                    ],
+                ),
+                lane_context(),
+            )
+            .unwrap();
+        blocks(20);
+        let editor = service.runtime.native_plugin_editor(instance).unwrap();
+        editor.chain.mark_editor_opened_for_test();
+        service.transport().seek(0);
+        blocks(12);
+        service.transport().play();
+        let quiet = blocks(96);
+        service
+            .apply_batch(
+                Batch::new("release", vec![lane_command(instance, "51696", None)]),
+                lane_context().with_confirmation(false),
+            )
+            .unwrap();
+        assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        blocks(12);
+        service.transport().stop();
+        blocks(12);
+        service.transport().seek(0);
+        blocks(12);
+        service.transport().play();
+        let restored = blocks(96);
+        service.transport().stop();
+        blocks(20);
+        let export = wav(&mut service, "override");
+        eprintln!(
+            "{id} retained: lane={} live={} wav={}",
+            peak(&quiet),
+            peak(&restored),
+            peak(&export)
+        );
+        assert!(peak(&quiet) > 0.0001 && peak(&quiet) < peak(&export) * 0.2);
+        assert!(peak(&export) > 0.05 && peak(&export) < 0.1);
+        assert!((peak(&restored) - peak(&export)).abs() < 0.001);
+    }
+}
+#[test]
+fn native_lane_release_protects_uncaptured_editor_state() {
+    for (playing, program) in [(false, false), (true, false), (false, true)] {
+        let (project, media, instance) = offline_alignment_fixture(true);
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(
+            Batch::new(
+                "lane",
+                vec![
+                    Command::SetEffectParam(float_core::SetEffectParam {
+                        instance,
+                        param_id: "gain".into(),
+                        value: 0.5,
+                    }),
+                    lane_command(instance, "gain", Some(0.25)),
+                ],
+            ),
+            lane_context(),
+        )
+        .unwrap();
+        let mut service = EngineService::new_with_compiler(
+            bus,
+            media,
+            16,
+            GraphCompiler::new().with_max_block_frames(128),
+            false,
+        )
+        .unwrap();
+        let editor = service.runtime.native_plugin_editor(instance).unwrap();
+        if program {
+            assert!(
+                editor
+                    .chain
+                    .push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                        sample_offset: 0,
+                        data: [0xc0, 3, 0]
+                    })
+            );
+        } else {
+            editor.chain.mark_editor_opened_for_test();
+        }
+        if playing {
+            service.transport().play();
+            editor.chain.mark_editor_capture_uncertain();
+        }
+        service
+            .apply_batch(
+                Batch::new("release", vec![lane_command(instance, "gain", None)]),
+                lane_context().with_confirmation(false),
+            )
+            .unwrap();
+        assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        assert!(editor.chain.native_restore_pending_for_test());
+        assert_eq!(
+            service.project().tracks()[0].chain()[0].params()["gain"],
+            0.5
+        );
     }
 }
 
-#[test]
-fn native_lane_release_protects_uncaptured_editor_state() {
-    let (project, media, instance) = offline_alignment_fixture(true);
+fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
+    let (project, _, instance) = offline_alignment_fixture(true);
     let mut bus = CommandBus::new(project);
     bus.apply_batch(
-        Batch::new("lane", vec![lane_command(instance, "gain", Some(0.25))]),
+        Batch::new("lane", vec![lane_command(instance, "1", Some(0.2))]),
         lane_context(),
     )
     .unwrap();
-    let mut service =
-        EngineService::new_with_compiler(bus, media, 16, GraphCompiler::new(), false).unwrap();
-    let editor = service.runtime.native_plugin_editor(instance).unwrap();
-    editor.chain.mark_editor_capture_uncertain();
-    let before = service.revision();
-    let result = service.apply_batch(
-        Batch::new("release", vec![lane_command(instance, "gain", None)]),
-        lane_context().with_confirmation(false),
+    let chain = Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0));
+    match why {
+        "opened" => chain.mark_editor_opened_for_test(),
+        "program" | "program-preset" => {
+            if why == "program-preset" {
+                let hash = blake3::hash(b"previous").to_hex().to_string();
+                bus.apply_batch(
+                    Batch::new(
+                        "preset",
+                        vec![Command::LoadPluginPreset(LoadPluginPreset {
+                            instance,
+                            preset_ref: hash.clone(),
+                            clear_parameter_overrides: false,
+                        })],
+                    ),
+                    lane_context(),
+                )
+                .unwrap();
+                chain.set_reflected_state(Some(hash));
+            }
+            assert!(
+                chain.push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xc1, 2, 0]
+                })
+            );
+            chain.process_block_offline(64);
+        }
+        "notified" => assert!(chain.acknowledge_editor_external_state_change(0)),
+        _ => {}
+    }
+    let token = chain.editor_capture_token().unwrap();
+    let bytes = [b"FDGS".as_slice(), &0.6_f64.to_le_bytes()].concat();
+    let mut captured = crate::graph::ExternalPluginStateCapture {
+        states: vec![(instance, bytes.clone())],
+        failed_instances: vec![],
+        sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
+            instance,
+            chain,
+            token,
+        }],
+    };
+    if why == "missing" {
+        captured.states.clear();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (failed, _, _) = EngineService::stage_captured_plugin_states(
+        dir.path(),
+        &captured,
+        &mut bus,
+        projection,
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(failed.contains(&instance), why == "missing");
+    let state = bus.project().tracks()[0].chain()[0].state_ref();
+    assert_eq!(state.is_some(), expected, "{why}");
+    if let Some(state) = state {
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), state).unwrap(),
+            bytes
+        );
+    }
+}
+#[test]
+fn native_lane_export_retains_unannounced_editor_change() {
+    capture_lane("opened", CaptureProjection::Export(&[]), true);
+}
+#[test]
+fn native_lane_export_retains_notified_change() {
+    capture_lane("notified", CaptureProjection::Export(&[]), true);
+}
+#[test]
+fn native_lane_program_change_survives_save() {
+    capture_lane("program", CaptureProjection::CommittedClap(&[]), true);
+    capture_lane(
+        "program-preset",
+        CaptureProjection::CommittedClap(&[]),
+        true,
     );
-    assert!(
-        matches!(
-            result,
-            Err(EngineServiceError::Command(
-                CommandError::ConfirmationRequired { .. }
-            ))
-        ),
-        "{result:?}"
-    );
-    assert_eq!(service.revision(), before);
-    assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+}
+#[test]
+fn native_lane_first_save_uses_committed_state() {
+    capture_lane("missing", CaptureProjection::CommittedClap(&[]), false);
+    capture_lane("save", CaptureProjection::CommittedClap(&[]), false);
+}
+#[test]
+fn native_lane_recovery_uses_committed_state() {
+    capture_lane("recover", CaptureProjection::Recovery(&[]), false);
 }

@@ -12191,13 +12191,15 @@ impl CompiledTrack {
     ) {
         if frame_offset == 0 {
             for p in &self.processors[staged.first_foreign..] {
-                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor
-                    && chain.is_clap_child()
-                    && chain.automation_epoch_is_ready(
-                        self.native_automation_epoch.load(Ordering::Acquire),
-                    )
-                {
-                    chain.drain_clap_parameters();
+                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor {
+                    let epoch = self.native_automation_epoch.load(Ordering::Acquire);
+                    if chain.is_clap_child() {
+                        if chain.automation_epoch_is_ready(epoch) {
+                            chain.drain_clap_parameters();
+                        }
+                    } else {
+                        chain.drain_native_restores(epoch);
+                    }
                 }
             }
         }
