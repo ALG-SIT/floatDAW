@@ -1252,7 +1252,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "data-factory"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "float-core",
@@ -1694,11 +1694,11 @@ dependencies = [
 
 [[package]]
 name = "float-alac"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "float-au"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cc",
  "thiserror 2.0.18",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "float-clap-host-adapter"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "float-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "float-dsp",
  "proptest",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "float-datafactory"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "float-core",
  "float-dsp",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "float-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "float-dsp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "assert_no_alloc",
  "schemars 1.2.1",
@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "float-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "assert_no_alloc",
  "basedrop",
@@ -1829,11 +1829,11 @@ dependencies = [
 
 [[package]]
 name = "float-ffi"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "float-media"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "float-ml"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "serde",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "float-ml-worker"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "float-ml",
  "hound",
@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "float-mp3-encoder"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cc",
  "float-media",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "float-persist"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "float-core",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "float-plugin"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "crossbeam-utils",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "float-plugin-sandbox"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cc",
  "float-au",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "float-runtime"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1985,7 +1985,7 @@ dependencies = [
 
 [[package]]
 name = "float-self-clap"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "float-sound-embedding"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "float-tools"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "float-vst3"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cc",
  "float-persist",
