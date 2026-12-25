@@ -3246,6 +3246,19 @@ impl SandboxGainChain {
             .atomic_u64(DOORBELL_BASE + 32)
             .load(Ordering::Acquire)
     }
+    /// Model native fixed-quantum admission in an in-process graph test.
+    #[cfg(feature = "test-control-reset")]
+    pub fn fixed_quantum_for_test(&mut self) {
+        self.subspan_qualification = SubspanQualification::default();
+    }
+
+    /// Hold a local fixture before the broker admits recovery submissions.
+    #[cfg(feature = "test-control-reset")]
+    pub fn block_recovery_for_test(&self) {
+        self.recovery_phase
+            .store(RECOVERY_REQUESTED, Ordering::Release);
+    }
+
     /// Recreate the VST3 interval after acknowledgement but before worker resume.
     /// The fixture must be idle and its test must own the only callback driver.
     #[cfg(feature = "test-control-reset")]
@@ -6174,6 +6187,34 @@ impl SandboxGainChain {
                 },
             ],
         })
+    }
+
+    /// A sparse RT producer must announce a changed transport epoch even in
+    /// silence. The child retires that packet during reset. Wait for acceptance
+    /// before sending its replacement; never pump packets while reset stalls.
+    pub fn needs_bypass_submission(&self, epoch: u64) -> bool {
+        let sequence = self.input_sequence.load(Ordering::Acquire);
+        let next = sequence.wrapping_add(1) as usize % SANDBOX_RING_BLOCKS;
+        if self.transport.input_owner_load(next) == protocol_v2::SlotOwner::Writing as u32 {
+            return true;
+        }
+        if sequence == 0 || !self.cross_process || self.health() != PluginHealth::Available {
+            return false;
+        }
+        // An older reset can retire a newer announcement too. Acquire its
+        // watermark *before* checking the barrier: retirement is published
+        // inside the barrier, so seeing it cannot pair with a pre-reset gate.
+        let retired = self
+            .transport
+            .retired_input_sequence()
+            .load(Ordering::Acquire)
+            == sequence;
+        if self.transport.pending_epoch_reset().is_some()
+            || self.transport.epoch_gate().load(Ordering::Acquire) & EPOCH_GATE_BARRIER != 0
+        {
+            return false;
+        }
+        retired || (self.input_epoch(sequence) != epoch && !self.automation_epoch_is_ready(epoch))
     }
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
@@ -22302,5 +22343,212 @@ mod recovery_generation_source_tests {
             .note_event_count(block)
             .store(1, Ordering::Release);
         assert!(!rebase_pending_parameter_events(&transport, 1));
+    }
+}
+
+#[cfg(test)]
+mod bypass_epoch_tests {
+    use super::*;
+
+    // Publish without the local processor, then run the real child-side branch:
+    // same order as the AU worker (observe epoch -> reset, otherwise process).
+    fn publish(chain: &SandboxGainChain, epoch: u64) -> u64 {
+        let info = SandboxTransportInfo {
+            timeline_epoch: epoch,
+            ..SandboxTransportInfo::default()
+        };
+        chain.push_transport_info(info);
+        let seq = chain.advance_input_sequence().unwrap();
+        chain.capture_legacy_context(seq, 64);
+        chain
+            .transport
+            .write_input(seq, 64, &chain.input_block, true, None);
+        seq
+    }
+
+    fn send(
+        chain: &SandboxGainChain,
+        events: &mut InputEventCollector,
+        epoch: u64,
+    ) -> &'static str {
+        let seq = publish(chain, epoch);
+        if chain.transport.observe_timeline_epoch(epoch) {
+            // While the worker is stalled, the producer must not flood the ring.
+            for _ in 0..32 {
+                assert!(!chain.needs_bypass_submission(epoch));
+            }
+            assert!(chain.transport.begin_output_block(seq));
+            reset_audio_timeline_epoch(&chain.transport, events, seq, epoch, || Ok(())).unwrap();
+            "dropped"
+        } else {
+            chain.process_locally(seq, 64);
+            "processed"
+        }
+    }
+    fn settled(chain: &SandboxGainChain) -> bool {
+        chain
+            .editor_capture_token_before(Instant::now() + Duration::from_millis(300))
+            .is_some()
+    }
+    fn note_off(chain: &SandboxGainChain) {
+        assert!(chain.push_midi_event(SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0x80, 60, 0]
+        }));
+    }
+
+    // Run the worker separately so two callbacks can publish before it wakes.
+    fn consume(chain: &SandboxGainChain, events: &mut InputEventCollector, last: &mut u64) {
+        loop {
+            let seq = chain.transport.next_pending_input_sequence(*last);
+            if seq == *last {
+                return;
+            }
+            *last = seq;
+            if seq
+                <= chain
+                    .transport
+                    .retired_input_sequence()
+                    .load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let epoch = chain.input_epoch(seq);
+            if chain.transport.observe_timeline_epoch(epoch) {
+                assert!(chain.transport.begin_output_block(seq));
+                reset_audio_timeline_epoch(&chain.transport, events, seq, epoch, || Ok(()))
+                    .unwrap();
+            } else {
+                chain.process_locally(seq, 64);
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_reannounces_an_epoch_retired_by_an_older_reset() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.cross_process = true;
+        let mut events = InputEventCollector::new();
+        send(&chain, &mut events, 0);
+        let stop = publish(&chain, 1);
+        let seek = publish(&chain, 2);
+        let transport = &chain.transport;
+        assert!(transport.begin_output_block(stop));
+        transport.abort_output_block_for_epoch_reset(stop);
+        transport.request_epoch_reset(1);
+        assert!(!chain.needs_bypass_submission(3));
+        assert!(transport.begin_epoch_barrier());
+        transport.retire_ready_inputs();
+        assert_eq!(
+            transport.retired_input_sequence().load(Ordering::Acquire),
+            seek
+        );
+        assert!(!chain.needs_bypass_submission(2));
+        transport.complete_epoch_reset(1);
+        assert!(!chain.needs_bypass_submission(2));
+        transport.end_epoch_barrier();
+        assert!(chain.needs_bypass_submission(2));
+        assert_eq!(send(&chain, &mut events, 2), "dropped");
+        assert!(chain.needs_bypass_submission(2));
+        assert_eq!(send(&chain, &mut events, 2), "processed");
+        assert!(!chain.needs_bypass_submission(2));
+        assert!(settled(&chain));
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: 0,
+            value: 0.5
+        }));
+        assert_eq!(send(&chain, &mut events, 2), "processed");
+        assert!(settled(&chain));
+        chain.cross_process = false;
+    }
+
+    #[test]
+    fn bypass_epoch_bursts_settle_with_bounded_retries() {
+        for seed in 1..=64_u64 {
+            let mut chain = SandboxGainChain::local_fallback(0);
+            chain.cross_process = true;
+            let mut events = InputEventCollector::new();
+            let mut last = 0;
+            let mut epoch = 0;
+            publish(&chain, epoch);
+            consume(&chain, &mut events, &mut last);
+            let mut bits = seed;
+            for _ in 0..12 {
+                bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+                epoch += bits >> 63;
+                if chain.needs_bypass_submission(epoch) {
+                    publish(&chain, epoch);
+                }
+                if bits & (1 << 62) != 0 {
+                    consume(&chain, &mut events, &mut last);
+                }
+            }
+            consume(&chain, &mut events, &mut last);
+            for _ in 0..2 {
+                if chain.needs_bypass_submission(epoch) {
+                    publish(&chain, epoch);
+                }
+                consume(&chain, &mut events, &mut last);
+            }
+            assert!(chain.automation_epoch_is_ready(epoch), "seed {seed}");
+            assert!(!chain.needs_bypass_submission(epoch), "seed {seed}");
+            assert!(
+                chain.settled_control_input_sequence().is_some(),
+                "seed {seed}"
+            );
+            chain.cross_process = false;
+        }
+    }
+
+    #[test]
+    fn bypass_drains_deferred_clap_after_reset() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.clap_child = true;
+        chain.cross_process = true;
+        let mut events = InputEventCollector::new();
+        assert_eq!(send(&chain, &mut events, 0), "processed");
+        chain
+            .clap_pending
+            .push((AtomicU64::new(0), AtomicU64::new(0.5f64.to_bits())));
+        assert!(!chain.automation_epoch_is_ready(1));
+        assert!(chain.needs_bypass_submission(1));
+        assert_eq!(send(&chain, &mut events, 1), "dropped");
+        assert!(chain.automation_epoch_is_ready(1));
+        chain.drain_clap_parameters();
+        assert_eq!(chain.clap_pending[0].0.load(Ordering::Acquire), u64::MAX);
+        assert!(chain.needs_bypass_submission(1));
+        assert_eq!(send(&chain, &mut events, 1), "processed");
+        assert!(settled(&chain));
+        chain.cross_process = false;
+    }
+
+    #[test]
+    fn bypass_settles_stop_and_seek_before_the_next_edit() {
+        for sounding in [true, false] {
+            let mut chain = SandboxGainChain::local_fallback(0);
+            chain.cross_process = true; // use native epoch admission without spawning a child
+            let mut events = InputEventCollector::new();
+            assert_eq!(send(&chain, &mut events, 0), "processed");
+            if sounding {
+                note_off(&chain);
+            }
+            assert!(chain.needs_bypass_submission(1));
+            assert_eq!(send(&chain, &mut events, 1), "dropped");
+            assert!(chain.needs_bypass_submission(1));
+            assert_eq!(send(&chain, &mut events, 1), "processed");
+            assert!(!chain.needs_bypass_submission(1));
+            assert!(settled(&chain));
+            assert!(chain.push_parameter_event(SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value: 0.5
+            }));
+            assert!(chain.needs_bypass_submission(1));
+            assert_eq!(send(&chain, &mut events, 1), "processed");
+            assert!(settled(&chain));
+            assert!(chain.transport.require_certain_parameter_controls().is_ok());
+            chain.cross_process = false;
+        }
     }
 }
