@@ -541,6 +541,7 @@ struct PluginPreloadTask<'a> {
     instance: InstanceId,
     kind: PluginPreloadKind<'a>,
     identity: ForeignStartIdentity,
+    remember_failure: bool,
 }
 
 /// Everything a sandbox start depends on besides machine load.
@@ -689,6 +690,7 @@ fn preload_foreign_processors(
                 instance: effect.id(),
                 kind,
                 identity,
+                remember_failure: !pool.attempt_local_clap_starts.contains(&effect.id()),
             });
         }
     }
@@ -786,7 +788,10 @@ fn preload_foreign_processors(
                     })
                     .map_err(|error| {
                         let message = error.to_string();
-                        if error.is_child_startup_exit() && !compiler.offline_stop_requested() {
+                        if task.remember_failure
+                            && error.is_child_startup_exit()
+                            && !compiler.offline_stop_requested()
+                        {
                             compiler.remember_foreign_start_failure(
                                 task.instance,
                                 task.identity,
@@ -1507,7 +1512,7 @@ impl ExternalClapCatalog {
     }
 }
 
-type ClapBinary = (PathBuf, Option<std::time::SystemTime>);
+pub(crate) type ClapBinary = (PathBuf, Option<std::time::SystemTime>);
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
 #[derive(Clone, Default)]
@@ -6458,6 +6463,7 @@ impl CompiledGraph {
             allow_foreign_mutable_updates: false,
             live_clap_history: Default::default(),
             propose_clap_updates: false,
+            attempt_local_clap_starts: Default::default(),
         }
     }
 
@@ -6776,6 +6782,19 @@ impl CompiledGraph {
                 .store(mix_ramp_samples(track.sample_rate), Ordering::Release);
         }
         true
+    }
+
+    /// Compare the pinned resolver decision and reject a file change during preparation.
+    pub(crate) fn matches_clap_replacement_binary(
+        &self,
+        instance: InstanceId,
+        expected: &ClapBinary,
+    ) -> bool {
+        let Some((path, Some(modified))) = self.clap_binaries.get(&instance) else {
+            return false;
+        };
+        self.clap_binaries.get(&instance) == Some(expected)
+            && std::fs::metadata(path).and_then(|m| m.modified()).ok() == Some(*modified)
     }
 
     /// Polls non-RT sandbox process state and returns health for UI/API surfacing.
@@ -12749,6 +12768,7 @@ pub struct BuiltinProcessorPool {
     allow_foreign_mutable_updates: bool,
     live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
+    attempt_local_clap_starts: std::collections::HashSet<InstanceId>,
 }
 
 struct PooledHostedChain {
@@ -12886,10 +12906,36 @@ impl BuiltinProcessorPool {
         self
     }
 
+    pub(crate) fn clap_replacement_source_binary(
+        &self,
+        effect: &float_core::EffectInstance,
+        chain: &Arc<SandboxGainChain>,
+    ) -> Option<ClapBinary> {
+        let source = self.foreign.get(&effect.id())?;
+        (Arc::ptr_eq(&source.processor, chain)
+            && source.effect.plugin_id() == effect.plugin_id()
+            && source.effect.stable_slot_id() == effect.stable_slot_id()
+            && source.effect.state_ref() == effect.state_ref()
+            && source.effect.media_slots() == effect.media_slots())
+        .then(|| source.clap_binary.clone())
+        .flatten()
+    }
+
     pub(crate) fn live_clap_history(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
         self.live_clap_history.extend(instances);
         self
     }
+    // These private children are mandatory for an edit or proposal. A startup
+    // failure rejects the attempt and must not poison the still-live slot.
+    // Already-known failures remain untouched and still participate in lookup.
+    pub(crate) fn with_attempt_local_clap_starts(
+        mut self,
+        ids: impl Iterator<Item = InstanceId>,
+    ) -> Self {
+        self.attempt_local_clap_starts.extend(ids);
+        self
+    }
+
     pub(crate) fn proposing_clap_updates(mut self) -> Self {
         self.propose_clap_updates = true;
         self
