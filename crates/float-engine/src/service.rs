@@ -11322,7 +11322,15 @@ mod offline_graph_cache_tests {
 
     #[test]
     fn offline_reset_cancellation_is_reported_without_a_child() {
-        let mut compiler = GraphCompiler::new()
+        for from_export in [false, true] {
+            for cancel in [false, true] {
+                check_offline_reset_retirement_without_a_child(from_export, cancel);
+            }
+        }
+    }
+
+    fn check_offline_reset_retirement_without_a_child(from_export: bool, cancel: bool) {
+        let compiler = GraphCompiler::new()
             .with_semantic_music_making_profile()
             .with_offline_rendering()
             .with_max_block_frames(128);
@@ -11338,9 +11346,13 @@ mod offline_graph_cache_tests {
             project.meta().sample_rate(),
             Arc::clone(&chain),
         );
-        let graph = compiler
-            .compile_reusing(&project, &media, 1, &pool)
-            .unwrap();
+        let instance = project.tracks()[0].chain()[0].id();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut export = compiler.clone();
+        export.set_offline_cancellation(Arc::clone(&flag));
+        let origin = if from_export { &export } else { &compiler };
+        let graph = origin.compile_reusing(&project, &media, 1, &pool).unwrap();
+        drop(pool);
         assert!(graph.is_music_parallel_profile());
         let cache = Mutex::new(Some(OfflineGraphCache {
             project: project.clone(),
@@ -11349,12 +11361,12 @@ mod offline_graph_cache_tests {
             graph,
             prepared: vec![Arc::clone(&chain)],
         }));
-        let flag = Arc::new(AtomicBool::new(false));
-        compiler.set_offline_cancellation(Arc::clone(&flag));
-        chain.cancel_when_reset_submitted_for_test();
+        if cancel {
+            chain.cancel_when_reset_submitted_for_test();
+        }
         let result = render_project_snapshot_with_preroll(
             &cache,
-            &compiler,
+            &export,
             &project,
             &media,
             1,
@@ -11365,11 +11377,251 @@ mod offline_graph_cache_tests {
                 master_sum_target: None,
             },
         );
-        assert!(
-            matches!(result, Err(EngineServiceError::ExportCancelled)),
-            "{result:?}"
+        if cancel {
+            assert!(
+                matches!(result, Err(EngineServiceError::ExportCancelled)),
+                "{result:?}"
+            );
+            assert!(cache.lock().unwrap().as_ref().unwrap().prepared.is_empty());
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(EngineServiceError::Graph(
+                        GraphCompileError::PluginStateCapture { .. }
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(chain.retired_after_offline_cancel(), cancel);
+        let mut edited = project.clone();
+        edited.tracks_mut()[0].set_solo(true);
+        for next in [&project, &edited] {
+            let preview = render_project_snapshot(&cache, &compiler, next, &media, 1, 0, 128, None);
+            let adopted = cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .graph
+                .native_plugin_editor(instance)
+                .is_some_and(|editor| Arc::ptr_eq(&editor.chain, &chain));
+            assert_eq!(
+                adopted, !cancel,
+                "from_export={from_export}, cancel={cancel}"
+            );
+            assert_eq!(preview.is_ok(), cancel, "{preview:?}");
+        }
+        // The fixture has no real replacement. The real-child regression
+        // separately verifies that the recovered processor produces audio.
+    }
+
+    #[test]
+    fn offline_replan_keeps_builtins_with_rejected_parameters() {
+        let builtin = |plugin: &str, enabled| {
+            let mut effect = float_core::EffectInstance::new(
+                InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                float_core::PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: plugin.into(),
+                },
+                plugin,
+                0,
+            );
+            effect.set_param("no_longer_in_catalog".into(), 1.0);
+            let mut serialized = serde_json::to_value(effect).unwrap();
+            serialized["enabled"] = serde_json::Value::Bool(enabled);
+            serde_json::from_value::<float_core::EffectInstance>(serialized).unwrap()
+        };
+        let (synth, eq, bypassed_eq) = (
+            builtin("float.synth", true),
+            builtin("float.eq", true),
+            builtin("float.eq", false),
         );
-        assert!(cache.lock().unwrap().as_ref().unwrap().prepared.is_empty());
+        let instances = [synth.id(), eq.id(), bypassed_eq.id()];
+        let source = held_note_track(synth);
+        let silent = float_core::Track::new(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Audio,
+            "Other member",
+        );
+        let group = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let group_spec = float_core::TrackOutputGroup {
+            bus: group,
+            members: vec![source.id(), silent.id()],
+            collapsed: false,
+        };
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                source,
+                silent,
+                float_core::Track::from_parts(
+                    group,
+                    float_core::TrackKind::Bus,
+                    "Group",
+                    Vec::new(),
+                    vec![eq, bypassed_eq],
+                    Vec::new(),
+                    float_core::TrackMixState::default(),
+                ),
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
+            Vec::new(),
+        )
+        .unwrap()
+        .with_track_groups(vec![group_spec])
+        .unwrap();
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_offline_rendering()
+            .with_max_block_frames(128);
+        let media = PlaybackMedia::new();
+        let graph = compiler.compile(&project, &media, 1).unwrap();
+        let assert_stages = |graph: &CompiledGraph| {
+            for id in instances {
+                assert!(
+                    graph.builtin_processor_identity_for_test(id).is_some(),
+                    "missing stage {id:?}"
+                );
+                assert!(
+                    graph
+                        .warnings()
+                        .iter()
+                        .any(|w| w.instance_id == id && w.code == "plugin_parameter_invalid")
+                );
+            }
+            assert!(graph.processor_output_discarded(instances[2]));
+        };
+        assert_stages(&graph);
+        let pcm = |graph: &CompiledGraph| {
+            graph.reset_for_offline_render(None).unwrap();
+            let mut out = vec![0.0; 32 * 256];
+            for (block, samples) in out.chunks_exact_mut(256).enumerate() {
+                graph
+                    .render_offline_block_checked((block * 128) as u64, samples)
+                    .unwrap();
+            }
+            out
+        };
+        let expected = pcm(&graph);
+        assert!(expected.iter().any(|sample| sample.abs() > 0.1));
+        // Call the same compiler/pool sequence used after a latency change,
+        // without making a sandbox report changed latency or spawning a host.
+        let pool = graph
+            .builtin_processor_pool(&project)
+            .with_offline_start_failures(&graph);
+        let replanned = compiler
+            .compile_reusing(&project, &media, 1, &pool)
+            .unwrap();
+        assert_stages(&replanned);
+        assert_eq!(expected, pcm(&replanned));
+    }
+
+    fn offline_test_au_project() -> (Project, InstanceId) {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Au,
+                id: "test.offline.au".into(),
+            },
+            "AU",
+            0,
+        );
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                float_core::Track::from_parts(
+                    TrackId::from_uuid(uuid::Uuid::new_v4()),
+                    float_core::TrackKind::Audio,
+                    "AU",
+                    Vec::new(),
+                    vec![effect],
+                    Vec::new(),
+                    float_core::TrackMixState::default(),
+                ),
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
+            Vec::new(),
+        )
+        .unwrap();
+        (project, instance)
+    }
+
+    #[test]
+    fn offline_au_mode_warning_reaches_each_export_with_an_adopted_child() {
+        let compiler = GraphCompiler::new().with_max_block_frames(128);
+        let (project, instance) = offline_test_au_project();
+        let media = PlaybackMedia::new();
+        let local = Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0));
+        assert_eq!(local.offline_rendering_enabled(), None);
+        let mut pool = crate::graph::BuiltinProcessorPool::default();
+        pool.insert_sandbox_for_test(
+            &project.tracks()[0].chain()[0],
+            project.meta().sample_rate(),
+            Arc::clone(&local),
+        );
+        let graph = compiler
+            .compile_reusing(&project, &media, 1, &pool)
+            .unwrap();
+        let expected = format!(
+            "plugin_offline_render_mode_unverified:{}",
+            instance.as_uuid()
+        );
+        assert!(
+            !classify_export_warnings(graph.warnings())
+                .warnings
+                .contains(&expected)
+        );
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            graph,
+            max_block_frames: compiler.max_block_frames(),
+            media_signature: playback_media_signature(&media),
+            prepared: Vec::new(),
+        }));
+        let mut changed = project.clone();
+        changed.tracks_mut()[0].set_solo(true);
+        // First pass is a cache miss after an edit, second is a hit;
+        // both reuse the already instantiated AU, without probing any OS APIs.
+        for _ in 0..2 {
+            let rendered = render_project_snapshot_with_preroll(
+                &cache,
+                &compiler,
+                &changed,
+                &media,
+                1,
+                (0, 0, 128),
+                OfflineGraphRenderContext {
+                    export: true,
+                    cancelled: &AtomicBool::new(false),
+                    master_sum_target: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                classify_export_warnings(&rendered.warnings)
+                    .warnings
+                    .as_slice(),
+                std::slice::from_ref(&expected)
+            );
+            let current = cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain;
+            assert!(Arc::ptr_eq(&local, &current));
+        }
     }
 
     #[test]
@@ -11377,11 +11629,15 @@ mod offline_graph_cache_tests {
         let compiler = GraphCompiler::new()
             .with_semantic_music_making_profile()
             .with_offline_rendering();
-        let (project, _, chain) = local_offline_processor(compiler.clone(), true, false);
+        let (project, instance) = offline_test_au_project();
+        let chain = Arc::new(
+            float_plugin_sandbox::SandboxGainChain::local_fallback(0)
+                .with_unresponsive_reset_for_test(),
+        );
         let media = PlaybackMedia::new();
         let failed = compiler
             .clone()
-            .with_disabled_plugins(["builtin:test.offline.local-gain".into()])
+            .with_disabled_plugins(["au:test.offline.au".into()])
             .compile(&project, &media, 1)
             .unwrap();
         let mut pool = failed
@@ -11397,6 +11653,7 @@ mod offline_graph_cache_tests {
             .compile_reusing(&project, &media, 1, &pool)
             .unwrap();
         assert!(replanned.offline_processors(None).is_empty());
+        assert!(replanned.native_plugin_editor(instance).is_none());
         assert_eq!(replanned.warnings(), failed.warnings());
         assert_eq!(
             unavailable_export_plugins(&replanned, &project, None)[0].reason,

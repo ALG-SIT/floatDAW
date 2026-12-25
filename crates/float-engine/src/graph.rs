@@ -1466,6 +1466,14 @@ pub struct GraphCompileWarning {
     pub instance_id: InstanceId,
 }
 
+fn au_offline_mode_warning(
+    instance_id: InstanceId,
+    chain: &SandboxGainChain,
+) -> Option<GraphCompileWarning> {
+    offline_mode_warning_code(chain.offline_rendering_enabled())
+        .map(|code| GraphCompileWarning { code, instance_id })
+}
+
 fn offline_mode_warning_code(enabled: Option<bool>) -> Option<&'static str> {
     match enabled {
         Some(true) => None,
@@ -3185,6 +3193,9 @@ impl GraphCompiler {
                         // This pool belongs to the serialized offline renderer.
                         // A reused child follows this pass, not the one that started it.
                         chain.set_offline_cancellation(self.offline_cancelled.clone());
+                        if effect.plugin_id().backend == float_core::PluginBackendKind::Au {
+                            warnings.extend(au_offline_mode_warning(effect.id(), &chain));
+                        }
                     }
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
@@ -3610,14 +3621,8 @@ impl GraphCompiler {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         validate_music_au_chain(&chain, track.kind())?;
                     }
-                    if self.offline_rendering
-                        && let Some(code) =
-                            offline_mode_warning_code(chain.offline_rendering_enabled())
-                    {
-                        warnings.push(GraphCompileWarning {
-                            code,
-                            instance_id: effect.id(),
-                        });
+                    if self.offline_rendering {
+                        warnings.extend(au_offline_mode_warning(effect.id(), &chain));
                     }
                     let restore = au_restore
                         .unwrap_or_else(|| restore_au_state(&chain, effect.id(), state.as_deref()));
@@ -12849,6 +12854,8 @@ struct AutomatedBuiltinProgram {
 impl BuiltinProcessorPool {
     /// A latency replan is still the same offline pass; keep failed starts (and
     /// their diagnostics) rather than asking a different child to try again.
+    /// A warning alone is not proof of a failed start: built-in stages can keep
+    /// running with their defaults when a stored parameter is rejected.
     pub(crate) fn with_offline_start_failures(mut self, graph: &CompiledGraph) -> Self {
         self.offline_start_failures
             .extend(graph.warnings().iter().filter_map(|warning| {
@@ -12858,7 +12865,11 @@ impl BuiltinProcessorPool {
                         | "plugin_instantiate_failed"
                         | "plugin_state_load_failed"
                         | "plugin_parameter_invalid"
-                ) && !self.foreign.contains_key(&warning.instance_id)
+                ) && !graph
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.processors)
+                    .any(|processor| processor.instance_id == warning.instance_id)
                 {
                     Some((warning.instance_id, warning.clone()))
                 } else {
