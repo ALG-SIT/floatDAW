@@ -68,6 +68,12 @@ Windows child message pumpはVST3 adapterへthread-bound input dispatch scopeを
 
 既存maintenance pathでblob commitと古いparameter override除去をatomicに行う。schema、automation RPC、直接state編集、audio-thread allocation/lock、新依存は追加しない。parent/sidecarは同一の拡張mapping layoutを使う。input attributionはhost観測可能なnative messageに限る。accessibilityや非同期vendor変更にはparameter Undo entryを保証しない。vendor blobはsampling snapshotであり、Save後にanimationが止まる保証はない。vendor callは既存90秒deadlineを使う。sample loadingとblob restorationは別であり、Massive X初回offline passは無音、保持instanceでの後続passは発音した。
 
+### AUv2 の通知登録と寿命
+
+AUv2 のエディター通知は、子の準備時に Global スコープの一覧を読み、実際のパラメーター ID ごとに Begin・Value・End を登録する。`kAUParameterListener_AnyParameter` は送信用なので受信登録には使わない。登録に失敗した ID だけを取り除き、失敗数と OSStatus を記録する。準備後にパラメーター一覧そのものを差し替える AU には追従しない。再準備時に一覧を取り直す。
+
+Cocoa の受信先とウィンドウ閉鎖通知は子のメインスレッドが所有する共有マッピングを使う。処理ワーカーの終了後にもメインループや Cocoa ビューの破棄が動くため、ワーカー所有のマッピングを参照しない。リスナーは非表示のビューと同様に子の寿命まで保持する。
+
 ## 影響と制約
 
 project schemaと通常の`LoadPluginPreset` commandは変えない。audit historyとinteractive Undo historyは別用途になる。Manual Save maintenanceはdurable audit logに現れ、Autosave投影はlive audit eventを作らない。明示preset boundaryをUndoすると、その後にcaptureしたlive stateを置き換えても境界時点のpresetを正確に復元する。境界内の通常fader/clip/note Undoはcapture済みplugin stateを維持する。capture失敗はvendor内編集の保存を意味しないため停止中に再試行し、最後に保存済みblobをrecovery fallbackにする。

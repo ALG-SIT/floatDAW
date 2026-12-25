@@ -3,8 +3,10 @@
 #import <AudioToolbox/AudioUnitUtilities.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
+#include <algorithm>
 #include <atomic>
 #include <array>
+#include <map>
 #include <cstdint>
 #include <cstring>
 #include <mach/mach_time.h>
@@ -327,32 +329,86 @@ extern "C" int float_au_test_synthetic_gesture_sequence() {
 
 extern "C" void *float_au_editor_listener_install(AudioUnit unit, void *context,
                                                      FloatAuEditorEventCallback callback) {
+    UInt32 size = 0;
+    auto status = AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_ParameterList,
+                                           kAudioUnitScope_Global, 0, &size, nullptr);
+    if (status != noErr || size % sizeof(AudioUnitParameterID) != 0) {
+        NSLog(@"float-plugin-host: AU editor parameter-list query failed: status=%d bytes=%u",
+              status, size);
+        return nullptr;
+    }
+    if (size == 0) return nullptr;
+    std::vector<AudioUnitParameterID> ids(size / sizeof(AudioUnitParameterID));
+    status = AudioUnitGetProperty(unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global,
+                                  0, ids.data(), &size);
+    if (status != noErr || size % sizeof(AudioUnitParameterID) != 0 ||
+        size / sizeof(AudioUnitParameterID) > ids.size()) {
+        NSLog(@"float-plugin-host: AU editor parameter-list read failed: status=%d bytes=%u",
+              status, size);
+        return nullptr;
+    }
+    ids.resize(size / sizeof(AudioUnitParameterID));
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+
     auto *userData = new FloatAuEditorListener;
     userData->context = context;
     userData->callback = callback;
     userData->suppressed.store(false, std::memory_order_relaxed);
     userData->nextGesture = 1;
     AUEventListenerRef listener = nullptr;
-    if (AUEventListenerCreate(float_au_editor_listener, userData, CFRunLoopGetMain(),
-                              kCFRunLoopDefaultMode, 0.0f, 0.0f,
-                              &listener) != noErr || !listener) {
+    status = AUEventListenerCreate(float_au_editor_listener, userData, CFRunLoopGetMain(),
+                                   kCFRunLoopDefaultMode, 0.0f, 0.0f, &listener);
+    if (status != noErr || !listener) {
+        NSLog(@"float-plugin-host: AU editor listener creation failed: status=%d", status);
         delete userData;
         return nullptr;
     }
-    for (AudioUnitEventType type : {kAudioUnitEvent_BeginParameterChangeGesture,
-                                    kAudioUnitEvent_ParameterValueChange,
-                                    kAudioUnitEvent_EndParameterChangeGesture}) {
+    // AnyParameter is a sending wildcard. Register exact IDs for all events:
+    // even a wildcard gesture that registers can report the wildcard as its ID.
+    constexpr std::array<AudioUnitEventType, 3> types {
+        kAudioUnitEvent_BeginParameterChangeGesture,
+        kAudioUnitEvent_EndParameterChangeGesture,
+        kAudioUnitEvent_ParameterValueChange,
+    };
+    std::map<OSStatus, size_t> failures;
+    std::map<OSStatus, size_t> rollbackFailures;
+    size_t registered = 0;
+    for (auto id : ids) {
         AudioUnitEvent event {};
-        event.mEventType = type;
-        event.mArgument.mParameter.mAudioUnit = unit;
-        event.mArgument.mParameter.mScope = kAudioUnitScope_Global;
-        event.mArgument.mParameter.mElement = 0;
-        event.mArgument.mParameter.mParameterID = kAUParameterListener_AnyParameter;
-        if (AUEventListenerAddEventType(listener, nullptr, &event) != noErr) {
-            AUListenerDispose(listener);
-            delete userData;
-            return nullptr;
+        event.mArgument.mParameter = {unit, id, kAudioUnitScope_Global, 0};
+        size_t added = 0;
+        for (auto type : types) {
+            event.mEventType = type;
+            status = AUEventListenerAddEventType(listener, nullptr, &event);
+            if (status != noErr) break;
+            ++added;
         }
+        if (added == types.size()) {
+            ++registered;
+        } else {
+            ++failures[status];
+            // No value subscription was made. Do not leave an unmatched Begin
+            // in the listener for this ID; keep other IDs unaffected.
+            while (added != 0) {
+                event.mEventType = types[--added];
+                const auto removed = AUEventListenerRemoveEventType(listener, nullptr, &event);
+                if (removed != noErr) ++rollbackFailures[removed];
+            }
+        }
+    }
+    for (const auto &failure : failures) {
+        NSLog(@"float-plugin-host: AU editor parameter registration failed: count=%zu status=%d",
+              failure.second, failure.first);
+    }
+    for (const auto &failure : rollbackFailures) {
+        NSLog(@"float-plugin-host: AU editor registration rollback failed: count=%zu status=%d",
+              failure.second, failure.first);
+    }
+    if (registered == 0) {
+        AUListenerDispose(listener);
+        delete userData;
+        return nullptr;
     }
     return new std::pair<AUEventListenerRef, FloatAuEditorListener *>(listener, userData);
 }
