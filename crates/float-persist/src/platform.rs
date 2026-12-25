@@ -91,6 +91,58 @@ pub(crate) fn sync_parent(_path: &Path) -> io::Result<()> {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use super::*;
+    use std::{fs, os::windows::ffi::OsStrExt};
+
+    fn long_destination_exists(root: &Path, replace: bool) {
+        let directory = root.join("保存".repeat(118));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("新しいデータ.tmp");
+        let destination = directory.join("曲.floatproj");
+        assert!(
+            std::path::absolute(&source)
+                .unwrap()
+                .as_os_str()
+                .encode_wide()
+                .count()
+                >= 260
+        );
+        fs::write(&source, b"new").unwrap();
+        if replace {
+            fs::write(&destination, b"old").unwrap();
+        }
+        atomic_replace(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn long_path_creates_destination() {
+        let temporary = tempfile::tempdir().unwrap();
+        long_destination_exists(temporary.path(), false);
+    }
+
+    #[test]
+    fn long_relative_path_replaces_destination() {
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(".").join(temporary.path().file_name().unwrap());
+        long_destination_exists(&relative, true);
+    }
+
+    #[test]
+    #[ignore = "requires local access to the Windows administrative share"]
+    fn long_unc_path_creates_and_replaces_destination() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().to_str().unwrap();
+        let (drive, tail) = path.split_once(':').unwrap();
+        let unc = format!(r"\\localhost\{drive}${tail}");
+        let root = Path::new(&unc);
+        assert!(root.is_dir(), "test fixture must be reachable over UNC");
+        long_destination_exists(root, false);
+        fs::remove_dir_all(root.join("保存".repeat(118))).unwrap();
+        long_destination_exists(root, true);
+    }
+
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
