@@ -129,6 +129,7 @@ class NativeReleaseWorkflow(unittest.TestCase):
         linux = workflow.split("\n  linux-portable:\n", 1)[1]
         checks = linux.split("uses: actions/upload-artifact", 1)[0]
         for command in (
+            "bash scripts/prepare-linuxdeploy-plugins.sh",
             "bun run bundle --bundles deb,rpm,appimage",
             "bash scripts/release-linux.sh",
             "bash scripts/collect-linux-native.sh",

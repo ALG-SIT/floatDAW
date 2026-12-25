@@ -218,6 +218,9 @@ jobs:
         working-directory: apps/desktop
 
       # `e2e` feature はテスト専用なので既定 feature のまま。
+      - name: Verify pinned linuxdeploy plugins before bundling
+        run: bash scripts/prepare-linuxdeploy-plugins.sh
+
       - name: Build deb, RPM and AppImage from one release build
         shell: bash
         env:
