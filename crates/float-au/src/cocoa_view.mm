@@ -3,8 +3,10 @@
 #import <AudioToolbox/AudioUnitUtilities.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
+#include <algorithm>
 #include <atomic>
 #include <array>
+#include <map>
 #include <cstdint>
 #include <cstring>
 #include <mach/mach_time.h>
@@ -118,11 +120,13 @@ static void float_au_editor_listener(void *userData, void *, const AudioUnitEven
             suppressed.parameter.load(std::memory_order_relaxed) == parameter) {
             const uint32_t expected = suppressed.valueBits.load(std::memory_order_relaxed);
             const uint64_t expiresAtTicks = suppressed.expiresAtTicks.load(std::memory_order_relaxed);
+            // Repeated bare notifications with the last host value are still
+            // echoes, even after the short gesture-matching window. A later
+            // explicit gesture may use that value, and a different value
+            // invalidates this marker. The worker can still reclaim old slots.
+            if (expected == valueBits && (expiresAtTicks > nowTicks ||
+                !float_au_gesture_slot(listener, parameter, false))) return;
             suppressed.active.store(false, std::memory_order_release);
-            if (expiresAtTicks > nowTicks && expected == valueBits) return;
-            // A different value supersedes the pending host echo. Deliver it as
-            // a real user edit and clear the stale matcher so a later identical
-            // value is not accidentally swallowed.
             break;
         }
     }
@@ -263,7 +267,7 @@ extern "C" int float_au_test_synthetic_gesture_sequence() {
     float_au_editor_listener(&suppressed_listener, nullptr, &event, 0, 0.0f);
     event.mEventType = kAudioUnitEvent_ParameterValueChange;
     float_au_editor_listener(&suppressed_listener, nullptr, &event, 0, 0.25f);
-    if (echo.active.load(std::memory_order_relaxed) || suppressed_probe.count != 1) return 0;
+    if (!echo.active.load(std::memory_order_relaxed) || suppressed_probe.count != 1) return 0;
     float_au_editor_listener(&suppressed_listener, nullptr, &event, 0, 0.5f);
     event.mArgument.mParameter.mParameterID = 89;
     float_au_editor_listener(&suppressed_listener, nullptr, &event, 0, 0.4f);
@@ -275,7 +279,8 @@ extern "C" int float_au_test_synthetic_gesture_sequence() {
         suppressed_probe.events[2].parameter != 89 || suppressed_probe.events[3].kind != 6 ||
         suppressed_probe.events[4].kind != 7 || suppressed_probe.events[5].kind != 3) return 0;
 
-    // An expired expected echo must not swallow a later identical user value.
+    // Repeated late bare echoes are not edits, but a real gesture can still
+    // return to the same value once the short suppression interval has passed.
     FloatAuGestureProbe expired_probe {};
     FloatAuEditorListener expired_listener {};
     expired_listener.context = &expired_probe;
@@ -288,8 +293,16 @@ extern "C" int float_au_test_synthetic_gesture_sequence() {
     expired_echo.active.store(true, std::memory_order_relaxed);
     event.mEventType = kAudioUnitEvent_ParameterValueChange;
     float_au_editor_listener(&expired_listener, nullptr, &event, 0, 0.25f);
-    if (expired_probe.count != 3 || expired_probe.events[0].kind != 5 ||
-        expired_probe.events[1].kind != 6 || expired_probe.events[2].kind != 7) return 0;
+    float_au_editor_listener(&expired_listener, nullptr, &event, 0, 0.25f);
+    if (expired_probe.count != 0) return 0;
+    event.mEventType = kAudioUnitEvent_BeginParameterChangeGesture;
+    float_au_editor_listener(&expired_listener, nullptr, &event, 0, 0.0f);
+    event.mEventType = kAudioUnitEvent_ParameterValueChange;
+    float_au_editor_listener(&expired_listener, nullptr, &event, 0, 0.25f);
+    event.mEventType = kAudioUnitEvent_EndParameterChangeGesture;
+    float_au_editor_listener(&expired_listener, nullptr, &event, 0, 0.25f);
+    if (expired_probe.count != 3 || expired_probe.events[0].kind != 1 ||
+        expired_probe.events[1].kind != 2 || expired_probe.events[2].kind != 3) return 0;
 
     FloatAuGestureProbe reuse_probe {};
     FloatAuEditorListener full_echo_listener {};
@@ -327,32 +340,86 @@ extern "C" int float_au_test_synthetic_gesture_sequence() {
 
 extern "C" void *float_au_editor_listener_install(AudioUnit unit, void *context,
                                                      FloatAuEditorEventCallback callback) {
+    UInt32 size = 0;
+    auto status = AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_ParameterList,
+                                           kAudioUnitScope_Global, 0, &size, nullptr);
+    if (status != noErr || size % sizeof(AudioUnitParameterID) != 0) {
+        NSLog(@"float-plugin-host: AU editor parameter-list query failed: status=%d bytes=%u",
+              status, size);
+        return nullptr;
+    }
+    if (size == 0) return nullptr;
+    std::vector<AudioUnitParameterID> ids(size / sizeof(AudioUnitParameterID));
+    status = AudioUnitGetProperty(unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global,
+                                  0, ids.data(), &size);
+    if (status != noErr || size % sizeof(AudioUnitParameterID) != 0 ||
+        size / sizeof(AudioUnitParameterID) > ids.size()) {
+        NSLog(@"float-plugin-host: AU editor parameter-list read failed: status=%d bytes=%u",
+              status, size);
+        return nullptr;
+    }
+    ids.resize(size / sizeof(AudioUnitParameterID));
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+
     auto *userData = new FloatAuEditorListener;
     userData->context = context;
     userData->callback = callback;
     userData->suppressed.store(false, std::memory_order_relaxed);
     userData->nextGesture = 1;
     AUEventListenerRef listener = nullptr;
-    if (AUEventListenerCreate(float_au_editor_listener, userData, CFRunLoopGetMain(),
-                              kCFRunLoopDefaultMode, 0.0f, 0.0f,
-                              &listener) != noErr || !listener) {
+    status = AUEventListenerCreate(float_au_editor_listener, userData, CFRunLoopGetMain(),
+                                   kCFRunLoopDefaultMode, 0.0f, 0.0f, &listener);
+    if (status != noErr || !listener) {
+        NSLog(@"float-plugin-host: AU editor listener creation failed: status=%d", status);
         delete userData;
         return nullptr;
     }
-    for (AudioUnitEventType type : {kAudioUnitEvent_BeginParameterChangeGesture,
-                                    kAudioUnitEvent_ParameterValueChange,
-                                    kAudioUnitEvent_EndParameterChangeGesture}) {
+    // AnyParameter is a sending wildcard. Register exact IDs for all events:
+    // even a wildcard gesture that registers can report the wildcard as its ID.
+    constexpr std::array<AudioUnitEventType, 3> types {
+        kAudioUnitEvent_BeginParameterChangeGesture,
+        kAudioUnitEvent_EndParameterChangeGesture,
+        kAudioUnitEvent_ParameterValueChange,
+    };
+    std::map<OSStatus, size_t> failures;
+    std::map<OSStatus, size_t> rollbackFailures;
+    size_t registered = 0;
+    for (auto id : ids) {
         AudioUnitEvent event {};
-        event.mEventType = type;
-        event.mArgument.mParameter.mAudioUnit = unit;
-        event.mArgument.mParameter.mScope = kAudioUnitScope_Global;
-        event.mArgument.mParameter.mElement = 0;
-        event.mArgument.mParameter.mParameterID = kAUParameterListener_AnyParameter;
-        if (AUEventListenerAddEventType(listener, nullptr, &event) != noErr) {
-            AUListenerDispose(listener);
-            delete userData;
-            return nullptr;
+        event.mArgument.mParameter = {unit, id, kAudioUnitScope_Global, 0};
+        size_t added = 0;
+        for (auto type : types) {
+            event.mEventType = type;
+            status = AUEventListenerAddEventType(listener, nullptr, &event);
+            if (status != noErr) break;
+            ++added;
         }
+        if (added == types.size()) {
+            ++registered;
+        } else {
+            ++failures[status];
+            // No value subscription was made. Do not leave an unmatched Begin
+            // in the listener for this ID; keep other IDs unaffected.
+            while (added != 0) {
+                event.mEventType = types[--added];
+                const auto removed = AUEventListenerRemoveEventType(listener, nullptr, &event);
+                if (removed != noErr) ++rollbackFailures[removed];
+            }
+        }
+    }
+    for (const auto &failure : failures) {
+        NSLog(@"float-plugin-host: AU editor parameter registration failed: count=%zu status=%d",
+              failure.second, failure.first);
+    }
+    for (const auto &failure : rollbackFailures) {
+        NSLog(@"float-plugin-host: AU editor registration rollback failed: count=%zu status=%d",
+              failure.second, failure.first);
+    }
+    if (registered == 0) {
+        AUListenerDispose(listener);
+        delete userData;
+        return nullptr;
     }
     return new std::pair<AUEventListenerRef, FloatAuEditorListener *>(listener, userData);
 }

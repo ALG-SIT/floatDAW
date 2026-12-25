@@ -8101,7 +8101,6 @@ enum PluginWorkerCommand {
     #[cfg_attr(not(feature = "au-child"), allow(dead_code))]
     SilenceAndAuthorizeRebase(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    WindowClosed,
     WindowClosedSync(std::sync::mpsc::SyncSender<String>),
     Quit(std::sync::mpsc::SyncSender<String>),
 }
@@ -8168,15 +8167,6 @@ fn worker_request_timeout(
     }
 }
 
-fn editor_close_diagnostic_category(response: &str) -> &'static str {
-    match response {
-        "ok" => "ok",
-        "error worker_busy" => "worker_busy",
-        "error worker_timeout" => "worker_timeout",
-        _ => "worker_error",
-    }
-}
-
 #[derive(Default)]
 #[cfg(feature = "vst3-child")]
 struct Vst3EditorStageTimings {
@@ -8237,7 +8227,7 @@ unsafe extern "C" fn float_native_vst3_resize_window(
     ))
 }
 
-#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+#[cfg(feature = "vst3-child")]
 extern "C" fn native_editor_event_callback(
     context: *mut std::ffi::c_void,
     kind: u32,
@@ -8275,6 +8265,38 @@ extern "C" fn native_editor_event_callback(
         value,
         gesture_id,
     });
+}
+
+#[cfg(feature = "au-child")]
+struct AuEditorEvents<'a> {
+    transport: &'a SandboxTransport,
+    visible: std::cell::Cell<bool>,
+}
+
+#[cfg(feature = "au-child")]
+extern "C" fn au_editor_event_callback(
+    context: *mut std::ffi::c_void,
+    kind: u32,
+    _parameter_id: u32,
+    value: f64,
+    _gesture_id: u64,
+) {
+    // SAFETY: the AU callback runs on the main loop that owns this context.
+    // The listener is disposed with the processor before the context drops.
+    let events = unsafe { &*context.cast::<AuEditorEvents<'_>>() };
+    if events.visible.get()
+        && SandboxEditorEventKind::from_raw(kind).is_some_and(SandboxEditorEventKind::is_perform)
+        && value.is_finite()
+    {
+        // The AU already applied the value. Treat the entire processor state as
+        // authoritative instead of translating the callback into a project edit.
+        events.transport.push_editor_event(SandboxEditorEvent {
+            kind: SandboxEditorEventKind::ExternalState,
+            parameter_id: 0,
+            value: 0.0,
+            gesture_id: 0,
+        });
+    }
 }
 
 /// Bounded work per child tick; the native counter keeps the remainder.
@@ -9988,14 +10010,6 @@ fn run_vst3_processor_worker(
                     let _ = response.send(
                         result.map_or_else(|error| format!("error {error}"), |_| "ok".to_owned()),
                     );
-                }
-                PluginWorkerCommand::WindowClosed => {
-                    transport.push_editor_event(SandboxEditorEvent {
-                        kind: SandboxEditorEventKind::WindowClosed,
-                        parameter_id: 0,
-                        value: 0.0,
-                        gesture_id: 0,
-                    });
                 }
                 PluginWorkerCommand::WindowClosedSync(response) => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -11755,14 +11769,6 @@ fn run_au_processor_worker(
                         Err(error) => format!("error {error}"),
                     });
                 }
-                PluginWorkerCommand::WindowClosed => {
-                    transport.push_editor_event(SandboxEditorEvent {
-                        kind: SandboxEditorEventKind::WindowClosed,
-                        parameter_id: 0,
-                        value: 0.0,
-                        gesture_id: 0,
-                    });
-                }
                 PluginWorkerCommand::WindowClosedSync(response) => {
                     transport.push_editor_event(SandboxEditorEvent {
                         kind: SandboxEditorEventKind::WindowClosed,
@@ -12088,11 +12094,16 @@ pub fn run_au_audio_child_with_options(
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
     let transport = Box::pin(SandboxTransport::open(&path)?);
-    let observer = SandboxTransport::open_observer(&path)?;
+    let observer = Box::pin(SandboxTransport::open_observer(&path)?);
     #[cfg(target_os = "macos")]
     let mut protocol_stdout = separate_plugin_stdout()?;
     #[cfg(not(target_os = "macos"))]
     let mut protocol_stdout = std::io::stdout();
+    // Declare the callback context before the AU, including on early returns.
+    let editor_events = AuEditorEvents {
+        transport: &observer,
+        visible: std::cell::Cell::new(false),
+    };
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
     let (mut processor, offline_rendering_enabled) = if options.offline_rendering {
@@ -12122,10 +12133,8 @@ pub fn run_au_audio_child_with_options(
     };
     #[cfg(target_os = "macos")]
     native_editor::NativeEditor::prepare_appkit();
-    processor.set_editor_event_sink(
-        transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
-        Some(native_editor_event_callback),
-    );
+    let editor_context = std::ptr::from_ref(&editor_events).cast_mut().cast();
+    processor.set_editor_event_sink(editor_context, Some(au_editor_event_callback));
     // The host retains the listener handle so controller restores performed on
     // the child main thread can suppress their matching AU callback.
     #[cfg(target_os = "macos")]
@@ -12228,8 +12237,9 @@ pub fn run_au_audio_child_with_options(
             editor.layout_bar();
             publish_native_transport_toggles(&observer);
             if editor.status().is_none() {
+                editor_events.visible.set(false);
                 active_editor = None;
-                let _ = worker_tx.try_send(PluginWorkerCommand::WindowClosed);
+                observer.publish_au_editor_closed();
             }
         }
         if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
@@ -12338,6 +12348,7 @@ pub fn run_au_audio_child_with_options(
                             ) {
                                 Ok(editor) => {
                                     active_editor = Some(editor);
+                                    editor_events.visible.set(true);
                                     format!("ok {width} {height}")
                                 }
                                 Err(_) => "error open_failed".to_owned(),
@@ -12388,20 +12399,10 @@ pub fn run_au_audio_child_with_options(
                     |policy| format!("ok {policy}"),
                 ),
                 "editor_close" => {
+                    editor_events.visible.set(false);
                     active_editor = None;
-                    let boundary =
-                        worker_request(&worker_tx, PluginWorkerCommand::WindowClosedSync);
-                    if sandbox_diagnostics_enabled() {
-                        eprintln!(
-                            "float-plugin-host: editor_close category={}",
-                            editor_close_diagnostic_category(&boundary)
-                        );
-                    }
-                    if boundary == "ok" {
-                        "ok".to_owned()
-                    } else {
-                        "error editor_close_boundary".to_owned()
-                    }
+                    observer.publish_au_editor_closed();
+                    "ok".to_owned()
                 }
                 _ => "error unsupported_command".to_owned(),
             };
@@ -12421,6 +12422,7 @@ pub fn run_au_audio_child_with_options(
             .health()
             .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
     }
+    editor_events.visible.set(false);
     drop(worker_tx);
     #[cfg(target_os = "macos")]
     drop(active_editor.take());
@@ -14696,6 +14698,18 @@ impl SandboxTransport {
             .unwrap_or(0);
         // `previous.min(limit)` never exceeds `max`, so it always fits in u32.
         u32::try_from(previous.min(limit)).unwrap_or(max)
+    }
+
+    // Called on the same main thread as AU gesture callbacks, including on
+    // close RPCs: the shared editor ring has only one producer.
+    #[cfg(feature = "au-child")]
+    fn publish_au_editor_closed(&self) {
+        self.push_editor_event(SandboxEditorEvent {
+            kind: SandboxEditorEventKind::WindowClosed,
+            parameter_id: 0,
+            value: 0.0,
+            gesture_id: 0,
+        });
     }
 
     fn push_editor_event(&self, event: SandboxEditorEvent) {
@@ -21112,24 +21126,56 @@ mod sandbox_diagnostic_tests {
     }
 }
 
-#[cfg(test)]
-mod editor_close_diagnostic_tests {
+#[cfg(all(test, feature = "au-child"))]
+mod au_editor_lifecycle_tests {
     use super::*;
 
     #[test]
-    fn close_categories_are_fixed_and_safe() {
-        assert_eq!(editor_close_diagnostic_category("ok"), "ok");
+    fn child_main_mapping_publishes_close_after_worker_mapping_is_gone() {
+        let parent = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(parent.path()).unwrap();
+        let editor = SandboxTransport::open_observer(parent.path()).unwrap();
+        let events = AuEditorEvents {
+            transport: &editor,
+            visible: std::cell::Cell::new(false),
+        };
+        let context = std::ptr::from_ref(&events).cast_mut().cast();
+        let emit = |kind, value| au_editor_event_callback(context, kind as u32, 42, value, 1);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, 0.1);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 0);
+        events.visible.set(true);
+        drop(worker);
+        emit(SandboxEditorEventKind::BeginEdit, 0.0);
+        emit(SandboxEditorEventKind::PerformEdit, 0.3);
+        emit(SandboxEditorEventKind::EndEdit, 0.0);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, f64::NAN);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, 0.5);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 2);
+        for i in 1..=2 {
+            assert_eq!(
+                parent.read_editor_event(i).unwrap().kind,
+                SandboxEditorEventKind::ExternalState
+            );
+        }
         assert_eq!(
-            editor_close_diagnostic_category("error worker_busy"),
-            "worker_busy"
+            parent
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire),
+            0
+        );
+        events.visible.set(false);
+        editor.publish_au_editor_closed();
+        emit(SandboxEditorEventKind::PerformEdit, 0.6);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 3);
+        assert_eq!(
+            parent.read_editor_event(3).unwrap().kind,
+            SandboxEditorEventKind::WindowClosed
         );
         assert_eq!(
-            editor_close_diagnostic_category("error worker_timeout"),
-            "worker_timeout"
-        );
-        assert_eq!(
-            editor_close_diagnostic_category("error /private/vendor/path"),
-            "worker_error"
+            parent
+                .atomic_u64(EDITOR_ACTIVE_GESTURES)
+                .load(Ordering::Acquire),
+            0
         );
     }
 }
