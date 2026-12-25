@@ -15,7 +15,7 @@ ADR-0102のcontrol-thread resetとwarmup整列後もKontakt Stringsの最後のh
 
 VST3はcomponent activation前の`setupProcessing`で`kOffline`を設定し、全`ProcessData`でも同じmodeを渡す。既存のpublic realtime loading パスとの互換性を保ち、`kPrefetch`を使わず、新しいsetup operationなしにmodeを変更しない。
 
-AUは`AudioUnitInitialize`前にglobal 範囲、element 0へwritable `UInt32(1)`として`kAudioUnitProperty_OfflineRender`を要求し、readbackで確認する。realtime、offline確認済み、unsupported/unconfirmed offlineを明確に区別する。readback未確認ならrealtimeを再要求し、予期しないproperty query/set 失敗では初期化に失敗する。unsupportedまたは未確認をグラフ警告に示し、offline対応済みとは扱わない。子を再利用する場合も、起動時の確認結果をその回の書き出し警告に反映する。
+AUは`AudioUnitInitialize`前にglobal 範囲、element 0へwritable `UInt32(1)`として`kAudioUnitProperty_OfflineRender`を要求し、readbackで確認する。realtime、offline確認済み、unsupported/unconfirmed offlineを明確に区別する。readback未確認ならrealtimeを再要求し、予期しないproperty query/set 失敗では初期化に失敗する。unsupportedまたは未確認をグラフ 警告に示し、offline対応済みとは扱わない。
 
 ADR-0102の「リセット後に安定するまで待つ」手順を維持する。処理は非RTの初期化・制御コードで行い、デバイスコールバックの待機、メモリ確保、ロック、ファイルアクセスを追加しない。プラグインの状態、楽器、プロジェクトスキーマ、共有メモリ配置は変更しない。
 

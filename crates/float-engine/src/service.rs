@@ -3224,7 +3224,7 @@ fn with_offline_graph_cancellable<T>(
             target_index,
         )?;
     }
-    entry.graph.add_offline_loading_warnings(&instances);
+    entry.graph.finish_offline_render_warnings(&instances);
     check_clap(&entry.graph, true)?;
     let output = render(&mut entry.graph);
     // Cancellation can interrupt a sandbox wait inside a block.
@@ -11521,13 +11521,13 @@ mod offline_graph_cache_tests {
         assert_eq!(expected, pcm(&replanned));
     }
 
-    fn offline_test_au_project() -> (Project, InstanceId) {
+    fn offline_test_au_project(id: &str) -> (Project, InstanceId) {
         let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
         let effect = float_core::EffectInstance::new(
             instance,
             float_core::PluginId {
                 backend: PluginBackendKind::Au,
-                id: "test.offline.au".into(),
+                id: id.into(),
             },
             "AU",
             0,
@@ -11555,9 +11555,30 @@ mod offline_graph_cache_tests {
     }
 
     #[test]
-    fn offline_au_mode_warning_reaches_each_export_with_an_adopted_child() {
+    fn offline_au_mode_warning_stays_out_of_render_results() {
         let compiler = GraphCompiler::new().with_max_block_frames(128);
-        let (project, instance) = offline_test_au_project();
+        let (mut project, instance) = offline_test_au_project("test.offline.au");
+        let invalid_param = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let mut eq = float_core::EffectInstance::new(
+            invalid_param,
+            float_core::PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.eq".into(),
+            },
+            "EQ",
+            0,
+        );
+        eq.set_param("no_longer_in_catalog".into(), 1.0);
+        project.tracks_mut().push(float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Audio,
+            "EQ",
+            Vec::new(),
+            vec![eq],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        ));
+        let parameter_warning = format!("plugin_parameter_invalid:{}", invalid_param.as_uuid());
         let media = PlaybackMedia::new();
         let local = Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0));
         assert_eq!(local.offline_rendering_enabled(), None);
@@ -11570,14 +11591,11 @@ mod offline_graph_cache_tests {
         let graph = compiler
             .compile_reusing(&project, &media, 1, &pool)
             .unwrap();
-        let expected = format!(
-            "plugin_offline_render_mode_unverified:{}",
-            instance.as_uuid()
-        );
-        assert!(
-            !classify_export_warnings(graph.warnings())
+        assert_eq!(
+            classify_export_warnings(graph.warnings())
                 .warnings
-                .contains(&expected)
+                .as_slice(),
+            std::slice::from_ref(&parameter_warning)
         );
         let cache = Mutex::new(Some(OfflineGraphCache {
             project: project.clone(),
@@ -11586,30 +11604,37 @@ mod offline_graph_cache_tests {
             media_signature: playback_media_signature(&media),
             prepared: Vec::new(),
         }));
-        let mut changed = project.clone();
-        changed.tracks_mut()[0].set_solo(true);
-        // First pass is a cache miss after an edit, second is a hit;
-        // both reuse the already instantiated AU, without probing any OS APIs.
-        for _ in 0..2 {
-            let rendered = render_project_snapshot_with_preroll(
+        let mut initial = project.clone();
+        initial.tracks_mut()[0].set_solo(true);
+        // The initial render reuses the seeded test tenant across a cache miss.
+        // The repeat is a hit; the edit rebuilds again without starting an OS child.
+        let render = |project: &Project, cancelled: &AtomicBool| {
+            render_project_snapshot_with_preroll(
                 &cache,
                 &compiler,
-                &changed,
+                project,
                 &media,
                 1,
                 (0, 0, 128),
                 OfflineGraphRenderContext {
                     export: true,
-                    cancelled: &AtomicBool::new(false),
+                    cancelled,
                     master_sum_target: None,
                 },
             )
-            .unwrap();
+        };
+        let check = |rendered: OfflineRender| {
+            let classified = classify_export_warnings(&rendered.warnings);
             assert_eq!(
-                classify_export_warnings(&rendered.warnings)
-                    .warnings
-                    .as_slice(),
-                std::slice::from_ref(&expected)
+                classified.warnings.as_slice(),
+                std::slice::from_ref(&parameter_warning)
+            );
+            assert_eq!(
+                classified.readiness_notes,
+                [format!(
+                    "plugin_load_readiness_unverified:{}",
+                    instance.as_uuid()
+                )]
             );
             let current = cache
                 .lock()
@@ -11621,7 +11646,153 @@ mod offline_graph_cache_tests {
                 .unwrap()
                 .chain;
             assert!(Arc::ptr_eq(&local, &current));
-        }
+        };
+        let idle = AtomicBool::new(false);
+        check(render(&initial, &idle).unwrap());
+        check(render(&initial, &idle).unwrap());
+        check(render(&project, &idle).unwrap());
+        assert!(matches!(
+            render(&project, &AtomicBool::new(true)),
+            Err(EngineServiceError::ExportCancelled)
+        ));
+        check(
+            render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 128, None).unwrap(),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Apple's AULowpass and FLOAT_PLUGIN_HOST"]
+    fn aulowpass_mode_fallback_stays_out_of_exports_and_previews() {
+        let (source, media, _) = offline_alignment_fixture(true);
+        let (fixture, instance) = offline_test_au_project("aufx:lpas:appl");
+        let mut tracks = fixture.tracks().to_vec();
+        tracks[0] = float_core::Track::from_parts(
+            tracks[0].id(),
+            float_core::TrackKind::Audio,
+            "Lowpass",
+            source.tracks()[0].clips().to_vec(),
+            tracks[0].chain().to_vec(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            fixture.meta().clone(),
+            tracks,
+            fixture.mixer().clone(),
+            source.pool().to_vec(),
+        )
+        .unwrap();
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_max_block_frames(128);
+        let cache = Mutex::new(None);
+        let dir = tempfile::tempdir().unwrap();
+        let export = |step: &str, cancelled: &Arc<AtomicBool>| {
+            let output = dir.path().join(format!("{step}.wav"));
+            let config = ExportConfig {
+                output_path: output.clone(),
+                target_hz: project.meta().sample_rate(),
+                bits_per_sample: 24,
+                range_kind: "all".into(),
+                is_stem: false,
+                tail_seconds: 0.0,
+            };
+            let mut compiler = compiler.clone();
+            compiler.set_offline_cancellation(Arc::clone(cancelled));
+            let result = render_export_graph(
+                &cache,
+                &compiler,
+                &project,
+                &media,
+                1,
+                export_render_request(0, 512, 0).unwrap(),
+                &config,
+                &output,
+                0.0,
+                1.0,
+                None,
+                None,
+                &|_| {},
+                cancelled,
+            );
+            if let Ok(warnings) = &result {
+                let any_audio = hound::WavReader::open(output)
+                    .unwrap()
+                    .into_samples::<i32>()
+                    .any(|value| value.unwrap() != 0);
+                eprintln!(
+                    "{step}: warnings={:?}; readiness={:?}; nonzero={any_audio}",
+                    warnings.warnings, warnings.readiness_notes
+                );
+                assert!(warnings.warnings.is_empty());
+                assert!(!warnings.readiness_notes.is_empty());
+                assert!(any_audio);
+            } else {
+                assert!(!output.exists());
+            }
+            result
+        };
+        let preview = |step: &str| {
+            let rendered =
+                render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 512, None)
+                    .unwrap();
+            let warnings = classify_export_warnings(&rendered.warnings);
+            let peak = rendered
+                .samples
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            eprintln!(
+                "{step}: warnings={:?}; readiness={:?}; peak={peak}",
+                warnings.warnings, warnings.readiness_notes
+            );
+            assert!(warnings.warnings.is_empty());
+            assert!(!warnings.readiness_notes.is_empty());
+            assert!(peak > 0.0);
+        };
+        let chain = || {
+            cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain
+        };
+        let idle = Arc::new(AtomicBool::new(false));
+        export("01-first-export", &idle).unwrap();
+        let first = chain();
+        assert_eq!(first.offline_rendering_enabled(), Some(false));
+        export("02-repeat-export", &idle).unwrap();
+        preview("03-preview");
+        export("04-export", &idle).unwrap();
+        let original = chain();
+        assert!(Arc::ptr_eq(&first, &original));
+        original.rebase_offline_render_after_warmup().unwrap();
+        let pid = original.child_pid_for_test();
+        assert!(
+            std::process::Command::new("/bin/kill")
+                .args(["-STOP", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        original.cancel_when_reset_submitted_for_test();
+        let cancelled = export("05-reset-cancel", &Arc::new(AtomicBool::new(false)));
+        assert!(matches!(
+            cancelled,
+            Err(EngineServiceError::ExportCancelled)
+        ));
+        assert!(original.retired_after_offline_cancel());
+        eprintln!("05-reset-cancel: ExportCancelled, old child {pid} retired");
+        preview("06-recovered-preview");
+        let replacement = chain();
+        assert_ne!(replacement.child_pid_for_test(), pid);
+        assert_eq!(replacement.offline_rendering_enabled(), Some(false));
+        export("07-recovered-export", &idle).unwrap();
+        assert!(Arc::ptr_eq(&replacement, &chain()));
     }
 
     #[test]
@@ -11629,7 +11800,7 @@ mod offline_graph_cache_tests {
         let compiler = GraphCompiler::new()
             .with_semantic_music_making_profile()
             .with_offline_rendering();
-        let (project, instance) = offline_test_au_project();
+        let (project, instance) = offline_test_au_project("test.offline.au");
         let chain = Arc::new(
             float_plugin_sandbox::SandboxGainChain::local_fallback(0)
                 .with_unresponsive_reset_for_test(),
