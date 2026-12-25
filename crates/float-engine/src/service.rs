@@ -3023,6 +3023,15 @@ fn with_offline_graph_cancellable<T>(
     // that pool are configured for kOffline during child startup; the live
     // compiler and its realtime children keep their existing process mode.
     let compiler = compiler.clone().with_offline_rendering();
+    let compile_error = |error| {
+        // Detached preview callers distinguish interrupted clip precompilation
+        // from an export cancellation. Keep their existing graph error contract.
+        if context.export {
+            offline_graph_error(error)
+        } else {
+            EngineServiceError::Graph(error)
+        }
+    };
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3051,7 +3060,7 @@ fn with_offline_graph_cancellable<T>(
         } else {
             compiler.compile(project, media, generation)
         }
-        .map_err(offline_graph_error)?;
+        .map_err(compile_error)?;
         let prepared = cache
             .as_mut()
             .map(|entry| std::mem::take(&mut entry.prepared))
@@ -3168,7 +3177,7 @@ fn with_offline_graph_cancellable<T>(
         let pool = entry.graph.builtin_processor_pool(project);
         let next_graph = compiler
             .compile_reusing(project, media, generation, &pool)
-            .map_err(offline_graph_error)?;
+            .map_err(compile_error)?;
         drop(pool);
         entry.graph = next_graph;
     }
@@ -3203,7 +3212,7 @@ fn with_offline_graph_cancellable<T>(
             .with_offline_start_failures(&entry.graph);
         let next_graph = compiler
             .compile_reusing(project, media, generation, &pool)
-            .map_err(offline_graph_error)?;
+            .map_err(compile_error)?;
         drop(pool);
         entry.graph = next_graph;
         prepare_offline_processors(
