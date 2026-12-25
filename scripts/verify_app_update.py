@@ -244,7 +244,8 @@ def main():
         wait_for(lambda: f'{args.new} is current' in lines(), 'the new version checks for updates')
         if portable:
             assert (binaries / 'my notes.txt').read_text('utf-8') == 'keep'
-        leftovers = [p.name for p in binaries.parent.glob('.float-update-*')] if portable else []
+        beside = binaries.parents[2] if args.target.startswith('darwin') else binaries.parent
+        leftovers = [p.name for p in beside.glob('.float-update-*')]
         assert not leftovers, leftovers
         shutdown()
         print(f'ok: updated {args.old} -> {args.new}; the unsaved edit was saved and reopened', flush=True)
