@@ -19,6 +19,7 @@ PERMISSIONS = {
     "--socket=fallback-x11",
     "--socket=pulseaudio",
     "--device=dri",
+    "--env=FONTCONFIG_FILE=/app/etc/fonts/float-daw.conf",
 }
 
 

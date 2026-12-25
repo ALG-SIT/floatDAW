@@ -97,6 +97,9 @@ def check_sandbox(probe, host_net):
         raise RuntimeError("wrong Flatpak runtime in sandbox")
     if Path(probe).exists() or os.readlink("/proc/self/ns/net") == host_net:
         raise RuntimeError("host file or network namespace visible inside the sandbox")
+    font = command(["fc-match", "-f", "%{file}", ":lang=ja"]).strip()
+    if not font or not os.access(font, os.R_OK):
+        raise RuntimeError("fontconfig selected an unreadable file for :lang=ja")
     for name in BINARIES:
         if "not found" in command(["/usr/bin/ldd", f"/app/bin/{name}"]):
             raise RuntimeError(f"unresolved runtime library for {name}")

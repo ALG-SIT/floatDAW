@@ -31,7 +31,7 @@ if [[ $(flatpak --default-arch) != x86_64 ]]; then
   echo 'the experimental bundle build requires an x86_64 host and artifact' >&2
   exit 2
 fi
-cp -- "$here/$app."{json,desktop,metainfo.xml} "$stage/"
+cp -- "$here/$app."{json,desktop,metainfo.xml,conf} "$stage/"
 cp -- "$here/../../apps/desktop/src-tauri/icons/128x128.png" "$stage/icon.png"
 flatpak-builder --user --arch=x86_64 --default-branch="$branch" --sandbox \
   --disable-download --disable-rofiles-fuse --state-dir="$work/state" --repo="$work/repo" \

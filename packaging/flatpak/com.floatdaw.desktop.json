@@ -13,7 +13,8 @@
     "--socket=wayland",
     "--socket=fallback-x11",
     "--socket=pulseaudio",
-    "--device=dri"
+    "--device=dri",
+    "--env=FONTCONFIG_FILE=/app/etc/fonts/float-daw.conf"
   ],
   "modules": [
     {
@@ -25,6 +26,7 @@
         "install -d '/app/lib/Float DAW' && cp -a factory third-party third-party-notices LICENSE NOTICE README.md '/app/lib/Float DAW/'",
         "install -Dm644 com.floatdaw.desktop.desktop /app/share/applications/com.floatdaw.desktop.desktop",
         "install -Dm644 com.floatdaw.desktop.metainfo.xml /app/share/metainfo/com.floatdaw.desktop.metainfo.xml",
+        "install -Dm644 com.floatdaw.desktop.conf /app/etc/fonts/float-daw.conf",
         "install -Dm644 icon.png /app/share/icons/hicolor/128x128/apps/com.floatdaw.desktop.png"
       ],
       "sources": [
@@ -40,6 +42,10 @@
         {
           "type": "file",
           "path": "com.floatdaw.desktop.metainfo.xml"
+        },
+        {
+          "type": "file",
+          "path": "com.floatdaw.desktop.conf"
         },
         {
           "type": "file",
