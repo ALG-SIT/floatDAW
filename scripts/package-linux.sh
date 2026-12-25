@@ -25,8 +25,8 @@ for bin in float-desktop float-headless floatctl float-plugin-host float-vst3-sc
   }
   mv "$src" "$app/"
 done
-mv "$work/pkg/usr/lib/Float DAW/"{factory,third-party} "$app/"
-cp -r "$root/"{LICENSE,NOTICE,apps/desktop/public/third-party-notices} "$app/"
+# Take the notices from the deb too, so a deb without them fails here.
+mv "$work/pkg/usr/lib/Float DAW/"{factory,third-party,LICENSE,NOTICE,third-party-notices} "$app/"
 cp "$root/docs/linux_portable.md" "$app/README.md"
 tar --owner=0 --group=0 -czf "$work/$name.tar.gz" -C "$work" "$name"
 mv "$work/$name.tar.gz" "$out/"

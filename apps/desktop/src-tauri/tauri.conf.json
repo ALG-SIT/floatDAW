@@ -37,7 +37,10 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "factory/": "factory/"
+      "factory/": "factory/",
+      "../../../LICENSE": "LICENSE",
+      "../../../NOTICE": "NOTICE",
+      "../public/third-party-notices/": "third-party-notices/"
     },
     "fileAssociations": [
       {
