@@ -1158,17 +1158,16 @@ impl CommandBus {
             ApplyMode::Execute,
             confirmed,
         )?;
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
-        {
-            return Err(CommandError::NothingToUndo);
-        }
-        let UndoStrategy::Snapshot { before, .. } = entries[0].undo_strategy() else {
-            return Err(CommandError::NothingToUndo);
-        };
+        // Carry absorbed keys across each adjacent snapshot, never across a whole turn.
         let revision = self.revision.next()?;
-        self.project = before.restored(&self.project);
+        let mut project = self.project.clone();
+        for entry in entries.iter().rev() {
+            let UndoStrategy::Snapshot { before, .. } = entry.undo_strategy() else {
+                return Err(CommandError::NothingToUndo);
+            };
+            project = before.restored(&project);
+        }
+        self.project = project;
         self.revision = revision;
         self.history_cursor = span.start;
         Ok(HistoryMoveResult {
@@ -1202,18 +1201,16 @@ impl CommandBus {
             ApplyMode::Execute,
             confirmed,
         )?;
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
-        {
-            return Err(CommandError::NothingToRedo);
-        }
-        let UndoStrategy::Snapshot { after, .. } = entries[entries.len() - 1].undo_strategy()
-        else {
-            return Err(CommandError::NothingToRedo);
-        };
+        // Carry absorbed keys across each adjacent snapshot, never across a whole turn.
         let revision = self.revision.next()?;
-        self.project = after.restored(&self.project);
+        let mut project = self.project.clone();
+        for entry in &entries {
+            let UndoStrategy::Snapshot { after, .. } = entry.undo_strategy() else {
+                return Err(CommandError::NothingToRedo);
+            };
+            project = after.restored(&project);
+        }
+        self.project = project;
         self.revision = revision;
         self.history_cursor = span.end;
         Ok(HistoryMoveResult {

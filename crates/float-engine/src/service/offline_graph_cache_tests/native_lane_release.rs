@@ -639,6 +639,67 @@ fn native_lane_delivered_once_including_history() {
     s.redo(&policy, false).unwrap();
     assert_eq!(FOREIGN_WRITES.get(), 0, "redo");
 }
+#[test]
+fn grouped_history_does_not_carry_its_own_write_over_capture() {
+    let (mut s, id) = fixture();
+    let track = s.project().tracks()[0].id();
+    let turn = || {
+        lane_context().with_undo_group(Some(float_core::UndoGroup {
+            id: uuid::Uuid::from_u128(7),
+            label: "turn".into(),
+        }))
+    };
+    apply(&mut s, vec![set(id, "gain", 0.3)]);
+    s.bus
+        .apply_batch(
+            Batch::new(
+                "mix",
+                vec![Command::SetTrackParam(float_core::SetTrackParam {
+                    track,
+                    value: float_core::TrackParam::Volume(float_core::Db::new(-1.).unwrap()),
+                })],
+            ),
+            turn(),
+        )
+        .unwrap();
+    s.bus
+        .apply_plugin_state_maintenance(
+            Batch::new(
+                "capture",
+                vec![Command::LoadPluginPreset(LoadPluginPreset {
+                    instance: id,
+                    preset_ref: "captured".into(),
+                    clear_parameter_overrides: true,
+                })],
+            ),
+            lane_context(),
+        )
+        .unwrap();
+    s.bus
+        .apply_batch(Batch::new("edit", vec![set(id, "gain", 0.7)]), turn())
+        .unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    for undo in [true, false] {
+        let result = if undo {
+            s.bus.undo(&policy, true)
+        } else {
+            s.bus.redo(&policy, true)
+        }
+        .unwrap();
+        let actual = clap_edit_effect(s.project(), id)
+            .unwrap()
+            .params()
+            .get("gain")
+            .copied();
+        assert_eq!(actual, (!undo).then_some(0.7));
+        let changes = result.structured_diff().changes();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            changes[usize::from(!undo)].after,
+            actual.map(float_core::DiffValue::EffectParam)
+        );
+    }
+}
 fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
     let chain = s.runtime.native_plugin_editor(id).unwrap().chain;
     assert!(chain.acknowledge_editor_external_state_change(0));
