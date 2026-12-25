@@ -438,6 +438,15 @@ fn publish_midi_file(
     link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), MidiExportError> {
     if overwrite {
+        #[cfg(windows)]
+        {
+            // tempfile::persist calls Win32 with unprefixed paths. The stage was
+            // opened as a normal file and synced, so use std's long-path rename.
+            let mut stage = temp.into_temp_path();
+            std::fs::rename(&stage, path).map_err(|_| MidiExportError::Write)?;
+            stage.disable_cleanup(true);
+        }
+        #[cfg(not(windows))]
         temp.persist(path).map_err(|_| MidiExportError::Write)?;
         return Ok(());
     }

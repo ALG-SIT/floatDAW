@@ -23,6 +23,33 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+fn win32_replace_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    // Normalize ordinary Win32 paths before making them verbatim: verbatim paths
+    // do not interpret `/`, `..`, or terminal dots and spaces the same way.
+    let path = std::path::absolute(path)?;
+    if path.as_os_str().encode_wide().count() < 260 {
+        return Ok(path);
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Ok(path);
+    };
+    let (namespace, skip) = match prefix.kind() {
+        Prefix::Disk(_) => (r"\\?\", 0),
+        Prefix::UNC(..) => (r"\\?\UNC\", 2),
+        _ => return Ok(path), // Already in a verbatim or device namespace.
+    };
+    let wide: Vec<_> = namespace
+        .encode_utf16()
+        .chain(path.as_os_str().encode_wide().skip(skip))
+        .collect();
+    Ok(OsString::from_wide(&wide).into())
+}
+
+#[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -32,6 +59,8 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
     };
 
+    let source = win32_replace_path(source)?;
+    let destination = win32_replace_path(destination)?;
     let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination_wide: Vec<u16> = destination
         .as_os_str()
@@ -141,6 +170,37 @@ mod windows_tests {
         long_destination_exists(root, false);
         fs::remove_dir_all(root.join("保存".repeat(118))).unwrap();
         long_destination_exists(root, true);
+    }
+
+    #[test]
+    fn long_dos_path_normalizes_before_adding_verbatim_prefix() {
+        let dir = "保存".repeat(125);
+        let path = format!("C:/{dir}/discard/../曲.floatproj. ");
+        let expected = format!(r"\\?\C:\{dir}\曲.floatproj");
+        assert_eq!(
+            win32_replace_path(Path::new(&path)).unwrap(),
+            Path::new(&expected)
+        );
+    }
+
+    #[test]
+    fn existing_win32_namespaces_are_not_prefixed_again() {
+        let dir = "保存".repeat(125);
+        let path = format!(r"\\?\C:\{dir}\曲.floatproj. ");
+        assert_eq!(
+            win32_replace_path(Path::new(&path)).unwrap().as_os_str(),
+            path.as_str()
+        );
+        let path = format!(r"\\.\C:\{dir}\曲.floatproj");
+        assert_eq!(
+            win32_replace_path(Path::new(&path)).unwrap().as_os_str(),
+            path.as_str()
+        );
+        let path = format!(r"\\?\UNC\server\share\{dir}\曲.floatproj");
+        assert_eq!(
+            win32_replace_path(Path::new(&path)).unwrap().as_os_str(),
+            path.as_str()
+        );
     }
 
     use windows_sys::Win32::Storage::FileSystem::{
