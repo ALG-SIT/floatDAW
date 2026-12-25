@@ -8115,7 +8115,7 @@ unsafe extern "C" fn float_native_vst3_resize_window(
     ))
 }
 
-#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+#[cfg(feature = "vst3-child")]
 extern "C" fn native_editor_event_callback(
     context: *mut std::ffi::c_void,
     kind: u32,
@@ -8153,6 +8153,38 @@ extern "C" fn native_editor_event_callback(
         value,
         gesture_id,
     });
+}
+
+#[cfg(feature = "au-child")]
+struct AuEditorEvents<'a> {
+    transport: &'a SandboxTransport,
+    visible: std::cell::Cell<bool>,
+}
+
+#[cfg(feature = "au-child")]
+extern "C" fn au_editor_event_callback(
+    context: *mut std::ffi::c_void,
+    kind: u32,
+    _parameter_id: u32,
+    value: f64,
+    _gesture_id: u64,
+) {
+    // SAFETY: the AU callback runs on the main loop that owns this context.
+    // The listener is disposed with the processor before the context drops.
+    let events = unsafe { &*context.cast::<AuEditorEvents<'_>>() };
+    if events.visible.get()
+        && SandboxEditorEventKind::from_raw(kind).is_some_and(SandboxEditorEventKind::is_perform)
+        && value.is_finite()
+    {
+        // The AU already applied the value. Treat the entire processor state as
+        // authoritative instead of translating the callback into a project edit.
+        events.transport.push_editor_event(SandboxEditorEvent {
+            kind: SandboxEditorEventKind::ExternalState,
+            parameter_id: 0,
+            value: 0.0,
+            gesture_id: 0,
+        });
+    }
 }
 
 /// Bounded work per child tick; the native counter keeps the remainder.
@@ -11955,6 +11987,11 @@ pub fn run_au_audio_child_with_options(
     let mut protocol_stdout = separate_plugin_stdout()?;
     #[cfg(not(target_os = "macos"))]
     let mut protocol_stdout = std::io::stdout();
+    // Declare the callback context before the AU, including on early returns.
+    let editor_events = AuEditorEvents {
+        transport: &observer,
+        visible: std::cell::Cell::new(false),
+    };
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
     let (mut processor, offline_rendering_enabled) = if options.offline_rendering {
@@ -11984,12 +12021,8 @@ pub fn run_au_audio_child_with_options(
     };
     #[cfg(target_os = "macos")]
     native_editor::NativeEditor::prepare_appkit();
-    // Cocoa delivers AU notifications on the child main loop. That loop can
-    // still pump when the worker exits, and the view outlives the worker during
-    // teardown. Keep the callback context in the main loop's own mapping.
-    let editor_context =
-        observer.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void;
-    processor.set_editor_event_sink(editor_context, Some(native_editor_event_callback));
+    let editor_context = std::ptr::from_ref(&editor_events).cast_mut().cast();
+    processor.set_editor_event_sink(editor_context, Some(au_editor_event_callback));
     // The host retains the listener handle so controller restores performed on
     // the child main thread can suppress their matching AU callback.
     #[cfg(target_os = "macos")]
@@ -12092,6 +12125,7 @@ pub fn run_au_audio_child_with_options(
             editor.layout_bar();
             publish_native_transport_toggles(&observer);
             if editor.status().is_none() {
+                editor_events.visible.set(false);
                 active_editor = None;
                 observer.publish_au_editor_closed();
             }
@@ -12202,6 +12236,7 @@ pub fn run_au_audio_child_with_options(
                             ) {
                                 Ok(editor) => {
                                     active_editor = Some(editor);
+                                    editor_events.visible.set(true);
                                     format!("ok {width} {height}")
                                 }
                                 Err(_) => "error open_failed".to_owned(),
@@ -12252,6 +12287,7 @@ pub fn run_au_audio_child_with_options(
                     |policy| format!("ok {policy}"),
                 ),
                 "editor_close" => {
+                    editor_events.visible.set(false);
                     active_editor = None;
                     observer.publish_au_editor_closed();
                     "ok".to_owned()
@@ -12274,6 +12310,7 @@ pub fn run_au_audio_child_with_options(
             .health()
             .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
     }
+    editor_events.visible.set(false);
     drop(worker_tx);
     #[cfg(target_os = "macos")]
     drop(active_editor.take());
@@ -20953,26 +20990,39 @@ mod au_editor_lifecycle_tests {
     fn child_main_mapping_publishes_close_after_worker_mapping_is_gone() {
         let parent = SandboxTransport::create(0).unwrap();
         let worker = SandboxTransport::open(parent.path()).unwrap();
-        let editor = Box::pin(SandboxTransport::open_observer(parent.path()).unwrap());
-        let context = editor.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void;
-        native_editor_event_callback(
-            context,
-            SandboxEditorEventKind::BeginEdit as u32,
-            42,
-            0.0,
-            1,
-        );
-        assert_eq!(parent.read_editor_event(1).unwrap().parameter_id, 42);
+        let editor = SandboxTransport::open_observer(parent.path()).unwrap();
+        let events = AuEditorEvents {
+            transport: &editor,
+            visible: std::cell::Cell::new(false),
+        };
+        let context = std::ptr::from_ref(&events).cast_mut().cast();
+        let emit = |kind, value| au_editor_event_callback(context, kind as u32, 42, value, 1);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, 0.1);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 0);
+        events.visible.set(true);
         drop(worker);
-        native_editor_event_callback(
-            context,
-            SandboxEditorEventKind::PerformEdit as u32,
-            42,
-            0.3,
-            1,
+        emit(SandboxEditorEventKind::BeginEdit, 0.0);
+        emit(SandboxEditorEventKind::PerformEdit, 0.3);
+        emit(SandboxEditorEventKind::EndEdit, 0.0);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, f64::NAN);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, 0.5);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 2);
+        for i in 1..=2 {
+            assert_eq!(
+                parent.read_editor_event(i).unwrap().kind,
+                SandboxEditorEventKind::ExternalState
+            );
+        }
+        assert_eq!(
+            parent
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire),
+            0
         );
+        events.visible.set(false);
         editor.publish_au_editor_closed();
-        assert_eq!(parent.read_editor_event(2).unwrap().value, 0.3);
+        emit(SandboxEditorEventKind::PerformEdit, 0.6);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 3);
         assert_eq!(
             parent.read_editor_event(3).unwrap().kind,
             SandboxEditorEventKind::WindowClosed

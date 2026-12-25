@@ -74,6 +74,8 @@ AUv2 のエディター通知は、子の準備時に Global スコープの一�
 
 Cocoa の受信先とウィンドウ閉鎖通知は子のメインスレッドが所有する共有マッピングを使う。処理ワーカーの終了後にもメインループや Cocoa ビューの破棄が動くため、ワーカー所有のマッピングを参照しない。リスナーは非表示のビューと同様に子の寿命まで保持する。
 
+AUで画面を開いている間に受け取った値変更は、個別のパラメーター編集ではなく `ExternalState` として通知する。Begin/End、画面を開く前と閉じた後の通知はこの経路に入れない。ホスト値と一致する遅延・重複通知は、既存の有限な照合枠に値が残っている間、開始通知がなければ反響として扱う。取り込み時に子の状態を正とし、古い明示値を外す。取り込みで消えた明示値の代わりにメタデータの既定値を同じ AU へ送り返さない。個別のつまみ操作に対する履歴とUndoは用意しない。VST3のジェスチャーおよびUndoの経路は変更しない。
+
 ## 影響と制約
 
 project schemaと通常の`LoadPluginPreset` commandは変えない。audit historyとinteractive Undo historyは別用途になる。Manual Save maintenanceはdurable audit logに現れ、Autosave投影はlive audit eventを作らない。明示preset boundaryをUndoすると、その後にcaptureしたlive stateを置き換えても境界時点のpresetを正確に復元する。境界内の通常fader/clip/note Undoはcapture済みplugin stateを維持する。capture失敗はvendor内編集の保存を意味しないため停止中に再試行し、最後に保存済みblobをrecovery fallbackにする。
