@@ -76,6 +76,7 @@ struct RetirementCapture {
 }
 
 enum CaptureProjection<'a> {
+    Export(&'a [InstanceId]),
     CommittedClap(&'a [InstanceId]),
     Live,
     Recovery(&'a [InstanceId]),
@@ -379,6 +380,7 @@ fn changed_clap_parameters<'a>(
 
 #[derive(Default)]
 struct ClapLaneRebuilds {
+    // Native and CLAP releases share the exclusion list, not the CLAP restore protocol.
     instances: HashSet<InstanceId>,
     required: ClapRestores,
 }
@@ -3005,6 +3007,46 @@ fn export_clap_instances(compiler: &GraphCompiler, project: &Project) -> Vec<Ins
         .collect()
 }
 
+fn native_lane_targets(project: &Project) -> impl Iterator<Item = (InstanceId, u32)> + '_ {
+    project
+        .tracks()
+        .iter()
+        .flat_map(|t| t.automation())
+        .filter_map(|lane| {
+            let AutomationTarget::Plugin {
+                instance_id,
+                plugin_id,
+                param_id,
+                ..
+            } = lane.target()
+            else {
+                return None;
+            };
+            if !matches!(
+                plugin_id.backend,
+                PluginBackendKind::Au | PluginBackendKind::Vst3
+            ) || lane.state() != &AutomationLaneState::Active
+                || lane.points().is_empty()
+            {
+                return None;
+            }
+            Some((*instance_id, crate::graph::sandbox_parameter_id(param_id)?))
+        })
+}
+
+// A native reset preserves parameter values. After a target disappears, only
+// a fresh instance knows the value in the opaque preset (possibly no override).
+// Compare destinations, not lane IDs, point values or the number of lanes.
+fn released_native_instances(before: &Project, after: &Project) -> HashSet<InstanceId> {
+    let mut released: HashSet<_> = native_lane_targets(before).collect();
+    if !released.is_empty() {
+        for target in native_lane_targets(after) {
+            released.remove(&target);
+        }
+    }
+    released.into_iter().map(|(id, _)| id).collect()
+}
+
 fn with_offline_graph_cancellable<T>(
     cache: &Mutex<Option<OfflineGraphCache>>,
     compiler: &GraphCompiler,
@@ -3055,7 +3097,8 @@ fn with_offline_graph_cancellable<T>(
                 .graph
                 .builtin_processor_pool(&previous.project)
                 .without_builtins()
-                .without_external_clap();
+                .without_external_clap()
+                .without_foreign_instances(released_native_instances(&previous.project, project));
             compiler.compile_reusing(project, media, generation, &pool)
         } else {
             compiler.compile(project, media, generation)
@@ -4624,7 +4667,10 @@ impl EngineService {
         after: &Project,
         restores: &mut ClapRestores,
     ) -> ClapLaneRebuilds {
-        let mut rebuild = ClapLaneRebuilds::default();
+        let mut rebuild = ClapLaneRebuilds {
+            instances: released_native_instances(before, after),
+            ..Default::default()
+        };
         if self.compiler.external_clap.is_none() {
             return rebuild;
         }
@@ -5339,6 +5385,7 @@ impl EngineService {
         if live.is_empty() {
             return Vec::new();
         }
+        let released = released_native_instances(self.bus.project(), candidate);
         self.bus
             .project()
             .tracks()
@@ -5352,7 +5399,14 @@ impl EngineService {
                                 && after.stable_slot_id() == effect.stable_slot_id()
                         })
                     });
-                    (!survives && live.contains(&effect.id())).then_some(effect.id())
+                    // As on a preset load, do not silently drop opaque native editor edits.
+                    let vendor_edits = released.contains(&effect.id())
+                        && self
+                            .runtime
+                            .native_plugin_editor(effect.id())
+                            .is_some_and(|editor| editor.chain.may_have_vendor_edits());
+                    ((!survives || vendor_edits) && live.contains(&effect.id()))
+                        .then_some(effect.id())
                 })
             })
             .collect()
@@ -6357,7 +6411,7 @@ impl EngineService {
             &project_dir,
             captured,
             None,
-            CaptureProjection::CommittedClap(&self.export_clap_instances()),
+            CaptureProjection::Export(&self.export_clap_instances()),
         )?;
         if !failed.is_empty() {
             return Err(EngineServiceError::ExportPluginStateCaptureFailed(failed));
@@ -7847,7 +7901,19 @@ impl EngineService {
         mut stored: Option<&mut Vec<(InstanceId, float_core::StateBlobRef, Vec<u8>)>>,
     ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
         let recovery_projection = matches!(projection, CaptureProjection::Recovery(_));
-        let expected = |id| !matches!(&projection, CaptureProjection::CommittedClap(excluded) | CaptureProjection::Recovery(excluded) if excluded.contains(&id));
+        let automated: HashSet<_> = if matches!(projection, CaptureProjection::Export(_)) {
+            native_lane_targets(bus.project())
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let expected = |id| match &projection {
+            CaptureProjection::Export(excluded)
+            | CaptureProjection::CommittedClap(excluded)
+            | CaptureProjection::Recovery(excluded) => !excluded.contains(&id),
+            _ => true,
+        };
         let mut failed_instances = captured.failed_instances.clone();
         let successful_instances = captured
             .states
@@ -7953,6 +8019,11 @@ impl EngineService {
                     CaptureProjection::Retiring { undo: Some(_), .. }
                 );
             let authoritative = editor_authoritative || hosted_snapshot;
+            // Export must not turn a live automation point into the preset for
+            // the next edit. Keep capture failures and editor authority intact.
+            if !authoritative && automated.contains(&instance) {
+                continue;
+            }
             let committed_hash = committed_effect
                 .and_then(|effect| effect.state_ref())
                 .map(|state| state.hash.clone());
@@ -11322,6 +11393,8 @@ mod offline_graph_cache_tests {
         ));
         (project, graph, chain)
     }
+
+    mod native_lane_release;
 
     #[test]
     fn offline_reset_cancellation_is_reported_without_a_child() {

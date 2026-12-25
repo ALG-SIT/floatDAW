@@ -80,7 +80,7 @@ pub(crate) fn external_clap_parameter_id(parameter: &str) -> Option<u32> {
 }
 
 // The staged producer and the direct setter accept the same legacy IDs.
-fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
+pub(crate) fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
     if parameter == "gain" {
         Some(0)
     } else {
