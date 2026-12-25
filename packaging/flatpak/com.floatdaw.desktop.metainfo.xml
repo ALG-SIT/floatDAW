@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.floatdaw.desktop</id>
+  <name>Float DAW (Experimental)</name>
+  <summary>Edit and render audio and MIDI projects</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="com.floatdaw">
+    <name>Float DAW contributors</name>
+  </developer>
+  <description>
+    <p>Float DAW is a digital audio workstation for editing audio and MIDI with built-in instruments, effects, and offline audio export.</p>
+    <p>This experimental Flatpak is intended for local testing. Its sandbox limits access to host hardware, plug-ins, files, and network services.</p>
+  </description>
+  <launchable type="desktop-id">com.floatdaw.desktop.desktop</launchable>
+  <url type="homepage">https://github.com/ALG-SIT/floatDAW</url>
+  <url type="bugtracker">https://github.com/ALG-SIT/floatDAW/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>
