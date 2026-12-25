@@ -273,19 +273,23 @@ fn native_lane_release_vital() {
         assert!(
             service.project().tracks()[0].chain()[0]
                 .state_ref()
-                .is_none(),
-            "export promoted the automated volume to a preset"
+                .is_some(),
+            "capture the MIDI instrument even while automated"
         );
         service.transport().play();
         let quiet = blocks(96);
+        let midi_child = service.runtime.native_plugin_editor(instance).unwrap();
+        assert!(midi_child.chain.accepts_midi());
         service
             .apply_batch(
                 Batch::new("clear", vec![lane_command(instance, "51696", None)]),
                 lane_context(),
             )
             .unwrap();
-        // Re-trigger the note after the new graph is adopted. Replacing a child
-        // does not transfer its held voices.
+        assert!(
+            midi_child.same_processor(&service.runtime.native_plugin_editor(instance).unwrap())
+        );
+        // Re-trigger after adoption. An instrument keeps its last lane value.
         blocks(12);
         service.transport().stop();
         blocks(12);
@@ -311,10 +315,10 @@ fn native_lane_release_vital() {
             peak(&quiet),
             peak(&loud)
         );
-        assert!(peak(&fresh) > 0.1 && peak(&first) < peak(&fresh) * 0.2);
-        assert!(peak(&quiet) > 0.0001 && peak(&quiet) < peak(&fresh) * 0.2);
-        // The live window is shorter and may miss the absolute maximum.
-        assert!((peak(&loud) - peak(&fresh)).abs() < 0.001);
+        assert!(peak(&first) > 0.0001 && peak(&first) < 0.05);
+        assert!(peak(&quiet) > 0.0001 && peak(&quiet) < 0.003);
+        assert!((peak(&loud) - peak(&quiet)).abs() < 0.0001);
+        assert!((peak(&after) - peak(&quiet)).abs() < 0.0001);
         assert!(diff <= 1.0 / 8388608.0);
 
         // Retain the editor child through a playing release. Its DSP must get
@@ -372,7 +376,13 @@ fn native_lane_release_vital() {
 }
 #[test]
 fn native_lane_release_protects_uncaptured_editor_state() {
-    for (playing, program) in [(false, false), (true, false), (false, true)] {
+    for (playing, midi, opened) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, true),
+        (false, true, false),
+        (true, true, false),
+    ] {
         let (project, media, instance) = offline_alignment_fixture(true);
         let mut bus = CommandBus::new(project);
         bus.apply_batch(
@@ -398,22 +408,29 @@ fn native_lane_release_protects_uncaptured_editor_state() {
             false,
         )
         .unwrap();
-        let editor = service.runtime.native_plugin_editor(instance).unwrap();
-        if program {
-            assert!(
-                editor
-                    .chain
-                    .push_live_midi_event(float_plugin_sandbox::SandboxMidiEvent {
-                        sample_offset: 0,
-                        data: [0xc0, 3, 0]
-                    })
+        if midi {
+            let mut pool = crate::graph::BuiltinProcessorPool::default();
+            pool.insert_sandbox_for_test(
+                &service.project().tracks()[0].chain()[0],
+                service.project().meta().sample_rate(),
+                local_lane_chain(true),
             );
-        } else {
+            let graph = GraphCompiler::new()
+                .with_max_block_frames(128)
+                .compile_reusing(service.project(), &service.media, 1, &pool)
+                .unwrap();
+            service.runtime = PlaybackRuntime::new(graph, 16);
+        }
+        let editor = service.runtime.native_plugin_editor(instance).unwrap();
+        assert_eq!(editor.chain.accepts_midi(), midi);
+        if opened {
             editor.chain.mark_editor_opened_for_test();
         }
         if playing {
             service.transport().play();
-            editor.chain.mark_editor_capture_uncertain();
+            if !midi {
+                editor.chain.mark_editor_capture_uncertain();
+            }
         }
         service
             .apply_batch(
@@ -421,7 +438,11 @@ fn native_lane_release_protects_uncaptured_editor_state() {
                 lane_context().with_confirmation(false),
             )
             .unwrap();
-        assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        let same = editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap());
+        assert_eq!(same, midi || opened);
+        if !same {
+            continue;
+        }
         assert!(editor.chain.native_restore_pending_for_test());
         editor.chain.drain_native_restores(0);
         editor.chain.process_block_offline(64);
@@ -437,6 +458,13 @@ fn native_lane_release_protects_uncaptured_editor_state() {
     }
 }
 
+fn local_lane_chain(midi: bool) -> Arc<float_plugin_sandbox::SandboxGainChain> {
+    let chain = float_plugin_sandbox::SandboxGainChain::local_fallback(0);
+    let inputs = chain.input_bus_descriptors().to_vec();
+    let outputs = chain.output_bus_descriptors().to_vec();
+    Arc::new(chain.with_reported_layout_for_test(inputs, outputs, false, midi, vec![]))
+}
+
 fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
     let (project, _, instance) = offline_alignment_fixture(true);
     let mut bus = CommandBus::new(project);
@@ -445,40 +473,24 @@ fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
         lane_context(),
     )
     .unwrap();
-    let chain = Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0));
+    let chain = local_lane_chain(why.starts_with("midi"));
     match why {
         "opened" => chain.mark_editor_opened_for_test(),
-        "program" | "program-preset" | "cc" | "clip" => {
-            if why == "program-preset" {
-                let hash = blake3::hash(b"previous").to_hex().to_string();
-                bus.apply_batch(
-                    Batch::new(
-                        "preset",
-                        vec![Command::LoadPluginPreset(LoadPluginPreset {
-                            instance,
-                            preset_ref: hash.clone(),
-                            clear_parameter_overrides: false,
-                        })],
-                    ),
-                    lane_context(),
-                )
-                .unwrap();
-                chain.set_reflected_state(Some(hash));
-            }
-            let event = float_plugin_sandbox::SandboxMidiEvent {
-                sample_offset: 0,
-                data: if why == "cc" {
-                    [0xb4, 7, 20]
-                } else {
-                    [0xc1, 2, 0]
-                },
-            };
-            assert!(if why == "clip" {
-                chain.push_midi_event(event)
-            } else {
-                chain.push_live_midi_event(event)
-            });
-            chain.process_block_offline(64);
+        "midi-preset" => {
+            let hash = blake3::hash(b"previous").to_hex().to_string();
+            bus.apply_batch(
+                Batch::new(
+                    "preset",
+                    vec![Command::LoadPluginPreset(LoadPluginPreset {
+                        instance,
+                        preset_ref: hash.clone(),
+                        clear_parameter_overrides: false,
+                    })],
+                ),
+                lane_context(),
+            )
+            .unwrap();
+            chain.set_reflected_state(Some(hash));
         }
         "notified" => assert!(chain.acknowledge_editor_external_state_change(0)),
         _ => {}
@@ -511,7 +523,7 @@ fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
     assert_eq!(failed.contains(&instance), why == "missing");
     let state = bus.project().tracks()[0].chain()[0].state_ref();
     if !expected {
-        if why == "program-preset" {
+        if why == "midi-preset" {
             assert_eq!(
                 state.unwrap().hash,
                 blake3::hash(b"previous").to_hex().to_string()
@@ -538,21 +550,85 @@ fn native_lane_export_retains_notified_change() {
     capture_lane("notified", CaptureProjection::Export(&[]), true);
 }
 #[test]
-fn native_lane_live_program_keeps_restored_preset_and_saves_first_state() {
-    capture_lane("program", CaptureProjection::CommittedClap(&[]), true);
-    capture_lane(
-        "program-preset",
-        CaptureProjection::CommittedClap(&[]),
-        false,
-    );
+fn native_lane_midi_preserves_unreported_articulation() {
+    capture_lane("midi", CaptureProjection::CommittedClap(&[]), true);
+    capture_lane("midi", CaptureProjection::Recovery(&[]), true);
+    capture_lane("midi", CaptureProjection::Export(&[]), true);
+    capture_lane("midi-preset", CaptureProjection::CommittedClap(&[]), false);
 }
 #[test]
-fn native_lane_live_cc_is_saved() {
-    capture_lane("cc", CaptureProjection::CommittedClap(&[]), true);
+fn native_lane_offline_keeps_midi_child_and_restores_only_known_values() {
+    for explicit in [false, true] {
+        let (project, media, instance) = offline_alignment_fixture(true);
+        let mut bus = CommandBus::new(project);
+        if explicit {
+            bus.apply_batch(
+                Batch::new(
+                    "base",
+                    vec![Command::SetEffectParam(float_core::SetEffectParam {
+                        instance,
+                        param_id: "gain".into(),
+                        value: 0.5,
+                    })],
+                ),
+                lane_context(),
+            )
+            .unwrap();
+        }
+        bus.apply_batch(
+            Batch::new("lane", vec![lane_command(instance, "gain", Some(0.25))]),
+            lane_context(),
+        )
+        .unwrap();
+        let compiler = GraphCompiler::new()
+            .with_max_block_frames(128)
+            .with_offline_rendering();
+        let chain = local_lane_chain(true);
+        let mut pool = crate::graph::BuiltinProcessorPool::default();
+        pool.insert_sandbox_for_test(
+            &bus.project().tracks()[0].chain()[0],
+            bus.project().meta().sample_rate(),
+            chain.clone(),
+        );
+        let graph = compiler
+            .compile_reusing(bus.project(), &media, 1, &pool)
+            .unwrap();
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: bus.project().clone(),
+            media_signature: playback_media_signature(&media),
+            max_block_frames: compiler.max_block_frames(),
+            graph,
+            prepared: vec![],
+        }));
+        bus.apply_batch(
+            Batch::new("clear", vec![lane_command(instance, "gain", None)]),
+            lane_context(),
+        )
+        .unwrap();
+        with_offline_graph_cancellable(
+            &cache,
+            &compiler,
+            bus.project(),
+            &media,
+            2,
+            OfflineGraphRenderContext {
+                export: explicit,
+                cancelled: &AtomicBool::new(false),
+                master_sum_target: None,
+            },
+            |graph| {
+                let retained = graph.native_plugin_editor(instance).unwrap();
+                assert!(Arc::ptr_eq(&chain, &retained.chain));
+                assert_eq!(chain.native_restore_pending_for_test(), explicit);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
 }
 #[test]
-fn native_lane_clip_program_is_not_a_live_edit() {
-    capture_lane("clip", CaptureProjection::CommittedClap(&[]), false);
+fn native_lane_effect_export_keeps_baseline() {
+    capture_lane("effect", CaptureProjection::Export(&[]), false);
 }
 #[test]
 fn native_lane_first_save_uses_committed_state() {

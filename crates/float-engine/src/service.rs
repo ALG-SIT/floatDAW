@@ -3080,11 +3080,46 @@ fn released_native_targets(before: &Project, after: &Project) -> HashSet<(Instan
     }
     released
 }
-fn released_native_instances(before: &Project, after: &Project) -> HashSet<InstanceId> {
-    released_native_targets(before, after)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect()
+// A cached preview/export should retain the same MIDI state as playback.
+fn plan_native_releases(
+    before: &Project,
+    after: &Project,
+    lookup: impl Fn(InstanceId) -> Option<Arc<float_plugin_sandbox::SandboxGainChain>>,
+) -> ClapLaneRebuilds {
+    let mut rebuild = ClapLaneRebuilds::default();
+    for (id, parameter_id) in released_native_targets(before, after) {
+        // Replacing the child can lose an unreported preset or keyswitch.
+        // Keep it, correcting only the released keys with known overrides.
+        let Some(chain) =
+            lookup(id).filter(|chain| chain.may_have_vendor_edits() || chain.accepts_midi())
+        else {
+            rebuild.instances.insert(id);
+            continue;
+        };
+        if let Some(&value) = after
+            .tracks()
+            .iter()
+            .flat_map(|t| t.chain())
+            .find(|e| e.id() == id)
+            .and_then(|e| {
+                e.params().iter().find_map(|(key, value)| {
+                    (crate::graph::sandbox_parameter_id(key) == Some(parameter_id)).then_some(value)
+                })
+            })
+        {
+            rebuild
+                .native
+                .entry(id)
+                .or_insert_with(|| (chain.clone(), Vec::new()))
+                .1
+                .push(float_plugin_sandbox::SandboxParameterEvent {
+                    parameter_id,
+                    value,
+                    sample_offset: 0,
+                });
+        }
+    }
+    rebuild
 }
 
 fn with_offline_graph_cancellable<T>(
@@ -3133,17 +3168,29 @@ fn with_offline_graph_cancellable<T>(
             .as_ref()
             .filter(|entry| entry.max_block_frames == compiler.max_block_frames())
         {
+            let plan = plan_native_releases(&previous.project, project, |id| {
+                previous
+                    .graph
+                    .native_plugin_editor(id)
+                    .map(|editor| editor.chain)
+            });
             let pool = previous
                 .graph
                 .builtin_processor_pool(&previous.project)
                 .without_builtins()
                 .without_external_clap()
-                .without_foreign_instances(released_native_instances(&previous.project, project));
-            compiler.compile_reusing(project, media, generation, &pool)
+                .without_foreign_instances(plan.instances.iter().copied());
+            let graph = compiler
+                .compile_reusing(project, media, generation, &pool)
+                .map_err(compile_error)?;
+            plan.check_chains(project, &graph)?;
+            plan.deliver_native(&graph);
+            graph
         } else {
-            compiler.compile(project, media, generation)
-        }
-        .map_err(compile_error)?;
+            compiler
+                .compile(project, media, generation)
+                .map_err(compile_error)?
+        };
         let prepared = cache
             .as_mut()
             .map(|entry| std::mem::take(&mut entry.prepared))
@@ -4707,40 +4754,11 @@ impl EngineService {
         after: &Project,
         restores: &mut ClapRestores,
     ) -> ClapLaneRebuilds {
-        let mut rebuild = ClapLaneRebuilds::default();
-        for (id, parameter_id) in released_native_targets(before, after) {
-            // Recreating an editor child could discard a silent preset edit.
-            // Keep it, correcting only the released keys with known overrides.
-            let Some(editor) = self.runtime.native_plugin_editor(id).filter(|editor| {
-                editor.chain.may_have_vendor_edits() || editor.chain.has_live_timbre_input()
-            }) else {
-                rebuild.instances.insert(id);
-                continue;
-            };
-            if let Some(&value) = after
-                .tracks()
-                .iter()
-                .flat_map(|t| t.chain())
-                .find(|e| e.id() == id)
-                .and_then(|e| {
-                    e.params().iter().find_map(|(key, value)| {
-                        (crate::graph::sandbox_parameter_id(key) == Some(parameter_id))
-                            .then_some(value)
-                    })
-                })
-            {
-                rebuild
-                    .native
-                    .entry(id)
-                    .or_insert_with(|| (editor.chain.clone(), Vec::new()))
-                    .1
-                    .push(float_plugin_sandbox::SandboxParameterEvent {
-                        parameter_id,
-                        value,
-                        sample_offset: 0,
-                    });
-            }
-        }
+        let mut rebuild = plan_native_releases(before, after, |id| {
+            self.runtime
+                .native_plugin_editor(id)
+                .map(|editor| editor.chain)
+        });
         if self.compiler.external_clap.is_none() {
             return rebuild;
         }
@@ -8081,14 +8099,13 @@ impl EngineService {
                 );
             let authoritative = editor_authoritative || hosted_snapshot;
 
-            // Without an editor, vendor change or live MIDI edit, the live
+            // Without an editor, vendor change or MIDI input, the live
             // snapshot would promote temporary lane points to preset values.
             if !authoritative
                 && !retiring
                 && automated.contains(&instance)
-                && boundary.is_some_and(|b| {
-                    !b.chain.may_have_vendor_edits() && !b.chain.has_live_timbre_input()
-                })
+                && boundary
+                    .is_some_and(|b| !b.chain.may_have_vendor_edits() && !b.chain.accepts_midi())
             {
                 continue;
             }
