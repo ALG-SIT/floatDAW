@@ -403,7 +403,7 @@ fn native_lane_release_protects_uncaptured_editor_state() {
             assert!(
                 editor
                     .chain
-                    .push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                    .push_live_midi_event(float_plugin_sandbox::SandboxMidiEvent {
                         sample_offset: 0,
                         data: [0xc0, 3, 0]
                     })
@@ -423,6 +423,13 @@ fn native_lane_release_protects_uncaptured_editor_state() {
             .unwrap();
         assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
         assert!(editor.chain.native_restore_pending_for_test());
+        editor.chain.drain_native_restores(0);
+        editor.chain.process_block_offline(64);
+        let sent = editor.chain.published_parameter_events_for_test();
+        assert_eq!(
+            sent.last().map(|e| (e.parameter_id, e.value)),
+            Some((0, 0.5))
+        );
         assert_eq!(
             service.project().tracks()[0].chain()[0].params()["gain"],
             0.5
@@ -441,7 +448,7 @@ fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
     let chain = Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0));
     match why {
         "opened" => chain.mark_editor_opened_for_test(),
-        "program" | "program-preset" => {
+        "program" | "program-preset" | "cc" | "clip" => {
             if why == "program-preset" {
                 let hash = blake3::hash(b"previous").to_hex().to_string();
                 bus.apply_batch(
@@ -458,12 +465,19 @@ fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
                 .unwrap();
                 chain.set_reflected_state(Some(hash));
             }
-            assert!(
-                chain.push_midi_event(float_plugin_sandbox::SandboxMidiEvent {
-                    sample_offset: 0,
-                    data: [0xc1, 2, 0]
-                })
-            );
+            let event = float_plugin_sandbox::SandboxMidiEvent {
+                sample_offset: 0,
+                data: if why == "cc" {
+                    [0xb4, 7, 20]
+                } else {
+                    [0xc1, 2, 0]
+                },
+            };
+            assert!(if why == "clip" {
+                chain.push_midi_event(event)
+            } else {
+                chain.push_live_midi_event(event)
+            });
             chain.process_block_offline(64);
         }
         "notified" => assert!(chain.acknowledge_editor_external_state_change(0)),
@@ -496,7 +510,18 @@ fn capture_lane(why: &str, projection: CaptureProjection<'_>, expected: bool) {
     .unwrap();
     assert_eq!(failed.contains(&instance), why == "missing");
     let state = bus.project().tracks()[0].chain()[0].state_ref();
-    assert_eq!(state.is_some(), expected, "{why}");
+    if !expected {
+        if why == "program-preset" {
+            assert_eq!(
+                state.unwrap().hash,
+                blake3::hash(b"previous").to_hex().to_string()
+            );
+        } else {
+            assert!(state.is_none(), "{why}");
+        }
+        return;
+    }
+    assert!(state.is_some(), "{why}");
     if let Some(state) = state {
         assert_eq!(
             float_persist::load_plugin_state(dir.path(), state).unwrap(),
@@ -513,13 +538,21 @@ fn native_lane_export_retains_notified_change() {
     capture_lane("notified", CaptureProjection::Export(&[]), true);
 }
 #[test]
-fn native_lane_program_change_survives_save() {
+fn native_lane_live_program_keeps_restored_preset_and_saves_first_state() {
     capture_lane("program", CaptureProjection::CommittedClap(&[]), true);
     capture_lane(
         "program-preset",
         CaptureProjection::CommittedClap(&[]),
-        true,
+        false,
     );
+}
+#[test]
+fn native_lane_live_cc_is_saved() {
+    capture_lane("cc", CaptureProjection::CommittedClap(&[]), true);
+}
+#[test]
+fn native_lane_clip_program_is_not_a_live_edit() {
+    capture_lane("clip", CaptureProjection::CommittedClap(&[]), false);
 }
 #[test]
 fn native_lane_first_save_uses_committed_state() {

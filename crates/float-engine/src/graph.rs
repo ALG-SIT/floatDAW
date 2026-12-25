@@ -11020,12 +11020,23 @@ impl CompiledGraph {
             track.processors[processor].midi_event_scoped(kind, channel, true);
         }
         for &processor in &track.external_midi_processors {
-            let sent = track.processors[processor].midi_event_external(
-                track.hosted_chain.as_deref(),
-                kind,
-                channel,
-                sample_offset,
-            );
+            // Only the actual input message is live. Even on this path the
+            // pitch-bend RPN above is host setup, not a controller edit.
+            let target = &track.processors[processor];
+            let sent = match &target.processor {
+                CompiledProcessorKind::SandboxGain(chain) => {
+                    chain.push_live_midi_event(float_plugin_sandbox::SandboxMidiEvent {
+                        sample_offset,
+                        data: midi_event_bytes(kind, channel),
+                    })
+                }
+                _ => target.midi_event_external(
+                    track.hosted_chain.as_deref(),
+                    kind,
+                    channel,
+                    sample_offset,
+                ),
+            };
             if !sent {
                 track.request_live_reset();
             }
@@ -18698,6 +18709,83 @@ mod stop_release_queue_tests {
             },
         );
         assert!(output.iter().any(|sample| sample.abs() > 1.0e-6));
+    }
+
+    #[test]
+    fn native_lane_clip_and_chase_do_not_mark_live_edits() {
+        let mut graph = external_midi_graph();
+        let track = &mut graph.tracks[0];
+        for (sample, kind) in [
+            (1, MidiEventKind::ProgramChange { program: 5 }),
+            (
+                2,
+                MidiEventKind::ControlChange {
+                    controller: 7,
+                    value: 20,
+                },
+            ),
+        ] {
+            track.midi_events.push(CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample,
+                kind,
+                channel: 0,
+                muted: AtomicBool::new(false),
+            });
+        }
+        let CompiledProcessorKind::SandboxGain(chain) =
+            &track.processors[track.external_midi_processors[0]].processor
+        else {
+            panic!("sandbox fixture")
+        };
+        track.queue_external_midi_events_at(1, 0, true, false);
+        track.queue_external_midi_events_at(2, 1, true, false);
+        track.queue_external_midi_events_at(99, 2, true, true);
+        let sent = chain.queued_midi_events_for_test();
+        for data in [[0xc0, 5, 0], [0xb0, 7, 20]] {
+            assert!(sent.iter().any(|e| e.data == data && e.sample_offset < 2));
+            assert!(sent.iter().any(|e| e.data == data && e.sample_offset == 2));
+        }
+        assert!(!chain.has_live_timbre_input());
+    }
+
+    #[test]
+    fn native_lane_live_midi_marks_only_timbre_controls() {
+        for (status, data1, expected) in [
+            (0xc9, 1, true),
+            (0xb2, 7, true),
+            (0xb0, 0, true),
+            (0xbf, 32, true),
+            (0xb1, 119, true),
+            (0xb3, 64, false),
+            (0xb4, 66, false),
+            (0xb8, 67, false),
+            (0xb0, 120, false),
+            (0xbf, 127, false),
+            (0x90, 42, false),
+            (0xe1, 0, false),
+        ] {
+            let graph = external_midi_graph();
+            let track = &graph.tracks[0];
+            let processor = &track.processors[track.external_midi_processors[0]];
+            let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+                panic!("sandbox fixture")
+            };
+            graph.apply_event(BlockEvent {
+                sample_offset: 0,
+                event: RtEvent::MidiChannelMessage {
+                    track: track.id,
+                    status,
+                    data1,
+                    data2: 20,
+                },
+            });
+            assert_eq!(
+                chain.has_live_timbre_input(),
+                expected,
+                "{status:x}/{data1}"
+            );
+        }
     }
 
     #[test]

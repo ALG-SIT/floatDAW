@@ -4712,7 +4712,7 @@ impl EngineService {
             // Recreating an editor child could discard a silent preset edit.
             // Keep it, correcting only the released keys with known overrides.
             let Some(editor) = self.runtime.native_plugin_editor(id).filter(|editor| {
-                editor.chain.may_have_vendor_edits() || editor.chain.has_program_change()
+                editor.chain.may_have_vendor_edits() || editor.chain.has_live_timbre_input()
             }) else {
                 rebuild.instances.insert(id);
                 continue;
@@ -8080,19 +8080,15 @@ impl EngineService {
                     CaptureProjection::Retiring { undo: Some(_), .. }
                 );
             let authoritative = editor_authoritative || hosted_snapshot;
-            let program_change = committed_effect.is_some_and(|effect| {
-                matches!(
-                    effect.plugin_id().backend,
-                    PluginBackendKind::Au | PluginBackendKind::Vst3
-                )
-            }) && boundary.is_some_and(|b| b.chain.has_program_change());
-            // Without an editor, vendor change or program selection, the live
+
+            // Without an editor, vendor change or live MIDI edit, the live
             // snapshot would promote temporary lane points to preset values.
             if !authoritative
                 && !retiring
                 && automated.contains(&instance)
-                && !program_change
-                && boundary.is_some_and(|boundary| !boundary.chain.may_have_vendor_edits())
+                && boundary.is_some_and(|b| {
+                    !b.chain.may_have_vendor_edits() && !b.chain.has_live_timbre_input()
+                })
             {
                 continue;
             }
@@ -8118,8 +8114,7 @@ impl EngineService {
                             // A retiring CLAP has completed its restore packet and
                             // can now differ from the preset (e.g. first-key Undo).
                             && !(retiring && boundary.chain.is_clap_child())
-                            && !boundary.chain.editor_was_opened()
-                            && !program_change)
+                            && !boundary.chain.editor_was_opened())
                 })
             {
                 if retiring {

@@ -1955,7 +1955,7 @@ pub struct SandboxGainChain {
     quiesce_recreate_required: std::sync::atomic::AtomicBool,
     capture_gap_latched: std::sync::atomic::AtomicBool,
     midi_input_revision: AtomicU64,
-    program_change_seen: AtomicBool,
+    live_timbre_seen: AtomicBool,
     stream_epoch: AtomicU64,
     render_cursor: AtomicU64,
     output_sequence: AtomicU64,
@@ -4027,7 +4027,7 @@ impl SandboxGainChain {
             quiesce_recreate_required: std::sync::atomic::AtomicBool::new(false),
             capture_gap_latched: std::sync::atomic::AtomicBool::new(false),
             midi_input_revision: AtomicU64::new(0),
-            program_change_seen: AtomicBool::new(false),
+            live_timbre_seen: AtomicBool::new(false),
             stream_epoch: AtomicU64::new(1),
             render_cursor: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
@@ -4172,10 +4172,9 @@ impl SandboxGainChain {
         self.editor_opened.load(Ordering::Acquire)
     }
 
-    /// A MIDI program change can select a preset without opening an editor
-    /// or generating a vendor notification. Conservatively retain that child.
-    pub fn has_program_change(&self) -> bool {
-        self.program_change_seen.load(Ordering::Acquire)
+    /// Live MIDI may have changed the sound without a vendor notification.
+    pub fn has_live_timbre_input(&self) -> bool {
+        self.live_timbre_seen.load(Ordering::Acquire)
     }
 
     /// Whether replacing this processor could lose edits outside the project.
@@ -6493,6 +6492,21 @@ impl SandboxGainChain {
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
     pub fn push_midi_event(&self, event: SandboxMidiEvent) -> bool {
+        self.stage_midi_event(event, false)
+    }
+
+    /// Live input, not clip playback, chase or host-generated setup. Remember
+    /// accepted timbre controls for the processor lifetime, including bank select.
+    pub fn push_live_midi_event(&self, event: SandboxMidiEvent) -> bool {
+        let timbre = match event.data[0] & 0xf0 {
+            0xc0 => true,
+            0xb0 => !matches!(event.data[1], 64 | 66 | 67 | 120..),
+            _ => false,
+        };
+        self.stage_midi_event(event, timbre)
+    }
+
+    fn stage_midi_event(&self, event: SandboxMidiEvent, live_timbre: bool) -> bool {
         self.midi_input_revision.fetch_add(1, Ordering::AcqRel);
         if self.recovery_phase.load(Ordering::Acquire) != RECOVERY_RUNNING {
             return false;
@@ -6529,8 +6543,8 @@ impl SandboxGainChain {
             }
         }
         let index = current_count as usize;
-        if event.data[0] & 0xf0 == 0xc0 {
-            self.program_change_seen.store(true, Ordering::Release);
+        if live_timbre {
+            self.live_timbre_seen.store(true, Ordering::Release);
         }
         self.transport.note_event_offset(block, index).store(
             event
@@ -19477,6 +19491,39 @@ mod editor_event_tests {
             chain.poll_activation_quiesce_status(),
             SandboxActivationQuiesceStatus::RecreateRequired
         );
+    }
+
+    #[test]
+    fn native_lane_restore_waits_for_epoch_and_retries_rejected_submission() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        assert!(chain.can_queue_native_restores([0].into_iter()));
+        assert!(chain.queue_native_restore(SandboxParameterEvent {
+            parameter_id: 0,
+            sample_offset: 0,
+            value: 0.375
+        }));
+        chain.cross_process = true;
+        chain
+            .transport
+            .atomic_u32(EPOCH_ACCEPTED_VALID)
+            .store(1, Ordering::Release);
+        chain
+            .transport
+            .atomic_u64(EPOCH_ACCEPTED_TARGET)
+            .store(1, Ordering::Release);
+        chain.drain_native_restores(2);
+        chain.cross_process = false;
+        assert!(chain.native_restore_pending.load(Ordering::Acquire));
+        chain.begin_activation_quiesce();
+        chain.drain_native_restores(2);
+        assert!(chain.native_restore_pending.load(Ordering::Acquire));
+        chain.resume_activation_quiesce();
+        chain.drain_native_restores(2);
+        assert!(!chain.native_restore_pending.load(Ordering::Acquire));
+        chain.process_block_offline(64);
+        let events = chain.published_parameter_events_for_test();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, 0.375);
     }
 
     #[test]
