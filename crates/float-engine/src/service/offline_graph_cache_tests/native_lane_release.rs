@@ -205,3 +205,245 @@ fn native_lane_release_partial_export_with_override() {
     assert!(new.same_processor(&retained));
     assert!(again == expected);
 }
+#[test]
+fn native_lane_clear_freezes_proposal_and_history() {
+    let (mut s, id) = fixture();
+    let mut end = lane_command(id, "gain", Some(0.9));
+    if let Command::AddAutomationPoint(c) = &mut end {
+        c.at = float_core::ClipPlacement::Musical {
+            start: float_core::BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap(),
+        };
+    }
+    apply(
+        &mut s,
+        vec![set(id, "0", 0.6), lane_command(id, "gain", Some(0.25)), end],
+    );
+    let c = lane_context();
+    let d = s
+        .propose_batch(
+            Batch::new("freeze", vec![lane_command(id, "gain", None)]),
+            ApplyContext::propose(c.actor().clone(), c.timestamp(), c.policy().clone()),
+        )
+        .unwrap();
+    let value = |p: &Project| {
+        let e = clap_edit_effect(p, id).unwrap();
+        assert_eq!(e.params().len(), 1);
+        e.params()["0"]
+    };
+    assert_eq!(value(d.project()), 0.25);
+    assert_eq!(value(s.project()), 0.6);
+    assert_eq!(d.batch().commands.len(), 2);
+    let mut rt = s.take_rt_processor().unwrap();
+    s.transport().seek(96000);
+    rt.process(&mut [0.; 256]);
+    assert_eq!(s.transport().position(), 96000);
+    apply(&mut s, d.batch().commands.clone());
+    assert_eq!(value(s.project()), 0.25);
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+    s.undo(&policy, false).unwrap();
+    assert_eq!(value(s.project()), 0.6);
+    s.redo(&policy, false).unwrap();
+    assert_eq!(value(s.project()), 0.25);
+}
+#[test]
+fn native_lane_delete_only_last_and_respect_later_edits() {
+    let (mut s, id) = fixture();
+    let point = lane_command(id, "gain", Some(0.25));
+    let clear = lane_command(id, "gain", None);
+    apply(&mut s, vec![point.clone()]);
+    apply(&mut s, vec![clear.clone(), point]);
+    assert!(
+        clap_edit_effect(s.project(), id)
+            .unwrap()
+            .params()
+            .is_empty()
+    );
+    let expected = s.project().tracks()[0].automation()[0].points()[0];
+    apply(
+        &mut s,
+        vec![Command::DeleteAutomationPoint(
+            float_core::DeleteAutomationPoint {
+                target: format!("{}:gain", id.as_uuid()),
+                point_index: 0,
+                expected,
+            },
+        )],
+    );
+    assert_eq!(
+        clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+        0.25
+    );
+    apply(
+        &mut s,
+        vec![
+            lane_command(id, "gain", Some(0.1)),
+            clear,
+            set(id, "gain", 0.7),
+        ],
+    );
+    assert_eq!(
+        clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+        0.7
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Vital AU and VST3 and FLOAT_PLUGIN_HOST"]
+fn native_lane_release_vital() {
+    for (backend, id) in [
+        (PluginBackendKind::Au, "aumu:Vita:Tyte"),
+        (PluginBackendKind::Vst3, "Vital"),
+    ] {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let mut effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend,
+                id: id.into(),
+            },
+            "Vital",
+            0,
+        );
+        // Disable oscillator phase randomization for independent PCM comparisons.
+        effect.set_param("50802".into(), 0.0);
+        effect.set_param("51696".into(), 0.5);
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                held_note_track(effect),
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
+            Vec::new(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let compiler = GraphCompiler::with_project_dir(dir.path())
+            .with_semantic_music_making_profile()
+            .with_max_block_frames(128);
+        let mut service = EngineService::new_with_compiler(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            16,
+            compiler,
+            false,
+        )
+        .unwrap();
+        service.set_export_manifest_dir(dir.path().join("manifests"));
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut blocks = |count: usize| {
+            let mut out = vec![0.; count * 256];
+            for b in out.chunks_exact_mut(256) {
+                rt.process(b);
+                thread::sleep(Duration::from_millis(5));
+            }
+            out
+        };
+        let wav = |service: &mut EngineService, label: &str| {
+            let output = dir.path().join(format!("{label}.wav"));
+            let (tx, rx) = mpsc::channel();
+            service
+                .export_audio(
+                    ExportConfig {
+                        output_path: output.clone(),
+                        target_hz: 48000,
+                        bits_per_sample: 24,
+                        range_kind: "project".into(),
+                        is_stem: false,
+                        tail_seconds: 0.,
+                    },
+                    Box::new(move |p| {
+                        if p.done {
+                            tx.send(p.error).unwrap()
+                        }
+                    }),
+                )
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(60)).unwrap(), None);
+            let pcm = hound::WavReader::open(&output)
+                .unwrap()
+                .into_samples::<i32>()
+                .map(|s| s.unwrap() as f32 / 8388608.)
+                .collect::<Vec<_>>();
+            assert_eq!(pcm.len(), 48000);
+            pcm
+        };
+        let peak = |x: &[f32]| x.iter().map(|s| s.abs()).fold(0.0, f32::max);
+        blocks(20);
+        let reference = wav(&mut service, "reference");
+        let mut end = lane_command(instance, "51696", Some(0.1));
+        if let Command::AddAutomationPoint(c) = &mut end {
+            c.at = float_core::ClipPlacement::Musical {
+                start: float_core::BeatTick::new(float_core::TICKS_PER_QUARTER / 2).unwrap(),
+            };
+        }
+        apply(
+            &mut service,
+            vec![lane_command(instance, "51696", Some(0.5)), end],
+        );
+        blocks(20);
+        let automated = wav(&mut service, "automated");
+        assert!(peak(&reference) > 0.07 && peak(&automated[30000..]) < 0.01);
+        let before = service.runtime.native_plugin_editor(instance).unwrap();
+        apply(&mut service, vec![lane_command(instance, "51696", None)]);
+        blocks(20);
+        assert!(before.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        let actual = wav(&mut service, "clear");
+        assert_eq!(&actual[..256], &reference[..256]);
+        assert!(actual == reference, "export differs from constant volume");
+    }
+}
+#[test]
+fn native_lane_transition_is_not_a_general_key_change() {
+    let (mut s, id) = fixture();
+    let before = s.project().clone();
+    let chain = s.runtime.native_plugin_editor(id).unwrap().chain;
+    apply(&mut s, vec![set(id, "gain", 0.5)]);
+    let plan =
+        |a: &Project, b: &Project| plan_native_releases(a, b, |_| Some(chain.clone())).native;
+    assert!(plan(&before, s.project()).is_empty());
+    assert!(plan(s.project(), &before).is_empty());
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+    let automated = s.project().clone();
+    apply(
+        &mut s,
+        vec![lane_command(id, "gain", None), set(id, "1", 0.4)],
+    );
+    assert!(plan(&automated, s.project()).is_empty());
+}
+#[test]
+fn native_lane_multiple_deletes_freeze_last_point_and_fail_atomically() {
+    let (mut s, id) = fixture();
+    let mut end = lane_command(id, "gain", Some(0.7));
+    if let Command::AddAutomationPoint(c) = &mut end {
+        c.at = float_core::ClipPlacement::Musical {
+            start: float_core::BeatTick::new(480).unwrap(),
+        };
+    }
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.25)), end]);
+    let deletes = s.project().tracks()[0].automation()[0]
+        .points()
+        .iter()
+        .map(|&expected| {
+            Command::DeleteAutomationPoint(float_core::DeleteAutomationPoint {
+                target: format!("{}:gain", id.as_uuid()),
+                point_index: 0,
+                expected,
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut bad = deletes.clone();
+    bad.push(deletes[0].clone());
+    assert!(
+        s.apply_batch(Batch::new("bad", bad), lane_context())
+            .is_err()
+    );
+    assert_eq!(s.project().tracks()[0].automation()[0].points().len(), 2);
+    apply(&mut s, deletes);
+    assert_eq!(
+        clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+        0.7
+    );
+}

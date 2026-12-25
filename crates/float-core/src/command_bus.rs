@@ -851,16 +851,29 @@ impl CommandBus {
             })
     }
 
-    /// v3 §4: validate → dry-run → diff → permission → commit/propose.
-    pub fn apply_batch(
-        &mut self,
+    /// Inspect each pre-command snapshot when expanding an edit. No authority to
+    /// commit: the expanded batch still passes through `apply_batch` in full.
+    pub fn preview_steps(
+        &self,
         mut batch: Batch,
-        context: ApplyContext,
-    ) -> Result<ApplyBatchResult, CommandError> {
-        let proposing = context.mode == ApplyMode::Propose;
-
+        context: &ApplyContext,
+        mut visit: impl FnMut(&Project, &Command),
+    ) -> Result<Project, CommandError> {
+        self.resolve_commands(&mut batch, context)?;
+        let mut draft = self.project.clone();
+        for command in &batch.commands {
+            visit(&draft, command);
+            apply_command(command, &mut draft)?;
+        }
+        Ok(draft)
+    }
+    fn resolve_commands(
+        &self,
+        batch: &mut Batch,
+        context: &ApplyContext,
+    ) -> Result<(), CommandError> {
         // 1. Validate availability and command-local structure without resolving entities.
-        validate_all(&batch, proposing)?;
+        validate_all(batch, context.mode == ApplyMode::Propose)?;
         for command in &mut batch.commands {
             if let Command::DuplicateClip(duplicate) = command
                 && let Some(copy) = &mut duplicate.clipboard
@@ -876,6 +889,18 @@ impl CommandBus {
                 copy.source = Some(Box::new(source.clone()));
             }
         }
+        Ok(())
+    }
+
+    /// v3 §4: validate → dry-run → diff → permission → commit/propose.
+    pub fn apply_batch(
+        &mut self,
+        mut batch: Batch,
+        context: ApplyContext,
+    ) -> Result<ApplyBatchResult, CommandError> {
+        let proposing = context.mode == ApplyMode::Propose;
+
+        self.resolve_commands(&mut batch, &context)?;
 
         // 2. Apply only to a structurally shared draft snapshot.
         let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;

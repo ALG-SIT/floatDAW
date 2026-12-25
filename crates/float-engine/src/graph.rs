@@ -3923,20 +3923,7 @@ impl GraphCompiler {
                 .iter()
                 .filter(|lane| lane.state() == &AutomationLaneState::Active)
             {
-                let mut points = lane
-                    .points()
-                    .iter()
-                    .map(|point| CompiledAutomationPoint {
-                        sample: point
-                            .at
-                            .resolve_to_sample(project.meta().tempo_map())
-                            .get()
-                            .max(0) as u64,
-                        value: point.value,
-                        curve: point.curve,
-                    })
-                    .collect::<Vec<_>>();
-                points.sort_by_key(|point| point.sample);
+                let points = lane_points(project, lane);
                 if points.is_empty() {
                     continue;
                 }
@@ -13802,6 +13789,27 @@ struct CompiledAutomationValues {
     manual_value: AtomicU64,
 }
 
+use float_core::AutomationLane as Lane;
+pub(crate) fn lane_value(project: &Project, lane: &Lane, pos: u64) -> Option<f64> {
+    CompiledAutomationValues::new(lane_points(project, lane)).value_at(pos)
+}
+fn lane_points(project: &Project, lane: &Lane) -> Vec<CompiledAutomationPoint> {
+    let mut points = lane
+        .points()
+        .iter()
+        .map(|point| CompiledAutomationPoint {
+            sample: point
+                .at
+                .resolve_to_sample(project.meta().tempo_map())
+                .get()
+                .max(0) as u64,
+            value: point.value,
+            curve: point.curve,
+        })
+        .collect::<Vec<_>>();
+    points.sort_by_key(|point| point.sample);
+    points
+}
 impl CompiledAutomationValues {
     fn new(points: Vec<CompiledAutomationPoint>) -> Self {
         Self {

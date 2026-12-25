@@ -3040,30 +3040,28 @@ fn export_clap_instances(compiler: &GraphCompiler, project: &Project) -> Vec<Ins
         .collect()
 }
 
-fn native_lane_targets(project: &Project) -> impl Iterator<Item = (InstanceId, u32)> + '_ {
+fn native_lanes(
+    project: &Project,
+) -> impl Iterator<Item = ((InstanceId, u32), &float_core::AutomationLane, &str)> {
+    use PluginBackendKind::{Au, Vst3};
     project
         .tracks()
         .iter()
         .flat_map(|t| t.automation())
-        .filter_map(|lane| {
-            let AutomationTarget::Plugin {
+        .filter_map(|lane| match lane.target() {
+            AutomationTarget::Plugin {
                 instance_id,
                 plugin_id,
                 param_id,
                 ..
-            } = lane.target()
-            else {
-                return None;
-            };
-            if !matches!(
-                plugin_id.backend,
-                PluginBackendKind::Au | PluginBackendKind::Vst3
-            ) || lane.state() != &AutomationLaneState::Active
-                || lane.points().is_empty()
+            } if matches!(plugin_id.backend, Au | Vst3)
+                && lane.state() == &AutomationLaneState::Active
+                && !lane.points().is_empty() =>
             {
-                return None;
+                let k = crate::graph::sandbox_parameter_id(param_id)?;
+                Some(((*instance_id, k), lane, param_id.as_str()))
             }
-            Some((*instance_id, crate::graph::sandbox_parameter_id(param_id)?))
+            _ => None,
         })
 }
 
@@ -3073,8 +3071,8 @@ fn plan_native_releases(
     lookup: impl Fn(InstanceId) -> Option<Arc<float_plugin_sandbox::SandboxGainChain>>,
 ) -> ClapLaneRebuilds {
     let mut plan = ClapLaneRebuilds::default();
-    let old: HashSet<_> = native_lane_targets(before).collect();
-    let new: HashSet<_> = native_lane_targets(after).collect();
+    let old: HashSet<_> = native_lanes(before).map(|t| t.0).collect();
+    let new: HashSet<_> = native_lanes(after).map(|t| t.0).collect();
     for id in old
         .symmetric_difference(&new)
         .map(|p| p.0)
@@ -4989,6 +4987,83 @@ impl EngineService {
         }
     }
 
+    // A proposal already contains its trailing writes. Replaying them cancels
+    // the corresponding candidates, so approval never resamples their value.
+    fn freeze_lanes(
+        &self,
+        mut batch: Batch,
+        context: &ApplyContext,
+    ) -> Result<Batch, EngineServiceError> {
+        use crate::graph::sandbox_parameter_id as key;
+        use Command::{ClearAutomation, DeleteAutomationPoint, LoadPluginPreset, SetEffectParam};
+        if !batch
+            .commands
+            .iter()
+            .any(|c| matches!(c, ClearAutomation(_) | DeleteAutomationPoint(_)))
+        {
+            return Ok(batch);
+        }
+        let pos = self.transport().position();
+        let mut writes = std::collections::BTreeMap::new();
+        let after = self.bus.preview_steps(batch.clone(), context, |p, c| {
+            let target = match c {
+                ClearAutomation(x) => &x.target,
+                DeleteAutomationPoint(x) => &x.target,
+                SetEffectParam(x) => {
+                    if let Some(k) = key(&x.param_id) {
+                        writes.remove(&(x.instance.as_uuid(), k));
+                    }
+                    return;
+                }
+                LoadPluginPreset(x) => {
+                    writes.retain(|(id, _), _| *id != x.instance.as_uuid());
+                    return;
+                }
+                _ => return,
+            };
+            for ((id, k), lane, name) in native_lanes(p) {
+                if target.split_once(':').is_some_and(|(i, n)| {
+                    n == name && uuid::Uuid::parse_str(i).ok() == Some(id.as_uuid())
+                }) && let Some(value) = crate::graph::lane_value(p, lane, pos)
+                    && let Some(e) = clap_edit_effect(p, id)
+                {
+                    let data = (
+                        e.stable_slot_id().to_owned(),
+                        e.plugin_id().clone(),
+                        name.to_owned(),
+                        value,
+                    );
+                    writes.insert((id.as_uuid(), k), data);
+                }
+            }
+        })?;
+        for (dest, _, _) in native_lanes(&after) {
+            writes.remove(&(dest.0.as_uuid(), dest.1));
+        }
+        for ((uuid, k), (slot, plugin, name, value)) in writes {
+            let instance = InstanceId::from_uuid(uuid);
+            if let Some(e) = clap_edit_effect(&after, instance)
+                && e.plugin_id() == &plugin
+                && e.stable_slot_id() == slot
+            {
+                let param_id = e
+                    .params()
+                    .keys()
+                    .find(|n| key(n) == Some(k))
+                    .cloned()
+                    .unwrap_or(name);
+                batch
+                    .commands
+                    .push(SetEffectParam(float_core::SetEffectParam {
+                        instance,
+                        param_id,
+                        value,
+                    }));
+            }
+        }
+        Ok(batch)
+    }
+
     fn apply_batch_inner(
         &mut self,
         batch: Batch,
@@ -4997,6 +5072,7 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let batch = self.freeze_lanes(batch, &context)?;
         // The self-CLAP profile already refuses foreign processors with its own error.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;
@@ -6111,6 +6187,7 @@ impl EngineService {
         if context.mode() != ApplyMode::Propose {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let batch = self.freeze_lanes(batch, &context)?;
         // Same condition as `apply_batch_inner`: a dry run must not pass what execution refuses.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;

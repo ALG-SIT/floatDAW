@@ -2577,6 +2577,7 @@ impl ToolApi {
             None => self.service.propose_batch(batch.clone(), context),
         }
         .map_err(map_service_thread_error)?;
+        let batch = draft.batch().clone();
         let destructive = batch_is_destructive(&batch);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
@@ -2996,6 +2997,7 @@ impl ToolApi {
             )
             .map_err(map_service_thread_error)?;
 
+        let batch_delta = draft.batch().clone();
         let destructive = batch_is_destructive(&batch_delta);
         let draft_id = Uuid::new_v4();
         let now = now_millis();

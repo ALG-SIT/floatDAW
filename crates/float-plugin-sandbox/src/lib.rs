@@ -4153,12 +4153,6 @@ impl SandboxGainChain {
         }
     }
 
-    /// Simulate a successful window open without presenting a native view.
-    #[cfg(feature = "test-control-reset")]
-    pub fn mark_editor_opened_for_test(&self) {
-        self.editor_opened.store(true, Ordering::Release);
-    }
-
     /// Whether the plug-in's own window was opened for this child.
     pub fn editor_was_opened(&self) -> bool {
         self.editor_opened.load(Ordering::Acquire)
