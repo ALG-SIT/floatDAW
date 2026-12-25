@@ -103,7 +103,7 @@ pub(super) fn apply<R: Runtime>(
 ) -> Result<(), UpdateError> {
     let exe = std::env::current_exe().map_err(|_| UpdateError::InstallFailed)?;
     let executable = exe.file_name().ok_or(UpdateError::InstallFailed)?;
-    let (_staging, staged) = stage_package(
+    let (staging, staged) = stage_package(
         package,
         &target.bundle,
         executable,
@@ -112,7 +112,12 @@ pub(super) fn apply<R: Runtime>(
     )?;
     super::install_and_exit(
         app,
-        || archive::exchange(&target.bundle, &staged),
+        move || {
+            archive::exchange(&target.bundle, &staged)?;
+            // Remove the old copy now: after the restart request the process can exit first.
+            drop(staging);
+            Ok(())
+        },
         // Tauri delivers RunEvent::Exit (normal editor/server/project cleanup) before relaunch.
         tauri::AppHandle::request_restart,
     )

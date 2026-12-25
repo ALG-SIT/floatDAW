@@ -145,11 +145,11 @@ pub(super) fn apply<R: Runtime>(
 ) -> Result<(), UpdateError> {
     match target {
         Target::Deb => {
-            let (_staging, deb) = stage_deb(&package, version)?;
+            let (staging, deb) = stage_deb(&package, version)?;
             let digest = hex(&Sha256::digest(&package.0));
             super::install_and_exit(
                 app,
-                || {
+                move || {
                     // apt also fails for unrelated broken packages, so ask dpkg for the result.
                     let _ = Command::new(PKEXEC)
                         .args(["/bin/sh", "-c", INSTALL_DEB, "float-daw-update"])
@@ -157,6 +157,8 @@ pub(super) fn apply<R: Runtime>(
                         .arg(&digest)
                         .stdin(Stdio::null())
                         .status();
+                    // After the restart request the process can exit before removing it.
+                    drop(staging);
                     if installed_version().as_deref() == Some(version) {
                         Ok(())
                     } else {
