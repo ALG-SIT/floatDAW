@@ -63,9 +63,11 @@ pub enum Actor {
     },
 }
 
+type AbsorbedKeys = std::sync::Arc<std::collections::HashSet<(InstanceId, String)>>;
+
 /// v3 §3.4: cheap immutable project snapshot reference.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SnapshotRef(Project, std::collections::HashSet<(InstanceId, String)>);
+pub struct SnapshotRef(Project, Option<AbsorbedKeys>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PluginStateIdentity {
@@ -115,7 +117,7 @@ impl SnapshotRef {
     // Crossing an unrelated entry must not remove it and replace the live child.
     pub(crate) fn restored(&self, current: &Project) -> Project {
         let mut project = self.0.clone();
-        for (id, key) in &self.1 {
+        for (id, key) in self.1.as_deref().into_iter().flatten() {
             if let Ok(src) = crate::command::find_effect(current, *id)
                 && let Some(&v) = src.params().get(key)
                 && let Ok(dst) = crate::command::find_effect_mut(&mut project, *id)
@@ -170,7 +172,8 @@ impl SnapshotRef {
                 if clear_parameter_overrides {
                     for key in effect.params().keys() {
                         if !identity.derived.contains(key) && !identity.readings.contains_key(key) {
-                            self.1.insert((instance, key.clone()));
+                            let keys = self.1.get_or_insert_default();
+                            std::sync::Arc::make_mut(keys).insert((instance, key.clone()));
                         }
                     }
                     effect.retain_params(&identity.derived);

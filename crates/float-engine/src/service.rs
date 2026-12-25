@@ -8316,9 +8316,7 @@ impl EngineService {
                 });
                 // Replay survivors after a clear, otherwise only changed values.
                 clear_parameter_overrides = values.len() != effect.params().len();
-                if !clear_parameter_overrides {
-                    values.retain(|k, v| effect.params()[k] != *v);
-                }
+                values.retain(|k, v| clear_parameter_overrides || effect.params()[k] != *v);
                 if !values.is_empty() {
                     readings.insert(instance, values);
                 }
