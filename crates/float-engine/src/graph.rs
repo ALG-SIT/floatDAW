@@ -13037,7 +13037,8 @@ impl BuiltinProcessorPool {
         (same_processor_identity
             && (entry.effect == *effect
                 || (self.lane_edits.contains(&effect.id())
-                    && entry.effect.enabled() == effect.enabled())
+                    && (self.allow_foreign_mutable_updates
+                        || entry.effect.enabled() == effect.enabled()))
                 || ((self.allow_foreign_mutable_updates
                     || (self.propose_clap_updates && entry.processor.is_clap_child()))
                     && same_mutable_parameter_shape

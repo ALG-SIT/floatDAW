@@ -165,6 +165,8 @@ pub struct ApplyContext {
     confirmation_target_only: bool,
     /// Refinement lineage summary associated with adoption.
     pub lineage_summary: Option<crate::LineageSummary>,
+    /// Derived lane writes, separate from authored sound edits.
+    pub lane_writes: Vec<Command>,
     source: ActionSource,
     action_id: Option<ActionId>,
     undo_group: Option<UndoGroup>,
@@ -185,6 +187,7 @@ impl ApplyContext {
             source,
             action_id: None,
             undo_group: None,
+            lane_writes: Vec::new(),
         }
     }
 
@@ -202,9 +205,15 @@ impl ApplyContext {
             source,
             action_id: None,
             undo_group: None,
+            lane_writes: Vec::new(),
         }
     }
 
+    /// Keep the value of a lane already evaluated by the parent proposal.
+    pub fn with_lane_writes(mut self, writes: Vec<Command>) -> Self {
+        self.lane_writes = writes;
+        self
+    }
     /// Records explicit confirmation for policy-gated execution.
     pub const fn with_confirmation(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
@@ -779,7 +788,9 @@ impl CommandBus {
                 continue;
             }
             let is_explicit_boundary = |entry: &HistoryEntry| {
-                entry.forward_commands().iter().any(|command| {
+                let commands = entry.forward_commands();
+                let authored = &commands[..commands.len() - entry.lane_writes];
+                authored.iter().any(|command| {
                     // Each command-authored plug-in edit owns exact before/after
                     // states, even in a mixed batch or the redo tail. Rebasing
                     // either side would replace its values with the newest blob.
@@ -1177,7 +1188,7 @@ impl CommandBus {
             }
         });
         let undo_label = batch.label.clone();
-        let entry = HistoryEntry::new(
+        let mut entry = HistoryEntry::new(
             history_id,
             context.actor.clone(),
             batch.label,
@@ -1194,6 +1205,9 @@ impl CommandBus {
             context.undo_group,
         );
 
+        if entry.forward_commands().ends_with(&context.lane_writes) {
+            entry.lane_writes = context.lane_writes.len();
+        }
         let history = Arc::make_mut(&mut self.history);
         history.truncate(self.history_cursor);
         self.project = draft_project;

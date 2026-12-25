@@ -447,3 +447,134 @@ fn native_lane_multiple_deletes_freeze_last_point_and_fail_atomically() {
         0.7
     );
 }
+#[test]
+fn native_lane_capture_crosses_generated_alias_only() {
+    for explicit in [false, true] {
+        let (mut s, id) = fixture();
+        apply(
+            &mut s,
+            vec![set(id, "0", 0.25), lane_command(id, "gain", Some(0.25))],
+        );
+        let mut commands = vec![lane_command(id, "gain", None)];
+        if explicit {
+            commands.push(set(id, "0", 0.25));
+        }
+        apply(&mut s, commands);
+        s.bus
+            .apply_plugin_state_maintenance(
+                Batch::new(
+                    "capture",
+                    vec![Command::LoadPluginPreset(LoadPluginPreset {
+                        instance: id,
+                        preset_ref: "vendor-state".into(),
+                        clear_parameter_overrides: true,
+                    })],
+                ),
+                lane_context(),
+            )
+            .unwrap();
+        s.bus
+            .undo(
+                &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            clap_edit_effect(s.project(), id)
+                .unwrap()
+                .state_ref()
+                .is_some(),
+            !explicit
+        );
+    }
+}
+#[test]
+fn native_lane_bypass_retains_child() {
+    let (mut s, id) = fixture();
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+    let old = s.runtime.native_plugin_editor(id).unwrap();
+    apply(
+        &mut s,
+        vec![
+            lane_command(id, "gain", None),
+            Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                instance: id,
+                enabled: false,
+            }),
+        ],
+    );
+    assert!(old.same_processor(&s.runtime.native_plugin_editor(id).unwrap()));
+}
+#[test]
+fn native_lane_preset_cancels_write() {
+    let (mut s, id) = fixture();
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+    let b = s
+        .freeze_lanes(
+            Batch::new(
+                "preset",
+                vec![
+                    lane_command(id, "gain", None),
+                    Command::LoadPluginPreset(LoadPluginPreset {
+                        instance: id,
+                        preset_ref: "vendor-state".into(),
+                        clear_parameter_overrides: true,
+                    }),
+                ],
+            ),
+            &lane_context(),
+        )
+        .unwrap();
+    assert_eq!(b.commands.len(), 2);
+}
+#[test]
+fn native_lane_missing_child_clears_without_writing() {
+    let (project, media, id) = offline_alignment_fixture(true);
+    let compiler =
+        GraphCompiler::new().with_disabled_plugins(["vst3:dev.floatdaw.sandbox-gain-test".into()]);
+    let mut s =
+        EngineService::new_with_compiler(CommandBus::new(project), media, 16, compiler, false)
+            .unwrap();
+    assert!(s.runtime.native_plugin_editor(id).is_none());
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+    apply(&mut s, vec![lane_command(id, "gain", None)]);
+    assert!(
+        clap_edit_effect(s.project(), id)
+            .unwrap()
+            .params()
+            .is_empty()
+    );
+}
+#[test]
+fn native_lane_invalid_value_not_written() {
+    let (s, id) = fixture();
+    let b = s
+        .freeze_lanes(
+            Batch::new(
+                "invalid",
+                vec![
+                    lane_command(id, "gain", Some(7.)),
+                    lane_command(id, "gain", None),
+                ],
+            ),
+            &lane_context(),
+        )
+        .unwrap();
+    assert_eq!(b.commands.len(), 2);
+}
+#[test]
+fn native_lane_delivered_once_including_history() {
+    let (mut s, id) = fixture();
+    apply(
+        &mut s,
+        vec![set(id, "gain", 0.6), lane_command(id, "gain", Some(0.25))],
+    );
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    FOREIGN_WRITES.set(0);
+    apply(&mut s, vec![lane_command(id, "gain", None)]);
+    assert_eq!(FOREIGN_WRITES.get(), 0, "clear");
+    s.undo(&policy, false).unwrap();
+    assert_eq!(FOREIGN_WRITES.get(), 0, "undo");
+    s.redo(&policy, false).unwrap();
+    assert_eq!(FOREIGN_WRITES.get(), 0, "redo");
+}

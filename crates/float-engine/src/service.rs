@@ -814,6 +814,8 @@ type ClapUpdates = Vec<(
     Option<bool>, // Some(true) for lane release, Some(false) for missing key.
 )>;
 
+#[cfg(test)]
+thread_local! { static FOREIGN_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn committed_foreign_parameter_updates(
     before: &Project,
     after: &Project,
@@ -3065,6 +3067,13 @@ fn native_lanes(
         })
 }
 
+fn lane_event(parameter_id: u32, value: f64) -> float_plugin_sandbox::SandboxParameterEvent {
+    float_plugin_sandbox::SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id,
+        value,
+    }
+}
 fn plan_native_releases(
     before: &Project,
     after: &Project,
@@ -3107,11 +3116,7 @@ fn plan_native_releases(
             if let Some(p) = key(name)
                 && ((old.contains(&p) && !new.contains(&p)) || a.params().get(name) != Some(&value))
             {
-                events.push(float_plugin_sandbox::SandboxParameterEvent {
-                    sample_offset: 0,
-                    parameter_id: p.1,
-                    value,
-                });
+                events.push(lane_event(p.1, value));
             }
         }
         plan.native.insert(id, (chain, events));
@@ -4987,8 +4992,7 @@ impl EngineService {
         }
     }
 
-    // A proposal already contains its trailing writes. Replaying them cancels
-    // the corresponding candidates, so approval never resamples their value.
+    // Reuse a parent's value only for a destination still released by this edit.
     fn freeze_lanes(
         &self,
         mut batch: Batch,
@@ -5004,6 +5008,14 @@ impl EngineService {
             return Ok(batch);
         }
         let pos = self.transport().position();
+        let inherited = |id, k| {
+            context.lane_writes.iter().find_map(|c| match c {
+                SetEffectParam(x) if x.instance == id && key(&x.param_id) == Some(k) => {
+                    Some(x.value)
+                }
+                _ => None,
+            })
+        };
         let mut writes = std::collections::BTreeMap::new();
         let after = self.bus.preview_steps(batch.clone(), context, |p, c| {
             let target = match c {
@@ -5024,15 +5036,18 @@ impl EngineService {
             for ((id, k), lane, name) in native_lanes(p) {
                 if target.split_once(':').is_some_and(|(i, n)| {
                     n == name && uuid::Uuid::parse_str(i).ok() == Some(id.as_uuid())
-                }) && let Some(value) = crate::graph::lane_value(p, lane, pos)
+                }) && let Some(value) =
+                    inherited(id, k).or_else(|| crate::graph::lane_value(p, lane, pos))
                     && let Some(e) = clap_edit_effect(p, id)
+                    && let Some(editor) = self.runtime.native_plugin_editor(id)
+                    && editor.chain.parameter_event_is_valid(lane_event(k, value))
                 {
-                    let data = (
-                        e.stable_slot_id().to_owned(),
-                        e.plugin_id().clone(),
-                        name.to_owned(),
-                        value,
-                    );
+                    let params = editor.chain.plugin_parameters();
+                    if !params.is_empty() && !params.iter().any(|p| p.id == k && !p.read_only) {
+                        continue;
+                    }
+                    let identity = (e.stable_slot_id().to_owned(), e.plugin_id().clone());
+                    let data = (identity, name.to_owned(), value);
                     writes.insert((id.as_uuid(), k), data);
                 }
             }
@@ -5040,18 +5055,14 @@ impl EngineService {
         for (dest, _, _) in native_lanes(&after) {
             writes.remove(&(dest.0.as_uuid(), dest.1));
         }
-        for ((uuid, k), (slot, plugin, name, value)) in writes {
+        for ((uuid, k), ((slot, plugin), name, value)) in writes {
             let instance = InstanceId::from_uuid(uuid);
             if let Some(e) = clap_edit_effect(&after, instance)
                 && e.plugin_id() == &plugin
                 && e.stable_slot_id() == slot
             {
-                let param_id = e
-                    .params()
-                    .keys()
-                    .find(|n| key(n) == Some(k))
-                    .cloned()
-                    .unwrap_or(name);
+                let existing = e.params().keys().find(|n| key(n) == Some(k));
+                let param_id = existing.cloned().unwrap_or(name);
                 batch
                     .commands
                     .push(SetEffectParam(float_core::SetEffectParam {
@@ -5072,7 +5083,9 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let count = batch.commands.len();
         let batch = self.freeze_lanes(batch, &context)?;
+        let context = context.with_lane_writes(batch.commands[count..].to_vec());
         // The self-CLAP profile already refuses foreign processors with its own error.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;
@@ -6042,6 +6055,8 @@ impl EngineService {
         &mut self,
         updates: &[(InstanceId, String, f64)],
     ) -> Result<(), EngineServiceError> {
+        #[cfg(test)]
+        FOREIGN_WRITES.set(FOREIGN_WRITES.get() + updates.len());
         let available_targets = self.available_foreign_parameter_targets(updates);
         let updates = updates
             .iter()
