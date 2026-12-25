@@ -526,6 +526,24 @@ pub(crate) struct CapturedSandboxBoundary {
     pub(crate) instance: InstanceId,
     pub(crate) chain: Arc<SandboxGainChain>,
     pub(crate) token: float_plugin_sandbox::SandboxEditorCaptureToken,
+    pub(crate) readings: std::collections::BTreeMap<u32, f64>,
+}
+
+impl CapturedSandboxBoundary {
+    // Same callback reservation as save_state; the Service checks the token
+    // again before adoption. Never wait for child IPC on async completion.
+    pub(crate) fn read_overrides(&mut self, effect: &float_core::EffectInstance) {
+        if self.token.requires_authoritative_commit() {
+            for key in effect.params().keys() {
+                let Some(id) = sandbox_parameter_id(key) else {
+                    continue;
+                };
+                if let Ok(value) = self.chain.read_parameter(id) {
+                    self.readings.insert(id, value);
+                }
+            }
+        }
+    }
 }
 
 enum PluginPreloadKind<'a> {
@@ -7458,6 +7476,7 @@ impl CompiledGraph {
                                 sandbox_boundaries.push(CapturedSandboxBoundary {
                                     instance: processor.instance_id,
                                     chain: Arc::clone(chain),
+                                    readings: Default::default(),
                                     token,
                                 });
                                 state

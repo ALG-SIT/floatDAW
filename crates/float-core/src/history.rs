@@ -74,6 +74,7 @@ pub(crate) struct PluginStateIdentity {
     latency_samples: u32,
     media_slots: Vec<Option<crate::MediaId>>,
     params: std::collections::BTreeMap<String, f64>,
+    pub(crate) readings: std::collections::BTreeMap<String, f64>,
     pub(crate) derived: std::collections::BTreeSet<String>,
     enabled: bool,
 }
@@ -86,6 +87,7 @@ impl PluginStateIdentity {
             latency_samples: effect.latency_samples(),
             media_slots: effect.media_slots().to_vec(),
             params: effect.params().clone(),
+            readings: Default::default(),
             derived: Default::default(),
             enabled: effect.enabled(),
         }
@@ -151,6 +153,12 @@ impl SnapshotRef {
                 if clear_parameter_overrides {
                     // A window edit belongs to the blob, not to either side of a lane edit.
                     effect.retain_params(&identity.derived);
+                } else {
+                    for (key, value) in &identity.readings {
+                        if !identity.derived.contains(key) {
+                            effect.set_param(key.clone(), *value);
+                        }
+                    }
                 }
             }
         }

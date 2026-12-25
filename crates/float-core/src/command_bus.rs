@@ -6,6 +6,7 @@ use crate::{
     SnapshotRef, StructuredDiff, Timestamp, UndoGroup, UndoStrategy, apply_command,
     command_capability, ensure_available, validate_batch_structure,
 };
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// v3 §4: monotonically increasing committed project revision.
@@ -660,7 +661,17 @@ impl CommandBus {
         batch: Batch,
         context: ApplyContext,
     ) -> Result<MaintenanceCommitResult, CommandError> {
-        self.apply_plugin_state_maintenance_inner(batch, context, None)
+        self.apply_plugin_state_maintenance_with_readings(batch, context, HashMap::new())
+    }
+
+    /// Atomically reconcile existing overrides with the same stopped processor snapshot.
+    pub fn apply_plugin_state_maintenance_with_readings(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+        readings: HashMap<crate::InstanceId, BTreeMap<String, f64>>,
+    ) -> Result<MaintenanceCommitResult, CommandError> {
+        self.apply_plugin_state_maintenance_inner(batch, context, None, readings)
     }
 
     /// Captures retiring processors on the history endpoint the next move leaves.
@@ -672,7 +683,12 @@ impl CommandBus {
         undo: bool,
         retiring: &[crate::InstanceId],
     ) -> Result<MaintenanceCommitResult, CommandError> {
-        self.apply_plugin_state_maintenance_inner(batch, context, Some((undo, retiring)))
+        self.apply_plugin_state_maintenance_inner(
+            batch,
+            context,
+            Some((undo, retiring)),
+            HashMap::new(),
+        )
     }
 
     fn apply_plugin_state_maintenance_inner(
@@ -680,6 +696,7 @@ impl CommandBus {
         batch: Batch,
         context: ApplyContext,
         departure: Option<(bool, &[crate::InstanceId])>,
+        mut readings: HashMap<crate::InstanceId, BTreeMap<String, f64>>,
     ) -> Result<MaintenanceCommitResult, CommandError> {
         if context.mode != ApplyMode::Execute {
             return Err(CommandError::ExecuteNotAllowed);
@@ -695,6 +712,29 @@ impl CommandBus {
             return Err(CommandError::MaintenanceOnlyPluginState);
         }
 
+        let mut batch = batch;
+        // Only existing keys of captured instances may enter the replay and audit.
+        for effect in self.project.tracks().iter().flat_map(|t| t.chain()) {
+            let instance = effect.id();
+            if let Some(values) = readings.get_mut(&instance)
+                && batch.commands.iter().any(|c| match c {
+                    Command::LoadPluginPreset(p) => {
+                        p.instance == instance && !p.clear_parameter_overrides
+                    }
+                    _ => false,
+                })
+            {
+                values.retain(|k, v| v.is_finite() && effect.params().contains_key(k));
+                for (k, v) in values {
+                    let set = crate::SetEffectParam {
+                        instance,
+                        param_id: k.clone(),
+                        value: *v,
+                    };
+                    batch.commands.push(Command::SetEffectParam(set));
+                }
+            }
+        }
         validate_all(&batch, false)?;
         let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;
         let structured_diff = build_structured_diff(&batch, &self.project, &draft_project)?;
@@ -742,6 +782,7 @@ impl CommandBus {
                     .hash
                     .clone();
                 (departure.is_some_and(|(_, retiring)| retiring.contains(&instance))
+                    || readings.contains_key(&instance)
                     || old_hash.as_deref() != Some(new_hash.as_str())
                     || clear_parameter_overrides && !previous_effect.params().is_empty())
                 .then_some((
@@ -801,6 +842,7 @@ impl CommandBus {
                 }
                 continue;
             }
+            identity.readings = readings.remove(&instance).unwrap_or_default();
             let is_explicit_boundary = |entry: &HistoryEntry| {
                 let commands = entry.forward_commands();
                 let authored = &commands[..commands.len() - entry.lane_writes];

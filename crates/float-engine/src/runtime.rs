@@ -1437,6 +1437,16 @@ impl PlaybackRuntime {
                 .get()
                 .capture_external_plugin_states_quiescent(Some(&eligible), Some(&self.transport))
         };
+        for boundary in &mut capture.sandbox_boundaries {
+            if let Some(effect) = project
+                .tracks()
+                .iter()
+                .flat_map(|t| t.chain())
+                .find(|e| e.id() == boundary.instance)
+            {
+                boundary.read_overrides(effect);
+            }
+        }
         capture.failed_instances.extend(pending);
         capture
     }

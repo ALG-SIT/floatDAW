@@ -8163,6 +8163,7 @@ impl EngineService {
         }
 
         let mut commands = Vec::new();
+        let mut readings = std::collections::HashMap::new();
         let mut authoritative_commits = Vec::new();
         let mut reflected_updates = Vec::new();
         let mut recovery_ahead_of_manifest = false;
@@ -8289,8 +8290,29 @@ impl EngineService {
             commands.push(Command::LoadPluginPreset(LoadPluginPreset {
                 instance,
                 preset_ref: state_ref.hash,
-                clear_parameter_overrides: authoritative,
+                clear_parameter_overrides: authoritative && (hosted_snapshot || retiring),
             }));
+            if editor_authoritative
+                && !retiring
+                && !hosted_snapshot
+                && let (Some(effect), Some(b)) = (committed_effect, boundary)
+            {
+                for key in effect.params().keys() {
+                    if let Some(id) = crate::graph::sandbox_parameter_id(key)
+                        && let Some(&value) = b.readings.get(&id)
+                        && value != effect.params()[key]
+                        && !b.chain.native_restore_pending_for(id)
+                        && !native_lanes(bus.project())
+                            .any(|(target, _, _)| target == (instance, id))
+                        && b.chain.parameter_event_is_valid(lane_event(id, value))
+                    {
+                        readings
+                            .entry(instance)
+                            .or_insert_with(std::collections::BTreeMap::new)
+                            .insert(key.clone(), value);
+                    }
+                }
+            }
             if let Some(boundary) = boundary.filter(|_| authoritative && update_runtime) {
                 authoritative_commits.push((instance, boundary));
             }
@@ -8306,7 +8328,8 @@ impl EngineService {
             .as_millis()
             .min(i64::MAX as u128) as i64;
         let context = context.unwrap_or_else(|| {
-            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
+            let count = commands.len() + readings.values().map(|v| v.len()).sum::<usize>();
+            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, count);
             ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
                 .with_source(ActionSource::Ui)
                 .with_action_id(ActionId::new("persistence.capture_plugin_state"))
@@ -8320,7 +8343,7 @@ impl EngineService {
             } => bus.apply_history_departure_plugin_state_maintenance(
                 batch, context, undo, instances,
             )?,
-            _ => bus.apply_plugin_state_maintenance(batch, context)?,
+            _ => bus.apply_plugin_state_maintenance_with_readings(batch, context, readings)?,
         };
         // The children now reflect the blobs their captures were stored as.
         for (chain, hash) in reflected_updates {
@@ -17944,6 +17967,7 @@ mod async_plugin_capture_tests {
                 sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
                     instance,
                     chain: Arc::clone(chain),
+                    readings: Default::default(),
                     token: chain.editor_capture_token().unwrap(),
                 }],
             }

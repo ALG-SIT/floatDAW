@@ -6140,6 +6140,14 @@ impl SandboxGainChain {
     pub fn drain_clap_parameters(&self) {
         self.drain_pending(&self.clap_pending);
     }
+    /// Query only while the capture guard prevents the callback from draining slots.
+    pub fn native_restore_pending_for(&self, id: u32) -> bool {
+        self.native_restores.get().is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|(key, _)| key.load(Ordering::Acquire) == u64::from(id))
+        })
+    }
     /// Drain retained native overrides only after the activation gate reopens.
     /// OnceLock::get does not wait for initialization on the control thread.
     pub fn drain_native_restores(&self, epoch: u64) {

@@ -651,6 +651,7 @@ fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
             instance: id,
             chain,
             token,
+            readings: [(0, 0.8), (1, 0.7), (2, 0.3), (4, 1e100), (5, f64::NAN)].into(),
         }],
     };
     assert!(
@@ -659,6 +660,39 @@ fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
             .is_empty()
     );
     float_persist::save_project(path, s.project(), s.bus.revision(), "capture").unwrap();
+}
+#[test]
+fn native_lane_editor_readback() {
+    let (mut s, id) = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+    apply(
+        &mut s,
+        (0..6).map(|i| set(id, &i.to_string(), 0.3)).collect(),
+    );
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+    let mut rt = s.take_rt_processor().unwrap();
+    for _ in 0..20 {
+        rt.process(&mut [0.; 256]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    capture_knob(&mut s, id, dir.path());
+    let check = |s: &EngineService| {
+        let p = clap_edit_effect(s.project(), id).unwrap().params();
+        assert_eq!(p["0"], 0.3, "active lane alias");
+        assert_eq!(p["1"], 0.7, "edited");
+        for key in ["2", "3", "4", "5"] {
+            assert_eq!(
+                p[key], 0.3,
+                "unchanged, missing, invalid or non-finite: {key}"
+            );
+        }
+    };
+    check(&s);
+    s.bus.undo(&policy, false).unwrap();
+    check(&s);
+    s.bus.redo(&policy, false).unwrap();
+    check(&s);
 }
 #[test]
 fn native_lane_pending_capture() {
@@ -714,7 +748,10 @@ fn native_lane_window_capture_history() {
             .into_loaded()
             .unwrap();
         let e = clap_edit_effect(saved.project(), id).unwrap();
-        assert!(e.params().is_empty());
+        assert_eq!(
+            e.params()["gain"],
+            if undo_first && !extra { 0.6 } else { 0.8 }
+        );
         assert_eq!(
             float_persist::load_plugin_state(dir.path(), e.state_ref().unwrap()).unwrap(),
             0.8f64.to_le_bytes()
@@ -722,19 +759,15 @@ fn native_lane_window_capture_history() {
         if extra {
             if undo_first {
                 s.bus.redo(&policy, false).unwrap();
-                assert!(
-                    clap_edit_effect(s.project(), id)
-                        .unwrap()
-                        .params()
-                        .is_empty()
+                assert_eq!(
+                    clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+                    0.8
                 );
             }
             s.bus.undo(&policy, false).unwrap();
-            assert!(
-                clap_edit_effect(s.project(), id)
-                    .unwrap()
-                    .params()
-                    .is_empty()
+            assert_eq!(
+                clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+                0.8
             );
         }
         if !undo_first || extra {

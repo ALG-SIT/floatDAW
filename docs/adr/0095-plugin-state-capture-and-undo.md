@@ -66,7 +66,7 @@ Windows child message pumpはVST3 adapterへthread-bound input dispatch scopeを
 
 固定sandbox mappingはprotected sequence、vendor sequence、上限付きproducer-side active-user countを別々に公開する。captureはprotected sequence、processor/descriptor identity、commit済みparameter/preset epoch、restore revisionをfenceする。`getState`中やmaintenance commitまでvendor-only notificationが続いてもblobを破棄せず、Animator停止なしにauthoritative snapshotを保存する。stopped transport reservationとvendor-state deadlineは維持する。後続vendor変更は次capture候補となる。protected event loss、active user gesture、未acknowledged user value、restore failure、不正user boundaryはcaptureを阻止する。vendor-only ring lossは回復可能でactive user Beginを消さない。`WindowClosed`後vendor notificationはClose失敗にせず、protected通知はboundaryを無効化する。
 
-既存maintenance pathでblob commitと古いparameter override除去をatomicに行う。schema、automation RPC、直接state編集、audio-thread allocation/lock、新依存は追加しない。parent/sidecarは同一の拡張mapping layoutを使う。input attributionはhost観測可能なnative messageに限る。accessibilityや非同期vendor変更にはparameter Undo entryを保証しない。vendor blobはsampling snapshotであり、Save後にanimationが止まる保証はない。vendor callは既存90秒deadlineを使う。sample loadingとblob restorationは別であり、Massive X初回offline passは無音、保持instanceでの後続passは発音した。
+既存の保守トランザクションで、状態と明示値の更新を一括で確定する。schema、automation RPC、直接state編集、audio-thread allocation/lock、新依存は追加しない。parent/sidecarは同一の拡張mapping layoutを使う。input attributionはhost観測可能なnative messageに限る。accessibilityや非同期vendor変更にはparameter Undo entryを保証しない。vendor blobはsampling snapshotであり、Save後にanimationが止まる保証はない。vendor callは既存90秒deadlineを使う。sample loadingとblob restorationは別であり、Massive X初回offline passは無音、保持instanceでの後続passは発音した。
 
 ### AUv2 の通知登録と寿命
 
@@ -74,7 +74,7 @@ AUv2 のエディター通知は、子の準備時に Global スコープの一�
 
 Cocoa の受信先とウィンドウ閉鎖通知は子のメインスレッドが所有する共有マッピングを使う。処理ワーカーの終了後にもメインループや Cocoa ビューの破棄が動くため、ワーカー所有のマッピングを参照しない。リスナーは非表示のビューと同様に子の寿命まで保持する。
 
-AUで画面を開いている間に受け取った値変更は、個別のパラメーター編集ではなく `ExternalState` として通知する。Begin/End、画面を開く前と閉じた後の通知はこの経路に入れない。ホスト値と一致する遅延・重複通知は、既存の有限な照合枠に値が残っている間、開始通知がなければ反響として扱う。取り込み時に子の状態を正とし、古い明示値を外す。取り込みで消えた明示値の代わりにメタデータの既定値を同じ AU へ送り返さない。個別のつまみ操作に対する履歴とUndoは用意しない。VST3のジェスチャーおよびUndoの経路は変更しない。
+AUで画面を開いている間に受け取った値変更は、個別のパラメーター編集ではなく `ExternalState` として通知する。Begin/End、画面を開く前と閉じた後の通知はこの経路に入れない。ホスト値と一致する遅延・重複通知は、既存の有限な照合枠に値が残っている間、開始通知がなければ反響として扱う。プラグインが状態に含めない値もあるため、明示値は一括で外さない。停止中に状態を取り込む際、同じコールバック停止区間で明示値のある項目だけを子から読み、違う値を保守処理内で `SetEffectParam` に展開する。有効なレーンの対象、未配送の値、読み取れない値、非有限値、範囲外の値は更新しない。同じ履歴区間にも反映するが、レーン消去の前後で保持する値は変えない。個別のつまみ操作に対する履歴とUndoは用意しない。VST3のジェスチャーおよびUndoの経路は変更しない。
 
 ## 影響と制約
 
