@@ -242,9 +242,6 @@ const PARAM_EVENTS_DATA_BASE: usize =
 const NOTE_EVENTS_COUNT_BASE: usize =
     PARAM_EVENTS_DATA_BASE + SANDBOX_RING_BLOCKS * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE;
 const NOTE_EVENT_SIZE: usize = 12;
-// Host staging only. The low 16 bits hold the MIDI status and data byte;
-// packet encoding extracts those bytes without publishing this provenance bit.
-const OFFLINE_PREPARATION_MIDI: u32 = 1 << 16;
 
 /// Generated MIDI routing capability of the isolated plugin host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4412,13 +4409,10 @@ impl SandboxGainChain {
         }
         for channel in 0..16_u8 {
             for &controller in controllers {
-                if !self.stage_midi_event(
-                    SandboxMidiEvent {
-                        sample_offset: 0,
-                        data: [0xB0 | channel, controller, 0],
-                    },
-                    OFFLINE_PREPARATION_MIDI,
-                ) {
+                if !self.push_midi_event(SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xB0 | channel, controller, 0],
+                }) {
                     return Err(SandboxError::Unhealthy);
                 }
             }
@@ -6247,10 +6241,6 @@ impl SandboxGainChain {
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
     pub fn push_midi_event(&self, event: SandboxMidiEvent) -> bool {
-        self.stage_midi_event(event, 0)
-    }
-
-    fn stage_midi_event(&self, event: SandboxMidiEvent, staging_flags: u32) -> bool {
         self.midi_input_revision.fetch_add(1, Ordering::AcqRel);
         if self.recovery_phase.load(Ordering::Acquire) != RECOVERY_RUNNING {
             return false;
@@ -6296,7 +6286,7 @@ impl SandboxGainChain {
         self.transport
             .note_event_key(block, index)
             .store(u32::from(event.data[1]), Ordering::Release);
-        let flags = u32::from(event.data[2]) | (u32::from(event.data[0]) << 8) | staging_flags;
+        let flags = u32::from(event.data[2]) | (u32::from(event.data[0]) << 8);
         self.transport
             .note_event_flags(block, index)
             .store(flags, Ordering::Release);
@@ -7018,7 +7008,8 @@ impl SandboxGainChain {
             return Err(SandboxOfflineBlockError { output_frames });
         }
         if sequence > 1 && !self.wait_for_output_offline(sequence.saturating_sub(1)) {
-            self.record_invalid_bus_block(frames);
+            // Do not publish an invalid offline input: its staged events still
+            // describe the abandoned block, not a silent recovery packet.
             self.last_block_frames
                 .store(frames.min(self.block_frames), Ordering::Release);
             self.last_block_valid.store(false, Ordering::Release);
@@ -13882,29 +13873,9 @@ impl SandboxTransport {
         if self.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32 {
             return;
         }
-        let count = self.note_event_count(block);
-        let len = count
-            .load(Ordering::Acquire)
-            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
-        let mut retained = 0;
-        for index in 0..len {
-            let flags = self.note_event_flags(block, index).load(Ordering::Acquire);
-            if flags & OFFLINE_PREPARATION_MIDI != 0 {
-                continue;
-            }
-            if retained != index {
-                let offset = self.note_event_offset(block, index).load(Ordering::Acquire);
-                let key = self.note_event_key(block, index).load(Ordering::Acquire);
-                self.note_event_offset(block, retained)
-                    .store(offset, Ordering::Release);
-                self.note_event_key(block, retained)
-                    .store(key, Ordering::Release);
-                self.note_event_flags(block, retained)
-                    .store(flags, Ordering::Release);
-            }
-            retained += 1;
-        }
-        count.store(retained as u32, Ordering::Release);
+        // Notes and controllers are rebuilt from the new timeline. Parameter
+        // events may be pending committed values, so leave their queue alone.
+        self.note_event_count(block).store(0, Ordering::Release);
     }
 
     fn reserve_event_staging_slot(&self, sequence: u64) -> bool {

@@ -11364,6 +11364,76 @@ mod offline_graph_cache_tests {
     }
 
     #[test]
+    fn music_offline_retry_matches_clean_first_packet_and_audio() {
+        use float_plugin_sandbox::{SandboxGainChain, SandboxMidiEvent};
+
+        let Some(host) = std::env::var_os("FLOAT_PLUGIN_HOST") else {
+            return;
+        };
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_max_block_frames(128);
+        let (project, _, _) = local_offline_processor(compiler.clone(), true, true);
+        let prepare_and_render = |aborted: bool| {
+            let chain = Arc::new(
+                SandboxGainChain::spawn_tenant(
+                    &host,
+                    "builtin-test:dev.floatdaw.sandbox-midi-probe",
+                    0,
+                )
+                .unwrap(),
+            );
+            let mut pool = crate::graph::BuiltinProcessorPool::default();
+            pool.insert_sandbox_for_test(
+                &project.tracks()[0].chain()[0],
+                project.meta().sample_rate(),
+                Arc::clone(&chain),
+            );
+            let graph = compiler
+                .clone()
+                .with_offline_rendering()
+                .compile_reusing(&project, &PlaybackMedia::new(), 1, &pool)
+                .unwrap();
+            assert!(graph.is_music_parallel_profile());
+            assert!(Arc::ptr_eq(&graph.offline_processors(None)[0].1, &chain));
+            if aborted {
+                // The sandbox regressions cover the two ways the previous
+                // receipt can abort this submission. Recreate that next slot
+                // here to verify the Music warmup and subsequent audio.
+                assert!(chain.push_midi_event(SandboxMidiEvent {
+                    sample_offset: 40,
+                    data: [0x90, 61, 100]
+                }));
+            }
+            // Slow the simulated settling clock so the first packet stays
+            // in the ring even while the live child activity counter settles.
+            reset_and_prepare_offline_processors(
+                &graph,
+                &mut Vec::new(),
+                128,
+                Duration::from_millis(64),
+                &AtomicBool::new(false),
+                None,
+            )
+            .unwrap();
+            let first = chain.published_midi_packet_for_test(1);
+            let mut audio = [0.0; 128 * 2 * 3];
+            for (index, block) in audio.chunks_exact_mut(128 * 2).enumerate() {
+                graph
+                    .render_offline_block_checked((128 * index) as u64, block)
+                    .unwrap();
+            }
+            assert!(audio.iter().any(|sample| *sample > 0.0));
+            (first, audio)
+        };
+        let (clean, clean_audio) = prepare_and_render(false);
+        let (retry, retry_audio) = prepare_and_render(true);
+        assert_eq!(clean.1.len(), 32);
+        assert_eq!(retry, clean, "first warmup packet after interrupted render");
+        assert_eq!(retry_audio, clean_audio);
+    }
+
+    #[test]
     fn offline_audio_only_processor_skips_final_warmup_blocks_in_music() {
         let (_, graph, chain) = local_offline_processor(
             GraphCompiler::new().with_semantic_music_making_profile(),
