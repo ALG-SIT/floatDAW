@@ -22,7 +22,7 @@ fn retry_keeps_non_preparation_midi_and_parameter_events() {
         data: [0x80, 60, 0],
     };
     let pedal = SandboxMidiEvent {
-        sample_offset: 0,
+        sample_offset: 5,
         data: [0xb0, 64, 0],
     };
     assert!(chain.push_midi_event(release));
@@ -30,7 +30,7 @@ fn retry_keeps_non_preparation_midi_and_parameter_events() {
     let preparation = chain.queued_midi_events_for_test()[1..].to_vec();
     assert_eq!(preparation.len(), 32);
     chain.queue_offline_all_sound_off().unwrap();
-    // Byte-identical to a preparation event, but from the regular MIDI API.
+    // Same MIDI bytes as a preparation event, but from the regular MIDI API.
     assert!(chain.push_midi_event(pedal));
     let parameter = SandboxParameterEvent {
         sample_offset: 7,
