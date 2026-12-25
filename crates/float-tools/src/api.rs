@@ -170,6 +170,7 @@ impl ProjectPersistence {
 
 #[derive(Clone)]
 struct StoredDraft {
+    source: Batch,
     session_id: String,
     batch: Batch,
     base_revision: ProjectRevision,
@@ -193,6 +194,11 @@ struct StoredDraft {
     loss_plugins: Vec<String>,
 }
 
+impl StoredDraft {
+    fn lane_writes(&self) -> Vec<Command> {
+        self.batch.commands[self.source.commands.len()..].to_vec()
+    }
+}
 struct SemanticRuntime {
     supervisor: Mutex<MlWorkerSupervisor>,
     model: EmbeddingModelSpec,
@@ -2546,7 +2552,7 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, None)
+        self.propose_commands_inner(batch, intent_ref, None, vec![])
     }
 
     /// Proposes a batch only if the compiled draft is rooted at the observed revision.
@@ -2556,7 +2562,7 @@ impl ToolApi {
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: u64,
     ) -> ToolResult<ProposalResult> {
-        self.propose_commands_inner(batch, intent_ref, Some(expected_revision))
+        self.propose_commands_inner(batch, intent_ref, Some(expected_revision), vec![])
     }
 
     fn propose_commands_inner(
@@ -2564,10 +2570,12 @@ impl ToolApi {
         batch: Batch,
         intent_ref: Option<float_core::CreativeIntentId>,
         expected_revision: Option<u64>,
+        inherited: Vec<Command>,
     ) -> ToolResult<ProposalResult> {
         let context =
             float_core::ApplyContext::propose(self.actor(), now_timestamp(), self.policy.clone())
-                .with_source(self.action_source);
+                .with_source(self.action_source)
+                .with_lane_writes(inherited);
         let draft = match expected_revision {
             Some(expected_revision) => self.service.propose_batch_at_revision(
                 batch.clone(),
@@ -2577,14 +2585,16 @@ impl ToolApi {
             None => self.service.propose_batch(batch.clone(), context),
         }
         .map_err(map_service_thread_error)?;
+        let source = batch;
         let batch = draft.batch().clone();
         let destructive = batch_is_destructive(&batch);
         let draft_id = Uuid::new_v4();
         let now = now_millis();
-        let plan = plan_for_batch(&batch, draft.structured_diff());
+        let plan = plan_for_batch(&source, draft.structured_diff());
         self.drafts.insert(
             draft_id,
             StoredDraft {
+                source,
                 session_id: self.draft_owner.clone(),
                 batch,
                 base_revision: draft.base_revision(),
@@ -2710,7 +2720,7 @@ impl ToolApi {
 
                         // Identify target track
                         let mut target_track_id = None;
-                        for command in &parent_draft.batch.commands {
+                        for command in &parent_draft.source.commands {
                             match command {
                                 Command::InsertEffect(ins) => {
                                     target_track_id = Some(ins.track);
@@ -2769,7 +2779,7 @@ impl ToolApi {
                                 }
                             }
                             if eq_instance_id.is_none() {
-                                for command in &parent_draft.batch.commands {
+                                for command in &parent_draft.source.commands {
                                     if let Command::InsertEffect(ins) = command
                                         && ins.track == track_id
                                         && ins.plugin_id == "builtin:float.eq"
@@ -2781,7 +2791,7 @@ impl ToolApi {
                             }
 
                             let mut clip_id = None;
-                            for command in &parent_draft.batch.commands {
+                            for command in &parent_draft.source.commands {
                                 if let Command::SetClipGain(scg) = command {
                                     clip_id = Some(scg.clip);
                                     break;
@@ -2843,7 +2853,7 @@ impl ToolApi {
                                 // Extend or Replace
                                 let mut new_commands =
                                     if routing == float_core::RefineRouting::Extend {
-                                        parent_draft.batch.commands.clone()
+                                        parent_draft.source.commands.clone()
                                     } else {
                                         batch_delta.commands.clone()
                                     };
@@ -2969,7 +2979,7 @@ impl ToolApi {
         }
 
         // Verify routing constraints using Core policy verification
-        float_core::validate_refine_routing(&parent_draft.batch, &batch_delta, routing).map_err(
+        float_core::validate_refine_routing(&parent_draft.source, &batch_delta, routing).map_err(
             |err| {
                 if let float_core::CommandError::RoutingViolation(msg) = err {
                     ToolError::new(
@@ -2985,6 +2995,8 @@ impl ToolApi {
         )?;
 
         // 1. Propose the refined batch
+        let source = batch_delta.clone();
+
         let draft = self
             .service
             .propose_batch(
@@ -2993,10 +3005,12 @@ impl ToolApi {
                     self.actor(),
                     now_timestamp(),
                     self.policy.clone(),
-                ),
+                )
+                .with_lane_writes(parent_draft.lane_writes()),
             )
             .map_err(map_service_thread_error)?;
 
+        let plan = plan_for_batch(&source, draft.structured_diff());
         let batch_delta = draft.batch().clone();
         let destructive = batch_is_destructive(&batch_delta);
         let draft_id = Uuid::new_v4();
@@ -3037,6 +3051,7 @@ impl ToolApi {
         self.drafts.insert(
             draft_id,
             StoredDraft {
+                source,
                 session_id: self.draft_owner.clone(),
                 batch: batch_delta.clone(),
                 base_revision: draft.base_revision(),
@@ -3053,7 +3068,7 @@ impl ToolApi {
                 semantic_embedding: None,
                 action_source: self.action_source,
                 execution_status: AiExecutionStatus::PreviewAvailable,
-                plan: plan_for_batch(&batch_delta, draft.structured_diff()),
+                plan,
                 strength: 1.0,
                 failure_reason: None,
                 loss_plugins: Vec::new(),
@@ -3095,7 +3110,7 @@ impl ToolApi {
             return Err(not_found("draft", json!(parent_draft_id)));
         }
         let commands = parent
-            .batch
+            .source
             .commands
             .clone()
             .into_iter()
@@ -3241,7 +3256,7 @@ impl ToolApi {
         }
         self.drafts.notify();
         let result = self.service.apply_batch_at_revision(
-            draft.batch,
+            draft.source.clone(),
             draft.base_revision,
             float_core::ApplyContext::execute(
                 self.actor(),
@@ -3253,6 +3268,7 @@ impl ToolApi {
                         .with_history_budget(DEFAULT_MAX_HISTORY_SIZE)
                 },
             )
+            .with_lane_writes(draft.lane_writes())
             .with_source(draft.action_source)
             .with_lineage_summary(Some(lineage))
             .with_undo_group(self.undo_group.clone())
@@ -3355,16 +3371,17 @@ impl ToolApi {
         }
         self.drafts.notify();
         let result = self.service.apply_batch_at_revision(
-            draft.batch,
+            draft.source.clone(),
             draft.base_revision,
             float_core::ApplyContext::execute(
                 Actor::AI {
-                    session_id: draft.session_id,
+                    session_id: draft.session_id.clone(),
                 },
                 timestamp,
                 CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE)
                     .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             )
+            .with_lane_writes(draft.lane_writes())
             .with_source(draft.action_source)
             .with_undo_group(self.undo_group.clone())
             .with_confirmation(confirmed)
@@ -3502,7 +3519,7 @@ impl ToolApi {
         if draft.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
-        Ok(draft.batch)
+        Ok(draft.source)
     }
 
     /// Creates a newly validated child draft from selected plan steps and strength.
@@ -3540,7 +3557,7 @@ impl ToolApi {
         if indices.is_empty()
             || indices
                 .iter()
-                .any(|index| *index >= parent.batch.commands.len())
+                .any(|index| *index >= parent.source.commands.len())
         {
             return Err(ToolError::new(
                 ToolErrorCode::Validation,
@@ -3561,7 +3578,7 @@ impl ToolApi {
                     )
                 })?;
             for required in &step.requires_command_indices {
-                if *required >= parent.batch.commands.len() {
+                if *required >= parent.source.commands.len() {
                     return Err(ToolError::new(
                         ToolErrorCode::Internal,
                         "A draft dependency references an invalid command.",
@@ -3575,12 +3592,13 @@ impl ToolApi {
         let mut commands = Vec::with_capacity(closure.len());
         for index in closure {
             commands.push(scale_plan_command(
-                parent.batch.commands[index].clone(),
+                parent.source.commands[index].clone(),
                 strength,
             )?);
         }
         let batch = Batch::new(format!("{} (edited)", parent.batch.label), commands);
-        let proposal = self.propose_commands(batch, parent.intent_ref)?;
+        let proposal =
+            self.propose_commands_inner(batch, parent.intent_ref, None, parent.lane_writes())?;
         if let Ok(mut store) = self.drafts.lock() {
             if let Some(parent) = store.get_mut(&draft_id) {
                 parent.status = DraftStatus::Cancelled;
@@ -3608,7 +3626,7 @@ impl ToolApi {
         if parent.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
-        let proposal = self.propose_commands(parent.batch.clone(), parent.intent_ref)?;
+        let proposal = self.propose_commands(parent.source.clone(), parent.intent_ref)?;
         if let Ok(mut store) = self.drafts.lock()
             && let Some(child) = store.get_mut(&proposal.draft_id)
         {
@@ -7495,6 +7513,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_lane_draft_refinement() {
+        let (_, api) = test_api_with_drafts(DraftStore::default());
+        let track = TrackId::from_uuid(test_uuid(990));
+        let instance = InstanceId::from_uuid(test_uuid(991));
+        let target = format!("{}:gain", instance.as_uuid());
+        api.execute_commands(Batch::new(
+            "fixture",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Synth".into(),
+                }),
+                Command::InsertEffect(InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "vst3:dev.floatdaw.sandbox-gain-test".into(),
+                    at: 0,
+                }),
+                Command::AddAutomationPoint(float_core::AddAutomationPoint {
+                    target: target.clone(),
+                    at: float_core::ClipPlacement::Musical {
+                        start: float_core::BeatTick::ZERO,
+                    },
+                    value: 0.4,
+                    curve: None,
+                }),
+            ],
+        ))
+        .unwrap();
+        let clear = Command::ClearAutomation(float_core::ClearAutomation {
+            target,
+            range: None,
+        });
+        let rename = Command::RenameTrack(float_core::RenameTrack {
+            track,
+            name: "Pad".into(),
+        });
+        let make = || {
+            let id = api
+                .propose_commands(Batch::new("clear", vec![clear.clone()]), None)
+                .unwrap()
+                .draft_id;
+            // Simulate a different playhead at refinement: re-evaluation would return 0.4.
+            let mut drafts = api.drafts.lock().unwrap();
+            let batch = &mut drafts.get_mut(&id).unwrap().batch;
+            let Some(Command::SetEffectParam(p)) = batch.commands.last_mut() else {
+                panic!("missing frozen value")
+            };
+            assert_eq!(p.value, 0.4);
+            p.value = 0.35;
+            id
+        };
+        let check = |id| {
+            let d = api.drafts.get(id).unwrap();
+            assert!(
+                matches!(d.batch.commands.last(), Some(Command::SetEffectParam(p)) if p.value == 0.35),
+                "{:?}",
+                d.batch.commands
+            );
+        };
+        check(make());
+        check(
+            api.refine_draft_strength(make(), 0.5, None, false)
+                .unwrap()
+                .proposal
+                .draft_id,
+        );
+        check(
+            api.refine_draft(
+                make(),
+                RefineRouting::Adjust,
+                Batch::new("again", vec![clear.clone()]),
+                None,
+                false,
+                None,
+            )
+            .unwrap()
+            .proposal
+            .draft_id,
+        );
+        check(
+            api.refine_draft(
+                make(),
+                RefineRouting::Extend,
+                Batch::new("more", vec![clear.clone(), rename]),
+                None,
+                false,
+                None,
+            )
+            .unwrap()
+            .proposal
+            .draft_id,
+        );
+        check(api.edit_draft_plan(make(), vec![0], 0.5).unwrap().draft_id);
+    }
     #[test]
     fn preference_log_records_adopted_rejected_refined_and_abandoned() {
         let default_drafts = DraftStore::default();
