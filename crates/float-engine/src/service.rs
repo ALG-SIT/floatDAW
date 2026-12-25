@@ -10670,55 +10670,87 @@ mod offline_graph_cache_tests {
         }));
     }
 
-    fn local_offline_instrument(
+    fn local_offline_processor(
+        compiler: GraphCompiler,
         enabled: bool,
-    ) -> (CompiledGraph, Arc<float_plugin_sandbox::SandboxGainChain>) {
+        accepts_midi: bool,
+    ) -> (
+        Project,
+        CompiledGraph,
+        Arc<float_plugin_sandbox::SandboxGainChain>,
+    ) {
         let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
         let mut effect = serde_json::to_value(float_core::EffectInstance::new(
             instance,
             float_core::PluginId {
-                backend: PluginBackendKind::Vst3,
-                id: "dev.floatdaw.sandbox-gain-test".into(),
+                // The fixture injects a local processor directly into the pool.
+                // A native ID would correctly require a real child in Music.
+                backend: PluginBackendKind::BuiltIn,
+                id: "test.offline.local-gain".into(),
             },
-            "Instrument",
+            "Offline test processor",
             0,
         ))
         .unwrap();
         effect["enabled"] = enabled.into();
-        let track = held_note_track(serde_json::from_value(effect).unwrap());
+        let effect = serde_json::from_value(effect).unwrap();
+        let track = if accepts_midi {
+            held_note_track(effect)
+        } else {
+            float_core::Track::from_parts(
+                TrackId::from_uuid(uuid::Uuid::new_v4()),
+                float_core::TrackKind::Audio,
+                "Audio-only effect",
+                Vec::new(),
+                vec![effect],
+                Vec::new(),
+                float_core::TrackMixState::default(),
+            )
+        };
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
         let project = Project::new(
             empty_project().meta().clone(),
-            vec![track],
-            float_core::MixerState::default(),
+            vec![
+                track,
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
             Vec::new(),
         )
         .unwrap();
         let local = float_plugin_sandbox::SandboxGainChain::local_fallback(0);
         let inputs = local.input_bus_descriptors().to_vec();
         let outputs = local.output_bus_descriptors().to_vec();
-        let chain =
-            Arc::new(local.with_reported_layout_for_test(inputs, outputs, true, true, Vec::new()));
+        let chain = Arc::new(local.with_reported_layout_for_test(
+            inputs,
+            outputs,
+            accepts_midi,
+            accepts_midi,
+            Vec::new(),
+        ));
         let mut pool = crate::graph::BuiltinProcessorPool::default();
         pool.insert_sandbox_for_test(
             &project.tracks()[0].chain()[0],
             project.meta().sample_rate(),
             Arc::clone(&chain),
         );
-        let graph = GraphCompiler::new()
+        let music = compiler.is_music_making_profile();
+        let graph = compiler
             .with_max_block_frames(128)
             .with_offline_rendering()
             .compile_reusing(&project, &PlaybackMedia::new(), 1, &pool)
             .unwrap();
+        assert_eq!(graph.is_music_parallel_profile(), music);
         assert!(Arc::ptr_eq(
             &graph.native_plugin_editor(instance).unwrap().chain,
             &chain
         ));
-        (graph, chain)
+        (project, graph, chain)
     }
 
     #[test]
     fn offline_bypassed_instrument_skips_reset_midi_on_repeated_renders() {
-        let (graph, chain) = local_offline_instrument(false);
+        let (_, graph, chain) = local_offline_processor(GraphCompiler::new(), false, true);
         assert!(graph.offline_processors(None).is_empty());
         for _ in 0..10 {
             let before = chain.queued_midi_events_for_test();
@@ -10731,11 +10763,105 @@ mod offline_graph_cache_tests {
         assert_eq!(chain.input_submission_sequence_for_test(), 0);
     }
 
+    fn cancel_offline_preparation_before_first_block(graph: &CompiledGraph) {
+        // Deterministically cancel between reset and the first warmup block,
+        // the two production phases of reset_and_prepare_offline_processors.
+        assert!(matches!(
+            prepare_offline_processors(
+                graph,
+                &mut Vec::new(),
+                4_000,
+                Duration::from_millis(64),
+                &AtomicBool::new(true),
+                None,
+            ),
+            Err(EngineServiceError::ExportCancelled)
+        ));
+    }
+
+    #[test]
+    fn offline_export_recovers_after_ten_aborted_preparations_in_music() {
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_max_block_frames(128);
+        let (project, graph, chain) = local_offline_processor(compiler.clone(), true, true);
+        let mut failures = Vec::new();
+        for attempt in 1..=10 {
+            if graph.reset_for_offline_render(None).is_ok() {
+                cancel_offline_preparation_before_first_block(&graph);
+            } else {
+                failures.push(attempt);
+            }
+            assert_eq!(chain.input_submission_sequence_for_test(), 0);
+        }
+        let media = PlaybackMedia::new();
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: playback_media_signature(&media),
+            max_block_frames: compiler.max_block_frames(),
+            graph,
+            prepared: Vec::new(),
+        }));
+        let result = render_project_snapshot_with_preroll(
+            &cache,
+            &compiler,
+            &project,
+            &media,
+            1,
+            (0, 0, 256),
+            OfflineGraphRenderContext {
+                export: true,
+                cancelled: &AtomicBool::new(false),
+                master_sum_target: None,
+            },
+        );
+        assert!(
+            failures.is_empty(),
+            "failed reset attempts: {failures:?}; next export render error: {:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(result.unwrap().samples.len(), 512);
+        assert!(
+            chain.input_submission_sequence_for_test() > 0,
+            "export must use the retained processor"
+        );
+    }
+
+    #[test]
+    fn offline_audio_only_processor_skips_final_warmup_blocks_in_music() {
+        let (_, graph, chain) = local_offline_processor(
+            GraphCompiler::new().with_semantic_music_making_profile(),
+            true,
+            false,
+        );
+        // Already settled: no ordinary warmup blocks. The child is selected
+        // for preparation, but must receive neither CC120 nor its silent drain.
+        let instances = reset_and_prepare_offline_processors(
+            &graph,
+            &mut Vec::new(),
+            4_000,
+            Duration::ZERO,
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(chain.input_submission_sequence_for_test(), 0);
+        assert!(chain.queued_midi_events_for_test().is_empty());
+    }
+
     #[test]
     fn offline_warmup_releases_first_and_cuts_once_before_silent_drain() {
         use float_plugin_sandbox::SandboxMidiEvent;
 
-        let (graph, chain) = local_offline_instrument(true);
+        let (_, graph, chain) = local_offline_processor(
+            GraphCompiler::new().with_semantic_music_making_profile(),
+            true,
+            true,
+        );
+        graph.reset_for_offline_render(None).unwrap();
+        cancel_offline_preparation_before_first_block(&graph);
+        assert_eq!(chain.input_submission_sequence_for_test(), 0);
         // Use a simulated 4 kHz clock (32 ms per block) to keep the pass
         // in the input ring without assuming an exact number of warmup blocks.
         reset_and_prepare_offline_processors(
