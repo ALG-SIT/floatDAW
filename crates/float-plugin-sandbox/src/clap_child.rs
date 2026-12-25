@@ -238,7 +238,7 @@ impl SandboxGainChain {
         chain.clap_pending = (0..MAX_BLOCK_PARAM_EVENTS)
             .map(|_| (AtomicU64::new(u64::MAX), AtomicU64::new(0)))
             .collect();
-        chain.offline_cancelled = cancelled;
+        chain.set_offline_cancellation(cancelled);
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 }

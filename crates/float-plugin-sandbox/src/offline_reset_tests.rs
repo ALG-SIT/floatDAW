@@ -14,47 +14,6 @@ fn audio_only_effect_offline_reset_does_not_stage_midi() {
 }
 
 #[test]
-fn retry_keeps_non_preparation_midi_and_parameter_events() {
-    let mut chain = SandboxGainChain::local_fallback(0);
-    chain.accepts_midi = true;
-    let release = SandboxMidiEvent {
-        sample_offset: 9,
-        data: [0x80, 60, 0],
-    };
-    let pedal = SandboxMidiEvent {
-        sample_offset: 5,
-        data: [0xb0, 64, 0],
-    };
-    assert!(chain.push_midi_event(release));
-    chain.reset_for_offline_render().unwrap();
-    let preparation = chain.queued_midi_events_for_test()[1..].to_vec();
-    assert_eq!(preparation.len(), 32);
-    chain.queue_offline_all_sound_off().unwrap();
-    // Same MIDI bytes as a preparation event, but from the regular MIDI API.
-    assert!(chain.push_midi_event(pedal));
-    let parameter = SandboxParameterEvent {
-        sample_offset: 7,
-        parameter_id: 0,
-        value: 0.5,
-    };
-    assert!(chain.push_parameter_event(parameter));
-
-    chain.reset_for_offline_render().unwrap();
-    let expected = [release, pedal]
-        .into_iter()
-        .chain(preparation)
-        .collect::<Vec<_>>();
-    assert_eq!(chain.queued_midi_events_for_test(), expected);
-    let input = SandboxBusBuffer::new(0, 2, 128);
-    let output = SandboxBusBuffer::new(0, 2, 128);
-    chain
-        .process_bus_buffers_offline_block_checked(128, &[input], &[output])
-        .unwrap();
-    assert_eq!(chain.published_midi_events_for_test().1, expected);
-    assert_eq!(chain.published_parameter_events_for_test(), vec![parameter]);
-}
-
-#[test]
 fn offline_midi_cleanup_does_not_change_a_published_slot() {
     let mut chain = SandboxGainChain::local_fallback(0);
     chain.accepts_midi = true;
@@ -71,20 +30,143 @@ fn offline_midi_cleanup_does_not_change_a_published_slot() {
 }
 
 #[test]
-fn offline_reset_still_fails_when_regular_midi_leaves_too_little_space() {
+fn offline_reset_reports_when_its_release_packet_cannot_be_staged() {
+    let mut chain = SandboxGainChain::local_fallback(0);
+    chain.accepts_midi = true;
+    chain
+        .transport
+        .input_owner_store(1, protocol_v2::SlotOwner::Reading);
+    assert!(matches!(
+        chain.reset_for_offline_render(),
+        Err(SandboxError::Unhealthy)
+    ));
+    chain
+        .transport
+        .input_owner_store(1, protocol_v2::SlotOwner::Empty);
+    chain.reset_for_offline_render().unwrap();
+    assert_eq!(chain.queued_midi_events_for_test().len(), 32);
+}
+
+#[test]
+fn offline_cut_still_fails_when_midi_leaves_too_little_space() {
     let mut chain = SandboxGainChain::local_fallback(0);
     chain.accepts_midi = true;
     let event = SandboxMidiEvent {
         sample_offset: 0,
         data: [0x80, 60, 0],
     };
-    for _ in 0..(MAX_BLOCK_PARAM_EVENTS - 31) {
+    for _ in 0..(MAX_BLOCK_PARAM_EVENTS - 15) {
         assert!(chain.push_midi_event(event));
     }
     assert!(matches!(
-        chain.reset_for_offline_render(),
+        chain.queue_offline_all_sound_off(),
         Err(SandboxError::Unhealthy)
     ));
+}
+
+fn first_offline_packet_after_abort(
+    cancel: Option<bool>,
+    block_fallback_publication: bool,
+) -> (Vec<SandboxMidiEvent>, Vec<SandboxParameterEvent>) {
+    let mut chain = SandboxGainChain::local_fallback(0);
+    chain.accepts_midi = true;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    chain.set_offline_cancellation(Some(Arc::clone(&cancelled)));
+    let input = [SandboxBusBuffer::new(0, 2, 128)];
+    let output = [SandboxBusBuffer::new(0, 2, 128)];
+    let submit = || chain.process_bus_buffers_offline_block_checked(128, &input, &output);
+    let _ = submit().unwrap();
+    let previous = chain.input_submission_sequence_for_test();
+    let block = previous as usize % SANDBOX_RING_BLOCKS;
+    let parameter = SandboxParameterEvent {
+        sample_offset: 7,
+        parameter_id: 0,
+        value: 0.5,
+    };
+    assert!(chain.push_parameter_event(parameter));
+    if let Some(cancel) = cancel {
+        // Model a still-owned ring slot after the unpublished input. On older
+        // builds it prevents even the fallback publication, isolating the
+        // stale-queue path from a fallback that publishes the aborted note.
+        let following = (previous + 2) as usize % SANDBOX_RING_BLOCKS;
+        if block_fallback_publication {
+            chain
+                .transport
+                .input_generation(following)
+                .store(previous + 2, Ordering::Release);
+            chain
+                .transport
+                .input_owner_store(following, protocol_v2::SlotOwner::Reading);
+        }
+        assert!(chain.push_midi_event(SandboxMidiEvent {
+            sample_offset: 40,
+            data: [0x90, 60, 100]
+        }));
+        if cancel {
+            // No receipt yet. The render's cancellation interrupts the wait.
+            chain
+                .transport
+                .output_sequence()
+                .store(previous - 1, Ordering::Release);
+            cancelled.store(true, Ordering::Release);
+        } else {
+            // The output cursor advanced, but the required receipt is invalid.
+            chain
+                .transport
+                .output_owner_store(block, protocol_v2::SlotOwner::Empty);
+        }
+        assert!(submit().is_err());
+        assert_eq!(chain.input_submission_sequence_for_test(), previous);
+        assert_eq!(chain.queued_midi_events_for_test().len(), 1);
+        if block_fallback_publication {
+            chain
+                .transport
+                .input_generation(following)
+                .store(0, Ordering::Release);
+            chain
+                .transport
+                .input_owner_store(following, protocol_v2::SlotOwner::Empty);
+        }
+        chain
+            .transport
+            .output_owner_store(block, protocol_v2::SlotOwner::Ready);
+        chain
+            .transport
+            .output_sequence()
+            .store(previous, Ordering::Release);
+        cancelled.store(false, Ordering::Release);
+    }
+    chain.reset_for_offline_render().unwrap();
+    submit().unwrap();
+    let params = chain.published_parameter_events_for_test();
+    assert_eq!(params, [parameter]);
+    (chain.published_midi_events_for_test().1, params)
+}
+
+#[test]
+fn offline_retry_packet_after_failed_receipt_matches_uninterrupted() {
+    assert_eq!(
+        first_offline_packet_after_abort(Some(false), true),
+        first_offline_packet_after_abort(None, false)
+    );
+}
+
+#[test]
+fn offline_retry_packet_after_cancelled_receipt_matches_uninterrupted() {
+    assert_eq!(
+        first_offline_packet_after_abort(Some(true), true),
+        first_offline_packet_after_abort(None, false)
+    );
+}
+
+#[test]
+fn failed_offline_receipt_wait_does_not_publish_the_aborted_block() {
+    for cancel in [false, true] {
+        assert_eq!(
+            first_offline_packet_after_abort(Some(cancel), false),
+            first_offline_packet_after_abort(None, false)
+        );
+    }
 }
 
 #[test]

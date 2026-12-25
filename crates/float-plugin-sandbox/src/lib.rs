@@ -242,9 +242,6 @@ const PARAM_EVENTS_DATA_BASE: usize =
 const NOTE_EVENTS_COUNT_BASE: usize =
     PARAM_EVENTS_DATA_BASE + SANDBOX_RING_BLOCKS * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE;
 const NOTE_EVENT_SIZE: usize = 12;
-// Host staging only. The low 16 bits hold the MIDI status and data byte;
-// packet encoding extracts those bytes without publishing this provenance bit.
-const OFFLINE_PREPARATION_MIDI: u32 = 1 << 16;
 
 /// Generated MIDI routing capability of the isolated plugin host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -736,6 +733,9 @@ pub enum SandboxError {
     /// The child exited or did not report readiness.
     #[error("sandbox process is not healthy")]
     Unhealthy,
+    /// The owning offline pass cancelled a control operation.
+    #[error("offline sandbox operation cancelled")]
+    OfflineCancelled,
     /// Capture cannot prove application of parameter controls retired from this session.
     #[error("sandbox capture incomplete: parameter controls retired at input {sequence}")]
     RetiredParameterControls {
@@ -1931,7 +1931,8 @@ pub struct SandboxGainChain {
     cross_process: bool,
     reset_requires_control_thread: bool,
     // Only private offline tenants get a stop flag. The RT paths never read it.
-    offline_cancelled: Option<Arc<AtomicBool>>,
+    offline_cancelled: Mutex<Option<Arc<AtomicBool>>>,
+    retired_after_offline_cancel: AtomicBool,
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: Arc<AtomicU64>,
     submission_gate: Arc<AtomicUsize>,
@@ -1989,6 +1990,8 @@ pub struct SandboxGainChain {
     control_tx: Mutex<Option<std::sync::mpsc::SyncSender<(String, Duration)>>>,
     control_rx: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
     control_request_lock: Mutex<()>,
+    #[cfg(feature = "test-control-reset")]
+    cancel_when_reset_submitted_for_test: AtomicBool,
     edit_state_tx: Option<std::sync::mpsc::SyncSender<EditStateSaveRequest>>,
     edit_state_in_flight: Arc<AtomicBool>,
 }
@@ -2022,24 +2025,43 @@ fn stop_requested(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfflineReplyError {
+    Cancelled,
+    Timeout,
+    Disconnected,
+}
+
+impl From<std::sync::mpsc::RecvTimeoutError> for OfflineReplyError {
+    fn from(error: std::sync::mpsc::RecvTimeoutError) -> Self {
+        match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => Self::Timeout,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => Self::Disconnected,
+        }
+    }
+}
+
 fn recv_offline_reply<T>(
     receiver: &std::sync::mpsc::Receiver<T>,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
-) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+) -> Result<T, OfflineReplyError> {
     use std::sync::mpsc::RecvTimeoutError;
     let Some(flag) = cancelled else {
-        return receiver.recv_timeout(timeout);
+        return receiver.recv_timeout(timeout).map_err(Into::into);
     };
     let start = Instant::now();
     loop {
         let remaining = timeout.saturating_sub(start.elapsed());
-        if flag.load(Ordering::Acquire) || remaining.is_zero() {
-            return Err(RecvTimeoutError::Timeout);
+        if flag.load(Ordering::Acquire) {
+            return Err(OfflineReplyError::Cancelled);
+        }
+        if remaining.is_zero() {
+            return Err(OfflineReplyError::Timeout);
         }
         match receiver.recv_timeout(remaining.min(Duration::from_millis(20))) {
             Err(RecvTimeoutError::Timeout) => continue,
-            reply => return reply,
+            reply => return reply.map_err(Into::into),
         }
     }
 }
@@ -2192,6 +2214,7 @@ fn sandbox_error_diagnostic_category(
         SandboxError::Io(_) => "io_error",
         SandboxError::Unhealthy if command_elapsed >= SANDBOX_STATE_TIMEOUT => "timeout",
         SandboxError::Unhealthy => "unavailable",
+        SandboxError::OfflineCancelled => "cancelled",
         SandboxError::WorkerPanicked => "worker_panicked",
         SandboxError::RetiredParameterControls { .. } => "capture_incomplete",
         SandboxError::SharedMemory(_) | SandboxError::UnknownParameter(_) => "sandbox_error",
@@ -2789,11 +2812,21 @@ impl SandboxGainChain {
             .and_then(|gate| gate.lock().ok().and_then(|path| path.clone()))
     }
 
-    /// Returns the exact spawned helper PID for the parent-death regression.
-    #[cfg(feature = "test-activation-publisher")]
+    /// Returns the exact spawned helper PID for tests that own the child.
+    #[cfg(any(feature = "test-activation-publisher", feature = "test-control-reset"))]
     #[doc(hidden)]
     pub fn child_pid_for_test(&self) -> u32 {
         self.child.lock().unwrap().as_ref().unwrap().id()
+    }
+
+    /// Terminates and reaps the test's child without recording offline cancellation.
+    #[cfg(feature = "test-control-reset")]
+    #[doc(hidden)]
+    pub fn terminate_child_for_test(&self) {
+        let mut child = self.child.lock().unwrap();
+        let child = child.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     /// Starts the deterministic quiescence-test child with its separate gate mapping.
@@ -3255,6 +3288,28 @@ impl SandboxGainChain {
         self.subspan_qualification = SubspanQualification::default();
     }
 
+    /// Cancel the current offline pass after enqueueing its next reset request.
+    #[cfg(feature = "test-control-reset")]
+    pub fn cancel_when_reset_submitted_for_test(&self) {
+        self.cancel_when_reset_submitted_for_test
+            .store(true, Ordering::Release);
+    }
+
+    /// Give a local test fixture a reset broker that receives but never replies.
+    #[cfg(feature = "test-control-reset")]
+    pub fn with_unresponsive_reset_for_test(mut self) -> Self {
+        let (requests, commands) = std::sync::mpsc::sync_channel(1);
+        let (replies, responses) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for _ in commands {}
+            drop(replies);
+        });
+        self.cross_process = true;
+        self.control_tx = Mutex::new(Some(requests));
+        self.control_rx = Mutex::new(Some(responses));
+        self
+    }
+
     /// Hold a local fixture before the broker admits recovery submissions.
     #[cfg(feature = "test-control-reset")]
     pub fn block_recovery_for_test(&self) {
@@ -3643,7 +3698,7 @@ impl SandboxGainChain {
             true,
         );
         chain.latency_samples = chain.dynamic_latency_samples();
-        chain.offline_cancelled = cancelled;
+        chain.set_offline_cancellation(cancelled);
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 
@@ -3733,7 +3788,7 @@ impl SandboxGainChain {
             false,
         );
         chain.latency_samples = chain.dynamic_latency_samples();
-        chain.offline_cancelled = cancelled;
+        chain.set_offline_cancellation(cancelled);
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 
@@ -3931,7 +3986,8 @@ impl SandboxGainChain {
 
             cross_process,
             reset_requires_control_thread,
-            offline_cancelled: None,
+            offline_cancelled: Mutex::new(None),
+            retired_after_offline_cancel: AtomicBool::new(false),
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence,
             submission_gate,
@@ -3983,6 +4039,8 @@ impl SandboxGainChain {
             control_tx: Mutex::new(control_tx),
             control_rx: Mutex::new(control_rx),
             control_request_lock: Mutex::new(()),
+            #[cfg(feature = "test-control-reset")]
+            cancel_when_reset_submitted_for_test: AtomicBool::new(false),
             edit_state_tx,
             edit_state_in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -4154,6 +4212,28 @@ impl SandboxGainChain {
         })
     }
 
+    /// Binds the current serialized offline pass's cancellation token, or clears
+    /// the association for an uncancellable pass. Never call from an RT callback.
+    pub fn set_offline_cancellation(&self, cancelled: Option<Arc<AtomicBool>>) {
+        *self
+            .offline_cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancelled;
+    }
+
+    /// Whether the host ended this tenant to cancel an in-flight offline control request.
+    /// Unlike a crash or timeout, this tenant can be replaced on the next offline pass.
+    pub fn retired_after_offline_cancel(&self) -> bool {
+        self.retired_after_offline_cancel.load(Ordering::Acquire)
+    }
+
+    fn offline_cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.offline_cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     // Only the caller observes the pause bit. The broker must not independently
     // expire the same request while the child is restarting. Killing on caller
     // timeout closes stdout, so no later request can consume a stale response.
@@ -4161,12 +4241,16 @@ impl SandboxGainChain {
         &self,
         rx: &std::sync::mpsc::Receiver<String>,
         deadline: Instant,
-    ) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
-        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<String, OfflineReplyError> {
+        use OfflineReplyError::{Cancelled, Timeout};
         let mut normal = Some(Instant::now() + SANDBOX_CONTROL_TIMEOUT);
         loop {
             let now = Instant::now();
-            if now >= deadline || stop_requested(self.offline_cancelled.as_deref()) {
+            if stop_requested(cancelled) {
+                return Err(Cancelled);
+            }
+            if now >= deadline {
                 return Err(Timeout);
             }
             if self
@@ -4185,7 +4269,7 @@ impl SandboxGainChain {
                 return rx.try_recv().map_err(|_| Timeout);
             }
             let wait = (until - now).min(Duration::from_millis(10));
-            match recv_offline_reply(rx, wait, self.offline_cancelled.as_deref()) {
+            match recv_offline_reply(rx, wait, cancelled) {
                 Err(Timeout) => continue,
                 reply => return reply,
             }
@@ -4209,8 +4293,9 @@ impl SandboxGainChain {
         timeout: Duration,
         pause_for_restart: bool,
     ) -> Result<String, SandboxError> {
-        if stop_requested(self.offline_cancelled.as_deref()) {
-            return Err(SandboxError::Unhealthy);
+        let cancelled = self.offline_cancellation();
+        if stop_requested(cancelled.as_deref()) {
+            return Err(SandboxError::OfflineCancelled);
         }
         let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
             self.control_request_lock
@@ -4247,28 +4332,68 @@ impl SandboxGainChain {
         } else {
             timeout
         };
+        // Cancellation before posting leaves the tenant and its broker reusable.
+        if stop_requested(cancelled.as_deref()) {
+            return Err(SandboxError::OfflineCancelled);
+        }
         tx.try_send((cmd.to_owned(), broker_timeout))
             .map_err(|_| SandboxError::Unhealthy)?;
+        #[cfg(feature = "test-control-reset")]
+        if cmd == "reset\n"
+            && self
+                .cancel_when_reset_submitted_for_test
+                .swap(false, Ordering::AcqRel)
+        {
+            cancelled.as_deref().unwrap().store(true, Ordering::Release);
+        }
         let rx = self
             .control_rx
             .lock()
             .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?;
         let rx = rx.as_ref().ok_or(SandboxError::Unhealthy)?;
         let response = match clap_deadline {
-            Some(deadline) => self.recv_clap_control(rx, deadline),
-            None => recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()),
+            Some(deadline) => self.recv_clap_control(rx, deadline, cancelled.as_deref()),
+            None => recv_offline_reply(rx, timeout, cancelled.as_deref()),
         }
-        .map_err(|_| {
-            self.transport
-                .health()
-                .store(HEALTH_CRASHED, Ordering::Release);
-            if let Ok(mut child) = self.child.lock()
-                && let Some(child) = child.as_mut()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
+        .map_err(|error| {
+            let cancelled = error == OfflineReplyError::Cancelled;
+            let mut retired = false;
+            if let Ok(mut child) = self.child.lock() {
+                if let Some(child) = child.as_mut() {
+                    // An independent crash already observed here is still a crash,
+                    // even if the user's cancellation raced the broker's EOF.
+                    let running = cancelled && matches!(child.try_wait(), Ok(None));
+                    let killed = child.kill().is_ok();
+                    let status = child.wait();
+                    // On Unix kill can succeed against a zombie. Keep an exit
+                    // of a different cause between try_wait and kill visible.
+                    #[cfg(unix)]
+                    let killed = killed
+                        && status.as_ref().is_ok_and(|status| {
+                            use std::os::unix::process::ExitStatusExt;
+                            status.signal() == Some(libc::SIGKILL)
+                        });
+                    retired = running && killed && status.is_ok();
+                } else if cfg!(feature = "test-control-reset") {
+                    // The childless reset broker models an outstanding control request.
+                    retired = cancelled;
+                }
             }
-            SandboxError::Unhealthy
+            self.retired_after_offline_cancel
+                .store(retired, Ordering::Release);
+            self.transport.health().store(
+                if retired {
+                    HEALTH_INTENTIONALLY_CLOSED
+                } else {
+                    HEALTH_CRASHED
+                },
+                Ordering::Release,
+            );
+            if cancelled {
+                SandboxError::OfflineCancelled
+            } else {
+                SandboxError::Unhealthy
+            }
         })?;
         Ok(response)
     }
@@ -4341,7 +4466,11 @@ impl SandboxGainChain {
         };
         let base = self.input_sequence.load(Ordering::Acquire);
         if self.cross_process && !self.wait_for_output_offline(base) {
-            return Err(SandboxError::Unhealthy);
+            return Err(if stop_requested(self.offline_cancellation().as_deref()) {
+                SandboxError::OfflineCancelled
+            } else {
+                SandboxError::Unhealthy
+            });
         }
         if !self.cross_process {
             self.transport
@@ -4394,13 +4523,10 @@ impl SandboxGainChain {
         }
         for channel in 0..16_u8 {
             for &controller in controllers {
-                if !self.stage_midi_event(
-                    SandboxMidiEvent {
-                        sample_offset: 0,
-                        data: [0xB0 | channel, controller, 0],
-                    },
-                    OFFLINE_PREPARATION_MIDI,
-                ) {
+                if !self.push_midi_event(SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xB0 | channel, controller, 0],
+                }) {
                     return Err(SandboxError::Unhealthy);
                 }
             }
@@ -6229,10 +6355,6 @@ impl SandboxGainChain {
 
     /// Queues one sample-accurate raw MIDI event without allocation or locks.
     pub fn push_midi_event(&self, event: SandboxMidiEvent) -> bool {
-        self.stage_midi_event(event, 0)
-    }
-
-    fn stage_midi_event(&self, event: SandboxMidiEvent, staging_flags: u32) -> bool {
         self.midi_input_revision.fetch_add(1, Ordering::AcqRel);
         if self.recovery_phase.load(Ordering::Acquire) != RECOVERY_RUNNING {
             return false;
@@ -6278,7 +6400,7 @@ impl SandboxGainChain {
         self.transport
             .note_event_key(block, index)
             .store(u32::from(event.data[1]), Ordering::Release);
-        let flags = u32::from(event.data[2]) | (u32::from(event.data[0]) << 8) | staging_flags;
+        let flags = u32::from(event.data[2]) | (u32::from(event.data[0]) << 8);
         self.transport
             .note_event_flags(block, index)
             .store(flags, Ordering::Release);
@@ -7000,7 +7122,8 @@ impl SandboxGainChain {
             return Err(SandboxOfflineBlockError { output_frames });
         }
         if sequence > 1 && !self.wait_for_output_offline(sequence.saturating_sub(1)) {
-            self.record_invalid_bus_block(frames);
+            // Do not publish an invalid offline input: its staged events still
+            // describe the abandoned block, not a silent recovery packet.
             self.last_block_frames
                 .store(frames.min(self.block_frames), Ordering::Release);
             self.last_block_valid.store(false, Ordering::Release);
@@ -7625,9 +7748,13 @@ impl SandboxGainChain {
         if expected == 0 {
             return true;
         }
+        if self.transport.output_sequence().load(Ordering::Acquire) >= expected {
+            return self.transport.has_output_block(expected);
+        }
+        let cancelled = self.offline_cancellation();
         let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
         while self.transport.output_sequence().load(Ordering::Acquire) < expected {
-            if stop_requested(self.offline_cancelled.as_deref())
+            if stop_requested(cancelled.as_deref())
                 || self.health() != PluginHealth::Available
                 || Instant::now() >= deadline
             {
@@ -13860,29 +13987,9 @@ impl SandboxTransport {
         if self.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32 {
             return;
         }
-        let count = self.note_event_count(block);
-        let len = count
-            .load(Ordering::Acquire)
-            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
-        let mut retained = 0;
-        for index in 0..len {
-            let flags = self.note_event_flags(block, index).load(Ordering::Acquire);
-            if flags & OFFLINE_PREPARATION_MIDI != 0 {
-                continue;
-            }
-            if retained != index {
-                let offset = self.note_event_offset(block, index).load(Ordering::Acquire);
-                let key = self.note_event_key(block, index).load(Ordering::Acquire);
-                self.note_event_offset(block, retained)
-                    .store(offset, Ordering::Release);
-                self.note_event_key(block, retained)
-                    .store(key, Ordering::Release);
-                self.note_event_flags(block, retained)
-                    .store(flags, Ordering::Release);
-            }
-            retained += 1;
-        }
-        count.store(retained as u32, Ordering::Release);
+        // Notes and controllers are rebuilt from the new timeline. Parameter
+        // events may be pending committed values, so leave their queue alone.
+        self.note_event_count(block).store(0, Ordering::Release);
     }
 
     fn reserve_event_staging_slot(&self, sequence: u64) -> bool {

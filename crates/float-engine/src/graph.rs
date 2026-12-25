@@ -609,9 +609,10 @@ fn preload_foreign_processors(
             if compiler.offline_stop_requested() {
                 return known_failures;
             }
-            if compiler
-                .disabled_backends
-                .contains(effect.plugin_id().backend)
+            if pool.offline_start_failures.contains_key(&effect.id())
+                || compiler
+                    .disabled_backends
+                    .contains(effect.plugin_id().backend)
                 || compiler.disabled_plugins.contains(&format!(
                     "{}:{}",
                     match effect.plugin_id().backend {
@@ -628,6 +629,7 @@ fn preload_foreign_processors(
                         project.meta().sample_rate(),
                         block_frames,
                         clap_binaries.get(&effect.id()),
+                        compiler.offline_rendering,
                     )
                     .is_some()
             {
@@ -1462,6 +1464,14 @@ pub struct GraphCompileWarning {
     pub code: &'static str,
     /// Affected effect instance.
     pub instance_id: InstanceId,
+}
+
+fn au_offline_mode_warning(
+    instance_id: InstanceId,
+    chain: &SandboxGainChain,
+) -> Option<GraphCompileWarning> {
+    offline_mode_warning_code(chain.offline_rendering_enabled())
+        .map(|code| GraphCompileWarning { code, instance_id })
 }
 
 fn offline_mode_warning_code(enabled: Option<bool>) -> Option<&'static str> {
@@ -3104,6 +3114,10 @@ impl GraphCompiler {
             let mut hosted_processors = Vec::new();
             for effect in track.chain().iter() {
                 self.check_offline_cancellation()?;
+                if let Some(warning) = pool.offline_start_failures.get(&effect.id()) {
+                    warnings.push(warning.clone());
+                    continue;
+                }
                 if !effect.enabled()
                     && (clap_only
                         || is_retained_self_clap(effect.plugin_id())
@@ -3159,6 +3173,7 @@ impl GraphCompiler {
                     project.meta().sample_rate(),
                     block_frames,
                     clap_binaries.get(&effect.id()),
+                    self.offline_rendering,
                 ) {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         match effect.plugin_id().backend {
@@ -3172,6 +3187,14 @@ impl GraphCompiler {
                                 validate_external_clap_chain(&chain, track.kind())?
                             }
                             _ => {}
+                        }
+                    }
+                    if self.offline_rendering {
+                        // This pool belongs to the serialized offline renderer.
+                        // A reused child follows this pass, not the one that started it.
+                        chain.set_offline_cancellation(self.offline_cancelled.clone());
+                        if effect.plugin_id().backend == float_core::PluginBackendKind::Au {
+                            warnings.extend(au_offline_mode_warning(effect.id(), &chain));
                         }
                     }
                     processors.push(CompiledProcessor {
@@ -3598,14 +3621,8 @@ impl GraphCompiler {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         validate_music_au_chain(&chain, track.kind())?;
                     }
-                    if self.offline_rendering
-                        && let Some(code) =
-                            offline_mode_warning_code(chain.offline_rendering_enabled())
-                    {
-                        warnings.push(GraphCompileWarning {
-                            code,
-                            instance_id: effect.id(),
-                        });
+                    if self.offline_rendering {
+                        warnings.extend(au_offline_mode_warning(effect.id(), &chain));
                     }
                     let restore = au_restore
                         .unwrap_or_else(|| restore_au_state(&chain, effect.id(), state.as_deref()));
@@ -6464,6 +6481,7 @@ impl CompiledGraph {
             live_clap_history: Default::default(),
             propose_clap_updates: false,
             attempt_local_clap_starts: Default::default(),
+            offline_start_failures: HashMap::new(),
         }
     }
 
@@ -6542,7 +6560,16 @@ impl CompiledGraph {
             .map(|processor| processor.instance_id)
     }
 
-    pub(crate) fn add_offline_loading_warnings(&mut self, instances: &[InstanceId]) {
+    /// Finalizes the warnings exposed by a project render, after all rebuilds.
+    pub(crate) fn finish_offline_render_warnings(&mut self, instances: &[InstanceId]) {
+        // Keep mode diagnostics at compile time, but preserve the existing
+        // export/preview contract: AU mode fallback does not mark audio degraded.
+        self.warnings.retain(|warning| {
+            !matches!(
+                warning.code,
+                "plugin_offline_render_unsupported" | "plugin_offline_render_mode_unverified"
+            )
+        });
         self.warnings
             .extend(instances.iter().map(|instance_id| GraphCompileWarning {
                 code: "plugin_load_readiness_unverified",
@@ -12769,6 +12796,7 @@ pub struct BuiltinProcessorPool {
     live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
     attempt_local_clap_starts: std::collections::HashSet<InstanceId>,
+    offline_start_failures: HashMap<InstanceId, GraphCompileWarning>,
 }
 
 struct PooledHostedChain {
@@ -12833,6 +12861,33 @@ struct AutomatedBuiltinProgram {
 }
 
 impl BuiltinProcessorPool {
+    /// A latency replan is still the same offline pass; keep failed starts (and
+    /// their diagnostics) rather than asking a different child to try again.
+    /// A warning alone is not proof of a failed start: built-in stages can keep
+    /// running with their defaults when a stored parameter is rejected.
+    pub(crate) fn with_offline_start_failures(mut self, graph: &CompiledGraph) -> Self {
+        self.offline_start_failures
+            .extend(graph.warnings().iter().filter_map(|warning| {
+                if matches!(
+                    warning.code,
+                    "plugin_unavailable"
+                        | "plugin_instantiate_failed"
+                        | "plugin_state_load_failed"
+                        | "plugin_parameter_invalid"
+                ) && !graph
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.processors)
+                    .any(|processor| processor.instance_id == warning.instance_id)
+                {
+                    Some((warning.instance_id, warning.clone()))
+                } else {
+                    None
+                }
+            }));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_sandbox_for_test(
         &mut self,
@@ -12947,8 +13002,14 @@ impl BuiltinProcessorPool {
         sample_rate: u32,
         block_frames: usize,
         clap_binary: Option<&ClapBinary>,
+        offline_rendering: bool,
     ) -> Option<(Arc<SandboxGainChain>, Arc<TimelineMidiLedger>)> {
         let entry = self.foreign.get(&effect.id())?;
+        // An offline control reply was abandoned and its child reaped. Unlike a
+        // crashed processor, it should be instantiated normally on the next pass.
+        if offline_rendering && entry.processor.retired_after_offline_cancel() {
+            return None;
+        }
         let same_processor_identity = entry.clap_binary.as_ref() == clap_binary
             && entry.effect.plugin_id() == effect.plugin_id()
             && entry.effect.stable_slot_id() == effect.stable_slot_id()
@@ -13330,6 +13391,9 @@ impl CompiledProcessor {
             }
             CompiledProcessorKind::SandboxGain(processor) => {
                 processor.reset_for_offline_render().map_err(|error| {
+                    if matches!(error, float_plugin_sandbox::SandboxError::OfflineCancelled) {
+                        return GraphCompileError::OfflineCancelled;
+                    }
                     GraphCompileError::PluginStateCapture {
                         instance: self.instance_id,
                         message: format!("offline processor reset failed: {error}"),
