@@ -695,6 +695,43 @@ fn native_lane_editor_readback() {
     check(&s);
 }
 #[test]
+fn native_lane_duplicate_keeps_pending_editor_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, media, id) = offline_alignment_fixture(true);
+    let track = project.tracks()[0].id();
+    let mut s = EngineService::new_with_compiler(
+        CommandBus::new(project),
+        media,
+        16,
+        GraphCompiler::with_project_dir(dir.path()).with_max_block_frames(128),
+        false,
+    )
+    .unwrap();
+    apply(
+        &mut s,
+        vec![set(id, "1", 0.3), lane_command(id, "gain", Some(0.25))],
+    );
+    let mut rt = s.take_rt_processor().unwrap();
+    for _ in 0..20 {
+        rt.process(&mut [0.; 256]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    let chain = s.runtime.native_plugin_editor(id).unwrap().chain;
+    assert!(chain.acknowledge_editor_external_state_change(0));
+    apply(&mut s, vec![lane_command(id, "gain", None)]);
+    apply(
+        &mut s,
+        vec![Command::DuplicateTracks(float_core::DuplicateTracks {
+            tracks: vec![track],
+            seed: uuid::Uuid::from_u128(77),
+            include_clips: false,
+        })],
+    );
+    let token = chain.editor_capture_token_after_settlement().unwrap();
+    assert!(token.native_restore_pending());
+    assert!(token.requires_authoritative_commit());
+}
+#[test]
 fn native_lane_pending_capture() {
     for later in [false, true] {
         let (mut s, id) = fixture();

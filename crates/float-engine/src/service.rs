@@ -6019,7 +6019,9 @@ impl EngineService {
                     })
             {
                 boundary.chain.set_reflected_state(Some(hash));
-                if boundary.token.requires_authoritative_commit() {
+                if boundary.token.requires_authoritative_commit()
+                    && !boundary.token.native_restore_pending()
+                {
                     let _ = boundary
                         .chain
                         .acknowledge_authoritative_editor_state(boundary.token);
