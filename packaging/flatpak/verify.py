@@ -225,8 +225,9 @@ def acceptance(root):
     if saved["has_unsaved_changes"] or saved["plugin_state_capture_incomplete"]:
         raise RuntimeError("project and instrument state were not fully saved")
     stop(first)
-    if not project.is_file() or not project.stat().st_size:
-        raise RuntimeError("no persisted .floatproj file")
+    snapshot = project / "project.json"
+    if not snapshot.is_file() or not snapshot.stat().st_size:
+        raise RuntimeError("no persisted .floatproj/project.json")
 
     second = launch()
     restored = call("state")
@@ -264,7 +265,7 @@ def acceptance(root):
     stop(second)
     return {
         "passed": True,
-        "project": "single-file .floatproj",
+        "project": ".floatproj/project.json",
         "instrument": "builtin:float.synth",
         # Flatpak's PulseAudio permission can also expose direct ALSA/MIDI nodes.
         "dev_snd_visible": Path("/dev/snd").exists(),
