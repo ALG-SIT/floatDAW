@@ -5007,8 +5007,9 @@ impl EngineService {
                     && (params.is_empty() || params.iter().any(|p| p.id == k && !p.read_only))
             })
         };
-        if context.frozen_batch {
-            for c in &context.lane_writes {
+        let (writes, frozen) = context.lane_writes();
+        if frozen {
+            for c in writes {
                 if let SetEffectParam(x) = c
                     && !key(&x.param_id).is_some_and(|k| accepts(x.instance, k, x.value))
                 {
@@ -5026,7 +5027,7 @@ impl EngineService {
         }
         let pos = self.transport().position();
         let inherited = |id, k, lane: &float_core::AutomationLane| {
-            context.lane_writes.iter().find_map(|c| match c {
+            writes.iter().find_map(|c| match c {
                 SetEffectParam(x) if x.instance == id && key(&x.param_id) == Some(k) => {
                     native_lanes(self.project())
                         .any(|(dest, old, _)| dest == (id, k) && old == lane)
@@ -5099,10 +5100,11 @@ impl EngineService {
         }
         let count = batch.commands.len();
         let batch = self.freeze_lanes(batch, &context)?;
-        let mut context = context;
-        if !context.frozen_batch {
-            context.lane_writes = batch.commands[count..].to_vec();
-        }
+        let context = if context.lane_writes().1 {
+            context
+        } else {
+            context.frozen(batch.commands[count..].to_vec())
+        };
         // The self-CLAP profile already refuses foreign processors with its own error.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;

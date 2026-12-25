@@ -1693,6 +1693,7 @@ impl ToolApi {
             }
             PreviewAudioTarget::Proposed => {
                 let draft = self.drafts.get(draft_id)?;
+                let writes = draft.lane_writes();
                 let (_proposed_draft, proposed) = self
                     .service
                     .render_draft(
@@ -1704,7 +1705,7 @@ impl ToolApi {
                             now_timestamp(),
                             self.policy.clone(),
                         )
-                        .frozen(),
+                        .frozen(writes),
                         range.start_sample,
                         range.end_sample,
                     )
@@ -2116,7 +2117,7 @@ impl ToolApi {
                         now_timestamp(),
                         self.policy.clone(),
                     )
-                    .frozen(),
+                    .frozen(draft.lane_writes()),
                     range.start_sample,
                     range.end_sample,
                 )
@@ -2186,7 +2187,7 @@ impl ToolApi {
                             Timestamp::new(timestamp_ms),
                             self.policy.clone(),
                         )
-                        .frozen(),
+                        .frozen(draft.lane_writes()),
                         range.start_sample,
                         range.end_sample,
                     );
@@ -2578,7 +2579,7 @@ impl ToolApi {
         let context =
             float_core::ApplyContext::propose(self.actor(), now_timestamp(), self.policy.clone())
                 .with_source(self.action_source)
-                .with_lane_writes(inherited);
+                .inherit_lane_writes(inherited);
         let draft = match expected_revision {
             Some(expected_revision) => self.service.propose_batch_at_revision(
                 batch.clone(),
@@ -3009,7 +3010,7 @@ impl ToolApi {
                     now_timestamp(),
                     self.policy.clone(),
                 )
-                .with_lane_writes(parent_draft.lane_writes()),
+                .inherit_lane_writes(parent_draft.lane_writes()),
             )
             .map_err(map_service_thread_error)?;
 
@@ -3271,8 +3272,7 @@ impl ToolApi {
                         .with_history_budget(DEFAULT_MAX_HISTORY_SIZE)
                 },
             )
-            .with_lane_writes(draft.lane_writes())
-            .frozen()
+            .frozen(draft.lane_writes())
             .with_source(draft.action_source)
             .with_lineage_summary(Some(lineage))
             .with_undo_group(self.undo_group.clone())
@@ -3385,8 +3385,7 @@ impl ToolApi {
                 CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE)
                     .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             )
-            .with_lane_writes(draft.lane_writes())
-            .frozen()
+            .frozen(draft.lane_writes())
             .with_source(draft.action_source)
             .with_undo_group(self.undo_group.clone())
             .with_confirmation(confirmed)

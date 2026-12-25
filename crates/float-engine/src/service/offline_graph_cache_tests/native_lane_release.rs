@@ -468,9 +468,7 @@ fn native_lane_capture_crosses_generated_alias_only() {
             let batch = s
                 .freeze_lanes(Batch::new("approve", commands), &lane_context())
                 .unwrap();
-            let ctx = lane_context()
-                .with_lane_writes(batch.commands[1..].to_vec())
-                .frozen();
+            let ctx = lane_context().frozen(batch.commands[1..].to_vec());
             s.apply_batch(batch, ctx).unwrap();
         } else {
             apply(&mut s, commands);
@@ -526,7 +524,7 @@ fn native_lane_frozen_preview_and_invalid_commit() {
     apply(&mut s, vec![lane_command(id, "gain", Some(0.4))]);
     let batch = Batch::new("clear", vec![lane_command(id, "gain", None)]);
     assert_eq!(
-        s.freeze_lanes(batch.clone(), &lane_context().frozen())
+        s.freeze_lanes(batch.clone(), &lane_context().frozen(vec![]))
             .unwrap()
             .commands
             .len(),
@@ -535,7 +533,7 @@ fn native_lane_frozen_preview_and_invalid_commit() {
     let mut bad = batch;
     let write = set(id, "gain", 7.);
     bad.commands.push(write.clone());
-    let ctx = lane_context().with_lane_writes(vec![write]).frozen();
+    let ctx = lane_context().frozen(vec![write]);
     assert!(matches!(
         s.apply_batch(bad, ctx),
         Err(EngineServiceError::GraphPublicationConflict)
@@ -594,7 +592,7 @@ fn native_lane_missing_child_clears_without_writing() {
     // The same clear, reviewed while the processor was present, must fail atomically.
     let write = set(id, "gain", 0.25);
     let shown = Batch::new("shown", vec![lane_command(id, "gain", None), write.clone()]);
-    let ctx = lane_context().with_lane_writes(vec![write]).frozen();
+    let ctx = lane_context().frozen(vec![write]);
     assert!(matches!(
         s.apply_batch(shown, ctx),
         Err(EngineServiceError::GraphPublicationConflict)

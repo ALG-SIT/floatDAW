@@ -165,10 +165,9 @@ pub struct ApplyContext {
     confirmation_target_only: bool,
     /// Refinement lineage summary associated with adoption.
     pub lineage_summary: Option<crate::LineageSummary>,
-    /// Derived lane writes, separate from authored sound edits.
-    pub lane_writes: Vec<Command>,
-    /// The caller supplied the exact batch shown for adoption or audition.
-    pub frozen_batch: bool,
+    // Only frozen batches have an exact history suffix; inherited writes are hints.
+    lane_writes: Vec<Command>,
+    frozen_batch: bool,
     source: ActionSource,
     action_id: Option<ActionId>,
     undo_group: Option<UndoGroup>,
@@ -214,14 +213,20 @@ impl ApplyContext {
     }
 
     /// Do not re-expand an already reviewed batch, even when it has no derived writes.
-    pub fn frozen(mut self) -> Self {
+    pub fn frozen(mut self, writes: Vec<Command>) -> Self {
+        self.lane_writes = writes;
         self.frozen_batch = true;
         self
     }
     /// Keep the value of a lane already evaluated by the parent proposal.
-    pub fn with_lane_writes(mut self, writes: Vec<Command>) -> Self {
+    pub fn inherit_lane_writes(mut self, writes: Vec<Command>) -> Self {
+        self.frozen_batch = false;
         self.lane_writes = writes;
         self
+    }
+    /// The reviewed suffix (including an empty one) or hints for refinement.
+    pub fn lane_writes(&self) -> (&[Command], bool) {
+        (&self.lane_writes, self.frozen_batch)
     }
     /// Records explicit confirmation for policy-gated execution.
     pub const fn with_confirmation(mut self, confirmed: bool) -> Self {
@@ -1234,7 +1239,7 @@ impl CommandBus {
         );
 
         // The suffix check bounds lane_writes by the immutable forward command count.
-        if entry.forward_commands().ends_with(&context.lane_writes) {
+        if context.frozen_batch && entry.forward_commands().ends_with(&context.lane_writes) {
             entry.lane_writes = context.lane_writes.len();
         }
         let history = Arc::make_mut(&mut self.history);
