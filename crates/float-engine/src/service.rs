@@ -3101,13 +3101,10 @@ fn plan_native_releases(
             continue;
         }
         let key = |name: &str| crate::graph::sandbox_parameter_id(name).map(|k| (id, k));
-        // Only the released key may be added, and only its Undo may remove it.
-        if a.params().keys().any(|k| {
-            !b.params().contains_key(k)
-                && !key(k).is_some_and(|p| new.contains(&p) && !old.contains(&p))
-        }) || b.params().keys().any(|k| {
-            !a.params().contains_key(k)
-                && !key(k).is_some_and(|p| old.contains(&p) && !new.contains(&p))
+        // Capture can remove an unreadable key on either side of a lane change.
+        if a.params().keys().chain(b.params().keys()).any(|k| {
+            a.params().contains_key(k) != b.params().contains_key(k)
+                && !key(k).is_some_and(|p| old.contains(&p) != new.contains(&p))
         }) {
             continue;
         }
@@ -8289,34 +8286,48 @@ impl EngineService {
             {
                 reflected_updates.push((Arc::clone(&boundary.chain), state_ref.hash.clone()));
             }
-            commands.push(Command::LoadPluginPreset(LoadPluginPreset {
-                instance,
-                preset_ref: state_ref.hash,
-                clear_parameter_overrides: authoritative && (hosted_snapshot || retiring),
-            }));
+            let mut clear_parameter_overrides = authoritative && (hosted_snapshot || retiring);
             if editor_authoritative
                 && !retiring
                 && !hosted_snapshot
                 && let (Some(effect), Some(b)) = (committed_effect, boundary)
             {
-                for key in effect.params().keys() {
-                    if let Some(id) = crate::graph::sandbox_parameter_id(key)
-                        && let Some(&value) = b.readings.get(&id)
-                        && value != effect.params()[key]
-                        // A plain f32 echo must not split otherwise identical history snapshots.
-                        && value != f64::from(effect.params()[key] as f32)
-                        && !b.chain.native_restore_pending_for(id)
-                        && !native_lanes(bus.project())
+                let mut values = effect.params().clone();
+                values.retain(|key, current| {
+                    let Some(id) = crate::graph::sandbox_parameter_id(key) else {
+                        return true;
+                    };
+                    if b.chain.native_restore_pending_for(id)
+                        || native_lanes(bus.project())
                             .any(|(target, _, _)| target == (instance, id))
+                    {
+                        return true;
+                    }
+                    // Failed queries defer to the blob. Invalid replies are not edits.
+                    let Some(&value) = b.readings.get(&id) else {
+                        return false;
+                    };
+                    if value != f64::from(*current as f32)
                         && b.chain.parameter_event_is_valid(lane_event(id, value))
                     {
-                        readings
-                            .entry(instance)
-                            .or_insert_with(std::collections::BTreeMap::new)
-                            .insert(key.clone(), value);
+                        *current = value;
                     }
+                    true
+                });
+                // Replay survivors after a clear, otherwise only changed values.
+                clear_parameter_overrides = values.len() != effect.params().len();
+                if !clear_parameter_overrides {
+                    values.retain(|k, v| effect.params()[k] != *v);
+                }
+                if !values.is_empty() {
+                    readings.insert(instance, values);
                 }
             }
+            commands.push(Command::LoadPluginPreset(LoadPluginPreset {
+                instance,
+                preset_ref: state_ref.hash,
+                clear_parameter_overrides,
+            }));
             if let Some(boundary) = boundary.filter(|_| authoritative && update_runtime) {
                 authoritative_commits.push((instance, boundary));
             }
@@ -17773,7 +17784,7 @@ mod async_plugin_capture_tests {
     }
 
     #[test]
-    fn authoritative_capture_reloads_blob_and_retains_unreadable_override() {
+    fn authoritative_capture_persists_blob_and_reload_does_not_apply_stale_overrides() {
         let (mut service, _, instances) = fixture();
         let rt = calibrate_direct_fixture(&mut service);
         let instance = instances[0];
@@ -17795,7 +17806,7 @@ mod async_plugin_capture_tests {
             .flat_map(|track| track.chain())
             .find(|effect| effect.id() == instance)
             .unwrap();
-        assert_eq!(effect.params().get("vst3:0"), Some(&0.25));
+        assert!(effect.params().is_empty());
         let expected_hash = effect.state_ref().unwrap().hash.clone();
 
         let loaded = float_persist::load_project(dir.path())
@@ -17808,7 +17819,7 @@ mod async_plugin_capture_tests {
             .flat_map(|track| track.chain())
             .find(|effect| effect.id() == instance)
             .unwrap();
-        assert_eq!(reloaded_effect.params(), effect.params());
+        assert!(reloaded_effect.params().is_empty());
         assert_eq!(reloaded_effect.state_ref().unwrap().hash, expected_hash);
 
         // Model closing and reopening the project: do not keep both two-tenant runtimes
@@ -17823,21 +17834,10 @@ mod async_plugin_capture_tests {
         service.shutdown().unwrap();
         assert!(old_chains.iter().all(|chain| chain.upgrade().is_none()));
 
-        let mut reopened = EngineService::new_with_compiler(
-            CommandBus::new(loaded.project().clone()),
-            PlaybackMedia::new(),
-            16,
-            crate::GraphCompiler::with_project_dir(dir.path()),
-            false,
-        )
-        .unwrap();
-        // The retained override must reach the child before another capture is safe.
-        let rt = calibrate_direct_fixture(&mut reopened);
-        let recaptured = reopened
-            .runtime
-            .capture_external_plugin_states(reopened.project());
-        drop(rt);
-        reopened.shutdown().unwrap();
+        let graph = crate::GraphCompiler::with_project_dir(dir.path())
+            .compile(loaded.project(), &PlaybackMedia::new(), 2)
+            .unwrap();
+        let recaptured = graph.capture_external_plugin_states();
         let bytes = recaptured
             .states
             .iter()

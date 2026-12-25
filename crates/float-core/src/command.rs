@@ -5774,7 +5774,10 @@ fn automation_target_matches(parsed: &ParsedAutomationTarget, target: &Automatio
     }
 }
 
-fn find_effect(project: &Project, id: InstanceId) -> Result<&EffectInstance, CommandError> {
+pub(crate) fn find_effect(
+    project: &Project,
+    id: InstanceId,
+) -> Result<&EffectInstance, CommandError> {
     project
         .tracks()
         .iter()
@@ -5800,7 +5803,7 @@ fn find_effect_with_track(
         .ok_or(CommandError::EffectNotFound(id))
 }
 
-fn find_effect_mut(
+pub(crate) fn find_effect_mut(
     project: &mut Project,
     id: InstanceId,
 ) -> Result<&mut EffectInstance, CommandError> {

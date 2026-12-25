@@ -718,9 +718,7 @@ impl CommandBus {
             let instance = effect.id();
             if let Some(values) = readings.get_mut(&instance)
                 && batch.commands.iter().any(|c| match c {
-                    Command::LoadPluginPreset(p) => {
-                        p.instance == instance && !p.clear_parameter_overrides
-                    }
+                    Command::LoadPluginPreset(p) => p.instance == instance,
                     _ => false,
                 })
             {
@@ -1170,7 +1168,7 @@ impl CommandBus {
             return Err(CommandError::NothingToUndo);
         };
         let revision = self.revision.next()?;
-        self.project = before.project().clone();
+        self.project = before.restored(&self.project);
         self.revision = revision;
         self.history_cursor = span.start;
         Ok(HistoryMoveResult {
@@ -1215,7 +1213,7 @@ impl CommandBus {
             return Err(CommandError::NothingToRedo);
         };
         let revision = self.revision.next()?;
-        self.project = after.project().clone();
+        self.project = after.restored(&self.project);
         self.revision = revision;
         self.history_cursor = span.end;
         Ok(HistoryMoveResult {

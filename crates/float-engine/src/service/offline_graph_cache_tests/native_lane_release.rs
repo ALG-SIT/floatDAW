@@ -669,6 +669,75 @@ fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
     float_persist::save_project(path, s.project(), s.bus.revision(), "capture").unwrap();
 }
 #[test]
+fn native_lane_unreadable_override_keeps_child_across_history() {
+    for unrelated in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, media, id) = offline_alignment_fixture(true);
+        let track = project.tracks()[0].id();
+        let mut s = EngineService::new_with_compiler(
+            CommandBus::new(project),
+            media,
+            16,
+            GraphCompiler::with_project_dir(dir.path()).with_max_block_frames(128),
+            false,
+        )
+        .unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        if !unrelated {
+            apply(&mut s, vec![set(id, "3", 0.6)]);
+        }
+        apply(&mut s, vec![lane_command(id, "3", Some(0.25))]);
+        apply(&mut s, vec![lane_command(id, "3", None)]);
+        if unrelated {
+            apply(
+                &mut s,
+                vec![Command::SetTrackParam(float_core::SetTrackParam {
+                    track,
+                    value: float_core::TrackParam::Volume(float_core::Db::new(-1.).unwrap()),
+                })],
+            );
+        }
+        let mut rt = s.take_rt_processor().unwrap();
+        let editor = s.runtime.native_plugin_editor(id).unwrap();
+        let mut pump = || {
+            for _ in 0..20 {
+                rt.process(&mut [0.; 256]);
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        pump();
+        capture_knob(&mut s, id, dir.path());
+        assert!(
+            !clap_edit_effect(s.project(), id)
+                .unwrap()
+                .params()
+                .contains_key("3")
+        );
+        for undo in if unrelated {
+            vec![true, true, false, false]
+        } else {
+            vec![true, false]
+        } {
+            if undo {
+                s.undo(&policy, false).unwrap();
+            } else {
+                s.redo(&policy, false).unwrap();
+            }
+            pump();
+            assert!(
+                s.runtime
+                    .native_plugin_editor(id)
+                    .is_some_and(|now| editor.same_processor(&now)),
+                "unrelated={unrelated} undo={undo}"
+            );
+        }
+        assert_eq!(
+            clap_edit_effect(s.project(), id).unwrap().params()["3"],
+            0.25
+        );
+    }
+}
+#[test]
 fn native_lane_editor_readback() {
     let (mut s, id) = fixture();
     let dir = tempfile::tempdir().unwrap();
@@ -688,11 +757,9 @@ fn native_lane_editor_readback() {
         let p = clap_edit_effect(s.project(), id).unwrap().params();
         assert_eq!(p["0"], 0.3, "active lane alias");
         assert_eq!(p["1"], 0.7, "edited");
-        for key in ["2", "3", "4", "5"] {
-            assert_eq!(
-                p[key], 0.3,
-                "unchanged, missing, invalid or non-finite: {key}"
-            );
+        assert!(!p.contains_key("3"), "unknown parameter must defer to blob");
+        for key in ["2", "4", "5"] {
+            assert_eq!(p[key], 0.3, "unchanged, invalid or non-finite: {key}");
         }
     };
     check(&s);

@@ -65,7 +65,7 @@ pub enum Actor {
 
 /// v3 §3.4: cheap immutable project snapshot reference.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SnapshotRef(Project);
+pub struct SnapshotRef(Project, std::collections::HashSet<(InstanceId, String)>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PluginStateIdentity {
@@ -108,7 +108,24 @@ impl PluginStateIdentity {
 impl SnapshotRef {
     /// Captures an already structurally shared project snapshot.
     pub fn new(project: Project) -> Self {
-        Self(project)
+        Self(project, Default::default())
+    }
+
+    // A lane Redo can reintroduce a key previously absorbed into this blob.
+    // Crossing an unrelated entry must not remove it and replace the live child.
+    pub(crate) fn restored(&self, current: &Project) -> Project {
+        let mut project = self.0.clone();
+        for (id, key) in &self.1 {
+            if let Ok(src) = crate::command::find_effect(current, *id)
+                && let Some(&v) = src.params().get(key)
+                && let Ok(dst) = crate::command::find_effect_mut(&mut project, *id)
+                && src.state_ref() == dst.state_ref()
+                && !dst.params().contains_key(key)
+            {
+                dst.set_param(key.clone(), v);
+            }
+        }
+        project
     }
 
     /// Returns the immutable captured project.
@@ -151,13 +168,16 @@ impl SnapshotRef {
                     hash: new_hash.to_owned(),
                 });
                 if clear_parameter_overrides {
-                    // A window edit belongs to the blob, not to either side of a lane edit.
-                    effect.retain_params(&identity.derived);
-                } else {
-                    for (key, value) in &identity.readings {
-                        if !identity.derived.contains(key) {
-                            effect.set_param(key.clone(), *value);
+                    for key in effect.params().keys() {
+                        if !identity.derived.contains(key) && !identity.readings.contains_key(key) {
+                            self.1.insert((instance, key.clone()));
                         }
+                    }
+                    effect.retain_params(&identity.derived);
+                }
+                for (key, value) in &identity.readings {
+                    if !identity.derived.contains(key) {
+                        effect.set_param(key.clone(), *value);
                     }
                 }
             }
