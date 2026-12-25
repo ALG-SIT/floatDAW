@@ -10770,19 +10770,18 @@ mod offline_graph_cache_tests {
 
     #[test]
     fn export_cancels_receipt_wait_on_a_preview_processor() {
-        use float_plugin_sandbox::{
-            MIDI_PROBE_STALL_PARAMETER, SandboxBusBuffer, SandboxGainChain, SandboxParameterEvent,
-        };
+        use float_plugin_sandbox::{SandboxBusBuffer, SandboxGainChain, SandboxQuiescenceTestGate};
         let Some(host) = std::env::var_os("FLOAT_PLUGIN_HOST") else {
             return;
         };
         let compiler = GraphCompiler::new()
             .with_semantic_music_making_profile()
             .with_max_block_frames(128);
-        let (project, _, _) = local_offline_processor(compiler.clone(), true, true);
+        let (project, _, _) = local_offline_processor(compiler.clone(), true, false);
+        let gate = SandboxQuiescenceTestGate::new().unwrap();
+        gate.release(); // Do not gate the preview or export warmup.
         let chain = Arc::new(
-            SandboxGainChain::spawn_tenant(host, "builtin-test:dev.floatdaw.sandbox-midi-probe", 0)
-                .unwrap(),
+            SandboxGainChain::spawn_quiescence_test_tenant_with_gate(host, &gate).unwrap(),
         );
         let media = PlaybackMedia::new();
         let mut pool = crate::graph::BuiltinProcessorPool::default();
@@ -10822,26 +10821,30 @@ mod offline_graph_cache_tests {
                 assert!(Arc::ptr_eq(&graph.offline_processors(None)[0].1, &chain));
                 let input = [SandboxBusBuffer::new(0, 2, 128)];
                 let output = [SandboxBusBuffer::new(0, 2, 128)];
-                assert!(chain.push_parameter_event(SandboxParameterEvent {
-                    sample_offset: 0,
-                    parameter_id: MIDI_PROBE_STALL_PARAMETER,
-                    value: 400.0,
-                }));
-                assert!(
-                    chain
-                        .process_bus_buffers_offline_block_checked(128, &input, &output)
-                        .is_ok()
-                );
+                chain.rebase_offline_render_after_warmup().unwrap();
+                gate.rearm_for_test();
+                chain
+                    .process_bus_buffers_offline_block_checked(128, &input, &output)
+                    .unwrap();
                 let published = chain.input_submission_sequence_for_test();
-                cancelled.store(true, Ordering::Release);
-                // The child stalls this receipt for 400 ms. Cancellation must
-                // stop the next submit instead of waiting for it and publishing.
-                let got = chain.process_bus_buffers_offline_block_checked(128, &input, &output);
-                eprintln!(
-                    "receipt wait: {got:?}; sequence {published} -> {}",
-                    chain.input_submission_sequence_for_test()
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !gate.entered() && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                assert!(
+                    gate.entered(),
+                    "child did not reach the gate before publishing its receipt"
                 );
+                cancelled.store(true, Ordering::Release);
+                let got = chain.process_bus_buffers_offline_block_checked(128, &input, &output);
+                gate.release();
                 assert!(got.is_err(), "export did not cancel its receipt wait");
+                // A timeout also returns Err without submitting; require the actual cancellation.
+                assert!(
+                    chain.take_offline_receipt_wait_cancelled_for_test(),
+                    "pending receipt wait did not observe export cancellation"
+                );
+                assert_eq!(chain.input_submission_sequence_for_test(), published);
                 Err::<(), _>(EngineServiceError::OfflinePluginProcessingFailed(
                     project.tracks()[0].chain()[0].id(),
                 ))

@@ -878,7 +878,7 @@ impl SandboxQuiescenceTestGate {
     }
 
     /// Rearms only after the previous submission has completed.
-    #[cfg(feature = "test-activation-publisher")]
+    #[cfg(any(feature = "test-activation-publisher", feature = "test-control-reset"))]
     pub fn rearm_for_test(&self) {
         mmap_owner_store(&self.mmap, protocol_v2::SlotOwner::Empty);
     }
@@ -1992,6 +1992,8 @@ pub struct SandboxGainChain {
     control_request_lock: Mutex<()>,
     #[cfg(feature = "test-control-reset")]
     cancel_when_reset_submitted_for_test: AtomicBool,
+    #[cfg(feature = "test-control-reset")]
+    offline_receipt_wait_cancelled_for_test: AtomicBool,
     edit_state_tx: Option<std::sync::mpsc::SyncSender<EditStateSaveRequest>>,
     edit_state_in_flight: Arc<AtomicBool>,
 }
@@ -3295,6 +3297,14 @@ impl SandboxGainChain {
             .store(true, Ordering::Release);
     }
 
+    /// Reports whether a pending offline receipt wait observed cancellation.
+    #[cfg(feature = "test-control-reset")]
+    #[doc(hidden)]
+    pub fn take_offline_receipt_wait_cancelled_for_test(&self) -> bool {
+        self.offline_receipt_wait_cancelled_for_test
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Give a local test fixture a reset broker that receives but never replies.
     #[cfg(feature = "test-control-reset")]
     pub fn with_unresponsive_reset_for_test(mut self) -> Self {
@@ -4041,6 +4051,8 @@ impl SandboxGainChain {
             control_request_lock: Mutex::new(()),
             #[cfg(feature = "test-control-reset")]
             cancel_when_reset_submitted_for_test: AtomicBool::new(false),
+            #[cfg(feature = "test-control-reset")]
+            offline_receipt_wait_cancelled_for_test: AtomicBool::new(false),
             edit_state_tx,
             edit_state_in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -7754,10 +7766,13 @@ impl SandboxGainChain {
         let cancelled = self.offline_cancellation();
         let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
         while self.transport.output_sequence().load(Ordering::Acquire) < expected {
-            if stop_requested(cancelled.as_deref())
-                || self.health() != PluginHealth::Available
-                || Instant::now() >= deadline
-            {
+            if stop_requested(cancelled.as_deref()) {
+                #[cfg(feature = "test-control-reset")]
+                self.offline_receipt_wait_cancelled_for_test
+                    .store(true, Ordering::Release);
+                return false;
+            }
+            if self.health() != PluginHealth::Available || Instant::now() >= deadline {
                 return false;
             }
             std::thread::yield_now();
