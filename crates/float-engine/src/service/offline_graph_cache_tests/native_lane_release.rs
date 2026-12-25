@@ -701,6 +701,10 @@ fn grouped_history_does_not_carry_its_own_write_over_capture() {
     }
 }
 fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
+    let simulate_failure = clap_edit_effect(s.project(), id)
+        .unwrap()
+        .params()
+        .contains_key("6");
     let chain = s.runtime.native_plugin_editor(id).unwrap().chain;
     assert!(chain.acknowledge_editor_external_state_change(0));
     let token = chain.editor_capture_token_after_settlement().unwrap();
@@ -713,20 +717,22 @@ fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
             chain,
             token,
             readings: [
-                (0, 0.8),
-                (1, 0.7),
-                (2, f64::from(0.3_f32)),
-                (4, 1e100),
-                (5, f64::NAN),
+                (0, Ok(Some(0.8))),
+                (1, Ok(Some(0.7))),
+                (2, Ok(Some(f64::from(0.3_f32)))),
+                (3, Ok(None)),
+                (4, Ok(Some(1e100))),
+                (5, Ok(Some(f64::NAN))),
             ]
-            .into(),
+            .into_iter()
+            .chain(simulate_failure.then_some((6, Err(()))))
+            .collect(),
         }],
     };
-    assert!(
-        s.persist_captured_live_plugin_states(path, &captured)
-            .unwrap()
-            .is_empty()
-    );
+    let failed = s
+        .persist_captured_live_plugin_states(path, &captured)
+        .unwrap();
+    assert_eq!(failed, if simulate_failure { vec![id] } else { vec![] });
     float_persist::save_project(path, s.project(), s.bus.revision(), "capture").unwrap();
 }
 #[test]
@@ -805,7 +811,7 @@ fn native_lane_editor_readback() {
     let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
     apply(
         &mut s,
-        (0..6).map(|i| set(id, &i.to_string(), 0.3)).collect(),
+        (0..8).map(|i| set(id, &i.to_string(), 0.3)).collect(),
     );
     apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
     let mut rt = s.take_rt_processor().unwrap();
@@ -819,7 +825,7 @@ fn native_lane_editor_readback() {
         assert_eq!(p["0"], 0.3, "active lane alias");
         assert_eq!(p["1"], 0.7, "edited");
         assert!(!p.contains_key("3"), "unknown parameter must defer to blob");
-        for key in ["2", "4", "5"] {
+        for key in ["2", "4", "5", "6", "7"] {
             assert_eq!(p[key], 0.3, "unchanged, invalid or non-finite: {key}");
         }
     };

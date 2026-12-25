@@ -4324,7 +4324,8 @@ impl SandboxGainChain {
         if stop_requested(cancelled.as_deref()) {
             return Err(SandboxError::OfflineCancelled);
         }
-        let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
+        let _request_guard = if cmd == "silence_and_authorize_rebase\n" || cmd.starts_with("param ")
+        {
             self.control_request_lock
                 .try_lock()
                 .map_err(|_| SandboxError::Unhealthy)?
@@ -4742,6 +4743,39 @@ impl SandboxGainChain {
             .strip_prefix("ok ")
             .and_then(|value| value.trim().parse::<f64>().ok())
             .ok_or_else(|| SandboxError::UnknownParameter(parameter_id.to_string()))
+    }
+
+    /// Explicit refusal is Ok(None); transport errors leave overrides pending.
+    pub fn read_overrides(
+        &self,
+        ids: &[u32],
+        deadline: Option<Instant>,
+    ) -> std::collections::BTreeMap<u32, Result<Option<f64>, ()>> {
+        let mut values: std::collections::BTreeMap<_, _> =
+            ids.iter().map(|&id| (id, Err(()))).collect();
+        for (&id, reading) in &mut values {
+            if !self.cross_process {
+                *reading = Ok(None);
+                continue;
+            }
+            if deadline.is_some_and(|d| Instant::now() + SANDBOX_CONTROL_TIMEOUT > d) {
+                break;
+            }
+            let Ok(reply) = self
+                .send_command_and_wait_timeout(&format!("param {id}\n"), SANDBOX_CONTROL_TIMEOUT)
+            else {
+                break;
+            };
+            *reading = match reply.trim() {
+                "error unsupported_parameter_query" => Ok(None),
+                s => s
+                    .strip_prefix("ok ")
+                    .and_then(|v| v.parse().ok())
+                    .map(Some)
+                    .ok_or(()),
+            };
+        }
+        values
     }
 
     /// Creates the plug-in view and returns its size.
@@ -9122,6 +9156,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                         reset_child_delay(&mut delay, &transport);
                         "ok".to_owned()
                     }
+                    "param" => "error unsupported_parameter_query".to_owned(),
                     "save" => {
                         let mut state = Vec::with_capacity(12);
                         state.extend_from_slice(b"FDGS");

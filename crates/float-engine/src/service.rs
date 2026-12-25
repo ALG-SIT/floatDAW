@@ -5793,7 +5793,7 @@ impl EngineService {
             (!retiring.is_empty()).then(|| Instant::now() + RETIRING_PLUGIN_CAPTURE_BUDGET);
         let Some((guard, control_guard, mut captured)) = self
             .runtime
-            .capture_plugin_states_for_edit(instances, deadline)
+            .capture_plugin_states_for_edit(bus.project(), retiring, instances, deadline)
         else {
             return capture_unavailable();
         };
@@ -6018,6 +6018,7 @@ impl EngineService {
                 boundary.chain.set_reflected_state(Some(hash));
                 if boundary.token.requires_authoritative_commit()
                     && !boundary.token.native_restore_pending()
+                    && !boundary.incomplete()
                 {
                     let _ = boundary
                         .chain
@@ -6298,7 +6299,7 @@ impl EngineService {
         let capture = if let Some(selected) = instance.filter(|_| !required.is_empty()) {
             let (guard, control_guard, captured, recover_unknown) = self
                 .runtime
-                .capture_plugin_states_for_reinstantiate(&required, selected)
+                .capture_plugin_states_for_reinstantiate(self.project(), &required, selected)
                 .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
             recovering_unknown = recover_unknown;
             // The old reference remains a recovery input, never a fresh capture receipt.
@@ -8303,9 +8304,10 @@ impl EngineService {
                     {
                         return true;
                     }
-                    // Failed queries defer to the blob. Invalid replies are not edits.
-                    let Some(&value) = b.readings.get(&id) else {
-                        return false;
+                    let value = match b.readings.get(&id) {
+                        Some(Ok(Some(value))) => *value,
+                        Some(Ok(None)) => return false,
+                        _ => return true,
                     };
                     if value != f64::from(*current as f32)
                         && b.chain.parameter_event_is_valid(lane_event(id, value))
@@ -8327,7 +8329,11 @@ impl EngineService {
                 clear_parameter_overrides,
             }));
             if let Some(boundary) = boundary.filter(|_| authoritative && update_runtime) {
-                authoritative_commits.push((instance, boundary));
+                if boundary.incomplete() {
+                    failed_instances.push(instance);
+                } else {
+                    authoritative_commits.push((instance, boundary));
+                }
             }
         }
         failed_instances.sort_by_key(|instance| instance.as_uuid());
@@ -20217,7 +20223,7 @@ mod plugin_state_transaction_tests {
         let (states, failed) = {
             let (guard, control, captured) = service
                 .runtime
-                .capture_plugin_states_for_edit(&[iid(10), iid(20)], None)
+                .capture_plugin_states_for_edit(service.project(), &[], &[iid(10), iid(20)], None)
                 .unwrap();
             drop((guard, control));
             (captured.states, captured.failed_instances)

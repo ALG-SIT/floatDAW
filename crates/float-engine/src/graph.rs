@@ -526,23 +526,39 @@ pub(crate) struct CapturedSandboxBoundary {
     pub(crate) instance: InstanceId,
     pub(crate) chain: Arc<SandboxGainChain>,
     pub(crate) token: float_plugin_sandbox::SandboxEditorCaptureToken,
-    pub(crate) readings: std::collections::BTreeMap<u32, f64>,
+    pub(crate) readings: std::collections::BTreeMap<u32, Result<Option<f64>, ()>>,
 }
 
 impl CapturedSandboxBoundary {
     // Same callback reservation as save_state; the Service checks the token
     // again before adoption. Never wait for child IPC on async completion.
-    pub(crate) fn read_overrides(&mut self, effect: &float_core::EffectInstance) {
-        if self.token.requires_authoritative_commit() {
-            for key in effect.params().keys() {
-                let Some(id) = sandbox_parameter_id(key) else {
-                    continue;
-                };
-                if let Ok(value) = self.chain.read_parameter(id) {
-                    self.readings.insert(id, value);
-                }
-            }
+    pub(crate) fn capture(
+        instance: InstanceId,
+        chain: &Arc<SandboxGainChain>,
+        token: float_plugin_sandbox::SandboxEditorCaptureToken,
+        effect: Option<&float_core::EffectInstance>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        let mut readings = Default::default();
+        if token.requires_authoritative_commit()
+            && let Some(effect) = effect
+        {
+            let ids = effect
+                .params()
+                .keys()
+                .filter_map(|k| sandbox_parameter_id(k))
+                .collect::<Vec<_>>();
+            readings = chain.read_overrides(&ids, deadline);
         }
+        Self {
+            instance,
+            chain: Arc::clone(chain),
+            token,
+            readings,
+        }
+    }
+    pub(crate) fn incomplete(&self) -> bool {
+        self.readings.values().any(Result::is_err)
     }
 }
 
@@ -7395,22 +7411,16 @@ impl CompiledGraph {
         &self,
         instances: Option<&[InstanceId]>,
     ) -> ExternalPluginStateCapture {
-        self.capture_external_plugin_states_quiescent(instances, None)
+        self.capture_states(instances, None, None, None, &[])
     }
 
-    pub(crate) fn capture_external_plugin_states_quiescent(
-        &self,
-        instances: Option<&[InstanceId]>,
-        transport: Option<&crate::TransportControl>,
-    ) -> ExternalPluginStateCapture {
-        self.capture_external_plugin_states_with_deadline(instances, transport, None)
-    }
-
-    pub(crate) fn capture_external_plugin_states_with_deadline(
+    pub(crate) fn capture_states(
         &self,
         instances: Option<&[InstanceId]>,
         transport: Option<&crate::TransportControl>,
         deadline: Option<std::time::Instant>,
+        project: Option<&Project>,
+        retiring: &[InstanceId],
     ) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
@@ -7473,12 +7483,17 @@ impl CompiledGraph {
                         };
                         match state {
                             Ok(state) if chain.editor_capture_token_is_current(token) => {
-                                sandbox_boundaries.push(CapturedSandboxBoundary {
-                                    instance: processor.instance_id,
-                                    chain: Arc::clone(chain),
-                                    readings: Default::default(),
-                                    token,
-                                });
+                                let id = processor.instance_id;
+                                let effect =
+                                    project.filter(|_| !retiring.contains(&id)).and_then(|p| {
+                                        p.tracks()
+                                            .iter()
+                                            .flat_map(|t| t.chain())
+                                            .find(|e| e.id() == id)
+                                    });
+                                sandbox_boundaries.push(CapturedSandboxBoundary::capture(
+                                    id, chain, token, effect, deadline,
+                                ));
                                 state
                             }
                             Ok(_) | Err(_) => {

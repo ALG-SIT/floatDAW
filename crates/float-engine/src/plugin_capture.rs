@@ -59,14 +59,15 @@ pub(crate) fn capture_sandbox_targets(
             {
                 captured.states.push((target.effect.id(), bytes));
                 let token = target.editor_token.expect("successful capture has a token");
-                let mut boundary = CapturedSandboxBoundary {
-                    instance: target.effect.id(),
-                    chain: Arc::clone(&target.chain),
-                    token,
-                    readings: Default::default(),
-                };
-                boundary.read_overrides(&target.effect);
-                captured.sandbox_boundaries.push(boundary);
+                captured
+                    .sandbox_boundaries
+                    .push(CapturedSandboxBoundary::capture(
+                        target.effect.id(),
+                        &target.chain,
+                        token,
+                        Some(&target.effect),
+                        None,
+                    ));
             }
             result => {
                 if std::env::var_os("FLOAT_SANDBOX_DIAGNOSTICS").is_some() {
