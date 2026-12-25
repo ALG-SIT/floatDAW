@@ -76,8 +76,9 @@
         }
       },
       "rpm": {
-        "depends": ["alsa-lib"],
+        "depends": ["alsa-lib", "dbus-libs", "desktop-file-utils", "gtk3", "libstdc++", "libxdo", "openssl-libs", "shared-mime-info", "webkit2gtk4.1", "xdg-utils"],
         "desktopTemplate": "linux/float-daw.desktop",
+        "postRemoveScript": "linux/rpm-post-remove.sh",
         "files": {
           "/usr/share/mime/packages/float-daw-project.xml": "linux/float-daw-project.xml"
         }
