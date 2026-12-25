@@ -691,18 +691,18 @@ fn native_lane_pending_capture() {
 }
 #[test]
 fn native_lane_window_capture_history() {
-    for (undo_first, extra) in [(false, false), (true, false), (false, true)] {
+    for (undo_first, extra) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut s, id) = fixture();
         let dir = tempfile::tempdir().unwrap();
         let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
         apply(&mut s, vec![set(id, "gain", 0.6)]);
         apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
         apply(&mut s, vec![lane_command(id, "gain", None)]);
-        if undo_first {
-            s.undo(&policy, false).unwrap();
-        }
         if extra {
             apply(&mut s, vec![lane_command(id, "1", Some(0.2))]);
+        }
+        if undo_first {
+            s.undo(&policy, false).unwrap();
         }
         let mut rt = s.take_rt_processor().unwrap();
         for _ in 0..20 {
@@ -720,6 +720,15 @@ fn native_lane_window_capture_history() {
             0.8f64.to_le_bytes()
         );
         if extra {
+            if undo_first {
+                s.bus.redo(&policy, false).unwrap();
+                assert!(
+                    clap_edit_effect(s.project(), id)
+                        .unwrap()
+                        .params()
+                        .is_empty()
+                );
+            }
             s.bus.undo(&policy, false).unwrap();
             assert!(
                 clap_edit_effect(s.project(), id)
@@ -728,7 +737,7 @@ fn native_lane_window_capture_history() {
                     .is_empty()
             );
         }
-        if !undo_first {
+        if !undo_first || extra {
             s.bus.undo(&policy, false).unwrap();
             assert_eq!(
                 s.project().tracks()[0].automation()[0].points()[0].value,
@@ -738,6 +747,12 @@ fn native_lane_window_capture_history() {
                 clap_edit_effect(s.project(), id).unwrap().params()["gain"],
                 0.6
             );
+            s.bus.redo(&policy, false).unwrap();
+            assert_eq!(
+                clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+                0.25
+            );
+            s.bus.undo(&policy, false).unwrap();
             s.bus.undo(&policy, false).unwrap();
             assert_eq!(
                 clap_edit_effect(s.project(), id).unwrap().params()["gain"],
