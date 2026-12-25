@@ -2851,6 +2851,9 @@ fn prepare_offline_processors(
                         .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
                         .is_err()
                 {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(EngineServiceError::ExportCancelled);
+                    }
                     if discarded {
                         *abandoned = true;
                         break;
@@ -2889,6 +2892,9 @@ fn prepare_offline_processors(
         if chain.rebase_offline_render_after_warmup().is_err()
             && !graph.processor_output_discarded(*instance)
         {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
             return Err(EngineServiceError::OfflinePluginNotReady(*instance));
         }
     }
@@ -2899,6 +2905,13 @@ fn prepare_offline_processors(
         .map(|(_, chain)| Arc::clone(chain))
         .collect();
     Ok(processors.iter().map(|(instance, _)| *instance).collect())
+}
+
+fn offline_graph_error(error: GraphCompileError) -> EngineServiceError {
+    match error {
+        GraphCompileError::OfflineCancelled => EngineServiceError::ExportCancelled,
+        other => other.into(),
+    }
 }
 
 fn reset_and_prepare_offline_processors(
@@ -2912,7 +2925,9 @@ fn reset_and_prepare_offline_processors(
     if cancelled.load(Ordering::Acquire) {
         return Err(EngineServiceError::ExportCancelled);
     }
-    graph.reset_for_offline_render(master_sum_target)?;
+    graph
+        .reset_for_offline_render(master_sum_target)
+        .map_err(offline_graph_error)?;
     // A processor reset may deactivate/reactivate the plug-in and restart an
     // asynchronous sample load. Cached Arcs still identify the same child, but
     // they no longer prove that its post-reset resources have settled.
@@ -3032,10 +3047,11 @@ fn with_offline_graph_cancellable<T>(
                 .builtin_processor_pool(&previous.project)
                 .without_builtins()
                 .without_external_clap();
-            compiler.compile_reusing(project, media, generation, &pool)?
+            compiler.compile_reusing(project, media, generation, &pool)
         } else {
-            compiler.compile(project, media, generation)?
-        };
+            compiler.compile(project, media, generation)
+        }
+        .map_err(offline_graph_error)?;
         let prepared = cache
             .as_mut()
             .map(|entry| std::mem::take(&mut entry.prepared))
@@ -3059,8 +3075,11 @@ fn with_offline_graph_cancellable<T>(
         fn drop(&mut self) {
             if self.close_clap {
                 self.cache.graph.close_offline_clap();
-                self.cache.prepared.retain(|chain| !chain.is_clap_child());
             }
+            self.cache.prepared.retain(|chain| {
+                !(chain.retired_after_offline_cancel()
+                    || (self.close_clap && chain.is_clap_child()))
+            });
         }
     }
     let lease = RenderLease {
@@ -3143,13 +3162,16 @@ fn with_offline_graph_cancellable<T>(
         thread::sleep(Duration::from_millis(50));
     }
     check_clap(&entry.graph, true)?;
-    // Rebuild per-render staging FIFOs while adopting the cached processors.
-    // This resets graph-local latency and MIDI queues without respawning healthy
-    // native children or retaining prior render output.
-    let pool = entry.graph.builtin_processor_pool(project);
-    let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
-    drop(pool);
-    entry.graph = next_graph;
+    // A cache hit still has the previous render's staging FIFOs. A cache miss
+    // already built fresh staging and must not retry a failed instantiation.
+    if matches {
+        let pool = entry.graph.builtin_processor_pool(project);
+        let next_graph = compiler
+            .compile_reusing(project, media, generation, &pool)
+            .map_err(offline_graph_error)?;
+        drop(pool);
+        entry.graph = next_graph;
+    }
     let target_index = master_sum_target
         .map(|track_id| {
             entry
@@ -3175,8 +3197,13 @@ fn with_offline_graph_cancellable<T>(
             return Err(EngineServiceError::OfflinePluginLatencyChanged(changed));
         }
         replans += 1;
-        let pool = entry.graph.builtin_processor_pool(project);
-        let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
+        let pool = entry
+            .graph
+            .builtin_processor_pool(project)
+            .with_offline_start_failures(&entry.graph);
+        let next_graph = compiler
+            .compile_reusing(project, media, generation, &pool)
+            .map_err(offline_graph_error)?;
         drop(pool);
         entry.graph = next_graph;
         prepare_offline_processors(
@@ -11282,6 +11309,227 @@ mod offline_graph_cache_tests {
             &chain
         ));
         (project, graph, chain)
+    }
+
+    #[test]
+    fn offline_reset_cancellation_is_reported_without_a_child() {
+        let mut compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_offline_rendering()
+            .with_max_block_frames(128);
+        let (project, _, _) = local_offline_processor(compiler.clone(), true, false);
+        let media = PlaybackMedia::new();
+        let chain = Arc::new(
+            float_plugin_sandbox::SandboxGainChain::local_fallback(0)
+                .with_unresponsive_reset_for_test(),
+        );
+        let mut pool = crate::graph::BuiltinProcessorPool::default();
+        pool.insert_sandbox_for_test(
+            &project.tracks()[0].chain()[0],
+            project.meta().sample_rate(),
+            Arc::clone(&chain),
+        );
+        let graph = compiler
+            .compile_reusing(&project, &media, 1, &pool)
+            .unwrap();
+        assert!(graph.is_music_parallel_profile());
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: playback_media_signature(&media),
+            max_block_frames: compiler.max_block_frames(),
+            graph,
+            prepared: vec![Arc::clone(&chain)],
+        }));
+        let flag = Arc::new(AtomicBool::new(false));
+        compiler.set_offline_cancellation(Arc::clone(&flag));
+        chain.cancel_when_reset_submitted_for_test();
+        let result = render_project_snapshot_with_preroll(
+            &cache,
+            &compiler,
+            &project,
+            &media,
+            1,
+            (0, 0, 128),
+            OfflineGraphRenderContext {
+                export: true,
+                cancelled: &flag,
+                master_sum_target: None,
+            },
+        );
+        assert!(
+            matches!(result, Err(EngineServiceError::ExportCancelled)),
+            "{result:?}"
+        );
+        assert!(cache.lock().unwrap().as_ref().unwrap().prepared.is_empty());
+    }
+
+    #[test]
+    fn offline_latency_replan_preserves_a_failed_start() {
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_offline_rendering();
+        let (project, _, chain) = local_offline_processor(compiler.clone(), true, false);
+        let media = PlaybackMedia::new();
+        let failed = compiler
+            .clone()
+            .with_disabled_plugins(["builtin:test.offline.local-gain".into()])
+            .compile(&project, &media, 1)
+            .unwrap();
+        let mut pool = failed
+            .builtin_processor_pool(&project)
+            .with_offline_start_failures(&failed);
+        // A successful candidate would clear the warning if the replan retried.
+        pool.insert_sandbox_for_test(
+            &project.tracks()[0].chain()[0],
+            project.meta().sample_rate(),
+            chain,
+        );
+        let replanned = compiler
+            .compile_reusing(&project, &media, 1, &pool)
+            .unwrap();
+        assert!(replanned.offline_processors(None).is_empty());
+        assert_eq!(replanned.warnings(), failed.warnings());
+        assert_eq!(
+            unavailable_export_plugins(&replanned, &project, None)[0].reason,
+            "plugin_unavailable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_reset_cancellation_replaces_child_for_preview_and_export() {
+        let Some(_) = std::env::var_os("FLOAT_PLUGIN_HOST") else {
+            return;
+        };
+        for export_first in [false, true] {
+            let (project, media, instance) = offline_alignment_fixture(true);
+            let dir = tempfile::tempdir().unwrap();
+            let mut bytes = b"FDGS".to_vec();
+            bytes.extend_from_slice(&0.25_f64.to_le_bytes());
+            let saved = float_persist::store_plugin_state(dir.path(), &bytes).unwrap();
+            let mut commands = vec![Command::LoadPluginPreset(LoadPluginPreset {
+                instance,
+                preset_ref: saved.hash.clone(),
+                clear_parameter_overrides: false,
+            })];
+            let expected_gain: f64 = if export_first {
+                commands.push(Command::SetEffectParam(float_core::SetEffectParam {
+                    instance,
+                    param_id: "gain".into(),
+                    value: 0.5,
+                }));
+                0.5
+            } else {
+                0.25
+            };
+            let mut bus = CommandBus::new(project);
+            bus.apply_batch(
+                Batch::new("offline recovery state", commands),
+                service_user_context(
+                    0,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+            )
+            .unwrap();
+            let project = bus.project().clone();
+            let compiler = GraphCompiler::with_project_dir(dir.path())
+                .with_semantic_music_making_profile()
+                .with_max_block_frames(128);
+            let cache = Mutex::new(None);
+            let preview = |project: &Project| {
+                render_project_snapshot(&cache, &compiler, project, &media, 1, 0, 512, None)
+            };
+            let export = |flag: &Arc<AtomicBool>| {
+                let mut compiler = compiler.clone();
+                compiler.set_offline_cancellation(Arc::clone(flag));
+                render_project_snapshot_with_preroll(
+                    &cache,
+                    &compiler,
+                    &project,
+                    &media,
+                    1,
+                    (0, 0, 512),
+                    OfflineGraphRenderContext {
+                        export: true,
+                        cancelled: flag,
+                        master_sum_target: None,
+                    },
+                )
+            };
+            let ready_chain = || {
+                cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .graph
+                    .native_plugin_editor(instance)
+                    .unwrap()
+                    .chain
+            };
+            let idle = Arc::new(AtomicBool::new(false));
+            let before = if export_first {
+                export(&idle)
+            } else {
+                preview(&project)
+            }
+            .unwrap();
+            assert!(before.samples.iter().any(|sample| *sample != 0.0));
+            let original = ready_chain();
+            let pid = original.child_pid_for_test().to_string();
+            assert!(
+                std::process::Command::new("/bin/kill")
+                    .args(["-STOP", &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            original.cancel_when_reset_submitted_for_test();
+            let flag = Arc::new(AtomicBool::new(false));
+            let started = Instant::now();
+            let stopped = export(&flag);
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "cancel waited for the reset deadline"
+            );
+            assert!(
+                matches!(stopped, Err(EngineServiceError::ExportCancelled)),
+                "{stopped:?}"
+            );
+            let old = Arc::downgrade(&original);
+            drop(original);
+            let mut preview_project = project.clone();
+            if export_first {
+                // Exercise both recovery on a cache hit and recovery after an
+                // unrelated project edit (solo on the only source track).
+                preview_project.tracks_mut()[0].set_solo(true);
+            }
+            assert_eq!(preview(&preview_project).unwrap().samples, before.samples);
+            assert!(
+                old.upgrade().is_none(),
+                "the obsolete child is still retained"
+            );
+            let replacement = ready_chain();
+            assert_ne!(replacement.child_pid_for_test().to_string(), pid);
+            assert_eq!(replacement.reflected_state(), Some(Some(saved.hash)));
+            assert_eq!(
+                replacement.save_state().unwrap()[4..],
+                expected_gain.to_le_bytes()
+            );
+            assert_eq!(export(&idle).unwrap().samples, before.samples);
+            assert!(Arc::ptr_eq(&replacement, &ready_chain()));
+            if export_first {
+                // A child that exits independently must still fail the next
+                // render; a reset cancellation is the only new retry case.
+                replacement.terminate_child_for_test();
+                assert_eq!(
+                    replacement.poll_health(),
+                    float_plugin_sandbox::PluginHealth::Crashed
+                );
+                assert!(preview(&project).is_err());
+                assert!(Arc::ptr_eq(&replacement, &ready_chain()));
+            }
+        }
     }
 
     #[test]

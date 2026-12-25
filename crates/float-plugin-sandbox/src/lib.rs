@@ -733,6 +733,9 @@ pub enum SandboxError {
     /// The child exited or did not report readiness.
     #[error("sandbox process is not healthy")]
     Unhealthy,
+    /// The owning offline pass cancelled a control operation.
+    #[error("offline sandbox operation cancelled")]
+    OfflineCancelled,
     /// Capture cannot prove application of parameter controls retired from this session.
     #[error("sandbox capture incomplete: parameter controls retired at input {sequence}")]
     RetiredParameterControls {
@@ -1929,6 +1932,7 @@ pub struct SandboxGainChain {
     reset_requires_control_thread: bool,
     // Only private offline tenants get a stop flag. The RT paths never read it.
     offline_cancelled: Mutex<Option<Arc<AtomicBool>>>,
+    retired_after_offline_cancel: AtomicBool,
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: Arc<AtomicU64>,
     submission_gate: Arc<AtomicUsize>,
@@ -1986,6 +1990,8 @@ pub struct SandboxGainChain {
     control_tx: Mutex<Option<std::sync::mpsc::SyncSender<(String, Duration)>>>,
     control_rx: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
     control_request_lock: Mutex<()>,
+    #[cfg(feature = "test-control-reset")]
+    cancel_when_reset_submitted_for_test: AtomicBool,
     edit_state_tx: Option<std::sync::mpsc::SyncSender<EditStateSaveRequest>>,
     edit_state_in_flight: Arc<AtomicBool>,
 }
@@ -2019,24 +2025,43 @@ fn stop_requested(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfflineReplyError {
+    Cancelled,
+    Timeout,
+    Disconnected,
+}
+
+impl From<std::sync::mpsc::RecvTimeoutError> for OfflineReplyError {
+    fn from(error: std::sync::mpsc::RecvTimeoutError) -> Self {
+        match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => Self::Timeout,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => Self::Disconnected,
+        }
+    }
+}
+
 fn recv_offline_reply<T>(
     receiver: &std::sync::mpsc::Receiver<T>,
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
-) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+) -> Result<T, OfflineReplyError> {
     use std::sync::mpsc::RecvTimeoutError;
     let Some(flag) = cancelled else {
-        return receiver.recv_timeout(timeout);
+        return receiver.recv_timeout(timeout).map_err(Into::into);
     };
     let start = Instant::now();
     loop {
         let remaining = timeout.saturating_sub(start.elapsed());
-        if flag.load(Ordering::Acquire) || remaining.is_zero() {
-            return Err(RecvTimeoutError::Timeout);
+        if flag.load(Ordering::Acquire) {
+            return Err(OfflineReplyError::Cancelled);
+        }
+        if remaining.is_zero() {
+            return Err(OfflineReplyError::Timeout);
         }
         match receiver.recv_timeout(remaining.min(Duration::from_millis(20))) {
             Err(RecvTimeoutError::Timeout) => continue,
-            reply => return reply,
+            reply => return reply.map_err(Into::into),
         }
     }
 }
@@ -2189,6 +2214,7 @@ fn sandbox_error_diagnostic_category(
         SandboxError::Io(_) => "io_error",
         SandboxError::Unhealthy if command_elapsed >= SANDBOX_STATE_TIMEOUT => "timeout",
         SandboxError::Unhealthy => "unavailable",
+        SandboxError::OfflineCancelled => "cancelled",
         SandboxError::WorkerPanicked => "worker_panicked",
         SandboxError::RetiredParameterControls { .. } => "capture_incomplete",
         SandboxError::SharedMemory(_) | SandboxError::UnknownParameter(_) => "sandbox_error",
@@ -2786,11 +2812,21 @@ impl SandboxGainChain {
             .and_then(|gate| gate.lock().ok().and_then(|path| path.clone()))
     }
 
-    /// Returns the exact spawned helper PID for the parent-death regression.
-    #[cfg(feature = "test-activation-publisher")]
+    /// Returns the exact spawned helper PID for tests that own the child.
+    #[cfg(any(feature = "test-activation-publisher", feature = "test-control-reset"))]
     #[doc(hidden)]
     pub fn child_pid_for_test(&self) -> u32 {
         self.child.lock().unwrap().as_ref().unwrap().id()
+    }
+
+    /// Terminates and reaps the test's child without recording offline cancellation.
+    #[cfg(feature = "test-control-reset")]
+    #[doc(hidden)]
+    pub fn terminate_child_for_test(&self) {
+        let mut child = self.child.lock().unwrap();
+        let child = child.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     /// Starts the deterministic quiescence-test child with its separate gate mapping.
@@ -3250,6 +3286,28 @@ impl SandboxGainChain {
     #[cfg(feature = "test-control-reset")]
     pub fn fixed_quantum_for_test(&mut self) {
         self.subspan_qualification = SubspanQualification::default();
+    }
+
+    /// Cancel the current offline pass after enqueueing its next reset request.
+    #[cfg(feature = "test-control-reset")]
+    pub fn cancel_when_reset_submitted_for_test(&self) {
+        self.cancel_when_reset_submitted_for_test
+            .store(true, Ordering::Release);
+    }
+
+    /// Give a local test fixture a reset broker that receives but never replies.
+    #[cfg(feature = "test-control-reset")]
+    pub fn with_unresponsive_reset_for_test(mut self) -> Self {
+        let (requests, commands) = std::sync::mpsc::sync_channel(1);
+        let (replies, responses) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for _ in commands {}
+            drop(replies);
+        });
+        self.cross_process = true;
+        self.control_tx = Mutex::new(Some(requests));
+        self.control_rx = Mutex::new(Some(responses));
+        self
     }
 
     /// Hold a local fixture before the broker admits recovery submissions.
@@ -3929,6 +3987,7 @@ impl SandboxGainChain {
             cross_process,
             reset_requires_control_thread,
             offline_cancelled: Mutex::new(None),
+            retired_after_offline_cancel: AtomicBool::new(false),
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence,
             submission_gate,
@@ -3980,6 +4039,8 @@ impl SandboxGainChain {
             control_tx: Mutex::new(control_tx),
             control_rx: Mutex::new(control_rx),
             control_request_lock: Mutex::new(()),
+            #[cfg(feature = "test-control-reset")]
+            cancel_when_reset_submitted_for_test: AtomicBool::new(false),
             edit_state_tx,
             edit_state_in_flight: Arc::new(AtomicBool::new(false)),
         }
@@ -4160,6 +4221,12 @@ impl SandboxGainChain {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cancelled;
     }
 
+    /// Whether the host ended this tenant to cancel an in-flight offline control request.
+    /// Unlike a crash or timeout, this tenant can be replaced on the next offline pass.
+    pub fn retired_after_offline_cancel(&self) -> bool {
+        self.retired_after_offline_cancel.load(Ordering::Acquire)
+    }
+
     fn offline_cancellation(&self) -> Option<Arc<AtomicBool>> {
         self.offline_cancelled
             .lock()
@@ -4175,12 +4242,15 @@ impl SandboxGainChain {
         rx: &std::sync::mpsc::Receiver<String>,
         deadline: Instant,
         cancelled: Option<&AtomicBool>,
-    ) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
-        use std::sync::mpsc::RecvTimeoutError::Timeout;
+    ) -> Result<String, OfflineReplyError> {
+        use OfflineReplyError::{Cancelled, Timeout};
         let mut normal = Some(Instant::now() + SANDBOX_CONTROL_TIMEOUT);
         loop {
             let now = Instant::now();
-            if now >= deadline || stop_requested(cancelled) {
+            if stop_requested(cancelled) {
+                return Err(Cancelled);
+            }
+            if now >= deadline {
                 return Err(Timeout);
             }
             if self
@@ -4225,7 +4295,7 @@ impl SandboxGainChain {
     ) -> Result<String, SandboxError> {
         let cancelled = self.offline_cancellation();
         if stop_requested(cancelled.as_deref()) {
-            return Err(SandboxError::Unhealthy);
+            return Err(SandboxError::OfflineCancelled);
         }
         let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
             self.control_request_lock
@@ -4262,8 +4332,20 @@ impl SandboxGainChain {
         } else {
             timeout
         };
+        // Cancellation before posting leaves the tenant and its broker reusable.
+        if stop_requested(cancelled.as_deref()) {
+            return Err(SandboxError::OfflineCancelled);
+        }
         tx.try_send((cmd.to_owned(), broker_timeout))
             .map_err(|_| SandboxError::Unhealthy)?;
+        #[cfg(feature = "test-control-reset")]
+        if cmd == "reset\n"
+            && self
+                .cancel_when_reset_submitted_for_test
+                .swap(false, Ordering::AcqRel)
+        {
+            cancelled.as_deref().unwrap().store(true, Ordering::Release);
+        }
         let rx = self
             .control_rx
             .lock()
@@ -4273,17 +4355,45 @@ impl SandboxGainChain {
             Some(deadline) => self.recv_clap_control(rx, deadline, cancelled.as_deref()),
             None => recv_offline_reply(rx, timeout, cancelled.as_deref()),
         }
-        .map_err(|_| {
-            self.transport
-                .health()
-                .store(HEALTH_CRASHED, Ordering::Release);
-            if let Ok(mut child) = self.child.lock()
-                && let Some(child) = child.as_mut()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
+        .map_err(|error| {
+            let cancelled = error == OfflineReplyError::Cancelled;
+            let mut retired = false;
+            if let Ok(mut child) = self.child.lock() {
+                if let Some(child) = child.as_mut() {
+                    // An independent crash already observed here is still a crash,
+                    // even if the user's cancellation raced the broker's EOF.
+                    let running = cancelled && matches!(child.try_wait(), Ok(None));
+                    let killed = child.kill().is_ok();
+                    let status = child.wait();
+                    // On Unix kill can succeed against a zombie. Keep an exit
+                    // of a different cause between try_wait and kill visible.
+                    #[cfg(unix)]
+                    let killed = killed
+                        && status.as_ref().is_ok_and(|status| {
+                            use std::os::unix::process::ExitStatusExt;
+                            status.signal() == Some(libc::SIGKILL)
+                        });
+                    retired = running && killed && status.is_ok();
+                } else if cfg!(feature = "test-control-reset") {
+                    // The childless reset broker models an outstanding control request.
+                    retired = cancelled;
+                }
             }
-            SandboxError::Unhealthy
+            self.retired_after_offline_cancel
+                .store(retired, Ordering::Release);
+            self.transport.health().store(
+                if retired {
+                    HEALTH_INTENTIONALLY_CLOSED
+                } else {
+                    HEALTH_CRASHED
+                },
+                Ordering::Release,
+            );
+            if cancelled {
+                SandboxError::OfflineCancelled
+            } else {
+                SandboxError::Unhealthy
+            }
         })?;
         Ok(response)
     }
@@ -4356,7 +4466,11 @@ impl SandboxGainChain {
         };
         let base = self.input_sequence.load(Ordering::Acquire);
         if self.cross_process && !self.wait_for_output_offline(base) {
-            return Err(SandboxError::Unhealthy);
+            return Err(if stop_requested(self.offline_cancellation().as_deref()) {
+                SandboxError::OfflineCancelled
+            } else {
+                SandboxError::Unhealthy
+            });
         }
         if !self.cross_process {
             self.transport

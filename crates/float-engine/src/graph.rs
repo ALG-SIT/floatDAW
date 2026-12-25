@@ -609,9 +609,10 @@ fn preload_foreign_processors(
             if compiler.offline_stop_requested() {
                 return known_failures;
             }
-            if compiler
-                .disabled_backends
-                .contains(effect.plugin_id().backend)
+            if pool.offline_start_failures.contains_key(&effect.id())
+                || compiler
+                    .disabled_backends
+                    .contains(effect.plugin_id().backend)
                 || compiler.disabled_plugins.contains(&format!(
                     "{}:{}",
                     match effect.plugin_id().backend {
@@ -628,6 +629,7 @@ fn preload_foreign_processors(
                         project.meta().sample_rate(),
                         block_frames,
                         clap_binaries.get(&effect.id()),
+                        compiler.offline_rendering,
                     )
                     .is_some()
             {
@@ -3104,6 +3106,10 @@ impl GraphCompiler {
             let mut hosted_processors = Vec::new();
             for effect in track.chain().iter() {
                 self.check_offline_cancellation()?;
+                if let Some(warning) = pool.offline_start_failures.get(&effect.id()) {
+                    warnings.push(warning.clone());
+                    continue;
+                }
                 if !effect.enabled()
                     && (clap_only
                         || is_retained_self_clap(effect.plugin_id())
@@ -3159,6 +3165,7 @@ impl GraphCompiler {
                     project.meta().sample_rate(),
                     block_frames,
                     clap_binaries.get(&effect.id()),
+                    self.offline_rendering,
                 ) {
                     if self.profile == CompileProfile::SemanticMusicMaking {
                         match effect.plugin_id().backend {
@@ -6469,6 +6476,7 @@ impl CompiledGraph {
             live_clap_history: Default::default(),
             propose_clap_updates: false,
             attempt_local_clap_starts: Default::default(),
+            offline_start_failures: HashMap::new(),
         }
     }
 
@@ -12774,6 +12782,7 @@ pub struct BuiltinProcessorPool {
     live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
     attempt_local_clap_starts: std::collections::HashSet<InstanceId>,
+    offline_start_failures: HashMap<InstanceId, GraphCompileWarning>,
 }
 
 struct PooledHostedChain {
@@ -12838,6 +12847,27 @@ struct AutomatedBuiltinProgram {
 }
 
 impl BuiltinProcessorPool {
+    /// A latency replan is still the same offline pass; keep failed starts (and
+    /// their diagnostics) rather than asking a different child to try again.
+    pub(crate) fn with_offline_start_failures(mut self, graph: &CompiledGraph) -> Self {
+        self.offline_start_failures
+            .extend(graph.warnings().iter().filter_map(|warning| {
+                if matches!(
+                    warning.code,
+                    "plugin_unavailable"
+                        | "plugin_instantiate_failed"
+                        | "plugin_state_load_failed"
+                        | "plugin_parameter_invalid"
+                ) && !self.foreign.contains_key(&warning.instance_id)
+                {
+                    Some((warning.instance_id, warning.clone()))
+                } else {
+                    None
+                }
+            }));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_sandbox_for_test(
         &mut self,
@@ -12952,8 +12982,14 @@ impl BuiltinProcessorPool {
         sample_rate: u32,
         block_frames: usize,
         clap_binary: Option<&ClapBinary>,
+        offline_rendering: bool,
     ) -> Option<(Arc<SandboxGainChain>, Arc<TimelineMidiLedger>)> {
         let entry = self.foreign.get(&effect.id())?;
+        // An offline control reply was abandoned and its child reaped. Unlike a
+        // crashed processor, it should be instantiated normally on the next pass.
+        if offline_rendering && entry.processor.retired_after_offline_cancel() {
+            return None;
+        }
         let same_processor_identity = entry.clap_binary.as_ref() == clap_binary
             && entry.effect.plugin_id() == effect.plugin_id()
             && entry.effect.stable_slot_id() == effect.stable_slot_id()
@@ -13335,6 +13371,9 @@ impl CompiledProcessor {
             }
             CompiledProcessorKind::SandboxGain(processor) => {
                 processor.reset_for_offline_render().map_err(|error| {
+                    if matches!(error, float_plugin_sandbox::SandboxError::OfflineCancelled) {
+                        return GraphCompileError::OfflineCancelled;
+                    }
                     GraphCompileError::PluginStateCapture {
                         instance: self.instance_id,
                         message: format!("offline processor reset failed: {error}"),
