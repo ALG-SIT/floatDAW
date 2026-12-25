@@ -36,7 +36,7 @@ fn check_execution(api: &ToolApi) -> ToolResult<()> {
     Ok(())
 }
 fn fingerprint(api: &ToolApi, draft_id: Uuid) -> ToolResult<String> {
-    let bytes = serde_json::to_vec(&api.draft_source_batch(draft_id)?)
+    let bytes = serde_json::to_vec(&api.confirmation_batch(draft_id)?)
         .map_err(|_| ToolError::new(ToolErrorCode::Internal, "Cannot identify draft."))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

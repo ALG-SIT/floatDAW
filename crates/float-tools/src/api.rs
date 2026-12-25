@@ -1703,7 +1703,8 @@ impl ToolApi {
                             },
                             now_timestamp(),
                             self.policy.clone(),
-                        ),
+                        )
+                        .frozen(),
                         range.start_sample,
                         range.end_sample,
                     )
@@ -2114,7 +2115,8 @@ impl ToolApi {
                         self.actor(),
                         now_timestamp(),
                         self.policy.clone(),
-                    ),
+                    )
+                    .frozen(),
                     range.start_sample,
                     range.end_sample,
                 )
@@ -2183,7 +2185,8 @@ impl ToolApi {
                             self.actor(),
                             Timestamp::new(timestamp_ms),
                             self.policy.clone(),
-                        ),
+                        )
+                        .frozen(),
                         range.start_sample,
                         range.end_sample,
                     );
@@ -3256,7 +3259,7 @@ impl ToolApi {
         }
         self.drafts.notify();
         let result = self.service.apply_batch_at_revision(
-            draft.source.clone(),
+            draft.batch.clone(),
             draft.base_revision,
             float_core::ApplyContext::execute(
                 self.actor(),
@@ -3269,6 +3272,7 @@ impl ToolApi {
                 },
             )
             .with_lane_writes(draft.lane_writes())
+            .frozen()
             .with_source(draft.action_source)
             .with_lineage_summary(Some(lineage))
             .with_undo_group(self.undo_group.clone())
@@ -3371,7 +3375,7 @@ impl ToolApi {
         }
         self.drafts.notify();
         let result = self.service.apply_batch_at_revision(
-            draft.source.clone(),
+            draft.batch.clone(),
             draft.base_revision,
             float_core::ApplyContext::execute(
                 Actor::AI {
@@ -3382,6 +3386,7 @@ impl ToolApi {
                     .with_history_budget(DEFAULT_MAX_HISTORY_SIZE),
             )
             .with_lane_writes(draft.lane_writes())
+            .frozen()
             .with_source(draft.action_source)
             .with_undo_group(self.undo_group.clone())
             .with_confirmation(confirmed)
@@ -3515,11 +3520,17 @@ impl ToolApi {
     /// Trusted desktop refinement uses this to constrain model output to the
     /// exact parent commands before normal refine routing validation runs.
     pub fn draft_source_batch(&self, draft_id: Uuid) -> ToolResult<Batch> {
+        Ok(self.owned_draft(draft_id)?.source)
+    }
+    pub(crate) fn confirmation_batch(&self, id: Uuid) -> ToolResult<Batch> {
+        Ok(self.owned_draft(id)?.batch)
+    }
+    fn owned_draft(&self, draft_id: Uuid) -> ToolResult<StoredDraft> {
         let draft = self.drafts.get(draft_id)?;
         if draft.session_id != self.draft_owner && self.draft_owner != "desktop-ui" {
             return Err(not_found("draft", json!(draft_id)));
         }
-        Ok(draft.source)
+        Ok(draft)
     }
 
     /// Creates a newly validated child draft from selected plan steps and strength.
@@ -7513,8 +7524,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_lane_draft_refinement() {
+    fn lane_draft_fixture() -> (ToolApi, TrackId, Command) {
         let (_, api) = test_api_with_drafts(DraftStore::default());
         let track = TrackId::from_uuid(test_uuid(990));
         let instance = InstanceId::from_uuid(test_uuid(991));
@@ -7548,6 +7558,149 @@ mod tests {
             target,
             range: None,
         });
+        (api, track, clear)
+    }
+    #[test]
+    fn native_lane_receipt_covers_the_frozen_value() {
+        let (api, _, clear) = lane_draft_fixture();
+        let id = api
+            .propose_commands(Batch::new("clear", vec![clear]), None)
+            .unwrap()
+            .draft_id;
+        let receipt = crate::agent_confirmation::request_draft_confirmation(&api, id).unwrap();
+        let approval = serde_json::from_value(receipt["approval_id"].clone()).unwrap();
+        api.drafts
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .batch
+            .commands
+            .pop();
+        assert_eq!(
+            crate::agent_confirmation::confirm_draft(&api, approval)
+                .unwrap_err()
+                .code,
+            ToolErrorCode::StaleDraft
+        );
+    }
+    #[test]
+    fn native_lane_adopts_the_shown_value() {
+        for ui in [true, false] {
+            let (api, _, clear) = lane_draft_fixture();
+            let id = api
+                .propose_commands(Batch::new("clear", vec![clear]), None)
+                .unwrap()
+                .draft_id;
+            let shown = api.drafts.get(id).unwrap().batch;
+            if ui {
+                api.adopt_draft_from_trusted_ui(id, true).unwrap();
+            } else {
+                api.adopt_draft(id).unwrap();
+            }
+            assert_eq!(
+                api.snapshot()
+                    .unwrap()
+                    .history()
+                    .last()
+                    .unwrap()
+                    .forward_commands(),
+                shown.commands
+            );
+        }
+    }
+    #[test]
+    fn native_lane_adoption_keeps_exact_batch() {
+        for ui in [true, false] {
+            let (api, _, clear) = lane_draft_fixture();
+            let make = || {
+                api.propose_commands(Batch::new("clear", vec![clear.clone()]), None)
+                    .unwrap()
+                    .draft_id
+            };
+            let adopt = |id| {
+                if ui {
+                    api.adopt_draft_from_trusted_ui(id, true)
+                } else {
+                    api.adopt_draft(id)
+                }
+            };
+            let bad = make();
+            // A value in the shown batch is no longer accepted by the live processor.
+            if let Some(Command::SetEffectParam(p)) = api
+                .drafts
+                .lock()
+                .unwrap()
+                .get_mut(&bad)
+                .unwrap()
+                .batch
+                .commands
+                .last_mut()
+            {
+                p.value = 7.0;
+            }
+            let before = api.snapshot().unwrap().revision();
+            assert!(adopt(bad).is_err());
+            assert_eq!(api.snapshot().unwrap().revision(), before);
+            let id = make();
+            // Simulate a draft made while the plug-in was missing.
+            api.drafts
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .batch
+                .commands
+                .truncate(1);
+            adopt(id).unwrap();
+            assert_eq!(
+                api.snapshot()
+                    .unwrap()
+                    .history()
+                    .last()
+                    .unwrap()
+                    .forward_commands(),
+                &[clear]
+            );
+        }
+    }
+    #[test]
+    fn native_lane_replace_uses_changed_points() {
+        let (api, _, clear) = lane_draft_fixture();
+        let id = api
+            .propose_commands(Batch::new("clear", vec![clear.clone()]), None)
+            .unwrap()
+            .draft_id;
+        let Command::ClearAutomation(c) = &clear else {
+            unreachable!()
+        };
+        let add = Command::AddAutomationPoint(float_core::AddAutomationPoint {
+            target: c.target.clone(),
+            at: float_core::ClipPlacement::Musical {
+                start: float_core::BeatTick::ZERO,
+            },
+            value: 0.9,
+            curve: None,
+        });
+        let new = api
+            .refine_draft(
+                id,
+                RefineRouting::Replace,
+                Batch::new("new", vec![clear.clone(), add, clear]),
+                None,
+                false,
+                None,
+            )
+            .unwrap()
+            .proposal
+            .draft_id;
+        assert!(
+            matches!(api.drafts.get(new).unwrap().batch.commands.last(),Some(Command::SetEffectParam(p)) if p.value==0.9)
+        );
+    }
+    #[test]
+    fn native_lane_draft_refinement() {
+        let (api, track, clear) = lane_draft_fixture();
         let rename = Command::RenameTrack(float_core::RenameTrack {
             track,
             name: "Pad".into(),
