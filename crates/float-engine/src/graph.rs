@@ -3174,6 +3174,11 @@ impl GraphCompiler {
                             _ => {}
                         }
                     }
+                    if self.offline_rendering {
+                        // This pool belongs to the serialized offline renderer.
+                        // A reused child follows this pass, not the one that started it.
+                        chain.set_offline_cancellation(self.offline_cancelled.clone());
+                    }
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),

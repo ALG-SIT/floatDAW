@@ -3192,7 +3192,7 @@ fn with_offline_graph_cancellable<T>(
     check_clap(&entry.graph, true)?;
     let output = render(&mut entry.graph);
     // Cancellation can interrupt a sandbox wait inside a block.
-    if !clap.is_empty() && cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) {
         return Err(EngineServiceError::ExportCancelled);
     }
     let output = output?;
@@ -10602,6 +10602,219 @@ mod offline_graph_cache_tests {
         for (index, (a, b)) in first.iter().zip(&second).enumerate() {
             assert!((a - b).abs() <= PCM_STEP, "sample {index}: {a} vs {b}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cancel_au_export_then_preview(component: &str) {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Au,
+                id: component.into(),
+            },
+            "Cancel recovery fixture",
+            0,
+        );
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![
+                held_note_track(effect),
+                float_core::Track::new(master, float_core::TrackKind::Master, "Master"),
+            ],
+            float_core::MixerState::new(Some(master)),
+            Vec::new(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("cancelled.wav");
+        let mut service = EngineService::new_with_compiler(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            16,
+            GraphCompiler::new().with_semantic_music_making_profile(),
+            false,
+        )
+        .unwrap();
+        service.set_export_manifest_dir(dir.path().join("manifests"));
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(0);
+        // Enter after live state capture with the fixture's committed state.
+        service
+            .export_audio_from_captured_snapshot(
+                ExportConfig {
+                    output_path: output.clone(),
+                    target_hz: 48_000,
+                    bits_per_sample: 24,
+                    range_kind: "project".into(),
+                    is_stem: false,
+                    tail_seconds: 0.0,
+                },
+                None,
+                Box::new(move |p| {
+                    let during_render = !p.done && p.progress > 0.0;
+                    let _ = progress_tx.send(p);
+                    if during_render {
+                        cancelled_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                }),
+            )
+            .unwrap();
+        loop {
+            let progress = progress_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(
+                !progress.done,
+                "export stopped before first rendered block: {:?}",
+                progress.error
+            );
+            if progress.progress > 0.0 {
+                break;
+            }
+        }
+        let started = Instant::now();
+        assert!(service.cancel_export());
+        cancelled_tx.send(()).unwrap();
+        let terminal = progress_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(terminal.done);
+        assert_eq!(terminal.error.as_deref(), Some("audio export cancelled"));
+        assert!(!output.exists());
+        let cached = || {
+            service
+                .offline_graph
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .graph
+                .native_plugin_editor(instance)
+                .unwrap()
+                .chain
+        };
+        let before = cached();
+        assert!(before.has_child_process());
+        eprintln!(
+            "{component}: export cancelled after first render progress in {:?}",
+            started.elapsed()
+        );
+        let preview = service
+            .render_current(0, 24_000)
+            .expect("preview after cancelling export");
+        assert!(
+            Arc::ptr_eq(&before, &cached()),
+            "preview must reuse the same child"
+        );
+        let peak = preview
+            .samples
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert_eq!(preview.samples.len(), 48_000);
+        assert!(peak > 1.0e-5);
+        eprintln!(
+            "{component}: preview frames={} peak={peak}",
+            preview.samples.len() / 2
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_au_preview_succeeds_after_cancelling_export() {
+        if std::env::var_os("FLOAT_PLUGIN_HOST").is_none() {
+            return;
+        }
+        cancel_au_export_then_preview("aumu:dls :appl");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires installed Vital AU and FLOAT_PLUGIN_HOST"]
+    fn vital_au_preview_succeeds_after_cancelling_export() {
+        cancel_au_export_then_preview("aumu:Vita:Tyte");
+    }
+
+    #[test]
+    fn export_cancels_receipt_wait_on_a_preview_processor() {
+        use float_plugin_sandbox::{
+            MIDI_PROBE_STALL_PARAMETER, SandboxBusBuffer, SandboxGainChain, SandboxParameterEvent,
+        };
+        let Some(host) = std::env::var_os("FLOAT_PLUGIN_HOST") else {
+            return;
+        };
+        let compiler = GraphCompiler::new()
+            .with_semantic_music_making_profile()
+            .with_max_block_frames(128);
+        let (project, _, _) = local_offline_processor(compiler.clone(), true, true);
+        let chain = Arc::new(
+            SandboxGainChain::spawn_tenant(host, "builtin-test:dev.floatdaw.sandbox-midi-probe", 0)
+                .unwrap(),
+        );
+        let media = PlaybackMedia::new();
+        let mut pool = crate::graph::BuiltinProcessorPool::default();
+        pool.insert_sandbox_for_test(
+            &project.tracks()[0].chain()[0],
+            project.meta().sample_rate(),
+            Arc::clone(&chain),
+        );
+        let graph = compiler
+            .clone()
+            .with_offline_rendering()
+            .compile_reusing(&project, &media, 1, &pool)
+            .unwrap();
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: playback_media_signature(&media),
+            max_block_frames: compiler.max_block_frames(),
+            graph,
+            prepared: Vec::new(),
+        }));
+        render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 512, None).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut export_compiler = compiler;
+        export_compiler.set_offline_cancellation(Arc::clone(&cancelled));
+        let result = with_offline_graph_cancellable(
+            &cache,
+            &export_compiler,
+            &project,
+            &media,
+            1,
+            OfflineGraphRenderContext {
+                export: true,
+                cancelled: &cancelled,
+                master_sum_target: None,
+            },
+            |graph| {
+                assert!(Arc::ptr_eq(&graph.offline_processors(None)[0].1, &chain));
+                let input = [SandboxBusBuffer::new(0, 2, 128)];
+                let output = [SandboxBusBuffer::new(0, 2, 128)];
+                assert!(chain.push_parameter_event(SandboxParameterEvent {
+                    sample_offset: 0,
+                    parameter_id: MIDI_PROBE_STALL_PARAMETER,
+                    value: 400.0,
+                }));
+                assert!(
+                    chain
+                        .process_bus_buffers_offline_block_checked(128, &input, &output)
+                        .is_ok()
+                );
+                let published = chain.input_submission_sequence_for_test();
+                cancelled.store(true, Ordering::Release);
+                // The child stalls this receipt for 400 ms. Cancellation must
+                // stop the next submit instead of waiting for it and publishing.
+                let got = chain.process_bus_buffers_offline_block_checked(128, &input, &output);
+                eprintln!(
+                    "receipt wait: {got:?}; sequence {published} -> {}",
+                    chain.input_submission_sequence_for_test()
+                );
+                assert!(got.is_err(), "export did not cancel its receipt wait");
+                Err::<(), _>(EngineServiceError::OfflinePluginProcessingFailed(
+                    project.tracks()[0].chain()[0].id(),
+                ))
+            },
+        );
+        assert!(
+            matches!(result, Err(EngineServiceError::ExportCancelled)),
+            "{result:?}"
+        );
     }
 
     #[test]

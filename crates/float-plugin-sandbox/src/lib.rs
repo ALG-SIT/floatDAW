@@ -1931,7 +1931,7 @@ pub struct SandboxGainChain {
     cross_process: bool,
     reset_requires_control_thread: bool,
     // Only private offline tenants get a stop flag. The RT paths never read it.
-    offline_cancelled: Option<Arc<AtomicBool>>,
+    offline_cancelled: Mutex<Option<Arc<AtomicBool>>>,
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: Arc<AtomicU64>,
     submission_gate: Arc<AtomicUsize>,
@@ -3643,7 +3643,7 @@ impl SandboxGainChain {
             true,
         );
         chain.latency_samples = chain.dynamic_latency_samples();
-        chain.offline_cancelled = cancelled;
+        chain.set_offline_cancellation(cancelled);
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 
@@ -3733,7 +3733,7 @@ impl SandboxGainChain {
             false,
         );
         chain.latency_samples = chain.dynamic_latency_samples();
-        chain.offline_cancelled = cancelled;
+        chain.set_offline_cancellation(cancelled);
         Ok(chain.with_host_executable(executable.as_ref()))
     }
 
@@ -3931,7 +3931,7 @@ impl SandboxGainChain {
 
             cross_process,
             reset_requires_control_thread,
-            offline_cancelled: None,
+            offline_cancelled: Mutex::new(None),
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence,
             submission_gate,
@@ -4154,6 +4154,22 @@ impl SandboxGainChain {
         })
     }
 
+    /// Binds the current serialized offline pass's cancellation token, or clears
+    /// the association for an uncancellable pass. Never call from an RT callback.
+    pub fn set_offline_cancellation(&self, cancelled: Option<Arc<AtomicBool>>) {
+        *self
+            .offline_cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancelled;
+    }
+
+    fn offline_cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.offline_cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     // Only the caller observes the pause bit. The broker must not independently
     // expire the same request while the child is restarting. Killing on caller
     // timeout closes stdout, so no later request can consume a stale response.
@@ -4161,12 +4177,13 @@ impl SandboxGainChain {
         &self,
         rx: &std::sync::mpsc::Receiver<String>,
         deadline: Instant,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
         let mut normal = Some(Instant::now() + SANDBOX_CONTROL_TIMEOUT);
         loop {
             let now = Instant::now();
-            if now >= deadline || stop_requested(self.offline_cancelled.as_deref()) {
+            if now >= deadline || stop_requested(cancelled) {
                 return Err(Timeout);
             }
             if self
@@ -4185,7 +4202,7 @@ impl SandboxGainChain {
                 return rx.try_recv().map_err(|_| Timeout);
             }
             let wait = (until - now).min(Duration::from_millis(10));
-            match recv_offline_reply(rx, wait, self.offline_cancelled.as_deref()) {
+            match recv_offline_reply(rx, wait, cancelled) {
                 Err(Timeout) => continue,
                 reply => return reply,
             }
@@ -4209,7 +4226,8 @@ impl SandboxGainChain {
         timeout: Duration,
         pause_for_restart: bool,
     ) -> Result<String, SandboxError> {
-        if stop_requested(self.offline_cancelled.as_deref()) {
+        let cancelled = self.offline_cancellation();
+        if stop_requested(cancelled.as_deref()) {
             return Err(SandboxError::Unhealthy);
         }
         let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
@@ -4255,8 +4273,8 @@ impl SandboxGainChain {
             .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?;
         let rx = rx.as_ref().ok_or(SandboxError::Unhealthy)?;
         let response = match clap_deadline {
-            Some(deadline) => self.recv_clap_control(rx, deadline),
-            None => recv_offline_reply(rx, timeout, self.offline_cancelled.as_deref()),
+            Some(deadline) => self.recv_clap_control(rx, deadline, cancelled.as_deref()),
+            None => recv_offline_reply(rx, timeout, cancelled.as_deref()),
         }
         .map_err(|_| {
             self.transport
@@ -7625,9 +7643,13 @@ impl SandboxGainChain {
         if expected == 0 {
             return true;
         }
+        if self.transport.output_sequence().load(Ordering::Acquire) >= expected {
+            return self.transport.has_output_block(expected);
+        }
+        let cancelled = self.offline_cancellation();
         let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
         while self.transport.output_sequence().load(Ordering::Acquire) < expected {
-            if stop_requested(self.offline_cancelled.as_deref())
+            if stop_requested(cancelled.as_deref())
                 || self.health() != PluginHealth::Available
                 || Instant::now() >= deadline
             {

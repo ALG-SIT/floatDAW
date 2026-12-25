@@ -15,6 +15,8 @@ VST3 offline resetをsandbox child指定のmain/control スレッドへ送る。
 
 VST3専用control-response 期限を100秒とし、既存90秒worker-quiesce 期限を包含する。他のcontrol operationとAU resetの期限は変えない。resetはhost RT コールバック外で実行し、shared-memory layoutとRT audio algorithmは変更しない。offline childはlive playback childと分離し、プロセッサーはoffline グラフ専用pool内でのみ再利用する。
 
+オフライン用の子を再利用するときは、子の起動時ではなく現在の描画に取り消しの旗を結び付ける。取り消しの旗を持たない試聴では関連付けを外す。子の待機処理は開始時に現在の旗を取得し、書き出しの取り消し要求は旗を交換・解除せずに観測する。再生用の子にはこの関連付けを行わない。
+
 ## 影響と制約
 
 外部プラグインを含む各offline passでsettlingを行う。内蔵音源のみのレンダリングには不要。reset失敗は不確実な音声を成功出力する代わりにexport エラーとなる。SDK上、非同期サンプル loading完了は依然確認できない。同期VST3 lifecycle処理中のcancellationは処理完了または期限まで保留され得る。後続settlingはレンダリング前にcancellationを検査するが、vendor callを即時中断する保証はない。
