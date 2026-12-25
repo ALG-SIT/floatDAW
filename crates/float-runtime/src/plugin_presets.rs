@@ -14,7 +14,7 @@
 //!   plug-in can read, so a Kontakt sound is reused from a state the plug-in
 //!   produced itself.
 //!
-//! The state bytes are handed to the plug-in unchanged, through the same
+//! NI effect parameter maps need a component envelope. Other states use the same
 //! `LoadPluginPreset` path as a restored project.
 
 use crate::plugin_catalog::PluginCatalogEntry;
@@ -490,6 +490,81 @@ fn au_sound_header(path: &Path, size: u64, modified_ms: u64) -> Option<PresetHea
     })
 }
 
+// Only these NI effects were verified with the v2 envelope (ADR-0111).
+fn ni_effect_id(target: &PresetTarget) -> Option<u32> {
+    let id = match target {
+        PresetTarget::Vst2Magic(id) => *id,
+        PresetTarget::Vst3Class(class) => {
+            let suffix = class.strip_prefix("565354")?;
+            u32::from_str_radix(suffix.get(..8)?, 16).ok()?
+        }
+        PresetTarget::AudioUnit(_) => return None,
+    };
+    matches!(
+        &id.to_be_bytes(),
+        b"Ni$Q" | b"Ni$M" | b"Ni$N" | b"Ni$L" | b"Ni$K" | b"Ni$I" | b"Ni$J"
+    )
+    .then_some(id)
+}
+
+fn nks_component_state(target: &PresetTarget, state: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(id) = ni_effect_id(target) else {
+        return Ok(state.to_vec());
+    };
+    const INVALID: &str = "The NKS effect parameters are invalid or unsupported.";
+    // A product ID alone does not imply a complete state. In particular a
+    // map containing only preset_state.component is silently ignored too.
+    let wrapped = state.starts_with(&id.to_le_bytes());
+    let mut end = if wrapped { 8 } else { 0 };
+    // Bound the metadata decoder's work. The observed maps are under 1 KiB.
+    if state.len() > MAX_META_CHUNK as usize || state.len() <= end {
+        return Err(INVALID.into());
+    }
+    let root = msgpack_value(state, &mut end, 0).ok_or(INVALID)?;
+    let component = if wrapped {
+        if !root["cached_preset_state"].is_object()
+            || !root["controller_maps"].is_object()
+            || !root["selected_preset_cache"].is_number()
+        {
+            return Err(INVALID.into());
+        }
+        &root["preset_state"]["component"]
+    } else if state.starts_with(b"\x81\xaaparameters") {
+        &root
+    } else {
+        return Err(INVALID.into());
+    };
+    let parameters = component["parameters"].as_object().ok_or(INVALID)?;
+    if parameters.is_empty()
+        || !parameters.values().all(|entry| {
+            entry.as_object().is_some_and(|fields| fields.len() == 1)
+                && (entry["value"].is_boolean() || entry["value"].is_number())
+        })
+        || !matches!(&state[end..], [] | [0])
+    {
+        return Err(INVALID.into());
+    }
+    if wrapped {
+        return Ok(state.to_vec());
+    }
+    // Preserve the original numeric encodings. Some PCHK chunks include a
+    // trailing zero; it terminates the envelope, not the nested MessagePack.
+    let mut wrapped = id.to_le_bytes().to_vec();
+    wrapped.extend_from_slice(&2_u32.to_le_bytes());
+    // The two preset slots share the same metadata. Use the empty slot's
+    // defaults, never a factory path, controller assignments or another sound.
+    const PRESET_METADATA: &[u8] =
+        b"\xaais_changed\xc2\xabpreset_info\x83\xa8filename\xa0\xaais_factory\xc3\xa4name\xa0";
+    wrapped.extend_from_slice(b"\x84\xb3cached_preset_state\x83\xa9component\xc0");
+    wrapped.extend_from_slice(PRESET_METADATA);
+    wrapped.extend_from_slice(b"\xafcontroller_maps\x80\xacpreset_state\x83\xa9component");
+    wrapped.extend_from_slice(&state[..end]);
+    wrapped.extend_from_slice(PRESET_METADATA);
+    wrapped.extend_from_slice(b"\xb5selected_preset_cache\x00");
+    wrapped.push(0);
+    Ok(wrapped)
+}
+
 /// The plug-in state stored in a preset file.
 pub(crate) fn read_state(header: &PresetHeader) -> Result<Vec<u8>, String> {
     let size = std::fs::metadata(&header.path)
@@ -502,12 +577,12 @@ pub(crate) fn read_state(header: &PresetHeader) -> Result<Vec<u8>, String> {
         PresetSource::Nks => {
             let chunks = nks_chunks(&header.path, false)
                 .ok_or_else(|| "The NKS preset file is not valid.".to_owned())?;
-            chunks
+            let state = chunks
                 .get(b"PCHK")
                 .and_then(|chunk| chunk.get(4..))
                 .filter(|state| !state.is_empty())
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| "The NKS preset has no plug-in state.".to_owned())
+                .ok_or("The NKS preset has no plug-in state.")?;
+            nks_component_state(&header.target, state)
         }
         PresetSource::Vst3Preset | PresetSource::Library => {
             if let PresetTarget::AudioUnit(expected) = &header.target {
@@ -919,6 +994,97 @@ mod tests {
             availability_reason: None,
             enabled: true,
             bundle_path: None,
+        }
+    }
+
+    fn nks_state(target: PresetTarget, state: &[u8]) -> Result<Vec<u8>, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = nks_file(dir.path(), "Synthetic", vec![], state);
+        read_state(&PresetHeader {
+            path,
+            source: PresetSource::Nks,
+            name: "Synthetic".into(),
+            target,
+            vendor: None,
+            bank: vec![],
+            tags: vec![],
+            size: 0,
+            modified_ms: 0,
+        })
+    }
+
+    #[test]
+    fn nks_ni_effects_wrap_parameters_in_the_v2_component_state() {
+        let state = b"\x81\xaaparameters\x81\xa4gain\x81\xa5value\x01";
+        for magic in [
+            b"Ni$Q", b"Ni$M", b"Ni$N", b"Ni$L", b"Ni$K", b"Ni$I", b"Ni$J",
+        ] {
+            let id = u32::from_be_bytes(*magic);
+            for target in [
+                PresetTarget::Vst2Magic(id),
+                PresetTarget::Vst3Class(format!("565354{id:08X}000000000000000000")),
+            ] {
+                let wrapped = nks_state(target.clone(), state).unwrap();
+                assert_eq!(&wrapped[..4], &[magic[3], b'$', b'i', b'N']);
+                assert_eq!(&wrapped[4..8], &[2, 0, 0, 0]);
+                let mut end = 8;
+                let root = msgpack_value(&wrapped, &mut end, 0).unwrap();
+                assert_eq!(root["preset_state"]["component"], msgpack(state).unwrap());
+                let empty = serde_json::json!({
+                    "component": null,
+                    "is_changed": false,
+                    "preset_info": {"filename": "", "is_factory": true, "name": ""}
+                });
+                assert_eq!(root["cached_preset_state"], empty);
+                assert_eq!(root["preset_state"]["preset_info"], empty["preset_info"]);
+                assert_eq!(root["preset_state"]["is_changed"], false);
+                assert_eq!(root["controller_maps"], serde_json::json!({}));
+                assert_eq!(root["selected_preset_cache"], 0);
+                assert_eq!(&wrapped[end..], &[0]);
+                let padded = [state.as_slice(), &[0]].concat();
+                assert_eq!(nks_state(target, &padded).unwrap(), wrapped);
+            }
+        }
+    }
+
+    #[test]
+    fn nks_other_products_and_complete_states_pass_through() {
+        let state = b"\x81\xaaparameters\x81\xa4gain\x81\xa5value\x01";
+        for magic in [b"Ni$H", b"Ni$O", b"Acme"] {
+            let target = PresetTarget::Vst2Magic(u32::from_be_bytes(*magic));
+            assert_eq!(nks_state(target, state).unwrap(), state);
+        }
+        let raum = PresetTarget::Vst2Magic(u32::from_be_bytes(*b"Ni$Q"));
+        let complete = nks_state(raum.clone(), state).unwrap();
+        assert_eq!(nks_state(raum, &complete).unwrap(), complete);
+    }
+
+    #[test]
+    fn nks_ni_effects_reject_invalid_parameters_before_storing_state() {
+        let raum = PresetTarget::Vst2Magic(u32::from_be_bytes(*b"Ni$Q"));
+        for malformed in [
+            b"Q$iN".as_slice(),
+            b"Q$iN\x02\0\0\0\x80\0",
+            b"Q$iN\x02\0\0\0\x81\xacpreset_state\x81\xa9component\x81\xaaparameters\x81\xa4gain\x81\xa5value\x01\0",
+            b"\x81\xa5other\x80",
+        ] {
+            assert_eq!(
+                nks_state(raum.clone(), malformed).unwrap_err(),
+                "The NKS effect parameters are invalid or unsupported."
+            );
+        }
+        for payload in [
+            &b""[..],
+            b"\x80",
+            b"\x81\xa4gain\x80",
+            b"\x81\xa4gain\x81\xa5value\xc0",
+            b"\x81\xa4gain\x81\xa5value\x01\xff",
+        ] {
+            let state = [b"\x81\xaaparameters".as_slice(), payload].concat();
+            assert_eq!(
+                nks_state(raum.clone(), &state).unwrap_err(),
+                "The NKS effect parameters are invalid or unsupported."
+            );
         }
     }
 
