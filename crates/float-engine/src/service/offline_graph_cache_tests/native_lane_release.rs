@@ -449,17 +449,32 @@ fn native_lane_multiple_deletes_freeze_last_point_and_fail_atomically() {
 }
 #[test]
 fn native_lane_capture_crosses_generated_alias_only() {
-    for explicit in [false, true] {
+    for (explicit, initial) in [
+        (false, None),
+        (false, Some(0.6)),
+        (false, Some(0.25)),
+        (true, Some(0.25)),
+    ] {
         let (mut s, id) = fixture();
-        apply(
-            &mut s,
-            vec![set(id, "0", 0.25), lane_command(id, "gain", Some(0.25))],
-        );
+        if let Some(v) = initial {
+            apply(&mut s, vec![set(id, "0", v)]);
+        }
+        apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
         let mut commands = vec![lane_command(id, "gain", None)];
         if explicit {
             commands.push(set(id, "0", 0.25));
         }
-        apply(&mut s, commands);
+        if !explicit && initial.is_none() {
+            let batch = s
+                .freeze_lanes(Batch::new("approve", commands), &lane_context())
+                .unwrap();
+            let ctx = lane_context()
+                .with_lane_writes(batch.commands[1..].to_vec())
+                .frozen();
+            s.apply_batch(batch, ctx).unwrap();
+        } else {
+            apply(&mut s, commands);
+        }
         s.bus
             .apply_plugin_state_maintenance(
                 Batch::new(
@@ -486,7 +501,46 @@ fn native_lane_capture_crosses_generated_alias_only() {
                 .is_some(),
             !explicit
         );
+        if initial.is_some() && !explicit {
+            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+            s.bus.undo(&policy, false).unwrap(); // before adding the lane
+            assert!(
+                clap_edit_effect(s.project(), id)
+                    .unwrap()
+                    .state_ref()
+                    .is_some()
+            );
+            s.bus.undo(&policy, false).unwrap(); // before the user's own write
+            assert!(
+                clap_edit_effect(s.project(), id)
+                    .unwrap()
+                    .state_ref()
+                    .is_none()
+            );
+        }
     }
+}
+#[test]
+fn native_lane_frozen_preview_and_invalid_commit() {
+    let (mut s, id) = fixture();
+    apply(&mut s, vec![lane_command(id, "gain", Some(0.4))]);
+    let batch = Batch::new("clear", vec![lane_command(id, "gain", None)]);
+    assert_eq!(
+        s.freeze_lanes(batch.clone(), &lane_context().frozen())
+            .unwrap()
+            .commands
+            .len(),
+        1
+    );
+    let mut bad = batch;
+    let write = set(id, "gain", 7.);
+    bad.commands.push(write.clone());
+    let ctx = lane_context().with_lane_writes(vec![write]).frozen();
+    assert!(matches!(
+        s.apply_batch(bad, ctx),
+        Err(EngineServiceError::GraphPublicationConflict)
+    ));
+    assert_eq!(s.project().tracks()[0].automation()[0].points().len(), 1);
 }
 #[test]
 fn native_lane_bypass_retains_child() {
@@ -537,6 +591,15 @@ fn native_lane_missing_child_clears_without_writing() {
             .unwrap();
     assert!(s.runtime.native_plugin_editor(id).is_none());
     apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+    // The same clear, reviewed while the processor was present, must fail atomically.
+    let write = set(id, "gain", 0.25);
+    let shown = Batch::new("shown", vec![lane_command(id, "gain", None), write.clone()]);
+    let ctx = lane_context().with_lane_writes(vec![write]).frozen();
+    assert!(matches!(
+        s.apply_batch(shown, ctx),
+        Err(EngineServiceError::GraphPublicationConflict)
+    ));
+    assert_eq!(s.project().tracks()[0].automation()[0].points().len(), 1);
     apply(&mut s, vec![lane_command(id, "gain", None)]);
     assert!(
         clap_edit_effect(s.project(), id)

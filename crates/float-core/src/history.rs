@@ -74,6 +74,7 @@ pub(crate) struct PluginStateIdentity {
     latency_samples: u32,
     media_slots: Vec<Option<crate::MediaId>>,
     params: std::collections::BTreeMap<String, f64>,
+    pub(crate) derived: std::collections::BTreeSet<String>,
     enabled: bool,
 }
 
@@ -85,16 +86,19 @@ impl PluginStateIdentity {
             latency_samples: effect.latency_samples(),
             media_slots: effect.media_slots().to_vec(),
             params: effect.params().clone(),
+            derived: Default::default(),
             enabled: effect.enabled(),
         }
     }
 
     fn matches(&self, effect: &crate::EffectInstance) -> bool {
+        let authored = |(k, _): &(&String, &f64)| !self.derived.contains(*k);
+        let saved = self.params.iter().filter(authored);
         effect.plugin_id() == &self.plugin_id
             && effect.stable_slot_id() == self.stable_slot_id
             && effect.latency_samples() == self.latency_samples
             && effect.media_slots() == self.media_slots
-            && effect.params() == &self.params
+            && effect.params().iter().filter(authored).eq(saved)
             && effect.enabled() == self.enabled
     }
 }

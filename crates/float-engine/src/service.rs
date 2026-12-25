@@ -5000,6 +5000,23 @@ impl EngineService {
     ) -> Result<Batch, EngineServiceError> {
         use crate::graph::sandbox_parameter_id as key;
         use Command::{ClearAutomation, DeleteAutomationPoint, LoadPluginPreset, SetEffectParam};
+        let accepts = |id, k, value| {
+            self.runtime.native_plugin_editor(id).is_some_and(|e| {
+                let params = e.chain.plugin_parameters();
+                e.chain.parameter_event_is_valid(lane_event(k, value))
+                    && (params.is_empty() || params.iter().any(|p| p.id == k && !p.read_only))
+            })
+        };
+        if context.frozen_batch {
+            for c in &context.lane_writes {
+                if let SetEffectParam(x) = c
+                    && !key(&x.param_id).is_some_and(|k| accepts(x.instance, k, x.value))
+                {
+                    return Err(EngineServiceError::GraphPublicationConflict);
+                }
+            }
+            return Ok(batch);
+        }
         if !batch
             .commands
             .iter()
@@ -5008,10 +5025,12 @@ impl EngineService {
             return Ok(batch);
         }
         let pos = self.transport().position();
-        let inherited = |id, k| {
+        let inherited = |id, k, lane: &float_core::AutomationLane| {
             context.lane_writes.iter().find_map(|c| match c {
                 SetEffectParam(x) if x.instance == id && key(&x.param_id) == Some(k) => {
-                    Some(x.value)
+                    native_lanes(self.project())
+                        .any(|(dest, old, _)| dest == (id, k) && old == lane)
+                        .then_some(x.value)
                 }
                 _ => None,
             })
@@ -5037,15 +5056,10 @@ impl EngineService {
                 if target.split_once(':').is_some_and(|(i, n)| {
                     n == name && uuid::Uuid::parse_str(i).ok() == Some(id.as_uuid())
                 }) && let Some(value) =
-                    inherited(id, k).or_else(|| crate::graph::lane_value(p, lane, pos))
+                    inherited(id, k, lane).or_else(|| crate::graph::lane_value(p, lane, pos))
                     && let Some(e) = clap_edit_effect(p, id)
-                    && let Some(editor) = self.runtime.native_plugin_editor(id)
-                    && editor.chain.parameter_event_is_valid(lane_event(k, value))
+                    && accepts(id, k, value)
                 {
-                    let params = editor.chain.plugin_parameters();
-                    if !params.is_empty() && !params.iter().any(|p| p.id == k && !p.read_only) {
-                        continue;
-                    }
                     let identity = (e.stable_slot_id().to_owned(), e.plugin_id().clone());
                     let data = (identity, name.to_owned(), value);
                     writes.insert((id.as_uuid(), k), data);
@@ -5085,7 +5099,10 @@ impl EngineService {
         }
         let count = batch.commands.len();
         let batch = self.freeze_lanes(batch, &context)?;
-        let context = context.with_lane_writes(batch.commands[count..].to_vec());
+        let mut context = context;
+        if !context.frozen_batch {
+            context.lane_writes = batch.commands[count..].to_vec();
+        }
         // The self-CLAP profile already refuses foreign processors with its own error.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;

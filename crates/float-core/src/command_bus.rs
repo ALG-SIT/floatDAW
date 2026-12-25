@@ -167,6 +167,8 @@ pub struct ApplyContext {
     pub lineage_summary: Option<crate::LineageSummary>,
     /// Derived lane writes, separate from authored sound edits.
     pub lane_writes: Vec<Command>,
+    /// The caller supplied the exact batch shown for adoption or audition.
+    pub frozen_batch: bool,
     source: ActionSource,
     action_id: Option<ActionId>,
     undo_group: Option<UndoGroup>,
@@ -188,6 +190,7 @@ impl ApplyContext {
             action_id: None,
             undo_group: None,
             lane_writes: Vec::new(),
+            frozen_batch: false,
         }
     }
 
@@ -206,9 +209,15 @@ impl ApplyContext {
             action_id: None,
             undo_group: None,
             lane_writes: Vec::new(),
+            frozen_batch: false,
         }
     }
 
+    /// Do not re-expand an already reviewed batch, even when it has no derived writes.
+    pub fn frozen(mut self) -> Self {
+        self.frozen_batch = true;
+        self
+    }
     /// Keep the value of a lane already evaluated by the parent proposal.
     pub fn with_lane_writes(mut self, writes: Vec<Command>) -> Self {
         self.lane_writes = writes;
@@ -767,7 +776,7 @@ impl CommandBus {
             context.undo_group,
         );
 
-        for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {
+        for (instance, mut identity, old_hash, new_hash, clear_parameter_overrides) in changes {
             if let Some((undo, retiring)) = departure
                 && retiring.contains(&instance)
             {
@@ -812,6 +821,17 @@ impl CommandBus {
                 .position(is_explicit_boundary)
                 .map_or(self.history.len(), |offset| self.history_cursor + offset);
             if start < end {
+                // Only automatically frozen overrides within these authored boundaries may differ.
+                for entry in &self.history[start..end] {
+                    let commands = entry.forward_commands();
+                    for c in &commands[commands.len() - entry.lane_writes..] {
+                        if let Command::SetEffectParam(x) = c
+                            && x.instance == instance
+                        {
+                            identity.derived.insert(x.param_id.clone());
+                        }
+                    }
+                }
                 for entry in &mut Arc::make_mut(&mut self.history)[start..end] {
                     entry.rebase_plugin_state_ref(
                         instance,
@@ -1205,6 +1225,7 @@ impl CommandBus {
             context.undo_group,
         );
 
+        // The suffix check bounds lane_writes by the immutable forward command count.
         if entry.forward_commands().ends_with(&context.lane_writes) {
             entry.lane_writes = context.lane_writes.len();
         }
