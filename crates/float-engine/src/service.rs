@@ -8250,8 +8250,9 @@ impl EngineService {
             // captured state, not replay older overrides on top of that state.
             // An external CLAP may still be waiting for its first process event.
             // Its retiring blob alone does not supersede explicit host values.
-            let authoritative =
-                authoritative || (retiring && !boundary.is_some_and(|b| b.chain.is_clap_child()));
+            let authoritative = (authoritative
+                || (retiring && !boundary.is_some_and(|b| b.chain.is_clap_child())))
+                && !boundary.is_some_and(|b| b.token.native_restore_pending());
             let state_ref = if let CaptureProjection::Retiring { blobs, .. } = &mut projection {
                 let hash = blake3::hash(bytes).to_hex().to_string();
                 blobs.entry(hash.clone()).or_insert_with(|| bytes.clone());

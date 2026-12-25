@@ -641,3 +641,116 @@ fn native_lane_delivered_once_including_history() {
     s.redo(&policy, false).unwrap();
     assert_eq!(FOREIGN_WRITES.get(), 0, "redo");
 }
+fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
+    let chain = s.runtime.native_plugin_editor(id).unwrap().chain;
+    assert!(chain.acknowledge_editor_external_state_change(0));
+    let token = chain.editor_capture_token_after_settlement().unwrap();
+    assert!(token.requires_authoritative_commit());
+    let captured = crate::graph::ExternalPluginStateCapture {
+        states: vec![(id, 0.8f64.to_le_bytes().to_vec())],
+        failed_instances: vec![],
+        sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
+            instance: id,
+            chain,
+            token,
+        }],
+    };
+    assert!(
+        s.persist_captured_live_plugin_states(path, &captured)
+            .unwrap()
+            .is_empty()
+    );
+    float_persist::save_project(path, s.project(), s.bus.revision(), "capture").unwrap();
+}
+#[test]
+fn native_lane_pending_capture() {
+    for later in [false, true] {
+        let (mut s, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+        let mut rt = s.take_rt_processor().unwrap();
+        for _ in 0..20 {
+            rt.process(&mut [0.; 256]);
+            thread::sleep(Duration::from_millis(3));
+        }
+        let mut commands = vec![lane_command(id, "gain", None)];
+        if later {
+            commands.push(set(id, "gain", 0.6));
+        }
+        apply(&mut s, commands);
+        capture_knob(&mut s, id, dir.path());
+        let saved = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        assert_eq!(
+            clap_edit_effect(saved.project(), id)
+                .unwrap()
+                .params()
+                .get("gain"),
+            Some(&if later { 0.6 } else { 0.25 })
+        );
+    }
+}
+#[test]
+fn native_lane_window_capture_history() {
+    for (undo_first, extra) in [(false, false), (true, false), (false, true)] {
+        let (mut s, id) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        apply(&mut s, vec![set(id, "gain", 0.6)]);
+        apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);
+        apply(&mut s, vec![lane_command(id, "gain", None)]);
+        if undo_first {
+            s.undo(&policy, false).unwrap();
+        }
+        if extra {
+            apply(&mut s, vec![lane_command(id, "1", Some(0.2))]);
+        }
+        let mut rt = s.take_rt_processor().unwrap();
+        for _ in 0..20 {
+            rt.process(&mut [0.; 256]);
+            thread::sleep(Duration::from_millis(3));
+        }
+        capture_knob(&mut s, id, dir.path());
+        let saved = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let e = clap_edit_effect(saved.project(), id).unwrap();
+        assert!(e.params().is_empty());
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), e.state_ref().unwrap()).unwrap(),
+            0.8f64.to_le_bytes()
+        );
+        if extra {
+            s.bus.undo(&policy, false).unwrap();
+            assert!(
+                clap_edit_effect(s.project(), id)
+                    .unwrap()
+                    .params()
+                    .is_empty()
+            );
+        }
+        if !undo_first {
+            s.bus.undo(&policy, false).unwrap();
+            assert_eq!(
+                s.project().tracks()[0].automation()[0].points()[0].value,
+                0.25
+            );
+            assert_eq!(
+                clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+                0.6
+            );
+            s.bus.undo(&policy, false).unwrap();
+            assert_eq!(
+                clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+                0.6
+            );
+            s.bus.redo(&policy, false).unwrap();
+        }
+        s.bus.redo(&policy, false).unwrap();
+        assert_eq!(
+            clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+            0.25
+        );
+    }
+}

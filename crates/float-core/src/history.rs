@@ -149,7 +149,8 @@ impl SnapshotRef {
                     hash: new_hash.to_owned(),
                 });
                 if clear_parameter_overrides {
-                    effect.clear_params();
+                    // A window edit belongs to the blob, not to either side of a lane edit.
+                    effect.retain_params(&identity.derived);
                 }
             }
         }

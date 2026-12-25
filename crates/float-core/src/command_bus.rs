@@ -821,8 +821,17 @@ impl CommandBus {
                 .position(is_explicit_boundary)
                 .map_or(self.history.len(), |offset| self.history_cursor + offset);
             if start < end {
-                // Only automatically frozen overrides within these authored boundaries may differ.
-                for entry in &self.history[start..end] {
+                // Walk outward from the save cursor: unrelated edits on the current
+                // side use the blob. Crossing a clear preserves both Undo and Redo values.
+                let history = Arc::make_mut(&mut self.history);
+                for i in (start..self.history_cursor)
+                    .rev()
+                    .chain(self.history_cursor..end)
+                {
+                    if i == self.history_cursor {
+                        identity.derived.clear();
+                    }
+                    let entry = &mut history[i];
                     let commands = entry.forward_commands();
                     for c in &commands[commands.len() - entry.lane_writes..] {
                         if let Command::SetEffectParam(x) = c
@@ -831,8 +840,7 @@ impl CommandBus {
                             identity.derived.insert(x.param_id.clone());
                         }
                     }
-                }
-                for entry in &mut Arc::make_mut(&mut self.history)[start..end] {
+
                     entry.rebase_plugin_state_ref(
                         instance,
                         &identity,

@@ -1721,6 +1721,7 @@ pub struct SandboxEditorCaptureToken {
     read_sequence: u64,
     restore_revision: u64,
     uncertainty_revision: u64,
+    native_restore_pending: bool,
     authoritative_capture_required: bool,
     protected_sequence: u64,
     vendor_sequence: u64,
@@ -1730,6 +1731,10 @@ pub struct SandboxEditorCaptureToken {
 }
 
 impl SandboxEditorCaptureToken {
+    /// Sampled under callback exclusion, before reading the vendor blob.
+    pub const fn native_restore_pending(self) -> bool {
+        self.native_restore_pending
+    }
     /// Whether this boundary needs an authoritative full-state commit before
     /// editor uncertainty can be cleared.
     pub const fn requires_authoritative_commit(self) -> bool {
@@ -5561,6 +5566,7 @@ impl SandboxGainChain {
             return None;
         }
         Some(SandboxEditorCaptureToken {
+            native_restore_pending: self.native_restore_pending.load(Ordering::Acquire),
             event_sequence,
             read_sequence,
             restore_revision: self.editor_restore_revision.load(Ordering::Acquire),
