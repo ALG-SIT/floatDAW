@@ -1957,6 +1957,10 @@ pub struct SandboxGainChain {
     render_cursor: AtomicU64,
     output_sequence: AtomicU64,
     offline_render_base: AtomicU64,
+    // Parent-only provenance for the single unpublished input. The shared
+    // per-block mask cannot distinguish individual points in a mixed packet.
+    staged_generated: [AtomicBool; MAX_BLOCK_PARAM_EVENTS],
+    staged_base_gain: AtomicU64,
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
     /// Frames already assembled into the next packet by an accumulating host
@@ -4022,6 +4026,8 @@ impl SandboxGainChain {
             render_cursor: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
             offline_render_base: AtomicU64::new(0),
+            staged_generated: std::array::from_fn(|_| AtomicBool::new(false)),
+            staged_base_gain: AtomicU64::new(1.0_f64.to_bits()),
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
             event_offset_base: AtomicU32::new(0),
@@ -4519,7 +4525,53 @@ impl SandboxGainChain {
         if self.accepts_midi {
             self.transport.discard_staged_offline_midi(base + 1);
         }
+        if !self.clap_child {
+            self.discard_staged_offline_automation(base + 1);
+        }
         self.queue_offline_controllers(&[64, 123])
+    }
+
+    // The offline owner is serialized. Keep committed controls in order even
+    // when a cancelled block interleaved them with generated automation.
+    fn discard_staged_offline_automation(&self, sequence: u64) {
+        let t = &self.transport;
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        if t.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32
+            || t.parameter_origins(block).load(Ordering::Acquire) & 1 == 0
+        {
+            return;
+        }
+        let count = t
+            .param_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        let mut kept = 0;
+        let mut gain = self.staged_base_gain.load(Ordering::Relaxed);
+        for i in 0..count {
+            if self.staged_generated[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let id = t.param_event_id(block, i).load(Ordering::Relaxed);
+            let value = t.param_event_value(block, i).load(Ordering::Relaxed);
+            if id == 0 {
+                gain = value;
+            }
+            if kept != i {
+                t.param_event_id(block, kept).store(id, Ordering::Relaxed);
+                t.param_event_value(block, kept)
+                    .store(value, Ordering::Relaxed);
+                t.param_event_offset(block, kept).store(
+                    t.param_event_offset(block, i).load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                self.staged_generated[kept].store(false, Ordering::Relaxed);
+            }
+            kept += 1;
+        }
+        t.gain_bits().store(gain, Ordering::Release);
+        t.parameter_origins(block).fetch_and(!1, Ordering::AcqRel);
+        t.param_event_count(block)
+            .store(kept as u32, Ordering::Release);
     }
 
     /// Queues All Sound Off before the final silent drain of offline warmup.
@@ -5947,6 +5999,14 @@ impl SandboxGainChain {
             .parameter_origins(block)
             .fetch_or(origin, Ordering::AcqRel);
         let index = current_count as usize;
+        self.staged_generated[index].store(origin == 1, Ordering::Relaxed);
+        // The gain fixture reads a mirror updated immediately, before publication.
+        if index == 0 {
+            self.staged_base_gain.store(
+                self.transport.gain_bits().load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         let sample_offset = event
             .sample_offset
             .saturating_add(self.event_offset_base.load(Ordering::Acquire));
@@ -14002,8 +14062,7 @@ impl SandboxTransport {
         if self.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32 {
             return;
         }
-        // Notes and controllers are rebuilt from the new timeline. Parameter
-        // events may be pending committed values, so leave their queue alone.
+        // Notes and controllers are rebuilt from the new timeline.
         self.note_event_count(block).store(0, Ordering::Release);
     }
 
