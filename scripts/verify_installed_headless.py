@@ -464,6 +464,10 @@ def main():
         missing = [name for name, present in report['installed_binary_presence'].items() if not present]
         if missing:
             raise RuntimeError('installed binaries missing: ' + ', '.join(missing))
+        for name in ('LICENSE', 'NOTICE', 'third-party-notices/lucide.txt'):
+            path = resources / name
+            if not path.is_file() or not path.stat().st_size:
+                raise RuntimeError(f'installed license notice is missing: {name}')
         lame_resources = resources / 'third-party' / 'lame'
         report['lame_resource_dir'] = str(lame_resources)
         report['lame_resource_validation'] = verify_lame_resources(lame_resources)
