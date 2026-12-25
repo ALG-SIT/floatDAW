@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run against an SDK-enabled directory containing floatctl and its sidecars.
+# Optionally use a prebuilt adelay.vst3; otherwise build it from the SDK.
 set -euo pipefail
 bin=$(realpath "${1:-target/release}")
 work=$(mktemp -d)
@@ -7,13 +8,13 @@ trap 'rm -rf "$work"' EXIT
 export HOME="$work" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
 export FLOAT_VST3_SEARCH_PATHS="$work/plugins"
 unset DISPLAY WAYLAND_DISPLAY PYTHONOPTIMIZE
-cmake -S "${STEINBERG_VST3_SDK_DIR:?}" -B "$work/build" -DCMAKE_BUILD_TYPE=Release \
-    -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF \
-    -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=ON -DSMTG_CREATE_PLUGIN_LINK=OFF \
-    -DSMTG_RUN_VST_VALIDATOR=OFF
-cmake --build "$work/build" --target adelay -j 4
+fixture=${2:-${FLOAT_VST3_FIXTURE:-}}
+if [[ -z $fixture ]]; then
+  bash "$(dirname "$0")/build-linux-vst3-fixture.sh" "$work/build"
+  fixture=$work/build/VST3/Release/adelay.vst3
+fi
 mkdir "$FLOAT_VST3_SEARCH_PATHS"
-cp -R "$work/build/VST3/Release/adelay.vst3" "$FLOAT_VST3_SEARCH_PATHS/"
+cp -R "$fixture" "$FLOAT_VST3_SEARCH_PATHS/adelay.vst3"
 python3 -u - "$bin" "$work" <<'PY'
 import fcntl, json, math, os, resource, subprocess, sys, time, uuid, wave
 from contextlib import contextmanager

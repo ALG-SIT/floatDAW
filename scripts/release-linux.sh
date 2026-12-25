@@ -37,9 +37,12 @@ archive="float-daw-$version-linux-$arch.tar.gz"
 
 # 配布物はdebと展開版の両方とし、それぞれにチェックサムを付ける。
 # 受け入れ試験の前に、package-linux.shが生成したチェックサムで展開版の完全性を確認する。
-cp "$deb" "$out/"
+deb_name=${deb##*/}
+# Keep the checksum valid under GitHub Release's existing Float.DAW_* name.
+deb_name=${deb_name// /.}
+cp "$deb" "$out/$deb_name"
 (cd "$out" && sha256sum -c "$archive.sha256")
-(cd "$out" && sha256sum "$(basename "$deb")" >"$(basename "$deb").sha256")
+(cd "$out" && sha256sum -- "$deb_name" >"$deb_name.sha256")
 
 # 展開後の受け入れ試験。レポートは未使用の絶対パスへ書き出す。
 work=$(mktemp -d)

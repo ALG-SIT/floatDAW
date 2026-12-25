@@ -1,5 +1,7 @@
 # Float DAW Linux 展開版
 
+Fedora 向け RPM と GUI 向け AppImage は [Linux のインストールとネイティブ配布物](https://github.com/ALG-SIT/floatDAW/blob/main/docs/linux_native_packages.md) を参照。
+
 展開版（tar.gz）はインストール不要。OS の共有ライブラリは同梱しない。配布する版は Ubuntu 24.04 でビルドするので、glibc 2.39 以上の環境を前提にする（実際の下限は Release workflow の「Record glibc floor of shipped binaries」に実行ファイルごとに記録される）。Debian 13 と Ubuntu 26.04 では使い方に合わせて次を用意する。
 
 - **GTK なしで編集・書き出し**：展開先の `floatctl launch` は、`--no-audio` の有無によらず隣の `float-headless` を使う。`--no-audio` を付ければ音声機器も不要だが、ALSA と D-Bus の共有ライブラリは起動時に必要。最小環境では `apt-get install --no-install-recommends libasound2t64 libdbus-1-3 libstdc++6` を実行し、`ldd ./float-headless` で不足を確認する。GUI に依存する外部プラグインの動作は別途確認が必要。
@@ -99,7 +101,7 @@ scripts/verify-linux-headless.sh --portable "$PORTABLE" "$REPORT_DIR" debian:13-
 
 各環境の `cache.txt`、`ldd.txt`、`sha256.txt` と `report.json` で、GUI ライブラリの不在、実行ファイル、再起動前後の編集結果と WAV を確認する。
 
-GitHub では `.github/workflows/release.yml` の `linux-portable` job が同じ手順を `v*` タグのpushか手動実行で行う。deb をビルドし、展開版とチェックサムを作り、受け入れ試験を通した成果物をworkflow artifactへ置く。`publish` 入力またはタグでのみ draft release へアップロードし、公開はこの自動化の範囲外で個別に判断する。
+GitHub では `.github/workflows/release.yml` の `linux-portable` job が同じ手順を `v*` タグのpushか手動実行で行う。deb と展開版に加え、RPM と AppImage を作る。4 形式すべての受け入れ試験と個別の SHA-256 検査を通ってから workflow artifact へ置く。`publish` 入力またはタグでのみ draft release へアップロードし、公開はこの自動化の範囲外で個別に判断する。
 
 ### 音声・ミキサー検証（画面・音声機器不要）
 
@@ -124,7 +126,7 @@ python3 scripts/verify_linux_audio.py --install-root "$EXTRACTED_OR_USR_BIN" --o
 
 deb は Desktop Entry（`Exec=float-desktop %f`）と、`*.floatproj` を `application/x-floatdaw-project` に結ぶ MIME 定義（`/usr/share/mime/packages/float-daw-project.xml`）を入れる。導入時に dpkg の trigger が MIME データベースと `mimeinfo.cache` を更新するため、ファイルマネージャーのダブルクリックは `float-desktop <path>.floatproj` で起動する。ファイルを複数選ぶと、ファイルごとに別プロセスが起動する（起動中のウィンドウへの切り替えは未対応）。展開版（tar.gz）は関連付けを登録しない。
 
-テンプレートは `apps/desktop/src-tauri/linux/` にあり、`tauri.conf.json` の `bundle.linux.deb` と `bundle.linux.rpm` が `desktopTemplate` と `files` で参照する。rpm も同じ設定だが、受け入れ試験は未整備。
+テンプレートは `apps/desktop/src-tauri/linux/` にあり、`tauri.conf.json` の `bundle.linux.deb` と `bundle.linux.rpm` が `desktopTemplate` と `files` で参照する。RPM は Fedora 44 で導入後と削除後の登録状態を検査する。
 
 導入した Ubuntu で関連付けを確かめる（`sudo` 権限か root、xdg-utils・desktop-file-utils・shared-mime-info・libglib2.0-bin が要る）。
 
