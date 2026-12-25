@@ -17773,7 +17773,7 @@ mod async_plugin_capture_tests {
     }
 
     #[test]
-    fn authoritative_capture_persists_blob_and_reload_does_not_apply_stale_overrides() {
+    fn authoritative_capture_reloads_blob_and_retains_unreadable_override() {
         let (mut service, _, instances) = fixture();
         let rt = calibrate_direct_fixture(&mut service);
         let instance = instances[0];
@@ -17795,7 +17795,7 @@ mod async_plugin_capture_tests {
             .flat_map(|track| track.chain())
             .find(|effect| effect.id() == instance)
             .unwrap();
-        assert!(effect.params().is_empty());
+        assert_eq!(effect.params().get("vst3:0"), Some(&0.25));
         let expected_hash = effect.state_ref().unwrap().hash.clone();
 
         let loaded = float_persist::load_project(dir.path())
@@ -17808,7 +17808,7 @@ mod async_plugin_capture_tests {
             .flat_map(|track| track.chain())
             .find(|effect| effect.id() == instance)
             .unwrap();
-        assert!(reloaded_effect.params().is_empty());
+        assert_eq!(reloaded_effect.params(), effect.params());
         assert_eq!(reloaded_effect.state_ref().unwrap().hash, expected_hash);
 
         // Model closing and reopening the project: do not keep both two-tenant runtimes
@@ -17823,10 +17823,21 @@ mod async_plugin_capture_tests {
         service.shutdown().unwrap();
         assert!(old_chains.iter().all(|chain| chain.upgrade().is_none()));
 
-        let graph = crate::GraphCompiler::with_project_dir(dir.path())
-            .compile(loaded.project(), &PlaybackMedia::new(), 2)
-            .unwrap();
-        let recaptured = graph.capture_external_plugin_states();
+        let mut reopened = EngineService::new_with_compiler(
+            CommandBus::new(loaded.project().clone()),
+            PlaybackMedia::new(),
+            16,
+            crate::GraphCompiler::with_project_dir(dir.path()),
+            false,
+        )
+        .unwrap();
+        // The retained override must reach the child before another capture is safe.
+        let rt = calibrate_direct_fixture(&mut reopened);
+        let recaptured = reopened
+            .runtime
+            .capture_external_plugin_states(reopened.project());
+        drop(rt);
+        reopened.shutdown().unwrap();
         let bytes = recaptured
             .states
             .iter()

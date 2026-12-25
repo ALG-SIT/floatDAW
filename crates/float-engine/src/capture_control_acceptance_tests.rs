@@ -221,7 +221,7 @@ fn completed_cleanup(autosave: bool, staging_only: bool) {
         );
         let loaded = float_persist::latest_valid_autosave(&path).unwrap();
         let effect = effect_of(loaded.loaded.project());
-        assert!(effect.params().is_empty());
+        assert_eq!(effect.params().get("vst3:0"), Some(&0.75));
         let bytes = float_persist::load_plugin_state(&path, effect.state_ref().unwrap()).unwrap();
         assert_eq!(&bytes[..4], b"FDGS");
         assert_eq!(f64::from_le_bytes(bytes[4..12].try_into().unwrap()), 0.75);
@@ -234,7 +234,7 @@ fn completed_cleanup(autosave: bool, staging_only: bool) {
         );
         let loaded = float_persist::load_project(&path).into_loaded().unwrap();
         let effect = effect_of(loaded.project());
-        assert!(effect.params().is_empty());
+        assert_eq!(effect.params().get("vst3:0"), Some(&0.75));
         let bytes = float_persist::load_plugin_state(&path, effect.state_ref().unwrap()).unwrap();
         assert_eq!(&bytes[..4], b"FDGS");
         assert_eq!(f64::from_le_bytes(bytes[4..12].try_into().unwrap()), 0.75);
@@ -362,7 +362,10 @@ fn real_capture_worker_result_rejects_edit_during_manual_and_coalesced_autosave(
     let saved = service.save_project(&path, "post-capture-applied").unwrap();
     assert!(!saved.plugin_state_capture_incomplete);
     let loaded = float_persist::load_project(&path).into_loaded().unwrap();
-    assert!(effect_of(loaded.project()).params().is_empty());
+    assert_eq!(
+        effect_of(loaded.project()).params().get("vst3:0"),
+        Some(&0.875)
+    );
     drop(rt);
     drop(chain);
     service.shutdown().unwrap();
