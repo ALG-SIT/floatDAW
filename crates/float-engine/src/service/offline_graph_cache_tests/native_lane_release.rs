@@ -836,6 +836,62 @@ fn native_lane_editor_readback() {
     check(&s);
 }
 #[test]
+fn native_lane_edit_read_deadline_and_autosave_do_not_consume_live_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, media, id) = offline_alignment_fixture(true);
+    let mut s = EngineService::new_with_compiler(
+        CommandBus::new(project),
+        media,
+        16,
+        GraphCompiler::with_project_dir(dir.path()).with_max_block_frames(128),
+        false,
+    )
+    .unwrap();
+    apply(&mut s, vec![set(id, "gain", 0.35)]);
+    let mut rt = s.take_rt_processor().unwrap();
+    let c = s.runtime.native_plugin_editor(id).unwrap().chain;
+    if !c.is_cross_process() {
+        return;
+    }
+    for _ in 0..20 {
+        rt.process(&mut [0.; 256]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(c.acknowledge_editor_external_state_change(0));
+    {
+        let (_guard, _control, cap) = s
+            .runtime
+            .capture_plugin_states_for_edit(
+                s.project(),
+                &[],
+                &[id],
+                Some(Instant::now() + Duration::from_millis(500)),
+            )
+            .unwrap();
+        assert_eq!(cap.sandbox_boundaries[0].readings[&0], Err(()));
+        s.persist_captured_live_plugin_states(dir.path(), &cap)
+            .unwrap();
+        s.finish_edit_capture(&cap);
+        assert!(
+            c.editor_capture_token_after_settlement()
+                .unwrap()
+                .requires_authoritative_commit()
+        );
+    }
+    s.autosave_project(dir.path(), "auto", 1, 2).unwrap();
+    assert_eq!(
+        clap_edit_effect(s.project(), id).unwrap().params()["gain"],
+        0.35
+    );
+    s.save_project(dir.path(), "manual").unwrap();
+    assert!(
+        clap_edit_effect(s.project(), id)
+            .unwrap()
+            .params()
+            .is_empty()
+    );
+}
+#[test]
 fn native_lane_duplicate_keeps_pending_editor_mark() {
     let dir = tempfile::tempdir().unwrap();
     let (project, media, id) = offline_alignment_fixture(true);

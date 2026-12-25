@@ -8331,7 +8331,8 @@ impl EngineService {
             if let Some(boundary) = boundary.filter(|_| authoritative && update_runtime) {
                 if boundary.incomplete() {
                     failed_instances.push(instance);
-                } else {
+                } else if !recovery_projection || !has_overrides {
+                    // Autosave changes a detached bus, not the live overrides.
                     authoritative_commits.push((instance, boundary));
                 }
             }

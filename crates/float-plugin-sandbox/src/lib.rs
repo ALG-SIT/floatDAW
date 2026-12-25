@@ -2196,6 +2196,41 @@ struct ClapInitialValues {
     values: std::collections::HashMap<u32, f64>,
 }
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
+// JSON decimal u64 bits (including NaNs): at most 21 bytes per reply element.
+const PARAM_BATCH: usize = 512;
+const NO_QUERY: &str = "error unsupported_parameter_query";
+type OverrideReadings = std::collections::BTreeMap<u32, Result<Option<f64>, ()>>;
+fn override_queries(ids: &[u32], mut send: impl FnMut(&str) -> Option<String>) -> OverrideReadings {
+    let mut out: OverrideReadings = ids.iter().map(|&id| (id, Err(()))).collect();
+    for (index, group) in ids.chunks(PARAM_BATCH).enumerate() {
+        let cmd = format!("params {}\n", serde_json::to_string(group).unwrap());
+        let Some(reply) = send(&cmd) else { break };
+        if reply.trim() == NO_QUERY && index == 0 {
+            return ids.iter().map(|&id| (id, Ok(None))).collect();
+        }
+        let Ok(values) = serde_json::from_str::<Vec<Option<u64>>>(&reply) else {
+            break;
+        };
+        if values.len() != group.len() {
+            break;
+        }
+        for (&id, v) in group.iter().zip(values) {
+            out.insert(id, v.map(f64::from_bits).map(Some).ok_or(()));
+        }
+    }
+    out
+}
+#[cfg(any(test, feature = "au-child", feature = "clap-child"))]
+fn params_reply(arg: &str, mut read: impl FnMut(u32) -> Option<f64>) -> String {
+    let Ok(ids) = serde_json::from_str::<Vec<u32>>(arg) else {
+        return "error invalid_parameter".into();
+    };
+    if ids.len() > PARAM_BATCH {
+        return "error invalid_parameter".into();
+    }
+    let bits: Vec<_> = ids.into_iter().map(|i| read(i).map(f64::to_bits)).collect();
+    serde_json::to_string(&bits).unwrap()
+}
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn sandbox_diagnostics_requested(value: Option<&str>) -> bool {
@@ -4324,8 +4359,8 @@ impl SandboxGainChain {
         if stop_requested(cancelled.as_deref()) {
             return Err(SandboxError::OfflineCancelled);
         }
-        let _request_guard = if cmd == "silence_and_authorize_rebase\n" || cmd.starts_with("param ")
-        {
+        let nonblocking = cmd == "silence_and_authorize_rebase\n" || cmd.starts_with("params ");
+        let _request_guard = if nonblocking {
             self.control_request_lock
                 .try_lock()
                 .map_err(|_| SandboxError::Unhealthy)?
@@ -4746,36 +4781,17 @@ impl SandboxGainChain {
     }
 
     /// Explicit refusal is Ok(None); transport errors leave overrides pending.
-    pub fn read_overrides(
-        &self,
-        ids: &[u32],
-        deadline: Option<Instant>,
-    ) -> std::collections::BTreeMap<u32, Result<Option<f64>, ()>> {
-        let mut values: std::collections::BTreeMap<_, _> =
-            ids.iter().map(|&id| (id, Err(()))).collect();
-        for (&id, reading) in &mut values {
+    pub fn read_overrides(&self, ids: &[u32], deadline: Option<Instant>) -> OverrideReadings {
+        override_queries(ids, |cmd| {
             if !self.cross_process {
-                *reading = Ok(None);
-                continue;
+                return Some(NO_QUERY.into());
             }
             if deadline.is_some_and(|d| Instant::now() + SANDBOX_CONTROL_TIMEOUT > d) {
-                break;
+                return None;
             }
-            let Ok(reply) = self
-                .send_command_and_wait_timeout(&format!("param {id}\n"), SANDBOX_CONTROL_TIMEOUT)
-            else {
-                break;
-            };
-            *reading = match reply.trim() {
-                "error unsupported_parameter_query" => Ok(None),
-                s => s
-                    .strip_prefix("ok ")
-                    .and_then(|v| v.parse().ok())
-                    .map(Some)
-                    .ok_or(()),
-            };
-        }
-        values
+            self.send_command_and_wait_timeout(cmd, SANDBOX_CONTROL_TIMEOUT)
+                .ok()
+        })
     }
 
     /// Creates the plug-in view and returns its size.
@@ -8137,6 +8153,7 @@ struct ParentWatch {
 enum PluginWorkerCommand {
     Save(PathBuf, std::sync::mpsc::SyncSender<String>),
     Load(PathBuf, std::sync::mpsc::SyncSender<String>),
+    Parameters(String, std::sync::mpsc::SyncSender<String>),
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
     RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
     AudioUnitReset(std::sync::mpsc::SyncSender<String>),
@@ -9156,7 +9173,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                         reset_child_delay(&mut delay, &transport);
                         "ok".to_owned()
                     }
-                    "param" => "error unsupported_parameter_query".to_owned(),
+                    "param" | "params" => NO_QUERY.into(),
                     "save" => {
                         let mut state = Vec::with_capacity(12);
                         state.extend_from_slice(b"FDGS");
@@ -9926,7 +9943,8 @@ fn run_vst3_processor_worker(
                     let _ = path;
                     let _ = response.send("error state_main_thread_only".to_owned());
                 }
-                PluginWorkerCommand::Parameter(_, response) => {
+                PluginWorkerCommand::Parameter(_, response)
+                | PluginWorkerCommand::Parameters(_, response) => {
                     let _ = response.send("error unsupported_parameter_query".to_owned());
                 }
                 PluginWorkerCommand::RestoreProcessor(parameter_id, value, response) => {
@@ -11297,6 +11315,9 @@ pub fn run_vst3_audio_child_with_options(
                     },
                     Err(error) => format!("error {error}"),
                 },
+                "params" => worker_request(&worker_tx, |tx| {
+                    PluginWorkerCommand::Parameters(arg.into(), tx)
+                }),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -11763,6 +11784,9 @@ fn run_au_processor_worker(
                         Ok(()) => "ok".to_owned(),
                         Err(error) => format!("error {error}"),
                     });
+                }
+                PluginWorkerCommand::Parameters(arg, response) => {
+                    let _ = response.send(params_reply(&arg, |id| processor.parameter(id).ok()));
                 }
                 PluginWorkerCommand::Parameter(id, response) => {
                     let result = processor.parameter(id).map_err(|error| error.to_string());
@@ -12319,6 +12343,9 @@ pub fn run_au_audio_child_with_options(
                     |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
                     SANDBOX_STATE_TIMEOUT,
                 ),
+                "params" => worker_request(&worker_tx, |tx| {
+                    PluginWorkerCommand::Parameters(arg.into(), tx)
+                }),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -21299,6 +21326,42 @@ mod bounded_control_tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    #[test]
+    fn override_queries_are_bounded_and_only_explicit_refusal_clears() {
+        let ids = vec![u32::MAX; 512];
+        let input = serde_json::to_string(&ids).unwrap();
+        let reply = params_reply(&input, |_| Some(f64::from_bits(u64::MAX)));
+        assert!(reply.len() + 1 < MAX_CONTROL_LINE_BYTES);
+        assert!(
+            params_reply(&serde_json::to_string(&vec![0; 513]).unwrap(), |_| Some(0.))
+                .starts_with("error")
+        );
+        for (answer, expected) in [
+            ("error unsupported_parameter_query", Ok(None)),
+            ("error unsupported_command", Err(())),
+            ("[3]", Err(())),
+            ("bad", Err(())),
+        ] {
+            let mut calls = 0;
+            let values = override_queries(&(0..900).collect::<Vec<_>>(), |cmd| {
+                calls += 1;
+                assert!(cmd.len() <= MAX_CONTROL_LINE_BYTES);
+                Some(answer.into())
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(values.len(), 900);
+            assert!(values.values().all(|v| v == &expected));
+        }
+        let mut calls = 0;
+        let values = override_queries(&(0..1500).collect::<Vec<_>>(), |cmd| {
+            calls += 1;
+            (calls == 1).then(|| params_reply(&cmd[7..], |id| (id != 0).then_some(id as f64)))
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(values[&1], Ok(Some(1.)));
+        assert_eq!(values[&0], Err(()));
+        assert_eq!(values[&1499], Err(()));
+    }
     #[test]
     fn oversized_line_stops_reading_at_bound_instead_of_allocating_the_stream() {
         let mut source = io::Cursor::new(vec![b'x'; MAX_CONTROL_LINE_BYTES * 4]);
