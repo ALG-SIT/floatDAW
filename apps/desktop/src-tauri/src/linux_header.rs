@@ -2,6 +2,7 @@
 
 use crate::settings::ThemePreference;
 use gtk::prelude::*;
+use gtk::{gdk, glib};
 use tauri::Manager;
 
 const HEADER_CLASS: &str = "float-main-header";
@@ -37,6 +38,9 @@ pub(super) fn mount_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 fn current_header(window: &gtk::ApplicationWindow) -> Option<gtk::HeaderBar> {
     window
         .titlebar()?
+        .downcast::<gtk::EventBox>()
+        .ok()?
+        .child()?
         .downcast::<gtk::HeaderBar>()
         .ok()
         .filter(|header| header.style_context().has_class(HEADER_CLASS))
@@ -88,12 +92,21 @@ fn create_header(window: &gtk::ApplicationWindow) -> Option<gtk::HeaderBar> {
         .build();
     title.show();
     header.set_custom_title(Some(&title));
-    // GTK copies the header title back to the window when installing it.
-    header.set_title(window.title().as_deref());
-    window.set_titlebar(Some(&header));
+    // Route blank-area events through a child input window. For events
+    // targeting the toplevel, Tao stops the button/motion signals before GTK
+    // gets to its native titlebar gestures. Keep menu and button input above
+    // this event box so they handle their own events as usual.
+    let surface = gtk::EventBox::new();
+    surface.add(&header);
+    // Installing an EventBox (not a HeaderBar) leaves the GtkWindow title
+    // intact. Keep the theme's titlebar styling on the actual header.
+    window.set_titlebar(Some(&surface));
+    surface.style_context().remove_class("titlebar");
+    header.style_context().add_class("titlebar");
     if current_header(window).as_ref() != Some(&header) {
         return None;
     }
+    window.connect_event(resize_from_csd_handle);
     let css = gtk::CssProvider::new();
     if css
         .load_from_data(include_bytes!("linux_header.css"))
@@ -107,7 +120,72 @@ fn create_header(window: &gtk::ApplicationWindow) -> Option<gtk::HeaderBar> {
         );
     }
     header.show();
+    surface.show();
     Some(header)
+}
+
+fn resize_from_csd_handle(
+    window: &gtk::ApplicationWindow,
+    event: &gdk::Event,
+) -> glib::Propagation {
+    use gdk::WindowEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+
+    // GtkWindow owns eight input-only resize handles. Unlike the titlebar,
+    // these still target the toplevel, so handle them on the generic event
+    // signal before Tao consumes the more specific button-press-event.
+    let Some(button) = event.downcast_ref::<gdk::EventButton>() else {
+        return glib::Propagation::Proceed;
+    };
+    if button.event_type() != gdk::EventType::ButtonPress || button.button() != 1 {
+        return glib::Propagation::Proceed;
+    }
+    let (Some(frame), Some(handle), Some(device)) =
+        (window.window(), event.window(), event.device())
+    else {
+        return glib::Propagation::Proceed;
+    };
+    if !handle.is_input_only()
+        || handle.parent().as_ref() != Some(&frame)
+        || gtk::event_widget(&mut event.clone()).as_ref() != Some(window.upcast_ref())
+    {
+        return glib::Propagation::Proceed;
+    }
+    // Use the actual shaped handle GTK hit-tested, rather than guessing a
+    // resize margin (which depends on the theme, scale and window state).
+    let (x, y, width, height) = handle.geometry();
+    let side = |start, size, middle| {
+        if start + size <= middle {
+            -1
+        } else if start >= middle {
+            1
+        } else {
+            0
+        }
+    };
+    let edge = match (
+        side(x, width, frame.width() / 2),
+        side(y, height, frame.height() / 2),
+    ) {
+        (-1, -1) => NorthWest,
+        (0, -1) => North,
+        (1, -1) => NorthEast,
+        (-1, 0) => West,
+        (1, 0) => East,
+        (-1, 1) => SouthWest,
+        (0, 1) => South,
+        (1, 1) => SouthEast,
+        _ => return glib::Propagation::Proceed,
+    };
+    let (root_x, root_y) = button.root();
+    frame.begin_resize_drag_for_device(
+        edge,
+        &device,
+        1,
+        root_x as i32,
+        root_y as i32,
+        button.time(),
+    );
+    glib::Propagation::Stop
 }
 
 /// Explicit preferences match Float's web palette; System retains the GTK theme.
@@ -195,6 +273,13 @@ mod tests {
             }
             crate::install_native_menu(app.handle(), menu).unwrap();
             let header = current_header(&window).expect("main must have an integrated header");
+            let surface = window
+                .titlebar()
+                .unwrap()
+                .downcast::<gtk::EventBox>()
+                .unwrap();
+            assert!(surface.is_visible_window());
+            assert!(!surface.is_above_child());
             assert!(header.shows_close_button());
             assert!(menu_bars(content.children()).is_empty());
             let bars = menu_bars(header.children());
