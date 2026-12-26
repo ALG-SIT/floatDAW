@@ -7000,6 +7000,15 @@ impl CompiledGraph {
                             {
                                 Some("plugin_parameter_delivery_failed".to_owned())
                             }
+                            // Last: a skipped lane must not hide a delivery failure.
+                            PluginHealth::Available
+                                if self.skipped_lanes.iter().any(|lane| {
+                                    matches!(lane.target(), AutomationTarget::Plugin { instance_id, .. }
+                                        if *instance_id == processor.instance_id)
+                                }) =>
+                            {
+                                Some("plugin_automation_skipped".to_owned())
+                            }
                             PluginHealth::Available => None,
                             PluginHealth::BypassedUnhealthy => {
                                 Some("plugin_heartbeat_stale".to_owned())

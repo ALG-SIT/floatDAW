@@ -25,6 +25,12 @@ fn skipped_lane_preserves_audio_and_history() {
         let mut s = rig.service((bus.project().clone(), media), 128);
         let mut rt = start(&mut s);
         let verify = |s: &EngineService, count| {
+            let reported = s
+                .snapshot()
+                .plugin_health()
+                .iter()
+                .any(|h| h.reason.as_deref() == Some("plugin_automation_skipped"));
+            assert_eq!(reported, count > 0);
             let rendered = s.render_current(0, 4097).unwrap();
             assert_eq!(rendered.samples, control);
             assert_eq!(

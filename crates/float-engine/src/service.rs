@@ -3335,7 +3335,10 @@ fn with_offline_graph_cancellable<T>(
                             ));
                         }
                         if h.health == crate::PluginHealth::Unavailable
-                            || (h.health == crate::PluginHealth::Available && h.reason.is_none())
+                            || (h.health == crate::PluginHealth::Available
+                                && h.reason
+                                    .as_deref()
+                                    .is_none_or(|r| r == "plugin_automation_skipped"))
                         {
                             continue;
                         }

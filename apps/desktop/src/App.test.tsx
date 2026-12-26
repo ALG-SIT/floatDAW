@@ -119,6 +119,12 @@ describe("PluginHealthIndicator", () => {
     const html = renderToString(<PluginHealthIndicator healthEntry={{ instance_id: "test-id", status: "unavailable", reason: "plugin_state_load_failed" }} />);
     expect(html).toContain("plugin_state_load_failed");
   });
+  it("explains automation the running plug-in cannot apply", () => {
+    const html = renderToString(<PluginHealthIndicator healthEntry={{ instance_id: "test-id", status: "available", reason: "plugin_automation_skipped" }} />);
+    expect(html).toContain("plugin-health available");
+    expect(html).toContain("An automation lane was skipped");
+    expect(html).not.toContain("plugin_automation_skipped");
+  });
   it("renders correctly for available status without clamp", () => {
     const healthEntry: PluginHealthView = {
       instance_id: "test-id",
