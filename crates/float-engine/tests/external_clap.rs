@@ -554,8 +554,40 @@ fn external_stopped_flush_applies_exactly_once() {
     flush_once("7", 0.5, 0.5);
 }
 #[test]
-fn external_saved_unknown_param_warns_and_bypasses_slot() {
-    invalid_slot(vec![set("999", 2.)]);
+fn external_saved_unknown_param_preserves_slot_and_known_value() {
+    let rig = Rig::new();
+    let (project, media) = existing("test.gain");
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new("seed", vec![set("1234", 0.4), set("7", -12.)]),
+        context(1),
+    )
+    .unwrap();
+    let mut s = rig.service((bus.project().clone(), media), 128);
+    let mut rt = start(&mut s);
+    process(&mut rt, 128);
+    assert_eq!(read(&s), -12.);
+    reject(&mut s, vec![set("7", -3.), set("1234", 0.7)]);
+    process(&mut rt, 128);
+    assert_eq!(read(&s), -12.);
+    assert_eq!(s.project().tracks()[2].chain()[0].params()["1234"], 0.4);
+    let preview = s.render_current(0, 4097).unwrap();
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .all(|w| w.code != "plugin_parameter_invalid")
+    );
+    let wav = offline::export(&rig, &mut s).unwrap();
+    for samples in [&preview.samples[..], &wav[..]] {
+        assert!(peak(samples) > 0.);
+        let gain = 10f32.powf(-12. / 20.);
+        assert!(
+            samples
+                .chunks_exact(2)
+                .all(|x| (x[1] - x[0] * gain).abs() < 1e-6)
+        );
+    }
 }
 #[test]
 fn external_saved_out_of_range_param_warns_and_bypasses_slot() {

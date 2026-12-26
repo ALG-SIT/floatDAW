@@ -3779,15 +3779,32 @@ impl EngineService {
         editor.chain.read_parameter(id).ok()
     }
 
-    fn validate_clap_insertions(
+    fn validate_external_edits(
         &self,
         project: &Project,
-        graph: &CompiledGraph,
+        graph: Option<&CompiledGraph>,
         commands: &[Command],
     ) -> Result<(), EngineServiceError> {
-        if self.compiler.external_clap.is_none() {
-            return Ok(());
+        for command in commands {
+            if let Command::SetEffectParam(edit) = command
+                && clap_edit_effect(project, edit.instance)
+                    .is_some_and(|e| e.plugin_id().backend == PluginBackendKind::Au)
+                && let Some(id) = crate::graph::sandbox_parameter_id(&edit.param_id)
+                && let Some(editor) = graph
+                    .and_then(|g| g.native_plugin_editor(edit.instance))
+                    .or_else(|| self.runtime.native_plugin_editor(edit.instance))
+                && !editor.chain.plugin_parameters().iter().any(|p| p.id == id)
+            {
+                return Err(GraphCompileError::UnsupportedProfile {
+                    feature: "AU parameter",
+                    reason: "parameter ID not published by the Audio Unit",
+                }
+                .into());
+            }
         }
+        let Some(graph) = graph.filter(|_| self.compiler.external_clap.is_some()) else {
+            return Ok(());
+        };
         // Validate even overwritten writes. No live processor is touched by a draft.
         for command in commands {
             let Command::SetEffectParam(update) = command else {
@@ -5446,11 +5463,11 @@ impl EngineService {
                 )?,
             )
         };
+        self.validate_external_edits(draft.project(), graph.as_ref(), &gesture_epoch_commands)?;
         if let Some(graph) = &graph {
             if let Some(error) = graph.last_pdc_failure() {
                 return Err(EngineServiceError::Graph(error));
             }
-            self.validate_clap_insertions(draft.project(), graph, &gesture_epoch_commands)?;
             Self::register_graph_instruments(&mut staged_bus, draft.project(), graph);
             staged_bus.validate_draft_instruments(&draft)?;
         }
@@ -6324,7 +6341,7 @@ impl EngineService {
             &mut ClapRestores::new(),
         );
         let graph = self.compile_clap_edit(&self.compiler, draft.project(), pool, &rebuild)?;
-        self.validate_clap_insertions(draft.project(), &graph, &batch.commands)?;
+        self.validate_external_edits(draft.project(), Some(&graph), &batch.commands)?;
         Self::register_graph_instruments(&mut self.bus, draft.project(), &graph);
         self.bus.validate_draft_instruments(&draft)?;
         Ok(draft)
@@ -8386,7 +8403,10 @@ impl EngineService {
                     }
                     let value = match b.readings.get(&id) {
                         Some(Ok(Some(value))) => *value,
-                        Some(Ok(None)) => return false,
+                        // Only VST3 lacks queries; AU and CLAP report missing IDs.
+                        Some(Ok(None)) if effect.plugin_id().backend == PluginBackendKind::Vst3 => {
+                            return false;
+                        }
                         _ => return true,
                     };
                     if value != f64::from(*current as f32)

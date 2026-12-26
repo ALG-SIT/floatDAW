@@ -604,6 +604,36 @@ struct ForeignStartFailures {
     entries: HashMap<InstanceId, ForeignStartFailure>,
 }
 
+// Only private AU and external CLAP candidates support per-ID absence replies.
+fn restore_plain_overrides(chain: &SandboxGainChain, effect: &float_core::EffectInstance) -> bool {
+    let mut rejected = Vec::new();
+    let parse = if chain.is_clap_child() {
+        external_clap_parameter_id
+    } else {
+        sandbox_parameter_id
+    };
+    for (key, &value) in effect.params() {
+        let Some(parameter_id) = parse(key) else {
+            return false;
+        };
+        let event = SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id,
+            value,
+        };
+        if !chain.parameter_event_is_valid(event) {
+            rejected.push(parameter_id);
+        } else if chain.is_clap_child() && chain.flush_clap_parameter(event).is_err()
+            || !chain.is_clap_child() && !chain.push_parameter_event(event)
+        {
+            return false;
+        }
+    }
+    // A rejected value can also mean out of range. Ask once per batch, off RT.
+    let replies = chain.read_overrides(&rejected, None);
+    rejected.iter().all(|id| replies.get(id) == Some(&Ok(None)))
+}
+
 fn restore_au_state(
     chain: &SandboxGainChain,
     instance_id: InstanceId,
@@ -3323,17 +3353,7 @@ impl GraphCompiler {
                         chain.set_reflected_state(effect.state_ref().map(|v| v.hash.clone()));
                     }
                     // Private candidate only. Never write an adopted tenant before commit.
-                    if !effect.params().iter().all(|(key, &value)| {
-                        external_clap_parameter_id(key).is_some_and(|parameter_id| {
-                            chain
-                                .flush_clap_parameter(SandboxParameterEvent {
-                                    sample_offset: 0,
-                                    parameter_id,
-                                    value,
-                                })
-                                .is_ok()
-                        })
-                    }) {
+                    if !restore_plain_overrides(&chain, effect) {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_parameter_invalid",
                             instance_id: effect.id(),
@@ -3667,6 +3687,7 @@ impl GraphCompiler {
                     chain.set_reflected_state(
                         effect.state_ref().map(|state_ref| state_ref.hash.clone()),
                     );
+                    let valid = restore_plain_overrides(&chain, effect);
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
@@ -3678,13 +3699,6 @@ impl GraphCompiler {
                         meter: None,
                         previewed: AtomicBool::new(false),
                     };
-                    let mut valid = true;
-                    for (parameter, value) in effect.params() {
-                        if !processor.set_parameter_rt(None, parameter, *value, 0) {
-                            valid = false;
-                            break;
-                        }
-                    }
                     if valid {
                         processors.push(processor);
                     } else {
