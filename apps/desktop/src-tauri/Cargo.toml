@@ -99,6 +99,7 @@ windows-registry = "0.5.3"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18.2" # Same GTK3 binding as Tauri/Wry; access their native widgets.
 rustix = { version = "1.1.6", features = ["fs"] }
 sha2.workspace = true
 
