@@ -4370,7 +4370,10 @@ impl SandboxGainChain {
             // Charge contention to the existing timeout, reserving half for IPC.
             let start = Instant::now();
             let mut guard = self.control_request_lock.try_lock();
-            while query && guard.is_err() && start.elapsed() < timeout / 2 {
+            while query
+                && guard.is_err()
+                && start.elapsed() < timeout.min(SANDBOX_CONTROL_TIMEOUT) / 2
+            {
                 std::thread::sleep(Duration::from_millis(1));
                 guard = self.control_request_lock.try_lock();
             }
@@ -4805,8 +4808,9 @@ impl SandboxGainChain {
             if deadline.is_some_and(|d| Instant::now() + SANDBOX_CONTROL_TIMEOUT > d) {
                 return None;
             }
-            self.send_command_and_wait_timeout(cmd, SANDBOX_CONTROL_TIMEOUT)
-                .ok()
+            // Expiry retires the child, so a save grants the query what it grants the state.
+            let timeout = deadline.map_or(SANDBOX_STATE_TIMEOUT, |_| SANDBOX_CONTROL_TIMEOUT);
+            self.send_command_and_wait_timeout(cmd, timeout).ok()
         })
     }
 
@@ -11334,9 +11338,11 @@ pub fn run_vst3_audio_child_with_options(
                     },
                     Err(error) => format!("error {error}"),
                 },
-                "params" => worker_request(&worker_tx, |tx| {
-                    PluginWorkerCommand::Parameters(arg.into(), tx)
-                }),
+                "params" => worker_request_pumping(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Parameters(arg.into(), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -12368,9 +12374,11 @@ pub fn run_au_audio_child_with_options(
                     |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
                     SANDBOX_STATE_TIMEOUT,
                 ),
-                "params" => worker_request(&worker_tx, |tx| {
-                    PluginWorkerCommand::Parameters(arg.into(), tx)
-                }),
+                "params" => worker_request_pumping(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Parameters(arg.into(), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -21385,6 +21393,42 @@ mod bounded_control_tests {
                 .contains("startup cancelled")
         );
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn slow_override_reply_survives_save_but_not_edit_timeout() {
+        let Some(host) = discover_host_binary() else {
+            return;
+        };
+        for edit in [false, true] {
+            let chain = SandboxGainChain::spawn(&host, 0).unwrap();
+            let state = chain.save_state().unwrap();
+            let gain = f64::from_le_bytes(state[4..].try_into().unwrap());
+            // Interpose only on params: the gain helper saves a real state but
+            // has no native query. Keep its broker alive for the next save.
+            let (tx, requests) = std::sync::mpsc::sync_channel(1);
+            let (responses, rx) = std::sync::mpsc::sync_channel(1);
+            let old_tx = chain.control_tx.lock().unwrap().replace(tx);
+            let old_rx = chain.control_rx.lock().unwrap().replace(rx);
+            let child = std::thread::spawn(move || {
+                let (cmd, _) = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(cmd.starts_with("params "));
+                std::thread::sleep(Duration::from_millis(1200));
+                let _ = responses.send(params_reply(&cmd[7..], |_| Ok(Some(gain))));
+            });
+            let deadline = edit.then(|| Instant::now() + Duration::from_secs(5));
+            let result = chain.read_overrides(&[0], deadline);
+            child.join().unwrap();
+            *chain.control_tx.lock().unwrap() = old_tx;
+            *chain.control_rx.lock().unwrap() = old_rx;
+            if edit {
+                assert_eq!(result[&0], Err(()));
+                assert_eq!(chain.health(), PluginHealth::Crashed);
+            } else {
+                assert_eq!(result[&0], Ok(Some(gain)));
+                assert_eq!(chain.save_state().unwrap(), state);
+            }
+        }
     }
 
     #[test]
