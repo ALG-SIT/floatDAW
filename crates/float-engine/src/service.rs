@@ -82,6 +82,7 @@ enum CaptureProjection<'a> {
     Retiring {
         instances: &'a [InstanceId],
         undo: Option<bool>,
+        deadline: Option<Instant>,
         blobs: &'a mut HashMap<String, Vec<u8>>,
     },
 }
@@ -5907,6 +5908,7 @@ impl EngineService {
             CaptureProjection::Retiring {
                 instances: retiring,
                 undo: departure_is_undo,
+                deadline,
                 blobs: &mut blobs,
             }
         };
@@ -8385,7 +8387,23 @@ impl EngineService {
                 reflected_updates.push((Arc::clone(&boundary.chain), state_ref.hash.clone()));
             }
             let mut clear_parameter_overrides = authoritative && (hosted_snapshot || retiring);
-            if editor_authoritative
+            if retiring
+                && authoritative
+                && let (Some(effect), Some(b)) = (committed_effect, boundary)
+                && effect.plugin_id().backend != PluginBackendKind::Vst3
+                && let CaptureProjection::Retiring { deadline, .. } = &projection
+            {
+                let parse = crate::graph::sandbox_parameter_id;
+                let mut missing = effect.params().clone();
+                missing.retain(|k, v| {
+                    parse(k).is_some_and(|id| !b.chain.parameter_event_is_valid(lane_event(id, *v)))
+                });
+                let ids = missing.keys().filter_map(|k| parse(k)).collect::<Vec<_>>();
+                let replies = b.chain.read_overrides(&ids, *deadline);
+                missing
+                    .retain(|k, _| parse(k).is_some_and(|id| replies.get(&id) == Some(&Ok(None))));
+                readings.insert(instance, missing);
+            } else if editor_authoritative
                 && !retiring
                 && !hosted_snapshot
                 && let (Some(effect), Some(b)) = (committed_effect, boundary)
@@ -8461,7 +8479,7 @@ impl EngineService {
                 undo: Some(undo),
                 ..
             } => bus.apply_history_departure_plugin_state_maintenance(
-                batch, context, undo, instances,
+                batch, context, undo, instances, readings,
             )?,
             _ => bus.apply_plugin_state_maintenance_with_readings(batch, context, readings)?,
         };
@@ -9648,6 +9666,71 @@ mod offline_graph_cache_tests {
             .compile(&project, &PlaybackMedia::new(), 1)
             .unwrap();
         (project, graph, instance)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Apple Lowpass and FLOAT_PLUGIN_HOST"]
+    fn retiring_au_preserves_only_missing_overrides_across_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, instance) = offline_test_au_project("aufx:lpas:appl");
+        let track = project.tracks()[0].id();
+        let mut bus = CommandBus::new(project);
+        let set = |key: &str, value| {
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: key.into(),
+                value,
+            })
+        };
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        bus.apply_batch(
+            Batch::new(
+                "Old settings",
+                vec![set("0", 400.0), set("4294967294", 0.4)],
+            ),
+            service_user_context(0, policy.clone()),
+        )
+        .unwrap();
+        let mut service = EngineService::new_with_compiler(
+            bus,
+            PlaybackMedia::new(),
+            16,
+            GraphCompiler::with_project_dir(dir.path())
+                .with_semantic_music_making_profile()
+                .with_max_block_frames(128),
+            true,
+        )
+        .unwrap();
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut settle = || {
+            for _ in 0..20 {
+                rt.process(&mut [0.0; 256]);
+                thread::sleep(Duration::from_millis(4));
+            }
+        };
+        settle();
+        let remove = Command::RemoveEffect(float_core::RemoveEffect { track, instance });
+        service
+            .apply_batch(
+                Batch::new("Remove", vec![remove]),
+                service_user_context(1, policy.clone()),
+            )
+            .unwrap();
+        for redo in [false, true] {
+            if redo {
+                service.redo(&policy, false).unwrap();
+            }
+            settle();
+            assert!(service.project().tracks()[0].chain().is_empty());
+            service.undo(&policy, false).unwrap();
+            settle();
+            let editor = service.runtime.native_plugin_editor(instance).unwrap();
+            assert_eq!(editor.read_parameter(0).unwrap(), 400.0);
+            let params = service.project().tracks()[0].chain()[0].params();
+            assert!(!params.contains_key("0"));
+            assert_eq!(params.get("4294967294"), Some(&0.4));
+        }
     }
 
     fn held_note_track(effect: float_core::EffectInstance) -> float_core::Track {

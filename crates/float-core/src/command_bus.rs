@@ -682,13 +682,9 @@ impl CommandBus {
         context: ApplyContext,
         undo: bool,
         retiring: &[crate::InstanceId],
+        readings: HashMap<crate::InstanceId, BTreeMap<String, f64>>,
     ) -> Result<MaintenanceCommitResult, CommandError> {
-        self.apply_plugin_state_maintenance_inner(
-            batch,
-            context,
-            Some((undo, retiring)),
-            HashMap::new(),
-        )
+        self.apply_plugin_state_maintenance_inner(batch, context, Some((undo, retiring)), readings)
     }
 
     fn apply_plugin_state_maintenance_inner(
@@ -821,6 +817,7 @@ impl CommandBus {
         );
 
         for (instance, mut identity, old_hash, new_hash, clear_parameter_overrides) in changes {
+            identity.readings = readings.remove(&instance).unwrap_or_default();
             if let Some((undo, retiring)) = departure
                 && retiring.contains(&instance)
             {
@@ -840,7 +837,6 @@ impl CommandBus {
                 }
                 continue;
             }
-            identity.readings = readings.remove(&instance).unwrap_or_default();
             let is_explicit_boundary = |entry: &HistoryEntry| {
                 let commands = entry.forward_commands();
                 let authored = &commands[..commands.len() - entry.lane_writes];
