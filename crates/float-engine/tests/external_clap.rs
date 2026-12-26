@@ -113,7 +113,10 @@ fn audio(source: Vec<f32>) -> (Project, PlaybackMedia) {
     (project, media)
 }
 fn midi_project(project: Project) -> Project {
-    let ticks = BeatTick::new(float_core::TICKS_PER_QUARTER / 24).unwrap();
+    midi_project_with_length(project, float_core::TICKS_PER_QUARTER / 24)
+}
+fn midi_project_with_length(project: Project, length: i64) -> Project {
+    let ticks = BeatTick::new(length).unwrap();
     let midi = Track::from_parts(
         TrackId::from_uuid(uid(WET)),
         TrackKind::Midi,
@@ -2370,6 +2373,8 @@ fn host_without_clap_child() {
     );
     assert!(rig.pids("test.gain").is_empty());
 }
+#[path = "external_clap/held_note.rs"]
+mod held_note;
 #[path = "external_clap/lane_release.rs"]
 mod lane_release;
 #[path = "external_clap/offline.rs"]
