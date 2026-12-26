@@ -12518,26 +12518,6 @@ impl CompiledTrack {
             self.pending_pitch_bend_range
                 .store(!chase_sent, Ordering::Release);
         }
-        if chase_after_reset || frame_offset == 0 {
-            for &processor in &self.external_midi_processors {
-                let p = &self.processors[processor];
-                let resumed = p.timeline_midi_ledger.as_ref().is_some_and(|ledger| {
-                    ledger.chase_on_resume.load(Ordering::Acquire)
-                        && !p.is_bypassed()
-                        && ledger.chase_on_resume.swap(false, Ordering::AcqRel)
-                });
-                if !note_chase_enabled || !(chase_after_reset || resumed) || p.control_only_bypass()
-                {
-                    continue;
-                }
-                self.chase_external_notes(
-                    processor,
-                    source_sample,
-                    sample_offset,
-                    resumed && !chase_after_reset,
-                );
-            }
-        }
         let events = self
             .external_event_cursor
             .range(&self.midi_events, source_sample, |event| event.sample);
@@ -12581,6 +12561,28 @@ impl CompiledTrack {
                 if sent {
                     self.record_timeline_note(processor, note.channel, note.key, false);
                 }
+            }
+        }
+        // Release before counting held voices: an off at this sample must not
+        // cancel a replacement attack on the same channel and key.
+        if chase_after_reset || frame_offset == 0 {
+            for &processor in &self.external_midi_processors {
+                let p = &self.processors[processor];
+                let resumed = p.timeline_midi_ledger.as_ref().is_some_and(|ledger| {
+                    ledger.chase_on_resume.load(Ordering::Acquire)
+                        && !p.is_bypassed()
+                        && ledger.chase_on_resume.swap(false, Ordering::AcqRel)
+                });
+                if !note_chase_enabled || !(chase_after_reset || resumed) || p.control_only_bypass()
+                {
+                    continue;
+                }
+                self.chase_external_notes(
+                    processor,
+                    source_sample,
+                    sample_offset,
+                    resumed && !chase_after_reset,
+                );
             }
         }
         let note_ons =
@@ -17234,6 +17236,102 @@ mod stop_release_queue_tests {
             false,
         );
         graph
+    }
+
+    fn music_resume_packet() -> Vec<float_plugin_sandbox::SandboxMidiEvent> {
+        use super::midi_event_index_tests::note;
+        let (mut graph, chain) = music_bypass_graph();
+        let track = &mut graph.tracks[0];
+        track.has_external_instrument = true;
+        track.midi_notes = vec![note(10, 128, 60), note(20, 512, 60)];
+        track.midi_note_off_indices = vec![0, 1];
+        render_bypass_block(&graph, 0, true);
+        let next = music_rebuild(&graph, true);
+        graph.copy_pdc_history_into(&next);
+        assert_eq!(next.tracks[0].last_midi_sample.load(Ordering::Acquire), 127);
+        render_bypass_block(&next, 128, true);
+        chain.published_midi_events_for_test().1
+    }
+
+    #[test]
+    fn bypass_music_release_precedes_chase() {
+        let notes: Vec<_> = music_resume_packet()
+            .into_iter()
+            .filter(|e| e.data[1] == 60 && matches!(e.data[0], 0x80 | 0x90))
+            .map(|e| (e.sample_offset, e.data[0]))
+            .collect();
+        assert_eq!(notes, [(0, 0x80), (0, 0x90)]);
+    }
+
+    #[test]
+    fn bypass_music_release_voice_counts() {
+        let mut seed = 238_u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        let mut missing = 0;
+        let mut extra = 0;
+        let mut stuck = 0;
+        for _ in 0..400 {
+            let (mut graph, chain) = music_bypass_graph();
+            let track = &mut graph.tracks[0];
+            track.has_external_instrument = true;
+            track.processors[0].set_bypassed(false);
+            track.midi_notes = (0..8)
+                .map(|_| {
+                    let start = [10, 80, 140, 220, 256][draw() as usize % 5];
+                    let end = [256, 300, 350, 400, 440][draw() as usize % 5].max(start + 1);
+                    super::midi_event_index_tests::note(start, end, 60 + (draw() % 4) as u8)
+                })
+                .collect();
+            track.midi_notes.sort_by_key(|n| n.start_sample);
+            track.midi_note_off_indices = (0..8).collect();
+            track
+                .midi_note_off_indices
+                .sort_by_key(|&i| track.midi_notes[i].end_sample);
+            let (mut lost, mut doubled) = (false, false);
+            let mut voices = [0usize; 128];
+            for block in 0..4 {
+                if block == 1 || block == 2 {
+                    let next = music_rebuild(&graph, block == 2);
+                    graph.copy_pdc_history_into(&next);
+                    graph = next;
+                }
+                let seq = chain.input_submission_sequence_for_test();
+                render_bypass_block(&graph, block * 128, true);
+                let events = chain.published_midi_events_for_test().1;
+                let sent = seq != chain.input_submission_sequence_for_test();
+                let mut packet = events.iter().filter(|_| sent).peekable();
+                for offset in 0..128 {
+                    while let Some(event) = packet.next_if(|e| e.sample_offset == offset) {
+                        let count = &mut voices[event.data[1] as usize];
+                        match event.data[0] {
+                            0x90 => *count += 1,
+                            0x80 => *count = count.saturating_sub(1),
+                            _ => (),
+                        }
+                    }
+                    if block >= 2 {
+                        let mut expected = [0usize; 4];
+                        let sample = (block * 128 + u64::from(offset)) as i64;
+                        for n in &graph.tracks[0].midi_notes {
+                            if n.start_sample <= sample && sample < n.end_sample {
+                                expected[usize::from(n.key - 60)] += 1;
+                            }
+                        }
+                        lost |= voices[60..64].iter().zip(expected).any(|(&v, e)| v < e);
+                        doubled |= voices[60..64].iter().zip(expected).any(|(&v, e)| v > e);
+                    }
+                }
+                assert!(packet.next().is_none());
+            }
+            missing += usize::from(lost);
+            extra += usize::from(doubled);
+            stuck += usize::from(voices != [0; 128]);
+        }
+        eprintln!("400 cases: missing={missing} extra={extra} stuck={stuck}");
+        assert_eq!((missing, extra, stuck), (0, 0, 0));
     }
 
     #[test]
