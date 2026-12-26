@@ -2758,6 +2758,14 @@ impl Drop for SandboxSubmissionGuard<'_> {
     }
 }
 
+const CLAP_RESERVED: u64 = u64::MAX - 2;
+struct ClapReservation<'a>(&'a AtomicU64, u64);
+impl Drop for ClapReservation<'_> {
+    fn drop(&mut self) {
+        self.0.store(self.1, Ordering::Release);
+    }
+}
+
 impl SandboxGainChain {
     /// Publishes the same vendor-only editor event as a preset change in the child.
     #[cfg(feature = "test-activation-publisher")]
@@ -6136,26 +6144,47 @@ impl SandboxGainChain {
     pub fn clap_delivery_failed(&self) -> bool {
         self.clap_delivery_failed.load(Ordering::Acquire)
     }
-    /// A committed model cannot be rolled back by a late vendor failure.
-    pub fn deliver_clap_edit(&self, event: SandboxParameterEvent, playing: bool) {
-        // An ordinary override replaces the pending slot. Do not let an old lane
-        // marker exempt an unrelated future edit from a genuine capture.
-        if let Ok(mut ids) = self.clap_restoring.lock()
+    /// Service only, under callback exclusion. Run returned flushes after reopening RT.
+    pub fn stage_clap_edit(
+        &self,
+        event: SandboxParameterEvent,
+        playing: bool,
+        restore: Option<bool>,
+    ) -> Option<impl FnOnce() + '_> {
+        if let Some(lane) = restore {
+            self.mark_clap_restore(event, lane);
+        } else if let Ok(mut ids) = self.clap_restoring.lock()
             && matches!(ids.get(&event.parameter_id), Some(Some(_)))
         {
             ids.remove(&event.parameter_id);
         }
-        self.deliver_clap_value(event, playing);
-    }
-    fn deliver_clap_value(&self, event: SandboxParameterEvent, playing: bool) {
-        let delivered = if playing {
-            self.queue_clap_parameter(event)
-        } else {
-            self.flush_clap_parameter(event).is_ok()
-        };
-        if !delivered {
-            self.clap_delivery_failed.store(true, Ordering::Release);
+        let failed = || self.clap_delivery_failed.store(true, Ordering::Release);
+        if playing || restore == Some(false) {
+            if !self.queue_clap_parameter(event) {
+                failed();
+            }
+            return None;
         }
+        let id = u64::from(event.parameter_id);
+        let slots = &self.clap_pending;
+        let find = |n| slots.iter().find(|(k, _)| k.load(Ordering::Acquire) == n);
+        let Some((key, value)) = find(id).or_else(|| find(u64::MAX)) else {
+            failed();
+            return None;
+        };
+        key.store(CLAP_RESERVED, Ordering::Release);
+        let mut reservation = ClapReservation(key, u64::MAX);
+        Some(move || {
+            match self.try_clap_flush(event) {
+                Ok(true) => (),
+                Ok(false) if self.parameter_event_is_valid(event) => {
+                    value.store(event.value.to_bits(), Ordering::Relaxed);
+                    reservation.1 = id;
+                }
+                _ => failed(),
+            }
+            drop(reservation);
+        })
     }
     /// Check capacity before committing a Service batch. The only concurrent
     /// consumer can free slots but cannot add another pending ID.
@@ -6273,26 +6302,22 @@ impl SandboxGainChain {
         }
         complete
     }
-    /// Non-RT stopped edit. If flush is absent or ignored, retain the event for process.
+    /// Private graph preparation: only pending values need a slot.
     pub fn flush_clap_parameter(&self, event: SandboxParameterEvent) -> Result<(), SandboxError> {
+        (self.try_clap_flush(event)? || self.queue_clap_parameter(event))
+            .then_some(())
+            .ok_or_else(|| SandboxError::UnknownParameter(event.parameter_id.to_string()))
+    }
+    fn try_clap_flush(&self, event: SandboxParameterEvent) -> Result<bool, SandboxError> {
         if self.clap_child && self.parameter_event_is_valid(event) {
             let response = self.send_command_and_wait(&format!(
                 "flush {} {}\n",
                 event.parameter_id, event.value
             ))?;
-            if response.trim() == "ok" {
-                for (key, _) in &self.clap_pending {
-                    let _ = key.compare_exchange(
-                        u64::from(event.parameter_id),
-                        u64::MAX,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-                return Ok(());
-            }
-            if response.trim() == "ok pending" && self.queue_clap_parameter(event) {
-                return Ok(());
+            match response.trim() {
+                "ok" => return Ok(true),
+                "ok pending" => return Ok(false),
+                _ => (),
             }
         }
         Err(SandboxError::UnknownParameter(
@@ -6301,7 +6326,7 @@ impl SandboxGainChain {
     }
     /// Track restoration origin until the pending slot drains or is superseded.
     /// Only control threads access the set; ordinary overrides are replayable.
-    pub fn deliver_clap_restore(&self, event: SandboxParameterEvent, playing: bool, lane: bool) {
+    fn mark_clap_restore(&self, event: SandboxParameterEvent, lane: bool) {
         let mut ids = self
             .clap_restoring
             .lock()
@@ -6319,7 +6344,6 @@ impl SandboxGainChain {
         if !pending || !lane || !ids.contains_key(&id) {
             ids.insert(id, generation);
         }
-        self.deliver_clap_value(event, playing);
     }
     /// Whether a planned edit can replace this child from its committed state.
     /// Forgets missing-key restore markers only after the queue and a matching
@@ -6328,6 +6352,10 @@ impl SandboxGainChain {
         if !self.clap_child
             || self.poll_health() != PluginHealth::Available
             || self.clap_delivery_failed()
+            || self
+                .clap_pending
+                .iter()
+                .any(|(k, _)| k.load(Ordering::Acquire) == CLAP_RESERVED)
             || self.has_input_gap()
             || self.recovery_pending()
             || self.may_have_vendor_edits()
@@ -16091,6 +16119,55 @@ mod clap_initial_trust_tests {
         chain.set_reflected_state(Some("a".into()));
         assert_eq!(chain.clap_initial_value(Some("a"), 0), Some(0.5));
         chain
+    }
+    #[test]
+    fn clap_reserved_flush_releases_on_failure_and_unwind() {
+        let mut chain = ready();
+        chain
+            .clap_pending
+            .push((AtomicU64::new(7), AtomicU64::new(0)));
+        let event = SandboxParameterEvent {
+            parameter_id: 7,
+            sample_offset: 0,
+            value: 0.5,
+        };
+        let stage = || chain.stage_clap_edit(event, false, None).unwrap();
+        let key = &chain.clap_pending[0].0;
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _flush = stage();
+                panic!("cancel batch");
+            }))
+            .is_err()
+        );
+        assert_eq!(key.load(Ordering::Acquire), u64::MAX);
+        assert!(chain.clap_edit_replacement_ready(Some("a")));
+        assert!(chain.clap_edits_delivered());
+        let flush = stage();
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        assert!(!chain.clap_edits_delivered());
+        chain.drain_clap_parameters();
+        assert_eq!(key.load(Ordering::Acquire), CLAP_RESERVED);
+        let (tx, commands) = std::sync::mpsc::sync_channel(2);
+        let (responses, rx) = std::sync::mpsc::channel();
+        *chain.control_tx.lock().unwrap() = Some(tx);
+        *chain.control_rx.lock().unwrap() = Some(rx);
+        responses.send("error invalid parameter".into()).unwrap();
+        flush();
+        assert_eq!(commands.try_recv().unwrap().0, "flush 7 0.5\n");
+        assert!(chain.clap_delivery_failed());
+        assert_eq!(key.load(Ordering::Acquire), u64::MAX);
+        responses.send("ok pending".into()).unwrap();
+        let next = SandboxParameterEvent {
+            value: 0.75,
+            ..event
+        };
+        chain.stage_clap_edit(next, false, None).unwrap()();
+        assert_eq!(key.load(Ordering::Acquire), 7);
+        assert_eq!(
+            chain.clap_pending[0].1.load(Ordering::Acquire),
+            next.value.to_bits()
+        );
     }
     #[test]
     fn clap_edit_replacement_distinguishes_pending_restore_origins() {

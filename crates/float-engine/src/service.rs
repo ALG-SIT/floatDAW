@@ -5105,21 +5105,21 @@ impl EngineService {
         }
         Ok(clap_updates)
     }
-    fn deliver_clap_updates(&self, clap_updates: ClapUpdates) {
-        for (chain, event, restore) in clap_updates {
-            if let Some(lane) = restore {
-                chain.deliver_clap_restore(
-                    event,
-                    !lane || self.transport().is_playing() || self.transport().is_recording(),
-                    lane,
-                );
-                continue;
-            }
-            chain.deliver_clap_edit(
-                event,
-                self.transport().is_playing() || self.transport().is_recording(),
-            );
+    fn deliver_clap_updates<G>(&self, updates: ClapUpdates, guards: G) -> Option<G> {
+        let playing = self.transport().is_playing() || self.transport().is_recording();
+        let flushes: Vec<_> = updates
+            .iter()
+            .filter_map(|(chain, event, restore)| chain.stage_clap_edit(*event, playing, *restore))
+            .collect();
+        if flushes.is_empty() {
+            return Some(guards);
         }
+        // Reserve the entire batch before letting the callback drain any ID.
+        drop(guards);
+        for flush in flushes {
+            flush();
+        }
+        None
     }
 
     // Reuse a parent's value only for a destination still released by this edit.
@@ -5581,7 +5581,7 @@ impl EngineService {
         self.commit_edit_capture(capture.as_ref());
         self.plugin_editor_epochs
             .advance_commands(&gesture_epoch_commands);
-        self.deliver_clap_updates(clap_updates);
+        let _guards = self.deliver_clap_updates(clap_updates, (activation_guard, capture));
         if let Some(touched) = &mut self.capture_touched_instances {
             touched.extend(capture_edits);
         }
@@ -7586,7 +7586,7 @@ impl EngineService {
             graph.as_ref().map(|(_, graph)| graph),
             restores,
         )?;
-        let _activation_guard = graph
+        let activation_guard = graph
             .as_ref()
             .map(|(_, graph)| {
                 self.runtime
@@ -7609,7 +7609,7 @@ impl EngineService {
             self.next_generation = self.next_generation.saturating_add(1);
         }
         self.commit_edit_capture(capture.as_ref());
-        self.deliver_clap_updates(clap_updates);
+        let _guards = self.deliver_clap_updates(clap_updates, (activation_guard, capture));
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if graph_rebuilt {
@@ -7722,7 +7722,7 @@ impl EngineService {
             graph.as_ref().map(|(_, graph)| graph),
             restores,
         )?;
-        let _activation_guard = graph
+        let activation_guard = graph
             .as_ref()
             .map(|(_, graph)| {
                 self.runtime
@@ -7745,7 +7745,7 @@ impl EngineService {
             self.next_generation = self.next_generation.saturating_add(1);
         }
         self.commit_edit_capture(capture.as_ref());
-        self.deliver_clap_updates(clap_updates);
+        let _guards = self.deliver_clap_updates(clap_updates, (activation_guard, capture));
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if graph_rebuilt {

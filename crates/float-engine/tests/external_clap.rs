@@ -960,36 +960,135 @@ fn external_latency_replan_after_seek_or_stop_keeps_sound() {
     }
 }
 #[test]
-fn external_stopped_flush_supersedes_pending_playing_edit() {
-    let rig = flush_rig();
-    let mut s = rig.service(existing("test.flush"), 128);
-    let mut rt = start(&mut s);
-    for _ in 0..4 {
+fn external_stopped_flush_pending_batch_and_crash() {
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("mixed-budget"), []).unwrap();
+    let mut s = rig.service(existing("test.gain"), 128);
+    let mut rt = s.take_rt_processor().unwrap();
+    apply(&mut s, vec![set("7", 1.), set("9", 2.)]);
+    apply(&mut s, vec![set("7", 3.25), set("9", 4.)]);
+    assert_eq!(read(&s), -6.);
+    for _ in 0..6 {
         process(&mut rt, 128);
     }
-    apply(&mut s, vec![set("7", 1.)]);
-    s.transport().stop();
-    let hold = rig.dir.path().join("hold");
-    std::fs::write(&hold, []).unwrap();
-    std::thread::scope(|scope| {
-        let edit = scope.spawn(move || {
+    assert_eq!(read(&s), 3.25);
+    assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 9), Some(4.));
+    std::fs::write(rig.dir.path().join("abort-value"), []).unwrap();
+    apply(&mut s, vec![set("9", 5.)]);
+    assert_eq!(s.project().tracks()[2].chain()[0].params()["9"], 5.);
+    wait_for(|| health(&s, FIXTURE_INSTANCE) == PluginHealth::Crashed);
+}
+#[test]
+fn external_stopped_flush_supersedes_pending_playing_edit() {
+    let rig = flush_rig();
+    for (lane, warm) in [(false, false), (false, true), (true, true)] {
+        let (p, m) = existing("test.flush");
+        let mut tracks = p.tracks().to_vec();
+        let voice = iid(7195);
+        let mut synth = EffectInstance::new(
+            voice,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".into(),
+            },
+            "Monitor",
+            0,
+        );
+        synth.set_param("release_ms".into(), 1.);
+        tracks.push(Track::from_parts(
+            TrackId::from_uuid(uid(7194)),
+            TrackKind::Midi,
+            "Monitor",
+            vec![],
+            vec![synth],
+            vec![],
+            Default::default(),
+        ));
+        let project = Project::new(
+            p.meta().clone(),
+            tracks,
+            p.mixer().clone(),
+            vec![
+                p.media_asset(MediaId::from_uuid(uid(MEDIA)))
+                    .unwrap()
+                    .clone(),
+            ],
+        )
+        .unwrap();
+        let mut s = rig.service((project, m), 128);
+        if lane {
             apply(&mut s, vec![set("7", 3.25)]);
-            s
+            apply(&mut s, vec![point("7", 4.)]);
+        }
+        let mut rt = start(&mut s);
+        for _ in 0..8 {
+            process(&mut rt, 128);
+        }
+        if !lane {
+            apply(&mut s, vec![set("7", 1.)]);
+        }
+        s.transport().stop();
+        assert!(s.trigger_instrument_note(voice, 60, 110));
+        if warm {
+            for _ in 0..6 {
+                process(&mut rt, 128);
+            }
+            assert!(peak(&process(&mut rt, 128)) > 0.1);
+        }
+        let transport = s.transport();
+        let hold = rig.dir.path().join("hold");
+        let reading = rig.dir.path().join("reading");
+        std::fs::write(&hold, []).unwrap();
+        std::thread::scope(|scope| {
+            let edit = scope.spawn(move || {
+                if lane {
+                    s.undo(
+                        &CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16),
+                        false,
+                    )
+                    .unwrap();
+                } else {
+                    apply(&mut s, vec![set("7", 3.25)]);
+                }
+                s
+            });
+            wait_for(|| reading.exists());
+            // The main thread has sampled the new value. The worker can now
+            // process the stop barrier and try to drain the old playing edit.
+            let peaks: Vec<_> = (0..6).map(|_| peak(&process(&mut rt, 128))).collect();
+            if warm && !lane {
+                assert!(transport.seek(2048));
+                assert!(transport.play());
+                for _ in 0..3 {
+                    process(&mut rt, 128);
+                }
+            }
+            std::fs::remove_file(hold).unwrap();
+            let mut s = edit.join().unwrap();
+            std::fs::remove_file(reading).unwrap();
+            for _ in 0..5 {
+                process(&mut rt, 128);
+            }
+            assert_eq!(s.project().tracks()[2].chain()[0].params()["7"], 3.25);
+            assert_eq!(read(&s), 3.25);
+            if !lane && !warm {
+                assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 8), Some(1.));
+            }
+            assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+            assert!(s.trigger_instrument_note(voice, 60, 0));
+            s.transport().play();
+            for _ in 0..10 {
+                process(&mut rt, 128);
+            }
+            check_blob_gain(&mut rt, 3.25);
+            // Lane removal publishes a graph: its first delayed block is also
+            // empty when the first callback runs after the edit returns.
+            assert!(
+                peaks[usize::from(lane)..].iter().all(|&peak| peak > 0.),
+                "monitor interrupted: {peaks:?}"
+            );
         });
-        wait_for(|| rig.dir.path().join("reading").exists());
-        // One epoch barrier, one delivery attempt and one follow-up block.
-        for _ in 0..3 {
-            process(&mut rt, 128);
-        }
-        std::fs::remove_file(hold).unwrap();
-        let s = edit.join().unwrap();
-        for _ in 0..5 {
-            process(&mut rt, 128);
-        }
-        assert_eq!(read(&s), 3.25);
-        assert_eq!(s.external_clap_value(iid(FIXTURE_INSTANCE), 8), Some(1.));
-        assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
-    });
+    }
 }
 
 // Known limitation: an unconsumed block prevents graph activation during restart.
