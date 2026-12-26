@@ -604,6 +604,15 @@ public:
     explicit FloatComponentHandler(std::atomic<uint32_t>* restart_flags = nullptr)
         : restart_flags(restart_flags) {}
 
+    tresult restore_component(IComponent* component, IBStream* stream) {
+        struct Scope {
+            FloatComponentHandler* previous;
+            ~Scope() { restoring_component = previous; }
+        } scope {restoring_component};
+        restoring_component = this;
+        return component->setState(stream);
+    }
+
     template<class Controller>
     tresult restore_controller(Controller* controller, IBStream* stream) {
         // Only a synchronous notification from this controller is a host echo.
@@ -750,6 +759,9 @@ public:
         if (editor_callback) {
             if (consume_parameter_echo(parameter, value)) return kResultOk;
             const auto *slot = gesture_slot(parameter, false);
+            // A component can echo parameter values from setState. Do not turn
+            // bare echoes into edits that discard the project's overrides.
+            if (restoring_component == this && !slot) return kResultOk;
             if (slot) {
                 editor_callback(editor_context, slot->external ? 8 : 2, static_cast<uint32_t>(parameter), value,
                                 slot->gesture);
@@ -810,6 +822,7 @@ public:
     }
 
 private:
+    inline static thread_local FloatComponentHandler* restoring_component = nullptr;
     inline static thread_local FloatComponentHandler* syncing_controller = nullptr;
 
     // Match the maximum controller-drain batch so every distinct queued value
@@ -1315,6 +1328,8 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, in
     handle.context.sampleRate = sample_rate;
     return true;
 }
+
+bool component_restore_echo_filter_scope();
 
 } // namespace
 
@@ -1835,6 +1850,7 @@ int32_t float_vst3_test_editor_gesture_sequence() {
 }
 
 int32_t float_vst3_test_editor_echo_filter_scope() {
+    if (!component_restore_echo_filter_scope()) return 0;
     // A controller may invalidate its parameters while synchronizing with the
     // processor. This must not publish an external edit that clears overrides.
     std::atomic<uint32_t> flags {0};
@@ -2310,7 +2326,7 @@ int32_t float_vst3_set_state(FloatVst3Handle* handle, const uint8_t* bytes, size
 int32_t float_vst3_set_component_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
     if (!handle || !handle->component) return 0;
     auto* stream = new MemoryStateStream(bytes, len);
-    const auto result = handle->component->setState(stream);
+    const auto result = handle->handler.restore_component(handle->component, stream);
     stream->release();
     return result == kResultOk ? 1 : 0;
 }
