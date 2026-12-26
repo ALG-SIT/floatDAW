@@ -91,6 +91,7 @@ export const ko: Record<MessageKey, string> = {
   "clip.pitchRange": "음역",
   "clip.averageVelocity": "평균 벨로시티",
   "export.readinessDetails": "외부 악기 로딩",
+  "export.auOfflineNote": "일부 Audio Unit은 오프라인 렌더링을 지원하지 않거나 지원 여부를 확인할 수 없습니다.",
   "export.readinessExplanation": "외부 악기에는 공통 로딩 완료 신호가 없습니다. 렌더링 전에 준비 시간을 둡니다. 큰 음색을 불러온 직후에는 내보낸 오디오를 확인하세요.",
 
   "acp.settledIncomplete": "백그라운드 작업을 확인해야 합니다",

@@ -97,6 +97,7 @@ export const da: Record<MessageKey, string> = {
   "clip.pitchRange": "Toneomfang",
   "clip.averageVelocity": "Gennemsnitlig anslagsstyrke",
   "export.readinessDetails": "Indlæsning af eksterne instrumenter",
+  "export.auOfflineNote": "Nogle Audio Units understøtter ikke offlinegengivelse, eller understøttelsen kunne ikke bekræftes.",
   "export.readinessExplanation": "Eksterne instrumenter har ikke et fælles signal for afsluttet indlæsning. Der gives forberedelsestid før rendering. Kontrollér den eksporterede lyd efter indlæsning af en stor lyd.",
 
   "acp.settledIncomplete": "Baggrundsarbejdet kræver opmærksomhed",

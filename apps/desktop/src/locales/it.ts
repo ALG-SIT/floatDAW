@@ -91,6 +91,7 @@ export const it: Record<MessageKey, string> = {
   "clip.pitchRange": "Estensione",
   "clip.averageVelocity": "Velocity media",
   "export.readinessDetails": "Caricamento degli strumenti esterni",
+  "export.auOfflineNote": "Alcune Audio Unit non supportano il rendering offline o non è stato possibile verificarne il supporto.",
   "export.readinessExplanation": "Gli strumenti esterni non condividono un segnale di caricamento completato. Prima del rendering è previsto un tempo di preparazione. Controlla l’audio esportato dopo aver caricato un suono di grandi dimensioni.",
 
   "acp.settledIncomplete": "Un'attività in background richiede attenzione",

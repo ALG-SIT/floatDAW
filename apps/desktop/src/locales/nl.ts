@@ -91,6 +91,7 @@ export const nl: Record<MessageKey, string> = {
   "clip.pitchRange": "Toonbereik",
   "clip.averageVelocity": "Gemiddelde aanslagsterkte",
   "export.readinessDetails": "Externe instrumenten laden",
+  "export.auOfflineNote": "Sommige Audio Units ondersteunen offline renderen niet of de ondersteuning kon niet worden bevestigd.",
   "export.readinessExplanation": "Externe instrumenten melden niet op dezelfde manier dat het laden klaar is. Voor het renderen is voorbereidingstijd voorzien. Controleer de export na het laden van een groot geluid.",
 
   "acp.settledIncomplete": "Achtergrondtaken vereisen aandacht",

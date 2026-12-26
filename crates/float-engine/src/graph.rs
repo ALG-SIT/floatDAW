@@ -6664,14 +6664,18 @@ impl CompiledGraph {
     }
 
     /// Finalizes the warnings exposed by a project render, after all rebuilds.
-    pub(crate) fn finish_offline_render_warnings(&mut self, instances: &[InstanceId]) {
-        // Keep mode diagnostics at compile time, but preserve the existing
-        // export/preview contract: AU mode fallback does not mark audio degraded.
+    pub(crate) fn finish_offline_render_warnings(
+        &mut self,
+        instances: &[InstanceId],
+        export: bool,
+    ) {
+        // Preview warnings feed measure_mix. Only export mode notes for children
+        // already carrying a load note so strict readiness is unchanged.
         self.warnings.retain(|warning| {
             !matches!(
                 warning.code,
                 "plugin_offline_render_unsupported" | "plugin_offline_render_mode_unverified"
-            )
+            ) || (export && instances.contains(&warning.instance_id))
         });
         self.warnings
             .extend(instances.iter().map(|instance_id| GraphCompileWarning {

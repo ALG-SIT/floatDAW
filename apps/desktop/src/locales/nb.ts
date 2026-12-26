@@ -91,6 +91,7 @@ export const nb: Record<MessageKey, string> = {
   "clip.pitchRange": "Toneomfang",
   "clip.averageVelocity": "Gjennomsnittlig anslagsstyrke",
   "export.readinessDetails": "Lasting av eksterne instrumenter",
+  "export.auOfflineNote": "Enkelte Audio Units støtter ikke frakoblet gjengivelse, eller støtten kunne ikke bekreftes.",
   "export.readinessExplanation": "Eksterne instrumenter har ikke et felles signal for fullført lasting. Det gis forberedelsestid før rendering. Kontroller den eksporterte lyden etter lasting av en stor lyd.",
 
   "acp.settledIncomplete": "Bakgrunnsarbeidet krever oppmerksomhet",
