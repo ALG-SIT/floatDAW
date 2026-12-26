@@ -9992,16 +9992,6 @@ impl CompiledGraph {
                     let bypassed = processor.is_bypassed();
                     let control_only = bypassed && processor.bypass_delay.is_none();
                     for (position, bus) in stage.inputs.iter().enumerate() {
-                        // Never excite a bypassed effect's tail with dry or sidechain audio.
-                        if control_only {
-                            for frame in base..base + frames {
-                                store(bus.left(), frame, 0.0);
-                                if bus.channels() == 2 {
-                                    store(bus.right(), frame, 0.0);
-                                }
-                            }
-                            continue;
-                        }
                         for frame in 0..frames {
                             let (mut left, mut right) = if Some(position) == stage.main_input {
                                 (
@@ -10023,6 +10013,11 @@ impl CompiledGraph {
                                     left += route_left;
                                     right += route_right;
                                 }
+                            }
+                            // Advance route delays even on control-only blocks, but
+                            // never feed the bypassed effect's tail.
+                            if control_only {
+                                (left, right) = (0.0, 0.0);
                             }
                             store(bus.left(), base + frame, left);
                             if bus.channels() == 2 {
@@ -12518,26 +12513,6 @@ impl CompiledTrack {
             self.pending_pitch_bend_range
                 .store(!chase_sent, Ordering::Release);
         }
-        if chase_after_reset || frame_offset == 0 {
-            for &processor in &self.external_midi_processors {
-                let p = &self.processors[processor];
-                let resumed = p.timeline_midi_ledger.as_ref().is_some_and(|ledger| {
-                    ledger.chase_on_resume.load(Ordering::Acquire)
-                        && !p.is_bypassed()
-                        && ledger.chase_on_resume.swap(false, Ordering::AcqRel)
-                });
-                if !note_chase_enabled || !(chase_after_reset || resumed) || p.control_only_bypass()
-                {
-                    continue;
-                }
-                self.chase_external_notes(
-                    processor,
-                    source_sample,
-                    sample_offset,
-                    resumed && !chase_after_reset,
-                );
-            }
-        }
         let events = self
             .external_event_cursor
             .range(&self.midi_events, source_sample, |event| event.sample);
@@ -12581,6 +12556,28 @@ impl CompiledTrack {
                 if sent {
                     self.record_timeline_note(processor, note.channel, note.key, false);
                 }
+            }
+        }
+        // Release before counting held voices: an off at this sample must not
+        // cancel a replacement attack on the same channel and key.
+        if chase_after_reset || frame_offset == 0 {
+            for &processor in &self.external_midi_processors {
+                let p = &self.processors[processor];
+                let resumed = p.timeline_midi_ledger.as_ref().is_some_and(|ledger| {
+                    ledger.chase_on_resume.load(Ordering::Acquire)
+                        && !p.is_bypassed()
+                        && ledger.chase_on_resume.swap(false, Ordering::AcqRel)
+                });
+                if !note_chase_enabled || !(chase_after_reset || resumed) || p.control_only_bypass()
+                {
+                    continue;
+                }
+                self.chase_external_notes(
+                    processor,
+                    source_sample,
+                    sample_offset,
+                    resumed && !chase_after_reset,
+                );
             }
         }
         let note_ons =
@@ -17234,6 +17231,268 @@ mod stop_release_queue_tests {
             false,
         );
         graph
+    }
+
+    fn music_resume_packet() -> Vec<float_plugin_sandbox::SandboxMidiEvent> {
+        use super::midi_event_index_tests::note;
+        let (mut graph, chain) = music_bypass_graph();
+        let track = &mut graph.tracks[0];
+        track.has_external_instrument = true;
+        track.midi_notes = vec![note(10, 128, 60), note(20, 512, 60)];
+        track.midi_note_off_indices = vec![0, 1];
+        render_bypass_block(&graph, 0, true);
+        let next = music_rebuild(&graph, true);
+        graph.copy_pdc_history_into(&next);
+        assert_eq!(next.tracks[0].last_midi_sample.load(Ordering::Acquire), 127);
+        render_bypass_block(&next, 128, true);
+        chain.published_midi_events_for_test().1
+    }
+
+    #[test]
+    fn bypass_music_release_precedes_chase() {
+        let notes: Vec<_> = music_resume_packet()
+            .into_iter()
+            .filter(|e| e.data[1] == 60 && matches!(e.data[0], 0x80 | 0x90))
+            .map(|e| (e.sample_offset, e.data[0]))
+            .collect();
+        assert_eq!(notes, [(0, 0x80), (0, 0x90)]);
+    }
+
+    #[test]
+    fn bypass_music_release_voice_counts() {
+        let mut seed = 238_u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        let mut missing = 0;
+        let mut extra = 0;
+        let mut stuck = 0;
+        for _ in 0..400 {
+            let (mut graph, chain) = music_bypass_graph();
+            let track = &mut graph.tracks[0];
+            track.has_external_instrument = true;
+            track.processors[0].set_bypassed(false);
+            track.midi_notes = (0..8)
+                .map(|_| {
+                    let start = [10, 80, 140, 220, 256][draw() as usize % 5];
+                    let end = [256, 300, 350, 400, 440][draw() as usize % 5].max(start + 1);
+                    super::midi_event_index_tests::note(start, end, 60 + (draw() % 4) as u8)
+                })
+                .collect();
+            track.midi_notes.sort_by_key(|n| n.start_sample);
+            track.midi_note_off_indices = (0..8).collect();
+            track
+                .midi_note_off_indices
+                .sort_by_key(|&i| track.midi_notes[i].end_sample);
+            let (mut lost, mut doubled) = (false, false);
+            let mut voices = [0usize; 128];
+            for block in 0..4 {
+                if block == 1 || block == 2 {
+                    let next = music_rebuild(&graph, block == 2);
+                    graph.copy_pdc_history_into(&next);
+                    graph = next;
+                }
+                let seq = chain.input_submission_sequence_for_test();
+                render_bypass_block(&graph, block * 128, true);
+                let events = chain.published_midi_events_for_test().1;
+                let sent = seq != chain.input_submission_sequence_for_test();
+                let mut packet = events.iter().filter(|_| sent).peekable();
+                for offset in 0..128 {
+                    while let Some(event) = packet.next_if(|e| e.sample_offset == offset) {
+                        let count = &mut voices[event.data[1] as usize];
+                        match event.data[0] {
+                            0x90 => *count += 1,
+                            0x80 => *count = count.saturating_sub(1),
+                            _ => (),
+                        }
+                    }
+                    if block >= 2 {
+                        let mut expected = [0usize; 4];
+                        let sample = (block * 128 + u64::from(offset)) as i64;
+                        for n in &graph.tracks[0].midi_notes {
+                            if n.start_sample <= sample && sample < n.end_sample {
+                                expected[usize::from(n.key - 60)] += 1;
+                            }
+                        }
+                        lost |= voices[60..64].iter().zip(expected).any(|(&v, e)| v < e);
+                        doubled |= voices[60..64].iter().zip(expected).any(|(&v, e)| v > e);
+                    }
+                }
+                assert!(packet.next().is_none());
+            }
+            missing += usize::from(lost);
+            extra += usize::from(doubled);
+            stuck += usize::from(voices != [0; 128]);
+        }
+        eprintln!("400 cases: missing={missing} extra={extra} stuck={stuck}");
+        assert_eq!((missing, extra, stuck), (0, 0, 0));
+    }
+
+    // The local tenant has one stereo bus. Treat it as sidechain-only and
+    // inject a block marker at the tap before the destination runs.
+    fn attach_delayed_sidechain(graph: &mut CompiledGraph) {
+        graph.tracks[0].route_tap = Some(RouteTap::new());
+        let staged = graph.tracks[0].staged.as_mut().unwrap();
+        let StageSegment::Foreign(stage) = &mut staged.segments[0] else {
+            panic!()
+        };
+        Arc::get_mut(stage).unwrap().main_input = None;
+        let delay = crate::bus_stage::RouteDelay::new(64);
+        delay.set_delay(64);
+        graph.port_routes.push(CompiledPortRoute {
+            source_track: 0,
+            source: RouteSource::TrackOutput { pre_fader: true },
+            destination_track: 0,
+            destination: RouteDestination::Stage {
+                segment: 0,
+                input: 0,
+                processor: 0,
+            },
+            gain: 1.0,
+            enabled: true,
+            channel_mode: PluginBusChannelMode::Native,
+            delay,
+            uncompensated: AtomicBool::new(false),
+            warning_instance: graph.tracks[0].processors[0].instance_id,
+            send_index: 0,
+        });
+    }
+
+    fn bypass_input(graph: &CompiledGraph) -> &float_plugin_sandbox::SandboxBusBuffer {
+        let StageSegment::Foreign(stage) = &graph.tracks[0].staged.as_ref().unwrap().segments[0]
+        else {
+            panic!()
+        };
+        &stage.inputs[0]
+    }
+
+    fn check_bypass_sidechain(music: bool) {
+        let (mut graph, chain) = if music {
+            music_bypass_graph()
+        } else {
+            local_bypass_graph()
+        };
+        attach_delayed_sidechain(&mut graph);
+        let id = graph.tracks[0].processors[0].instance_id;
+        graph.tracks[0].processors[0].set_bypassed(false);
+        for block in 1..=5 {
+            if block == 2 || block == 5 {
+                if music {
+                    let mut next = music_rebuild(&graph, block == 5);
+                    attach_delayed_sidechain(&mut next);
+                    graph.copy_pdc_history_into(&next);
+                    graph = next;
+                } else {
+                    assert!(graph.set_effect_enabled(&[(id, block == 5)]));
+                    // resolve_pdc cannot infer the synthetic tap's source lag.
+                    graph.port_routes[0].delay.set_delay(64);
+                }
+            }
+            for sample in &graph.tracks[0].route_tap.as_ref().unwrap().pre_fader[..128] {
+                sample.store(block as f32, -(block as f32));
+            }
+            assert!(chain.push_parameter_event(SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value: 1.0
+            }));
+            let before = chain.input_submission_sequence_for_test();
+            render_bypass_block(&graph, (block - 1) * 128, true);
+            assert_eq!(chain.input_submission_sequence_for_test(), before + 1);
+            let input = bypass_input(&graph);
+            for frame in 0..128 {
+                let expected = match block {
+                    1 | 5 if frame >= 64 => block as f32,
+                    5 if !music => 4.0,
+                    _ => 0.0,
+                };
+                assert_eq!(
+                    crate::bus_stage::load(input.left(), frame),
+                    expected,
+                    "block {block} frame {frame}"
+                );
+                assert_eq!(crate::bus_stage::load(input.right(), frame), -expected);
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_release_sidechain_legacy() {
+        check_bypass_sidechain(false);
+    }
+
+    #[test]
+    fn bypass_release_sidechain_music() {
+        check_bypass_sidechain(true);
+    }
+
+    #[test]
+    fn bypass_release_dry_delay_keeps_wet_input() {
+        let (mut graph, _) = local_bypass_graph();
+        let track = &mut graph.tracks[0];
+        track.midi_notes = vec![super::midi_event_index_tests::note(0, 4096, 60)];
+        track.midi_note_off_indices = vec![0];
+        let delay = crate::bus_stage::RouteDelay::new(128);
+        delay.set_delay(128);
+        track.processors[0].bypass_delay = Some(Arc::new(delay));
+        for b in 0..5 {
+            render_bypass_block(&graph, b * 128, true);
+        }
+        let input = bypass_input(&graph);
+        for channel in [input.left(), input.right()] {
+            assert!((0..128).any(|i| crate::bus_stage::load(channel, i) != 0.0));
+        }
+    }
+
+    #[test]
+    fn bypass_release_silences_second_quantum_slice() {
+        let (mut graph, chain) = music_bypass_graph();
+        attach_delayed_sidechain(&mut graph);
+        // The first slice's marker reaches the input only in the second slice.
+        for sample in &graph.tracks[0].route_tap.as_ref().unwrap().pre_fader[..64] {
+            sample.store(0.5, -0.5);
+        }
+        let input = bypass_input(&graph);
+        for channel in [input.left(), input.right()] {
+            for i in 0..128 {
+                crate::bus_stage::store(channel, i, 1.0);
+            }
+        }
+        let (_, mut receiver) = crate::event::event_queue(1);
+        let ctx = TransportRenderContext {
+            playing: true,
+            recording: false,
+            loop_enabled: false,
+            loop_start: 0,
+            loop_end: 0,
+            timeline_epoch: 0,
+            transport_epoch: 0,
+        };
+        let before = chain.input_submission_sequence_for_test();
+        for offset in [0, 64] {
+            graph.render_chunk(
+                offset as u64,
+                &mut [0.0; 128],
+                Some(&mut receiver),
+                offset,
+                ctx,
+                None,
+                CallbackQuantum {
+                    offset,
+                    frames: 128,
+                },
+            );
+            if offset == 0 {
+                assert_eq!(crate::bus_stage::load(input.left(), 64), 1.0);
+            }
+        }
+        assert_eq!(chain.input_submission_sequence_for_test(), before + 1);
+        for channel in [input.left(), input.right()] {
+            for i in 0..128 {
+                assert_eq!(crate::bus_stage::load(channel, i), 0.0, "frame {i}");
+            }
+        }
     }
 
     #[test]
