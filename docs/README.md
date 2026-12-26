@@ -10,6 +10,7 @@ Float DAWを利用・開発する人向けに、目的に応じた文書を案�
 | 現在の構成と編集モデル | [システムの構成](design/system-overview.md) |
 | 機能と実装の所在 | [機能と設計の一覧](current_implementation_status.md) |
 | 開発環境、起動、配布、テスト | [開発ガイド](development.md)、[Windowsビルド](windows_build.md) |
+| 曲の途中で音色を切り替える | [プログラムチェンジを使う](midi_program_change.md) |
 | インストール済みアプリから操作する | [同梱操作ガイド](installed_agent_guide.md) |
 | AIと共通制作APIを使う | [共通制作Agentガイド](ai/shared_production_guide.md) |
 | UIと音声を無人で検証する | [エージェント検証ガイド](ai/agent_verification_guide.md) |
