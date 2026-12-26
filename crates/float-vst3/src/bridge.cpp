@@ -604,6 +604,18 @@ public:
     explicit FloatComponentHandler(std::atomic<uint32_t>* restart_flags = nullptr)
         : restart_flags(restart_flags) {}
 
+    template<class Controller>
+    tresult restore_controller(Controller* controller, IBStream* stream) {
+        // Only a synchronous notification from this controller is a host echo.
+        // Preserve the previous scope across nested calls and failed restores.
+        struct Scope {
+            FloatComponentHandler* previous;
+            ~Scope() { syncing_controller = previous; }
+        } scope {syncing_controller};
+        syncing_controller = this;
+        return controller->setComponentState(stream);
+    }
+
     void set_restart_flags(std::atomic<uint32_t>* flags) {
         restart_flags = flags;
     }
@@ -783,7 +795,9 @@ public:
                                           std::memory_order_release);
             vendor_transition.store(true, std::memory_order_release);
         }
-        if (editor_callback && (flags & (kParamValuesChanged | kReloadComponent))) {
+        // Keep the restart bits and transition fence even for a restore echo.
+        const bool restore_echo = syncing_controller == this && !(flags & kReloadComponent);
+        if (editor_callback && !restore_echo && (flags & (kParamValuesChanged | kReloadComponent))) {
             editor_callback(editor_context, 8, 0, 0.0, 0);
         }
         if (restart_flags) {
@@ -796,6 +810,8 @@ public:
     }
 
 private:
+    inline static thread_local FloatComponentHandler* syncing_controller = nullptr;
+
     // Match the maximum controller-drain batch so every distinct queued value
     // can carry its own narrow echo filter without an unbounded side queue.
     static constexpr size_t kSuppressedEchoCapacity = kOutputParameterQueueCapacity;
@@ -1819,6 +1835,27 @@ int32_t float_vst3_test_editor_gesture_sequence() {
 }
 
 int32_t float_vst3_test_editor_echo_filter_scope() {
+    // A controller may invalidate its parameters while synchronizing with the
+    // processor. This must not publish an external edit that clears overrides.
+    std::atomic<uint32_t> flags {0};
+    FloatComponentHandler restoring(&flags), other;
+    FloatVst3GestureProbe restored {}, unrelated {};
+    restoring.set_editor_event_sink(&restored, float_vst3_gesture_probe_callback);
+    other.set_editor_event_sink(&unrelated, float_vst3_gesture_probe_callback);
+    struct Controller {
+        FloatComponentHandler& owner;
+        FloatComponentHandler& peer;
+        tresult setComponentState(IBStream*) {
+            owner.restartComponent(kParamValuesChanged);
+            peer.restartComponent(kParamValuesChanged);
+            return kNotImplemented;
+        }
+    } controller {restoring, other};
+    if (restoring.restore_controller(&controller, nullptr) != kNotImplemented ||
+        flags.load() != kParamValuesChanged || restored.count != 0 || unrelated.count != 1) return 0;
+    restoring.restartComponent(kParamValuesChanged);
+    if (restored.count != 1 || restored.events[0].kind != 8) return 0;
+
     FloatComponentHandler handler;
     FloatVst3GestureProbe probe {};
     handler.set_editor_event_sink(&probe, float_vst3_gesture_probe_callback);
@@ -2281,7 +2318,7 @@ int32_t float_vst3_set_component_state(FloatVst3Handle* handle, const uint8_t* b
 int32_t float_vst3_set_controller_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
     if (!handle || !handle->controller) return 0;
     auto* stream = new MemoryStateStream(bytes, len);
-    const auto result = handle->controller->setComponentState(stream);
+    const auto result = handle->handler.restore_controller(handle->controller, stream);
     stream->release();
     // The SDK base controller and older JUCE controllers return NotImplemented.
     // Component state has already restored the processor; an optional controller
