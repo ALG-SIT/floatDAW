@@ -2215,20 +2215,26 @@ fn override_queries(ids: &[u32], mut send: impl FnMut(&str) -> Option<String>) -
             break;
         }
         for (&id, v) in group.iter().zip(values) {
-            out.insert(id, v.map(f64::from_bits).map(Some).ok_or(()));
+            out.insert(id, Ok(v.map(f64::from_bits)));
         }
     }
     out
 }
 #[cfg(any(test, feature = "au-child", feature = "clap-child"))]
-fn params_reply(arg: &str, mut read: impl FnMut(u32) -> Option<f64>) -> String {
+fn params_reply(arg: &str, mut read: impl FnMut(u32) -> Result<Option<f64>, ()>) -> String {
     let Ok(ids) = serde_json::from_str::<Vec<u32>>(arg) else {
         return "error invalid_parameter".into();
     };
     if ids.len() > PARAM_BATCH {
         return "error invalid_parameter".into();
     }
-    let bits: Vec<_> = ids.into_iter().map(|i| read(i).map(f64::to_bits)).collect();
+    let mut bits = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Ok(v) = read(id) else {
+            return "error parameter_read".into();
+        };
+        bits.push(v.map(f64::to_bits));
+    }
     serde_json::to_string(&bits).unwrap()
 }
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -4352,18 +4358,28 @@ impl SandboxGainChain {
     fn send_control(
         &self,
         cmd: &str,
-        timeout: Duration,
+        mut timeout: Duration,
         pause_for_restart: bool,
     ) -> Result<String, SandboxError> {
         let cancelled = self.offline_cancellation();
         if stop_requested(cancelled.as_deref()) {
             return Err(SandboxError::OfflineCancelled);
         }
-        let nonblocking = cmd == "silence_and_authorize_rebase\n" || cmd.starts_with("params ");
-        let _request_guard = if nonblocking {
-            self.control_request_lock
-                .try_lock()
-                .map_err(|_| SandboxError::Unhealthy)?
+        let query = cmd.starts_with("params ");
+        let _request_guard = if query || cmd == "silence_and_authorize_rebase\n" {
+            // Charge contention to the existing timeout, reserving half for IPC.
+            let start = Instant::now();
+            let mut guard = self.control_request_lock.try_lock();
+            while query && guard.is_err() && start.elapsed() < timeout / 2 {
+                std::thread::sleep(Duration::from_millis(1));
+                guard = self.control_request_lock.try_lock();
+            }
+            if query {
+                timeout = timeout
+                    .checked_sub(start.elapsed())
+                    .ok_or(SandboxError::Unhealthy)?;
+            }
+            guard.map_err(|_| SandboxError::Unhealthy)?
         } else {
             self.control_request_lock
                 .lock()
@@ -11786,7 +11802,13 @@ fn run_au_processor_worker(
                     });
                 }
                 PluginWorkerCommand::Parameters(arg, response) => {
-                    let _ = response.send(params_reply(&arg, |id| processor.parameter(id).ok()));
+                    let reply = params_reply(&arg, |id| match processor.parameter(id) {
+                        Ok(v) => Ok(Some(v)),
+                        // kAudioUnitErr_InvalidParameter, unlike a transient AU failure.
+                        Err(float_au::AuError::OsStatus { status: -10878, .. }) => Ok(None),
+                        Err(_) => Err(()),
+                    });
+                    let _ = response.send(reply);
                 }
                 PluginWorkerCommand::Parameter(id, response) => {
                     let result = processor.parameter(id).map_err(|error| error.to_string());
@@ -21327,14 +21349,51 @@ mod bounded_control_tests {
     }
 
     #[test]
+    fn override_queries_wait_for_short_control_contention_but_not_past_budget() {
+        let Some(host) = discover_host_binary() else {
+            return;
+        };
+        let chain = SandboxGainChain::spawn(host, 0).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let lock = &chain.control_request_lock;
+            scope.spawn(move || {
+                let _guard = lock.lock().unwrap();
+                tx.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+            });
+            rx.recv().unwrap();
+            let start = Instant::now();
+            assert!(
+                chain
+                    .send_command_and_wait_timeout("params [1]\n", Duration::from_millis(10))
+                    .is_err()
+            );
+            release.send(()).unwrap();
+            assert!(start.elapsed() < Duration::from_millis(250));
+            assert_eq!(chain.read_overrides(&[1], None)[&1], Ok(None));
+        });
+    }
+
+    #[test]
     fn override_queries_are_bounded_and_only_explicit_refusal_clears() {
+        let failure = params_reply("[1,2]", |i| if i == 1 { Ok(None) } else { Err(()) });
+        assert!(
+            override_queries(&[1, 2], |_| Some(failure.clone()))
+                .values()
+                .all(Result::is_err)
+        );
         let ids = vec![u32::MAX; 512];
         let input = serde_json::to_string(&ids).unwrap();
-        let reply = params_reply(&input, |_| Some(f64::from_bits(u64::MAX)));
+        let reply = params_reply(&input, |_| Ok(Some(f64::from_bits(u64::MAX))));
         assert!(reply.len() + 1 < MAX_CONTROL_LINE_BYTES);
         assert!(
-            params_reply(&serde_json::to_string(&vec![0; 513]).unwrap(), |_| Some(0.))
-                .starts_with("error")
+            params_reply(&serde_json::to_string(&vec![0; 513]).unwrap(), |_| Ok(
+                Some(0.)
+            ))
+            .starts_with("error")
         );
         for (answer, expected) in [
             ("error unsupported_parameter_query", Ok(None)),
@@ -21355,11 +21414,11 @@ mod bounded_control_tests {
         let mut calls = 0;
         let values = override_queries(&(0..1500).collect::<Vec<_>>(), |cmd| {
             calls += 1;
-            (calls == 1).then(|| params_reply(&cmd[7..], |id| (id != 0).then_some(id as f64)))
+            (calls == 1).then(|| params_reply(&cmd[7..], |id| Ok((id != 0).then_some(id as f64))))
         });
         assert_eq!(calls, 2);
         assert_eq!(values[&1], Ok(Some(1.)));
-        assert_eq!(values[&0], Err(()));
+        assert_eq!(values[&0], Ok(None));
         assert_eq!(values[&1499], Err(()));
     }
     #[test]
