@@ -754,9 +754,12 @@ fn preload_foreign_processors(
             }
             tasks.push_back(PluginPreloadTask {
                 instance: effect.id(),
+                // A proposal may probe even an optional lane-only replacement.
+                remember_failure: !(matches!(kind, PluginPreloadKind::Clap(_))
+                    && (pool.propose_clap_updates
+                        || pool.attempt_local_clap_starts.contains(&effect.id()))),
                 kind,
                 identity,
-                remember_failure: !pool.attempt_local_clap_starts.contains(&effect.id()),
             });
         }
     }

@@ -1039,6 +1039,83 @@ fn mixed_budget_late_refusal_reopens_other_child() {
     s.shutdown().unwrap();
 }
 
+fn lane_only_release() -> Batch {
+    Batch::new("clear lanes", mixed_clear(257).collect())
+}
+
+#[test]
+fn lane_start_failure_in_proposal_retries_on_commit() {
+    let rig = Rig::new();
+    mark(&rig, &["mixed-budget"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    s.apply_batch(
+        Batch::new("lanes", mixed_lanes(257).collect()),
+        mixed_context(),
+    )
+    .unwrap();
+    let before = s.snapshot();
+    let old = rig.pids("test.gain");
+    mark(&rig, &["fail-mixed-start"]);
+    s.propose_batch(
+        lane_only_release(),
+        ApplyContext::propose(Actor::User, Timestamp::new(3), mixed_policy()),
+    )
+    .unwrap();
+    assert_eq!(rig.pids("test.gain").len(), old.len() + 1);
+    assert_eq!(s.project(), before.project());
+    assert_eq!(s.snapshot().graph_generation(), before.graph_generation());
+    assert!(alive(old[0]));
+    std::fs::remove_file(rig.dir.path().join("fail-mixed-start")).unwrap();
+    s.apply_batch(lane_only_release(), mixed_context()).unwrap();
+    assert_eq!(rig.pids("test.gain").len(), old.len() + 2);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    s.shutdown().unwrap();
+}
+
+#[test]
+fn lane_start_failure_on_commit_survives_proposal() {
+    let rig = Rig::new();
+    mark(&rig, &["mixed-budget"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    s.apply_batch(
+        Batch::new("lanes", mixed_lanes(257).collect()),
+        mixed_context(),
+    )
+    .unwrap();
+    mark(&rig, &["fail-mixed-start"]);
+    s.apply_batch(lane_only_release(), mixed_context()).unwrap();
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Unavailable);
+    let failed = rig.pids("test.gain");
+    std::fs::remove_file(rig.dir.path().join("fail-mixed-start")).unwrap();
+    s.propose_batch(
+        Batch::new(
+            "other track",
+            vec![insert(DRY, 0x4113_0199, "clap:test.delay", 0)],
+        ),
+        ApplyContext::propose(Actor::User, Timestamp::new(3), mixed_policy()),
+    )
+    .unwrap();
+    s.set_plugin_block_frames(64).unwrap();
+    assert_eq!(rig.pids("test.gain"), failed);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Unavailable);
+    s.shutdown().unwrap();
+}
+
+#[test]
+fn lane_start_failure_on_load_requires_explicit_retry() {
+    let rig = Rig::new();
+    mark(&rig, &["fail-mixed-start"]);
+    let mut s = rig.service(existing("test.gain"), 128);
+    std::fs::remove_file(rig.dir.path().join("fail-mixed-start")).unwrap();
+    s.set_plugin_block_frames(64).unwrap();
+    assert_eq!(rig.pids("test.gain").len(), 1);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Unavailable);
+    s.reinstantiate_plugin(Some(iid(FIXTURE_INSTANCE))).unwrap();
+    assert_eq!(rig.pids("test.gain").len(), 2);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    s.shutdown().unwrap();
+}
+
 #[test]
 fn mixed_budget_rejected_start_does_not_poison_proposal_or_edit() {
     let rig = Rig::new();
