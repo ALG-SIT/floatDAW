@@ -3369,6 +3369,45 @@ impl SandboxGainChain {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Drive a VST3 instrument's ring without scheduling a worker or loading the SDK.
+    #[cfg(feature = "test-control-reset")]
+    pub fn vst3_instrument_for_test() -> Self {
+        let mut chain = Self::local_fallback(0);
+        chain.cross_process = true;
+        chain.reset_requires_control_thread = true;
+        chain.is_instrument = true;
+        chain.accepts_midi = true;
+        chain.bus_inputs.clear();
+        assert!(!chain.transport.observe_timeline_epoch(0));
+        chain
+    }
+
+    /// Retire the first changed packet, leaving control completion to the test.
+    #[cfg(all(feature = "test-control-reset", feature = "vst3-child"))]
+    pub fn request_instrument_reset_for_test(&self) {
+        let seq = self.input_submission_sequence_for_test();
+        assert!(self.transport.begin_output_block(seq));
+        assert!(
+            self.transport
+                .request_vst3_reset_if_changed(seq, self.input_epoch(seq))
+        );
+    }
+
+    /// Finish the pending reset and report whether its first packet still exists.
+    #[cfg(feature = "test-control-reset")]
+    pub fn finish_instrument_reset_for_test(&self, first: u64) -> bool {
+        let t = &self.transport;
+        let epoch = t.pending_epoch_reset().unwrap();
+        assert!(t.begin_epoch_barrier());
+        t.retire_ready_inputs();
+        t.complete_epoch_reset(epoch);
+        t.end_epoch_barrier();
+        assert!(t.rebase_producer_after_epoch_ack(epoch));
+        t.input_generation(first as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            == first
+    }
+
     /// Give a local test fixture a reset broker that receives but never replies.
     #[cfg(feature = "test-control-reset")]
     pub fn with_unresponsive_reset_for_test(mut self) -> Self {
@@ -5994,6 +6033,24 @@ impl SandboxGainChain {
         } else {
             true
         }
+    }
+
+    /// Hold timeline attacks for an input-less VST3 instrument until the
+    /// requested epoch is accepted. The first packet initializes the worker.
+    pub fn defer_instrument_midi(&self, epoch: u64, waiting: bool) -> bool {
+        if !self.reset_requires_control_thread || !self.is_instrument || !self.bus_inputs.is_empty()
+        {
+            return false;
+        }
+        let accepted = self.transport.atomic_u32(EPOCH_ACCEPTED_VALID);
+        if accepted.load(Ordering::Acquire) == 0 {
+            let seq = self.input_sequence.load(Ordering::Acquire);
+            return waiting || (seq != 0 && self.input_epoch(seq) != epoch);
+        }
+        // On overflow the collector releases *after* the marked packet's
+        // events. Let it consume that release before sending fresh attacks.
+        let release = self.transport.input_release_all_pending();
+        !self.automation_epoch_is_ready(epoch) || (waiting && release.load(Ordering::Acquire) != 0)
     }
 
     /// A scheduling hint for non-RT graph preparation, not a quiescence proof.
@@ -9997,11 +10054,13 @@ fn run_vst3_processor_worker(
     mut processor: float_vst3::Vst3Processor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
     control_generation: Arc<AtomicU64>,
+    realtime_instrument: bool,
 ) -> Result<(), SandboxError> {
     let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
     let mut last_sequence = 0_u64;
     let mut event_cursor = Vst3EventCursor::default();
     let mut awaiting_epoch_reset = None;
+    let mut silence_before_chase = false;
     let bus_descriptor = processor.audio_bus_descriptor();
     let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_input_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
@@ -10268,6 +10327,8 @@ fn run_vst3_processor_worker(
         };
         if transport.request_vst3_reset_if_changed(sequence, transport_info.timeline_epoch) {
             awaiting_epoch_reset = Some(transport_info.timeline_epoch);
+            silence_before_chase |=
+                realtime_instrument && transport_info.flags & TRANSPORT_FLAG_PLAYING != 0;
             event_cursor.epoch_reset_requested(control_generation.load(Ordering::Acquire));
             last_sequence = sequence;
             continue;
@@ -10353,6 +10414,14 @@ fn run_vst3_processor_worker(
             }
             processor.clear_parameter_changes();
             processor.clear_note_events();
+            if std::mem::take(&mut silence_before_chase) {
+                // Reactivation alone need not silence a releasing voice. Keep
+                // the regular note/pedal releases for unmapped controllers.
+                for channel in 0..16 {
+                    let result = processor.add_midi_event(0, 0xb0 | channel, 120, 0);
+                    enqueue_vst3_midi_result(result, &transport, sequence)?;
+                }
+            }
             let restores = if span_index == 0 {
                 &mut pending_restores[..]
             } else {
@@ -11220,9 +11289,17 @@ pub fn run_vst3_audio_child_with_options(
     let control_generation = Arc::new(AtomicU64::new(0));
     let worker_control_generation = Arc::clone(&control_generation);
     let worker_path = observer.path().to_path_buf();
+    let realtime_instrument = msg.bus_inputs.is_empty()
+        && accepts_midi
+        && options.vst3_process_mode == Vst3ProcessMode::Realtime;
     let worker = std::thread::spawn(move || {
-        let result =
-            run_vst3_processor_worker(transport, processor, worker_rx, worker_control_generation);
+        let result = run_vst3_processor_worker(
+            transport,
+            processor,
+            worker_rx,
+            worker_control_generation,
+            realtime_instrument,
+        );
         if let Err(error) = &result {
             eprintln!("float-plugin-host: processor worker stopped: {error}");
         }
@@ -22385,6 +22462,25 @@ mod input_event_recovery_tests {
         let stats = collector.collect(&chain.transport, 1, 13);
         assert!(stats.lost_blocks > 0);
         assert_eq!(collector.midi_events(), &[note_event(0xb3, 64, 0, 0)]);
+    }
+
+    #[test]
+    fn vst3_seek_chases_only_after_overflow_release_is_consumed() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.cross_process = true;
+        chain.reset_requires_control_thread = true;
+        chain.is_instrument = true;
+        chain.bus_inputs.clear();
+        let transport = &chain.transport;
+        assert!(!transport.observe_timeline_epoch(0));
+        assert!(chain.defer_instrument_midi(1, false));
+        transport.record_dropped_input_submission();
+        transport.complete_epoch_reset(1);
+        assert!(chain.defer_instrument_midi(1, true));
+        publish(&chain);
+        assert!(chain.defer_instrument_midi(1, true));
+        InputEventCollector::new().collect(transport, 0, 1);
+        assert!(!chain.defer_instrument_midi(1, true));
     }
 
     #[test]

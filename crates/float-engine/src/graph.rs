@@ -12597,20 +12597,50 @@ impl CompiledTrack {
             // notes were pending. Chase the current sample once after release.
             chase_after_reset = true;
         }
+        let send_controller = |processor: usize, channel, kind| {
+            let p = &self.processors[processor];
+            if p.waiting_for_epoch() && selection_bit(channel, kind) == 0 {
+                return true; // Re-evaluate at resume; keep program selection on its original path.
+            }
+            let sent =
+                p.midi_event_external(self.hosted_chain.as_deref(), kind, channel, sample_offset);
+            if sent {
+                self.record_timeline_controller(processor, channel, kind);
+            }
+            sent
+        };
+        // Latch once per block: an acknowledgement between two samples must
+        // not let a normal attack through before the deferred chase.
+        if !self.offline_rendering && (chase_after_reset || frame_offset == 0) {
+            let epoch = self.native_automation_epoch.load(Ordering::Acquire);
+            for &processor in &self.external_midi_processors {
+                let p = &self.processors[processor];
+                let (CompiledProcessorKind::SandboxGain(chain), Some(ledger)) =
+                    (&p.processor, &p.timeline_midi_ledger)
+                else {
+                    continue;
+                };
+                let waiting = p.waiting_for_epoch();
+                if chain.defer_instrument_midi(epoch, waiting) {
+                    ledger.waiting_for_epoch.store(true, Ordering::Relaxed);
+                } else if waiting {
+                    ledger.waiting_for_epoch.store(false, Ordering::Relaxed);
+                    ledger.chase_on_resume.store(true, Ordering::Release);
+                    if !chase_after_reset {
+                        self.for_each_controller_chase(source_sample, |channel, kind| {
+                            if selection_bit(channel, kind) == 0 {
+                                send_controller(processor, channel, kind);
+                            }
+                        });
+                    }
+                }
+            }
+        }
         if chase_after_reset {
             let mut chase_sent = true;
             self.for_each_controller_chase(source_sample, |channel, kind| {
                 for &processor in &self.external_midi_processors {
-                    let sent = self.processors[processor].midi_event_external(
-                        self.hosted_chain.as_deref(),
-                        kind,
-                        channel,
-                        sample_offset,
-                    );
-                    if sent {
-                        self.record_timeline_controller(processor, channel, kind);
-                    }
-                    chase_sent &= sent;
+                    chase_sent &= send_controller(processor, channel, kind);
                 }
             });
             self.pending_pitch_bend_range
@@ -12622,15 +12652,7 @@ impl CompiledTrack {
         for event in &self.midi_events[events] {
             if event.event_at(source_sample) {
                 for &processor in &self.external_midi_processors {
-                    let sent = self.processors[processor].midi_event_external(
-                        self.hosted_chain.as_deref(),
-                        event.kind,
-                        event.channel,
-                        sample_offset,
-                    );
-                    if sent {
-                        self.record_timeline_controller(processor, event.channel, event.kind);
-                    }
+                    send_controller(processor, event.channel, event.kind);
                 }
             }
         }
@@ -12643,7 +12665,8 @@ impl CompiledTrack {
             let note = &self.midi_notes[note_index];
             for &processor in &self.external_midi_processors {
                 // Do not release a live voice for a timeline attack we skipped.
-                if self.processors[processor].control_only_bypass()
+                if (self.processors[processor].control_only_bypass()
+                    || (note_chase_enabled && self.processors[processor].waiting_for_epoch()))
                     && self.timeline_midi_ledgers[processor]
                         .as_ref()
                         .is_some_and(|ledger| !ledger.holds(note))
@@ -12666,6 +12689,9 @@ impl CompiledTrack {
         if chase_after_reset || frame_offset == 0 {
             for &processor in &self.external_midi_processors {
                 let p = &self.processors[processor];
+                if p.waiting_for_epoch() {
+                    continue;
+                }
                 let resumed = p.timeline_midi_ledger.as_ref().is_some_and(|ledger| {
                     ledger.chase_on_resume.load(Ordering::Acquire)
                         && !p.is_bypassed()
@@ -12689,7 +12715,9 @@ impl CompiledTrack {
         for note in &self.midi_notes[note_ons] {
             if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.external_midi_processors {
-                    if self.processors[processor].control_only_bypass() {
+                    if self.processors[processor].control_only_bypass()
+                        || (note_chase_enabled && self.processors[processor].waiting_for_epoch())
+                    {
                         continue;
                     }
                     let sent = self.processors[processor].note_on_external(
@@ -13311,6 +13339,7 @@ fn selection_bit(channel: u8, kind: MidiEventKind) -> u64 {
 pub(crate) struct TimelineMidiLedger {
     selection: AtomicU64,
     chase_on_resume: AtomicBool,
+    waiting_for_epoch: AtomicBool,
     pub(crate) note_counts: Box<[AtomicU32; TIMELINE_MIDI_NOTE_STATES]>,
     pub(crate) sustain: AtomicU16,
 }
@@ -13326,6 +13355,7 @@ impl TimelineMidiLedger {
         Self {
             selection: AtomicU64::new(0),
             chase_on_resume: AtomicBool::new(false),
+            waiting_for_epoch: AtomicBool::new(false),
             note_counts: Box::new(std::array::from_fn(|_| AtomicU32::new(0))),
             sustain: AtomicU16::new(0),
         }
@@ -13602,6 +13632,12 @@ impl CompiledProcessor {
 
     fn is_bypassed(&self) -> bool {
         self.bypassed.load(Ordering::Acquire)
+    }
+
+    fn waiting_for_epoch(&self) -> bool {
+        self.timeline_midi_ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.waiting_for_epoch.load(Ordering::Relaxed))
     }
 
     fn control_only_bypass(&self) -> bool {
@@ -17101,6 +17137,99 @@ mod stop_release_queue_tests {
                 .failed_instances
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn vst3_seek_chases_current_chord_once_after_ring_overwrite() {
+        use super::midi_event_index_tests::note;
+        use float_plugin_sandbox::{SANDBOX_RING_BLOCKS, SandboxTransportInfo};
+
+        // Cover ring overwrite, an intact (replayable) packet and a second
+        // seek while the first reset is still pending.
+        for (blocks, reseek) in [(SANDBOX_RING_BLOCKS, false), (1, false), (3, true)] {
+            let mut graph = external_midi_graph();
+            let track = &mut graph.tracks[0];
+            let index = track.external_midi_processors[0];
+            let chain = Arc::new(SandboxGainChain::vst3_instrument_for_test());
+            track.processors[index].processor = CompiledProcessorKind::SandboxGain(chain.clone());
+            let resume = 512 + (blocks * 128) as i64;
+            track.midi_notes = vec![
+                note(0, resume - 1, 59), // expires during reset
+                note(0, resume + 128, 60),
+                note(530, resume + 128, 64),    // starts during reset
+                note(resume, resume + 128, 67), // starts on the ack boundary
+            ];
+            track.midi_note_off_indices = vec![0, 1, 2, 3];
+            if reseek {
+                track.midi_notes.push(note(9000, 11000, 72));
+                track.midi_note_off_indices.push(4);
+            }
+            track.midi_events = vec![CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 100,
+                kind: MidiEventKind::ControlChange {
+                    controller: 64,
+                    value: 127,
+                },
+                channel: 0,
+                muted: AtomicBool::new(false),
+            }];
+            let publish = |block: usize| {
+                let epoch = if reseek && block != 0 { 2 } else { 1 };
+                track
+                    .native_automation_epoch
+                    .store(epoch, Ordering::Release);
+                let start = if reseek && block == 0 {
+                    10000
+                } else {
+                    512 + (block * 128) as i64
+                };
+                for frame in 0..128 {
+                    track.queue_external_midi_events(start + frame as i64, frame, true);
+                }
+                chain.push_transport_info(SandboxTransportInfo {
+                    timeline_epoch: epoch,
+                    ..Default::default()
+                });
+                chain.process_block_rt(128);
+                assert_eq!(chain.input_submission_sequence_for_test(), block as u64 + 1);
+                chain
+                    .published_midi_events_for_test()
+                    .1
+                    .into_iter()
+                    .map(|e| e.data)
+                    .collect::<Vec<_>>()
+            };
+            let mut retired = publish(0);
+            chain.request_instrument_reset_for_test();
+            if reseek {
+                retired.extend(publish(1));
+                assert!(chain.finish_instrument_reset_for_test(1));
+                // ACK of epoch 1 must not resume playback in epoch 2.
+                retired.extend(publish(2));
+                chain.request_instrument_reset_for_test();
+                assert!(chain.finish_instrument_reset_for_test(3));
+            } else {
+                for block in 1..blocks {
+                    retired.extend(publish(block));
+                }
+                assert_eq!(chain.finish_instrument_reset_for_test(1), blocks == 1);
+            }
+            let first = publish(blocks);
+            let notes = |events: &[[u8; 3]], status| {
+                events
+                    .iter()
+                    .filter(|e| e[0] == status)
+                    .map(|e| e[1])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(notes(&first, 0x90), [60, 64, 67]);
+            assert!(first.contains(&[0xb0, 64, 127]));
+            assert!(notes(&retired, 0x90).is_empty());
+            let next = publish(blocks + 1);
+            assert!(notes(&next, 0x90).is_empty());
+            assert_eq!(notes(&next, 0x80), [60, 64, 67]);
+        }
     }
 
     #[test]
