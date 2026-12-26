@@ -1903,7 +1903,14 @@ pub async fn set_app_settings(
         // Rebuild native menu labels after a UI-language change. The builder reads the
         // persisted setting and falls back to English when it is unavailable or unsupported.
         if let Ok(menu) = crate::build_native_menu(&window_app) {
-            let _ = window_app.set_menu(menu);
+            #[cfg(target_os = "linux")]
+            let _ = window_app.clone().run_on_main_thread(move || {
+                // Tauri dispatches the GTK removal/creation inline on the main
+                // thread, so moving the replacement bar is part of the same update.
+                let _ = crate::install_native_menu(&window_app, menu);
+            });
+            #[cfg(not(target_os = "linux"))]
+            let _ = crate::install_native_menu(&window_app, menu);
         }
     }
     saved

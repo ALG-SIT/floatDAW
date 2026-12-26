@@ -18,6 +18,8 @@ mod app_update;
 mod appearance;
 mod commands;
 mod hub_handoff;
+#[cfg(target_os = "linux")]
+mod linux_header;
 #[cfg(target_os = "macos")]
 mod macos_terminate;
 mod musical_typing;
@@ -571,7 +573,9 @@ pub fn run() {
             macos_terminate::install(&app_handle)?;
             // The menu reads settings through the path resolver, which Tauri
             // only manages after the builder's menu hook has already run.
-            app.set_menu(build_native_menu(&app_handle)?)?;
+            install_native_menu(&app_handle, build_native_menu(&app_handle)?)?;
+            #[cfg(target_os = "linux")]
+            linux_header::apply_theme(&app_handle, appearance::saved_preference(&app_handle));
             #[cfg(float_update_test_feed)]
             app_update::test_feed::drive(&app_handle);
             if let Some(window) = app.get_webview_window("main") {
@@ -607,6 +611,8 @@ pub fn run() {
                         && let Some(geometry) = geometry.as_ref()
                     {
                         let logical = size.to_logical::<f64>(scale);
+                        #[cfg(target_os = "linux")]
+                        let logical = linux_header::client_size(&win).unwrap_or(logical);
                         geometry.request_save(crate::window_geometry::WindowGeometry::new(
                             logical.width,
                             logical.height,
@@ -1785,6 +1791,16 @@ const VIEW_ZOOM_MENU_ITEMS: [(&str, &str, &str); 5] = [
     ("view.zoom_in_vertical", "縦に拡大", "Zoom In Vertically"),
     ("view.zoom_out_vertical", "縦に縮小", "Zoom Out Vertically"),
 ];
+
+fn install_native_menu<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    menu: tauri::menu::Menu<R>,
+) -> tauri::Result<()> {
+    app.set_menu(menu)?;
+    #[cfg(target_os = "linux")]
+    linux_header::mount_menu(app);
+    Ok(())
+}
 
 fn build_native_menu<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,

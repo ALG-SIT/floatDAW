@@ -1760,6 +1760,7 @@ dependencies = [
  "float-plugin",
  "float-runtime",
  "float-tools",
+ "gtk",
  "hound",
  "minisign-verify",
  "nix 0.30.1",
