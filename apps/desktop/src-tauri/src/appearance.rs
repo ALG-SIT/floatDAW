@@ -32,6 +32,12 @@ pub(crate) fn apply_to_windows<R: tauri::Runtime>(
     for window in app.webview_windows().values() {
         let _ = window.set_theme(theme);
     }
+    #[cfg(target_os = "linux")]
+    {
+        let handle = app.clone();
+        let _ =
+            app.run_on_main_thread(move || crate::linux_header::apply_theme(&handle, preference));
+    }
 }
 
 #[cfg(test)]

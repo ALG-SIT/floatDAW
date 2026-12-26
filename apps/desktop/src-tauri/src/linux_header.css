@@ -1,0 +1,50 @@
+/* Scoped to the main titlebar (not the webview, auxiliary windows or menus' popups).
+ * The explicit palettes mirror --surface-0, --text-primary and --line-soft in theme.css.
+ * In System mode the desktop supplies its own colors. */
+headerbar.float-main-header {
+  padding: 0 6px;
+  min-height: 34px;
+}
+
+headerbar.float-main-header > menubar {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+}
+
+headerbar.float-main-header > menubar > menuitem {
+  padding: 4px 8px;
+}
+
+headerbar.float-main-header.float-light,
+headerbar.float-main-header.float-dark {
+  background-image: none;
+  box-shadow: none;
+  border-bottom-width: 1px;
+  border-bottom-style: solid;
+}
+
+headerbar.float-main-header.float-light {
+  background-color: #f4f2ee;
+  border-bottom-color: #e6e1da;
+  color: #292c30;
+}
+
+headerbar.float-main-header.float-dark {
+  background-color: #0b0b0c;
+  border-bottom-color: #222226;
+  color: #efeef1;
+}
+
+headerbar.float-main-header.float-light > menubar > menuitem:not(:hover),
+headerbar.float-main-header.float-light > label.title,
+headerbar.float-main-header.float-light button.titlebutton:not(:hover):not(:active) {
+  color: #292c30;
+}
+
+headerbar.float-main-header.float-dark > menubar > menuitem:not(:hover),
+headerbar.float-main-header.float-dark > label.title,
+headerbar.float-main-header.float-dark button.titlebutton:not(:hover):not(:active) {
+  color: #efeef1;
+}
