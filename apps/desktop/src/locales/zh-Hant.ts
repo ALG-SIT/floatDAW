@@ -96,6 +96,7 @@ export const zhHant: Record<MessageKey, string> = {
   "clip.pitchRange": "音域",
   "clip.averageVelocity": "平均力度",
   "export.readinessDetails": "外部樂器載入",
+  "export.auOfflineNote": "部分 Audio Unit 不支援離線算圖，或無法確認是否支援。",
   "export.readinessExplanation": "外部樂器沒有通用的載入完成訊號。算繪前會預留準備時間。載入大型音色後，請檢查匯出的音訊。",
 
   "acp.settledIncomplete": "背景工作需要處理",

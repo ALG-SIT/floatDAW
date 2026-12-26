@@ -97,6 +97,7 @@ export const sv: Record<MessageKey, string> = {
   "clip.pitchRange": "Tonomfång",
   "clip.averageVelocity": "Genomsnittlig anslagsstyrka",
   "export.readinessDetails": "Inläsning av externa instrument",
+  "export.auOfflineNote": "Vissa Audio Units stöder inte offlinerendering eller så kunde stödet inte bekräftas.",
   "export.readinessExplanation": "Externa instrument har ingen gemensam signal för slutförd inläsning. Förberedelsetid ges före rendering. Kontrollera det exporterade ljudet efter att ett stort ljud har lästs in.",
 
   "acp.settledIncomplete": "Bakgrundsarbetet kräver uppmärksamhet",

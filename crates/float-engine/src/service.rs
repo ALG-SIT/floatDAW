@@ -1410,7 +1410,12 @@ fn classify_export_warnings(warnings: &[crate::GraphCompileWarning]) -> ExportRe
     let mut classified = ExportRenderWarnings::default();
     for warning in warnings {
         let formatted = format!("{}:{}", warning.code, warning.instance_id.as_uuid());
-        if warning.code == "plugin_load_readiness_unverified" {
+        if matches!(
+            warning.code,
+            "plugin_load_readiness_unverified"
+                | "plugin_offline_render_unsupported"
+                | "plugin_offline_render_mode_unverified"
+        ) {
             classified.readiness_notes.push(formatted);
         } else {
             classified.warnings.push(formatted);
@@ -3421,7 +3426,9 @@ fn with_offline_graph_cancellable<T>(
             &mut release_remaining,
         )?;
     }
-    entry.graph.finish_offline_render_warnings(&instances);
+    entry
+        .graph
+        .finish_offline_render_warnings(&instances, context.export);
     check_clap(&entry.graph, true)?;
     let output = render(&mut entry.graph);
     // Cancellation can interrupt a sandbox wait inside a block.
@@ -9439,6 +9446,23 @@ mod export_warning_classification_tests {
     }
 
     #[test]
+    fn offline_au_mode_fallback_alone_does_not_degrade_export() {
+        let instance_id = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        for code in [
+            "plugin_offline_render_unsupported",
+            "plugin_offline_render_mode_unverified",
+        ] {
+            let classified =
+                classify_export_warnings(&[crate::GraphCompileWarning { code, instance_id }]);
+            assert!(classified.warnings.is_empty(), "{code}");
+            assert_eq!(
+                classified.readiness_notes,
+                [format!("{code}:{}", instance_id.as_uuid())]
+            );
+        }
+    }
+
+    #[test]
     fn readiness_uncertainty_is_a_note_while_real_fidelity_warnings_remain_degraded() {
         let instance_id = float_core::InstanceId::from_uuid(uuid::Uuid::from_u128(0x1234));
         let classified = classify_export_warnings(&[
@@ -11925,7 +11949,7 @@ mod offline_graph_cache_tests {
     }
 
     #[test]
-    fn offline_au_mode_warning_stays_out_of_render_results() {
+    fn offline_au_mode_note_survives_repeat_and_edit_but_stays_out_of_preview() {
         let compiler = GraphCompiler::new().with_max_block_frames(128);
         let (mut project, instance) = offline_test_au_project("test.offline.au");
         let invalid_param = InstanceId::from_uuid(uuid::Uuid::new_v4());
@@ -11978,33 +12002,48 @@ mod offline_graph_cache_tests {
         initial.tracks_mut()[0].set_solo(true);
         // The initial render reuses the seeded test tenant across a cache miss.
         // The repeat is a hit; the edit rebuilds again without starting an OS child.
+        let dir = tempfile::tempdir().unwrap();
         let render = |project: &Project, cancelled: &AtomicBool| {
-            render_project_snapshot_with_preroll(
+            let output = dir.path().join(format!("{}.wav", uuid::Uuid::new_v4()));
+            let config = ExportConfig {
+                output_path: output.clone(),
+                target_hz: project.meta().sample_rate(),
+                bits_per_sample: 24,
+                range_kind: "all".into(),
+                is_stem: false,
+                tail_seconds: 0.0,
+            };
+            render_export_graph(
                 &cache,
                 &compiler,
                 project,
                 &media,
                 1,
-                (0, 0, 128),
-                OfflineGraphRenderContext {
-                    export: true,
-                    cancelled,
-                    master_sum_target: None,
-                },
+                export_render_request(0, 128, 0).unwrap(),
+                &config,
+                &output,
+                0.0,
+                1.0,
+                None,
+                None,
+                &|_| {},
+                cancelled,
             )
         };
-        let check = |rendered: OfflineRender| {
-            let classified = classify_export_warnings(&rendered.warnings);
+        let check = |classified: ExportRenderWarnings| {
             assert_eq!(
                 classified.warnings.as_slice(),
                 std::slice::from_ref(&parameter_warning)
             );
             assert_eq!(
                 classified.readiness_notes,
-                [format!(
-                    "plugin_load_readiness_unverified:{}",
-                    instance.as_uuid()
-                )]
+                [
+                    format!(
+                        "plugin_offline_render_mode_unverified:{}",
+                        instance.as_uuid()
+                    ),
+                    format!("plugin_load_readiness_unverified:{}", instance.as_uuid()),
+                ]
             );
             let current = cache
                 .lock()
@@ -12025,15 +12064,24 @@ mod offline_graph_cache_tests {
             render(&project, &AtomicBool::new(true)),
             Err(EngineServiceError::ExportCancelled)
         ));
-        check(
-            render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 128, None).unwrap(),
+        // Remove the unrelated invalid EQ. measure_mix accepts only load
+        // readiness warnings, not mode diagnostics, in the analysis render.
+        project.tracks_mut().pop();
+        let preview =
+            render_project_snapshot(&cache, &compiler, &project, &media, 1, 0, 128, None).unwrap();
+        assert_eq!(
+            preview.warnings,
+            [crate::GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id: instance
+            }]
         );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires Apple's AULowpass and FLOAT_PLUGIN_HOST"]
-    fn aulowpass_mode_fallback_stays_out_of_exports_and_previews() {
+    fn aulowpass_mode_fallback_is_an_export_note_only() {
         let (source, media, _) = offline_alignment_fixture(true);
         let (fixture, instance) = offline_test_au_project("aufx:lpas:appl");
         let mut tracks = fixture.tracks().to_vec();
@@ -12096,7 +12144,10 @@ mod offline_graph_cache_tests {
                     warnings.warnings, warnings.readiness_notes
                 );
                 assert!(warnings.warnings.is_empty());
-                assert!(!warnings.readiness_notes.is_empty());
+                assert!(warnings.readiness_notes.contains(&format!(
+                    "plugin_offline_render_unsupported:{}",
+                    instance.as_uuid()
+                )));
                 assert!(any_audio);
             } else {
                 assert!(!output.exists());
@@ -12117,7 +12168,13 @@ mod offline_graph_cache_tests {
                 warnings.warnings, warnings.readiness_notes
             );
             assert!(warnings.warnings.is_empty());
-            assert!(!warnings.readiness_notes.is_empty());
+            assert_eq!(
+                warnings.readiness_notes,
+                [format!(
+                    "plugin_load_readiness_unverified:{}",
+                    instance.as_uuid()
+                )]
+            );
             assert!(peak > 0.0);
         };
         let chain = || {

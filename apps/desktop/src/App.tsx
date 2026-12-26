@@ -5431,6 +5431,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
             {exportProgress?.done && !exportProgress.error && (exportProgress.readiness_notes?.length ?? 0) > 0 && <details className="export-readiness-notes">
               <summary>{t("export.readinessDetails")}</summary>
               <p>{t("export.readinessExplanation")}</p>
+              {exportProgress.readiness_notes.some(note =>
+                note.startsWith("plugin_offline_render_unsupported:") || note.startsWith("plugin_offline_render_mode_unverified:")
+              ) && <p>{t("export.auOfflineNote")}</p>}
             </details>}
             </div>
             <div className="export-actions">

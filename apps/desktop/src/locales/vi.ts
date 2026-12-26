@@ -96,6 +96,7 @@ export const vi: Record<MessageKey, string> = {
   "clip.pitchRange": "Âm vực",
   "clip.averageVelocity": "Lực nhấn trung bình",
   "export.readinessDetails": "Tải nhạc cụ bên ngoài",
+  "export.auOfflineNote": "Một số Audio Unit không hỗ trợ kết xuất ngoại tuyến hoặc không thể xác nhận khả năng hỗ trợ.",
   "export.readinessExplanation": "Các nhạc cụ bên ngoài không dùng chung tín hiệu tải xong. Có thời gian chuẩn bị trước khi kết xuất. Hãy kiểm tra âm thanh xuất ra sau khi tải âm sắc lớn.",
 
   "acp.settledIncomplete": "Tác vụ nền cần được chú ý",

@@ -283,6 +283,7 @@ export const ja: Record<MessageKey, string> = {
   "dock.selectMidiClip": "MIDIクリップを選択してください",
   "export.preparing": "音声の書き出しを準備中…",
   "export.readinessDetails": "外部音源の読み込みについて",
+  "export.auOfflineNote": "一部のAudio Unitはオフライン処理に対応していないか、対応を確認できませんでした。",
   "export.readinessExplanation": "外部音源には読み込み完了を確認する共通の仕組みがありません。書き出し前に準備時間を設けています。大きな音色を読み込んだ直後は、書き出した音声を確認してください。",
   "export.title": "オーディオ書き出し",
   "export.outputPath": "出力先:",

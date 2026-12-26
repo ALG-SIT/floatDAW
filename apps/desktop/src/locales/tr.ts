@@ -97,6 +97,7 @@ export const tr: Record<MessageKey, string> = {
   "clip.pitchRange": "Ses aralığı",
   "clip.averageVelocity": "Ortalama vuruş şiddeti",
   "export.readinessDetails": "Harici enstrümanların yüklenmesi",
+  "export.auOfflineNote": "Bazı Audio Unit’ler çevrimdışı işlemeyi desteklemiyor veya destek doğrulanamadı.",
   "export.readinessExplanation": "Harici enstrümanların ortak bir yükleme tamamlandı sinyali yoktur. İşlemeden önce hazırlık süresi verilir. Büyük bir ses yüklendikten sonra dışa aktarılan sesi kontrol edin.",
 
   "acp.resumeHistoryUnavailable": "Oturum sürdürüldü. Önceki mesajlar bu görünümde kullanılamıyor.",
