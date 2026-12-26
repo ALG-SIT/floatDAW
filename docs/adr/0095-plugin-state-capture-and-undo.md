@@ -62,6 +62,8 @@ Cancel、recoverable failure、Save/seal failureではService acknowledgement後
 
 ホストが `setComponentState` でコントローラーを処理側に同期している間、同じスレッドの同じハンドラーに届く `kParamValuesChanged` は、外部編集として保存処理に渡さない。曲の明示値を消すと、処理側に値が残っていても汎用画面には既定値が出るためである。再起動フラグと入力の区切りは維持し、`kReloadComponent` を伴う通知や同期の外で届く変更は従来どおり扱う。
 
+`IComponent::setState` の呼び出し中に、同じスレッドの同じハンドラーへ `beginEdit` なしで返る `performEdit` は、画面での編集として扱わない。処理側に送った値をプラグインが状態に含めない場合、復元時に返る既定値を編集とみなすと、次の保存や書き出しで曲の明示値が消え、音が変わるためである。すでに開始したジェスチャー、別のハンドラーからの変更、復元後の通知は引き続き受け取る。プラグインの状態にも曲にも値が残っていない場合は復元できない。
+
 ### VST3 animated callback
 
 Massive X Bassy Circuitでは、SDK Beginがあってもuser gestureとは限らないことが分かった。AnimatorはMorpher X/Y gestureを開き、EndなしでPerformを継続する。従来supervisorは2 gestureをactiveのまま保持して全Saveをincompleteにし、commit済みoverrideがない値をrollbackしようとしてCloseを失敗させた。bare-valueだけを回復する規則では扱えない。

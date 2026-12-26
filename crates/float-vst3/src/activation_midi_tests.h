@@ -75,7 +75,15 @@ public:
     tresult PLUGIN_API getBusInfo(MediaType, BusDirection, int32, BusInfo&) override { return kNotImplemented; }
     tresult PLUGIN_API getRoutingInfo(RoutingInfo&, RoutingInfo&) override { return kNotImplemented; }
     tresult PLUGIN_API activateBus(MediaType, BusDirection, int32, TBool) override { return kResultOk; }
-    tresult PLUGIN_API setState(IBStream*) override { return kNotImplemented; }
+    IComponentHandler* restore_sink = nullptr;
+    IComponentHandler* unrelated_sink = nullptr;
+    tresult PLUGIN_API setState(IBStream*) override {
+        if (!restore_sink || !unrelated_sink) return kNotImplemented;
+        restore_sink->performEdit(10, 0.0); // Bare echo, not a user gesture.
+        restore_sink->performEdit(11, 0.5); // Already inside a gesture.
+        unrelated_sink->performEdit(10, 0.0);
+        return kResultOk;
+    }
     tresult PLUGIN_API getState(IBStream*) override { return kNotImplemented; }
     tresult PLUGIN_API setBusArrangements(SpeakerArrangement*, int32, SpeakerArrangement*, int32) override { return kResultOk; }
     tresult PLUGIN_API getBusArrangement(BusDirection, int32, SpeakerArrangement&) override { return kNotImplemented; }
@@ -116,6 +124,26 @@ public:
         return kResultOk;
     }
 };
+
+bool component_restore_echo_filter_scope() {
+    ActivationMidiInstrument instrument;
+    FloatComponentHandler peer;
+    FloatVst3GestureProbe restored {}, unrelated {};
+    auto handle = std::make_unique<FloatVst3Handle>();
+    handle->component = &instrument;
+    instrument.restore_sink = &handle->handler;
+    instrument.unrelated_sink = &peer;
+    handle->handler.set_editor_event_sink(&restored, float_vst3_gesture_probe_callback);
+    peer.set_editor_event_sink(&unrelated, float_vst3_gesture_probe_callback);
+    handle->handler.suppress_parameter_echo(10, 0.8);
+    handle->handler.beginEdit(11);
+    const uint8_t state[] = {1};
+    if (!float_vst3_set_component_state(handle.get(), state, sizeof(state))) return false;
+    handle->handler.endEdit(11);
+    if (restored.count != 3 || restored.events[1].kind != 2 || unrelated.count != 3) return false;
+    handle->handler.performEdit(10, 0.8);
+    return restored.count == 6 && restored.events[4].kind == 6;
+}
 } // namespace
 
 extern "C" int32_t float_vst3_test_activation_midi_mapping() {
