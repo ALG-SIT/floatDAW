@@ -18498,7 +18498,9 @@ mod editor_event_tests {
         worker
             .restart_component_flags()
             .store(RESTART_PAUSED, Ordering::Release);
+        let mut restarted = false;
         restart_vst3_component_for_epoch_on_main(&control, 7, || {
+            restarted = true;
             assert_eq!(control.pending_epoch_reset(), Some(7));
             assert_eq!(owner.retired_input_sequence().load(Ordering::Acquire), 1);
             assert!(chain.control_thread_reset_pending());
@@ -18506,6 +18508,7 @@ mod editor_event_tests {
             Ok(())
         })
         .unwrap();
+        assert!(restarted, "epoch acknowledged without a component reset");
         worker.restart_component_flags().store(0, Ordering::Release);
         assert!(!chain.control_thread_reset_pending());
         assert!(worker.rebase_producer_after_epoch_ack(7));

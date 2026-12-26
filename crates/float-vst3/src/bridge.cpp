@@ -942,6 +942,12 @@ struct FloatVst3Handle {
         Event events[capacity] {};
         int32 count {0};
     } input_events;
+    // Reuse the active ID until release. The next attack must not address
+    // a voice still processing its note-off, even at the same sample.
+    struct NoteIdentity {
+        uint32_t generation {0};
+        bool released {false};
+    } note_ids[16][128] {};
     ProcessContext context {};
     AudioBusBuffers input_buses[kMaxAudioBuses] {};
     AudioBusBuffers output_buses[kMaxAudioBuses] {};
@@ -2116,28 +2122,38 @@ int32_t float_vst3_add_midi_event(FloatVst3Handle* handle, int32_t sample_offset
         return 1;
     }
     if (message != 0x80 && message != 0x90) return 0;
+    const auto pitch = data1 & 0x7F;
+    auto& identity = handle->note_ids[channel][pitch];
+    const bool attack = message == 0x90 && data2 != 0;
+    // 20 generation bits + 4 channel bits + 7 pitch bits, never negative.
+    const auto generation = (identity.generation + (attack && identity.released)) & 0xFFFFFu;
+    const int32 note_id = handle->audio_input_buses == 0
+        ? static_cast<int32>((generation << 11) | (channel << 7) | pitch)
+        : pitch;
     Event event {};
     event.busIndex = 0;
     event.sampleOffset = sample_offset;
     event.ppqPosition = 0.0;
     event.flags = Event::kIsLive;
-    if (message == 0x90 && data2 != 0) {
+    if (attack) {
         event.type = Event::kNoteOnEvent;
         event.noteOn.channel = channel;
         event.noteOn.pitch = data1 & 0x7F;
         event.noteOn.tuning = 0.0f;
         event.noteOn.velocity = static_cast<float>(data2 & 0x7F) / 127.0f;
         event.noteOn.length = 0;
-        event.noteOn.noteId = data1 & 0x7F;
+        event.noteOn.noteId = note_id;
     } else {
         event.type = Event::kNoteOffEvent;
         event.noteOff.channel = channel;
         event.noteOff.pitch = data1 & 0x7F;
         event.noteOff.tuning = 0.0f;
         event.noteOff.velocity = 0.0f;
-        event.noteOff.noteId = data1 & 0x7F;
+        event.noteOff.noteId = note_id;
     }
-    return handle->input_events.addEvent(event) == kResultOk ? 1 : 0;
+    if (handle->input_events.addEvent(event) != kResultOk) return 0;
+    if (handle->audio_input_buses == 0) identity = {generation, !attack};
+    return 1;
 }
 
 int32_t float_vst3_decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
