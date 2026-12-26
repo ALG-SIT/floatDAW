@@ -211,6 +211,13 @@ pub fn run_clap_audio_child_with_options(
                             "initial_values" => {
                                 initial_values(&mut instance, contract, &transport, arg)
                             }
+                            "params" => Ok(crate::params_reply(arg, |id| {
+                                if contract.parameters.iter().any(|p| p.id == id) {
+                                    instance.value(id).map(Some).ok_or(())
+                                } else {
+                                    Ok(None)
+                                }
+                            })),
                             "param" => control(&mut instance, contract, cmd, arg),
                             "save" | "load" => {
                                 signal(&gate, PAUSE, PARKED, &mut parent, &worker)?;

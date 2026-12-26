@@ -6,6 +6,7 @@ use crate::{
     SnapshotRef, StructuredDiff, Timestamp, UndoGroup, UndoStrategy, apply_command,
     command_capability, ensure_available, validate_batch_structure,
 };
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// v3 §4: monotonically increasing committed project revision.
@@ -165,6 +166,9 @@ pub struct ApplyContext {
     confirmation_target_only: bool,
     /// Refinement lineage summary associated with adoption.
     pub lineage_summary: Option<crate::LineageSummary>,
+    // Only frozen batches have an exact history suffix; inherited writes are hints.
+    lane_writes: Vec<Command>,
+    frozen_batch: bool,
     source: ActionSource,
     action_id: Option<ActionId>,
     undo_group: Option<UndoGroup>,
@@ -185,6 +189,8 @@ impl ApplyContext {
             source,
             action_id: None,
             undo_group: None,
+            lane_writes: Vec::new(),
+            frozen_batch: false,
         }
     }
 
@@ -202,9 +208,27 @@ impl ApplyContext {
             source,
             action_id: None,
             undo_group: None,
+            lane_writes: Vec::new(),
+            frozen_batch: false,
         }
     }
 
+    /// Do not re-expand an already reviewed batch, even when it has no derived writes.
+    pub fn frozen(mut self, writes: Vec<Command>) -> Self {
+        self.lane_writes = writes;
+        self.frozen_batch = true;
+        self
+    }
+    /// Keep the value of a lane already evaluated by the parent proposal.
+    pub fn inherit_lane_writes(mut self, writes: Vec<Command>) -> Self {
+        self.frozen_batch = false;
+        self.lane_writes = writes;
+        self
+    }
+    /// The reviewed suffix (including an empty one) or hints for refinement.
+    pub fn lane_writes(&self) -> (&[Command], bool) {
+        (&self.lane_writes, self.frozen_batch)
+    }
     /// Records explicit confirmation for policy-gated execution.
     pub const fn with_confirmation(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
@@ -637,7 +661,17 @@ impl CommandBus {
         batch: Batch,
         context: ApplyContext,
     ) -> Result<MaintenanceCommitResult, CommandError> {
-        self.apply_plugin_state_maintenance_inner(batch, context, None)
+        self.apply_plugin_state_maintenance_with_readings(batch, context, HashMap::new())
+    }
+
+    /// Atomically reconcile existing overrides with the same stopped processor snapshot.
+    pub fn apply_plugin_state_maintenance_with_readings(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+        readings: HashMap<crate::InstanceId, BTreeMap<String, f64>>,
+    ) -> Result<MaintenanceCommitResult, CommandError> {
+        self.apply_plugin_state_maintenance_inner(batch, context, None, readings)
     }
 
     /// Captures retiring processors on the history endpoint the next move leaves.
@@ -649,7 +683,12 @@ impl CommandBus {
         undo: bool,
         retiring: &[crate::InstanceId],
     ) -> Result<MaintenanceCommitResult, CommandError> {
-        self.apply_plugin_state_maintenance_inner(batch, context, Some((undo, retiring)))
+        self.apply_plugin_state_maintenance_inner(
+            batch,
+            context,
+            Some((undo, retiring)),
+            HashMap::new(),
+        )
     }
 
     fn apply_plugin_state_maintenance_inner(
@@ -657,6 +696,7 @@ impl CommandBus {
         batch: Batch,
         context: ApplyContext,
         departure: Option<(bool, &[crate::InstanceId])>,
+        mut readings: HashMap<crate::InstanceId, BTreeMap<String, f64>>,
     ) -> Result<MaintenanceCommitResult, CommandError> {
         if context.mode != ApplyMode::Execute {
             return Err(CommandError::ExecuteNotAllowed);
@@ -672,6 +712,27 @@ impl CommandBus {
             return Err(CommandError::MaintenanceOnlyPluginState);
         }
 
+        let mut batch = batch;
+        // Only existing keys of captured instances may enter the replay and audit.
+        for effect in self.project.tracks().iter().flat_map(|t| t.chain()) {
+            let instance = effect.id();
+            if let Some(values) = readings.get_mut(&instance)
+                && batch.commands.iter().any(|c| match c {
+                    Command::LoadPluginPreset(p) => p.instance == instance,
+                    _ => false,
+                })
+            {
+                values.retain(|k, v| v.is_finite() && effect.params().contains_key(k));
+                for (k, v) in values {
+                    let set = crate::SetEffectParam {
+                        instance,
+                        param_id: k.clone(),
+                        value: *v,
+                    };
+                    batch.commands.push(Command::SetEffectParam(set));
+                }
+            }
+        }
         validate_all(&batch, false)?;
         let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;
         let structured_diff = build_structured_diff(&batch, &self.project, &draft_project)?;
@@ -719,6 +780,7 @@ impl CommandBus {
                     .hash
                     .clone();
                 (departure.is_some_and(|(_, retiring)| retiring.contains(&instance))
+                    || readings.contains_key(&instance)
                     || old_hash.as_deref() != Some(new_hash.as_str())
                     || clear_parameter_overrides && !previous_effect.params().is_empty())
                 .then_some((
@@ -758,7 +820,7 @@ impl CommandBus {
             context.undo_group,
         );
 
-        for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {
+        for (instance, mut identity, old_hash, new_hash, clear_parameter_overrides) in changes {
             if let Some((undo, retiring)) = departure
                 && retiring.contains(&instance)
             {
@@ -778,8 +840,11 @@ impl CommandBus {
                 }
                 continue;
             }
+            identity.readings = readings.remove(&instance).unwrap_or_default();
             let is_explicit_boundary = |entry: &HistoryEntry| {
-                entry.forward_commands().iter().any(|command| {
+                let commands = entry.forward_commands();
+                let authored = &commands[..commands.len() - entry.lane_writes];
+                authored.iter().any(|command| {
                     // Each command-authored plug-in edit owns exact before/after
                     // states, even in a mixed batch or the redo tail. Rebasing
                     // either side would replace its values with the newest blob.
@@ -801,7 +866,26 @@ impl CommandBus {
                 .position(is_explicit_boundary)
                 .map_or(self.history.len(), |offset| self.history_cursor + offset);
             if start < end {
-                for entry in &mut Arc::make_mut(&mut self.history)[start..end] {
+                // Walk outward from the save cursor: unrelated edits on the current
+                // side use the blob. Crossing a clear preserves both Undo and Redo values.
+                let history = Arc::make_mut(&mut self.history);
+                for i in (start..self.history_cursor)
+                    .rev()
+                    .chain(self.history_cursor..end)
+                {
+                    if i == self.history_cursor {
+                        identity.derived.clear();
+                    }
+                    let entry = &mut history[i];
+                    let commands = entry.forward_commands();
+                    for c in &commands[commands.len() - entry.lane_writes..] {
+                        if let Command::SetEffectParam(x) = c
+                            && x.instance == instance
+                        {
+                            identity.derived.insert(x.param_id.clone());
+                        }
+                    }
+
                     entry.rebase_plugin_state_ref(
                         instance,
                         &identity,
@@ -851,16 +935,29 @@ impl CommandBus {
             })
     }
 
-    /// v3 §4: validate → dry-run → diff → permission → commit/propose.
-    pub fn apply_batch(
-        &mut self,
+    /// Inspect each pre-command snapshot when expanding an edit. No authority to
+    /// commit: the expanded batch still passes through `apply_batch` in full.
+    pub fn preview_steps(
+        &self,
         mut batch: Batch,
-        context: ApplyContext,
-    ) -> Result<ApplyBatchResult, CommandError> {
-        let proposing = context.mode == ApplyMode::Propose;
-
+        context: &ApplyContext,
+        mut visit: impl FnMut(&Project, &Command),
+    ) -> Result<Project, CommandError> {
+        self.resolve_commands(&mut batch, context)?;
+        let mut draft = self.project.clone();
+        for command in &batch.commands {
+            visit(&draft, command);
+            apply_command(command, &mut draft)?;
+        }
+        Ok(draft)
+    }
+    fn resolve_commands(
+        &self,
+        batch: &mut Batch,
+        context: &ApplyContext,
+    ) -> Result<(), CommandError> {
         // 1. Validate availability and command-local structure without resolving entities.
-        validate_all(&batch, proposing)?;
+        validate_all(batch, context.mode == ApplyMode::Propose)?;
         for command in &mut batch.commands {
             if let Command::DuplicateClip(duplicate) = command
                 && let Some(copy) = &mut duplicate.clipboard
@@ -876,6 +973,18 @@ impl CommandBus {
                 copy.source = Some(Box::new(source.clone()));
             }
         }
+        Ok(())
+    }
+
+    /// v3 §4: validate → dry-run → diff → permission → commit/propose.
+    pub fn apply_batch(
+        &mut self,
+        mut batch: Batch,
+        context: ApplyContext,
+    ) -> Result<ApplyBatchResult, CommandError> {
+        let proposing = context.mode == ApplyMode::Propose;
+
+        self.resolve_commands(&mut batch, &context)?;
 
         // 2. Apply only to a structurally shared draft snapshot.
         let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;
@@ -1049,17 +1158,16 @@ impl CommandBus {
             ApplyMode::Execute,
             confirmed,
         )?;
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
-        {
-            return Err(CommandError::NothingToUndo);
-        }
-        let UndoStrategy::Snapshot { before, .. } = entries[0].undo_strategy() else {
-            return Err(CommandError::NothingToUndo);
-        };
+        // Carry absorbed keys across each adjacent snapshot, never across a whole turn.
         let revision = self.revision.next()?;
-        self.project = before.project().clone();
+        let mut project = self.project.clone();
+        for entry in entries.iter().rev() {
+            let UndoStrategy::Snapshot { before, .. } = entry.undo_strategy() else {
+                return Err(CommandError::NothingToUndo);
+            };
+            project = before.restored(&project);
+        }
+        self.project = project;
         self.revision = revision;
         self.history_cursor = span.start;
         Ok(HistoryMoveResult {
@@ -1093,18 +1201,16 @@ impl CommandBus {
             ApplyMode::Execute,
             confirmed,
         )?;
-        if entries
-            .iter()
-            .any(|entry| !matches!(entry.undo_strategy(), UndoStrategy::Snapshot { .. }))
-        {
-            return Err(CommandError::NothingToRedo);
-        }
-        let UndoStrategy::Snapshot { after, .. } = entries[entries.len() - 1].undo_strategy()
-        else {
-            return Err(CommandError::NothingToRedo);
-        };
+        // Carry absorbed keys across each adjacent snapshot, never across a whole turn.
         let revision = self.revision.next()?;
-        self.project = after.project().clone();
+        let mut project = self.project.clone();
+        for entry in &entries {
+            let UndoStrategy::Snapshot { after, .. } = entry.undo_strategy() else {
+                return Err(CommandError::NothingToRedo);
+            };
+            project = after.restored(&project);
+        }
+        self.project = project;
         self.revision = revision;
         self.history_cursor = span.end;
         Ok(HistoryMoveResult {
@@ -1152,7 +1258,7 @@ impl CommandBus {
             }
         });
         let undo_label = batch.label.clone();
-        let entry = HistoryEntry::new(
+        let mut entry = HistoryEntry::new(
             history_id,
             context.actor.clone(),
             batch.label,
@@ -1169,6 +1275,10 @@ impl CommandBus {
             context.undo_group,
         );
 
+        // The suffix check bounds lane_writes by the immutable forward command count.
+        if context.frozen_batch && entry.forward_commands().ends_with(&context.lane_writes) {
+            entry.lane_writes = context.lane_writes.len();
+        }
         let history = Arc::make_mut(&mut self.history);
         history.truncate(self.history_cursor);
         self.project = draft_project;

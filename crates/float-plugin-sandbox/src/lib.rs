@@ -1721,6 +1721,7 @@ pub struct SandboxEditorCaptureToken {
     read_sequence: u64,
     restore_revision: u64,
     uncertainty_revision: u64,
+    native_restore_pending: bool,
     authoritative_capture_required: bool,
     protected_sequence: u64,
     vendor_sequence: u64,
@@ -1730,6 +1731,10 @@ pub struct SandboxEditorCaptureToken {
 }
 
 impl SandboxEditorCaptureToken {
+    /// Sampled under callback exclusion, before reading the vendor blob.
+    pub const fn native_restore_pending(self) -> bool {
+        self.native_restore_pending
+    }
     /// Whether this boundary needs an authoritative full-state commit before
     /// editor uncertainty can be cleared.
     pub const fn requires_authoritative_commit(self) -> bool {
@@ -1926,6 +1931,8 @@ pub struct SandboxGainChain {
     // Control -> RT. A graph activation may have closed the submission gate;
     // carry committed edits across it, including intervening replans.
     clap_pending: Vec<(AtomicU64, AtomicU64)>,
+    native_restore_pending: AtomicBool,
+    native_restores: std::sync::OnceLock<Vec<(AtomicU64, AtomicU64)>>,
     clap_delivery_failed: std::sync::atomic::AtomicBool,
 
     cross_process: bool,
@@ -1957,6 +1964,10 @@ pub struct SandboxGainChain {
     render_cursor: AtomicU64,
     output_sequence: AtomicU64,
     offline_render_base: AtomicU64,
+    // Parent-only provenance for the single unpublished input. The shared
+    // per-block mask cannot distinguish individual points in a mixed packet.
+    staged_generated: [AtomicBool; MAX_BLOCK_PARAM_EVENTS],
+    staged_base_gain: AtomicU64,
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
     /// Frames already assembled into the next packet by an accumulating host
@@ -2185,6 +2196,47 @@ struct ClapInitialValues {
     values: std::collections::HashMap<u32, f64>,
 }
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
+// JSON decimal u64 bits (including NaNs): at most 21 bytes per reply element.
+const PARAM_BATCH: usize = 512;
+const NO_QUERY: &str = "error unsupported_parameter_query";
+type OverrideReadings = std::collections::BTreeMap<u32, Result<Option<f64>, ()>>;
+fn override_queries(ids: &[u32], mut send: impl FnMut(&str) -> Option<String>) -> OverrideReadings {
+    let mut out: OverrideReadings = ids.iter().map(|&id| (id, Err(()))).collect();
+    for (index, group) in ids.chunks(PARAM_BATCH).enumerate() {
+        let cmd = format!("params {}\n", serde_json::to_string(group).unwrap());
+        let Some(reply) = send(&cmd) else { break };
+        if reply.trim() == NO_QUERY && index == 0 {
+            return ids.iter().map(|&id| (id, Ok(None))).collect();
+        }
+        let Ok(values) = serde_json::from_str::<Vec<Option<u64>>>(&reply) else {
+            break;
+        };
+        if values.len() != group.len() {
+            break;
+        }
+        for (&id, v) in group.iter().zip(values) {
+            out.insert(id, Ok(v.map(f64::from_bits)));
+        }
+    }
+    out
+}
+#[cfg(any(test, feature = "au-child", feature = "clap-child"))]
+fn params_reply(arg: &str, mut read: impl FnMut(u32) -> Result<Option<f64>, ()>) -> String {
+    let Ok(ids) = serde_json::from_str::<Vec<u32>>(arg) else {
+        return "error invalid_parameter".into();
+    };
+    if ids.len() > PARAM_BATCH {
+        return "error invalid_parameter".into();
+    }
+    let mut bits = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Ok(v) = read(id) else {
+            return "error parameter_read".into();
+        };
+        bits.push(v.map(f64::to_bits));
+    }
+    serde_json::to_string(&bits).unwrap()
+}
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn sandbox_diagnostics_requested(value: Option<&str>) -> bool {
@@ -3992,6 +4044,8 @@ impl SandboxGainChain {
             clap_initial: Default::default(),
             clap_child: false,
             clap_pending: Vec::new(),
+            native_restore_pending: AtomicBool::new(false),
+            native_restores: Default::default(),
             clap_delivery_failed: std::sync::atomic::AtomicBool::new(false),
 
             cross_process,
@@ -4022,6 +4076,8 @@ impl SandboxGainChain {
             render_cursor: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
             offline_render_base: AtomicU64::new(0),
+            staged_generated: std::array::from_fn(|_| AtomicBool::new(false)),
+            staged_base_gain: AtomicU64::new(1.0_f64.to_bits()),
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
             event_offset_base: AtomicU32::new(0),
@@ -4302,17 +4358,31 @@ impl SandboxGainChain {
     fn send_control(
         &self,
         cmd: &str,
-        timeout: Duration,
+        mut timeout: Duration,
         pause_for_restart: bool,
     ) -> Result<String, SandboxError> {
         let cancelled = self.offline_cancellation();
         if stop_requested(cancelled.as_deref()) {
             return Err(SandboxError::OfflineCancelled);
         }
-        let _request_guard = if cmd == "silence_and_authorize_rebase\n" {
-            self.control_request_lock
-                .try_lock()
-                .map_err(|_| SandboxError::Unhealthy)?
+        let query = cmd.starts_with("params ");
+        let _request_guard = if query || cmd == "silence_and_authorize_rebase\n" {
+            // Charge contention to the existing timeout, reserving half for IPC.
+            let start = Instant::now();
+            let mut guard = self.control_request_lock.try_lock();
+            while query
+                && guard.is_err()
+                && start.elapsed() < timeout.min(SANDBOX_CONTROL_TIMEOUT) / 2
+            {
+                std::thread::sleep(Duration::from_millis(1));
+                guard = self.control_request_lock.try_lock();
+            }
+            if query {
+                timeout = timeout
+                    .checked_sub(start.elapsed())
+                    .ok_or(SandboxError::Unhealthy)?;
+            }
+            guard.map_err(|_| SandboxError::Unhealthy)?
         } else {
             self.control_request_lock
                 .lock()
@@ -4519,7 +4589,53 @@ impl SandboxGainChain {
         if self.accepts_midi {
             self.transport.discard_staged_offline_midi(base + 1);
         }
+        if !self.clap_child {
+            self.discard_staged_offline_automation(base + 1);
+        }
         self.queue_offline_controllers(&[64, 123])
+    }
+
+    // The offline owner is serialized. Keep committed controls in order even
+    // when a cancelled block interleaved them with generated automation.
+    fn discard_staged_offline_automation(&self, sequence: u64) {
+        let t = &self.transport;
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        if t.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32
+            || t.parameter_origins(block).load(Ordering::Acquire) & 1 == 0
+        {
+            return;
+        }
+        let count = t
+            .param_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        let mut kept = 0;
+        let mut gain = self.staged_base_gain.load(Ordering::Relaxed);
+        for i in 0..count {
+            if self.staged_generated[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let id = t.param_event_id(block, i).load(Ordering::Relaxed);
+            let value = t.param_event_value(block, i).load(Ordering::Relaxed);
+            if id == 0 {
+                gain = value;
+            }
+            if kept != i {
+                t.param_event_id(block, kept).store(id, Ordering::Relaxed);
+                t.param_event_value(block, kept)
+                    .store(value, Ordering::Relaxed);
+                t.param_event_offset(block, kept).store(
+                    t.param_event_offset(block, i).load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                self.staged_generated[kept].store(false, Ordering::Relaxed);
+            }
+            kept += 1;
+        }
+        t.gain_bits().store(gain, Ordering::Release);
+        t.parameter_origins(block).fetch_and(!1, Ordering::AcqRel);
+        t.param_event_count(block)
+            .store(kept as u32, Ordering::Release);
     }
 
     /// Queues All Sound Off before the final silent drain of offline warmup.
@@ -4681,6 +4797,21 @@ impl SandboxGainChain {
             .strip_prefix("ok ")
             .and_then(|value| value.trim().parse::<f64>().ok())
             .ok_or_else(|| SandboxError::UnknownParameter(parameter_id.to_string()))
+    }
+
+    /// Explicit refusal is Ok(None); transport errors leave overrides pending.
+    pub fn read_overrides(&self, ids: &[u32], deadline: Option<Instant>) -> OverrideReadings {
+        override_queries(ids, |cmd| {
+            if !self.cross_process {
+                return Some(NO_QUERY.into());
+            }
+            if deadline.is_some_and(|d| Instant::now() + SANDBOX_CONTROL_TIMEOUT > d) {
+                return None;
+            }
+            // Expiry retires the child, so a save grants the query what it grants the state.
+            let timeout = deadline.map_or(SANDBOX_STATE_TIMEOUT, |_| SANDBOX_CONTROL_TIMEOUT);
+            self.send_command_and_wait_timeout(cmd, timeout).ok()
+        })
     }
 
     /// Creates the plug-in view and returns its size.
@@ -5505,6 +5636,7 @@ impl SandboxGainChain {
             return None;
         }
         Some(SandboxEditorCaptureToken {
+            native_restore_pending: self.native_restore_pending.load(Ordering::Acquire),
             event_sequence,
             read_sequence,
             restore_revision: self.editor_restore_revision.load(Ordering::Acquire),
@@ -5947,6 +6079,14 @@ impl SandboxGainChain {
             .parameter_origins(block)
             .fetch_or(origin, Ordering::AcqRel);
         let index = current_count as usize;
+        self.staged_generated[index].store(origin == 1, Ordering::Relaxed);
+        // The gain fixture reads a mirror updated immediately, before publication.
+        if index == 0 {
+            self.staged_base_gain.store(
+                self.transport.gain_bits().load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         let sample_offset = event
             .sample_offset
             .saturating_add(self.event_offset_base.load(Ordering::Acquire));
@@ -6001,14 +6141,24 @@ impl SandboxGainChain {
     /// Check capacity before committing a Service batch. The only concurrent
     /// consumer can free slots but cannot add another pending ID.
     pub fn can_queue_clap_parameters(&self, ids: impl Iterator<Item = u32>) -> bool {
-        let free = self
-            .clap_pending
+        Self::can_queue(&self.clap_pending, ids)
+    }
+    /// Service thread only. Reserve storage before committing a native lane release.
+    pub fn can_queue_native_restores(&self, ids: impl Iterator<Item = u32>) -> bool {
+        let slots = self.native_restores.get_or_init(|| {
+            (0..MAX_BLOCK_PARAM_EVENTS)
+                .map(|_| (AtomicU64::new(u64::MAX), AtomicU64::new(0)))
+                .collect()
+        });
+        Self::can_queue(slots, ids)
+    }
+    fn can_queue(slots: &[(AtomicU64, AtomicU64)], ids: impl Iterator<Item = u32>) -> bool {
+        let free = slots
             .iter()
             .filter(|(key, _)| key.load(Ordering::Acquire) == u64::MAX)
             .count();
         ids.filter(|&id| {
-            !self
-                .clap_pending
+            !slots
                 .iter()
                 .any(|(key, _)| key.load(Ordering::Acquire) == u64::from(id))
         })
@@ -6021,9 +6171,23 @@ impl SandboxGainChain {
         if !self.clap_child || !self.parameter_event_is_valid(event) {
             return false;
         }
+        Self::queue_parameter(&self.clap_pending, event)
+    }
+    /// Enqueue a committed native override after capacity and value validation.
+    pub fn queue_native_restore(&self, event: SandboxParameterEvent) -> bool {
+        let queued = self
+            .native_restores
+            .get()
+            .is_some_and(|slots| Self::queue_parameter(slots, event));
+        if queued {
+            self.native_restore_pending.store(true, Ordering::Release);
+        }
+        queued
+    }
+    fn queue_parameter(slots: &[(AtomicU64, AtomicU64)], event: SandboxParameterEvent) -> bool {
         let id = u64::from(event.parameter_id);
         for expected in [id, u64::MAX] {
-            for (key, value) in &self.clap_pending {
+            for (key, value) in slots {
                 if key.load(Ordering::Acquire) == expected
                     && key
                         .compare_exchange(
@@ -6044,7 +6208,31 @@ impl SandboxGainChain {
     }
     /// Single audio consumer, after activation resumes, before generated lanes.
     pub fn drain_clap_parameters(&self) {
-        for (key, value) in &self.clap_pending {
+        self.drain_pending(&self.clap_pending);
+    }
+    /// Query only while the capture guard prevents the callback from draining slots.
+    pub fn native_restore_pending_for(&self, id: u32) -> bool {
+        self.native_restores.get().is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|(key, _)| key.load(Ordering::Acquire) == u64::from(id))
+        })
+    }
+    /// Drain retained native overrides only after the activation gate reopens.
+    /// OnceLock::get does not wait for initialization on the control thread.
+    pub fn drain_native_restores(&self, epoch: u64) {
+        if self.native_restore_pending.load(Ordering::Acquire)
+            && self.automation_epoch_is_ready(epoch)
+            && let Some(slots) = self.native_restores.get()
+            && self.native_restore_pending.swap(false, Ordering::AcqRel)
+            && !self.drain_pending(slots)
+        {
+            self.native_restore_pending.store(true, Ordering::Release);
+        }
+    }
+    fn drain_pending(&self, slots: &[(AtomicU64, AtomicU64)]) -> bool {
+        let mut complete = true;
+        for (key, value) in slots {
             let id = key.load(Ordering::Acquire);
             let Ok(parameter_id) = u32::try_from(id) else {
                 continue;
@@ -6061,8 +6249,10 @@ impl SandboxGainChain {
                 value: f64::from_bits(value.load(Ordering::Relaxed)),
             };
             let consumed = self.push_parameter_event(event);
+            complete &= consumed;
             key.store(if consumed { u64::MAX } else { id }, Ordering::Release);
         }
+        complete
     }
     /// Non-RT stopped edit. If flush is absent or ignored, retain the event for process.
     pub fn flush_clap_parameter(&self, event: SandboxParameterEvent) -> Result<(), SandboxError> {
@@ -7983,13 +8173,13 @@ struct ParentWatch {
 enum PluginWorkerCommand {
     Save(PathBuf, std::sync::mpsc::SyncSender<String>),
     Load(PathBuf, std::sync::mpsc::SyncSender<String>),
+    Parameters(String, std::sync::mpsc::SyncSender<String>),
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
     RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
     AudioUnitReset(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(feature = "au-child"), allow(dead_code))]
     SilenceAndAuthorizeRebase(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    WindowClosed,
     WindowClosedSync(std::sync::mpsc::SyncSender<String>),
     Quit(std::sync::mpsc::SyncSender<String>),
 }
@@ -8056,15 +8246,6 @@ fn worker_request_timeout(
     }
 }
 
-fn editor_close_diagnostic_category(response: &str) -> &'static str {
-    match response {
-        "ok" => "ok",
-        "error worker_busy" => "worker_busy",
-        "error worker_timeout" => "worker_timeout",
-        _ => "worker_error",
-    }
-}
-
 #[derive(Default)]
 #[cfg(feature = "vst3-child")]
 struct Vst3EditorStageTimings {
@@ -8125,7 +8306,7 @@ unsafe extern "C" fn float_native_vst3_resize_window(
     ))
 }
 
-#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+#[cfg(feature = "vst3-child")]
 extern "C" fn native_editor_event_callback(
     context: *mut std::ffi::c_void,
     kind: u32,
@@ -8163,6 +8344,38 @@ extern "C" fn native_editor_event_callback(
         value,
         gesture_id,
     });
+}
+
+#[cfg(feature = "au-child")]
+struct AuEditorEvents<'a> {
+    transport: &'a SandboxTransport,
+    visible: std::cell::Cell<bool>,
+}
+
+#[cfg(feature = "au-child")]
+extern "C" fn au_editor_event_callback(
+    context: *mut std::ffi::c_void,
+    kind: u32,
+    _parameter_id: u32,
+    value: f64,
+    _gesture_id: u64,
+) {
+    // SAFETY: the AU callback runs on the main loop that owns this context.
+    // The listener is disposed with the processor before the context drops.
+    let events = unsafe { &*context.cast::<AuEditorEvents<'_>>() };
+    if events.visible.get()
+        && SandboxEditorEventKind::from_raw(kind).is_some_and(SandboxEditorEventKind::is_perform)
+        && value.is_finite()
+    {
+        // The AU already applied the value. Treat the entire processor state as
+        // authoritative instead of translating the callback into a project edit.
+        events.transport.push_editor_event(SandboxEditorEvent {
+            kind: SandboxEditorEventKind::ExternalState,
+            parameter_id: 0,
+            value: 0.0,
+            gesture_id: 0,
+        });
+    }
 }
 
 /// Bounded work per child tick; the native counter keeps the remainder.
@@ -8980,6 +9193,7 @@ fn run_audio_child_with_delay<D: ChildDelayLine>(
                         reset_child_delay(&mut delay, &transport);
                         "ok".to_owned()
                     }
+                    "param" | "params" => NO_QUERY.into(),
                     "save" => {
                         let mut state = Vec::with_capacity(12);
                         state.extend_from_slice(b"FDGS");
@@ -9749,7 +9963,8 @@ fn run_vst3_processor_worker(
                     let _ = path;
                     let _ = response.send("error state_main_thread_only".to_owned());
                 }
-                PluginWorkerCommand::Parameter(_, response) => {
+                PluginWorkerCommand::Parameter(_, response)
+                | PluginWorkerCommand::Parameters(_, response) => {
                     let _ = response.send("error unsupported_parameter_query".to_owned());
                 }
                 PluginWorkerCommand::RestoreProcessor(parameter_id, value, response) => {
@@ -9876,14 +10091,6 @@ fn run_vst3_processor_worker(
                     let _ = response.send(
                         result.map_or_else(|error| format!("error {error}"), |_| "ok".to_owned()),
                     );
-                }
-                PluginWorkerCommand::WindowClosed => {
-                    transport.push_editor_event(SandboxEditorEvent {
-                        kind: SandboxEditorEventKind::WindowClosed,
-                        parameter_id: 0,
-                        value: 0.0,
-                        gesture_id: 0,
-                    });
                 }
                 PluginWorkerCommand::WindowClosedSync(response) => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -11131,6 +11338,11 @@ pub fn run_vst3_audio_child_with_options(
                     },
                     Err(error) => format!("error {error}"),
                 },
+                "params" => worker_request_pumping(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Parameters(arg.into(), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -11598,6 +11810,15 @@ fn run_au_processor_worker(
                         Err(error) => format!("error {error}"),
                     });
                 }
+                PluginWorkerCommand::Parameters(arg, response) => {
+                    let reply = params_reply(&arg, |id| match processor.parameter(id) {
+                        Ok(v) => Ok(Some(v)),
+                        // kAudioUnitErr_InvalidParameter, unlike a transient AU failure.
+                        Err(float_au::AuError::OsStatus { status: -10878, .. }) => Ok(None),
+                        Err(_) => Err(()),
+                    });
+                    let _ = response.send(reply);
+                }
                 PluginWorkerCommand::Parameter(id, response) => {
                     let result = processor.parameter(id).map_err(|error| error.to_string());
                     let _ = response.send(match result {
@@ -11644,14 +11865,6 @@ fn run_au_processor_worker(
                     let _ = response.send(match result {
                         Ok(()) => "ok".to_owned(),
                         Err(error) => format!("error {error}"),
-                    });
-                }
-                PluginWorkerCommand::WindowClosed => {
-                    transport.push_editor_event(SandboxEditorEvent {
-                        kind: SandboxEditorEventKind::WindowClosed,
-                        parameter_id: 0,
-                        value: 0.0,
-                        gesture_id: 0,
                     });
                 }
                 PluginWorkerCommand::WindowClosedSync(response) => {
@@ -11979,11 +12192,16 @@ pub fn run_au_audio_child_with_options(
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
     let transport = Box::pin(SandboxTransport::open(&path)?);
-    let observer = SandboxTransport::open_observer(&path)?;
+    let observer = Box::pin(SandboxTransport::open_observer(&path)?);
     #[cfg(target_os = "macos")]
     let mut protocol_stdout = separate_plugin_stdout()?;
     #[cfg(not(target_os = "macos"))]
     let mut protocol_stdout = std::io::stdout();
+    // Declare the callback context before the AU, including on early returns.
+    let editor_events = AuEditorEvents {
+        transport: &observer,
+        visible: std::cell::Cell::new(false),
+    };
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
     let (mut processor, offline_rendering_enabled) = if options.offline_rendering {
@@ -12013,10 +12231,8 @@ pub fn run_au_audio_child_with_options(
     };
     #[cfg(target_os = "macos")]
     native_editor::NativeEditor::prepare_appkit();
-    processor.set_editor_event_sink(
-        transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
-        Some(native_editor_event_callback),
-    );
+    let editor_context = std::ptr::from_ref(&editor_events).cast_mut().cast();
+    processor.set_editor_event_sink(editor_context, Some(au_editor_event_callback));
     // The host retains the listener handle so controller restores performed on
     // the child main thread can suppress their matching AU callback.
     #[cfg(target_os = "macos")]
@@ -12119,8 +12335,9 @@ pub fn run_au_audio_child_with_options(
             editor.layout_bar();
             publish_native_transport_toggles(&observer);
             if editor.status().is_none() {
+                editor_events.visible.set(false);
                 active_editor = None;
-                let _ = worker_tx.try_send(PluginWorkerCommand::WindowClosed);
+                observer.publish_au_editor_closed();
             }
         }
         if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
@@ -12155,6 +12372,11 @@ pub fn run_au_audio_child_with_options(
                 "load" => worker_request_pumping(
                     &worker_tx,
                     |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
+                "params" => worker_request_pumping(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Parameters(arg.into(), tx),
                     SANDBOX_STATE_TIMEOUT,
                 ),
                 "param" => arg.parse().map_or_else(
@@ -12229,6 +12451,7 @@ pub fn run_au_audio_child_with_options(
                             ) {
                                 Ok(editor) => {
                                     active_editor = Some(editor);
+                                    editor_events.visible.set(true);
                                     format!("ok {width} {height}")
                                 }
                                 Err(_) => "error open_failed".to_owned(),
@@ -12279,20 +12502,10 @@ pub fn run_au_audio_child_with_options(
                     |policy| format!("ok {policy}"),
                 ),
                 "editor_close" => {
+                    editor_events.visible.set(false);
                     active_editor = None;
-                    let boundary =
-                        worker_request(&worker_tx, PluginWorkerCommand::WindowClosedSync);
-                    if sandbox_diagnostics_enabled() {
-                        eprintln!(
-                            "float-plugin-host: editor_close category={}",
-                            editor_close_diagnostic_category(&boundary)
-                        );
-                    }
-                    if boundary == "ok" {
-                        "ok".to_owned()
-                    } else {
-                        "error editor_close_boundary".to_owned()
-                    }
+                    observer.publish_au_editor_closed();
+                    "ok".to_owned()
                 }
                 _ => "error unsupported_command".to_owned(),
             };
@@ -12312,6 +12525,7 @@ pub fn run_au_audio_child_with_options(
             .health()
             .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
     }
+    editor_events.visible.set(false);
     drop(worker_tx);
     #[cfg(target_os = "macos")]
     drop(active_editor.take());
@@ -14005,8 +14219,7 @@ impl SandboxTransport {
         if self.input_owner_load(block) != protocol_v2::SlotOwner::Writing as u32 {
             return;
         }
-        // Notes and controllers are rebuilt from the new timeline. Parameter
-        // events may be pending committed values, so leave their queue alone.
+        // Notes and controllers are rebuilt from the new timeline.
         self.note_event_count(block).store(0, Ordering::Release);
     }
 
@@ -14588,6 +14801,18 @@ impl SandboxTransport {
             .unwrap_or(0);
         // `previous.min(limit)` never exceeds `max`, so it always fits in u32.
         u32::try_from(previous.min(limit)).unwrap_or(max)
+    }
+
+    // Called on the same main thread as AU gesture callbacks, including on
+    // close RPCs: the shared editor ring has only one producer.
+    #[cfg(feature = "au-child")]
+    fn publish_au_editor_closed(&self) {
+        self.push_editor_event(SandboxEditorEvent {
+            kind: SandboxEditorEventKind::WindowClosed,
+            parameter_id: 0,
+            value: 0.0,
+            gesture_id: 0,
+        });
     }
 
     fn push_editor_event(&self, event: SandboxEditorEvent) {
@@ -19391,6 +19616,39 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn native_lane_restore_waits_for_epoch_and_retries_rejected_submission() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        assert!(chain.can_queue_native_restores([0].into_iter()));
+        assert!(chain.queue_native_restore(SandboxParameterEvent {
+            parameter_id: 0,
+            sample_offset: 0,
+            value: 0.375
+        }));
+        chain.cross_process = true;
+        chain
+            .transport
+            .atomic_u32(EPOCH_ACCEPTED_VALID)
+            .store(1, Ordering::Release);
+        chain
+            .transport
+            .atomic_u64(EPOCH_ACCEPTED_TARGET)
+            .store(1, Ordering::Release);
+        chain.drain_native_restores(2);
+        chain.cross_process = false;
+        assert!(chain.native_restore_pending.load(Ordering::Acquire));
+        chain.begin_activation_quiesce();
+        chain.drain_native_restores(2);
+        assert!(chain.native_restore_pending.load(Ordering::Acquire));
+        chain.resume_activation_quiesce();
+        chain.drain_native_restores(2);
+        assert!(!chain.native_restore_pending.load(Ordering::Acquire));
+        chain.process_block_offline(64);
+        let events = chain.published_parameter_events_for_test();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, 0.375);
+    }
+
+    #[test]
     fn block_staging_admission_closes_atomically_with_quiesce() {
         let chain = SandboxGainChain::local_fallback(0);
         assert!(chain.begin_block(1));
@@ -21007,24 +21265,56 @@ mod sandbox_diagnostic_tests {
     }
 }
 
-#[cfg(test)]
-mod editor_close_diagnostic_tests {
+#[cfg(all(test, feature = "au-child"))]
+mod au_editor_lifecycle_tests {
     use super::*;
 
     #[test]
-    fn close_categories_are_fixed_and_safe() {
-        assert_eq!(editor_close_diagnostic_category("ok"), "ok");
+    fn child_main_mapping_publishes_close_after_worker_mapping_is_gone() {
+        let parent = SandboxTransport::create(0).unwrap();
+        let worker = SandboxTransport::open(parent.path()).unwrap();
+        let editor = SandboxTransport::open_observer(parent.path()).unwrap();
+        let events = AuEditorEvents {
+            transport: &editor,
+            visible: std::cell::Cell::new(false),
+        };
+        let context = std::ptr::from_ref(&events).cast_mut().cast();
+        let emit = |kind, value| au_editor_event_callback(context, kind as u32, 42, value, 1);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, 0.1);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 0);
+        events.visible.set(true);
+        drop(worker);
+        emit(SandboxEditorEventKind::BeginEdit, 0.0);
+        emit(SandboxEditorEventKind::PerformEdit, 0.3);
+        emit(SandboxEditorEventKind::EndEdit, 0.0);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, f64::NAN);
+        emit(SandboxEditorEventKind::SyntheticPerformEdit, 0.5);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 2);
+        for i in 1..=2 {
+            assert_eq!(
+                parent.read_editor_event(i).unwrap().kind,
+                SandboxEditorEventKind::ExternalState
+            );
+        }
         assert_eq!(
-            editor_close_diagnostic_category("error worker_busy"),
-            "worker_busy"
+            parent
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire),
+            0
+        );
+        events.visible.set(false);
+        editor.publish_au_editor_closed();
+        emit(SandboxEditorEventKind::PerformEdit, 0.6);
+        assert_eq!(parent.editor_event_sequence().load(Ordering::Acquire), 3);
+        assert_eq!(
+            parent.read_editor_event(3).unwrap().kind,
+            SandboxEditorEventKind::WindowClosed
         );
         assert_eq!(
-            editor_close_diagnostic_category("error worker_timeout"),
-            "worker_timeout"
-        );
-        assert_eq!(
-            editor_close_diagnostic_category("error /private/vendor/path"),
-            "worker_error"
+            parent
+                .atomic_u64(EDITOR_ACTIVE_GESTURES)
+                .load(Ordering::Acquire),
+            0
         );
     }
 }
@@ -21105,6 +21395,115 @@ mod bounded_control_tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    #[test]
+    fn slow_override_reply_survives_save_but_not_edit_timeout() {
+        let Some(host) = discover_host_binary() else {
+            return;
+        };
+        for edit in [false, true] {
+            let chain = SandboxGainChain::spawn(&host, 0).unwrap();
+            let state = chain.save_state().unwrap();
+            let gain = f64::from_le_bytes(state[4..].try_into().unwrap());
+            // Interpose only on params: the gain helper saves a real state but
+            // has no native query. Keep its broker alive for the next save.
+            let (tx, requests) = std::sync::mpsc::sync_channel(1);
+            let (responses, rx) = std::sync::mpsc::sync_channel(1);
+            let old_tx = chain.control_tx.lock().unwrap().replace(tx);
+            let old_rx = chain.control_rx.lock().unwrap().replace(rx);
+            let child = std::thread::spawn(move || {
+                let (cmd, _) = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(cmd.starts_with("params "));
+                std::thread::sleep(Duration::from_millis(1200));
+                let _ = responses.send(params_reply(&cmd[7..], |_| Ok(Some(gain))));
+            });
+            let deadline = edit.then(|| Instant::now() + Duration::from_secs(5));
+            let result = chain.read_overrides(&[0], deadline);
+            child.join().unwrap();
+            *chain.control_tx.lock().unwrap() = old_tx;
+            *chain.control_rx.lock().unwrap() = old_rx;
+            if edit {
+                assert_eq!(result[&0], Err(()));
+                assert_eq!(chain.health(), PluginHealth::Crashed);
+            } else {
+                assert_eq!(result[&0], Ok(Some(gain)));
+                assert_eq!(chain.save_state().unwrap(), state);
+            }
+        }
+    }
+
+    #[test]
+    fn override_queries_wait_for_short_control_contention_but_not_past_budget() {
+        let Some(host) = discover_host_binary() else {
+            return;
+        };
+        let chain = SandboxGainChain::spawn(host, 0).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let lock = &chain.control_request_lock;
+            scope.spawn(move || {
+                let _guard = lock.lock().unwrap();
+                tx.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+            });
+            rx.recv().unwrap();
+            let start = Instant::now();
+            assert!(
+                chain
+                    .send_command_and_wait_timeout("params [1]\n", Duration::from_millis(10))
+                    .is_err()
+            );
+            release.send(()).unwrap();
+            assert!(start.elapsed() < Duration::from_millis(250));
+            assert_eq!(chain.read_overrides(&[1], None)[&1], Ok(None));
+        });
+    }
+
+    #[test]
+    fn override_queries_are_bounded_and_only_explicit_refusal_clears() {
+        let failure = params_reply("[1,2]", |i| if i == 1 { Ok(None) } else { Err(()) });
+        assert!(
+            override_queries(&[1, 2], |_| Some(failure.clone()))
+                .values()
+                .all(Result::is_err)
+        );
+        let ids = vec![u32::MAX; 512];
+        let input = serde_json::to_string(&ids).unwrap();
+        let reply = params_reply(&input, |_| Ok(Some(f64::from_bits(u64::MAX))));
+        assert!(reply.len() + 1 < MAX_CONTROL_LINE_BYTES);
+        assert!(
+            params_reply(&serde_json::to_string(&vec![0; 513]).unwrap(), |_| Ok(
+                Some(0.)
+            ))
+            .starts_with("error")
+        );
+        for (answer, expected) in [
+            ("error unsupported_parameter_query", Ok(None)),
+            ("error unsupported_command", Err(())),
+            ("[3]", Err(())),
+            ("bad", Err(())),
+        ] {
+            let mut calls = 0;
+            let values = override_queries(&(0..900).collect::<Vec<_>>(), |cmd| {
+                calls += 1;
+                assert!(cmd.len() <= MAX_CONTROL_LINE_BYTES);
+                Some(answer.into())
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(values.len(), 900);
+            assert!(values.values().all(|v| v == &expected));
+        }
+        let mut calls = 0;
+        let values = override_queries(&(0..1500).collect::<Vec<_>>(), |cmd| {
+            calls += 1;
+            (calls == 1).then(|| params_reply(&cmd[7..], |id| Ok((id != 0).then_some(id as f64))))
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(values[&1], Ok(Some(1.)));
+        assert_eq!(values[&0], Ok(None));
+        assert_eq!(values[&1499], Err(()));
+    }
     #[test]
     fn oversized_line_stops_reading_at_bound_instead_of_allocating_the_stream() {
         let mut source = io::Cursor::new(vec![b'x'; MAX_CONTROL_LINE_BYTES * 4]);

@@ -1426,17 +1426,10 @@ impl PlaybackRuntime {
             .into_iter()
             .filter(|id| !excluded.contains(id))
             .partition(|instance| self.event_sender.has_pending_for(*instance));
-        let mut capture = if pending.is_empty() && excluded.is_empty() {
-            self.graph
-                .current
-                .get()
-                .capture_external_plugin_states_quiescent(None, Some(&self.transport))
-        } else {
-            self.graph
-                .current
-                .get()
-                .capture_external_plugin_states_quiescent(Some(&eligible), Some(&self.transport))
-        };
+        let filter = (!pending.is_empty() || !excluded.is_empty()).then_some(&eligible[..]);
+        let graph = self.graph.current.get();
+        let mut capture =
+            graph.capture_states(filter, Some(&self.transport), None, Some(project), &[]);
         capture.failed_instances.extend(pending);
         capture
     }
@@ -1463,6 +1456,8 @@ impl PlaybackRuntime {
 
     pub(crate) fn capture_plugin_states_for_edit(
         &self,
+        project: &Project,
+        retiring: &[InstanceId],
         instances: &[InstanceId],
         deadline: Option<Instant>,
     ) -> Option<(
@@ -1480,15 +1475,13 @@ impl PlaybackRuntime {
         {
             return None;
         }
-        let captured = self
-            .graph
-            .current
-            .get()
-            .capture_external_plugin_states_with_deadline(
-                Some(instances),
-                Some(&self.transport),
-                deadline,
-            );
+        let captured = self.graph.current.get().capture_states(
+            Some(instances),
+            Some(&self.transport),
+            deadline,
+            Some(project),
+            retiring,
+        );
         Some((guard, control_guard, captured))
     }
 
@@ -1496,6 +1489,7 @@ impl PlaybackRuntime {
     /// The selected member is omitted only for unknown-only, irrecoverable input loss.
     pub(crate) fn capture_plugin_states_for_reinstantiate(
         &self,
+        project: &Project,
         instances: &[InstanceId],
         selected: InstanceId,
     ) -> Option<(
@@ -1521,8 +1515,13 @@ impl PlaybackRuntime {
             .copied()
             .filter(|instance| !recover_unknown || *instance != selected)
             .collect::<Vec<_>>();
-        let captured =
-            graph.capture_external_plugin_states_quiescent(Some(&required), Some(&self.transport));
+        let captured = graph.capture_states(
+            Some(&required),
+            Some(&self.transport),
+            None,
+            Some(project),
+            &[],
+        );
         Some((guard, control_guard, captured, recover_unknown))
     }
 

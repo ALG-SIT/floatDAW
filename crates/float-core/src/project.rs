@@ -1321,6 +1321,10 @@ impl EffectInstance {
         self.params.insert(id, value);
     }
 
+    pub(crate) fn retain_params(&mut self, keys: &std::collections::BTreeSet<String>) {
+        self.params.retain(|key, _| keys.contains(key));
+    }
+
     pub(crate) fn clear_params(&mut self) {
         self.params.clear();
     }

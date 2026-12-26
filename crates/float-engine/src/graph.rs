@@ -80,7 +80,7 @@ pub(crate) fn external_clap_parameter_id(parameter: &str) -> Option<u32> {
 }
 
 // The staged producer and the direct setter accept the same legacy IDs.
-fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
+pub(crate) fn sandbox_parameter_id(parameter: &str) -> Option<u32> {
     if parameter == "gain" {
         Some(0)
     } else {
@@ -526,6 +526,40 @@ pub(crate) struct CapturedSandboxBoundary {
     pub(crate) instance: InstanceId,
     pub(crate) chain: Arc<SandboxGainChain>,
     pub(crate) token: float_plugin_sandbox::SandboxEditorCaptureToken,
+    pub(crate) readings: std::collections::BTreeMap<u32, Result<Option<f64>, ()>>,
+}
+
+impl CapturedSandboxBoundary {
+    // Same callback reservation as save_state; the Service checks the token
+    // again before adoption. Never wait for child IPC on async completion.
+    pub(crate) fn capture(
+        instance: InstanceId,
+        chain: &Arc<SandboxGainChain>,
+        token: float_plugin_sandbox::SandboxEditorCaptureToken,
+        effect: Option<&float_core::EffectInstance>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        let mut readings = Default::default();
+        if token.requires_authoritative_commit()
+            && let Some(effect) = effect
+        {
+            let ids = effect
+                .params()
+                .keys()
+                .filter_map(|k| sandbox_parameter_id(k))
+                .collect::<Vec<_>>();
+            readings = chain.read_overrides(&ids, deadline);
+        }
+        Self {
+            instance,
+            chain: Arc::clone(chain),
+            token,
+            readings,
+        }
+    }
+    pub(crate) fn incomplete(&self) -> bool {
+        self.readings.values().any(Result::is_err)
+    }
 }
 
 enum PluginPreloadKind<'a> {
@@ -3923,20 +3957,7 @@ impl GraphCompiler {
                 .iter()
                 .filter(|lane| lane.state() == &AutomationLaneState::Active)
             {
-                let mut points = lane
-                    .points()
-                    .iter()
-                    .map(|point| CompiledAutomationPoint {
-                        sample: point
-                            .at
-                            .resolve_to_sample(project.meta().tempo_map())
-                            .get()
-                            .max(0) as u64,
-                        value: point.value,
-                        curve: point.curve,
-                    })
-                    .collect::<Vec<_>>();
-                points.sort_by_key(|point| point.sample);
+                let points = lane_points(project, lane);
                 if points.is_empty() {
                     continue;
                 }
@@ -6494,6 +6515,7 @@ impl CompiledGraph {
                 .map(|track| (track.id, track.compensated_delay.load(Ordering::Acquire)))
                 .collect(),
             allow_foreign_mutable_updates: false,
+            lane_edits: Default::default(),
             live_clap_history: Default::default(),
             propose_clap_updates: false,
             attempt_local_clap_starts: Default::default(),
@@ -6536,6 +6558,21 @@ impl CompiledGraph {
                     || !processor.is_bypassed()
                     || processor.bypass_delay.is_some()
             })
+    }
+
+    /// Let a released lane settle on its explicit value during the warmup, not
+    /// in the first exported block.
+    pub(crate) fn drain_offline_native_restores(&self) {
+        for track in &self.tracks {
+            let epoch = track.native_automation_epoch.load(Ordering::Acquire);
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && !chain.is_clap_child()
+                {
+                    chain.drain_native_restores(epoch);
+                }
+            }
+        }
     }
 
     /// Isolated foreign processors for control-side offline preparation.
@@ -7390,22 +7427,16 @@ impl CompiledGraph {
         &self,
         instances: Option<&[InstanceId]>,
     ) -> ExternalPluginStateCapture {
-        self.capture_external_plugin_states_quiescent(instances, None)
+        self.capture_states(instances, None, None, None, &[])
     }
 
-    pub(crate) fn capture_external_plugin_states_quiescent(
-        &self,
-        instances: Option<&[InstanceId]>,
-        transport: Option<&crate::TransportControl>,
-    ) -> ExternalPluginStateCapture {
-        self.capture_external_plugin_states_with_deadline(instances, transport, None)
-    }
-
-    pub(crate) fn capture_external_plugin_states_with_deadline(
+    pub(crate) fn capture_states(
         &self,
         instances: Option<&[InstanceId]>,
         transport: Option<&crate::TransportControl>,
         deadline: Option<std::time::Instant>,
+        project: Option<&Project>,
+        retiring: &[InstanceId],
     ) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
@@ -7468,11 +7499,17 @@ impl CompiledGraph {
                         };
                         match state {
                             Ok(state) if chain.editor_capture_token_is_current(token) => {
-                                sandbox_boundaries.push(CapturedSandboxBoundary {
-                                    instance: processor.instance_id,
-                                    chain: Arc::clone(chain),
-                                    token,
-                                });
+                                let id = processor.instance_id;
+                                let effect =
+                                    project.filter(|_| !retiring.contains(&id)).and_then(|p| {
+                                        p.tracks()
+                                            .iter()
+                                            .flat_map(|t| t.chain())
+                                            .find(|e| e.id() == id)
+                                    });
+                                sandbox_boundaries.push(CapturedSandboxBoundary::capture(
+                                    id, chain, token, effect, deadline,
+                                ));
                                 state
                             }
                             Ok(_) | Err(_) => {
@@ -12207,13 +12244,15 @@ impl CompiledTrack {
     ) {
         if frame_offset == 0 {
             for p in &self.processors[staged.first_foreign..] {
-                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor
-                    && chain.is_clap_child()
-                    && chain.automation_epoch_is_ready(
-                        self.native_automation_epoch.load(Ordering::Acquire),
-                    )
-                {
-                    chain.drain_clap_parameters();
+                if let CompiledProcessorKind::SandboxGain(chain) = &p.processor {
+                    let epoch = self.native_automation_epoch.load(Ordering::Acquire);
+                    if chain.is_clap_child() {
+                        if chain.automation_epoch_is_ready(epoch) {
+                            chain.drain_clap_parameters();
+                        }
+                    } else {
+                        chain.drain_native_restores(epoch);
+                    }
                 }
             }
         }
@@ -12809,6 +12848,7 @@ pub struct BuiltinProcessorPool {
     foreign: HashMap<InstanceId, PooledForeignProcessor>,
     hosted: HashMap<TrackId, PooledHostedChain>,
     allow_foreign_mutable_updates: bool,
+    lane_edits: std::collections::HashSet<InstanceId>,
     live_clap_history: std::collections::HashSet<InstanceId>,
     propose_clap_updates: bool,
     attempt_local_clap_starts: std::collections::HashSet<InstanceId>,
@@ -12992,6 +13032,11 @@ impl BuiltinProcessorPool {
         .flatten()
     }
 
+    // Only lane transitions whose parameter writes are reserved separately.
+    pub(crate) fn with_lane_edits(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
+        self.lane_edits.extend(instances);
+        self
+    }
     pub(crate) fn live_clap_history(mut self, instances: impl Iterator<Item = InstanceId>) -> Self {
         self.live_clap_history.extend(instances);
         self
@@ -13041,6 +13086,9 @@ impl BuiltinProcessorPool {
             entry.effect.enabled() != effect.enabled() || entry.effect.params() != effect.params();
         (same_processor_identity
             && (entry.effect == *effect
+                || (self.lane_edits.contains(&effect.id())
+                    && (self.allow_foreign_mutable_updates
+                        || entry.effect.enabled() == effect.enabled()))
                 || ((self.allow_foreign_mutable_updates
                     || (self.propose_clap_updates && entry.processor.is_clap_child()))
                     && same_mutable_parameter_shape
@@ -13792,6 +13840,27 @@ struct CompiledAutomationValues {
     manual_value: AtomicU64,
 }
 
+use float_core::AutomationLane as Lane;
+pub(crate) fn lane_value(project: &Project, lane: &Lane, pos: u64) -> Option<f64> {
+    CompiledAutomationValues::new(lane_points(project, lane)).value_at(pos)
+}
+fn lane_points(project: &Project, lane: &Lane) -> Vec<CompiledAutomationPoint> {
+    let mut points = lane
+        .points()
+        .iter()
+        .map(|point| CompiledAutomationPoint {
+            sample: point
+                .at
+                .resolve_to_sample(project.meta().tempo_map())
+                .get()
+                .max(0) as u64,
+            value: point.value,
+            curve: point.curve,
+        })
+        .collect::<Vec<_>>();
+    points.sort_by_key(|point| point.sample);
+    points
+}
 impl CompiledAutomationValues {
     fn new(points: Vec<CompiledAutomationPoint>) -> Self {
         Self {

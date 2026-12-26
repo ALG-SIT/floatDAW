@@ -377,10 +377,16 @@ fn changed_clap_parameters<'a>(
     })
 }
 
+type NativeLaneRestore = (
+    Arc<float_plugin_sandbox::SandboxGainChain>,
+    Vec<float_plugin_sandbox::SandboxParameterEvent>,
+);
+
 #[derive(Default)]
 struct ClapLaneRebuilds {
     instances: HashSet<InstanceId>,
     required: ClapRestores,
+    native: HashMap<InstanceId, NativeLaneRestore>,
 }
 
 impl ClapLaneRebuilds {
@@ -417,11 +423,38 @@ impl ClapLaneRebuilds {
         restores.retain(|id, _| !self.instances.contains(id));
     }
 
+    // Only after the last fallible commit check, before callback adoption.
+    fn deliver_native(&self, graph: &CompiledGraph) {
+        for (&id, (chain, events)) in &self.native {
+            if graph
+                .native_plugin_editor(id)
+                .is_some_and(|next| Arc::ptr_eq(chain, &next.chain))
+            {
+                for &event in events {
+                    let queued = chain.queue_native_restore(event);
+                    debug_assert!(queued);
+                }
+            }
+        }
+    }
     fn check_chains(
         &self,
         project: &Project,
         graph: &CompiledGraph,
     ) -> Result<(), EngineServiceError> {
+        for (&id, (chain, events)) in &self.native {
+            if graph
+                .native_plugin_editor(id)
+                .is_some_and(|next| Arc::ptr_eq(chain, &next.chain))
+                && (!events
+                    .iter()
+                    .all(|&event| chain.parameter_event_is_valid(event))
+                    || !chain
+                        .can_queue_native_restores(events.iter().map(|event| event.parameter_id)))
+            {
+                return Err(EngineServiceError::GraphPublicationConflict);
+            }
+        }
         for (id, plan) in &self.required {
             let effect =
                 clap_edit_effect(project, *id).ok_or(EngineServiceError::ClapRestoreUnavailable)?;
@@ -734,6 +767,7 @@ mod clap_restore_plan_tests {
         let decision = ClapLaneRebuilds {
             instances: HashSet::from([id]),
             required: ClapRestores::from([(id, restore(false))]),
+            ..Default::default()
         };
         assert!(matches!(
             decision.check_chains(&target, &graph),
@@ -780,6 +814,8 @@ type ClapUpdates = Vec<(
     Option<bool>, // Some(true) for lane release, Some(false) for missing key.
 )>;
 
+#[cfg(test)]
+thread_local! { static FOREIGN_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn committed_foreign_parameter_updates(
     before: &Project,
     after: &Project,
@@ -2928,6 +2964,7 @@ fn reset_and_prepare_offline_processors(
     graph
         .reset_for_offline_render(master_sum_target)
         .map_err(offline_graph_error)?;
+    graph.drain_offline_native_restores();
     // A processor reset may deactivate/reactivate the plug-in and restart an
     // asynchronous sample load. Cached Arcs still identify the same child, but
     // they no longer prove that its post-reset resources have settled.
@@ -3005,6 +3042,85 @@ fn export_clap_instances(compiler: &GraphCompiler, project: &Project) -> Vec<Ins
         .collect()
 }
 
+fn native_lanes(
+    project: &Project,
+) -> impl Iterator<Item = ((InstanceId, u32), &float_core::AutomationLane, &str)> {
+    use PluginBackendKind::{Au, Vst3};
+    project
+        .tracks()
+        .iter()
+        .flat_map(|t| t.automation())
+        .filter_map(|lane| match lane.target() {
+            AutomationTarget::Plugin {
+                instance_id,
+                plugin_id,
+                param_id,
+                ..
+            } if matches!(plugin_id.backend, Au | Vst3)
+                && lane.state() == &AutomationLaneState::Active
+                && !lane.points().is_empty() =>
+            {
+                let k = crate::graph::sandbox_parameter_id(param_id)?;
+                Some(((*instance_id, k), lane, param_id.as_str()))
+            }
+            _ => None,
+        })
+}
+
+fn lane_event(parameter_id: u32, value: f64) -> float_plugin_sandbox::SandboxParameterEvent {
+    float_plugin_sandbox::SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id,
+        value,
+    }
+}
+fn plan_native_releases(
+    before: &Project,
+    after: &Project,
+    lookup: impl Fn(InstanceId) -> Option<Arc<float_plugin_sandbox::SandboxGainChain>>,
+) -> ClapLaneRebuilds {
+    let mut plan = ClapLaneRebuilds::default();
+    let old: HashSet<_> = native_lanes(before).map(|t| t.0).collect();
+    let new: HashSet<_> = native_lanes(after).map(|t| t.0).collect();
+    for id in old
+        .symmetric_difference(&new)
+        .map(|p| p.0)
+        .collect::<HashSet<_>>()
+    {
+        let (Some(a), Some(b), Some(chain)) = (
+            clap_edit_effect(before, id),
+            clap_edit_effect(after, id),
+            lookup(id),
+        ) else {
+            continue;
+        };
+        if a.plugin_id() != b.plugin_id()
+            || a.stable_slot_id() != b.stable_slot_id()
+            || chain.is_clap_child()
+        {
+            continue;
+        }
+        let key = |name: &str| crate::graph::sandbox_parameter_id(name).map(|k| (id, k));
+        // Capture can remove an unreadable key on either side of a lane change.
+        if a.params().keys().chain(b.params().keys()).any(|k| {
+            a.params().contains_key(k) != b.params().contains_key(k)
+                && !key(k).is_some_and(|p| old.contains(&p) != new.contains(&p))
+        }) {
+            continue;
+        }
+        let mut events = Vec::new();
+        for (name, &value) in b.params() {
+            if let Some(p) = key(name)
+                && ((old.contains(&p) && !new.contains(&p)) || a.params().get(name) != Some(&value))
+            {
+                events.push(lane_event(p.1, value));
+            }
+        }
+        plan.native.insert(id, (chain, events));
+    }
+    plan
+}
+
 fn with_offline_graph_cancellable<T>(
     cache: &Mutex<Option<OfflineGraphCache>>,
     compiler: &GraphCompiler,
@@ -3051,16 +3167,29 @@ fn with_offline_graph_cancellable<T>(
             .as_ref()
             .filter(|entry| entry.max_block_frames == compiler.max_block_frames())
         {
+            let plan = plan_native_releases(&previous.project, project, |id| {
+                previous
+                    .graph
+                    .native_plugin_editor(id)
+                    .map(|editor| editor.chain)
+            });
             let pool = previous
                 .graph
                 .builtin_processor_pool(&previous.project)
                 .without_builtins()
-                .without_external_clap();
-            compiler.compile_reusing(project, media, generation, &pool)
+                .without_external_clap()
+                .with_lane_edits(plan.native.keys().copied());
+            let graph = compiler
+                .compile_reusing(project, media, generation, &pool)
+                .map_err(compile_error)?;
+            plan.check_chains(project, &graph)?;
+            plan.deliver_native(&graph);
+            graph
         } else {
-            compiler.compile(project, media, generation)
-        }
-        .map_err(compile_error)?;
+            compiler
+                .compile(project, media, generation)
+                .map_err(compile_error)?
+        };
         let prepared = cache
             .as_mut()
             .map(|entry| std::mem::take(&mut entry.prepared))
@@ -4624,7 +4753,11 @@ impl EngineService {
         after: &Project,
         restores: &mut ClapRestores,
     ) -> ClapLaneRebuilds {
-        let mut rebuild = ClapLaneRebuilds::default();
+        let mut rebuild = plan_native_releases(before, after, |id| {
+            self.runtime
+                .native_plugin_editor(id)
+                .map(|editor| editor.chain)
+        });
         if self.compiler.external_clap.is_none() {
             return rebuild;
         }
@@ -4742,6 +4875,7 @@ impl EngineService {
             &self.media,
             self.next_generation,
             &pool
+                .with_lane_edits(rebuild.native.keys().copied())
                 .without_foreign_instances(rebuild.instances.iter().copied())
                 .with_attempt_local_clap_starts(rebuild.required.keys().copied()),
         )?;
@@ -4855,6 +4989,104 @@ impl EngineService {
         }
     }
 
+    // Reuse a parent's value only for a destination still released by this edit.
+    fn freeze_lanes(
+        &self,
+        mut batch: Batch,
+        context: &ApplyContext,
+    ) -> Result<Batch, EngineServiceError> {
+        use crate::graph::sandbox_parameter_id as key;
+        use Command::{ClearAutomation, DeleteAutomationPoint, LoadPluginPreset, SetEffectParam};
+        let accepts = |id, k, value| {
+            self.runtime.native_plugin_editor(id).is_some_and(|e| {
+                let params = e.chain.plugin_parameters();
+                e.chain.parameter_event_is_valid(lane_event(k, value))
+                    && (params.is_empty() || params.iter().any(|p| p.id == k && !p.read_only))
+            })
+        };
+        let (writes, frozen) = context.lane_writes();
+        if frozen {
+            for c in writes {
+                if let SetEffectParam(x) = c
+                    && !key(&x.param_id).is_some_and(|k| accepts(x.instance, k, x.value))
+                {
+                    return Err(EngineServiceError::GraphPublicationConflict);
+                }
+            }
+            return Ok(batch);
+        }
+        if !batch
+            .commands
+            .iter()
+            .any(|c| matches!(c, ClearAutomation(_) | DeleteAutomationPoint(_)))
+        {
+            return Ok(batch);
+        }
+        let pos = self.transport().position();
+        let inherited = |id, k, lane: &float_core::AutomationLane| {
+            writes.iter().find_map(|c| match c {
+                SetEffectParam(x) if x.instance == id && key(&x.param_id) == Some(k) => {
+                    native_lanes(self.project())
+                        .any(|(dest, old, _)| dest == (id, k) && old == lane)
+                        .then_some(x.value)
+                }
+                _ => None,
+            })
+        };
+        let mut writes = std::collections::BTreeMap::new();
+        let after = self.bus.preview_steps(batch.clone(), context, |p, c| {
+            let target = match c {
+                ClearAutomation(x) => &x.target,
+                DeleteAutomationPoint(x) => &x.target,
+                SetEffectParam(x) => {
+                    if let Some(k) = key(&x.param_id) {
+                        writes.remove(&(x.instance.as_uuid(), k));
+                    }
+                    return;
+                }
+                LoadPluginPreset(x) => {
+                    writes.retain(|(id, _), _| *id != x.instance.as_uuid());
+                    return;
+                }
+                _ => return,
+            };
+            for ((id, k), lane, name) in native_lanes(p) {
+                if target.split_once(':').is_some_and(|(i, n)| {
+                    n == name && uuid::Uuid::parse_str(i).ok() == Some(id.as_uuid())
+                }) && let Some(value) =
+                    inherited(id, k, lane).or_else(|| crate::graph::lane_value(p, lane, pos))
+                    && let Some(e) = clap_edit_effect(p, id)
+                    && accepts(id, k, value)
+                {
+                    let identity = (e.stable_slot_id().to_owned(), e.plugin_id().clone());
+                    let data = (identity, name.to_owned(), value);
+                    writes.insert((id.as_uuid(), k), data);
+                }
+            }
+        })?;
+        for (dest, _, _) in native_lanes(&after) {
+            writes.remove(&(dest.0.as_uuid(), dest.1));
+        }
+        for ((uuid, k), ((slot, plugin), name, value)) in writes {
+            let instance = InstanceId::from_uuid(uuid);
+            if let Some(e) = clap_edit_effect(&after, instance)
+                && e.plugin_id() == &plugin
+                && e.stable_slot_id() == slot
+            {
+                let existing = e.params().keys().find(|n| key(n) == Some(k));
+                let param_id = existing.cloned().unwrap_or(name);
+                batch
+                    .commands
+                    .push(SetEffectParam(float_core::SetEffectParam {
+                        instance,
+                        param_id,
+                        value,
+                    }));
+            }
+        }
+        Ok(batch)
+    }
+
     fn apply_batch_inner(
         &mut self,
         batch: Batch,
@@ -4863,6 +5095,13 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let count = batch.commands.len();
+        let batch = self.freeze_lanes(batch, &context)?;
+        let context = if context.lane_writes().1 {
+            context
+        } else {
+            context.frozen(batch.commands[count..].to_vec())
+        };
         // The self-CLAP profile already refuses foreign processors with its own error.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;
@@ -5083,7 +5322,7 @@ impl EngineService {
             };
             draft = updated;
         }
-        let foreign_parameter_updates = if mix_only {
+        let mut foreign_parameter_updates = if mix_only {
             Vec::new()
         } else {
             committed_foreign_parameter_updates(staged_bus.project(), draft.project())
@@ -5184,6 +5423,7 @@ impl EngineService {
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref())?;
         self.bus = staged_bus;
         if let Some(graph) = graph {
+            rebuild.deliver_native(&graph);
             let publication = publication.expect("every compiled graph has a reservation");
             // The publication reservation keeps adoption stable. A pending graph
             // still owns the quiesce receipt: reopening its gates here loses it.
@@ -5210,6 +5450,7 @@ impl EngineService {
             touched.extend(capture_edits);
         }
         if graph_rebuilt {
+            foreign_parameter_updates.retain(|(id, _, _)| !rebuild.native.contains_key(id));
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if loop_only {
             let region = self.bus.project().loop_region();
@@ -5552,7 +5793,7 @@ impl EngineService {
             (!retiring.is_empty()).then(|| Instant::now() + RETIRING_PLUGIN_CAPTURE_BUDGET);
         let Some((guard, control_guard, mut captured)) = self
             .runtime
-            .capture_plugin_states_for_edit(instances, deadline)
+            .capture_plugin_states_for_edit(bus.project(), retiring, instances, deadline)
         else {
             return capture_unavailable();
         };
@@ -5775,7 +6016,10 @@ impl EngineService {
                     })
             {
                 boundary.chain.set_reflected_state(Some(hash));
-                if boundary.token.requires_authoritative_commit() {
+                if boundary.token.requires_authoritative_commit()
+                    && !boundary.token.native_restore_pending()
+                    && !boundary.incomplete()
+                {
                     let _ = boundary
                         .chain
                         .acknowledge_authoritative_editor_state(boundary.token);
@@ -5830,6 +6074,8 @@ impl EngineService {
         &mut self,
         updates: &[(InstanceId, String, f64)],
     ) -> Result<(), EngineServiceError> {
+        #[cfg(test)]
+        FOREIGN_WRITES.set(FOREIGN_WRITES.get() + updates.len());
         let available_targets = self.available_foreign_parameter_targets(updates);
         let updates = updates
             .iter()
@@ -5975,6 +6221,7 @@ impl EngineService {
         if context.mode() != ApplyMode::Propose {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        let batch = self.freeze_lanes(batch, &context)?;
         // Same condition as `apply_batch_inner`: a dry run must not pass what execution refuses.
         if !self.compiler.is_semantic_self_clap_profile() {
             refuse_unhosted_clap_insertion(&self.compiler, &batch)?;
@@ -6052,7 +6299,7 @@ impl EngineService {
         let capture = if let Some(selected) = instance.filter(|_| !required.is_empty()) {
             let (guard, control_guard, captured, recover_unknown) = self
                 .runtime
-                .capture_plugin_states_for_reinstantiate(&required, selected)
+                .capture_plugin_states_for_reinstantiate(self.project(), &required, selected)
                 .ok_or(EngineServiceError::PluginStateCaptureRequired)?;
             recovering_unknown = recover_unknown;
             // The old reference remains a recovery input, never a fresh capture receipt.
@@ -7160,7 +7407,7 @@ impl EngineService {
             candidate = base.clone();
             result = candidate.undo(policy, confirmed)?;
         }
-        let foreign_parameter_updates = if mix_only {
+        let mut foreign_parameter_updates = if mix_only {
             Vec::new()
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
@@ -7210,6 +7457,7 @@ impl EngineService {
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
         if let Some((publication, graph)) = graph {
+            rebuild.deliver_native(&graph);
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
         }
@@ -7218,6 +7466,7 @@ impl EngineService {
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if graph_rebuilt {
+            foreign_parameter_updates.retain(|(id, _, _)| !rebuild.native.contains_key(id));
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if loop_only {
             let region = self.bus.project().loop_region();
@@ -7294,7 +7543,7 @@ impl EngineService {
             candidate = base.clone();
             result = candidate.redo(policy, confirmed)?;
         }
-        let foreign_parameter_updates = if mix_only {
+        let mut foreign_parameter_updates = if mix_only {
             Vec::new()
         } else {
             committed_foreign_parameter_updates(base.project(), candidate.project())
@@ -7344,6 +7593,7 @@ impl EngineService {
         self.seal_retirement_capture(capture.as_ref(), graph.as_ref().map(|(_, graph)| graph))?;
         self.bus = candidate;
         if let Some((publication, graph)) = graph {
+            rebuild.deliver_native(&graph);
             self.runtime.publish_reserved(publication, graph);
             self.next_generation = self.next_generation.saturating_add(1);
         }
@@ -7352,6 +7602,7 @@ impl EngineService {
         self.plugin_editor_epochs.advance_commands(&epoch_commands);
         self.mark_capture_parameter_updates(&foreign_parameter_updates);
         if graph_rebuilt {
+            foreign_parameter_updates.retain(|(id, _, _)| !rebuild.native.contains_key(id));
             self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
         } else if loop_only {
             let region = self.bus.project().loop_region();
@@ -7912,6 +8163,7 @@ impl EngineService {
         }
 
         let mut commands = Vec::new();
+        let mut readings = std::collections::HashMap::new();
         let mut authoritative_commits = Vec::new();
         let mut reflected_updates = Vec::new();
         let mut recovery_ahead_of_manifest = false;
@@ -8001,8 +8253,9 @@ impl EngineService {
             // captured state, not replay older overrides on top of that state.
             // An external CLAP may still be waiting for its first process event.
             // Its retiring blob alone does not supersede explicit host values.
-            let authoritative =
-                authoritative || (retiring && !boundary.is_some_and(|b| b.chain.is_clap_child()));
+            let authoritative = (authoritative
+                || (retiring && !boundary.is_some_and(|b| b.chain.is_clap_child())))
+                && !boundary.is_some_and(|b| b.token.native_restore_pending());
             let state_ref = if let CaptureProjection::Retiring { blobs, .. } = &mut projection {
                 let hash = blake3::hash(bytes).to_hex().to_string();
                 blobs.entry(hash.clone()).or_insert_with(|| bytes.clone());
@@ -8034,13 +8287,54 @@ impl EngineService {
             {
                 reflected_updates.push((Arc::clone(&boundary.chain), state_ref.hash.clone()));
             }
+            let mut clear_parameter_overrides = authoritative && (hosted_snapshot || retiring);
+            if editor_authoritative
+                && !retiring
+                && !hosted_snapshot
+                && let (Some(effect), Some(b)) = (committed_effect, boundary)
+            {
+                let mut values = effect.params().clone();
+                values.retain(|key, current| {
+                    let Some(id) = crate::graph::sandbox_parameter_id(key) else {
+                        return true;
+                    };
+                    if b.chain.native_restore_pending_for(id)
+                        || native_lanes(bus.project())
+                            .any(|(target, _, _)| target == (instance, id))
+                    {
+                        return true;
+                    }
+                    let value = match b.readings.get(&id) {
+                        Some(Ok(Some(value))) => *value,
+                        Some(Ok(None)) => return false,
+                        _ => return true,
+                    };
+                    if value != f64::from(*current as f32)
+                        && b.chain.parameter_event_is_valid(lane_event(id, value))
+                    {
+                        *current = value;
+                    }
+                    true
+                });
+                // Replay survivors after a clear, otherwise only changed values.
+                clear_parameter_overrides = values.len() != effect.params().len();
+                values.retain(|k, v| clear_parameter_overrides || effect.params()[k] != *v);
+                if !values.is_empty() {
+                    readings.insert(instance, values);
+                }
+            }
             commands.push(Command::LoadPluginPreset(LoadPluginPreset {
                 instance,
                 preset_ref: state_ref.hash,
-                clear_parameter_overrides: authoritative,
+                clear_parameter_overrides,
             }));
             if let Some(boundary) = boundary.filter(|_| authoritative && update_runtime) {
-                authoritative_commits.push((instance, boundary));
+                if boundary.incomplete() {
+                    failed_instances.push(instance);
+                } else if !recovery_projection || !has_overrides {
+                    // Autosave changes a detached bus, not the live overrides.
+                    authoritative_commits.push((instance, boundary));
+                }
             }
         }
         failed_instances.sort_by_key(|instance| instance.as_uuid());
@@ -8054,7 +8348,8 @@ impl EngineService {
             .as_millis()
             .min(i64::MAX as u128) as i64;
         let context = context.unwrap_or_else(|| {
-            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
+            let count = commands.len() + readings.values().map(|v| v.len()).sum::<usize>();
+            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, count);
             ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
                 .with_source(ActionSource::Ui)
                 .with_action_id(ActionId::new("persistence.capture_plugin_state"))
@@ -8068,7 +8363,7 @@ impl EngineService {
             } => bus.apply_history_departure_plugin_state_maintenance(
                 batch, context, undo, instances,
             )?,
-            _ => bus.apply_plugin_state_maintenance(batch, context)?,
+            _ => bus.apply_plugin_state_maintenance_with_readings(batch, context, readings)?,
         };
         // The children now reflect the blobs their captures were stored as.
         for (chain, hash) in reflected_updates {
@@ -11322,6 +11617,8 @@ mod offline_graph_cache_tests {
         ));
         (project, graph, chain)
     }
+
+    mod native_lane_release;
 
     #[test]
     fn offline_reset_cancellation_is_reported_without_a_child() {
@@ -17690,6 +17987,7 @@ mod async_plugin_capture_tests {
                 sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
                     instance,
                     chain: Arc::clone(chain),
+                    readings: Default::default(),
                     token: chain.editor_capture_token().unwrap(),
                 }],
             }
@@ -19926,7 +20224,7 @@ mod plugin_state_transaction_tests {
         let (states, failed) = {
             let (guard, control, captured) = service
                 .runtime
-                .capture_plugin_states_for_edit(&[iid(10), iid(20)], None)
+                .capture_plugin_states_for_edit(service.project(), &[], &[iid(10), iid(20)], None)
                 .unwrap();
             drop((guard, control));
             (captured.states, captured.failed_instances)

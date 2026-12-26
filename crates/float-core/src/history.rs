@@ -63,9 +63,11 @@ pub enum Actor {
     },
 }
 
+type AbsorbedKeys = std::sync::Arc<std::collections::HashSet<(InstanceId, String)>>;
+
 /// v3 §3.4: cheap immutable project snapshot reference.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SnapshotRef(Project);
+pub struct SnapshotRef(Project, Option<AbsorbedKeys>);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PluginStateIdentity {
@@ -74,6 +76,8 @@ pub(crate) struct PluginStateIdentity {
     latency_samples: u32,
     media_slots: Vec<Option<crate::MediaId>>,
     params: std::collections::BTreeMap<String, f64>,
+    pub(crate) readings: std::collections::BTreeMap<String, f64>,
+    pub(crate) derived: std::collections::BTreeSet<String>,
     enabled: bool,
 }
 
@@ -85,16 +89,20 @@ impl PluginStateIdentity {
             latency_samples: effect.latency_samples(),
             media_slots: effect.media_slots().to_vec(),
             params: effect.params().clone(),
+            readings: Default::default(),
+            derived: Default::default(),
             enabled: effect.enabled(),
         }
     }
 
     fn matches(&self, effect: &crate::EffectInstance) -> bool {
+        let authored = |(k, _): &(&String, &f64)| !self.derived.contains(*k);
+        let saved = self.params.iter().filter(authored);
         effect.plugin_id() == &self.plugin_id
             && effect.stable_slot_id() == self.stable_slot_id
             && effect.latency_samples() == self.latency_samples
             && effect.media_slots() == self.media_slots
-            && effect.params() == &self.params
+            && effect.params().iter().filter(authored).eq(saved)
             && effect.enabled() == self.enabled
     }
 }
@@ -102,7 +110,24 @@ impl PluginStateIdentity {
 impl SnapshotRef {
     /// Captures an already structurally shared project snapshot.
     pub fn new(project: Project) -> Self {
-        Self(project)
+        Self(project, Default::default())
+    }
+
+    // A lane Redo can reintroduce a key previously absorbed into this blob.
+    // Crossing an unrelated entry must not remove it and replace the live child.
+    pub(crate) fn restored(&self, current: &Project) -> Project {
+        let mut project = self.0.clone();
+        for (id, key) in self.1.as_deref().into_iter().flatten() {
+            if let Ok(src) = crate::command::find_effect(current, *id)
+                && let Some(&v) = src.params().get(key)
+                && let Ok(dst) = crate::command::find_effect_mut(&mut project, *id)
+                && src.state_ref() == dst.state_ref()
+                && !dst.params().contains_key(key)
+            {
+                dst.set_param(key.clone(), v);
+            }
+        }
+        project
     }
 
     /// Returns the immutable captured project.
@@ -145,7 +170,18 @@ impl SnapshotRef {
                     hash: new_hash.to_owned(),
                 });
                 if clear_parameter_overrides {
-                    effect.clear_params();
+                    for key in effect.params().keys() {
+                        if !identity.derived.contains(key) && !identity.readings.contains_key(key) {
+                            let keys = self.1.get_or_insert_default();
+                            std::sync::Arc::make_mut(keys).insert((instance, key.clone()));
+                        }
+                    }
+                    effect.retain_params(&identity.derived);
+                }
+                for (key, value) in &identity.readings {
+                    if !identity.derived.contains(key) {
+                        effect.set_param(key.clone(), *value);
+                    }
                 }
             }
         }
@@ -197,6 +233,7 @@ pub struct HistoryEntry {
     actor: Actor,
     label: String,
     forward_commands: Vec<Command>,
+    pub(crate) lane_writes: usize,
     structured_diff: StructuredDiff,
     undo_strategy: UndoStrategy,
     timestamp: Timestamp,
@@ -233,6 +270,7 @@ impl HistoryEntry {
             actor,
             label,
             forward_commands,
+            lane_writes: 0,
             structured_diff,
             undo_strategy,
             timestamp,

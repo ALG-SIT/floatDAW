@@ -1018,6 +1018,11 @@ fn changed_parameters<'a>(
     previous: Option<&PluginEditorState>,
     current: &'a PluginEditorState,
 ) -> Vec<&'a crate::facade::PluginEditorParameter> {
+    // AU shares the processor: the graph applies host writes, while the UI
+    // projection falls back to metadata defaults when capture removes overrides.
+    if current.plugin_id.backend == PluginBackendKind::Au {
+        return Vec::new();
+    }
     let old_values = previous
         .map(|state| {
             state
@@ -2038,6 +2043,16 @@ mod tests {
             .map(|parameter| parameter.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["vst3:3", "vst3:4"]);
+    }
+
+    #[test]
+    fn au_capture_removing_overrides_does_not_restore_metadata_defaults() {
+        let mut previous = state(PluginBackendKind::Au);
+        previous.parameters[0].value = 0.1;
+        let mut captured = previous.clone();
+        captured.parameters[0].value = captured.parameters[0].default_value;
+        assert_ne!(previous.parameters[0].value, captured.parameters[0].value);
+        assert!(changed_parameters(Some(&previous), &captured).is_empty());
     }
 
     #[test]
