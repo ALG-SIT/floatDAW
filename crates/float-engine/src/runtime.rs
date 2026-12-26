@@ -1370,6 +1370,10 @@ impl PlaybackRuntime {
         self.graph.current.get().plugin_bus_descriptors()
     }
 
+    pub(crate) fn lane_skipped(&self, lane: &float_core::AutomationLane) -> bool {
+        self.graph.current.get().skipped_lanes.contains(lane)
+    }
+
     pub(crate) fn native_plugin_editor(
         &self,
         instance: InstanceId,

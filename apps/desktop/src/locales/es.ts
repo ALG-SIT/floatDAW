@@ -220,6 +220,7 @@ export const es: Record<MessageKey, string> = {
   "export.start": "Iniciar exportación",
   "export.exporting": "Exportando…",
   "export.completed": "¡Exportación completada!",
+  "plugin.automationSkipped": "Se omitió una pista de automatización porque el plug-in actual no pudo aplicarla.",
   "export.completedDegraded": "Exportación completada con advertencias: {warnings}",
   "export.error": "Error: {message}",
   "export.pluginsUnavailable": "Exportación detenida: {count} plug-in(s) no pudieron iniciarse, por lo que el archivo no sonaría como la reproducción. {plugins}. Vuelve a escanear los plug-ins en Ajustes, o sustitúyelos o desactívalos, y exporta de nuevo.",

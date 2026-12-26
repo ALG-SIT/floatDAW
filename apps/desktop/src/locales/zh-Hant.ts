@@ -226,6 +226,7 @@ export const zhHant: Record<MessageKey, string> = {
   "export.start": "開始輸出",
   "export.exporting": "正在輸出⋯",
   "export.completed": "輸出完成！",
+  "plugin.automationSkipped": "已略過目前外掛程式無法套用的自動化軌道。",
   "export.completedDegraded": "輸出完成，有警告：{warnings}",
   "export.error": "錯誤：{message}",
   "export.pluginsUnavailable": "已停止匯出：有 {count} 個外掛無法啟動，匯出的檔案會與播放的聲音不同。{plugins}。請在設定中重新掃描外掛，或替換、關閉這些外掛後再匯出。",

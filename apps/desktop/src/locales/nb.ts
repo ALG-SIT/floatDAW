@@ -233,6 +233,7 @@ export const nb: Record<MessageKey, string> = {
   "export.start": "Start eksport",
   "export.exporting": "Eksporterer …",
   "export.completed": "Eksporten er fullført!",
+  "plugin.automationSkipped": "Et automasjonsspor ble hoppet over fordi programtillegget ikke kunne bruke det.",
   "export.completedDegraded": "Eksporten er fullført med advarsler: {warnings}",
   "export.error": "Feil: {message}",
   "export.pluginsUnavailable": "Eksporten ble stoppet: {count} plugin(er) kunne ikke starte, så filen ville ikke låte som avspillingen. {plugins}. Skann plugins på nytt i Innstillinger, eller bytt ut eller slå dem av, og eksporter igjen.",

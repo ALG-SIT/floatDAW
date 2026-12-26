@@ -233,6 +233,7 @@ export const it: Record<MessageKey, string> = {
   "export.start": "Avvia esportazione",
   "export.exporting": "Esportazione in corso…",
   "export.completed": "Esportazione completata!",
+  "plugin.automationSkipped": "Una corsia di automazione è stata ignorata perché il plug-in attuale non poteva applicarla.",
   "export.completedDegraded": "Esportazione completata con avvisi: {warnings}",
   "export.error": "Errore: {message}",
   "export.pluginsUnavailable": "Esportazione interrotta: {count} plug-in non sono riusciti ad avviarsi, quindi il file non suonerebbe come la riproduzione. {plugins}. Ripeti la scansione dei plug-in nelle Impostazioni oppure sostituisci o disattiva questi plug-in, poi esporta di nuovo.",

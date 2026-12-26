@@ -221,6 +221,7 @@ export const de: Record<MessageKey, string> = {
   "export.start": "Export starten",
   "export.exporting": "Exportieren...",
   "export.completed": "Export abgeschlossen!",
+  "plugin.automationSkipped": "Eine Automationsspur konnte mit dem aktuellen Plug-in nicht angewendet werden und wurde übersprungen.",
   "export.completedDegraded": "Export mit Warnungen abgeschlossen: {warnings}",
   "export.error": "Fehler: {message}",
   "export.pluginsUnavailable": "Export abgebrochen: {count} Plug-in(s) konnten nicht starten, daher würde die Datei anders klingen als die Wiedergabe. {plugins}. Plug-ins in den Einstellungen neu scannen oder diese Plug-ins ersetzen bzw. ausschalten und erneut exportieren.",

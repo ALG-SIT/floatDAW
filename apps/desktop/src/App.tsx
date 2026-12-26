@@ -5414,7 +5414,9 @@ export default function App({ skipProjectStart = false, pluginCatalogVersion }: 
                     ) : (
                       <span className={exportProgress.degraded ? "export-error" : "export-success"}>
                         {exportProgress.degraded
-                          ? t("export.completedDegraded", { warnings: exportProgress.warnings.join(", ") })
+                          ? t("export.completedDegraded", { warnings: exportProgress.warnings.map(warning =>
+                              warning.startsWith("plugin_automation_skipped:") ? t("plugin.automationSkipped") : warning
+                            ).join(", ") })
                           : t("export.completed")}
                       </span>
                     )

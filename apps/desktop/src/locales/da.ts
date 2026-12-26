@@ -220,6 +220,7 @@ export const da: Record<MessageKey, string> = {
   "export.start": "Start eksport",
   "export.exporting": "Eksporterer…",
   "export.completed": "Eksport fuldført!",
+  "plugin.automationSkipped": "Et automatiseringsspor kunne ikke anvendes med den aktuelle plug-in og blev sprunget over.",
   "export.completedDegraded": "Eksport fuldført med advarsler: {warnings}",
   "export.error": "Fejl: {message}",
   "export.pluginsUnavailable": "Eksporten blev stoppet: {count} plug-in(s) kunne ikke starte, så filen ville ikke lyde som afspilningen. {plugins}. Scan plug-ins igen i Indstillinger, eller udskift eller slå dem fra, og eksportér igen.",
