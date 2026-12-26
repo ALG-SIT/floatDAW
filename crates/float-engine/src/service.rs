@@ -2769,6 +2769,63 @@ const MAX_OFFLINE_LATENCY_REPLANS: usize = 3;
 // the maximum block capacity negotiated with a sandboxed plug-in.
 const OFFLINE_RENDER_BLOCK_FRAMES: usize = 128;
 
+fn process_warmup_blocks(
+    settled: bool,
+    sample_rate: u32,
+    frames: usize,
+    cancelled: &AtomicBool,
+    release_remaining: &mut Duration,
+    outputs: &mut [float_plugin_sandbox::SandboxBusBuffer],
+    mut process: impl FnMut(
+        bool,
+        &mut [float_plugin_sandbox::SandboxBusBuffer],
+    ) -> Result<(), EngineServiceError>,
+) -> Result<(), EngineServiceError> {
+    let fade_blocks = (sample_rate as usize).div_ceil(10 * frames);
+    // The previous output can still contain a release after load settling.
+    // Drain it before CC120, which can itself change the next attack.
+    let silent = |buses: &[float_plugin_sandbox::SandboxBusBuffer]| {
+        buses.iter().all(|bus| {
+            bus.left()
+                .iter()
+                .take(frames)
+                .chain(bus.right().iter().take(frames))
+                .all(|v| f32::from_bits(v.load(Ordering::Relaxed)).abs() < 1e-8)
+        })
+    };
+    if settled && !silent(outputs) {
+        let available = *release_remaining;
+        let start = Instant::now();
+        let mut quiet = 0;
+        for _ in 0..(u64::from(sample_rate) * 40).div_ceil(frames as u64) {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
+            if start.elapsed() >= available.min(Duration::from_secs(2)) {
+                break;
+            }
+            if let Err(error) = process(false, outputs) {
+                *release_remaining = available.saturating_sub(start.elapsed());
+                return Err(error);
+            }
+            quiet = if silent(outputs) { quiet + 1 } else { 0 };
+            if quiet >= fade_blocks {
+                break;
+            }
+        }
+        *release_remaining = available.saturating_sub(start.elapsed());
+    }
+    // After CC120, allow 100 ms of audio for short fades (Vital AU with delay/reverb).
+    let extra = if settled { fade_blocks } else { 0 };
+    for block in 0..=extra {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
+        process(settled && block == 0, outputs)?;
+    }
+    Ok(())
+}
+
 fn prepare_offline_processors(
     graph: &CompiledGraph,
     prepared: &mut Vec<Arc<float_plugin_sandbox::SandboxGainChain>>,
@@ -2776,6 +2833,7 @@ fn prepare_offline_processors(
     budget: Duration,
     cancelled: &AtomicBool,
     master_sum_target: Option<usize>,
+    release_remaining: &mut Duration,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
     use float_plugin_sandbox::SandboxBusBuffer;
     let processors = graph.offline_processors(master_sum_target);
@@ -2817,9 +2875,6 @@ fn prepare_offline_processors(
             (inputs, outputs)
         })
         .collect::<Vec<_>>();
-    // After CC120, allow 100 ms of audio for short fades (Vital AU with
-    // delay/reverb). Submit whole blocks offline, without a wall-clock sleep.
-    let post_cut_blocks = (sample_rate as usize).div_ceil(10 * frames);
     let mut abandoned = vec![false; pending.len()];
     let started = Instant::now();
     let mut next_block = started;
@@ -2877,25 +2932,33 @@ fn prepare_offline_processors(
             }
             // Only silent buses; no project MIDI/automation, note chasing or
             // timeline advance. Child main threads keep pumping independently.
-            let extra = if settled { post_cut_blocks } else { 0 };
-            for block in 0..=extra {
+            let result = process_warmup_blocks(
+                settled,
+                sample_rate,
+                frames,
+                cancelled,
+                release_remaining,
+                outputs,
+                |cut, outputs| {
+                    if (cut && chain.queue_offline_all_sound_off().is_err())
+                        || chain
+                            .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
+                            .is_err()
+                    {
+                        return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
+                    }
+                    Ok(())
+                },
+            );
+            if let Err(error) = result {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(EngineServiceError::ExportCancelled);
                 }
-                if (settled && block == 0 && chain.queue_offline_all_sound_off().is_err())
-                    || chain
-                        .process_bus_buffers_offline_block_checked(frames, inputs, outputs)
-                        .is_err()
-                {
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err(EngineServiceError::ExportCancelled);
-                    }
-                    if discarded {
-                        *abandoned = true;
-                        break;
-                    }
-                    return Err(EngineServiceError::OfflinePluginProcessingFailed(*instance));
+                if discarded {
+                    *abandoned = true;
+                    continue;
                 }
+                return Err(error);
             }
         }
         if settled {
@@ -2957,6 +3020,7 @@ fn reset_and_prepare_offline_processors(
     budget: Duration,
     cancelled: &AtomicBool,
     master_sum_target: Option<usize>,
+    release_remaining: &mut Duration,
 ) -> Result<Vec<InstanceId>, EngineServiceError> {
     if cancelled.load(Ordering::Acquire) {
         return Err(EngineServiceError::ExportCancelled);
@@ -2976,6 +3040,7 @@ fn reset_and_prepare_offline_processors(
         budget,
         cancelled,
         master_sum_target,
+        release_remaining,
     )
 }
 
@@ -3318,6 +3383,7 @@ fn with_offline_graph_cancellable<T>(
                 .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
         })
         .transpose()?;
+    let mut release_remaining = Duration::from_secs(5);
     let instances = reset_and_prepare_offline_processors(
         &entry.graph,
         &mut entry.prepared,
@@ -3325,6 +3391,7 @@ fn with_offline_graph_cancellable<T>(
         OFFLINE_WARMUP,
         cancelled,
         target_index,
+        &mut release_remaining,
     )?;
     // The first blocks deliver the project's parameter values, and a limiter's
     // look-ahead switch then changes the latency this graph was built with.
@@ -3351,6 +3418,7 @@ fn with_offline_graph_cancellable<T>(
             OFFLINE_WARMUP,
             cancelled,
             target_index,
+            &mut release_remaining,
         )?;
     }
     entry.graph.finish_offline_render_warnings(&instances);
@@ -10176,6 +10244,7 @@ mod offline_graph_cache_tests {
                 Duration::from_millis(20),
                 &AtomicBool::new(false),
                 Some(target),
+                &mut Duration::from_secs(5),
             );
             if connected {
                 assert!(matches!(preparation,
@@ -10255,6 +10324,7 @@ mod offline_graph_cache_tests {
                 Duration::from_millis(20),
                 &AtomicBool::new(false),
                 None,
+                &mut Duration::from_secs(5),
             );
             if contributes {
                 assert!(matches!(preparation,
@@ -12295,6 +12365,7 @@ mod offline_graph_cache_tests {
                 Duration::from_millis(64),
                 &AtomicBool::new(true),
                 None,
+                &mut Duration::from_secs(5),
             ),
             Err(EngineServiceError::ExportCancelled)
         ));
@@ -12399,6 +12470,7 @@ mod offline_graph_cache_tests {
                 Duration::from_millis(64),
                 &AtomicBool::new(false),
                 None,
+                &mut Duration::from_secs(5),
             )
             .unwrap();
             let first = chain.published_midi_packet_for_test(1);
@@ -12434,11 +12506,124 @@ mod offline_graph_cache_tests {
             Duration::ZERO,
             &AtomicBool::new(false),
             None,
+            &mut Duration::from_secs(5),
         )
         .unwrap();
         assert_eq!(instances.len(), 1);
         assert_eq!(chain.input_submission_sequence_for_test(), 0);
         assert!(chain.queued_midi_events_for_test().is_empty());
+    }
+
+    #[test]
+    fn offline_release_waits_for_continuous_silence_before_cut() {
+        use float_plugin_sandbox::SandboxBusBuffer;
+
+        // At 4 kHz, 100 ms rounds up to four 128-frame packets. The release
+        // returns in the second bus after a three-packet gap.
+        let mut outputs = [
+            SandboxBusBuffer::new(0, 1, 128),
+            SandboxBusBuffer::new(1, 2, 256),
+        ];
+        let mut cuts = Vec::new();
+        let mut packets = 0;
+        outputs[1].right()[127].store(0.2_f32.to_bits(), Ordering::Relaxed);
+        outputs[1].right()[128].store(0.2_f32.to_bits(), Ordering::Relaxed);
+        process_warmup_blocks(
+            true,
+            4_000,
+            128,
+            &AtomicBool::new(false),
+            &mut Duration::from_secs(5),
+            &mut outputs,
+            |cut, buses| {
+                packets += 1;
+                if cut {
+                    cuts.push(packets);
+                }
+                let sample: f32 = if packets == 4 { -0.2 } else { 0.0 };
+                buses[1].right()[127].store(sample.to_bits(), Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(cuts, [9]);
+        assert_eq!(packets, 13);
+    }
+
+    #[test]
+    fn offline_release_shares_time_across_noisy_processors() {
+        use float_plugin_sandbox::SandboxBusBuffer;
+
+        // Scale the shared budget down. The first packet exhausts it, so even
+        // a continuously sounding next child must go directly to CC120.
+        let mut remaining = Duration::from_millis(1);
+        let mut cuts = Vec::new();
+        for child in 0..3 {
+            let mut outputs = [SandboxBusBuffer::new(0, 1, 128)];
+            outputs[0].left()[0].store(0.1_f32.to_bits(), Ordering::Relaxed);
+            let mut packets = 0;
+            process_warmup_blocks(
+                true,
+                4_000,
+                128,
+                &AtomicBool::new(false),
+                &mut remaining,
+                &mut outputs,
+                |cut, _| {
+                    packets += 1;
+                    if child == 0 && packets == 1 {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    if cut {
+                        cuts.push(packets);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(packets, cuts[child] + 4);
+        }
+        assert_eq!(cuts, [2, 1, 1]);
+        assert!(remaining.is_zero());
+    }
+
+    #[test]
+    fn offline_release_bounds_endless_output_and_honors_cancellation() {
+        use float_plugin_sandbox::SandboxBusBuffer;
+
+        for cancel in [false, true] {
+            let mut outputs = [SandboxBusBuffer::new(0, 1, 128)];
+            outputs[0].left()[0].store(0.1_f32.to_bits(), Ordering::Relaxed);
+            let cancelled = AtomicBool::new(false);
+            let mut packets = 0;
+            let mut cut_at = None;
+            let result = process_warmup_blocks(
+                true,
+                4_000,
+                128,
+                &cancelled,
+                &mut Duration::from_secs(5),
+                &mut outputs,
+                |cut, _| {
+                    packets += 1;
+                    if cut {
+                        cut_at = Some(packets);
+                    }
+                    if cancel && packets == 3 {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            );
+            if cancel {
+                assert!(matches!(result, Err(EngineServiceError::ExportCancelled)));
+                assert_eq!((packets, cut_at), (3, None));
+            } else {
+                result.unwrap();
+                assert_eq!(cut_at, Some(1_251)); // 40 seconds at 4 kHz plus the cut
+                assert_eq!(packets, 1_255);
+            }
+        }
     }
 
     #[test]
@@ -12462,6 +12647,7 @@ mod offline_graph_cache_tests {
             Duration::from_millis(64),
             &AtomicBool::new(false),
             None,
+            &mut Duration::from_secs(5),
         )
         .unwrap();
         let last = chain.input_submission_sequence_for_test();
@@ -12501,6 +12687,7 @@ mod offline_graph_cache_tests {
             Duration::from_millis(20),
             &AtomicBool::new(false),
             None,
+            &mut Duration::from_secs(5),
         )
         .unwrap();
         assert_eq!(warnings, vec![instance]);
@@ -12525,6 +12712,7 @@ mod offline_graph_cache_tests {
                     OFFLINE_WARMUP,
                     &cancelled,
                     None,
+                    &mut Duration::from_secs(5),
                 ),
                 Err(EngineServiceError::ExportCancelled)
             ));
