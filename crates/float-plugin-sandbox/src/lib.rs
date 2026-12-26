@@ -16124,6 +16124,60 @@ mod clap_initial_trust_tests {
     }
 
     #[test]
+    fn clap_edit_receipt_rejects_claimed_value() {
+        let mut chain = ready();
+        chain.clap_restoring.lock().unwrap().insert(0, None);
+        // The callback has claimed the entry but not staged it in the ring yet.
+        chain
+            .clap_pending
+            .push((AtomicU64::new(u64::MAX - 1), AtomicU64::new(0)));
+        assert!(!chain.clap_edit_replacement_ready(Some("a")));
+        assert_eq!(chain.clap_restoring.lock().unwrap().get(&0), Some(&None));
+        chain.clap_pending[0].0.store(u64::MAX, Ordering::Release);
+        assert!(chain.clap_edit_replacement_ready(Some("a")));
+    }
+
+    #[test]
+    fn clap_edit_receipt_requires_every_input_slot_empty() {
+        let chain = ready();
+        for slot in 0..SANDBOX_RING_BLOCKS {
+            for owner in [
+                protocol_v2::SlotOwner::Writing,
+                protocol_v2::SlotOwner::Ready,
+                protocol_v2::SlotOwner::Reading,
+            ] {
+                chain.clap_restoring.lock().unwrap().insert(0, None);
+                // Keep both sequence counters equal to isolate the ownership check.
+                chain.transport.input_owner_store(slot, owner);
+                assert!(!chain.clap_edit_replacement_ready(Some("a")));
+                assert_eq!(chain.clap_restoring.lock().unwrap().get(&0), Some(&None));
+                chain
+                    .transport
+                    .input_owner_store(slot, protocol_v2::SlotOwner::Empty);
+                assert!(chain.clap_edit_replacement_ready(Some("a")));
+            }
+        }
+    }
+
+    #[test]
+    fn clap_edit_receipt_preserves_lane_marker() {
+        let chain = ready();
+        let generation = chain
+            .transport
+            .atomic_u32(PARAMETER_DOMAIN_KIND)
+            .load(Ordering::SeqCst);
+        chain
+            .clap_restoring
+            .lock()
+            .unwrap()
+            .extend([(0, None), (1, Some(generation))]);
+        assert!(chain.clap_edit_replacement_ready(Some("a")));
+        let ids = chain.clap_restoring.lock().unwrap();
+        assert!(!ids.contains_key(&0));
+        assert_eq!(ids.get(&1), Some(&Some(generation)));
+    }
+
+    #[test]
     fn clap_edit_confirmed_restore_does_not_depend_on_later_blocks() {
         let mut chain = ready();
         chain
