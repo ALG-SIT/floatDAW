@@ -11828,6 +11828,7 @@ fn run_au_processor_worker(
     transport: Pin<Box<SandboxTransport>>,
     mut processor: float_au::AuProcessor,
     accepts_midi: bool,
+    instrument: bool,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
     let _scheduling = AudioWorkerScheduling::enter_pro_audio(&transport);
@@ -12003,7 +12004,24 @@ fn run_au_processor_worker(
             transport.abort_output_block(sequence);
             continue;
         };
-        if transport.observe_timeline_epoch(transport_info.timeline_epoch) {
+        let changed = transport.observe_timeline_epoch(transport_info.timeline_epoch);
+        if changed && instrument && accepts_midi {
+            // This worker owns the first new block. Retiring it would lose the
+            // only chase. Release surviving voices before its MIDI, not after.
+            if processor.reset().is_err() {
+                transport.abort_output_block(sequence);
+                transport.health().store(HEALTH_CRASHED, Ordering::Release);
+                return Err(SandboxError::Unhealthy);
+            }
+            // AudioUnitReset alone need not silence the release tail.
+            for channel in 0..16 {
+                // Optional controller: still send explicit releases if unsupported.
+                let _ = processor.send_midi_event(0xb0 | channel, 120, 0, 0);
+            }
+            events.instrument_reset = true;
+            transport.complete_epoch_reset(transport_info.timeline_epoch);
+            last_sequence = sequence - 1;
+        } else if changed {
             reset_audio_timeline_epoch(
                 &transport,
                 &mut events,
@@ -12356,8 +12374,13 @@ pub fn run_au_audio_child_with_options(
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
     let worker_path = observer.path().to_path_buf();
     let worker = std::thread::spawn(move || {
-        let result =
-            run_au_processor_worker(transport, processor, descriptor.accepts_midi(), worker_rx);
+        let result = run_au_processor_worker(
+            transport,
+            processor,
+            descriptor.accepts_midi(),
+            descriptor.is_instrument(),
+            worker_rx,
+        );
         if let Err(error) = &result {
             eprintln!("float-plugin-host: processor worker stopped: {error}");
         }

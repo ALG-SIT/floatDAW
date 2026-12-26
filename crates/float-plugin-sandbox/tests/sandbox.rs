@@ -745,6 +745,91 @@ fn au_child_applies_parameter_events_and_roundtrips_state() {
 }
 
 #[test]
+fn au_dense_seek_keeps_all_attacks_without_stopping_the_child() {
+    let Some(dls) = float_au::scan_components()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.stable_id() == "aumu:dls :appl")
+    else {
+        eprintln!("skipping AU dense seek coverage: Apple DLS unavailable");
+        return;
+    };
+    let chain = SandboxGainChain::spawn_au(host_binary(), &dls.stable_id()).unwrap();
+    for timeline_epoch in 0..=1 {
+        let mut peak = 0.0_f32;
+        for i in 0..16 {
+            chain.push_transport_info(SandboxTransportInfo {
+                timeline_epoch,
+                ..SandboxTransportInfo::default()
+            });
+            if i == 0 {
+                for status in [0x80, 0x90] {
+                    if status == 0x80 && timeline_epoch == 0 {
+                        continue;
+                    }
+                    for key in 12..112 {
+                        assert!(chain.push_midi_event(SandboxMidiEvent {
+                            sample_offset: 0,
+                            data: [status, key, 80]
+                        }));
+                    }
+                }
+            }
+            let mut out = [0.; 256];
+            if chain.process_interleaved_block_rt(&[0.; 256], &mut out) && i > 0 {
+                peak = out.iter().fold(peak, |p, x| p.max(x.abs()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(chain.poll_health(), PluginHealth::Available);
+        assert!(peak > 0.001, "silent epoch {timeline_epoch}");
+        assert_eq!(chain.input_event_diagnostics().dropped_events, 0);
+    }
+}
+
+#[test]
+fn au_instrument_keeps_the_first_attack_after_seek_and_resets_old_audio() {
+    let Some(dls) = float_au::scan_components()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.stable_id() == "aumu:dls :appl")
+    else {
+        eprintln!("skipping AU seek coverage: Apple DLS unavailable");
+        return;
+    };
+    let chain = SandboxGainChain::spawn_au(host_binary(), &dls.stable_id()).unwrap();
+    let render = |timeline_epoch, attack| {
+        let mut peak = 0.0_f32;
+        let mut received = false;
+        for i in 0..16 {
+            chain.push_transport_info(SandboxTransportInfo {
+                timeline_epoch,
+                ..SandboxTransportInfo::default()
+            });
+            if i == 0 && attack {
+                assert!(chain.push_midi_event(SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0x90, 60, 110],
+                }));
+            }
+            let mut out = [0.; 256];
+            let ready = chain.process_interleaved_block_rt(&[0.; 256], &mut out);
+            if i > 0 && ready {
+                received = true;
+                peak = out.iter().fold(peak, |p, x| p.max(x.abs()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(received, "no audio reply after relocation");
+        assert_eq!(chain.poll_health(), PluginHealth::Available);
+        peak
+    };
+    assert_eq!(render(0, false), 0.0);
+    assert!(render(1, true) > 0.001, "lost the chase from silence");
+    assert_eq!(render(2, false), 0.0, "audio survived the reset");
+}
+
+#[test]
 fn au_instrument_child_renders_midi_notes_and_restores_state_when_available() {
     let system = u32::from_be_bytes(*b"appl");
     let Some((chain, descriptor)) = float_au::scan_components()
