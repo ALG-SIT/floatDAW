@@ -5967,9 +5967,19 @@ impl EngineService {
         if !unavailable.is_empty() {
             approve_loss(&unavailable)?;
         }
+        // Only surviving children can use the same explicit values as a reopen.
+        // capture_states checked the child's token and health under both guards.
+        let can_recreate = |id: &InstanceId| {
+            captured.no_clap_state.contains(id)
+                && clap_edit_effect(bus.project(), *id).is_some_and(|e| e.state_ref().is_none())
+                && self
+                    .runtime
+                    .native_plugin_editor(*id)
+                    .is_some_and(|editor| editor.chain.clap_edits_delivered())
+        };
         if instances
             .iter()
-            .any(|id| !retiring.contains(id) && failed.contains(id))
+            .any(|id| !retiring.contains(id) && failed.contains(id) && !can_recreate(id))
         {
             // A confirmation to remove a processor must not sacrifice surviving processors.
             return Err(EngineServiceError::PluginStateCaptureRequired);

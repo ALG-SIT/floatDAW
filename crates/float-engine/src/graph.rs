@@ -7599,7 +7599,7 @@ impl CompiledGraph {
                                     && chain.poll_health()
                                         == float_plugin_sandbox::PluginHealth::Available =>
                             {
-                                // Remain a failure for edits; only Save may accept no blob.
+                                // Keep the failure unless the caller explicitly allows reconstruction.
                                 no_clap_state.push(processor.instance_id);
                                 failed_instances.push(processor.instance_id);
                                 continue;
