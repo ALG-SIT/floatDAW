@@ -237,7 +237,7 @@ fn independent_prepared_graphs_really_overlap_without_sleep() {
                 &compiler,
                 project,
                 &media,
-                1,
+                (1, 0..i64::MAX),
                 OfflineGraphRenderContext {
                     export: false,
                     cancelled: &AtomicBool::new(false),

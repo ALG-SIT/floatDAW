@@ -4371,6 +4371,7 @@ impl GraphCompiler {
                     .map(|_| AtomicU8::new(0))
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
+                offline_rendering: self.offline_rendering,
                 external_midi_processors,
                 timeline_midi_ledgers,
                 resume_after_stop: AtomicBool::new(false),
@@ -6573,6 +6574,55 @@ impl CompiledGraph {
                 }
             }
         }
+    }
+
+    // Match set_offline_source_end: even a future CC adds a reset to the chase.
+    pub(crate) fn program_pool(
+        &mut self,
+        project: &Project,
+        target: Option<usize>,
+        range: std::ops::Range<i64>,
+    ) -> Option<BuiltinProcessorPool> {
+        let mut pool = None;
+        for index in 0..self.tracks.len() {
+            let events = &mut self.tracks[index].midi_events;
+            events.truncate(events.partition_point(|e| e.sample < range.end));
+            let track = &self.tracks[index];
+            for &i in &track.external_midi_processors {
+                let p = &track.processors[i];
+                let Some(ledger) = &p.timeline_midi_ledger else {
+                    continue;
+                };
+                let mut stale = ledger.selection.load(Ordering::Relaxed);
+                if stale == 0
+                    || p.control_only_bypass()
+                    || !self.track_reaches_master_target(index, target, self.tracks.len())
+                {
+                    continue;
+                }
+                let sample = range.start - i64::from(track.input_lag.load(Ordering::Relaxed));
+                let mut overwrite = |channel, kind| {
+                    let bit = selection_bit(channel, kind);
+                    // A PC before the bank is overwritten can latch the old bank.
+                    let pc = matches!(kind, MidiEventKind::ProgramChange { .. });
+                    stale &= !bit;
+                    if pc && stale & (6 * bit) != 0 {
+                        stale |= bit;
+                    }
+                };
+                track.for_each_controller_chase(sample, &mut overwrite);
+                for event in track.midi_events_at(sample) {
+                    if event.event_at(sample) {
+                        overwrite(event.channel, event.kind);
+                    }
+                }
+                if stale != 0 {
+                    let pool = pool.get_or_insert_with(|| self.builtin_processor_pool(project));
+                    pool.foreign.remove(&p.instance_id);
+                }
+            }
+        }
+        pool.map(|p| p.with_offline_start_failures(self))
     }
 
     /// Isolated foreign processors for control-side offline preparation.
@@ -11537,6 +11587,7 @@ struct CompiledTrack {
     live_builtin_reset_done: AtomicBool,
     pending_builtin_midi_reset: AtomicBool,
     live_reset_controls: Box<[AtomicU8]>,
+    offline_rendering: bool,
     external_midi_processors: Vec<usize>,
     /// Per-processor timeline note/sustain ledger. Retained foreign processors
     /// share this bounded atomic state across graph generations so a later Stop
@@ -11720,6 +11771,14 @@ impl CompiledTrack {
     }
 
     fn record_timeline_controller(&self, processor: usize, channel: u8, kind: MidiEventKind) {
+        if self.offline_rendering
+            && let Some(ledger) = &self.timeline_midi_ledgers[processor]
+        {
+            let bit = selection_bit(channel, kind);
+            if bit != 0 {
+                ledger.selection.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
         match kind {
             MidiEventKind::ControlChange {
                 controller: 64,
@@ -13198,7 +13257,19 @@ struct CompiledProcessor {
     previewed: AtomicBool,
 }
 
+// Three independent bits per channel: program, bank MSB and bank LSB.
+fn selection_bit(channel: u8, kind: MidiEventKind) -> u64 {
+    let bit = match kind {
+        MidiEventKind::ProgramChange { .. } => 1,
+        MidiEventKind::ControlChange { controller: 0, .. } => 2,
+        MidiEventKind::ControlChange { controller: 32, .. } => 4,
+        _ => 0,
+    };
+    bit << (3 * channel.min(15))
+}
+
 pub(crate) struct TimelineMidiLedger {
+    selection: AtomicU64,
     chase_on_resume: AtomicBool,
     pub(crate) note_counts: Box<[AtomicU32; TIMELINE_MIDI_NOTE_STATES]>,
     pub(crate) sustain: AtomicU16,
@@ -13213,6 +13284,7 @@ impl TimelineMidiLedger {
 
     pub(crate) fn new() -> Self {
         Self {
+            selection: AtomicU64::new(0),
             chase_on_resume: AtomicBool::new(false),
             note_counts: Box::new(std::array::from_fn(|_| AtomicU32::new(0))),
             sustain: AtomicU16::new(0),
