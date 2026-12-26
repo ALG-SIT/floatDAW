@@ -9,7 +9,9 @@
 #       `dpkg-deb -x` の出力など、usr/share/applications と usr/share/mime/packages を持つ木を
 #       使い捨ての XDG ディレクトリへ置いて検査する。システムを変更しない（root 不要）。
 #   scripts/verify-linux-file-association.sh --system
-#       すでに導入済みのシステムを検査する。
+#       すでに deb を導入済みのシステムを検査する。
+#   scripts/verify-linux-file-association.sh --system-rpm
+#       すでに RPM を導入済みのシステムを検査する。
 #
 # 検査項目（Issue #139 の完了条件）:
 #   1. `xdg-mime query filetype <x.floatproj>` が application/x-floatdaw-project を返す
@@ -21,7 +23,7 @@
 set -euo pipefail
 
 MIME_TYPE=application/x-floatdaw-project
-usage="usage: $0 --install-deb <deb> | --root <dir> | --system"
+usage="usage: $0 --install-deb <deb> | --root <dir> | --system | --system-rpm"
 mode=${1:?$usage}
 arg=${2:-}
 
@@ -57,6 +59,11 @@ case $mode in
   --system)
     desktop_file=$(dpkg -L float-daw 2>/dev/null | grep -E '^/usr/share/applications/[^/]+\.desktop$' || true)
     [[ -n $desktop_file ]] || desktop_file=/usr/share/applications/Float\ DAW.desktop
+    ;;
+  --system-rpm)
+    # Match the installed entry, not a desktop file left in the source checkout.
+    files=$(rpm -ql float-daw) || fail 'float-daw RPM is not installed'
+    desktop_file=$(grep -E '^/usr/share/applications/[^/]+\.desktop$' <<<"$files") || fail 'RPM Desktop Entry missing'
     ;;
   --root)
     root=$(readlink -f "${arg:?$usage}")

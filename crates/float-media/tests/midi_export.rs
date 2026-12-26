@@ -515,6 +515,27 @@ fn no_clobber_preserves_bytes_and_cleans_staging() {
     assert_eq!(result.blake3, blake3::hash(&bytes).to_hex().as_str());
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_long_path_midi_publish_and_overwrite() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let project = fixture(vec![track(1, 0, false, false, false)]);
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("書出".repeat(118));
+    std::fs::create_dir(&directory).unwrap();
+    let output = directory.join("出力.mid");
+    assert!(output.as_os_str().encode_wide().count() >= 260);
+    let args = args(&output);
+    export_midi(&project, "First", ProjectRevision::ZERO, &args, false).unwrap();
+    let first = std::fs::read(&output).unwrap();
+    let receipt = export_midi(&project, "Changed", ProjectRevision::ZERO, &args, true).unwrap();
+    let after = std::fs::read(&output).unwrap();
+    assert_ne!(first, after);
+    assert_eq!(receipt.blake3, blake3::hash(&after).to_hex().as_str());
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+}
+
 #[test]
 fn muted_tracks_and_clips_are_opt_in_and_solo_does_not_filter() {
     let project = fixture(vec![

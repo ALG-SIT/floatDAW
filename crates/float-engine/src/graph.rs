@@ -4712,10 +4712,12 @@ fn validate_music_vst3_chain(
             reason: "Music VST3 requires an isolated child process",
         });
     }
-    if !music_foreign_bus_layout_is_valid(chain, track_kind) {
+    // An instrument may expose only a sidechain input (Surge XT). It has no main
+    // input, so the unrouted sidechain is fed silence like any auxiliary bus.
+    if !foreign_bus_layout_is_valid(chain, track_kind, true) {
         return Err(GraphCompileError::UnsupportedProfile {
             feature: "VST3 bus layout",
-            reason: "Music VST3 requires one stereo main output and a stereo main input, or no input for a MIDI instrument, plus optional auxiliary buses",
+            reason: "Music VST3 requires one stereo main output and a stereo main input, or no main input for a MIDI instrument, plus optional auxiliary buses",
         });
     }
     Ok(())
@@ -4793,7 +4795,7 @@ fn foreign_bus_layout_is_valid(
             && active
                 .iter()
                 .all(|bus| bus.index != 0 || bus.role == SandboxBusRole::Main
-                    // CLAP instruments such as Surge XT can have only a sidechain.
+                    // Instruments such as Surge XT can have only a sidechain.
                     || (allow_sidechain_zero && !main_required && bus.role == SandboxBusRole::Sidechain))
     };
     let input_ok = if chain.is_instrument() {
@@ -4883,6 +4885,20 @@ mod music_foreign_bus_layout_tests {
             &kontakt,
             TrackKind::Audio
         ));
+    }
+
+    #[test]
+    fn vst3_instrument_with_only_a_sidechain_input_is_accepted() {
+        // Surge XT 1.4.0 VST3: a sidechain at input zero and three main outputs.
+        let outputs = || (0..3).map(|index| bus(Output, index, Main, 2)).collect();
+        let sidechain = || vec![bus(Input, 0, Sidechain, 2)];
+        let valid = super::foreign_bus_layout_is_valid;
+        let surge = chain(sidechain(), outputs(), true);
+        assert!(valid(&surge, TrackKind::Midi, true));
+        assert!(!valid(&surge, TrackKind::Audio, true));
+        // An effect still needs a main input to carry the track chain.
+        let effect = chain(sidechain(), outputs(), false);
+        assert!(!valid(&effect, TrackKind::Audio, true));
     }
 
     #[test]

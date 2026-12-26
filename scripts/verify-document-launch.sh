@@ -2,7 +2,7 @@
 # `float-desktop <path>.floatproj` の形で起動すると、そのプロジェクトが開くことを検査する
 # （Issue #139。Windows・Linux のファイル関連付けはこの形でアプリを起動する）。
 #
-#   scripts/verify-document-launch.sh --bin-dir <float-desktop と floatctl のあるディレクトリ> [--gui]
+#   scripts/verify-document-launch.sh --bin-dir <float-desktop と floatctl のあるディレクトリ> [--gui | --launcher <AppRun>]
 #
 # 手順:
 #   1. 目印のトラックを持つプロジェクトを作って保存し、いったん終了する。
@@ -14,9 +14,10 @@
 #      ラッパーを PATH の先頭に置くが、文書パスの渡し方は変えない。
 set -euo pipefail
 
-usage="usage: $0 --bin-dir <dir> [--gui]"
+usage="usage: $0 --bin-dir <dir> [--gui | --launcher <AppRun>]"
 bin_dir=
 gui=0
+launcher=
 while [[ $# -gt 0 ]]; do
   case $1 in
     --bin-dir)
@@ -27,13 +28,17 @@ while [[ $# -gt 0 ]]; do
       gui=1
       shift
       ;;
+    --launcher)
+      launcher=$(realpath "${2:?$usage}")
+      shift 2
+      ;;
     *)
       echo "$usage" >&2
       exit 2
       ;;
   esac
 done
-[[ -n $bin_dir ]] || {
+[[ -n $bin_dir && (-z $launcher || ($gui -eq 0 && -x $launcher)) ]] || {
   echo "$usage" >&2
   exit 2
 }
@@ -52,6 +57,7 @@ fail() {
 ok() { echo "ok: $*"; }
 
 work=$(mktemp -d)
+launcher_pid=
 cleanup() {
   # 失敗時にランタイムを残さない。project は単一ファイルなので -e で判定する。
   local discovery pid='' deadline=$((SECONDS + 60))
@@ -73,6 +79,10 @@ cleanup() {
       sleep 0.5
     done
   fi
+  if [[ -n $launcher_pid ]]; then
+    kill "$launcher_pid" 2>/dev/null || true
+    wait "$launcher_pid" 2>/dev/null || true
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -90,6 +100,9 @@ marker="Opened from document argument"
 wait_for_project() {
   local label=$1 deadline=$((SECONDS + 90)) state=
   while ((SECONDS < deadline)); do
+    if [[ -n $launcher_pid ]] && ! kill -0 "$launcher_pid" 2>/dev/null; then
+      fail "$label: launcher exited before the project was ready"
+    fi
     if state=$("$ctl" --project "$project" state 2>/dev/null); then
       STATE=$state python3 -I - "$project" "$marker" "$label" <<'PY' && return 0
 import json
@@ -148,8 +161,17 @@ ok "prepared container file $project ($(wc -c <"$project" | tr -d ' ') bytes)"
 wait_for_project "headless positional argument"
 shutdown_and_wait
 
-# 3. Desktop Entry の Exec を展開して GUI 本体を起動する。
-if [[ $gui -eq 1 ]]; then
+# 3. AppRun または Desktop Entry の Exec で GUI 本体を起動する。
+if [[ -n $launcher ]]; then
+  [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || fail '--launcher needs DISPLAY (run under xvfb-run)'
+  "$launcher" "$project" --automation --automation-http-port 0 --no-audio &
+  launcher_pid=$!
+  wait_for_project 'extracted AppImage AppRun'
+  [[ $(readlink -f "/proc/$(runtime_pid)/exe") == "$desktop" ]] || fail 'AppRun selected the wrong desktop binary'
+  shutdown_and_wait
+  wait "$launcher_pid"
+  launcher_pid=
+elif [[ $gui -eq 1 ]]; then
   command -v gio >/dev/null || fail "gio is required for --gui"
   [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || fail "--gui needs DISPLAY (run under xvfb-run)"
   shim=$work/shim

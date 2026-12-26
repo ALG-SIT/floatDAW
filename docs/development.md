@@ -79,11 +79,11 @@ Windows版は`v*`タグのpushまたは手動実行で`.github/workflows/release
 
 ### Linuxのリリース
 
-Linux版は同じRelease workflowの`linux-portable` jobが`v*`タグのpushまたは手動実行でビルドする。debをビルドし、展開版とチェックサムを生成して、展開後の受け入れ試験までを実行する。手順の詳細は[Linux展開版ガイド](linux_portable.md)を参照する。rpmとAppImageは受け入れ試験が未整備のため扱わない。
+Linux版は同じRelease workflowの`linux-portable` jobが`v*`タグのpushまたは手動実行でビルドする。deb・RPM・AppImageと、debから作る展開版の各チェックサムと受け入れ試験を確認してから配布する。手順の詳細は[Linuxネイティブ配布物ガイド](linux_native_packages.md)と[Linux展開版ガイド](linux_portable.md)を参照する。
 
 ### アプリ内更新
 
-`bun run bundle`で作った配布物は、設定の「アップデート」から次の版へ更新できる。リリースごとに全OSの配布物を署名し、`latest.json`を一緒に公開する。手順は[アプリ内更新](app_updates.md)に従う。
+対応する配布形式は、設定の「アップデート」から次の版へ更新できる（LinuxのRPM・AppImageは対象外）。リリースごとに対象の配布物を署名し、`latest.json`を一緒に公開する。手順は[アプリ内更新](app_updates.md)に従う。
 
 ## テスト
 

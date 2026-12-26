@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Float DAW (Experimental)
+Comment=Edit and render audio and MIDI projects
+Exec=float-desktop
+Icon=com.floatdaw.desktop
+Terminal=false
+Categories=AudioVideo;Audio;Sequencer;

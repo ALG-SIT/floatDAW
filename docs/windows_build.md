@@ -78,15 +78,14 @@ cargo build --locked -p float-self-clap -j 2
 cargo build --locked -p float-plugin-sandbox --bin float-plugin-host -j 2
 $env:FLOAT_SELF_CLAP_PATH = (Resolve-Path target/debug/float_self_clap.dll).Path
 $env:FLOAT_PLUGIN_HOST = (Resolve-Path target/debug/float-plugin-host.exe).Path
-$env:FLOAT_CAPTURE_WATCHDOG_EVIDENCE_BASE = Join-Path $env:TEMP 'float-capture-tests'
 $env:PATH = "$PWD\training_venv\Scripts;$env:PATH"
 cargo test --workspace -j 2 -- --test-threads=1
 ```
 
 CIと同じくテスト本体は直列に実行する。`-j 2`はコンパイルの並列数であり、
-`--test-threads=1`の代わりにはならない。Windowsで既定の深い証跡パスを使うとcapture関連の
-保存テストが失敗し、短い出力先では成功することを確認した。長い一時パスの影響と推定しているが、
-正確なOSエラーは未取得であり、アプリの任意の長いパスでの保存を保証する検証ではない。
+`--test-threads=1`の代わりにはならない。capture試験の証跡パスは既定のまま使う。
+Windowsではプロジェクト保存時に長いパスをWin32の拡張パス表記に変換するため、
+この保存処理のためにマニフェストやレジストリを変更する必要はない。
 
 ### ローカルplatform検証（マージ前）
 

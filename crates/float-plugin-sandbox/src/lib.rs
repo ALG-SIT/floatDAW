@@ -11061,11 +11061,12 @@ pub fn run_vst3_audio_child_with_options(
     let path = path.as_ref().to_path_buf();
     let transport = Box::pin(SandboxTransport::open(&path)?);
     let observer = SandboxTransport::open_observer(&path)?;
-    // Sample players such as Kontakt 8 log to stdout while restoring state; the
-    // parent must never read those lines as protocol responses.
-    #[cfg(any(target_os = "macos", windows))]
+    // Sample players such as Kontakt 8 log to stdout while restoring state, and
+    // Dexed 1.1.1 and OB-Xf print a banner while being created; the parent must
+    // never read those lines as READY or as protocol responses.
+    #[cfg(any(unix, windows))]
     let mut protocol_stdout = separate_plugin_stdout()?;
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let mut protocol_stdout = std::io::stdout();
     transport
         .restart_component_flags()
@@ -11122,13 +11123,15 @@ pub fn run_vst3_audio_child_with_options(
     }
     #[cfg(any(target_os = "macos", windows))]
     let (view_width, view_height) = (640, 480);
+    let bus_inputs = vst3_ready_bus_descriptors(&processor, SandboxBusDirection::Input);
+    let accepts_midi = processor.event_input_bus_count() > 0;
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
         parameters: params,
-        bus_inputs: vst3_ready_bus_descriptors(&processor, SandboxBusDirection::Input),
+        is_instrument: vst3_is_instrument(&bus_inputs, accepts_midi),
+        bus_inputs,
         bus_outputs: vst3_ready_bus_descriptors(&processor, SandboxBusDirection::Output),
-        accepts_midi: processor.event_input_bus_count() > 0,
-        is_instrument: processor.audio_input_bus_count() == 0,
+        accepts_midi,
         offline_rendering_enabled: (options.vst3_process_mode == Vst3ProcessMode::Offline)
             .then_some(true),
         ipc_v2: Some(protocol_v2::IpcHandshake::current(
@@ -15498,6 +15501,42 @@ fn default_bus_descriptors(
         active: true,
         name: "Main".to_owned(),
     }]
+}
+
+/// A component without a main input is an instrument. One that still declares a
+/// sidechain (Surge XT) must also accept notes; otherwise it stays an effect and
+/// is refused for its missing main input.
+#[cfg(any(feature = "vst3-child", test))]
+fn vst3_is_instrument(inputs: &[SandboxBusDescriptor], accepts_midi: bool) -> bool {
+    inputs.is_empty()
+        || (accepts_midi && !inputs.iter().any(|bus| bus.role == SandboxBusRole::Main))
+}
+
+#[cfg(test)]
+mod vst3_instrument_role_tests {
+    use super::{SandboxBusDescriptor, SandboxBusDirection, SandboxBusRole, vst3_is_instrument};
+
+    fn input(index: u32, role: SandboxBusRole) -> SandboxBusDescriptor {
+        SandboxBusDescriptor {
+            index,
+            direction: SandboxBusDirection::Input,
+            role,
+            channels: 2,
+            active: true,
+            name: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_main_input_makes_a_note_receiver_an_effect() {
+        let main = input(0, SandboxBusRole::Main);
+        let sidechain = |index| input(index, SandboxBusRole::Sidechain);
+        assert!(vst3_is_instrument(&[], true));
+        assert!(vst3_is_instrument(&[], false));
+        assert!(vst3_is_instrument(&[sidechain(0)], true));
+        assert!(!vst3_is_instrument(&[sidechain(0)], false));
+        assert!(!vst3_is_instrument(&[main, sidechain(1)], true));
+    }
 }
 
 #[cfg(feature = "vst3-child")]
@@ -21526,7 +21565,7 @@ mod windows_child_containment_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(all(test, any(unix, windows)))]
 mod au_stdout_isolation_tests {
     use super::separate_plugin_stdout;
     use std::io::Write;

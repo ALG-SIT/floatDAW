@@ -88,6 +88,34 @@ fn import_copies_hashes_and_writes_project_rate_f32_proxy() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_long_path_stream_export_replaces_and_import_copies() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let temp = tempdir().unwrap();
+    let directory = temp.path().join("録音".repeat(118));
+    std::fs::create_dir(&directory).unwrap();
+    let source = directory.join("書き出し.wav");
+    assert!(source.as_os_str().encode_wide().count() >= 260);
+    std::fs::write(&source, b"existing contents").unwrap();
+    let samples = [0.0_f32, 0.25, -0.5, 0.125];
+    let mut exporter =
+        float_media::StreamingAudioExporter::create(&source, 1, 48_000, 48_000, 32).unwrap();
+    exporter.write_interleaved(&samples).unwrap();
+    exporter.finalize().unwrap();
+    let project = directory.join("プロジェクト");
+    let imported = MediaImportService::new(&project, 48_000)
+        .import_wav(&source, MediaId::from_uuid(Uuid::from_u128(1)))
+        .unwrap();
+    assert_eq!(imported.buffer().samples(), samples);
+    assert_eq!(
+        std::fs::read(imported.original_path()).unwrap(),
+        std::fs::read(&source).unwrap()
+    );
+    assert!(imported.proxy_path().is_file());
+}
+
 #[test]
 fn matching_sample_rate_preserves_decoded_samples_exactly() {
     let source_dir = tempdir().unwrap();
