@@ -223,7 +223,7 @@ fn check_unavailable(preview: bool) {
             "param" => {
                 let (p, m) = existing("test.gain");
                 let mut b = CommandBus::new(p);
-                b.apply_batch(Batch::new("invalid", vec![set("999", 1.)]), context(1))
+                b.apply_batch(Batch::new("invalid", vec![set("7", 25.)]), context(1))
                     .unwrap();
                 (b.project().clone(), m)
             }

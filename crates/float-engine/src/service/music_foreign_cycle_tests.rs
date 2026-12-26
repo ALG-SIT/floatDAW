@@ -95,6 +95,49 @@ fn native_project(instrument: bool, effects: usize) -> (Project, PlaybackMedia) 
 }
 
 #[test]
+#[ignore = "requires the macOS AULowpass and FLOAT_PLUGIN_HOST"]
+fn music_au_missing_override_survives_but_new_write_is_atomic() {
+    let (project, media) = native_project(false, 1);
+    let instance = project.tracks()[0].chain()[0].id();
+    let set = |key: &str, value| {
+        Command::SetEffectParam(float_core::SetEffectParam {
+            instance,
+            param_id: key.into(),
+            value,
+        })
+    };
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new("saved", vec![set("4294967294", 0.4), set("au:0", 400.)]),
+        service_user_context(0, loop_policy()),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = music(bus.project().clone(), media, dir.path());
+    let editor = service.runtime.native_plugin_editor(instance).unwrap();
+    let mut rt = service.take_rt_processor().unwrap();
+    for _ in 0..12 {
+        rt.process(&mut [0.; 256]);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert_eq!(editor.chain.read_parameter(0).unwrap(), 400.);
+    let old = service.project().clone();
+    let revision = service.revision();
+    assert!(
+        service
+            .apply_batch(
+                Batch::new("edit", vec![set("au:0", 1200.), set("4294967294", 0.7)]),
+                service_user_context(1, loop_policy()),
+            )
+            .is_err()
+    );
+    assert_eq!(service.project(), &old);
+    assert_eq!(service.revision(), revision);
+    assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+    assert_eq!(editor.chain.read_parameter(0).unwrap(), 400.);
+}
+
+#[test]
 #[ignore = "requires owned native AU host"]
 fn music_joint_native_au_lane_short_loop_pcm() {
     joint_native_loop_pcm(

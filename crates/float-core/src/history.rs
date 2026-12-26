@@ -391,8 +391,8 @@ impl HistoryEntry {
             hash: new_hash.to_owned(),
         });
         effect.clear_params();
-        if !clear_parameter_overrides {
-            for (parameter, value) in &identity.params {
+        for (parameter, value) in &identity.params {
+            if !clear_parameter_overrides || identity.readings.contains_key(parameter) {
                 effect.set_param(parameter.clone(), *value);
             }
         }
