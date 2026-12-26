@@ -266,13 +266,19 @@ impl ChildClapInstance {
     }
     /// Save at a quiescent boundary. Absence is distinct from rejection.
     pub fn save(&mut self) -> Result<Vec<u8>> {
+        self.save_optional()?.ok_or("state unavailable")
+    }
+    /// Returns None only when the plug-in exposes no state extension.
+    pub fn save_optional(&mut self) -> Result<Option<Vec<u8>>> {
         let mut h = self.instance.plugin_handle();
+        let Some(state) = h.get_extension::<PluginState>() else {
+            return Ok(None);
+        };
         let mut data = Vec::new();
-        h.get_extension::<PluginState>()
-            .ok_or("state unavailable")?
+        state
             .save(&mut h, &mut data)
             .map_err(|_| "state save rejected")?;
-        Ok(data)
+        Ok(Some(data))
     }
     /// Restore with the audio worker parked.
     pub fn load(&mut self, mut data: &[u8]) -> Result<()> {

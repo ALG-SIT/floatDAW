@@ -2275,6 +2275,8 @@ fn host_without_clap_child() {
 mod lane_release;
 #[path = "external_clap/offline.rs"]
 mod offline;
+#[path = "external_clap/stateless.rs"]
+mod stateless;
 
 #[test]
 fn synth_notes_and_role() {

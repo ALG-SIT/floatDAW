@@ -301,6 +301,7 @@ fn real_persistence_body(
             crate::graph::ExternalPluginStateCapture {
                 states: vec![],
                 failed_instances: vec![],
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: vec![],
             }
         }))

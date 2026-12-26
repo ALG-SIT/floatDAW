@@ -8051,18 +8051,25 @@ impl EngineService {
         &self,
         control_guard: Option<&crate::runtime::PluginControlCaptureGuard>,
     ) -> (crate::graph::ExternalPluginStateCapture, Vec<InstanceId>) {
-        let skipped = if control_guard.is_some() && self.compiler.external_clap.is_some() {
+        let mut skipped = if control_guard.is_some() && self.compiler.external_clap.is_some() {
             self.committed_lane_targets(&self.runtime.live_external_instances())
         } else {
             vec![]
         };
-        let captured = if skipped.is_empty() {
+        let mut captured = if skipped.is_empty() {
             self.runtime
                 .capture_external_plugin_states_guarded(self.bus.project(), control_guard)
         } else {
             self.runtime
                 .capture_except_guarded(self.bus.project(), control_guard, &skipped)
         };
+        captured.no_clap_state.retain(|id| {
+            clap_edit_effect(self.bus.project(), *id).is_some_and(|e| e.state_ref().is_none())
+        });
+        captured
+            .failed_instances
+            .retain(|id| !captured.no_clap_state.contains(id));
+        skipped.append(&mut captured.no_clap_state);
         (captured, skipped)
     }
 
@@ -17117,6 +17124,7 @@ fn finish_plugin_capture(
             .iter()
             .map(|origin| origin.effect.id())
             .collect(),
+        no_clap_state: Vec::new(),
         sandbox_boundaries: Vec::new(),
     });
     // An opaque blob may only be adopted by the exact retained processor and
@@ -17167,9 +17175,12 @@ fn finish_plugin_capture(
         .origins
         .iter()
         .filter(|o| {
-            pending.skipped.contains(&o.effect.id())
+            let id = o.effect.id();
+            ((pending.skipped.contains(&id) && o.chain.pending_clap_lanes_only())
+                || (captured.no_clap_state.contains(&id)
+                    && o.effect.state_ref().is_none()
+                    && o.chain.poll_health() == float_plugin_sandbox::PluginHealth::Available))
                 && capture_target_is_current(service, o)
-                && o.chain.pending_clap_lanes_only()
         })
         .map(|o| o.effect.id())
         .collect();
@@ -18157,6 +18168,7 @@ mod async_plugin_capture_tests {
             &crate::graph::ExternalPluginStateCapture {
                 states: Vec::new(),
                 failed_instances: vec![instances[0]],
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             },
             &[],
@@ -18202,6 +18214,7 @@ mod async_plugin_capture_tests {
                 .map(|instance| (*instance, b"captured sound".to_vec()))
                 .collect(),
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
         let before = service.bus.revision();
@@ -18225,6 +18238,7 @@ mod async_plugin_capture_tests {
         let captured = crate::graph::ExternalPluginStateCapture {
             states: vec![(instances[0], b"captured sound".to_vec())],
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
         let (_, result, _) = EngineService::persist_captured_plugin_states_to_bus_with_context(
@@ -18274,6 +18288,7 @@ mod async_plugin_capture_tests {
                 (instances[1], b"captured opaque state two".to_vec()),
             ],
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
         let mut all_queued = true;
@@ -18428,6 +18443,7 @@ mod async_plugin_capture_tests {
             &crate::graph::ExternalPluginStateCapture {
                 states: vec![(instances[0], b"captured delayed state".to_vec())],
                 failed_instances: Vec::new(),
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             },
             &[],
@@ -18520,6 +18536,7 @@ mod async_plugin_capture_tests {
             crate::graph::ExternalPluginStateCapture {
                 states: vec![(instance, bytes.to_vec())],
                 failed_instances: Vec::new(),
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
                     instance,
                     chain: Arc::clone(chain),
@@ -18584,6 +18601,7 @@ mod async_plugin_capture_tests {
                 .map(|instance| (*instance, b"manual capture".to_vec()))
                 .collect(),
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
         let (failed, maintenance, recovery_ahead) =
@@ -18630,6 +18648,7 @@ mod async_plugin_capture_tests {
                 .map(|id| (*id, b"new vendor state".to_vec()))
                 .collect(),
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
         let mut all_queued = true;
@@ -18679,6 +18698,7 @@ mod async_plugin_capture_tests {
                 (instances[1], b"valid blob".to_vec()),
             ],
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         };
         let failed = service
@@ -19151,6 +19171,7 @@ mod async_plugin_capture_tests {
                     .map(|id| (id, b"barrier-captured-state".to_vec()))
                     .collect(),
                 failed_instances: Vec::new(),
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             }
         }));
@@ -19258,6 +19279,7 @@ mod async_plugin_capture_tests {
                     .map(|instance| (instance, saved_state.clone()))
                     .collect(),
                 failed_instances: Vec::new(),
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             }));
         let (service, rt) = spawn_healthy_fixture(engine);

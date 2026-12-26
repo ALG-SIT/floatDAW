@@ -148,12 +148,17 @@ mod active {
             assert_eq!(child.poll_health(), PluginHealth::Available);
         }
         let basic = start("test.basic");
-        for err in [
-            basic.save_state().unwrap_err(),
-            basic.load_state(&data).unwrap_err(),
-        ] {
-            assert!(err.to_string().contains("state unavailable"));
-        }
+        assert!(matches!(
+            basic.save_state(),
+            Err(float_plugin_sandbox::SandboxError::NoClapState)
+        ));
+        assert!(
+            basic
+                .load_state(&data)
+                .unwrap_err()
+                .to_string()
+                .contains("state unavailable")
+        );
     }
     /// Reading a value must not park the worker, or every read drops audio.
     #[test]

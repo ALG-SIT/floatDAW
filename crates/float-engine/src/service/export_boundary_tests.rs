@@ -305,6 +305,7 @@ fn export_waits_for_pending_save_capture_and_fails_closed_on_capture_error() {
                 crate::graph::ExternalPluginStateCapture {
                     states: vec![],
                     failed_instances: ids,
+                    no_clap_state: Vec::new(),
                     sandbox_boundaries: vec![],
                 }
             } else {

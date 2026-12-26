@@ -310,6 +310,7 @@ pub(crate) struct ExternalPluginStateCapture {
     pub(crate) states: Vec<(InstanceId, Vec<u8>)>,
     pub(crate) failed_instances: Vec<InstanceId>,
     pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
+    pub(crate) no_clap_state: Vec<InstanceId>,
 }
 
 #[cfg(test)]
@@ -7521,6 +7522,7 @@ impl CompiledGraph {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
         let mut sandbox_boundaries = Vec::new();
+        let mut no_clap_state = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
                 if instances.is_some_and(|instances| !instances.contains(&processor.instance_id)) {
@@ -7592,6 +7594,16 @@ impl CompiledGraph {
                                 ));
                                 state
                             }
+                            Err(float_plugin_sandbox::SandboxError::NoClapState)
+                                if chain.editor_capture_token_is_current(token)
+                                    && chain.poll_health()
+                                        == float_plugin_sandbox::PluginHealth::Available =>
+                            {
+                                // Remain a failure for edits; only Save may accept no blob.
+                                no_clap_state.push(processor.instance_id);
+                                failed_instances.push(processor.instance_id);
+                                continue;
+                            }
                             Ok(_) | Err(_) => {
                                 failed_instances.push(processor.instance_id);
                                 continue;
@@ -7623,6 +7635,7 @@ impl CompiledGraph {
             states,
             failed_instances,
             sandbox_boundaries,
+            no_clap_state,
         }
     }
 
@@ -7675,6 +7688,7 @@ impl CompiledGraph {
             states: Vec::new(),
             failed_instances: Vec::new(),
             sandbox_boundaries: Vec::new(),
+            no_clap_state: Vec::new(),
         };
         for track in &self.tracks {
             for processor in &track.processors {

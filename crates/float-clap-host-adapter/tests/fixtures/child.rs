@@ -463,6 +463,7 @@ unsafe extern "C" fn extension(p: *const clap_plugin, name: *const c_char) -> *c
         }
         (b"clap.render", b"test.gain") if marker("render") => addr_of!(RENDER).cast(),
         (b"clap.state", b"test.synth") if marker("preset") => addr_of!(STATE).cast(),
+        (b"clap.params", b"test.synth") if marker("synth-param") => addr_of!(PARAMS).cast(),
         (b"clap.params", b"test.gain" | b"test.busy") => addr_of!(PARAMS).cast(),
         (b"clap.latency", b"test.delay" | b"test.restart" | b"test.initial") => {
             addr_of!(LATENCY).cast()
@@ -753,6 +754,10 @@ unsafe extern "C" fn process(
                 b"test.slow" => x + d.offline as u8 as f32,
                 b"test.restart" | b"test.initial" => (10 * d.starts + d.stops) as f32,
                 b"test.abort" if LOG.is_some() => -x,
+                b"test.synth" => {
+                    let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
+                    x * 10f32.powf((db - DEFAULT_DB) as f32 / 20.)
+                }
                 b"test.gain" => {
                     let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
                     let trim = d.wide.as_ref().map_or(0., |wide| {

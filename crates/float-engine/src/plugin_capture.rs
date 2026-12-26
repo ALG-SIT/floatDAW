@@ -20,6 +20,7 @@ pub(crate) fn capture_sandbox_targets(
     let mut captured = ExternalPluginStateCapture {
         states: Vec::new(),
         failed_instances: Vec::new(),
+        no_clap_state: Vec::new(),
         sandbox_boundaries: Vec::new(),
     };
     for target in targets {
@@ -52,6 +53,9 @@ pub(crate) fn capture_sandbox_targets(
             continue;
         }
         match target.chain.save_state() {
+            Err(float_plugin_sandbox::SandboxError::NoClapState) => {
+                captured.no_clap_state.push(target.effect.id());
+            }
             Ok(bytes)
                 if target
                     .editor_token
@@ -293,6 +297,7 @@ mod tests {
         ExternalPluginStateCapture {
             states: Vec::new(),
             failed_instances: Vec::new(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         }
     }
