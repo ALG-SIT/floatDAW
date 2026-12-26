@@ -116,6 +116,9 @@ fn midi_project(project: Project) -> Project {
     midi_project_with_length(project, float_core::TICKS_PER_QUARTER / 24)
 }
 fn midi_project_with_length(project: Project, length: i64) -> Project {
+    midi_chord(project, length, 1, 1, false)
+}
+fn midi_chord(project: Project, length: i64, keys: u8, channels: u8, pedal: bool) -> Project {
     let ticks = BeatTick::new(length).unwrap();
     let midi = Track::from_parts(
         TrackId::from_uuid(uid(WET)),
@@ -131,14 +134,28 @@ fn midi_project_with_length(project: Project, length: i64) -> Project {
                     len: BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap(),
                 },
                 ClipContent::Midi(MidiClipContent {
-                    notes: vec![Note {
-                        channel: 0,
-                        start: BeatTick::ZERO,
-                        len: ticks,
-                        key: 60,
-                        velocity: 110,
-                    }],
-                    events: vec![],
+                    notes: (0..channels)
+                        .flat_map(|channel| {
+                            (0..keys).map(move |key| Note {
+                                channel,
+                                start: BeatTick::ZERO,
+                                len: ticks,
+                                key: if keys == 1 { 60 } else { key },
+                                velocity: 110,
+                            })
+                        })
+                        .collect(),
+                    events: (0..channels)
+                        .filter(|_| pedal)
+                        .map(|channel| float_core::MidiEvent {
+                            channel,
+                            at: BeatTick::ZERO,
+                            kind: float_core::MidiEventKind::ControlChange {
+                                controller: 64,
+                                value: 127,
+                            },
+                        })
+                        .collect(),
                     local_start: BeatTick::ZERO,
                     local_len: BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap(),
                 }),

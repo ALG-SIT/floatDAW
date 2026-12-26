@@ -569,7 +569,7 @@ impl Buffers {
                 // The instrument owns the first block of the new epoch. Reset in
                 // FIFO order without retiring its chase or subsequent note-offs.
                 processor.reset();
-                self.events.owe_all_releases();
+                self.events.instrument_reset = true;
                 transport.complete_epoch_reset(info.timeline_epoch);
                 last_sequence = sequence - 1; // Never catch up across the discontinuity.
             } else if epoch_changed {

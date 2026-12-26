@@ -1,5 +1,39 @@
 use super::*;
 
+fn chord_seek(keys: u8, channels: u8, pedal: bool) {
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("count-voices"), []).unwrap();
+    let project = midi_chord(
+        audio(signal()).0,
+        float_core::TICKS_PER_QUARTER,
+        keys,
+        channels,
+        pedal,
+    );
+    let mut s = rig.service((project, PlaybackMedia::new()), 128);
+    apply(&mut s, vec![wet("clap:test.synth")]);
+    let mut rt = start(&mut s);
+    let expected = f32::from(keys) * f32::from(channels) * 0.5;
+    check(&mut rt, expected);
+    assert!(s.transport().seek(6000));
+    check(&mut rt, expected);
+    assert_eq!(health(&s, FIXTURE_INSTANCE), PluginHealth::Available);
+    assert!(s.transport().seek(25000));
+    check(&mut rt, 0.);
+}
+#[test]
+fn dense_seek_hundred() {
+    chord_seek(100, 1, false);
+}
+#[test]
+fn dense_seek_full() {
+    chord_seek(124, 1, false);
+}
+#[test]
+fn dense_seek_pedal() {
+    chord_seek(58, 2, true);
+}
+
 fn instrument(rig: &Rig, stateful: bool) -> EngineService {
     if stateful {
         std::fs::write(rig.dir.path().join("preset"), []).unwrap();
