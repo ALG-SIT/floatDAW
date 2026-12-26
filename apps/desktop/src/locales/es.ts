@@ -97,6 +97,7 @@ export const es: Record<MessageKey, string> = {
   "clip.pitchRange": "Rango tonal",
   "clip.averageVelocity": "Velocidad media",
   "export.readinessDetails": "Carga de instrumentos externos",
+  "export.auOfflineNote": "Algunas Audio Units no admiten el renderizado sin conexión o no se pudo confirmar su compatibilidad.",
   "export.readinessExplanation": "Los instrumentos externos no comparten una señal de carga completada. Se permite un tiempo de preparación antes de renderizar. Comprueba el audio exportado después de cargar un sonido grande.",
 
   "acp.settledIncomplete": "El trabajo en segundo plano requiere atención",

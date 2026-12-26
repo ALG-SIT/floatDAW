@@ -96,6 +96,7 @@ export const zhHans: Record<MessageKey, string> = {
   "clip.pitchRange": "音域",
   "clip.averageVelocity": "平均力度",
   "export.readinessDetails": "外部乐器加载",
+  "export.auOfflineNote": "部分 Audio Unit 不支持离线渲染，或无法确认是否支持。",
   "export.readinessExplanation": "外部乐器没有通用的加载完成信号。渲染前会预留准备时间。加载大型音色后，请检查导出的音频。",
 
   "acp.settledIncomplete": "后台任务需要处理",

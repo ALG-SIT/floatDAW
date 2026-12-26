@@ -96,6 +96,7 @@ export const fr: Record<MessageKey, string> = {
   "clip.pitchRange": "Tessiture",
   "clip.averageVelocity": "Vélocité moyenne",
   "export.readinessDetails": "Chargement des instruments externes",
+  "export.auOfflineNote": "Certains Audio Units ne prennent pas en charge le rendu hors ligne ou leur compatibilité n’a pas pu être vérifiée.",
   "export.readinessExplanation": "Les instruments externes ne signalent pas tous la fin du chargement. Un délai de préparation précède le rendu. Vérifiez le fichier exporté après le chargement d’un son volumineux.",
 
   "acp.settledIncomplete": "Un traitement en arrière-plan demande votre attention",

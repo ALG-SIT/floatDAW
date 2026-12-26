@@ -88,6 +88,7 @@ export const de: Record<MessageKey, string> = {
   "clip.pitchRange": "Tonumfang",
   "clip.averageVelocity": "Durchschnittliche Anschlagstärke",
   "export.readinessDetails": "Externe Instrumente laden",
+  "export.auOfflineNote": "Einige Audio Units unterstützen kein Offline-Rendering oder die Unterstützung konnte nicht bestätigt werden.",
   "export.readinessExplanation": "Externe Instrumente melden den Abschluss des Ladens nicht einheitlich. Vor dem Rendern wird eine Vorbereitungszeit eingeräumt. Prüfen Sie den Export nach dem Laden großer Klänge.",
 
   "acp.settledIncomplete": "Hintergrundaufgaben erfordern Aufmerksamkeit",

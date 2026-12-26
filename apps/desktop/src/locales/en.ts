@@ -273,6 +273,7 @@ export const en = {
   "dock.selectMidiClip": "Select a MIDI clip",
   "export.preparing": "Preparing audio export…",
   "export.readinessDetails": "External instrument loading",
+  "export.auOfflineNote": "Some Audio Units do not support offline rendering or their support could not be verified.",
   "export.readinessExplanation": "External instruments do not share a loading-complete signal. Preparation time is allowed before rendering. Check the exported audio after loading a large sound.",
   "export.title": "Export Audio",
   "export.outputPath": "Output Path:",
