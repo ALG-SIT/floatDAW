@@ -3147,11 +3147,15 @@ fn lane_event(parameter_id: u32, value: f64) -> float_plugin_sandbox::SandboxPar
 }
 fn plan_native_releases(
     before: &Project,
+    skipped: impl Fn(&float_core::AutomationLane) -> bool,
     after: &Project,
     lookup: impl Fn(InstanceId) -> Option<Arc<float_plugin_sandbox::SandboxGainChain>>,
 ) -> ClapLaneRebuilds {
     let mut plan = ClapLaneRebuilds::default();
-    let old: HashSet<_> = native_lanes(before).map(|t| t.0).collect();
+    let old: HashSet<_> = native_lanes(before)
+        .filter(|t| !skipped(t.1))
+        .map(|t| t.0)
+        .collect();
     let new: HashSet<_> = native_lanes(after).map(|t| t.0).collect();
     for id in old
         .symmetric_difference(&new)
@@ -3238,12 +3242,17 @@ fn with_offline_graph_cancellable<T>(
             .as_ref()
             .filter(|entry| entry.max_block_frames == compiler.max_block_frames())
         {
-            let plan = plan_native_releases(&previous.project, project, |id| {
-                previous
-                    .graph
-                    .native_plugin_editor(id)
-                    .map(|editor| editor.chain)
-            });
+            let plan = plan_native_releases(
+                &previous.project,
+                |lane| previous.graph.skipped_lanes.contains(lane),
+                project,
+                |id| {
+                    previous
+                        .graph
+                        .native_plugin_editor(id)
+                        .map(|editor| editor.chain)
+                },
+            );
             let pool = previous
                 .graph
                 .builtin_processor_pool(&previous.project)
@@ -3326,7 +3335,10 @@ fn with_offline_graph_cancellable<T>(
                             ));
                         }
                         if h.health == crate::PluginHealth::Unavailable
-                            || (h.health == crate::PluginHealth::Available && h.reason.is_none())
+                            || (h.health == crate::PluginHealth::Available
+                                && h.reason
+                                    .as_deref()
+                                    .is_none_or(|r| r == "plugin_automation_skipped"))
                         {
                             continue;
                         }
@@ -3802,6 +3814,22 @@ impl EngineService {
                 }
                 .into());
             }
+        }
+        // History restoration bypasses edit validation. Only unchanged saved lanes
+        // may be skipped when a normal batch builds its candidate graph.
+        if let Some(graph) = graph
+            && graph.skipped_lanes.iter().any(|lane| {
+                !self
+                    .project()
+                    .tracks()
+                    .iter()
+                    .any(|track| track.automation().contains(lane))
+            })
+        {
+            return Err(GraphCompileError::UnsupportedProfile {
+                feature: "Music parameter capability",
+                reason: "exact native ID, realtime writable capability and actual value domain are required",
+            }.into());
         }
         let Some(graph) = graph.filter(|_| self.compiler.external_clap.is_some()) else {
             return Ok(());
@@ -4851,11 +4879,16 @@ impl EngineService {
         after: &Project,
         restores: &mut ClapRestores,
     ) -> ClapLaneRebuilds {
-        let mut rebuild = plan_native_releases(before, after, |id| {
-            self.runtime
-                .native_plugin_editor(id)
-                .map(|editor| editor.chain)
-        });
+        let mut rebuild = plan_native_releases(
+            before,
+            |lane| self.runtime.lane_skipped(lane),
+            after,
+            |id| {
+                self.runtime
+                    .native_plugin_editor(id)
+                    .map(|editor| editor.chain)
+            },
+        );
         if self.compiler.external_clap.is_none() {
             return rebuild;
         }
@@ -4874,7 +4907,9 @@ impl EngineService {
                         plugin_id,
                         param_id,
                         ..
-                    } if plugin_id.backend == PluginBackendKind::Clap => {
+                    } if plugin_id.backend == PluginBackendKind::Clap
+                        && !self.runtime.lane_skipped(lane) =>
+                    {
                         Some((*instance_id, param_id.clone()))
                     }
                     _ => None,
@@ -5149,6 +5184,9 @@ impl EngineService {
                 _ => return,
             };
             for ((id, k), lane, name) in native_lanes(p) {
+                if self.runtime.lane_skipped(lane) {
+                    continue;
+                }
                 if target.split_once(':').is_some_and(|(i, n)| {
                     n == name && uuid::Uuid::parse_str(i).ok() == Some(id.as_uuid())
                 }) && let Some(value) =

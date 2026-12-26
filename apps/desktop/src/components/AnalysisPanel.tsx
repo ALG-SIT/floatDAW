@@ -182,7 +182,10 @@ function AnalysisResults({ result, measuredTime, change, sections, onReanalyze, 
   </p>;
   const fidelity = <>
     {result.truncated && <div className="analysis-banner warn">{t("analysis.truncated")}</div>}
-    {result.fidelity.status !== "full" && <div className="analysis-banner warn">{t("analysis.degraded")}</div>}
+    {result.fidelity.status !== "full" && <div className="analysis-banner warn">{
+      result.fidelity.status === "degraded" && result.fidelity.warnings.some(w => w.code === "plugin_automation_skipped")
+        ? t("plugin.automationSkipped") : t("analysis.degraded")
+    }</div>}
   </>;
 
   const integrated = loudness?.integrated_lufs;

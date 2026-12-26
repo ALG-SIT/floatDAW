@@ -233,6 +233,7 @@ export const ko: Record<MessageKey, string> = {
   "export.start": "내보내기 시작",
   "export.exporting": "내보내는 중...",
   "export.completed": "내보내기 완료!",
+  "plugin.automationSkipped": "현재 플러그인에서 적용할 수 없는 오토메이션 레인을 건너뛰었습니다.",
   "export.completedDegraded": "경고와 함께 내보내기가 완료되었습니다: {warnings}",
   "export.error": "오류: {message}",
   "export.pluginsUnavailable": "시작할 수 없는 플러그인이 {count}개 있어 내보내기를 중단했습니다(재생과 다른 소리가 되기 때문). {plugins}. 설정에서 플러그인을 다시 스캔하거나 해당 플러그인을 교체하거나 끈 뒤 다시 내보내세요.",

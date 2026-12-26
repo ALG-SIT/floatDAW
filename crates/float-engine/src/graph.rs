@@ -2961,15 +2961,8 @@ impl GraphCompiler {
                                             _ => return None,
                                         };
                                         raw.parse::<u32>().ok()?;
-                                        Some(
-                                            if plugin_id.backend
-                                                == float_core::PluginBackendKind::Vst3
-                                            {
-                                                (0.0, 1.0)
-                                            } else {
-                                                (-f64::MAX, f64::MAX)
-                                            },
-                                        )
+                                        // Check both native domains against the child catalog below.
+                                        Some((-f64::MAX, f64::MAX))
                                     });
                                 effect.is_some()
                                     && (if self.profile == CompileProfile::SemanticMusicMaking {
@@ -3135,6 +3128,7 @@ impl GraphCompiler {
         let solo_plan = SoloPlan::new(project);
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
+        let mut skipped_lanes = Vec::new();
         // Pin one resolver decision across preload, adoption and compilation.
         let mut clap_binaries = HashMap::new();
         if let Some(catalog) = &self.external_clap {
@@ -3956,9 +3950,10 @@ impl GraphCompiler {
                                 })
                             });
                         if !valid {
-                            return Err(GraphCompileError::UnsupportedProfile {
-                                feature: "Music parameter capability",
-                                reason: "exact native ID, realtime writable capability and actual value domain are required",
+                            skipped_lanes.push(lane.clone());
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_automation_skipped",
+                                instance_id: *instance_id,
                             });
                         }
                     }
@@ -3971,6 +3966,9 @@ impl GraphCompiler {
                 .iter()
                 .filter(|lane| lane.state() == &AutomationLaneState::Active)
             {
+                if skipped_lanes.contains(lane) {
+                    continue;
+                }
                 let points = lane_points(project, lane);
                 if points.is_empty() {
                     continue;
@@ -4652,6 +4650,7 @@ impl GraphCompiler {
             track_send_output_scratch,
             latency_plan: LatencyPlan::new(track_count),
             warnings,
+            skipped_lanes,
             drop_audit: Arc::new(AtomicBool::new(false)),
             external_rt_event_receiver_used: AtomicBool::new(false),
             tempo_map: project.meta().tempo_map().clone(),
@@ -5562,6 +5561,7 @@ pub struct CompiledGraph {
     /// Active PDC plan and its preallocated calculation workspace.
     latency_plan: LatencyPlan,
     warnings: Vec<GraphCompileWarning>,
+    pub(crate) skipped_lanes: Vec<float_core::AutomationLane>,
     drop_audit: Arc<AtomicBool>,
     /// True once a render used the external RT event receiver whose upstream drops are opaque.
     external_rt_event_receiver_used: AtomicBool,
@@ -6436,7 +6436,7 @@ impl CompiledGraph {
                         PooledForeignProcessor {
                             clap_lanes: if chain.is_clap_child() {
                                 live_project.tracks().iter().flat_map(|t| t.automation()).filter(|lane| {
-                                    matches!(lane.target(), AutomationTarget::Plugin {instance_id, ..} if *instance_id == processor.instance_id)
+                                    !self.skipped_lanes.contains(lane) && matches!(lane.target(), AutomationTarget::Plugin {instance_id, ..} if *instance_id == processor.instance_id)
                                 }).cloned().collect()
                             } else {Vec::new()},
                             clap_binary: self.clap_binaries.get(&processor.instance_id).cloned(),
@@ -6999,6 +6999,15 @@ impl CompiledGraph {
                                 if chain.is_clap_child() && chain.clap_delivery_failed() =>
                             {
                                 Some("plugin_parameter_delivery_failed".to_owned())
+                            }
+                            // Last: a skipped lane must not hide a delivery failure.
+                            PluginHealth::Available
+                                if self.skipped_lanes.iter().any(|lane| {
+                                    matches!(lane.target(), AutomationTarget::Plugin { instance_id, .. }
+                                        if *instance_id == processor.instance_id)
+                                }) =>
+                            {
+                                Some("plugin_automation_skipped".to_owned())
                             }
                             PluginHealth::Available => None,
                             PluginHealth::BypassedUnhealthy => {

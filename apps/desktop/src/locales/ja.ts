@@ -304,6 +304,7 @@ export const ja: Record<MessageKey, string> = {
   "export.start": "書き出し開始",
   "export.exporting": "書き出し中...",
   "export.completed": "書き出し完了!",
+  "plugin.automationSkipped": "現在のプラグインで適用できないオートメーションレーンをスキップしました。",
   "export.completedDegraded": "警告付きで書き出しが完了しました: {warnings}",
   "export.error": "エラー: {message}",
   "export.pluginsUnavailable": "起動できないプラグインが{count}個あるため、書き出しを止めました（再生と違う音になるため）。{plugins}。設定画面でプラグインを再スキャンするか、プラグインを差し替えるかオフにしてから、もう一度書き出してください。",

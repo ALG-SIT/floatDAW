@@ -1,4 +1,93 @@
 use super::*;
+
+#[test]
+fn skipped_lane_preserves_audio_and_history() {
+    let rig = Rig::new();
+    let policy = CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16);
+    let control = rig
+        .service(automated("7", 6.), 128)
+        .render_current(0, 4097)
+        .unwrap()
+        .samples;
+    assert!(peak(&control) > 0.1);
+    assert_ne!(
+        control,
+        rig.service(existing("test.gain"), 128)
+            .render_current(0, 4097)
+            .unwrap()
+            .samples
+    );
+    for key in ["4294967294", "8"] {
+        let (project, media) = automated("7", 6.);
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(Batch::new("old", vec![point(key, 1.)]), context(1))
+            .unwrap();
+        let mut s = rig.service((bus.project().clone(), media), 128);
+        let mut rt = start(&mut s);
+        let verify = |s: &EngineService, count| {
+            let reported = s
+                .snapshot()
+                .plugin_health()
+                .iter()
+                .any(|h| h.reason.as_deref() == Some("plugin_automation_skipped"));
+            assert_eq!(reported, count > 0);
+            let rendered = s.render_current(0, 4097).unwrap();
+            assert_eq!(rendered.samples, control);
+            assert_eq!(
+                rendered
+                    .warnings
+                    .iter()
+                    .filter(|w| w.code == "plugin_automation_skipped")
+                    .count(),
+                count
+            );
+            assert_eq!(
+                s.project().tracks()[2]
+                    .automation()
+                    .iter()
+                    .filter(|l| !l.points().is_empty())
+                    .count(),
+                1 + count
+            );
+        };
+        verify(&s, 1);
+        apply(&mut s, vec![set("7", 2.)]);
+        blocks(&mut rt, 12);
+        verify(&s, 1);
+        assert!(
+            s.apply_batch(Batch::new("change", vec![point(key, 2.)]), context(1))
+                .is_err()
+        );
+        apply(
+            &mut s,
+            vec![Command::ClearAutomation(float_core::ClearAutomation {
+                target: format!("{}:{key}", uid(FIXTURE_INSTANCE)),
+                range: None,
+            })],
+        );
+        blocks(&mut rt, 12);
+        verify(&s, 0);
+        s.undo(&policy, false).unwrap();
+        blocks(&mut rt, 12);
+        verify(&s, 1);
+        s.redo(&policy, false).unwrap();
+        verify(&s, 0);
+    }
+}
+#[test]
+fn skipped_lane_cannot_be_added() {
+    let rig = Rig::new();
+    let mut s = rig.service(existing("test.gain"), 128);
+    for (key, value) in [("4294967294", 1.), ("8", 1.), ("7", 999.)] {
+        let revision = s.revision();
+        assert!(
+            s.apply_batch(Batch::new("invalid", vec![point(key, value)]), context(1))
+                .is_err()
+        );
+        assert_eq!(s.revision(), revision);
+    }
+}
+
 fn touch_binary(rig: &Rig) {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(windows)]

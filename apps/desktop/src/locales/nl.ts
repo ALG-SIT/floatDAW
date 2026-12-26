@@ -233,6 +233,7 @@ export const nl: Record<MessageKey, string> = {
   "export.start": "Export starten",
   "export.exporting": "Exporteren…",
   "export.completed": "Export voltooid!",
+  "plugin.automationSkipped": "Een automatiseringsbaan is overgeslagen omdat de huidige plug-in deze niet kon toepassen.",
   "export.completedDegraded": "Export voltooid met waarschuwingen: {warnings}",
   "export.error": "Fout: {message}",
   "export.pluginsUnavailable": "Export gestopt: {count} plug-in(s) konden niet starten, dus het bestand zou anders klinken dan het afspelen. {plugins}. Scan de plug-ins opnieuw in Instellingen, of vervang of schakel deze plug-ins uit, en exporteer opnieuw.",

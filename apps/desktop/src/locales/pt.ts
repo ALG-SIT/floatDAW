@@ -223,6 +223,7 @@ export const pt: Record<MessageKey, string> = {
   "export.start": "Iniciar exportação",
   "export.exporting": "Exportando…",
   "export.completed": "Exportação concluída!",
+  "plugin.automationSkipped": "Uma faixa de automação foi ignorada porque o plug-in atual não conseguiu aplicá-la.",
   "export.completedDegraded": "Exportação concluída com avisos: {warnings}",
   "export.error": "Erro: {message}",
   "export.pluginsUnavailable": "Exportação interrompida: {count} plug-in(s) não puderam iniciar, então o arquivo não soaria como a reprodução. {plugins}. Verifique novamente os plug-ins em Ajustes, ou substitua ou desative esses plug-ins, e exporte de novo.",

@@ -226,6 +226,7 @@ export const zhHans: Record<MessageKey, string> = {
   "export.start": "开始导出",
   "export.exporting": "正在导出…",
   "export.completed": "导出完成！",
+  "plugin.automationSkipped": "已跳过当前插件无法应用的自动化通道。",
   "export.completedDegraded": "导出完成，有警告：{warnings}",
   "export.error": "错误：{message}",
   "export.pluginsUnavailable": "已停止导出：有 {count} 个插件无法启动，导出的文件会与播放的声音不同。{plugins}。请在设置中重新扫描插件，或替换、关闭这些插件后再导出。",

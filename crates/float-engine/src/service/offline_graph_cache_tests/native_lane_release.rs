@@ -401,8 +401,9 @@ fn native_lane_transition_is_not_a_general_key_change() {
     let before = s.project().clone();
     let chain = s.runtime.native_plugin_editor(id).unwrap().chain;
     apply(&mut s, vec![set(id, "gain", 0.5)]);
-    let plan =
-        |a: &Project, b: &Project| plan_native_releases(a, b, |_| Some(chain.clone())).native;
+    let plan = |a: &Project, b: &Project| {
+        plan_native_releases(a, |_| false, b, |_| Some(chain.clone())).native
+    };
     assert!(plan(&before, s.project()).is_empty());
     assert!(plan(s.project(), &before).is_empty());
     apply(&mut s, vec![lane_command(id, "gain", Some(0.25))]);

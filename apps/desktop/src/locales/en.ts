@@ -294,6 +294,7 @@ export const en = {
   "export.start": "Start Export",
   "export.exporting": "Exporting...",
   "export.completed": "Export Completed!",
+  "plugin.automationSkipped": "An automation lane was skipped because the current plug-in could not apply it.",
   "export.completedDegraded": "Export completed with warnings: {warnings}",
   "export.error": "Error: {message}",
   "export.pluginsUnavailable": "Export stopped: {count} plug-in(s) could not start, so the file would not sound like playback. {plugins}. Rescan plug-ins in Settings, or replace or turn off these plug-ins, then export again.",

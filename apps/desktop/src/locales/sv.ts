@@ -230,6 +230,7 @@ export const sv: Record<MessageKey, string> = {
   "export.start": "Starta export",
   "export.exporting": "Exporterar …",
   "export.completed": "Exporten är klar!",
+  "plugin.automationSkipped": "Ett automationsspår hoppades över eftersom det aktuella insticksprogrammet inte kunde använda det.",
   "export.completedDegraded": "Exporten är klar med varningar: {warnings}",
   "export.error": "Fel: {message}",
   "export.pluginsUnavailable": "Exporten stoppades: {count} plugin(s) kunde inte starta, så filen skulle inte låta som uppspelningen. {plugins}. Skanna om plugins i Inställningar, eller byt ut eller stäng av dem, och exportera igen.",

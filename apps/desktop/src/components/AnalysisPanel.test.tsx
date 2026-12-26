@@ -302,6 +302,16 @@ describe("AnalysisPanel", () => {
     expect(container.textContent).toContain("plug-ins were unavailable");
   });
 
+  it("explains skipped automation without displaying its code", async () => {
+    mockAnalyze(() => Promise.resolve(makeResult({ fidelity: {
+      status: "degraded", warnings: [{ code: "plugin_automation_skipped", instance_id: null }],
+    } })));
+    await render();
+    await click(button("Analyze"));
+    expect(container.textContent).toContain("An automation lane was skipped");
+    expect(container.textContent).not.toContain("plugin_automation_skipped");
+  });
+
   it("keeps the result across unmount and remount", async () => {
     mockAnalyze(() => Promise.resolve(makeResult()));
     await render();

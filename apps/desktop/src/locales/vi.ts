@@ -226,6 +226,7 @@ export const vi: Record<MessageKey, string> = {
   "export.start": "Bắt đầu xuất",
   "export.exporting": "Đang xuất…",
   "export.completed": "Đã xuất xong!",
+  "plugin.automationSkipped": "Đã bỏ qua một làn tự động hóa vì trình cắm hiện tại không thể áp dụng làn này.",
   "export.completedDegraded": "Đã xuất xong với cảnh báo: {warnings}",
   "export.error": "Lỗi: {message}",
   "export.pluginsUnavailable": "Đã dừng xuất: {count} plug-in không khởi động được nên tệp sẽ không giống khi phát. {plugins}. Hãy quét lại plug-in trong Cài đặt, hoặc thay thế hay tắt các plug-in này, rồi xuất lại.",
