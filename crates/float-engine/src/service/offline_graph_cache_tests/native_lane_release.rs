@@ -171,7 +171,7 @@ fn native_lane_release_partial_export_with_override() {
             &compiler,
             bus.project(),
             &media,
-            1,
+            (1, 0..i64::MAX),
             OfflineGraphRenderContext {
                 export: true,
                 cancelled: &cancelled,

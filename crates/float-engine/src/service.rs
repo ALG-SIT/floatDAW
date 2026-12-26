@@ -1778,7 +1778,7 @@ fn render_export_graph(
         compiler,
         project,
         media,
-        generation,
+        (generation, request.preroll_start..request.end),
         OfflineGraphRenderContext {
             export: true,
             cancelled,
@@ -3075,7 +3075,7 @@ fn with_offline_graph<T>(
         compiler,
         project,
         media,
-        generation,
+        (generation, 0..i64::MAX),
         OfflineGraphRenderContext {
             export: false,
             cancelled: &AtomicBool::new(false),
@@ -3191,7 +3191,7 @@ fn with_offline_graph_cancellable<T>(
     compiler: &GraphCompiler,
     project: &Project,
     media: &PlaybackMedia,
-    generation: u64,
+    (generation, range): (u64, std::ops::Range<i64>),
     context: OfflineGraphRenderContext<'_>,
     render: impl FnOnce(&mut CompiledGraph) -> Result<T, EngineServiceError>,
 ) -> Result<T, EngineServiceError> {
@@ -3383,6 +3383,11 @@ fn with_offline_graph_cancellable<T>(
                 .ok_or(EngineServiceError::OfflineRenderTargetMissing(track_id))
         })
         .transpose()?;
+    if let Some(pool) = entry.graph.program_pool(project, target_index, range) {
+        entry.graph = compiler
+            .compile_reusing(project, media, generation, &pool)
+            .map_err(compile_error)?;
+    }
     let mut release_remaining = Duration::from_secs(5);
     let instances = reset_and_prepare_offline_processors(
         &entry.graph,
@@ -3638,7 +3643,7 @@ fn render_project_snapshot_with_preroll(
         compiler,
         project,
         media,
-        generation,
+        (generation, plan.process_start..i64::MAX),
         context,
         |graph| {
             let master_sum_target = master_sum_target
@@ -11176,7 +11181,7 @@ mod offline_graph_cache_tests {
             &export_compiler,
             &project,
             &media,
-            1,
+            (1, 0..i64::MAX),
             OfflineGraphRenderContext {
                 export: true,
                 cancelled: &cancelled,
@@ -11219,6 +11224,151 @@ mod offline_graph_cache_tests {
             matches!(result, Err(EngineServiceError::ExportCancelled)),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn offline_program_replaces_only_children_without_an_initial_overwrite() {
+        use float_core::{BeatTick, MidiEvent, MidiEventKind};
+        let early = float_core::TICKS_PER_QUARTER / 512;
+        let pc = |tick| {
+            MidiEvent::new(
+                BeatTick::new(tick).unwrap(),
+                MidiEventKind::ProgramChange { program: 16 },
+            )
+        };
+        let bank = |controller| {
+            MidiEvent::new(
+                BeatTick::new(early).unwrap(),
+                MidiEventKind::ControlChange {
+                    controller,
+                    value: 5,
+                },
+            )
+        };
+        let mut other = pc(0);
+        other.channel = 15;
+        // One graph with independent children: a short pass reaches the early event but not the late one.
+        let cases = [
+            (vec![], false),
+            (vec![pc(early)], true),
+            (vec![pc(float_core::TICKS_PER_QUARTER / 2)], false),
+            (vec![pc(0), pc(early)], false),
+            (vec![other, pc(early)], true),
+            (vec![bank(0), bank(32), pc(early)], true),
+            (vec![bank(0)], false),
+            (vec![bank(32)], false),
+        ];
+        let compiler = GraphCompiler::new().with_max_block_frames(128);
+        let mut pool = crate::graph::BuiltinProcessorPool::default();
+        let mut originals = Vec::new();
+        let mut edits = Vec::new();
+        let mut tracks = Vec::new();
+        for (events, _) in &cases {
+            let (single, _, id) = delayed_foreign_graph();
+            let track = single.tracks()[0].clone();
+            if !events.is_empty() {
+                edits.push(Command::AddMidiEvents(float_core::AddMidiEvents {
+                    clip: track.clips()[0].id,
+                    events: events.clone(),
+                }));
+            }
+            // Give each deterministic gain tenant a MIDI input before replacement.
+            let (_, _, chain) = local_offline_processor(compiler.clone(), true, true);
+            pool.insert_sandbox_for_test(
+                &track.chain()[0],
+                single.meta().sample_rate(),
+                chain.clone(),
+            );
+            originals.push((id, chain));
+            tracks.push(track);
+        }
+        let master = TrackId::from_uuid(uuid::Uuid::new_v4());
+        tracks.push(float_core::Track::new(
+            master,
+            float_core::TrackKind::Master,
+            "Master",
+        ));
+        let clean = Project::new(
+            empty_project().meta().clone(),
+            tracks,
+            float_core::MixerState::new(Some(master)),
+            vec![],
+        )
+        .unwrap();
+        let mut bus = CommandBus::new(clean.clone());
+        bus.apply_batch(
+            Batch::new("events", edits),
+            service_user_context(
+                0,
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+            ),
+        )
+        .unwrap();
+        let project = bus.project();
+        let media = PlaybackMedia::new();
+        let graph = compiler
+            .clone()
+            .with_offline_rendering()
+            .compile_reusing(project, &media, 1, &pool)
+            .unwrap();
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: vec![],
+            max_block_frames: 128,
+            graph,
+            prepared: vec![],
+        }));
+        let render = |p: &Project, abort: bool, end: i64| {
+            with_offline_graph_cancellable(
+                &cache,
+                &compiler,
+                p,
+                &media,
+                (1, 0..end),
+                OfflineGraphRenderContext {
+                    export: true,
+                    cancelled: &AtomicBool::new(false),
+                    master_sum_target: None,
+                },
+                |graph| {
+                    graph.set_offline_source_end(end);
+                    graph
+                        .render_offline_block_checked(0, &mut [0.; 256])
+                        .unwrap();
+                    if abort {
+                        return Err(EngineServiceError::ExportCancelled);
+                    }
+                    Ok(originals
+                        .iter()
+                        .map(|(id, _)| graph.native_plugin_editor(*id).unwrap().chain)
+                        .collect::<Vec<_>>())
+                },
+            )
+        };
+        assert!(matches!(
+            render(project, true, 128),
+            Err(EngineServiceError::ExportCancelled)
+        ));
+        let second = render(project, false, 128).unwrap();
+        let mut replacements = 0;
+        for (((_, old), next), (events, expected)) in originals.iter().zip(&second).zip(&cases) {
+            let replaced = !Arc::ptr_eq(old, next);
+            replacements += usize::from(replaced);
+            assert_eq!(replaced, *expected, "{events:?}");
+        }
+        assert_eq!(replacements, 3);
+        // Shortening the export removes both bank resets from the chase.
+        let third = render(project, false, 1).unwrap();
+        let changed: Vec<_> = second
+            .iter()
+            .zip(&third)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (!Arc::ptr_eq(a, b)).then_some(i))
+            .collect();
+        assert_eq!(changed, [6, 7]);
+        // Deleting the clip events removes the initial PC as well.
+        let fourth = render(&clean, false, 128).unwrap();
+        assert!(!Arc::ptr_eq(&third[3], &fourth[3]));
     }
 
     #[test]
