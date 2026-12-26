@@ -332,10 +332,12 @@ fn control(
             .and_then(|id| instance.value(id))
             .map(|v| format!("ok {v}"))
             .ok_or("unknown parameter"),
-        "save" => instance
-            .save()
-            .and_then(|bytes| std::fs::write(arg, bytes).map_err(|_| "state write failed"))
-            .map(|_| "ok".into()),
+        "save" => match instance.save_optional()? {
+            None => Ok("no_clap_state".into()),
+            Some(bytes) => std::fs::write(arg, bytes)
+                .map(|_| "ok".into())
+                .map_err(|_| "state write failed"),
+        },
         "load" => std::fs::read(arg)
             .map_err(|_| "state read failed")
             .and_then(|data| instance.load(&data))

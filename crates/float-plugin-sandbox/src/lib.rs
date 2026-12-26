@@ -724,6 +724,9 @@ mod child_shutdown_health_tests {
 /// Sandbox lifecycle, shared-memory, and IPC failures.
 #[derive(Debug, Error)]
 pub enum SandboxError {
+    /// The CLAP child explicitly reported that clap.state is absent.
+    #[error("CLAP state unavailable")]
+    NoClapState,
     /// Child process I/O failed.
     #[error("sandbox process I/O failed: {0}")]
     Io(#[from] std::io::Error),
@@ -2270,6 +2273,7 @@ fn sandbox_error_diagnostic_category(
         SandboxError::Unhealthy => "unavailable",
         SandboxError::OfflineCancelled => "cancelled",
         SandboxError::WorkerPanicked => "worker_panicked",
+        SandboxError::NoClapState => "no_clap_state",
         SandboxError::RetiredParameterControls { .. } => "capture_incomplete",
         SandboxError::SharedMemory(_) | SandboxError::UnknownParameter(_) => "sandbox_error",
     }
@@ -4734,6 +4738,9 @@ impl SandboxGainChain {
                     ),
                     Err(error),
                 ),
+                Ok(response) if self.is_clap_child() && response == "no_clap_state" => {
+                    ("no_clap_state", Err(SandboxError::NoClapState))
+                }
                 Ok(response) if plugin_state_response_category(&response) != "ok" => (
                     "plugin_error",
                     Err(SandboxError::SharedMemory(format!(
@@ -21312,6 +21319,14 @@ mod sandbox_diagnostic_tests {
             "timeout"
         );
         assert_eq!(plugin_state_response_category("ok"), "ok");
+        for unknown in [
+            "future_reply",
+            "no_clap_state extra",
+            "ok extra",
+            "no_clap_state",
+        ] {
+            assert_eq!(plugin_state_response_category(unknown), "plugin_error");
+        }
         assert_eq!(
             plugin_state_response_category("error vendor path / private state"),
             "plugin_error"

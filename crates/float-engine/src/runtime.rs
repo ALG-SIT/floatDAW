@@ -1450,6 +1450,7 @@ impl PlaybackRuntime {
                 .filter(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
                 .map(|effect| effect.id())
                 .collect(),
+            no_clap_state: Vec::new(),
             sandbox_boundaries: Vec::new(),
         }
     }
@@ -1617,6 +1618,7 @@ impl PlaybackRuntime {
                     .filter(|effect| effect.plugin_id().backend == PluginBackendKind::Clap)
                     .map(|effect| effect.id())
                     .collect(),
+                no_clap_state: Vec::new(),
                 sandbox_boundaries: Vec::new(),
             };
         }

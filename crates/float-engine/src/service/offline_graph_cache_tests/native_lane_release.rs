@@ -713,6 +713,7 @@ fn capture_knob(s: &mut EngineService, id: InstanceId, path: &Path) {
     let captured = crate::graph::ExternalPluginStateCapture {
         states: vec![(id, 0.8f64.to_le_bytes().to_vec())],
         failed_instances: vec![],
+        no_clap_state: Vec::new(),
         sandbox_boundaries: vec![crate::graph::CapturedSandboxBoundary {
             instance: id,
             chain,
