@@ -6120,6 +6120,18 @@ impl SandboxGainChain {
         true
     }
 
+    /// Under callback exclusion, can a stateless CLAP child be rebuilt without
+    /// losing a queued or failed host edit? Capture checks the DSP receipt separately.
+    pub fn clap_edits_delivered(&self) -> bool {
+        self.is_clap_child()
+            && self.poll_health() == PluginHealth::Available
+            && !self.clap_delivery_failed()
+            && self
+                .clap_pending
+                .iter()
+                .all(|(key, _)| key.load(Ordering::Acquire) == u64::MAX)
+    }
+
     /// Report post-commit delivery failure separately from draft rejection.
     pub fn clap_delivery_failed(&self) -> bool {
         self.clap_delivery_failed.load(Ordering::Acquire)
