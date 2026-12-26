@@ -39,6 +39,8 @@ pub fn for_each_midi_pitch_bend_rpn(
 /// Dispatches controller resets and the latest unmuted values before `start`.
 ///
 /// Controller numbers retain their first-appearance order from `events`.
+/// Reset even controllers found only in muted clips: a previous pass may
+/// have played them before mute. These are song defaults, not CC121 (ADR-0136).
 /// Channel zero is always initialized. This function performs no allocation,
 /// locking, I/O, or waiting and can therefore run on the real-time callback.
 pub fn for_each_midi_controller_chase<P: Copy + PartialOrd>(
@@ -97,7 +99,12 @@ pub fn for_each_midi_controller_chase<P: Copy + PartialOrd>(
                 channel,
                 MidiEventKind::ControlChange {
                     controller,
-                    value: 0,
+                    value: match controller {
+                        7 => 100,     // Channel volume
+                        8 | 10 => 64, // Balance and pan
+                        11 => 127,    // Expression
+                        _ => 0,
+                    },
                 },
             );
             let latest = events
@@ -188,7 +195,7 @@ mod tests {
             MidiChaseEvent {
                 position: 9,
                 channel: 5,
-                kind: cc(7, 100),
+                kind: cc(7, 23),
                 muted: false,
             },
         ];
@@ -212,9 +219,33 @@ mod tests {
             (5, MidiEventKind::ChannelPressure { value: 0 }),
             (5, cc(64, 0)),
             (5, cc(64, 127)),
-            (5, cc(7, 0)),
+            (5, cc(7, 100)),
         ]);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn muted_clip_resets_previous_pass_without_chasing_its_value() {
+        let event = MidiChaseEvent {
+            position: 2,
+            channel: 0,
+            kind: cc(7, 23),
+            muted: false,
+        };
+        let mut volume = None;
+        for (muted, expected) in [(false, 23), (true, 100)] {
+            let events = [MidiChaseEvent { muted, ..event }];
+            for_each_midi_controller_chase(events.into_iter(), 3, |_, kind| {
+                if let MidiEventKind::ControlChange {
+                    controller: 7,
+                    value,
+                } = kind
+                {
+                    volume = Some(value);
+                }
+            });
+            assert_eq!(volume, Some(expected));
+        }
     }
 
     #[test]

@@ -61,7 +61,10 @@ fn chase_project(events: Vec<MidiEvent>, note_channel: u8, pitch_bend_range: u8)
     .unwrap()
 }
 
-fn assert_export_chase_matches_playback(project: &Project, range_kind: MidiExportRangeKind) {
+fn assert_export_chase_matches_playback(
+    project: &Project,
+    range_kind: MidiExportRangeKind,
+) -> Vec<(u64, u8, MidiEventKind)> {
     let graph = GraphCompiler::default()
         .compile(project, &PlaybackMedia::new(), 1)
         .unwrap();
@@ -108,6 +111,7 @@ fn assert_export_chase_matches_playback(project: &Project, range_kind: MidiExpor
         .map(|event| (event.tick, event.channel, event.kind))
         .collect();
     assert_eq!(actual, expected, "{range_kind:?}");
+    actual
 }
 
 #[test]
@@ -185,17 +189,34 @@ fn loop_export_matches_playback_channel_zero_when_track_does_not_use_it() {
 }
 
 #[test]
-fn full_export_matches_playback_chase_at_song_start() {
-    let project = chase_project(
-        vec![MidiEvent::new(
-            beat(5),
-            MidiEventKind::ControlChange {
-                controller: 7,
-                value: 100,
-            },
-        )],
-        0,
-        2,
-    );
-    assert_export_chase_matches_playback(&project, MidiExportRangeKind::All);
+fn future_cc_initial_values_match_playback_and_smf() {
+    let defaults = [(7, 100), (8, 64), (10, 64), (11, 127), (1, 0), (64, 0)];
+    let events = defaults
+        .iter()
+        .map(|&(controller, _)| {
+            MidiEvent::new(
+                beat(5),
+                MidiEventKind::ControlChange {
+                    controller,
+                    value: 23,
+                },
+            )
+        })
+        .collect();
+    let project = chase_project(events, 0, 2);
+    for range in [MidiExportRangeKind::All, MidiExportRangeKind::Loop] {
+        let initial = assert_export_chase_matches_playback(&project, range);
+        let values: Vec<_> = initial
+            .iter()
+            .filter_map(|&(_, _, kind)| match kind {
+                MidiEventKind::ControlChange { controller, value }
+                    if defaults.iter().any(|&(cc, _)| cc == controller) =>
+                {
+                    Some((controller, value))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, defaults);
+    }
 }
