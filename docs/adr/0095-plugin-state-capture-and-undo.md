@@ -58,6 +58,10 @@ Cancel、recoverable failure、Save/seal failureではService acknowledgement後
 
 これらはnon-RT admission boundaryであり、CommandBusを迂回せず、project schemaを変えず、audio callbackにmutex/waitを追加しない。
 
+### VST3の状態復元と変更通知
+
+ホストが `setComponentState` でコントローラーを処理側に同期している間、同じスレッドの同じハンドラーに届く `kParamValuesChanged` は、外部編集として保存処理に渡さない。曲の明示値を消すと、処理側に値が残っていても汎用画面には既定値が出るためである。再起動フラグと入力の区切りは維持し、`kReloadComponent` を伴う通知や同期の外で届く変更は従来どおり扱う。
+
 ### VST3 animated callback
 
 Massive X Bassy Circuitでは、SDK Beginがあってもuser gestureとは限らないことが分かった。AnimatorはMorpher X/Y gestureを開き、EndなしでPerformを継続する。従来supervisorは2 gestureをactiveのまま保持して全Saveをincompleteにし、commit済みoverrideがない値をrollbackしようとしてCloseを失敗させた。bare-valueだけを回復する規則では扱えない。
