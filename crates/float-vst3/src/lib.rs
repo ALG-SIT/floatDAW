@@ -3931,6 +3931,53 @@ mod tests {
     }
 
     #[test]
+    fn instrument_retriggers_on_same_frame_release_at_each_wrap() {
+        let Some(bundle) = sdk_bundle_or_skip(
+            "NoteExpressionSynth",
+            discover_note_expression_synth_bundle(),
+        ) else {
+            return;
+        };
+        let instrument = scan_bundle(&bundle)
+            .unwrap()
+            .into_iter()
+            .find(|class| class.capability() == Vst3Capability::Instrument)
+            .unwrap();
+        let mut processor = Vst3Processor::load_class(
+            &bundle,
+            Some(&instrument.class_id),
+            48_000.0,
+            128,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        let silence = [0.; 128];
+        let mut render = |release, attack, blocks| {
+            if release {
+                assert!(processor.add_note_event(0, 60, 0, false).unwrap());
+            }
+            if attack {
+                assert!(processor.add_note_event(0, 60, 110, true).unwrap());
+            }
+            let mut left = [0.; 128];
+            let mut right = [0.; 128];
+            for _ in 0..blocks {
+                processor
+                    .process(&silence, &silence, &mut left, &mut right)
+                    .unwrap();
+            }
+            left.iter()
+                .chain(&right)
+                .fold(0.0_f32, |p, x| p.max(x.abs()))
+        };
+        assert!(render(false, true, 24) > 0.001);
+        for lap in 1..=4 {
+            assert!(render(true, true, 24) > 0.001, "silent lap {lap}");
+        }
+        assert_eq!(render(true, false, 512), 0.0, "stuck voice");
+    }
+
+    #[test]
     fn instrument_class_loads_without_an_audio_input_and_renders_notes() {
         let Some(bundle) = sdk_bundle_or_skip(
             "NoteExpressionSynth",
