@@ -8584,6 +8584,7 @@ struct InputEventCollector {
     sustained: u16,
     owed_note_offs: [u128; 16],
     owed_sustain_offs: u16,
+    instrument_reset: bool,
     dropped: u64,
 }
 
@@ -8657,6 +8658,7 @@ impl InputEventCollector {
             sustained: 0,
             owed_note_offs: [0; 16],
             owed_sustain_offs: 0,
+            instrument_reset: false,
             dropped: 0,
         }
     }
@@ -8692,8 +8694,6 @@ impl InputEventCollector {
         self.param_len = 0;
         self.dropped = 0;
         let mut stats = InputCollectStats::default();
-        // Releases owed from a full block go first, before anything newer.
-        self.flush_owed(0);
 
         let current = transport.read_input_events_allow_retired(
             latest,
@@ -8704,6 +8704,26 @@ impl InputEventCollector {
         );
         let (current_note_count, current_param_count, current_release_all) =
             current.unwrap_or((0, 0, false));
+        if std::mem::take(&mut self.instrument_reset) {
+            self.owe_all_releases();
+            // The parent prefixes the chase with releases. Only those at frame
+            // zero before any new input can replace a reset release.
+            for event in &self.current_notes[..current_note_count] {
+                if event.sample_offset != 0 {
+                    break;
+                }
+                match midi_voice_effect(event.data) {
+                    MidiVoiceEffect::NoteOff { channel, key } => {
+                        self.owed_note_offs[channel] &= !(1_u128 << key);
+                    }
+                    MidiVoiceEffect::SustainOff { channel } => {
+                        self.owed_sustain_offs &= !(1 << channel);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.flush_owed(0);
 
         let first = last.saturating_add(1);
         let recover_from = first.max(latest.saturating_sub(INPUT_CATCH_UP_WINDOW).max(1));
@@ -22001,6 +22021,61 @@ mod input_event_recovery_tests {
                 note_event(0x90, 74, 100, 0),
             ]
         );
+    }
+
+    #[test]
+    fn epoch_releases_only_fill_gaps_before_the_parent_chase() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        for channel in 0..2 {
+            assert!(chain.push_note_event(note(true, channel, 60, 0)));
+            assert!(chain.push_midi_event(cc(channel, 64, 127, 0)));
+        }
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        collector.instrument_reset = true;
+        assert!(chain.push_midi_event(cc(0, 64, 0, 0)));
+        assert!(chain.push_note_event(note(false, 0, 60, 0)));
+        assert!(chain.push_note_event(note(true, 1, 60, 0)));
+        assert!(chain.push_note_event(note(false, 1, 60, 8)));
+        publish(&chain);
+        collector.collect(&chain.transport, 1, 2);
+        assert_eq!(
+            collector.midi_events(),
+            &[
+                note_event(0xb1, 64, 0, 0),
+                note_event(0x81, 60, 0, 0),
+                note_event(0xb0, 64, 0, 0),
+                note_event(0x80, 60, 0, 0),
+                note_event(0x91, 60, 100, 0),
+                note_event(0x81, 60, 0, 8),
+            ]
+        );
+    }
+
+    #[test]
+    fn epoch_keeps_all_128_releases_and_attacks_at_capacity() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        for key in 0..128 {
+            assert!(chain.push_note_event(note(true, 0, key, 0)));
+        }
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        collector.instrument_reset = true;
+        for on in [false, true] {
+            for key in 0..128 {
+                assert!(chain.push_note_event(note(on, 0, key, 0)));
+            }
+        }
+        publish(&chain);
+        assert_eq!(collector.collect(&chain.transport, 1, 2).dropped_events, 0);
+        let events = collector.midi_events();
+        assert_eq!(events.len(), 256);
+        for key in 0..128 {
+            assert_eq!(events[key], note_event(0x80, key as u8, 0, 0));
+            assert_eq!(events[key + 128], note_event(0x90, key as u8, 100, 0));
+        }
     }
 
     #[test]

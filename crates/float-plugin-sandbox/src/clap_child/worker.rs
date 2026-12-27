@@ -561,7 +561,18 @@ impl Buffers {
                 transport.abort_output_block(sequence);
                 continue;
             };
-            if transport.observe_timeline_epoch(info.timeline_epoch) {
+            let epoch_changed = transport.observe_timeline_epoch(info.timeline_epoch);
+            if epoch_changed
+                && !self.layout.note_inputs.is_empty()
+                && !self.layout.inputs.iter().any(|port| port.main)
+            {
+                // The instrument owns the first block of the new epoch. Reset in
+                // FIFO order without retiring its chase or subsequent note-offs.
+                processor.reset();
+                self.events.instrument_reset = true;
+                transport.complete_epoch_reset(info.timeline_epoch);
+                last_sequence = sequence - 1; // Never catch up across the discontinuity.
+            } else if epoch_changed {
                 reset_audio_timeline_epoch(
                     transport,
                     &mut self.events,

@@ -96,6 +96,8 @@ struct Data {
     db: std::sync::atomic::AtomicU64,
     wide: Option<[std::sync::atomic::AtomicU64; 300]>,
     voice: f32,
+    count_voices: bool,
+    tail: u32,
     delay: usize,
     pending: u8,
     ring: [[f32; 64]; 2],
@@ -165,6 +167,8 @@ unsafe extern "C" fn create(
             std::sync::atomic::AtomicU64::new(0)
         })),
         voice: 0.,
+        count_voices: marker("count-voices"),
+        tail: 0,
         delay: 0,
         pending: 37,
         ring: [[0.; 64]; 2],
@@ -207,6 +211,7 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     d.ring = [[0.; 64]; 2];
     d.pos = 0;
     d.voice = 0.;
+    d.tail = 0;
     // A reset before the first process loses the staged preset. Warmup
     // alone must not substitute for committing it before the export reset.
     if id(p) == c"test.synth" && d.pending == 42 {
@@ -704,6 +709,12 @@ unsafe extern "C" fn process(
                     };
                     cell.store(event.value.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 }
+                // Expose duplicate attacks and a release tail that only reset can cut short.
+                CLAP_EVENT_NOTE_ON if d.count_voices => d.voice += 0.5,
+                CLAP_EVENT_NOTE_OFF if d.count_voices && d.voice > 0. => {
+                    d.voice -= 0.5;
+                    d.tail = 64;
+                }
                 CLAP_EVENT_NOTE_ON => d.voice = 0.5,
                 CLAP_EVENT_NOTE_OFF => d.voice = 0.,
                 _ => (),
@@ -756,6 +767,7 @@ unsafe extern "C" fn process(
                 b"test.abort" if LOG.is_some() => -x,
                 b"test.synth" => {
                     let db = f64::from_bits(d.db.load(std::sync::atomic::Ordering::Relaxed));
+                    let x = if d.tail > 0 { x + 0.125 } else { x };
                     x * 10f32.powf((db - DEFAULT_DB) as f32 / 20.)
                 }
                 b"test.gain" => {
@@ -773,6 +785,7 @@ unsafe extern "C" fn process(
             };
             *(*(*b.audio_outputs).data32.add(ch)).add(frame) = y;
         }
+        d.tail = d.tail.saturating_sub(1);
         d.pos = (d.pos + 1) % d.delay;
     }
     if kind == b"test.clock" && b.frames_count == 3 {
